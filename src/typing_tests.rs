@@ -366,3 +366,151 @@ fn tuple_typing_equatability_and_exhaustiveness() {
     let non_exh = refused("f", r#"(fn [x] (match [x "a"] [1 b] b))"#);
     assert!(non_exh.contains("match is not exhaustive"), "{non_exh}");
 }
+
+#[cfg(feature = "io")]
+fn io_dialect() -> crate::Dialect {
+    use crate::{BoundaryType, CommandSig, CommandType, Dialect};
+    Dialect::new()
+        .command(CommandSig::new(
+            "fetch",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Text),
+        ))
+        .command(CommandSig::new(
+            "get_balance",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+}
+
+#[cfg(feature = "io")]
+fn io_sig(name: &str, source: &str) -> String {
+    let d = io_dialect();
+    match crate::compile_with(&d, name, source) {
+        Ok(c) => c.signature.to_string(),
+        Err(diag) => panic!("{}", diag.render(name, source)),
+    }
+}
+
+#[cfg(feature = "io")]
+fn io_refused(name: &str, source: &str) -> String {
+    let d = io_dialect();
+    match crate::compile_with(&d, name, source) {
+        Ok(c) => panic!("`{source}` was accepted as {}", c.signature),
+        Err(diag) => diag.render(name, source),
+    }
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn io_await_typing_infers_bang_and_io_await_and_lifts_non_io_return() {
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (! (fetch x)))"),
+        "(int) -> (io text)"
+    );
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (io/await (fetch x)))"),
+        "(int) -> (io text)"
+    );
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (+ (! (get_balance x)) 1))"),
+        "(int) -> (io int)"
+    );
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (+ (io/await (get_balance x)) 1))"),
+        "(int) -> (io int)"
+    );
+    assert_eq!(io_sig("f", "(fn ^(io _) [x] (+ x 1))"), "(int) -> (io int)");
+    assert_eq!(
+        io_sig(
+            "f",
+            "(fn ^(io _) [a b]
+               (let [xs (! (io/both (get_balance a) (get_balance b)))]
+                 (fold (fn [x acc] (+ x acc)) 0 xs)))"
+        ),
+        "(int, int) -> (io int)"
+    );
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn io_await_typing_preserves_explicit_io_return_without_double_wrapping() {
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (fetch x))"),
+        "(int) -> (io text)"
+    );
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (io/done (+ x 1)))"),
+        "(int) -> (io int)"
+    );
+    assert_eq!(
+        io_sig("f", "(fn ^(io _) [x] (io/done (+ (! (get_balance x)) 1)))"),
+        "(int) -> (io int)"
+    );
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn io_await_typing_allows_bang_inside_higher_order_closures_in_io_scope() {
+    assert_eq!(
+        io_sig(
+            "f",
+            "(fn ^(io _) [a b]
+               (fold (fn [uid acc] (+ acc (! (get_balance uid))))
+                     0
+                     (cons a (cons b '()))))"
+        ),
+        "(int, int) -> (io int)"
+    );
+    assert_eq!(
+        io_sig(
+            "f",
+            "(fn ^(io _) [x]
+               (let [items (map (fn [id] (io/await (get_balance id))) (cons x '()))]
+                 (match (car items) nil 0 (some v) v)))"
+        ),
+        "(int) -> (io int)"
+    );
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn io_await_typing_refuses_bang_and_io_await_outside_io_scope_and_non_io_arg() {
+    let err_bang = io_refused("f", "(fn [x] (! (fetch x)))");
+    assert!(
+        err_bang.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
+        "{err_bang}"
+    );
+    let err_await = io_refused("f", "(fn [x] (io/await (fetch x)))");
+    assert!(
+        err_await.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
+        "{err_await}"
+    );
+    let err_closure = io_refused(
+        "f",
+        "(fn [x] (fold (fn [uid acc] (+ acc (! (get_balance uid)))) 0 (cons x '())))",
+    );
+    assert!(
+        err_closure.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
+        "{err_closure}"
+    );
+    let err_non_io = io_refused("f", "(fn ^(io _) [x] (! (+ x 1)))");
+    assert!(
+        err_non_io.contains("expected (io _), found int"),
+        "{err_non_io}"
+    );
+    #[cfg(feature = "modules")]
+    {
+        let mod_src = r#"
+(def bad_helper (fn [x] (! (get_balance x))))
+(def entry (fn ^(io _) [x] (bad_helper x)))
+"#;
+        let mod_err = crate::declare_module(&io_dialect(), "m", mod_src)
+            .unwrap_err()
+            .render("m", mod_src);
+        assert!(
+            mod_err.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
+            "{mod_err}"
+        );
+    }
+}

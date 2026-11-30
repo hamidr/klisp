@@ -52,6 +52,8 @@ pub(crate) fn check_lambda(
         self_ty: Type::Int,
         #[cfg(feature = "io")]
         commands,
+        #[cfg(feature = "io")]
+        in_io_scope: false,
         #[cfg(feature = "modules")]
         defs: std::collections::BTreeMap::new(),
         constraints: Vec::new(),
@@ -83,6 +85,8 @@ pub(crate) fn check_module_defs(
         self_ty: Type::Int,
         #[cfg(feature = "io")]
         commands,
+        #[cfg(feature = "io")]
+        in_io_scope: false,
         defs: std::collections::BTreeMap::new(),
         constraints: Vec::new(),
     };
@@ -96,6 +100,10 @@ pub(crate) fn check_module_defs(
         }
         for (idx, tv) in &group_tys {
             let (_, lambda) = &defs[*idx];
+            #[cfg(feature = "io")]
+            {
+                c.in_io_scope = false;
+            }
             let ty = c.lambda(lambda)?;
             c.expect(tv, &ty, lambda.pos)?;
         }
@@ -299,6 +307,8 @@ struct Checker<'a> {
     self_ty: Type,
     #[cfg(feature = "io")]
     commands: &'a [crate::io::CommandSig],
+    #[cfg(feature = "io")]
+    in_io_scope: bool,
     #[cfg(feature = "modules")]
     defs: std::collections::BTreeMap<Arc<str>, Type>,
     constraints: Vec<Constraint>,
@@ -468,6 +478,13 @@ impl Checker<'_> {
             return Ok(t.clone());
         }
         if let Some(b) = Builtin::from_name(name) {
+            #[cfg(feature = "io")]
+            if b == Builtin::IoAwait && !self.in_io_scope {
+                return Err(TypeError {
+                    msg: "`!` / `io/await` requires a function hinted `^(io _)`".to_string(),
+                    pos,
+                });
+            }
             return Ok(self.scheme(b, pos));
         }
         #[cfg(feature = "io")]
@@ -627,6 +644,11 @@ impl Checker<'_> {
                 let a = self.infer.fresh();
                 let io_a = Type::Io(Box::new(a.clone()));
                 func(vec![io_a.clone(), io_a], Type::Io(Box::new(list(&a))))
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoAwait => {
+                let a = self.infer.fresh();
+                func(vec![Type::Io(Box::new(a.clone()))], a)
             }
         }
     }
@@ -799,7 +821,19 @@ impl Checker<'_> {
             self.vars.push((p.name.clone(), t.clone()));
             params.push(t);
         }
-        let ret = self.expr(&def.body)?;
+        #[cfg(feature = "io")]
+        let prev_io = self.in_io_scope;
+        #[cfg(feature = "io")]
+        if def.ret_hint == Some(Hint::Io) {
+            self.in_io_scope = true;
+        }
+        let body_res = self.expr(&def.body);
+        #[cfg(feature = "io")]
+        {
+            self.in_io_scope = prev_io;
+        }
+        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
+        let mut ret = body_res?;
         self.vars.truncate(mark);
         for (p, t) in def.params.iter().zip(&params) {
             if let Some(h) = p.hint {
@@ -817,6 +851,10 @@ impl Checker<'_> {
             }
         }
         if let Some(h) = def.ret_hint {
+            #[cfg(feature = "io")]
+            if h == Hint::Io && !matches!(self.infer.shallow(&ret), Type::Io(_)) {
+                ret = Type::Io(Box::new(ret));
+            }
             let (ht, name) = hint_type(&mut self.infer, h);
             if !self.infer.unify(&ret, &ht) {
                 return Err(TypeError {

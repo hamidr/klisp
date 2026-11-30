@@ -47,6 +47,8 @@ pub(crate) enum Builtin {
     IoCatch,
     #[cfg(feature = "io")]
     IoBoth,
+    #[cfg(feature = "io")]
+    IoAwait,
 }
 
 const TABLE: &[(&str, Builtin)] = &[
@@ -74,6 +76,10 @@ const TABLE: &[(&str, Builtin)] = &[
     ("io/catch", Builtin::IoCatch),
     #[cfg(feature = "io")]
     ("io/both", Builtin::IoBoth),
+    #[cfg(feature = "io")]
+    ("io/await", Builtin::IoAwait),
+    #[cfg(feature = "io")]
+    ("!", Builtin::IoAwait),
     ("+", Builtin::Add),
     ("-", Builtin::Sub),
     ("*", Builtin::Mul),
@@ -384,6 +390,14 @@ impl Machine<'_, '_> {
                     ))))
                 }
                 _ => body_error("arguments are not two io values", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoAwait => match args.as_slice() {
+                [Value::Io(io)] => match io.0.as_ref() {
+                    crate::value::IoVal::Done(v) => Ok(v.clone()),
+                    _ => body_error("io/await requires step driver", pos),
+                },
+                _ => body_error("argument is not an io value", pos),
             },
         }
     }
