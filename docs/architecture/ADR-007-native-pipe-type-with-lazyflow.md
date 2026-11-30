@@ -1,16 +1,16 @@
 ---
 id: ADR-007
-title: Native lazy stream blueprints (pipe T) backed by lazyflow under a pipe feature
+title: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
 status: proposed
 date: 2026-11-30
 status_date: 2026-11-30
-summary: Add a pure (pipe T) stream blueprint type and pipe/* builtins lowered to lazyflow::Pipe under an optional pipe feature
+summary: Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate
 depends_on: [ADR-001, ADR-004, ADR-005, ADR-006]
 supersedes: []
 superseded_by: []
 ---
 
-# ADR-007: Native lazy stream blueprints (pipe T) backed by lazyflow under a pipe feature
+# ADR-007: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
 
 ## Context
 
@@ -29,20 +29,22 @@ back-pressured, bounded-memory or infinite stream processing:
    `bool`, `text`, options, lists, maps in `src/io.rs:43`). A host cannot
    register stream combinators as ordinary IO commands because `CommandSig`
    cannot accept first-class klisp closures (`(fn [x] ...)`).
-3. **`lazyflow` models streams as pure, cloneable blueprints.** In `lazyflow`, a
-   `Pipe<B>` is an inert, cloneable stream blueprint where no data flows until a
-   terminal (`collect`, `fold`, `first`, `for_each`) runs on Tokio. That split
-   matches klisp's purity boundary: constructing and transforming a stream
-   blueprint is pure, while draining a blueprint is an `(io T)` effect.
+3. **`klisp` is strictly synchronous and single-dependency.** Under ADR-004,
+   `klisp` depends only on `clojure-reader`, with zero async runtime or Tokio in
+   its dependency tree. Meanwhile, `lazyflow` models streams on Tokio as inert,
+   cloneable `Pipe<B>` blueprints where no data flows until a terminal
+   (`collect`, `fold`, `first`, `for_each`) runs.
 
 ## Decision
 
-1. **Optional `pipe` Cargo feature (in `klisp`, implying `io`).**
-   - A new `pipe = ["io", "dep:lazyflow"]` Cargo feature enables `(pipe T)` and
-     pulls in `lazyflow` as an optional dependency.
-   - Without `pipe`, `cargo tree --edges normal --depth 1` continues to list
-     only `clojure-reader`, preserving ADR-004's single-dependency baseline for
-     non-streaming hosts.
+1. **Zero-async `pipe` feature in `klisp` + external `klisp-lazyflow` bridge crate.**
+   - In `klisp`, an optional `pipe = ["io"]` Cargo feature adds the `(pipe T)`
+     type, `pipe/*` built-ins, `PipeVal` AST, and `StepResult::Pipe` with zero
+     new crate dependencies (`clojure-reader` remains the sole dependency of
+     `klisp` even when `--all-features` is enabled).
+   - A separate adapter crate (`klisp-lazyflow`) depends on `klisp` (with
+     `features = ["pipe"]`) and `lazyflow`, lowering `klisp::PipeTerminal` trees
+     into `lazyflow::Pipe<Value>` pipelines and driving them on Tokio.
 2. **Pure `(pipe T)` type and purity rules (`src/types.rs`, `src/typer.rs`).**
    - Add `Type::Pipe(Box<Type>)`, formatted as `(pipe T)`.
    - Building, transforming, and branching a `(pipe T)` value is pure and
@@ -51,9 +53,10 @@ back-pressured, bounded-memory or infinite stream processing:
    - Like `Func` and `Io`, `(pipe T)` is refused by `=` and `!=` at typecheck
      time and is not a top-level boundary parameter or return type; top-level
      functions consume a `(pipe T)` through a terminal returning `(io R)`.
-3. **Declarative `PipeVal` AST in runtime values (`src/value.rs`).**
+3. **Public, inspectable `PipeVal` AST (`src/value.rs`).**
    - `Value::Pipe(Pipe)` wraps `Arc<PipeVal>`, an explicit algebraic tree of
-     stream stages rather than an opaque `lazyflow::Pipe<Value>` trait object:
+     stream stages exposed publicly so external drivers (`klisp-lazyflow`) can
+     compile it:
      - **Pure sources**: `FromList(ListVal)`, `Empty`, `Once(Value)`,
        `Iterate { init: Value, step: Func }`,
        `Unfold { seed: Value, step: Func }`.
@@ -72,39 +75,44 @@ back-pressured, bounded-memory or infinite stream processing:
    - Because `PipeVal` contains only `Value` and `Func` (`chunk_id` +
      `captures` from ADR-006), `PipeVal` is cheaply cloneable (`Arc::clone` for
      fan-out) and serializable in `IoCache::to_text()` / `from_text()`.
-4. **Terminals return `(io R)` via `IoVal::PipeTerminal`.**
-   - `pipe/fold : ((pipe 'a), 'b, (fn ('b 'a) 'b)) -> (io 'b)`
-   - `pipe/collect : ((pipe 'a)) -> (io (list 'a))`
-   - `pipe/first : ((pipe 'a)) -> (io (option 'a))`
-   - `pipe/count : ((pipe 'a)) -> (io int)`
-   - `pipe/for_each : ((pipe 'a), (fn ('a) (io 'b))) -> (io int)` (returns
-     element count processed)
-5. **`lazyflow` lowering driver and terminal-level `Journal` entries.**
-   - Lowering compiles `Arc<PipeVal>` into a `lazyflow::Pipe<Value>`:
-     - `Source { name, args }` invokes the host's registered source factory in
-       `PipeRegistry`.
-     - Closure stages (`Map`, `Filter`, `FilterMap`, `TakeWhile`, `Fold`) clone
-       an `Arc<BytecodeProgram>` and evaluate the closure on a fresh `Machine`
-       per element under `PipeLimits` (`per_element_fuel`, `max_total_fuel`,
-       `max_elements`, `memory_limit`, and a `lazyflow::CancelToken` linked to
-       the budget cancellation flag).
-     - `Take`, `Drop`, `Chunks`, `Merge`, and `Zip` map directly to their
-       `lazyflow::Pipe` counterparts (`take`, `skip`, `chunks`, `Pipe::merge`,
-       `zip`).
-   - In `Journal`, a completed `IoVal::PipeTerminal` records a **single
-     terminal entry** (`command: "pipe/<terminal>"`, canonicalized pipeline
-     descriptor and terminal args, and the final reduced `Value` or `:error`).
-     Replaying a journaled chain resolves a completed terminal in $O(1)$ from
-     the journal without re-running the stream.
+   - `CompiledFn::apply_func(&self, func: &Func, args: &[Value], limits: &Limits) -> CallOutcome`
+     provides a bounded, public entry point for `klisp-lazyflow` (or any host
+     stream driver) to invoke a captured `Func` per stream element under
+     per-element fuel and memory limits without exposing VM internals.
+4. **Terminals return `(io R)` and yield `StepResult::Pipe` to the host.**
+   - Built-in terminals construct `IoVal::Pipe(PipeTerminal)`:
+     - `pipe/fold : ((pipe 'a), 'b, (fn ('b 'a) 'b)) -> (io 'b)`
+     - `pipe/collect : ((pipe 'a)) -> (io (list 'a))`
+     - `pipe/first : ((pipe 'a)) -> (io (option 'a))`
+     - `pipe/count : ((pipe 'a)) -> (io int)`
+     - `pipe/for_each : ((pipe 'a), (fn ('a) (io 'b))) -> (io int)` (returns
+       element count processed)
+   - When `CompiledFn::step` / `step_cached` / `step_batch` reaches an
+     `IoVal::Pipe(terminal)` not yet in `Journal`, it yields the terminal to
+     the host (or batch frontier) alongside its step `index`.
+   - Once the host (via `klisp-lazyflow`) finishes draining the pipeline, it
+     records a **single terminal entry** in `Journal` (`journal.push` or
+     `journal.push_error`) with the terminal's canonical descriptor and reduced
+     `Value`. Replaying a journaled chain resolves a completed terminal in
+     $O(1)$ from the journal without re-running the stream.
+5. **`klisp-lazyflow` lowering driver.**
+   - `klisp-lazyflow` compiles `&PipeVal` + `&CompiledFn` into a
+     `lazyflow::Pipe<Value>`:
+     - `Source { name, args }` invokes the host's registered async source
+       factory in `klisp_lazyflow::PipeRegistry`.
+     - Pure closure stages (`Map`, `Filter`, `FilterMap`, `TakeWhile`, `Fold`)
+       call `compiled_fn.apply_func(&func, &[elem], &elem_limits)` per item,
+       tracking cumulative fuel and element count against `PipeLimits` and
+       linking `lazyflow::CancelToken` to the budget cancellation flag.
+     - `Take`, `Drop`, `Chunks`, `Merge`, and `Zip` lower directly to their
+       `lazyflow::Pipe` methods.
 
 ### Rejected alternatives
 
-- **External `klisp-lazyflow` bridge crate (Option B) instead of a `pipe`
-  feature inside `klisp`**: splits the `(pipe T)` type rules, `PipeVal` AST, and
-  `lazyflow` lowering across two repositories, requiring extra public hooks for
-  VM closure invocation (`Machine::apply`). An optional `pipe` feature in
-  `klisp` keeps VM internals private while leaving default builds
-  zero-async.
+- **Pulling `lazyflow` and Tokio directly into `klisp` under the `pipe` Cargo
+  feature (Option A)**: brings an async runtime into `klisp`'s `Cargo.lock` and
+  `--all-features` builds, breaking ADR-004's single-dependency (`clojure-reader`
+  only) invariant and coupling language semantics to a specific async runtime.
 - **Storing a live `lazyflow::Pipe<Value>` inside `Value::Pipe`**:
   `lazyflow::Pipe` closures cannot be serialized to EDN text, breaking ADR-006's
   `IoCache::to_text` continuation snapshots and preventing structural inspection
@@ -119,11 +127,12 @@ back-pressured, bounded-memory or infinite stream processing:
 
 ## Consequences
 
-- Hosts that do not enable `pipe` pay zero compile-time or dependency cost;
-  `clojure-reader` remains the sole default dependency.
-- Hosts that enable `pipe` can let untrusted klisp code compose, branch, and
-  reduce lazy `lazyflow` streams while enforcing per-element fuel, cumulative
-  stream fuel, element-count caps, and cooperative cancellation.
+- `klisp` stays 100% synchronous and single-dependency (`clojure-reader` only)
+  across all Cargo feature combinations, including `--all-features`.
+- `PipeVal` and `PipeTerminal` are pure data blueprints in `klisp`, so any host
+  can inspect, optimize, serialize (`IoCache::to_text`), or test them without
+  starting a Tokio runtime, while `klisp-lazyflow` provides the production
+  `lazyflow::Pipe<Value>` execution engine.
 - Terminal-level journaling keeps `Journal` size proportional to the number of
   stream terminals (bounded by `ChainLimits.max_steps`), at the trade-off that
   if a process crashes mid-stream before a terminal finishes, the terminal
@@ -135,35 +144,32 @@ back-pressured, bounded-memory or infinite stream processing:
 Run from the klisp repository root. A `cargo test <filter>` gate passes only if
 it runs at least one test.
 
-- **Default dependency isolation**: `cargo tree --edges normal --depth 1` lists
-  only `clojure-reader` when `pipe` is not enabled.
+- **Single-dependency invariant under `--all-features`**:
+  `cargo tree --all-features --edges normal --depth 1` in `klisp` lists only
+  `clojure-reader`.
 - **Pipe type rules & purity**: `cargo test --features pipe pipe_type_rules`
   verifies Hindley-Milner inference for `pipe/*` sources, operators, and
   terminals, refuses `=` / `!=` on `(pipe T)`, allows pure helper `def`s to
   return `(pipe T)` without `^(io _)`, and requires `^(io _)` on functions
   returning terminal `(io R)` results.
-- **Lazy execution & `lazyflow` lowering**:
-  `cargo test --features pipe pipe_lazyflow_execution` verifies that an infinite
-  `pipe/iterate` or `pipe/unfold` pipeline followed by `pipe/filter`,
-  `pipe/map`, and `pipe/take` terminates and produces the expected result via
-  `lazyflow::Pipe`, and that a cloned `(pipe T)` value fans out to two
-  independent terminals inside `io/both`.
-- **Stream budgets & cancellation**:
-  `cargo test --features pipe pipe_budget_limits` verifies `per_element_fuel`,
-  `max_total_fuel`, `max_elements`, and `CancelToken` aborting a runaway stream
-  with a bounded `CallError`.
-- **Journal replay & snapshot serialization**:
-  `cargo test --features pipe pipe_journal_and_snapshot` verifies that a
-  completed terminal records one `JournalEntry`, replays in $O(1)$ without
-  re-invoking the host `PipeRegistry` source, and round-trips a suspended
-  `PipeVal` continuation through `IoCache::to_text` / `from_text`.
+- **Closure invocation & terminal stepping in `klisp`**:
+  `cargo test --features pipe pipe_step_and_snapshot` verifies `apply_func` on
+  captured closures, `step` / `step_cached` yielding `PipeTerminal`, $O(1)$
+  journal replay of a completed terminal, and `IoCache::to_text` / `from_text`
+  round-tripping a suspended `PipeVal`.
+- **`klisp-lazyflow` execution & budgets**:
+  `cargo test` in `klisp-lazyflow` verifies lowering an infinite `pipe/iterate`
+  or `pipe/unfold` pipeline through `pipe/filter`, `pipe/map`, and `pipe/take`
+  into `lazyflow::Pipe<Value>`, fan-out of a cloned `(pipe T)` inside
+  `io/both`, and `PipeLimits` (`per_element_fuel`, `max_total_fuel`,
+  `max_elements`, `CancelToken`) aborting a runaway stream with a bounded error.
 
 ## Open questions
 
 - Should `pipe/eval_map` and `pipe/for_each` execute inner `(io B)` actions
-  against an unjournaled per-element command executor, or record a bounded
-  sub-journal keyed by `(terminal_index, element_index)`?
+  against an unjournaled per-element command executor in `klisp-lazyflow`, or
+  record a bounded sub-journal keyed by `(terminal_index, element_index)`?
 - Should time-windowed `lazyflow` operators (`chunks_timeout`, `debounce`,
-  `throttle`, `rate_limit`) be built-in `pipe/*` forms taking integer
+  `throttle`, `rate_limit`) be built-in `PipeVal` variants taking integer
   milliseconds, or left to host-registered `Dialect::pipe_source` / transform
   commands?
