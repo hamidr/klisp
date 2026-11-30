@@ -28,12 +28,13 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S16 done p1 review required S3 /adr-review of S3 branch worktree-agent-a9023425ff708285c
   result: PASS, corrected to FAIL after merge: decode of snapshot/artifact skips MAX_PIPE_DEPTH (only builtins.rs:8 checks; flat form lifts the nesting cap that bounded it), so a stored long pipe reaches the host via io.rs:839 (spawned blocker S18); low: linear 300-stage G4 case is a codec round trip, not a VM resume (spawned S17); info: G5 covers only take stages; StageArg proposal repeated (S15)
 - [ ] S17 pending p1 work required S16 Rebuild the linear 300-stage G4 test as an in-VM build, suspend and resume from journal and cache once the cap counts post-fusion (after: S6, S18)
-- [ ] S18 running p0 work blocker S16 Enforce MAX_PIPE_DEPTH when decoding a pipe value or terminal from a snapshot or artifact, one shared check with the stage builtins; trim the linear 300-stage test under the cap until S17
-  result: worker commit d785ca1 on worktree-agent-a51ad680ac6c028a9; all checks pass; PipeVal::check_depth shared by pipe_stage and decode_top_pipe_val at every top-level decode site in cache_from_text (CompiledFn artifacts never hold a PipeVal); linear G4 test cut to the cap; awaiting review S22
+- [x] S18 done p0 work blocker S16 Enforce MAX_PIPE_DEPTH when decoding a pipe value or terminal from a snapshot or artifact, one shared check with the stage builtins; trim the linear 300-stage test under the cap until S17
+  result: merged after S22 /adr-review PASS; PipeVal::check_depth shared by pipe_stage and decode_top_pipe_val at every top-level decode site (only cache_from_text decodes pipes); linear G4 test cut to 255 stages until S17; TODO reworded to name ADR-011 T6/G4
 - [x] S19 done p1 review required S5 /adr-review of S5 branch worktree-agent-aff9d9e780f0dbeb3
   result: FAIL; a fused run is try_map + and_then (lib.rs:654-666) = two lazyflow operators, but T5, Decision 4/5 and G2 say one; G2 test asserts the plan, not the lowered chain; error order within a chunk changed (record in Consequences); fusion logic, fuel accounting, checks all pass
 - [x] S20 done p0 adr-request blocker S19 Fused run is two lazyflow operators: add Pipe::try_filter_map to lazyflow, or amend ADR-011 to count a fused run as two
   brief: lazyflow has try_map (cannot drop) and and_then (cannot fail), from_factory is pub(crate); a PullTryFilterMap next to PullAndThen in /Users/hamid/Src/lazyflow/src/pull.rs makes each fused run and take_while one pull level. Alternative: amend Decisions 4-5, T5, T6, G2 to two operators; T7 must then measure with a two-operator stage to keep the 4:1 margin.
   result: user chose adding Pipe::try_filter_map to lazyflow (spawned S21); ADR-011 stays as written
-- [ ] S21 pending p0 work blocker S20 Add Pipe::try_filter_map (PullTryFilterMap) to lazyflow with tests, CHANGELOG and a 0.14.2 version bump, no publish (repo /Users/hamid/Src/lazyflow)
-- [ ] S22 running p0 review required S18 /adr-review of S18 branch worktree-agent-a51ad680ac6c028a9
+- [ ] S21 running p0 work blocker S20 Add Pipe::try_filter_map (PullTryFilterMap) to lazyflow with tests, CHANGELOG and a 0.14.2 version bump, no publish (repo /Users/hamid/Src/lazyflow)
+- [x] S22 done p0 review required S18 /adr-review of S18 branch worktree-agent-a51ad680ac6c028a9
+  result: PASS; low: G4 filter matches a 255-stage linear test, so G4 needs S17 first (already after: S17); info: fold/collect/first/for_each terminal decode arms untested individually

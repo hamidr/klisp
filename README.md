@@ -318,8 +318,9 @@ Optional language capabilities are selected through Cargo features:
   unchanged; journals, `IoCache` snapshots and artifacts encode a pipe with
   stages as one flat `["chain" head [stage ...]]` form, so encoded nesting
   grows only with `merge`/`zip`; snapshot and artifact decoding also accepts
-  the older nested one-form-per-stage encoding within `SourceLimits`, while a
-  journal recorded before the flat form that holds a pipe no longer replays), host stream sources via
+  the older nested one-form-per-stage encoding within `SourceLimits`, and
+  refuses any decoded pipe longer than `MAX_PIPE_DEPTH`, the same stage cap
+  the stage builtins enforce, while a journal recorded before the flat form that holds a pipe no longer replays), host stream sources via
   `Dialect::pipe_source`, `pipe/*`
   sources, operators, and `(io R)` terminals, `StepResult::Pipe`,
   `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded

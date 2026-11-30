@@ -2031,9 +2031,12 @@ fn from_list_123() -> crate::PipeVal {
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_from_the_cache() {
+fn given_a_300_stage_pipe_when_snapshotted_cut_to_the_depth_cap_as_one_linear_run_then_it_resumes_from_the_cache(
+) {
     use crate::PipeStage;
-    let pipe = (0..300i64).fold(from_list_123(), |p, n| {
+    // TODO: ADR-011 T6 and G4 restore a true 300-stage in-VM case once MAX_PIPE_DEPTH counts post-fusion; until then decoding refuses a linear run past the cap.
+    let stages = crate::MAX_PIPE_DEPTH as i64 - 1;
+    let pipe = (0..stages).fold(from_list_123(), |p, n| {
         p.append(match n % 5 {
             0 => PipeStage::Take(n),
             1 => PipeStage::Map(reverse_func()),
@@ -2090,6 +2093,65 @@ fn given_adr009_nested_encoding_deeper_than_the_nesting_cap_when_decoded_then_it
         IoCache::from_text(&nested_text).err(),
         Some(crate::ArtifactError::TooDeep)
     );
+}
+
+#[cfg(feature = "pipe")]
+fn take_pipe(stages: usize) -> crate::PipeVal {
+    (0..stages as i64).fold(from_list_123(), |p, n| p.append(crate::PipeStage::Take(n)))
+}
+
+#[cfg(feature = "pipe")]
+fn snapshot_text_pending(terminal_pipe: crate::PipeVal) -> String {
+    let (_, cache, _) = suspended_counting(terminal_pipe);
+    cache.to_text()
+}
+
+#[cfg(feature = "pipe")]
+fn assert_refused_past_the_pipe_cap(decoded: Result<IoCache, crate::ArtifactError>) {
+    let err = decoded.expect_err("decoding refuses the pipe");
+    let cap = format!("at most {} stages", crate::MAX_PIPE_DEPTH);
+    assert!(
+        matches!(&err, crate::ArtifactError::InvalidFormat(msg) if msg.contains(&cap)),
+        "expected an error naming {cap}, got {err:?}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_a_pipe_one_stage_past_the_cap_when_decoded_then_it_fails_naming_the_cap(
+) {
+    let text = snapshot_text_pending(take_pipe(crate::MAX_PIPE_DEPTH));
+    assert_refused_past_the_pipe_cap(IoCache::from_text(&text));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_a_merge_whose_input_reaches_past_the_cap_when_decoded_then_it_fails_naming_the_cap(
+) {
+    let input = take_pipe(crate::MAX_PIPE_DEPTH - 1);
+    let merged = crate::PipeVal::new(crate::PipeHead::Merge(vec![Arc::new(input)]));
+    let text = snapshot_text_pending(merged);
+    assert_refused_past_the_pipe_cap(IoCache::from_text(&text));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_holding_a_pipe_value_past_the_cap_when_decoded_then_it_fails_naming_the_cap() {
+    let (_, mut cache, _) = suspended_counting(from_list_123());
+    let deep = Value::Pipe(crate::Pipe(Arc::new(take_pipe(crate::MAX_PIPE_DEPTH))));
+    cache.snapshot.as_mut().expect("suspended").args = vec![deep];
+    assert_refused_past_the_pipe_cap(IoCache::from_text(&cache.to_text()));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_a_pipe_exactly_at_the_cap_when_decoded_then_it_restores() {
+    let pipe = take_pipe(crate::MAX_PIPE_DEPTH - 1);
+    assert_eq!(pipe.depth(), crate::MAX_PIPE_DEPTH);
+    let text = snapshot_text_pending(pipe.clone());
+    let restored = IoCache::from_text(&text).expect("a pipe at the cap decodes");
+    let pending = restored.snapshot.and_then(|s| s.pending_pipe);
+    assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
 }
 
 #[cfg(feature = "pipe")]

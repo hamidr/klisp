@@ -2111,6 +2111,14 @@ fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
 }
 
 #[cfg(feature = "pipe")]
+fn decode_top_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
+    let pipe = decode_pipe_val(node)?;
+    pipe.check_depth()
+        .map_err(|e| ArtifactError::InvalidFormat(format!("stored pipe too deep: {e}")))?;
+    Ok(pipe)
+}
+
+#[cfg(feature = "pipe")]
 fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
     let mut nested_stages = Vec::new();
     let mut current = node;
@@ -2303,15 +2311,15 @@ fn decode_pipe_terminal(node: &Node) -> Result<PipeTerminal, ArtifactError> {
     };
     match (*tag, items.as_slice()) {
         ("fold", [_, pipe, init, step]) => Ok(PipeTerminal::Fold {
-            pipe: Arc::new(decode_pipe_val(pipe)?),
+            pipe: Arc::new(decode_top_pipe_val(pipe)?),
             init: decode_rt_value(init)?,
             step: decode_func(step)?,
         }),
-        ("collect", [_, pipe]) => Ok(PipeTerminal::Collect(Arc::new(decode_pipe_val(pipe)?))),
-        ("first", [_, pipe]) => Ok(PipeTerminal::First(Arc::new(decode_pipe_val(pipe)?))),
-        ("count", [_, pipe]) => Ok(PipeTerminal::Count(Arc::new(decode_pipe_val(pipe)?))),
+        ("collect", [_, pipe]) => Ok(PipeTerminal::Collect(Arc::new(decode_top_pipe_val(pipe)?))),
+        ("first", [_, pipe]) => Ok(PipeTerminal::First(Arc::new(decode_top_pipe_val(pipe)?))),
+        ("count", [_, pipe]) => Ok(PipeTerminal::Count(Arc::new(decode_top_pipe_val(pipe)?))),
         ("for_each", [_, pipe, action]) => Ok(PipeTerminal::ForEach {
-            pipe: Arc::new(decode_pipe_val(pipe)?),
+            pipe: Arc::new(decode_top_pipe_val(pipe)?),
             action: decode_func(action)?,
         }),
         _ => Err(ArtifactError::InvalidFormat(
@@ -2421,7 +2429,7 @@ fn decode_rt_value(node: &Node) -> Result<Value, ArtifactError> {
             }
             #[cfg(feature = "pipe")]
             [head, inner] if matches!(head.kind, NodeKind::Symbol("pipe")) => {
-                Ok(Value::Pipe(Pipe(Arc::new(decode_pipe_val(inner)?))))
+                Ok(Value::Pipe(Pipe(Arc::new(decode_top_pipe_val(inner)?))))
             }
             [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
                 let items = decode_tuple_items(items)

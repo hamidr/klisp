@@ -5,14 +5,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "pipe")]
 fn pipe_stage(stage: crate::value::PipeVal, pos: Pos) -> Result<Value, Stop> {
-    if stage.depth() > crate::value::MAX_PIPE_DEPTH {
-        return body_error(
-            format!(
-                "a pipe may chain at most {} stages",
-                crate::value::MAX_PIPE_DEPTH
-            ),
-            pos,
-        );
+    if let Err(too_deep) = stage.check_depth() {
+        return body_error(too_deep.to_string(), pos);
     }
     Ok(Value::Pipe(crate::value::Pipe(Arc::new(stage))))
 }

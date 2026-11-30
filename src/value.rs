@@ -290,9 +290,21 @@ impl fmt::Debug for StageChain {
 
 /// Longest upstream chain of stages a pipe may have. Every pass over a pipe,
 /// in klisp and in the hosts that run it, follows this chain, so a stage
-/// that would make it longer is a body error.
+/// that would make it longer is a body error, and a stored pipe that is
+/// longer fails to decode.
 #[cfg(feature = "pipe")]
 pub const MAX_PIPE_DEPTH: usize = 256;
+
+#[cfg(feature = "pipe")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PipeTooDeep;
+
+#[cfg(feature = "pipe")]
+impl fmt::Display for PipeTooDeep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a pipe may chain at most {MAX_PIPE_DEPTH} stages")
+    }
+}
 
 #[cfg(feature = "pipe")]
 impl PipeVal {
@@ -369,6 +381,13 @@ impl PipeVal {
             }
         }
         memo[&(self as *const PipeVal)]
+    }
+
+    pub(crate) fn check_depth(&self) -> Result<(), PipeTooDeep> {
+        if self.depth() > MAX_PIPE_DEPTH {
+            return Err(PipeTooDeep);
+        }
+        Ok(())
     }
 }
 
