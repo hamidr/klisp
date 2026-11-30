@@ -1,16 +1,16 @@
 ---
-id: ADR-007
+id: ADR-008
 title: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
 status: proposed
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate
-depends_on: [ADR-001, ADR-004, ADR-005, ADR-006, ADR-008]
+depends_on: [ADR-001, ADR-004, ADR-005, ADR-006, ADR-007]
 supersedes: []
 superseded_by: []
 ---
 
-# ADR-007: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
+# ADR-008: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
 
 ## Context
 
@@ -60,7 +60,7 @@ back-pressured, bounded-memory or infinite stream processing:
      - **Pure sources**: `FromList(ListVal)`, `Empty`, `Once(Value)`,
        `Iterate { init: Value, step: Func }` (`('a, (fn ('a) 'a)) -> (pipe 'a)`),
        `Unfold { seed: Value, step: Func }`
-       (`('s, (fn ('s) (option (tuple 'a 's)))) -> (pipe 'a)` via ADR-008 tuples).
+       (`('s, (fn ('s) (option (tuple 'a 's)))) -> (pipe 'a)` via ADR-007 tuples).
      - **Host sources**: `Source { name: Arc<str>, args: Vec<Value> }`,
        registered on `Dialect` with `Dialect::pipe_source(CommandSig)` where
        `params` are `CommandType` and `ret` is the stream element `CommandType`
@@ -137,7 +137,7 @@ back-pressured, bounded-memory or infinite stream processing:
   turns a bounded-memory stream of $10^6$ items into an unbounded in-memory and
   on-disk journal, defeating streaming back-pressure.
 - **Effectful per-element callbacks (`pipe/eval_map`, `pipe/for_each` taking
-  `(fn (A) (io B))`) in ADR-007**: either requires an unjournaled side-effect
+  `(fn (A) (io B))`) in ADR-008**: either requires an unjournaled side-effect
   runner that breaks ADR-001's replay guarantee or a per-element sub-journal
   that breaks streaming memory bounds; keeping stream callbacks pure keeps all
   IO at the stream source and terminal boundaries.

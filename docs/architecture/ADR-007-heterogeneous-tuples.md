@@ -1,5 +1,5 @@
 ---
-id: ADR-008
+id: ADR-007
 title: Heterogeneous fixed-arity tuples with vector literals and pattern destructuring
 status: proposed
 date: 2026-11-30
@@ -10,7 +10,7 @@ supersedes: []
 superseded_by: []
 ---
 
-# ADR-008: Heterogeneous fixed-arity tuples with vector literals and pattern destructuring
+# ADR-007: Heterogeneous fixed-arity tuples with vector literals and pattern destructuring
 
 ## Context
 
@@ -24,7 +24,7 @@ expression position or pattern position is rejected (`src/lower.rs:247`,
 Without a fixed-arity heterogeneous product type, multi-value returns and stream
 combinators cannot pair values of different types:
 
-1. **Stream generators and zipping (ADR-007).** `pipe/unfold` needs a step
+1. **Stream generators and zipping (ADR-008).** `pipe/unfold` needs a step
    function `('s) -> (option (tuple 'a 's))` that yields an emitted element `'a`
    alongside a differently typed state `'s`, `pipe/zip` needs to pair
    `(pipe 'a)` and `(pipe 'b)` into `(pipe (tuple 'a 'b))`, and
