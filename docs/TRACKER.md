@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 002
 
-**Next ADR number:** 011
+**Next ADR number:** 012
 
 ## PRDs
 
@@ -28,3 +28,4 @@ document, then regenerate.
 | [ADR-008](architecture/ADR-008-direct-style-io-await.md) | Direct-style IO (! and io/await) via VM delimited continuation stack snapshots | implemented | 6/6 | ADR-001, ADR-002, ADR-004, ADR-005, ADR-006 | Add ! and io/await direct-style IO operators backed by VM call-frame and operand stack snapshots in IoCache |  |
 | [ADR-009](architecture/ADR-009-native-pipe-type-with-lazyflow.md) | Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver | implemented | 7/7 | ADR-001, ADR-004, ADR-005, ADR-006, ADR-007, ADR-008 | Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate |  |
 | [ADR-010](architecture/ADR-010-host-parser-composition-and-artifact-fallback.md) | Host parser composition, pre-expansion form inspection, and version-agnostic artifact fallback | implemented | 2/2 | ADR-002, ADR-004, ADR-006 | Add scan_balanced_form, inspect_form, Dialect::forbid_user_macros, Diagnostic offset framing, and artifact_expanded_text |  |
+| [ADR-011](architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md) | Flat pipe chains and stage fusion | proposed | -- | ADR-009 | A linear pipe is one node with a stage list, walked by loops, encoded flat, fused per stateless run in lazyflow |  |
