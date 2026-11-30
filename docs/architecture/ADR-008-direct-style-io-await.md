@@ -1,7 +1,7 @@
 ---
 id: ADR-008
 title: Direct-style IO (! and io/await) via VM delimited continuation stack snapshots
-status: implementing
+status: implemented
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add ! and io/await direct-style IO operators backed by VM call-frame and operand stack snapshots in IoCache
