@@ -5,7 +5,7 @@ status: proposed
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate
-depends_on: [ADR-001, ADR-004, ADR-005, ADR-006]
+depends_on: [ADR-001, ADR-004, ADR-005, ADR-006, ADR-008]
 supersedes: []
 superseded_by: []
 ---
@@ -58,8 +58,9 @@ back-pressured, bounded-memory or infinite stream processing:
      stream stages exposed publicly so external drivers (`klisp-lazyflow`) can
      compile it:
      - **Pure sources**: `FromList(ListVal)`, `Empty`, `Once(Value)`,
-       `Iterate { init: Value, step: Func }`,
-       `Unfold { seed: Value, step: Func }`.
+       `Iterate { init: Value, step: Func }` (`('a, (fn ('a) 'a)) -> (pipe 'a)`),
+       `Unfold { seed: Value, step: Func }`
+       (`('s, (fn ('s) (option (tuple 'a 's)))) -> (pipe 'a)` via ADR-008 tuples).
      - **Host sources**: `Source { name: Arc<str>, args: Vec<Value> }`,
        registered on `Dialect` with `Dialect::pipe_source(CommandSig)` where
        `params` are `CommandType` and `ret` is the stream element `CommandType`
@@ -69,15 +70,21 @@ back-pressured, bounded-memory or infinite stream processing:
        `FlatMap(Arc<PipeVal>, Func)`, `Take(Arc<PipeVal>, i64)`,
        `Drop(Arc<PipeVal>, i64)`, `TakeWhile(Arc<PipeVal>, Func)`,
        `Chunks(Arc<PipeVal>, i64)`, `Merge(Vec<Arc<PipeVal>>)`,
-       `Zip(Arc<PipeVal>, Arc<PipeVal>)`.
-     - **Effectful operator**: `EvalMap(Arc<PipeVal>, Func)` where
-       `Func : (fn (A) (io B))`.
+       `Zip(Arc<PipeVal>, Arc<PipeVal>)`
+       (`((pipe 'a), (pipe 'b)) -> (pipe (tuple 'a 'b))`),
+       `Enumerate(Arc<PipeVal>)` (`((pipe 'a)) -> (pipe (tuple int 'a))`).
+     - **Time-based operators (integer milliseconds)**:
+       `ChunksTimeout { upstream: Arc<PipeVal>, size: i64, timeout_ms: i64 }`,
+       `Throttle { upstream: Arc<PipeVal>, ms: i64 }`,
+       `Debounce { upstream: Arc<PipeVal>, ms: i64 }`,
+       `Timeout { upstream: Arc<PipeVal>, ms: i64 }`,
+       `DelayBy { upstream: Arc<PipeVal>, ms: i64 }`.
    - Because `PipeVal` contains only `Value` and `Func` (`chunk_id` +
      `captures` from ADR-006), `PipeVal` is cheaply cloneable (`Arc::clone` for
      fan-out) and serializable in `IoCache::to_text()` / `from_text()`.
    - `CompiledFn::apply_func(&self, func: &Func, args: &[Value], limits: &Limits) -> CallOutcome`
      provides a bounded, public entry point for `klisp-lazyflow` (or any host
-     stream driver) to invoke a captured `Func` per stream element under
+     stream driver) to invoke a captured pure `Func` per stream element under
      per-element fuel and memory limits without exposing VM internals.
 4. **Terminals return `(io R)` and yield `StepResult::Pipe` to the host.**
    - Built-in terminals construct `IoVal::Pipe(PipeTerminal)`:
@@ -85,16 +92,19 @@ back-pressured, bounded-memory or infinite stream processing:
      - `pipe/collect : ((pipe 'a)) -> (io (list 'a))`
      - `pipe/first : ((pipe 'a)) -> (io (option 'a))`
      - `pipe/count : ((pipe 'a)) -> (io int)`
-     - `pipe/for_each : ((pipe 'a), (fn ('a) (io 'b))) -> (io int)` (returns
-       element count processed)
    - When `CompiledFn::step` / `step_cached` / `step_batch` reaches an
      `IoVal::Pipe(terminal)` not yet in `Journal`, it yields the terminal to
      the host (or batch frontier) alongside its step `index`.
-   - Once the host (via `klisp-lazyflow`) finishes draining the pipeline, it
-     records a **single terminal entry** in `Journal` (`journal.push` or
-     `journal.push_error`) with the terminal's canonical descriptor and reduced
-     `Value`. Replaying a journaled chain resolves a completed terminal in
-     $O(1)$ from the journal without re-running the stream.
+   - `PipeTerminal::to_journal_command(&self) -> Command` converts the
+     `PipeTerminal` AST (including closure `chunk_id` and `captures` encoded as
+     EDN maps/lists) into a canonical data `Command { name: "pipe/<terminal>",
+     args: Vec<Value> }`. Once the host (via `klisp-lazyflow`) finishes draining
+     the pipeline, it records a **single terminal entry** in `Journal`
+     (`journal.push` or `journal.push_error`) using that canonical command and
+     the reduced `Value`. Replaying a journaled chain verifies the canonical
+     pipeline descriptor against the journal entry and resolves a completed
+     terminal in $O(1)$ without re-running the stream or changing the v1 journal
+     text format.
 5. **`klisp-lazyflow` lowering driver.**
    - `klisp-lazyflow` compiles `&PipeVal` + `&CompiledFn` into a
      `lazyflow::Pipe<Value>`:
@@ -104,7 +114,9 @@ back-pressured, bounded-memory or infinite stream processing:
        call `compiled_fn.apply_func(&func, &[elem], &elem_limits)` per item,
        tracking cumulative fuel and element count against `PipeLimits` and
        linking `lazyflow::CancelToken` to the budget cancellation flag.
-     - `Take`, `Drop`, `Chunks`, `Merge`, and `Zip` lower directly to their
+     - `Take`, `Drop`, `Chunks`, `Merge`, `Zip`, and the time-based operators
+       (`ChunksTimeout`, `Throttle`, `Debounce`, `Timeout`, `DelayBy` using
+       `Duration::from_millis(ms.max(0) as u64)`) lower directly to their
        `lazyflow::Pipe` methods.
 
 ### Rejected alternatives
@@ -124,6 +136,19 @@ back-pressured, bounded-memory or infinite stream processing:
 - **Per-element `Journal` entries**: recording every stream item in `Journal`
   turns a bounded-memory stream of $10^6$ items into an unbounded in-memory and
   on-disk journal, defeating streaming back-pressure.
+- **Effectful per-element callbacks (`pipe/eval_map`, `pipe/for_each` taking
+  `(fn (A) (io B))`) in ADR-007**: either requires an unjournaled side-effect
+  runner that breaks ADR-001's replay guarantee or a per-element sub-journal
+  that breaks streaming memory bounds; keeping stream callbacks pure keeps all
+  IO at the stream source and terminal boundaries.
+- **Deferring time-based operators (`chunks_timeout`, `throttle`, `debounce`,
+  `timeout`, `delay_by`) to host-only `PipeRegistry` sources**: prevents klisp
+  authors from expressing micro-batching and rate-limiting policies directly in
+  klisp pipeline definitions.
+- **Serializing raw `Value::Pipe` and `Value::Func` directly in `Journal`
+  entries**: alters the v1 journal text format (`src/journal.rs`), whereas
+  `PipeTerminal::to_journal_command` encodes the pipeline AST and closure
+  captures as canonical data `Value`s inside the existing v1 `JournalEntry`.
 
 ## Consequences
 
@@ -163,13 +188,3 @@ it runs at least one test.
   into `lazyflow::Pipe<Value>`, fan-out of a cloned `(pipe T)` inside
   `io/both`, and `PipeLimits` (`per_element_fuel`, `max_total_fuel`,
   `max_elements`, `CancelToken`) aborting a runaway stream with a bounded error.
-
-## Open questions
-
-- Should `pipe/eval_map` and `pipe/for_each` execute inner `(io B)` actions
-  against an unjournaled per-element command executor in `klisp-lazyflow`, or
-  record a bounded sub-journal keyed by `(terminal_index, element_index)`?
-- Should time-windowed `lazyflow` operators (`chunks_timeout`, `debounce`,
-  `throttle`, `rate_limit`) be built-in `PipeVal` variants taking integer
-  milliseconds, or left to host-registered `Dialect::pipe_source` / transform
-  commands?
