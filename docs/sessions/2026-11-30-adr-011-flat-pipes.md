@@ -10,7 +10,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: merged after S16 /adr-review PASS; journal/snapshot/artifact write one flat chain form per linear run, decoder reads flat and ADR-009 nested without per-stage recursion; at merge: renamed linear G4 test to ..._resumes_from_the_cache, README notes old journals holding a pipe no longer replay
 - [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
   result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
-- [ ] S5 partial p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4, S20)
+- [ ] S5 partial p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4, S20, S21)
   result: worker commit b746e8c on worktree-agent-aff9d9e780f0dbeb3; all checks pass; plan_ops fuses map/filter/filter_map runs; G2 test fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread asserts the plan, but a fused run is try_map + and_then = two lazyflow operators (one needs Pipe::try_filter_map in lazyflow: user decision); S19 FAIL: worktree kept at .claude/worktrees/agent-aff9d9e780f0dbeb3 (attempt 1 of 2)
 - [ ] S6 pending p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
@@ -31,5 +31,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S18 running p0 work blocker S16 Enforce MAX_PIPE_DEPTH when decoding a pipe value or terminal from a snapshot or artifact, one shared check with the stage builtins; trim the linear 300-stage test under the cap until S17
 - [x] S19 done p1 review required S5 /adr-review of S5 branch worktree-agent-aff9d9e780f0dbeb3
   result: FAIL; a fused run is try_map + and_then (lib.rs:654-666) = two lazyflow operators, but T5, Decision 4/5 and G2 say one; G2 test asserts the plan, not the lowered chain; error order within a chunk changed (record in Consequences); fusion logic, fuel accounting, checks all pass
-- [ ] S20 waiting p0 adr-request blocker S19 Fused run is two lazyflow operators: add Pipe::try_filter_map to lazyflow, or amend ADR-011 to count a fused run as two
+- [x] S20 done p0 adr-request blocker S19 Fused run is two lazyflow operators: add Pipe::try_filter_map to lazyflow, or amend ADR-011 to count a fused run as two
   brief: lazyflow has try_map (cannot drop) and and_then (cannot fail), from_factory is pub(crate); a PullTryFilterMap next to PullAndThen in /Users/hamid/Src/lazyflow/src/pull.rs makes each fused run and take_while one pull level. Alternative: amend Decisions 4-5, T5, T6, G2 to two operators; T7 must then measure with a two-operator stage to keep the 4:1 margin.
+  result: user chose adding Pipe::try_filter_map to lazyflow (spawned S21); ADR-011 stays as written
+- [ ] S21 pending p0 work blocker S20 Add Pipe::try_filter_map (PullTryFilterMap) to lazyflow with tests, CHANGELOG and a 0.14.2 version bump, no publish (repo /Users/hamid/Src/lazyflow)
