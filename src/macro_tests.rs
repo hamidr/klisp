@@ -259,6 +259,7 @@ fn expansion_bounds_nesting_cap_and_node_budget() {
     let tight = Dialect::new().with_expansion_limits(ExpansionLimits {
         max_depth: 2,
         max_nodes: 50,
+        ..ExpansionLimits::default()
     });
     let nested3 = r#"
 (defsyntax add
@@ -268,6 +269,45 @@ fn expansion_bounds_nesting_cap_and_node_budget() {
 "#;
     let err = refused(&tight, "h", nested3);
     assert!(err.contains("add") && err.contains("depth"), "{err}");
+}
+
+fn on_host_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawns")
+        .join()
+        .expect("no stack overflow on a host thread")
+}
+
+#[test]
+fn given_a_macro_whose_expansion_nests_past_the_cap_when_declared_on_a_host_thread_then_it_is_refused(
+) {
+    let mut step = String::from("(wrap ?r ...)");
+    for _ in 0..40 {
+        step = format!("(+ 1 {step})");
+    }
+    let args: Vec<String> = (0..120).map(|i| i.to_string()).collect();
+    let source = format!(
+        "(defsyntax wrap ([?e] ?e) ([?e ?r ...] {step}))\n(fn [] (wrap {}))",
+        args.join(" ")
+    );
+    let err = on_host_thread(move || refused(&Dialect::new(), "deep", &source));
+    assert!(
+        err.contains("nests deeper than"),
+        "expected the expansion nesting cap, got:\n{err}"
+    );
+}
+
+#[test]
+fn given_a_kind_macro_at_the_source_nesting_cap_when_declared_then_expansion_adds_no_level() {
+    let mut body = String::from("1");
+    for _ in 0..(crate::DEFAULT_MAX_NESTING - 2) {
+        body = format!("(+ 1 {body})");
+    }
+    let source = format!("(pred [x] (= x {body}))");
+    let f = declared(&Dialect::new().with_standard_prelude(), "at_cap", &source);
+    assert_eq!(f.signature().to_string(), "(int) -> bool");
 }
 
 #[test]

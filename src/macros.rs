@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
-use crate::syntax::{parse_prelude_forms, Syntax, SyntaxKind};
+use crate::syntax::{parse_prelude_forms, Syntax, SyntaxKind, DEFAULT_MAX_NESTING};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -10,13 +10,17 @@ pub const DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
 /// Default budget on the number of syntax nodes macro expansion may produce.
 pub const DEFAULT_MAX_EXPANSION_NODES: usize = 10_000;
 
-/// Bounds on macro expansion nesting depth and produced syntax nodes.
+/// Bounds on macro expansion nesting depth, produced syntax nodes and the
+/// delimiter nesting of the expanded form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpansionLimits {
     /// Maximum nested macro expansion depth.
     pub max_depth: usize,
     /// Maximum total syntax nodes produced by macro expansion.
     pub max_nodes: usize,
+    /// Maximum delimiter nesting of the expanded form, which later passes
+    /// recurse through; a macro call counts as the form it expands to.
+    pub max_nesting: usize,
 }
 
 impl Default for ExpansionLimits {
@@ -24,6 +28,7 @@ impl Default for ExpansionLimits {
         Self {
             max_depth: DEFAULT_MAX_EXPANSION_DEPTH,
             max_nodes: DEFAULT_MAX_EXPANSION_NODES,
+            max_nesting: DEFAULT_MAX_NESTING,
         }
     }
 }
@@ -73,6 +78,7 @@ struct Expander {
     macros: HashMap<Arc<str>, MacroDef>,
     limits: ExpansionLimits,
     nodes_produced: usize,
+    nesting: usize,
     next_id: usize,
     used_names: HashSet<Arc<str>>,
 }
@@ -137,6 +143,7 @@ pub(crate) fn expand_declaration(
         macros,
         limits,
         nodes_produced: 0,
+        nesting: 0,
         next_id: 0,
         used_names,
     };
@@ -881,6 +888,38 @@ fn expand_node(
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
+    let compound = matches!(
+        node.kind,
+        SyntaxKind::Quote(_)
+            | SyntaxKind::List(_)
+            | SyntaxKind::Vector(_)
+            | SyntaxKind::Set(_)
+            | SyntaxKind::Map(_)
+    );
+    if !compound {
+        return expand_compound(node, locals, depth, state);
+    }
+    if state.nesting >= state.limits.max_nesting {
+        return Err(Diagnostic::new(
+            format!(
+                "macro expansion nests deeper than {} levels",
+                state.limits.max_nesting
+            ),
+            node.pos,
+        ));
+    }
+    state.nesting += 1;
+    let out = expand_compound(node, locals, depth, state);
+    state.nesting -= 1;
+    out
+}
+
+fn expand_compound(
+    node: Syntax,
+    locals: &HashSet<Arc<str>>,
+    depth: usize,
+    state: &mut Expander,
+) -> Result<Syntax, Diagnostic> {
     let pos = node.pos;
     match node.kind {
         SyntaxKind::Quote(inner) => {
@@ -982,7 +1021,10 @@ fn expand_macro_call(
     };
     let hygienic = hygiene_node(&template, &HashMap::new(), state);
     let instantiated = instantiate_node(&hygienic, &env, name, pos, state)?;
-    expand_node(instantiated, locals, depth + 1, state)
+    state.nesting -= 1;
+    let out = expand_node(instantiated, locals, depth + 1, state);
+    state.nesting += 1;
+    out
 }
 
 fn expand_fn(
