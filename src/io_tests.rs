@@ -181,6 +181,8 @@ fn given_cached_step_when_resumed_across_a_chain_then_it_avoids_replay_and_match
                 let next_n = 4 - (index as i64);
                 journal.push(command.name, command.args, Value::Int(next_n));
             }
+            #[cfg(feature = "pipe")]
+            StepResult::Pipe { .. } => unreachable!(),
         }
     }
     assert!(
@@ -1458,6 +1460,406 @@ fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_
 
     let c_done = f_complex.step_cached(&c_args, &c_journal, &mut c_cache, &limits);
     assert_eq!(c_done.result.unwrap(), StepResult::Done(Value::Int(302)));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_and_cache_snapshots(
+) {
+    use crate::{declare, CompiledFn, Limits, PipeTerminal, PipeVal};
+
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "fetch_score",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "emit_audit",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Bool),
+        ))
+        .pipe_source(CommandSig::new(
+            "stream_ids",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    // 1. Artifact round-trip of a function using Dialect::pipe_source (`Op::LoadPipeSource` + `:pipe_sources`),
+    // plus CompiledFn::apply_func and CompiledFn::step_func on captured closures.
+    let f = declare_with(
+        &dialect,
+        "stream_pipeline",
+        r#"(fn ^(io _) [^text topic ^int factor ^int floor]
+             (let [src (stream_ids topic)
+                   iter_p (pipe/iterate 1 (fn [x] (+ x factor)))
+                   unfold_p (pipe/unfold 0 (fn [s] (if (< s 3) (some [(* s factor) (+ s 1)]) nil)))
+                   merged (pipe/merge (cons src (cons (pipe/take iter_p 3) (cons unfold_p (cons (pipe/empty) (cons (pipe/once 99) '()))))))
+                   filtered (pipe/filter merged (fn [x] (>= x floor)))
+                   mapped (pipe/map filtered (fn [x] (* x factor)))
+                   evaled (pipe/eval_map mapped (fn ^(io _) [x] (+ (! (fetch_score x)) factor)))
+                   scanned (pipe/scan evaled 0 (fn [acc x] (+ acc x)))
+                   timed (pipe/delay_by (pipe/timeout (pipe/debounce (pipe/throttle scanned 5) 10) 100) 1)
+                   count_res (! (pipe/for_each timed (fn ^(io _) [v] (! (emit_audit v)))))
+                   [sum cnt] (! (pipe/fold (pipe/from_list '(10 20 30))
+                                           [0 0]
+                                           (fn [acc x] (let [[s c] acc] [(+ s (* x factor)) (+ c 1)]))))]
+               (+ count_res (+ sum cnt))))"#,
+    )
+    .expect("declare stream_pipeline");
+
+    let artifact_text = f.to_artifact_text();
+    assert!(artifact_text.contains(":pipe_sources"));
+    assert!(artifact_text.contains("\"load_pipe_source\""));
+    let f = CompiledFn::from_artifact_text(&artifact_text).expect("restore pipe artifact");
+    assert_eq!(f.signature().to_string(), "(text, int, int) -> (io int)");
+
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let args = [Value::text("orders"), Value::Int(2), Value::Int(5)];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    // First step yields PipeTerminal::ForEach
+    let step0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    let StepResult::Pipe {
+        index: 0,
+        terminal: term0,
+    } = step0.result.expect("step0 ok")
+    else {
+        panic!("expected StepResult::Pipe at index 0");
+    };
+
+    // Inspect the PipeTerminal & PipeVal tree and invoke captured closures via apply_func and step_func!
+    let PipeTerminal::ForEach { pipe, action } = &term0 else {
+        panic!("expected PipeTerminal::ForEach");
+    };
+    // Test step_func on the captured `^(io _)` action closure: `(fn ^(io _) [v] (! (emit_audit v)))`
+    let mut sub_journal = Journal::new();
+    let sub_step0 = f.step_func(action, &[Value::Int(42)], &sub_journal, &limits);
+    assert_eq!(
+        sub_step0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "emit_audit".to_string(),
+                args: vec![Value::Int(42)],
+            },
+        }
+    );
+    sub_journal.push("emit_audit", vec![Value::Int(42)], Value::Bool(true));
+    let sub_step1 = f.step_func(action, &[Value::Int(42)], &sub_journal, &limits);
+    assert_eq!(
+        sub_step1.result.unwrap(),
+        StepResult::Done(Value::Bool(true))
+    );
+
+    // Walk down `DelayBy -> Timeout -> Debounce -> Throttle -> Scan -> EvalMap -> Map` to test apply_func & step_func
+    let PipeVal::DelayBy {
+        upstream: p1,
+        ms: 1,
+    } = pipe.as_ref()
+    else {
+        panic!("expected DelayBy");
+    };
+    let PipeVal::Timeout {
+        upstream: p2,
+        ms: 100,
+    } = p1.as_ref()
+    else {
+        panic!("expected Timeout");
+    };
+    let PipeVal::Debounce {
+        upstream: p3,
+        ms: 10,
+    } = p2.as_ref()
+    else {
+        panic!("expected Debounce");
+    };
+    let PipeVal::Throttle {
+        upstream: p4,
+        ms: 5,
+    } = p3.as_ref()
+    else {
+        panic!("expected Throttle");
+    };
+    let PipeVal::Scan {
+        upstream: p5,
+        init: scan_init,
+        step: scan_step,
+    } = p4.as_ref()
+    else {
+        panic!("expected Scan");
+    };
+    assert_eq!(*scan_init, Value::Int(0));
+    let scan_out = f.apply_func(
+        scan_step,
+        &[Value::Int(10), Value::Int(7)],
+        &Limits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(scan_out.result.unwrap(), Value::Int(17));
+
+    let PipeVal::EvalMap(p6, eval_fn) = p5.as_ref() else {
+        panic!("expected EvalMap");
+    };
+    // Test step_func on `eval_map` closure which captured `factor = 2`
+    let mut eval_journal = Journal::new();
+    let eval_s0 = f.step_func(eval_fn, &[Value::Int(15)], &eval_journal, &limits);
+    assert_eq!(
+        eval_s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch_score".to_string(),
+                args: vec![Value::Int(15)],
+            },
+        }
+    );
+    eval_journal.push("fetch_score", vec![Value::Int(15)], Value::Int(100));
+    let eval_s1 = f.step_func(eval_fn, &[Value::Int(15)], &eval_journal, &limits);
+    assert_eq!(eval_s1.result.unwrap(), StepResult::Done(Value::Int(102)));
+
+    let PipeVal::Map(p7, map_fn) = p6.as_ref() else {
+        panic!("expected Map");
+    };
+    // Test apply_func on `map` closure which captured `factor = 2`: `(* x factor)`
+    let map_out = f.apply_func(map_fn, &[Value::Int(21)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(map_out.result.unwrap(), Value::Int(42));
+
+    let PipeVal::Filter(p8, filter_fn) = p7.as_ref() else {
+        panic!("expected Filter");
+    };
+    // Test apply_func on `filter` closure which captured `floor = 5`: `(>= x floor)`
+    assert_eq!(
+        f.apply_func(
+            filter_fn,
+            &[Value::Int(4)],
+            &Limits::unbounded(DEFAULT_FUEL)
+        )
+        .result
+        .unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        f.apply_func(
+            filter_fn,
+            &[Value::Int(5)],
+            &Limits::unbounded(DEFAULT_FUEL)
+        )
+        .result
+        .unwrap(),
+        Value::Bool(true)
+    );
+    let PipeVal::Merge(branches) = p8.as_ref() else {
+        panic!("expected Merge");
+    };
+    assert_eq!(branches.len(), 5);
+    assert_eq!(
+        branches[0].as_ref(),
+        &PipeVal::Source {
+            name: Arc::from("stream_ids"),
+            args: vec![Value::text("orders")],
+        }
+    );
+
+    // 2. Round-trip IoCache::to_text / from_text while suspended at PipeTerminal::ForEach
+    // (including local variables on the suspended VM frame holding PipeVal!)
+    let saved_cache0 = cache.to_text();
+    let mut restored_cache = IoCache::from_text(&saved_cache0).expect("valid pipe IoCache");
+
+    // Re-stepping without a new journal entry returns the cached StepResult::Pipe in O(1)
+    let cached_repeat = f.step_cached(&args, &journal, &mut restored_cache, &limits);
+    assert_eq!(cached_repeat.fuel_used, 0);
+    assert_eq!(
+        cached_repeat.result.unwrap(),
+        StepResult::Pipe {
+            index: 0,
+            terminal: term0.clone(),
+        }
+    );
+
+    // Record terminal result in Journal using to_journal_command() and verify Journal text round-trip
+    let jcmd0 = term0.to_journal_command();
+    assert_eq!(jcmd0.name, "pipe/for_each");
+    journal.push(jcmd0.name.clone(), jcmd0.args.clone(), Value::Int(4));
+    let journal_text = journal.to_text();
+    journal = Journal::from_text(&journal_text).expect("journal with pipe entry parses");
+
+    // Resume from restored_cache to reach second terminal (PipeTerminal::Fold with tuple accumulator)
+    let step1 = f.step_cached(&args, &journal, &mut restored_cache, &limits);
+    let StepResult::Pipe {
+        index: 1,
+        terminal: term1,
+    } = step1.result.expect("step1 ok")
+    else {
+        panic!("expected StepResult::Pipe at index 1");
+    };
+    let PipeTerminal::Fold {
+        init: fold_init,
+        step: fold_step,
+        ..
+    } = &term1
+    else {
+        panic!("expected PipeTerminal::Fold");
+    };
+    assert_eq!(*fold_init, Value::tuple(vec![Value::Int(0), Value::Int(0)]));
+    // Test apply_func on tuple-destructuring fold closure: `(fn [[s c] x] [(+ s (* x factor)) (+ c 1)])`
+    let fold_elem_out = f.apply_func(
+        fold_step,
+        &[
+            Value::tuple(vec![Value::Int(20), Value::Int(1)]),
+            Value::Int(20),
+        ],
+        &Limits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(
+        fold_elem_out.result.unwrap(),
+        Value::tuple(vec![Value::Int(60), Value::Int(2)])
+    );
+
+    // Round-trip IoCache at second pipe terminal
+    let saved_cache1 = restored_cache.to_text();
+    let mut restored_cache1 = IoCache::from_text(&saved_cache1).expect("valid pipe IoCache 1");
+
+    // Verify ResultType check on replay: wrong result shape for tuple fold fails with CallError::ResultType
+    let jcmd1 = term1.to_journal_command();
+    assert_eq!(jcmd1.name, "pipe/fold");
+    let mut bad_type_journal = journal.clone();
+    bad_type_journal.push(jcmd1.name.clone(), jcmd1.args.clone(), Value::Int(999));
+    assert_eq!(
+        f.step(&args, &bad_type_journal, &limits).result,
+        Err(CallError::ResultType {
+            index: 1,
+            command: "pipe/fold".to_string(),
+        })
+    );
+
+    // Push valid tuple result `[120 3]` and complete in O(1)
+    journal.push(
+        jcmd1.name,
+        jcmd1.args,
+        Value::tuple(vec![Value::Int(120), Value::Int(3)]),
+    );
+    let step2 = f.step_cached(&args, &journal, &mut restored_cache1, &limits);
+    assert_eq!(step2.result.unwrap(), StepResult::Done(Value::Int(127)));
+
+    // Cold O(1) journal replay via f.step verifies both terminal descriptors and returns 127 without re-running streams
+    let cold = f.step(&args, &journal, &limits);
+    assert_eq!(cold.result.unwrap(), StepResult::Done(Value::Int(127)));
+
+    // If arguments (and thus captured `factor` in closures) diverge from the journal, replay returns CallError::Journal
+    let diverged_args = [Value::text("orders"), Value::Int(3), Value::Int(5)];
+    assert!(matches!(
+        f.step(&diverged_args, &journal, &limits).result,
+        Err(CallError::Journal { index: 0, .. })
+    ));
+
+    // 3. Verify remaining PipeVal stages (filter_map, flat_map, drop, take_while, chunks, chunks_timeout, zip, enumerate)
+    // and terminals (collect, first, count) + step_batch yielding BatchStepResult::Pipes
+    let f_batch = declare(
+        "batch_pipes",
+        r#"(fn ^(io _) [^int n]
+             (let [p1 (pipe/from_list '(1 2 3 4))
+                   p2 (pipe/filter_map p1 (fn [x] (if (> x 1) (some (* x 10)) nil)))
+                   p3 (pipe/flat_map p2 (fn [x] (pipe/once x)))
+                   p4 (pipe/take_while (pipe/drop p3 1) (fn [x] (< x 100)))
+                   p5 (pipe/chunks_timeout (pipe/chunks p4 2) 1 50)
+                   p6 (pipe/enumerate (pipe/zip p1 p4))
+                   pair (! (io/both (pipe/count p5) (pipe/count p6)))
+                   items (! (pipe/collect p4))
+                   first_opt (! (pipe/first p4))]
+               (+ (fold + 0 pair)
+                  (+ (fold + 0 items)
+                     (match first_opt nil 0 (some v) (+ v n))))))"#,
+    )
+    .expect("declare batch_pipes");
+
+    let mut b_journal = Journal::new();
+    let b0 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
+    let BatchStepResult::Pipes(pipes) = b0.result.expect("batch step 0") else {
+        panic!("expected BatchStepResult::Pipes");
+    };
+    assert_eq!(pipes.len(), 2);
+    assert_eq!(pipes[0].index, 0);
+    assert_eq!(pipes[1].index, 1);
+    let cmd_p0 = pipes[0].terminal.to_journal_command();
+    let cmd_p1 = pipes[1].terminal.to_journal_command();
+    assert_eq!(cmd_p0.name, "pipe/count");
+    assert_eq!(cmd_p1.name, "pipe/count");
+    b_journal.push(cmd_p0.name, cmd_p0.args, Value::Int(1));
+    b_journal.push(cmd_p1.name, cmd_p1.args, Value::Int(2));
+
+    let b1 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
+    let BatchStepResult::Pipes(pipes1) = b1.result.expect("batch step 1") else {
+        panic!("expected BatchStepResult::Pipes for collect");
+    };
+    assert_eq!(pipes1.len(), 1);
+    assert_eq!(pipes1[0].index, 2);
+    let cmd_p2 = pipes1[0].terminal.to_journal_command();
+    assert_eq!(cmd_p2.name, "pipe/collect");
+    b_journal.push(
+        cmd_p2.name,
+        cmd_p2.args,
+        Value::list(vec![Value::Int(30), Value::Int(40)]),
+    );
+
+    let b2 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
+    let BatchStepResult::Pipes(pipes2) = b2.result.expect("batch step 2") else {
+        panic!("expected BatchStepResult::Pipes for first");
+    };
+    assert_eq!(pipes2.len(), 1);
+    assert_eq!(pipes2[0].index, 3);
+    let cmd_p3 = pipes2[0].terminal.to_journal_command();
+    assert_eq!(cmd_p3.name, "pipe/first");
+    b_journal.push(cmd_p3.name, cmd_p3.args, Value::some(Value::Int(30)));
+
+    let b3 = f_batch.step_batch(&[Value::Int(5)], &b_journal, &limits);
+    assert_eq!(
+        b3.result.expect("batch done"),
+        BatchStepResult::Done(Value::Int(108))
+    );
+
+    // Also test IoCache snapshot when a `Value::Pipe` is live in a VM frame across a regular command await!
+    let f_live_pipe = declare_with(
+        &dialect,
+        "live_pipe_in_frame",
+        r#"(fn ^(io _) [^text topic]
+             (let [p (pipe/map (stream_ids topic) (fn [x] (+ x 1)))
+                   score (! (fetch_score 10))
+                   items (! (pipe/collect (pipe/take p score)))]
+               (fold + 0 items)))"#,
+    )
+    .unwrap();
+    let mut lp_journal = Journal::new();
+    let mut lp_cache = IoCache::new();
+    let lp0 = f_live_pipe.step_cached(&[Value::text("ev")], &lp_journal, &mut lp_cache, &limits);
+    assert!(matches!(
+        lp0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+    // Snapshot contains `p` (a `Value::Pipe` wrapping `PipeVal::Map(PipeVal::Source, Closure)`) in VM frame locals!
+    let lp_cache_text = lp_cache.to_text();
+    assert!(lp_cache_text.contains("(pipe [\"map\""));
+    let mut lp_cache =
+        IoCache::from_text(&lp_cache_text).expect("round-trip Value::Pipe in locals");
+    lp_journal.push("fetch_score", vec![Value::Int(10)], Value::Int(2));
+    let lp1 = f_live_pipe.step_cached(&[Value::text("ev")], &lp_journal, &mut lp_cache, &limits);
+    let StepResult::Pipe {
+        index: 1,
+        terminal: lp_term,
+    } = lp1
+        .result
+        .expect("expected StepResult::Pipe after resuming frame with Value::Pipe")
+    else {
+        panic!("expected StepResult::Pipe after resuming frame with Value::Pipe");
+    };
+    let lp_cmd = lp_term.to_journal_command();
+    lp_journal.push(
+        lp_cmd.name,
+        lp_cmd.args,
+        Value::list(vec![Value::Int(11), Value::Int(12)]),
+    );
+    let lp2 = f_live_pipe.step_cached(&[Value::text("ev")], &lp_journal, &mut lp_cache, &limits);
+    assert_eq!(lp2.result.unwrap(), StepResult::Done(Value::Int(23)));
 }
 
 fn arb_scalar() -> impl Strategy<Value = Value> {

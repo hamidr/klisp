@@ -15,6 +15,8 @@ use crate::signature::{BoundaryType, Signature};
 use crate::syntax::SourceLimits;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func, IoVal, Value};
+#[cfg(feature = "pipe")]
+use crate::value::{Pipe, PipeTerminal, PipeVal};
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
 #[cfg(feature = "io")]
@@ -85,6 +87,17 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
                 out.push(' ');
             }
             write_cmd_sig(&mut out, cmd);
+        }
+        out.push(']');
+    }
+    #[cfg(feature = "pipe")]
+    if !f.program.pipe_sources.is_empty() {
+        out.push_str(" :pipe_sources [");
+        for (i, src) in f.program.pipe_sources.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_cmd_sig(&mut out, src);
         }
         out.push(']');
     }
@@ -260,6 +273,12 @@ fn write_op(out: &mut String, op: &Op) {
             write_str(out, name);
             out.push(']');
         }
+        #[cfg(feature = "pipe")]
+        Op::LoadPipeSource(name) => {
+            out.push_str("[\"load_pipe_source\" ");
+            write_str(out, name);
+            out.push(']');
+        }
         Op::MakeClosure {
             chunk_id,
             capture_slots,
@@ -411,7 +430,13 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
                 }
                 write_rt_value(&mut out, a);
             }
-            out.push_str("] :conts [");
+            out.push(']');
+            #[cfg(feature = "pipe")]
+            if let Some(term) = &snap.pending_pipe {
+                out.push_str(" :pending_pipe ");
+                write_pipe_terminal(&mut out, term);
+            }
+            out.push_str(" :conts [");
             for (i, c) in snap.conts.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
@@ -631,6 +656,236 @@ fn write_func(out: &mut String, func: &Func) {
             write_str(out, name);
             out.push(']');
         }
+        #[cfg(feature = "pipe")]
+        Callable::PipeSource(name) => {
+            out.push_str("[\"pipe_source\" ");
+            write_str(out, name);
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
+    match pipe {
+        PipeVal::FromList(l) => {
+            out.push_str("[\"from_list\" [");
+            for (i, v) in l.as_slice().iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("]]");
+        }
+        PipeVal::Empty => out.push_str("[\"empty\"]"),
+        PipeVal::Once(v) => {
+            out.push_str("[\"once\" ");
+            write_rt_value(out, v);
+            out.push(']');
+        }
+        PipeVal::Iterate { init, step } => {
+            out.push_str("[\"iterate\" ");
+            write_rt_value(out, init);
+            out.push(' ');
+            write_func(out, step);
+            out.push(']');
+        }
+        PipeVal::Unfold { seed, step } => {
+            out.push_str("[\"unfold\" ");
+            write_rt_value(out, seed);
+            out.push(' ');
+            write_func(out, step);
+            out.push(']');
+        }
+        PipeVal::Source { name, args } => {
+            out.push_str("[\"source\" ");
+            write_str(out, name);
+            out.push_str(" [");
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, a);
+            }
+            out.push_str("]]");
+        }
+        PipeVal::Map(up, f) => {
+            out.push_str("[\"map\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        PipeVal::Filter(up, f) => {
+            out.push_str("[\"filter\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        PipeVal::FilterMap(up, f) => {
+            out.push_str("[\"filter_map\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        PipeVal::FlatMap(up, f) => {
+            out.push_str("[\"flat_map\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        PipeVal::Scan {
+            upstream,
+            init,
+            step,
+        } => {
+            out.push_str("[\"scan\" ");
+            write_pipe_val(out, upstream);
+            out.push(' ');
+            write_rt_value(out, init);
+            out.push(' ');
+            write_func(out, step);
+            out.push(']');
+        }
+        PipeVal::Take(up, n) => {
+            out.push_str("[\"take\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        PipeVal::Drop(up, n) => {
+            out.push_str("[\"drop\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        PipeVal::TakeWhile(up, f) => {
+            out.push_str("[\"take_while\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        PipeVal::Chunks(up, n) => {
+            out.push_str("[\"chunks\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        PipeVal::Merge(pipes) => {
+            out.push_str("[\"merge\" [");
+            for (i, p) in pipes.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_pipe_val(out, p);
+            }
+            out.push_str("]]");
+        }
+        PipeVal::Zip(a, b) => {
+            out.push_str("[\"zip\" ");
+            write_pipe_val(out, a);
+            out.push(' ');
+            write_pipe_val(out, b);
+            out.push(']');
+        }
+        PipeVal::Enumerate(up) => {
+            out.push_str("[\"enumerate\" ");
+            write_pipe_val(out, up);
+            out.push(']');
+        }
+        PipeVal::EvalMap(up, f) => {
+            out.push_str("[\"eval_map\" ");
+            write_pipe_val(out, up);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        PipeVal::ChunksTimeout {
+            upstream,
+            size,
+            timeout_ms,
+        } => {
+            out.push_str("[\"chunks_timeout\" ");
+            write_pipe_val(out, upstream);
+            out.push(' ');
+            out.push_str(&size.to_string());
+            out.push(' ');
+            out.push_str(&timeout_ms.to_string());
+            out.push(']');
+        }
+        PipeVal::Throttle { upstream, ms } => {
+            out.push_str("[\"throttle\" ");
+            write_pipe_val(out, upstream);
+            out.push(' ');
+            out.push_str(&ms.to_string());
+            out.push(']');
+        }
+        PipeVal::Debounce { upstream, ms } => {
+            out.push_str("[\"debounce\" ");
+            write_pipe_val(out, upstream);
+            out.push(' ');
+            out.push_str(&ms.to_string());
+            out.push(']');
+        }
+        PipeVal::Timeout { upstream, ms } => {
+            out.push_str("[\"timeout\" ");
+            write_pipe_val(out, upstream);
+            out.push(' ');
+            out.push_str(&ms.to_string());
+            out.push(']');
+        }
+        PipeVal::DelayBy { upstream, ms } => {
+            out.push_str("[\"delay_by\" ");
+            write_pipe_val(out, upstream);
+            out.push(' ');
+            out.push_str(&ms.to_string());
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_terminal(out: &mut String, term: &PipeTerminal) {
+    match term {
+        PipeTerminal::Fold { pipe, init, step } => {
+            out.push_str("[\"fold\" ");
+            write_pipe_val(out, pipe);
+            out.push(' ');
+            write_rt_value(out, init);
+            out.push(' ');
+            write_func(out, step);
+            out.push(']');
+        }
+        PipeTerminal::Collect(pipe) => {
+            out.push_str("[\"collect\" ");
+            write_pipe_val(out, pipe);
+            out.push(']');
+        }
+        PipeTerminal::First(pipe) => {
+            out.push_str("[\"first\" ");
+            write_pipe_val(out, pipe);
+            out.push(']');
+        }
+        PipeTerminal::Count(pipe) => {
+            out.push_str("[\"count\" ");
+            write_pipe_val(out, pipe);
+            out.push(']');
+        }
+        PipeTerminal::ForEach { pipe, action } => {
+            out.push_str("[\"for_each\" ");
+            write_pipe_val(out, pipe);
+            out.push(' ');
+            write_func(out, action);
+            out.push(']');
+        }
     }
 }
 
@@ -689,6 +944,12 @@ fn write_io_val(out: &mut String, io: &IoVal) {
                 write_io_val(out, item);
             }
             out.push_str("]]");
+        }
+        #[cfg(feature = "pipe")]
+        IoVal::Pipe(term) => {
+            out.push_str("[\"pipe\" ");
+            write_pipe_terminal(out, term);
+            out.push(']');
         }
     }
 }
@@ -749,6 +1010,12 @@ fn write_rt_value(out: &mut String, v: &Value) {
         Value::Io(io) => {
             out.push_str("(io ");
             write_io_val(out, &io.0);
+            out.push(')');
+        }
+        #[cfg(feature = "pipe")]
+        Value::Pipe(pipe) => {
+            out.push_str("(pipe ");
+            write_pipe_val(out, &pipe.0);
             out.push(')');
         }
     }
@@ -891,6 +1158,21 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         cmds
     };
 
+    #[cfg(feature = "pipe")]
+    let pipe_sources = {
+        let mut srcs = Vec::new();
+        if let Some(Node {
+            kind: NodeKind::Vector(src_nodes, _),
+            ..
+        }) = find_field(pairs, "pipe_sources")
+        {
+            for sn in src_nodes {
+                srcs.push(decode_cmd_sig(sn)?);
+            }
+        }
+        srcs
+    };
+
     let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
         .map_err(|_| ArtifactError::InvalidFormat("invalid :entry_chunk".to_string()))?;
     let Some(Node {
@@ -914,6 +1196,8 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         entry_chunk,
         #[cfg(feature = "io")]
         commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
     );
     let signature = Signature {
         params,
@@ -1171,6 +1455,14 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 ..
             }],
         ) => Ok(Op::LoadCommand(Arc::from(decode_esc(s)?))),
+        #[cfg(feature = "pipe")]
+        (
+            "load_pipe_source",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Op::LoadPipeSource(Arc::from(decode_esc(s)?))),
         (
             "closure",
             [_, cid, Node {
@@ -1362,6 +1654,10 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             Op::LoadCommand(_) => {
                 height += 1;
             }
+            #[cfg(feature = "pipe")]
+            Op::LoadPipeSource(_) => {
+                height += 1;
+            }
             Op::StoreLocal(_) | Op::JumpIfFalse(_) | Op::TryMatch { .. } => {
                 if height < 1 {
                     return Err(ArtifactError::InvalidFormat(
@@ -1499,6 +1795,11 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     for a in parg_nodes {
         pending_args.push(decode_rt_value(a)?);
     }
+    #[cfg(feature = "pipe")]
+    let pending_pipe = match find_field(spairs, "pending_pipe") {
+        Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => Some(decode_pipe_terminal(pnode)?),
+        _ => None,
+    };
     let Some(Node {
         kind: NodeKind::Vector(c_nodes, _),
         ..
@@ -1520,6 +1821,8 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
             conts,
             pending_name,
             pending_args,
+            #[cfg(feature = "pipe")]
+            pending_pipe,
         }),
     })
 }
@@ -1822,7 +2125,201 @@ fn decode_func(node: &Node) -> Result<Func, ArtifactError> {
                 ..
             }],
         ) => Ok(Func(Callable::Command(Arc::from(decode_esc(s)?)))),
+        #[cfg(feature = "pipe")]
+        (
+            "pipe_source",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Func(Callable::PipeSource(Arc::from(decode_esc(s)?)))),
         _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
+    let NodeKind::Int(n) = node.kind else {
+        return Err(ArtifactError::InvalidFormat("expected int".to_string()));
+    };
+    Ok(n)
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "pipe_val must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "pipe_val missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        (
+            "from_list",
+            [_, Node {
+                kind: NodeKind::Vector(inodes, _),
+                ..
+            }],
+        ) => {
+            let mut vals = Vec::with_capacity(inodes.len());
+            for n in inodes {
+                vals.push(decode_rt_value(n)?);
+            }
+            Ok(PipeVal::FromList(crate::value::ListVal::new(vals)))
+        }
+        ("empty", [_]) => Ok(PipeVal::Empty),
+        ("once", [_, v]) => Ok(PipeVal::Once(decode_rt_value(v)?)),
+        ("iterate", [_, init, step]) => Ok(PipeVal::Iterate {
+            init: decode_rt_value(init)?,
+            step: decode_func(step)?,
+        }),
+        ("unfold", [_, seed, step]) => Ok(PipeVal::Unfold {
+            seed: decode_rt_value(seed)?,
+            step: decode_func(step)?,
+        }),
+        (
+            "source",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }, Node {
+                kind: NodeKind::Vector(anodes, _),
+                ..
+            }],
+        ) => {
+            let mut args = Vec::with_capacity(anodes.len());
+            for a in anodes {
+                args.push(decode_rt_value(a)?);
+            }
+            Ok(PipeVal::Source {
+                name: Arc::from(decode_esc(s)?),
+                args,
+            })
+        }
+        ("map", [_, up, f]) => Ok(PipeVal::Map(
+            Arc::new(decode_pipe_val(up)?),
+            decode_func(f)?,
+        )),
+        ("filter", [_, up, f]) => Ok(PipeVal::Filter(
+            Arc::new(decode_pipe_val(up)?),
+            decode_func(f)?,
+        )),
+        ("filter_map", [_, up, f]) => Ok(PipeVal::FilterMap(
+            Arc::new(decode_pipe_val(up)?),
+            decode_func(f)?,
+        )),
+        ("flat_map", [_, up, f]) => Ok(PipeVal::FlatMap(
+            Arc::new(decode_pipe_val(up)?),
+            decode_func(f)?,
+        )),
+        ("scan", [_, upstream, init, step]) => Ok(PipeVal::Scan {
+            upstream: Arc::new(decode_pipe_val(upstream)?),
+            init: decode_rt_value(init)?,
+            step: decode_func(step)?,
+        }),
+        ("take", [_, up, n]) => Ok(PipeVal::Take(
+            Arc::new(decode_pipe_val(up)?),
+            decode_i64(n)?,
+        )),
+        ("drop", [_, up, n]) => Ok(PipeVal::Drop(
+            Arc::new(decode_pipe_val(up)?),
+            decode_i64(n)?,
+        )),
+        ("take_while", [_, up, f]) => Ok(PipeVal::TakeWhile(
+            Arc::new(decode_pipe_val(up)?),
+            decode_func(f)?,
+        )),
+        ("chunks", [_, up, n]) => Ok(PipeVal::Chunks(
+            Arc::new(decode_pipe_val(up)?),
+            decode_i64(n)?,
+        )),
+        (
+            "merge",
+            [_, Node {
+                kind: NodeKind::Vector(pnodes, _),
+                ..
+            }],
+        ) => {
+            let mut pipes = Vec::with_capacity(pnodes.len());
+            for pn in pnodes {
+                pipes.push(Arc::new(decode_pipe_val(pn)?));
+            }
+            Ok(PipeVal::Merge(pipes))
+        }
+        ("zip", [_, a, b]) => Ok(PipeVal::Zip(
+            Arc::new(decode_pipe_val(a)?),
+            Arc::new(decode_pipe_val(b)?),
+        )),
+        ("enumerate", [_, up]) => Ok(PipeVal::Enumerate(Arc::new(decode_pipe_val(up)?))),
+        ("eval_map", [_, up, f]) => Ok(PipeVal::EvalMap(
+            Arc::new(decode_pipe_val(up)?),
+            decode_func(f)?,
+        )),
+        ("chunks_timeout", [_, upstream, size, timeout_ms]) => Ok(PipeVal::ChunksTimeout {
+            upstream: Arc::new(decode_pipe_val(upstream)?),
+            size: decode_i64(size)?,
+            timeout_ms: decode_i64(timeout_ms)?,
+        }),
+        ("throttle", [_, upstream, ms]) => Ok(PipeVal::Throttle {
+            upstream: Arc::new(decode_pipe_val(upstream)?),
+            ms: decode_i64(ms)?,
+        }),
+        ("debounce", [_, upstream, ms]) => Ok(PipeVal::Debounce {
+            upstream: Arc::new(decode_pipe_val(upstream)?),
+            ms: decode_i64(ms)?,
+        }),
+        ("timeout", [_, upstream, ms]) => Ok(PipeVal::Timeout {
+            upstream: Arc::new(decode_pipe_val(upstream)?),
+            ms: decode_i64(ms)?,
+        }),
+        ("delay_by", [_, upstream, ms]) => Ok(PipeVal::DelayBy {
+            upstream: Arc::new(decode_pipe_val(upstream)?),
+            ms: decode_i64(ms)?,
+        }),
+        _ => Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string())),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_terminal(node: &Node) -> Result<PipeTerminal, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "pipe_terminal must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "pipe_terminal missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        ("fold", [_, pipe, init, step]) => Ok(PipeTerminal::Fold {
+            pipe: Arc::new(decode_pipe_val(pipe)?),
+            init: decode_rt_value(init)?,
+            step: decode_func(step)?,
+        }),
+        ("collect", [_, pipe]) => Ok(PipeTerminal::Collect(Arc::new(decode_pipe_val(pipe)?))),
+        ("first", [_, pipe]) => Ok(PipeTerminal::First(Arc::new(decode_pipe_val(pipe)?))),
+        ("count", [_, pipe]) => Ok(PipeTerminal::Count(Arc::new(decode_pipe_val(pipe)?))),
+        ("for_each", [_, pipe, action]) => Ok(PipeTerminal::ForEach {
+            pipe: Arc::new(decode_pipe_val(pipe)?),
+            action: decode_func(action)?,
+        }),
+        _ => Err(ArtifactError::InvalidFormat(
+            "invalid pipe_terminal".to_string(),
+        )),
     }
 }
 
@@ -1892,6 +2389,8 @@ fn decode_io_val(node: &Node) -> Result<IoVal, ArtifactError> {
             }
             Ok(IoVal::All(out))
         }
+        #[cfg(feature = "pipe")]
+        ("pipe", [_, term]) => Ok(IoVal::Pipe(decode_pipe_terminal(term)?)),
         _ => Err(ArtifactError::InvalidFormat("invalid io_val".to_string())),
     }
 }
@@ -1922,6 +2421,10 @@ fn decode_rt_value(node: &Node) -> Result<Value, ArtifactError> {
             #[cfg(feature = "io")]
             [head, inner] if matches!(head.kind, NodeKind::Symbol("io")) => {
                 Ok(Value::Io(crate::value::Io(Arc::new(decode_io_val(inner)?))))
+            }
+            #[cfg(feature = "pipe")]
+            [head, inner] if matches!(head.kind, NodeKind::Symbol("pipe")) => {
+                Ok(Value::Pipe(Pipe(Arc::new(decode_pipe_val(inner)?))))
             }
             [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
                 let items = decode_tuple_items(items)

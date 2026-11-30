@@ -33,6 +33,8 @@ fn run_chain(n: i64) -> u64 {
                 let next = command.args[0].clone();
                 journal.push(command.name, command.args, next);
             }
+            #[cfg(feature = "pipe")]
+            StepResult::Pipe { .. } => unreachable!(),
         }
     }
 }

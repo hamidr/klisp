@@ -23,6 +23,8 @@ fn program(name: &str, lambda: Arc<Lambda>) -> (String, Arc<Lambda>, Program) {
         &lambda,
         #[cfg(feature = "io")]
         Vec::new(),
+        #[cfg(feature = "pipe")]
+        Vec::new(),
     );
     (name.to_string(), lambda, prog)
 }

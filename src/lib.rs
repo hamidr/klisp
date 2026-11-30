@@ -48,6 +48,8 @@ pub use budget::{
     Budget, BudgetExceeded, Limits, Unlimited, CANCEL_POLL_STEPS, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
 };
 pub use diag::Diagnostic;
+#[cfg(feature = "pipe")]
+pub use io::IndexedPipe;
 #[cfg(feature = "io")]
 pub use io::{
     BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandType,
@@ -64,6 +66,8 @@ pub use module::read_confined_file;
 pub use module::{declare_module, Module};
 pub use signature::{BoundaryType, Signature};
 pub use syntax::{SourceLimits, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES};
+#[cfg(feature = "pipe")]
+pub use value::{Func, Pipe, PipeTerminal, PipeVal};
 pub use value::{Key, ListVal, Value};
 
 /// Opt-in standard prelude defining `pred`, `action`, and `io/do`.
@@ -272,6 +276,8 @@ pub(crate) fn compile_core_with(
         &lambda,
         #[cfg(feature = "io")]
         dialect.commands.clone(),
+        #[cfg(feature = "pipe")]
+        dialect.pipe_sources.clone(),
     );
     Ok(Core {
         program,
@@ -521,6 +527,11 @@ impl CompiledFn {
                     reason: "IO function must be run with step".to_string(),
                     pos: Pos::default(),
                 }),
+                #[cfg(feature = "pipe")]
+                Ok(StepResult::Pipe { .. }) => Err(CallError::Body {
+                    reason: "IO function must be run with step".to_string(),
+                    pos: Pos::default(),
+                }),
                 Err(e) => Err(e),
             };
             CallOutcome {
@@ -549,5 +560,34 @@ impl CompiledFn {
             };
             CallOutcome { result, fuel_used }
         }
+    }
+
+    /// Invokes a captured pure [`Func`] with `args` under per-element `limits`.
+    #[cfg(feature = "pipe")]
+    pub fn apply_func(&self, func: &Func, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
+        let mut m = eval::Machine::with_used(&self.program, limits, 0);
+        let res = m.apply(&Value::Func(func.clone()), args.to_vec(), Pos::default());
+        let fuel_used = m.used;
+        m.release_all();
+        let result = match res {
+            Ok(v) => Ok(v),
+            Err(eval::Stop::Fuel) => Err(CallError::Fuel),
+            Err(eval::Stop::Cancelled) => Err(CallError::Cancelled),
+            Err(eval::Stop::Memory) => Err(CallError::Memory),
+            Err(eval::Stop::Body(reason, pos)) => Err(CallError::Body { reason, pos }),
+        };
+        CallOutcome { result, fuel_used }
+    }
+
+    /// Steps a captured `^(io _)` [`Func`] with `args` against `journal` under `limits`.
+    #[cfg(feature = "pipe")]
+    pub fn step_func(
+        &self,
+        func: &Func,
+        args: &[Value],
+        journal: &Journal,
+        limits: &ChainLimits<'_>,
+    ) -> StepOutcome {
+        io::drive_step_func(&self.program, func, args.to_vec(), journal, limits)
     }
 }

@@ -52,10 +52,17 @@ impl ListVal {
     }
 }
 
-#[derive(Clone)]
+impl PartialEq for ListVal {
+    fn eq(&self, other: &ListVal) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+/// First-class callable function or closure value.
+#[derive(Clone, PartialEq)]
 pub struct Func(pub(crate) Callable);
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Callable {
     Closure {
         chunk_id: u32,
@@ -64,6 +71,8 @@ pub(crate) enum Callable {
     Builtin(Builtin),
     #[cfg(feature = "io")]
     Command(Arc<str>),
+    #[cfg(feature = "pipe")]
+    PipeSource(Arc<str>),
 }
 
 impl fmt::Debug for Func {
@@ -73,8 +82,99 @@ impl fmt::Debug for Func {
             Callable::Builtin(b) => write!(f, "#<builtin {}>", b.name()),
             #[cfg(feature = "io")]
             Callable::Command(name) => write!(f, "#<command {name}>"),
+            #[cfg(feature = "pipe")]
+            Callable::PipeSource(name) => write!(f, "#<pipe-source {name}>"),
         }
     }
+}
+
+/// A pure, inert stream pipeline blueprint value (`(pipe T)`).
+#[cfg(feature = "pipe")]
+#[derive(Clone, PartialEq)]
+pub struct Pipe(pub Arc<PipeVal>);
+
+#[cfg(feature = "pipe")]
+impl fmt::Debug for Pipe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("#<pipe>")
+    }
+}
+
+/// Algebraic AST of lazy stream source and operator stages in a [`Pipe`].
+#[cfg(feature = "pipe")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum PipeVal {
+    FromList(ListVal),
+    Empty,
+    Once(Value),
+    Iterate {
+        init: Value,
+        step: Func,
+    },
+    Unfold {
+        seed: Value,
+        step: Func,
+    },
+    Source {
+        name: Arc<str>,
+        args: Vec<Value>,
+    },
+    Map(Arc<PipeVal>, Func),
+    Filter(Arc<PipeVal>, Func),
+    FilterMap(Arc<PipeVal>, Func),
+    FlatMap(Arc<PipeVal>, Func),
+    Scan {
+        upstream: Arc<PipeVal>,
+        init: Value,
+        step: Func,
+    },
+    Take(Arc<PipeVal>, i64),
+    Drop(Arc<PipeVal>, i64),
+    TakeWhile(Arc<PipeVal>, Func),
+    Chunks(Arc<PipeVal>, i64),
+    Merge(Vec<Arc<PipeVal>>),
+    Zip(Arc<PipeVal>, Arc<PipeVal>),
+    Enumerate(Arc<PipeVal>),
+    EvalMap(Arc<PipeVal>, Func),
+    ChunksTimeout {
+        upstream: Arc<PipeVal>,
+        size: i64,
+        timeout_ms: i64,
+    },
+    Throttle {
+        upstream: Arc<PipeVal>,
+        ms: i64,
+    },
+    Debounce {
+        upstream: Arc<PipeVal>,
+        ms: i64,
+    },
+    Timeout {
+        upstream: Arc<PipeVal>,
+        ms: i64,
+    },
+    DelayBy {
+        upstream: Arc<PipeVal>,
+        ms: i64,
+    },
+}
+
+/// Stream terminal operation returning `(io R)` and yielded via [`crate::StepResult::Pipe`].
+#[cfg(feature = "pipe")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum PipeTerminal {
+    Fold {
+        pipe: Arc<PipeVal>,
+        init: Value,
+        step: Func,
+    },
+    Collect(Arc<PipeVal>),
+    First(Arc<PipeVal>),
+    Count(Arc<PipeVal>),
+    ForEach {
+        pipe: Arc<PipeVal>,
+        action: Func,
+    },
 }
 
 #[cfg(feature = "io")]
@@ -93,11 +193,16 @@ impl fmt::Debug for Io {
 pub(crate) enum IoVal {
     Done(Value),
     Fail(Arc<str>),
-    Command { name: Arc<str>, args: Vec<Value> },
+    Command {
+        name: Arc<str>,
+        args: Vec<Value>,
+    },
     Then(Arc<IoVal>, Func),
     Map(Arc<IoVal>, Func),
     Catch(Arc<IoVal>, Func),
     All(Vec<Arc<IoVal>>),
+    #[cfg(feature = "pipe")]
+    Pipe(PipeTerminal),
 }
 
 /// A runtime value passed into, computed by, or returned from a klisp function.
@@ -116,6 +221,8 @@ pub enum Value {
     Func(Func),
     #[cfg(feature = "io")]
     Io(Io),
+    #[cfg(feature = "pipe")]
+    Pipe(Pipe),
 }
 
 impl Value {
@@ -154,6 +261,8 @@ impl Value {
             Value::Func(_) => "function",
             #[cfg(feature = "io")]
             Value::Io(_) => "io",
+            #[cfg(feature = "pipe")]
+            Value::Pipe(_) => "pipe",
         }
     }
 
@@ -189,8 +298,68 @@ impl Value {
             Value::Option(Some(v)) => word + v.heap_bytes(),
             #[cfg(feature = "io")]
             Value::Io(io) => io_heap_bytes(&io.0, word),
+            #[cfg(feature = "pipe")]
+            Value::Pipe(pipe) => pipe_heap_bytes(&pipe.0, word),
             _ => 0,
         }
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn pipe_heap_bytes(pipe: &PipeVal, word: usize) -> usize {
+    match pipe {
+        PipeVal::FromList(l) => {
+            word + l
+                .as_slice()
+                .iter()
+                .map(|v| word + v.heap_bytes())
+                .sum::<usize>()
+        }
+        PipeVal::Empty => word,
+        PipeVal::Once(v) => word + v.heap_bytes(),
+        PipeVal::Iterate { init, .. } => word * 2 + init.heap_bytes(),
+        PipeVal::Unfold { seed, .. } => word * 2 + seed.heap_bytes(),
+        PipeVal::Source { name, args } => {
+            word + name.len() + args.iter().map(|v| word + v.heap_bytes()).sum::<usize>()
+        }
+        PipeVal::Map(up, _)
+        | PipeVal::Filter(up, _)
+        | PipeVal::FilterMap(up, _)
+        | PipeVal::FlatMap(up, _)
+        | PipeVal::TakeWhile(up, _)
+        | PipeVal::EvalMap(up, _) => word * 2 + pipe_heap_bytes(up, word),
+        PipeVal::Scan { upstream, init, .. } => {
+            word * 3 + init.heap_bytes() + pipe_heap_bytes(upstream, word)
+        }
+        PipeVal::Take(up, _)
+        | PipeVal::Drop(up, _)
+        | PipeVal::Chunks(up, _)
+        | PipeVal::Enumerate(up)
+        | PipeVal::Throttle { upstream: up, .. }
+        | PipeVal::Debounce { upstream: up, .. }
+        | PipeVal::Timeout { upstream: up, .. }
+        | PipeVal::DelayBy { upstream: up, .. } => word * 2 + pipe_heap_bytes(up, word),
+        PipeVal::ChunksTimeout { upstream, .. } => word * 3 + pipe_heap_bytes(upstream, word),
+        PipeVal::Merge(items) => {
+            word + items
+                .iter()
+                .map(|p| word + pipe_heap_bytes(p, word))
+                .sum::<usize>()
+        }
+        PipeVal::Zip(a, b) => word * 2 + pipe_heap_bytes(a, word) + pipe_heap_bytes(b, word),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn pipe_terminal_heap_bytes(term: &PipeTerminal, word: usize) -> usize {
+    match term {
+        PipeTerminal::Fold { pipe, init, .. } => {
+            word * 3 + init.heap_bytes() + pipe_heap_bytes(pipe, word)
+        }
+        PipeTerminal::Collect(p) | PipeTerminal::First(p) | PipeTerminal::Count(p) => {
+            word + pipe_heap_bytes(p, word)
+        }
+        PipeTerminal::ForEach { pipe, .. } => word * 2 + pipe_heap_bytes(pipe, word),
     }
 }
 
@@ -211,6 +380,8 @@ fn io_heap_bytes(io: &IoVal, word: usize) -> usize {
                 .map(|item| word + io_heap_bytes(item, word))
                 .sum::<usize>()
         }
+        #[cfg(feature = "pipe")]
+        IoVal::Pipe(term) => pipe_terminal_heap_bytes(term, word),
     }
 }
 
@@ -335,6 +506,8 @@ impl fmt::Display for Value {
             Value::Func(func) => write!(f, "{func:?}"),
             #[cfg(feature = "io")]
             Value::Io(_) => f.write_str("#<io>"),
+            #[cfg(feature = "pipe")]
+            Value::Pipe(_) => f.write_str("#<pipe>"),
         }
     }
 }

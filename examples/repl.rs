@@ -377,6 +377,24 @@ impl Repl {
                     command,
                 });
             }
+            #[cfg(feature = "pipe")]
+            Ok(StepResult::Pipe { index, terminal }) => {
+                let command = terminal.to_journal_command();
+                println!(
+                    "{}   (fuel {total_fuel} of {}; use :reply VALUE)",
+                    format_command(index, &command),
+                    self.fuel
+                );
+                self.last_journal = journal.clone();
+                self.pending_chain = Some(PendingChain {
+                    fn_name,
+                    args,
+                    journal,
+                    cache,
+                    fuel_spent: total_fuel,
+                    command,
+                });
+            }
             Err(e) => {
                 println!(
                     "{}   (fuel {total_fuel} of {})",
@@ -493,6 +511,13 @@ impl Repl {
                         Ok(BatchStepResult::Commands(cmds)) => {
                             for ic in cmds {
                                 println!("{}", format_command(ic.index, &ic.command));
+                            }
+                        }
+                        #[cfg(feature = "pipe")]
+                        Ok(BatchStepResult::Pipes(pipes)) => {
+                            for ip in pipes {
+                                let cmd = ip.terminal.to_journal_command();
+                                println!("{}", format_command(ip.index, &cmd));
                             }
                         }
                         Err(e) => println!("{}", show_error(&e, name, source)),

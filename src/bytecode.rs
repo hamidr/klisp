@@ -34,6 +34,8 @@ pub(crate) enum Op {
     LoadBuiltin(Builtin),
     #[cfg(feature = "io")]
     LoadCommand(Arc<str>),
+    #[cfg(feature = "pipe")]
+    LoadPipeSource(Arc<str>),
     MakeClosure {
         chunk_id: u32,
         capture_slots: Vec<u16>,
@@ -67,6 +69,7 @@ pub(crate) struct Chunk {
 pub(crate) fn compile_functions(
     defs: &[(Arc<str>, Arc<Lambda>)],
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
     let mut globals = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
@@ -79,6 +82,13 @@ pub(crate) fn compile_functions(
         .collect();
     #[cfg(not(feature = "io"))]
     let cmd_names: BTreeSet<Arc<str>> = BTreeSet::new();
+    #[cfg(feature = "pipe")]
+    let pipe_src_names: BTreeSet<Arc<str>> = pipe_sources
+        .iter()
+        .map(|c| Arc::from(c.name.as_str()))
+        .collect();
+    #[cfg(not(feature = "pipe"))]
+    let pipe_src_names: BTreeSet<Arc<str>> = BTreeSet::new();
 
     let mut chunks = vec![
         Chunk {
@@ -91,7 +101,14 @@ pub(crate) fn compile_functions(
     ];
 
     for (idx, (_, lambda)) in defs.iter().enumerate() {
-        let chunk = compile_lambda(lambda, &[], &globals, &cmd_names, &mut chunks);
+        let chunk = compile_lambda(
+            lambda,
+            &[],
+            &globals,
+            &cmd_names,
+            &pipe_src_names,
+            &mut chunks,
+        );
         chunks[idx] = chunk;
     }
     chunks
@@ -101,6 +118,8 @@ struct Compiler<'a> {
     globals: &'a BTreeMap<Arc<str>, u32>,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
     cmd_names: &'a BTreeSet<Arc<str>>,
+    #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
+    pipe_src_names: &'a BTreeSet<Arc<str>>,
     chunks: &'a mut Vec<Chunk>,
     locals: Vec<(Arc<str>, u16)>,
     next_slot: u16,
@@ -114,11 +133,13 @@ fn compile_lambda(
     captures: &[Arc<str>],
     globals: &BTreeMap<Arc<str>, u32>,
     #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
+    #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<Arc<str>>,
     chunks: &mut Vec<Chunk>,
 ) -> Chunk {
     let mut c = Compiler {
         globals,
         cmd_names,
+        pipe_src_names,
         chunks,
         locals: Vec::new(),
         next_slot: 0,
@@ -222,6 +243,11 @@ impl Compiler<'_> {
                     #[cfg(feature = "io")]
                     if self.cmd_names.contains(name) {
                         self.emit(Op::LoadCommand(Arc::clone(name)), pos);
+                        return;
+                    }
+                    #[cfg(feature = "pipe")]
+                    if self.pipe_src_names.contains(name) {
+                        self.emit(Op::LoadPipeSource(Arc::clone(name)), pos);
                         return;
                     }
                     self.emit(Op::LoadNil, pos);
@@ -361,6 +387,7 @@ impl Compiler<'_> {
                     &capture_names,
                     self.globals,
                     self.cmd_names,
+                    self.pipe_src_names,
                     self.chunks,
                 );
                 let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);

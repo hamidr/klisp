@@ -25,6 +25,8 @@ pub(crate) struct Program {
     pub(crate) name: Arc<str>,
     #[cfg(feature = "io")]
     pub(crate) commands: Vec<crate::io::CommandSig>,
+    #[cfg(feature = "pipe")]
+    pub(crate) pipe_sources: Vec<crate::io::CommandSig>,
     pub(crate) chunks: Arc<Vec<Chunk>>,
     #[cfg(feature = "io")]
     pub(crate) chunks_digest: i64,
@@ -36,12 +38,15 @@ impl Program {
         name: Arc<str>,
         lambda: &Lambda,
         #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
+        #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
     ) -> Self {
         let defs = [(Arc::clone(&name), Arc::new(lambda.clone()))];
         let chunks = compile_functions(
             &defs,
             #[cfg(feature = "io")]
             &commands,
+            #[cfg(feature = "pipe")]
+            &pipe_sources,
         );
         #[cfg(feature = "io")]
         let chunks_digest = crate::artifact::chunks_digest(&chunks);
@@ -49,6 +54,8 @@ impl Program {
             name,
             #[cfg(feature = "io")]
             commands,
+            #[cfg(feature = "pipe")]
+            pipe_sources,
             chunks: Arc::new(chunks),
             #[cfg(feature = "io")]
             chunks_digest,
@@ -61,6 +68,7 @@ impl Program {
         chunks: Arc<Vec<Chunk>>,
         entry_chunk: u32,
         #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
+        #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
     ) -> Self {
         #[cfg(feature = "io")]
         let chunks_digest = crate::artifact::chunks_digest(&chunks);
@@ -68,6 +76,8 @@ impl Program {
             name,
             #[cfg(feature = "io")]
             commands,
+            #[cfg(feature = "pipe")]
+            pipe_sources,
             chunks,
             #[cfg(feature = "io")]
             chunks_digest,
@@ -213,6 +223,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                     args,
                 })))))
             }
+            #[cfg(feature = "pipe")]
+            Value::Func(Func(Callable::PipeSource(name))) => {
+                self.alloc_values(args.len() + 1)?;
+                Ok(VmStep::Done(Value::Pipe(crate::value::Pipe(Arc::new(
+                    crate::value::PipeVal::Source {
+                        name: name.clone(),
+                        args,
+                    },
+                )))))
+            }
             Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
                 if self.depth >= self.limits.max_depth {
                     return body_error("recursion too deep", pos);
@@ -285,6 +305,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                 self.alloc_values(args.len() + 1)?;
                 Ok(Value::Io(crate::value::Io(Arc::new(
                     crate::value::IoVal::Command {
+                        name: name.clone(),
+                        args,
+                    },
+                ))))
+            }
+            #[cfg(feature = "pipe")]
+            Value::Func(Func(Callable::PipeSource(name))) => {
+                self.alloc_values(args.len() + 1)?;
+                Ok(Value::Pipe(crate::value::Pipe(Arc::new(
+                    crate::value::PipeVal::Source {
                         name: name.clone(),
                         args,
                     },
@@ -498,6 +528,24 @@ impl<'p, 'l> Machine<'p, 'l> {
             Value::Func(Func(Callable::Command(name))) => {
                 self.alloc_values(args.len() + 1)?;
                 let res = Value::Io(Io(Arc::new(IoVal::Command { name, args })));
+                if is_tail {
+                    if let Some(popped) = frames.pop() {
+                        self.release_frame(&popped);
+                    }
+                    self.depth = base_depth + frames.len();
+                    if frames.is_empty() {
+                        return Ok(Some(res));
+                    }
+                }
+                stack.push(res);
+                Ok(None)
+            }
+            #[cfg(feature = "pipe")]
+            Value::Func(Func(Callable::PipeSource(name))) => {
+                self.alloc_values(args.len() + 1)?;
+                let res = Value::Pipe(crate::value::Pipe(Arc::new(
+                    crate::value::PipeVal::Source { name, args },
+                )));
                 if is_tail {
                     if let Some(popped) = frames.pop() {
                         self.release_frame(&popped);
@@ -851,6 +899,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                     #[cfg(feature = "io")]
                     Op::LoadCommand(name) => {
                         stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
+                    }
+                    #[cfg(feature = "pipe")]
+                    Op::LoadPipeSource(name) => {
+                        stack.push(Value::Func(Func(Callable::PipeSource(Arc::clone(name)))));
                     }
                     Op::MakeClosure {
                         chunk_id: cid,

@@ -437,6 +437,8 @@ fn compile_collected(
         &lowered_defs,
         #[cfg(feature = "io")]
         &dialect.commands,
+        #[cfg(feature = "pipe")]
+        &dialect.pipe_sources,
     ));
     #[cfg(feature = "io")]
     let shared_digest = crate::artifact::chunks_digest(&shared_chunks);
@@ -449,6 +451,8 @@ fn compile_collected(
                 name: Arc::clone(&def_name),
                 #[cfg(feature = "io")]
                 commands: dialect.commands.clone(),
+                #[cfg(feature = "pipe")]
+                pipe_sources: dialect.pipe_sources.clone(),
                 chunks: Arc::clone(&shared_chunks),
                 #[cfg(feature = "io")]
                 chunks_digest: shared_digest,

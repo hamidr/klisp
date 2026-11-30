@@ -19,7 +19,7 @@ Or enable optional language features as needed:
 
 ```toml
 [dependencies]
-klisp = { version = "0.1", features = ["io", "macros", "modules", "fs-loader"] }
+klisp = { version = "0.1", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
 ```
 
 ## Quick start
@@ -220,8 +220,8 @@ klisp uses Clojure's EDN reader syntax (`()`, `[]`, `{}`, `#{}`, `:keywords`,
   (`(io T)` / `(io T?)` with the `io` feature).
 - **Internal types**: `char`, homogeneous lists `'(...)`, fixed-arity
   heterogeneous tuples `[e1 e2 ...]` (`(tuple T1 T2 ...)`, arity $\ge 2$), maps
-  `{k v}` (keys: `int`, `bool`, `char`, `text`), sets `#{k ...}`, and
-  first-class functions.
+  `{k v}` (keys: `int`, `bool`, `char`, `text`), sets `#{k ...}`, first-class
+  functions, and lazy stream blueprints `(pipe T)` (`pipe` feature).
 - **Core forms**: `(fn [params] body)` (with optional `^int`, `^float`, `^text`,
   `^bool` parameter/return hints or `^(io _)` return hint),
   `(let [x e [a b] pair ...] body)`, `(if test then else)`,
@@ -242,6 +242,17 @@ klisp uses Clojure's EDN reader syntax (`()`, `[]`, `{}`, `#{}`, `:keywords`,
     non-`io` body returns on `^(io _)` functions are automatically lifted to
     `(io T)`), `io/done`, `io/then`, `io/map`, `io/all`, `io/both`, `io/fail`,
     `io/catch`.
+  - Lazy stream pipelines (`pipe` feature): pure stream sources (`pipe/from_list`,
+    `pipe/empty`, `pipe/once`, `pipe/iterate`, `pipe/unfold`) and host stream
+    sources registered via `Dialect::pipe_source`; pure operators (`pipe/map`,
+    `pipe/filter`, `pipe/filter_map`, `pipe/flat_map`, `pipe/scan`, `pipe/take`,
+    `pipe/drop`, `pipe/take_while`, `pipe/chunks`, `pipe/merge`, `pipe/zip`,
+    `pipe/enumerate`), effectful `pipe/eval_map`, and time-based operators
+    (`pipe/chunks_timeout`, `pipe/throttle`, `pipe/debounce`, `pipe/timeout`,
+    `pipe/delay_by`); and `(io R)` terminals (`pipe/fold`, `pipe/collect`,
+    `pipe/first`, `pipe/count`, `pipe/for_each`) yielding `StepResult::Pipe`
+    (with `PipeTerminal::to_journal_command`, `CompiledFn::apply_func`, and
+    `CompiledFn::step_func` for external stream drivers).
 - **Intentional departures from Clojure**:
   - Static type inference with homogeneous lists, maps, and sets (`'(...)`,
     `{...}`, `#{...}`), fixed-arity heterogeneous tuples `[e1 e2 ...]`, and no
@@ -287,6 +298,11 @@ Optional language capabilities are selected through Cargo features:
   `step` / `step_cached` / `step_batch`, serializable `IoCache` continuation
   snapshots, `ChainLimits`, and versioned text `Journal` (including
   `Journal::push_error`).
+- `pipe` (implies `io`): pure `(pipe T)` stream blueprints (`Pipe`, `PipeVal`,
+  `PipeTerminal`), host stream sources via `Dialect::pipe_source`, `pipe/*`
+  sources, operators, and `(io R)` terminals, `StepResult::Pipe`,
+  `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded
+  closure invocation via `CompiledFn::apply_func` and `CompiledFn::step_func`.
 - `macros`: hygienic pattern macros (`defsyntax`, `?x`, `...`), host preludes
   via `Dialect::prelude`, opt-in `STANDARD_PRELUDE` (`pred`, `action`, `io/do`)
   via `Dialect::with_standard_prelude`, configurable `ExpansionLimits`, and
