@@ -2030,31 +2030,58 @@ fn from_list_123() -> crate::PipeVal {
 }
 
 #[cfg(feature = "pipe")]
+fn linear_plan_of_300_stages() -> String {
+    (0..300)
+        .map(|n| match n {
+            75 | 150 | 225 => 'k',
+            200 => 'd',
+            n if n % 3 == 0 => 'f',
+            _ => 'm',
+        })
+        .collect()
+}
+
+#[cfg(feature = "pipe")]
 #[test]
-fn given_a_300_stage_pipe_when_snapshotted_cut_to_the_depth_cap_as_one_linear_run_then_it_resumes_from_the_cache(
+fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
     use crate::PipeStage;
-    // TODO: ADR-011 T6 and G4 restore a true 300-stage in-VM case once MAX_PIPE_DEPTH counts post-fusion; until then decoding refuses a linear run past the cap.
-    let stages = crate::MAX_PIPE_DEPTH as i64 - 1;
-    let pipe = (0..stages).fold(from_list_123(), |p, n| {
-        p.append(match n % 5 {
-            0 => PipeStage::Take(n),
-            1 => PipeStage::Map(reverse_func()),
-            2 => PipeStage::Enumerate,
-            3 => PipeStage::ChunksTimeout {
-                size: n,
-                timeout_ms: 2,
-            },
-            _ => PipeStage::Scan {
-                init: Value::Int(n),
-                step: reverse_func(),
-            },
-        })
-    });
-    let (f, cache, terminal) = suspended_counting(pipe);
-    let (from_cache, _) =
-        resumed_from_saved_journal_and_cache(&f, &COUNT_ARGS, &cache, &terminal, Value::Int(7));
-    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(7))));
+    let f = declare_with(
+        &Dialect::new(),
+        "linear",
+        r"(fn ^(io _) [s] (! (pipe/count (fold (fn [c q] (if (= c \k) (pipe/take q 100) (if (= c \d) (pipe/drop q 0) (if (= c \f) (pipe/filter q (fn [x] (> x -1))) (pipe/map q (fn [x] (+ x 1))))))) (pipe/from_list '(0 1)) (chars s)))))",
+    )
+    .expect("declares");
+    let args = [Value::text(&linear_plan_of_300_stages())];
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        &args,
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let Ok(StepResult::Pipe { terminal, .. }) = step.result else {
+        panic!("expected a pipe terminal, got {:?}", step.result);
+    };
+    let crate::PipeTerminal::Count(pipe) = &terminal else {
+        panic!("expected pipe/count");
+    };
+    assert!(matches!(pipe.head(), crate::PipeHead::FromList(_)));
+    assert_eq!(pipe.stage_count(), 300);
+    let splitters = pipe
+        .stages()
+        .filter(|s| matches!(s, PipeStage::Take(100) | PipeStage::Drop(0)))
+        .count();
+    assert_eq!(splitters, 4);
+    assert!(
+        pipe.depth() < 16,
+        "depth {} is not well under the cap",
+        pipe.depth()
+    );
+    let (from_cache, from_journal) =
+        resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(2));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(2))));
+    assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(2))));
 }
 
 #[cfg(feature = "pipe")]
