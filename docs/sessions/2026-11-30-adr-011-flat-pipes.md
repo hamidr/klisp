@@ -44,6 +44,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS; consistent with try_map (chunk-local discard of Ok outputs before an Err, inherited); spawned optional S24, S25
 - [ ] S24 deferred p3 work optional S23 lazyflow README operator table: add try_map / try_filter_map row and a test pinning chunk-local discard on Err
 - [ ] S25 deferred p3 work optional S23 lazyflow: lower and_then through PullTryFilterMap and delete PullAndThen
-- [ ] S26 pending p1 work required user Pin the bridge to lazyflow 0.14.2: lazyflow = { version = "0.14.2", path = "../../lazyflow" } in klisp-lazyflow/Cargo.toml, update Cargo.lock (after: S5)
+- [x] S26 done p1 work required user Pin the bridge to lazyflow 0.14.2: lazyflow = { version = "0.14.2", path = "../../lazyflow" } in klisp-lazyflow/Cargo.toml, update Cargo.lock (after: S5)
+  result: done in main (one-line config change, no worker); bridge tests 9 passed, clippy -D warnings clean
 - [x] S27 done p1 review required S5 /adr-review of S5 attempt 2, branch worktree-agent-aff9d9e780f0dbeb3 at c77e7ed
   result: PASS; low: G2 counter counts lower_fused_run wrappers, not lazyflow operators (lazyflow cannot expose its chain); fusable arm of lower_stage untested; error path charges less total fuel than per-stage lowering

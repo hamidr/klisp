@@ -11,5 +11,5 @@ repository = "https://github.com/hamidr/klisp"
 
 [dependencies]
 klisp = { path = "..", features = ["pipe", "macros", "modules"] }
-lazyflow = { path = "../../lazyflow" }
+lazyflow = { version = "0.14.2", path = "../../lazyflow" }
 tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
