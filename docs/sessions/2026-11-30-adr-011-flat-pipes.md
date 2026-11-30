@@ -10,7 +10,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: merged after S16 /adr-review PASS; journal/snapshot/artifact write one flat chain form per linear run, decoder reads flat and ADR-009 nested without per-stage recursion; at merge: renamed linear G4 test to ..._resumes_from_the_cache, README notes old journals holding a pipe no longer replay
 - [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
   result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
-- [ ] S5 pending p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4)
+- [ ] S5 running p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4)
 - [ ] S6 pending p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5)
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
 - [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6)
