@@ -52,7 +52,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS; low: G2 counter counts lower_fused_run wrappers, not lazyflow operators (lazyflow cannot expose its chain); fusable arm of lower_stage untested; error path charges less total fuel than per-stage lowering
 - [x] S28 done p1 review required S6 /adr-review of S6 branch worktree-agent-ab0da581e3f0b607b at 23a70fa
   result: PASS; spawned S29 (nested flat_map aborts at ~800 levels on 2 MiB, uncounted), S30 (is_fusable/FusedStep drift), S31 (check_depth quadratic, uncharged), S32 (G1 test does not exist); S17 also fixes the stale TODO at io_tests.rs:2037; S7 must measure with the worst-case (two-operator) stage
-- [ ] S30 pending p1 work required S28 Make the fusable set one definition: PipeStage::fusable() -> Option<FusableStage> matched exhaustively by the bridge's FusedStep and lower_stage, is_fusable() = fusable().is_some() (after: S6)
+- [ ] S30 running p1 work required S28 Make the fusable set one definition: PipeStage::fusable() -> Option<FusableStage> matched exhaustively by the bridge's FusedStep and lower_stage, is_fusable() = fusable().is_some() (after: S6)
 - [ ] S31 pending p1 work required S28 Cache the head depth on PipeVal so depth() is O(1) and appends stop walking the merge/zip graph (after: S30)
 - [ ] S29 pending p1 work required S28 Guard nested flat_map at run time in the bridge: count inner-pipe nesting and fail the stream past the cap, so a closure-built flat_map chain cannot abort the host (after: S31)
 - [ ] S32 pending p1 work required S28 Add the G1 test given_a_10000_stage_map_pipe_*: build, step, encode, decode and drop a 10,000-stage pipe/map chain on a 2 MiB thread (after: S6)
