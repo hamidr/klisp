@@ -47,6 +47,29 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
     }
 }
 
+#[cfg(feature = "io")]
+pub(crate) fn write_tuple<T, F>(out: &mut String, items: &[T], mut write_item: F)
+where
+    F: FnMut(&mut String, &T),
+{
+    out.push_str("(tuple");
+    for item in items {
+        out.push(' ');
+        write_item(out, item);
+    }
+    out.push(')');
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn decode_tuple_items<'a, 'e>(
+    items: &'a [Node<'e>],
+) -> Result<&'a [Node<'e>], &'static str> {
+    if items.len() < 2 {
+        return Err("tuple value requires at least 2 elements");
+    }
+    Ok(items)
+}
+
 pub(crate) fn is_blank(text: &str) -> bool {
     text.lines().all(|l| {
         l.split(';')

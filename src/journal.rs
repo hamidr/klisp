@@ -1,6 +1,6 @@
 use crate::edn_codec::{
-    check_text_limits, find_field, is_eof_blank, unescape_str, write_char, write_float, write_key,
-    write_str,
+    check_text_limits, decode_tuple_items, find_field, is_eof_blank, unescape_str, write_char,
+    write_float, write_key, write_str, write_tuple,
 };
 use crate::io::Journal;
 use crate::syntax::SourceLimits;
@@ -102,7 +102,8 @@ fn write_value(out: &mut String, v: &Value) {
             }
             out.push('}');
         }
-        Value::Set(_) | Value::Tuple(_) | Value::Func(_) | Value::Io(_) => out.push_str("nil"),
+        Value::Tuple(items) => write_tuple(out, items, write_value),
+        Value::Set(_) | Value::Func(_) | Value::Io(_) => out.push_str("nil"),
     }
 }
 
@@ -246,8 +247,17 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
             [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
                 Ok(Value::some(decode_value(inner)?))
             }
+            [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
+                let items = decode_tuple_items(items)
+                    .map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(decode_value(item)?);
+                }
+                Ok(Value::tuple(vals))
+            }
             _ => Err(JournalError::InvalidFormat(
-                "list value must be (some <value>)".to_string(),
+                "list value must be (some <value>) or (tuple <v1> <v2> ...)".to_string(),
             )),
         },
         NodeKind::Vector(items, _) => {

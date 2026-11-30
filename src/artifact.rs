@@ -1,11 +1,11 @@
 use crate::ast::Pos;
 use crate::builtins::Builtin;
 use crate::bytecode::{Chunk, Op, PatRule};
-#[cfg(feature = "io")]
-use crate::edn_codec::write_key;
 use crate::edn_codec::{
     check_text_limits, find_field, is_eof_blank, unescape_str, write_char, write_float, write_str,
 };
+#[cfg(feature = "io")]
+use crate::edn_codec::{decode_tuple_items, write_key, write_tuple};
 use crate::eval::Program;
 #[cfg(feature = "io")]
 use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal, KeyType};
@@ -144,6 +144,16 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
             out.push(' ');
             write_cmd_type(out, v);
             out.push(']');
+        }
+        CommandType::Tuple(items) => {
+            out.push_str("[\"tuple\" [");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_cmd_type(out, item);
+            }
+            out.push_str("]]");
         }
     }
 }
@@ -561,14 +571,7 @@ fn write_rt_value(out: &mut String, v: &Value) {
             }
             out.push(']');
         }
-        Value::Tuple(items) => {
-            out.push_str("(tuple");
-            for item in items.iter() {
-                out.push(' ');
-                write_rt_value(out, item);
-            }
-            out.push(')');
-        }
+        Value::Tuple(items) => write_tuple(out, items, write_rt_value),
         Value::Map(m) => {
             out.push('{');
             for (i, (k, val)) in m.iter().enumerate() {
@@ -855,6 +858,23 @@ fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
                 }
             };
             Ok(CommandType::map(kty, decode_cmd_type(&items[2])?))
+        }
+        "tuple" if items.len() == 2 => {
+            let NodeKind::Vector(tnodes, _) = &items[1].kind else {
+                return Err(ArtifactError::InvalidFormat(
+                    "expected tuple element vector".into(),
+                ));
+            };
+            if tnodes.len() < 2 {
+                return Err(ArtifactError::InvalidFormat(
+                    "tuple command type requires at least 2 elements".into(),
+                ));
+            }
+            let mut tys = Vec::with_capacity(tnodes.len());
+            for tn in tnodes {
+                tys.push(decode_cmd_type(tn)?);
+            }
+            Ok(CommandType::tuple(tys))
         }
         _ => Err(ArtifactError::InvalidFormat(
             "invalid command type".to_string(),
@@ -1551,6 +1571,8 @@ fn decode_rt_value(node: &Node) -> Result<Value, ArtifactError> {
                 Ok(Value::Io(crate::value::Io(Arc::new(decode_io_val(inner)?))))
             }
             [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
+                let items = decode_tuple_items(items)
+                    .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
                     vals.push(decode_rt_value(item)?);

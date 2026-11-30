@@ -45,6 +45,7 @@ pub enum CommandType {
     Option(BoundaryType),
     List(Box<CommandType>),
     Map(KeyType, Box<CommandType>),
+    Tuple(Vec<CommandType>),
 }
 
 impl CommandType {
@@ -56,12 +57,17 @@ impl CommandType {
         CommandType::Map(key, Box::new(val))
     }
 
+    pub fn tuple(items: Vec<CommandType>) -> Self {
+        CommandType::Tuple(items)
+    }
+
     pub(crate) fn to_type(&self) -> Type {
         match self {
             CommandType::Scalar(b) => boundary_to_type(*b),
             CommandType::Option(b) => Type::Option(Box::new(boundary_to_type(*b))),
             CommandType::List(e) => Type::List(Box::new(e.to_type())),
             CommandType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
+            CommandType::Tuple(ts) => Type::Tuple(ts.iter().map(CommandType::to_type).collect()),
         }
     }
 
@@ -76,6 +82,14 @@ impl CommandType {
             (CommandType::Map(kty, vty), Value::Map(m)) => m
                 .iter()
                 .all(|(k, val)| kty.matches_key(k) && vty.matches_value(val)),
+            (CommandType::Tuple(tys), Value::Tuple(vals)) => {
+                tys.len() >= 2
+                    && tys.len() == vals.len()
+                    && tys
+                        .iter()
+                        .zip(vals.iter())
+                        .all(|(t, val)| t.matches_value(val))
+            }
             _ => false,
         }
     }

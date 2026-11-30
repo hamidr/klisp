@@ -843,6 +843,161 @@ fn command_containers_accept_list_and_map_and_refuse_mismatches() {
 }
 
 #[test]
+fn tuple_codec_and_io_accepts_heterogeneous_tuples_and_round_trips_journal_and_cache() {
+    let pair_ty = CommandType::tuple(vec![
+        CommandType::Scalar(BoundaryType::Int),
+        CommandType::Scalar(BoundaryType::Text),
+    ]);
+    let nested_ret_ty = CommandType::tuple(vec![
+        CommandType::Scalar(BoundaryType::Bool),
+        CommandType::list(pair_ty.clone()),
+        CommandType::Option(BoundaryType::Int),
+    ]);
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "send_pair",
+            vec![pair_ty.clone()],
+            nested_ret_ty,
+        ))
+        .command(CommandSig::new(
+            "finish_label",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    let f = declare_with(
+        &dialect,
+        "tuple_flow",
+        r#"(fn ^(io _) [n label]
+             (io/then (send_pair [n label])
+                      (fn [res]
+                        (let [[ok pairs maybe_bonus] res]
+                          (if ok
+                            (match pairs
+                              '() (io/done 0)
+                              (cons [first_n first_lbl] _)
+                                (io/then (finish_label first_lbl)
+                                         (fn [extra]
+                                           (io/done (+ first_n (+ extra (match maybe_bonus nil 0 (some b) b)))))))
+                            (io/done -1))))))"#,
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(int, text) -> (io int)");
+
+    // Artifact round-trip with CommandType::Tuple
+    let art_text = f.to_artifact_text();
+    let f = crate::CompiledFn::from_artifact_text(&art_text).expect("tuple command sig artifact");
+
+    let args = [Value::Int(10), Value::text("alpha")];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let s0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "send_pair".to_string(),
+                args: vec![Value::tuple(vec![Value::Int(10), Value::text("alpha")])],
+            },
+        }
+    );
+
+    // IoCache round-trip when suspended with pending tuple args
+    let cache0_text = cache.to_text();
+    let mut cache = IoCache::from_text(&cache0_text).expect("cache with pending tuple round-trips");
+
+    // Reject mismatched tuple element type
+    let mut bad_elem_journal = Journal::new();
+    bad_elem_journal.push(
+        "send_pair",
+        vec![Value::tuple(vec![Value::Int(10), Value::text("alpha")])],
+        Value::tuple(vec![
+            Value::Bool(true),
+            Value::list(vec![Value::tuple(vec![
+                Value::text("wrong-not-int"),
+                Value::text("beta"),
+            ])]),
+            Value::some(Value::Int(5)),
+        ]),
+    );
+    assert_eq!(
+        f.step(&args, &bad_elem_journal, &limits).result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "send_pair".to_string(),
+        })
+    );
+
+    // Reject mismatched tuple arity
+    let mut bad_arity_journal = Journal::new();
+    bad_arity_journal.push(
+        "send_pair",
+        vec![Value::tuple(vec![Value::Int(10), Value::text("alpha")])],
+        Value::tuple(vec![Value::Bool(true), Value::list(vec![])]),
+    );
+    assert_eq!(
+        f.step(&args, &bad_arity_journal, &limits).result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "send_pair".to_string(),
+        })
+    );
+
+    // Valid nested tuple result
+    let nested_result = Value::tuple(vec![
+        Value::Bool(true),
+        Value::list(vec![Value::tuple(vec![
+            Value::Int(20),
+            Value::text("beta"),
+        ])]),
+        Value::some(Value::Int(5)),
+    ]);
+    journal.push(
+        "send_pair",
+        vec![Value::tuple(vec![Value::Int(10), Value::text("alpha")])],
+        nested_result,
+    );
+
+    // Journal round-trip with nested tuples, lists, options
+    let j_text = journal.to_text();
+    let journal = Journal::from_text(&j_text).expect("journal with tuples parses");
+
+    // Step 1 via restored IoCache and restored Journal
+    let s1 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s1.result.unwrap(),
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "finish_label".to_string(),
+                args: vec![Value::text("beta")],
+            },
+        }
+    );
+
+    // IoCache round-trip mid-chain after tuple destructuring in continuation
+    let cache1_text = cache.to_text();
+    let mut cache = IoCache::from_text(&cache1_text).expect("mid-chain cache round-trips");
+
+    let mut journal2 = journal;
+    journal2.push("finish_label", vec![Value::text("beta")], Value::Int(7));
+    let j2_text = journal2.to_text();
+    let journal2 = Journal::from_text(&j2_text).expect("second journal with tuples parses");
+
+    let s2 = f.step_cached(&args, &journal2, &mut cache, &limits);
+    assert_eq!(s2.result.unwrap(), StepResult::Done(Value::Int(32)));
+
+    // Also verify 0-arg or 1-arg (tuple ...) in journal text is rejected
+    assert!(matches!(
+        Journal::from_text(r#"{:version 1 :entries [{:command "c" :args [] :result (tuple 1)}]}"#),
+        Err(JournalError::InvalidFormat(_))
+    ));
+}
+
+#[test]
 fn journal_corpus_v1_resumes_and_checks_version() {
     let text = include_str!("../tests/corpus/journals/v1/post_and_containers.klisp");
     let journal = Journal::from_text(text).expect("v1 corpus journal parses");
@@ -907,6 +1062,7 @@ fn arb_journal_value() -> impl Strategy<Value = Value> {
     leaf.prop_recursive(2, 16, 4, |inner| {
         prop_oneof![
             prop::collection::vec(inner.clone(), 0..4).prop_map(Value::list),
+            prop::collection::vec(inner.clone(), 2..4).prop_map(Value::tuple),
             prop::collection::btree_map(
                 prop_oneof![
                     any::<i64>().prop_map(Key::Int),

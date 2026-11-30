@@ -215,30 +215,38 @@ klisp uses Clojure's EDN reader syntax (`()`, `[]`, `{}`, `#{}`, `:keywords`,
   `text`. Return types may also be optional (`T?`, where `nil` is `None` and
   `(some x)` / non-`nil` boundary returns wrap in `Some`) or IO actions
   (`(io T)` / `(io T?)` with the `io` feature).
-- **Internal types**: `char`, homogeneous lists `'(...)`, maps `{k v}` (keys:
-  `int`, `bool`, `char`, `text`), sets `#{k ...}`, and first-class functions.
+- **Internal types**: `char`, homogeneous lists `'(...)`, fixed-arity
+  heterogeneous tuples `[e1 e2 ...]` (`(tuple T1 T2 ...)`, arity $\ge 2$), maps
+  `{k v}` (keys: `int`, `bool`, `char`, `text`), sets `#{k ...}`, and
+  first-class functions.
 - **Core forms**: `(fn [params] body)` (with optional `^int`, `^float`, `^text`,
-  `^bool` parameter/return hints or `^(io _)` return hint), `(let [x e ...] body)`,
-  `(if test then else)`, `(cond test expr ... :else expr)`,
-  `(match val pat expr ...)` (patterns: `_`, `name`, literals, `nil`, `(some p)`,
-  `'()`, `(cons h t)`), `(and e ...)`, `(or e ...)`, plus feature-gated
+  `^bool` parameter/return hints or `^(io _)` return hint),
+  `(let [x e [a b] pair ...] body)`, `(if test then else)`,
+  `(cond test expr ... :else expr)`, `(match val pat expr ...)` (patterns: `_`,
+  `name`, literals, `nil`, `(some p)`, `'()`, `(cons h t)`, `[p1 p2 ...]`),
+  `(and e ...)`, `(or e ...)`, plus feature-gated
   `(defsyntax name ([pat ...] tmpl) ...)`, `(def name (fn ...))`, and
   `(include "name")`.
 - **Built-ins**:
   - Arithmetic and comparison: `+`, `-`, `*`, `/`, `%`, `=`, `!=`, `<`, `>`,
     `<=`, `>=`, `not`, `to_float` (no implicit int/float promotion; overflow and
     division by zero return a `CallError::Body`).
-  - Lists, options, maps, sets, text: `car`, `cdr`, `cons`, `map`, `filter`,
-    `fold`, `reverse`, `some`, `is_nil`, `get_or`, `contains`, `chars`, `str`.
+  - Lists, tuples, options, maps, sets, text: `car`, `cdr`, `cons`, `map`,
+    `filter`, `fold`, `reverse`, `fst`, `snd`, `some`, `is_nil`, `get_or`,
+    `contains`, `chars`, `str`.
   - IO combinators (`io` feature): `io/done`, `io/then`, `io/map`, `io/all`,
     `io/both`, `io/fail`, `io/catch`.
 - **Intentional departures from Clojure**:
-  - Static type inference with no heterogeneous collections or dynamic `Any` type.
+  - Static type inference with homogeneous lists, maps, and sets (`'(...)`,
+    `{...}`, `#{...}`), fixed-arity heterogeneous tuples `[e1 e2 ...]`, and no
+    dynamic `Any` type.
   - `nil` is only valid for optional types (`(option T)`), tested with `is_nil`
     and matched with `nil` / `(some x)` rather than truthiness (`if` and `cond`
     require `bool` tests).
-  - Vectors `[...]` are used only for parameter lists, `let` bindings, and
-    `defsyntax` patterns; list literals are written `' (1 2 3)`.
+  - Vectors `[...]` denote fixed-arity heterogeneous tuples (`(tuple T1 T2 ...)`,
+    arity $\ge 2$) in expressions and destructuring patterns (`let` and `match`),
+    alongside `fn` parameter lists, `let` binding lists, and `defsyntax`
+    patterns; variable-length homogeneous list literals are written `'(1 2 3)`.
   - Strict, pure evaluation with no `defmacro`, lazy sequences, mutable atoms,
     or ambient host IO.
 

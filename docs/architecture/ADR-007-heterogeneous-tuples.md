@@ -59,16 +59,17 @@ combinators cannot pair values of different types:
    - Built-ins `fst : ((tuple 'a 'b)) -> 'a` and `snd : ((tuple 'a 'b)) -> 'b`
      provide direct projections on 2-tuples; tuples of any arity $n \ge 2$ are
      destructured via `let` or `match`.
-4. **Runtime representation, bytecode, and EDN serialization (`src/value.rs`, `src/bytecode.rs`, `src/edn_codec.rs`).**
+4. **Runtime representation, bytecode, and EDN serialization (`src/value.rs`, `src/bytecode.rs`, `src/edn_codec.rs`, `src/journal.rs`, `src/artifact.rs`).**
    - `Value::Tuple(Arc<Vec<Value>>)` stores the evaluated elements, charged to
      the memory budget on construction via `Op::MakeTuple(u16)`.
    - `CommandType::Tuple(Vec<CommandType>)` allows host commands and `Journal`
      entries to pass and record fixed-arity tuples across the host IO boundary.
-   - In `edn_codec.rs` (used by `Journal::to_text`, `CompiledFn::to_artifact_text`,
-     and `IoCache::to_text`), `Value::Tuple` serializes as an EDN vector
-     `[v1 v2 .. vn]`, which is disjoint from lists `(list ...)` (`'(v1 v2)`),
-     maps `{...}`, and sets `#{...}`, keeping v1 journals and artifacts
-     backwards-compatible.
+   - In `edn_codec.rs`, `journal.rs`, and `artifact.rs` (used by
+     `Journal::to_text`, `CompiledFn::to_artifact_text`, and `IoCache::to_text`),
+     `Value::Tuple` serializes as `(tuple v1 v2 .. vn)` (with $n \ge 2$), which
+     is disjoint from v1 journal lists `[...]` (`Value::List`), option values
+     `(some x)`, maps `{...}`, and sets `#{...}`, keeping v1 journals and
+     artifacts backwards-compatible.
 
 ### Rejected alternatives
 
@@ -112,7 +113,7 @@ it runs at least one test.
 
 - [x] T1 Add `Type::Tuple(Vec<Type>)`, `[e1 .. en]` expression and pattern lowering (`Kind::Tuple`, `PatKind::Tuple`), `fst`/`snd` builtins, and Hindley-Milner tuple type inference and exhaustiveness rules (`tuple_typing` tests).
 - [x] T2 Add `Value::Tuple(Arc<Vec<Value>>)`, `Op::MakeTuple` and tuple pattern matching in the bytecode compiler and VM (`src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`, `src/macros.rs`), and `tuple_eval_and_patterns` tests (after: T1).
-- [ ] T3 Add `Value::Tuple` EDN vector serialization (`src/edn_codec.rs`), `CommandType::Tuple(Vec<CommandType>)` host IO command boundary support (`src/io.rs`), user-facing README docs, and `tuple_codec_and_io` tests (after: T2).
+- [x] T3 Add `Value::Tuple` EDN `(tuple v1 .. vn)` serialization (`src/edn_codec.rs`, `src/journal.rs`, `src/artifact.rs`), `CommandType::Tuple(Vec<CommandType>)` host IO command boundary support (`src/io.rs`), user-facing README docs, and `tuple_codec_and_io` tests (after: T2).
 - [x] G1 Run `cargo test tuple_typing` and verify tuple inference, diagnostics, equatability, and `fst`/`snd` pass (after: T1).
 - [x] G2 Run `cargo test tuple_eval_and_patterns` and verify tuple evaluation, destructuring in `let`/`match`, and memory budget accounting pass (after: T2).
 - [ ] G3 Run `cargo test --all-features tuple_codec_and_io` and `cargo test --all-features journal_corpus_v1` and verify EDN round-tripping and `CommandType::Tuple` pass (after: T3).
