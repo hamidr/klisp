@@ -14,6 +14,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: worker commit b746e8c on worktree-agent-aff9d9e780f0dbeb3; all checks pass; plan_ops fuses map/filter/filter_map runs; G2 test fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread asserts the plan, but a fused run is try_map + and_then = two lazyflow operators (one needs Pipe::try_filter_map in lazyflow: user decision); S19 FAIL: worktree kept at .claude/worktrees/agent-aff9d9e780f0dbeb3 (attempt 1 of 2)
   result: attempt 2: worker commit c77e7ed (rebased on 5d2b2ea); each fused run lowers to one try_filter_map; G2 test counts emitted lazyflow operators (red 2, green 1); lower_stage total; Consequences gained error-order note; merged after S27 PASS
 - [ ] S6 running p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
+  result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; awaiting review S28
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
 - [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6)
 - [ ] S9 pending p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
@@ -48,3 +49,4 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: done in main (one-line config change, no worker); bridge tests 9 passed, clippy -D warnings clean
 - [x] S27 done p1 review required S5 /adr-review of S5 attempt 2, branch worktree-agent-aff9d9e780f0dbeb3 at c77e7ed
   result: PASS; low: G2 counter counts lower_fused_run wrappers, not lazyflow operators (lazyflow cannot expose its chain); fusable arm of lower_stage untested; error path charges less total fuel than per-stage lowering
+- [ ] S28 running p1 review required S6 /adr-review of S6 branch worktree-agent-ab0da581e3f0b607b at 23a70fa
