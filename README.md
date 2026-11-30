@@ -1,6 +1,26 @@
 # klisp
 
+[![crates.io](https://img.shields.io/crates/v/klisp.svg)](https://crates.io/crates/klisp)
+[![docs.rs](https://docs.rs/klisp/badge.svg)](https://docs.rs/klisp)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An embeddable, statically typed, pure Clojure-flavored Lisp for Rust hosts.
+
+## Installation
+
+Add `klisp` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+klisp = "0.1"
+```
+
+Or enable optional language features as needed:
+
+```toml
+[dependencies]
+klisp = { version = "0.1", features = ["io", "macros", "modules", "fs-loader"] }
+```
 
 ## Quick start
 
