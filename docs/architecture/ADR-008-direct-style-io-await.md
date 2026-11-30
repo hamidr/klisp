@@ -137,5 +137,5 @@ it runs at least one test.
 - [x] T3 Add suspended VM call-frame and collection-frame serialization in `IoCache::to_text` / `from_text`, user-facing `README.md` documentation for `!` and `io/await`, and `io_await_cache_snapshot` tests (`src/artifact.rs`, `src/io_tests.rs`, `README.md`) (after: T2).
 - [x] G1 Run `cargo test --features io io_await_typing` and verify `!`/`io/await` typing, return lifting, and purity enforcement pass (after: T1).
 - [x] G2 Run `cargo test --features io io_await_eval_and_higher_order` and verify direct-style IO across `let`/`if`/`match`/`map`/`filter`/`fold`, `io/both`, and `io/catch` pass (after: T2).
-- [ ] G3 Run `cargo test --features io io_await_cache_snapshot` and verify mid-`fold` VM stack snapshot `IoCache::to_text`/`from_text` round-trip and $O(1)$ `step_cached` resumption pass (after: T3).
+- [x] G3 Run `cargo test --features io io_await_cache_snapshot` and verify mid-`fold` VM stack snapshot `IoCache::to_text`/`from_text` round-trip and $O(1)$ `step_cached` resumption pass (after: T3).
 
