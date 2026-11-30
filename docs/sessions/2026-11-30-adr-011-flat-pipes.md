@@ -36,5 +36,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   brief: lazyflow has try_map (cannot drop) and and_then (cannot fail), from_factory is pub(crate); a PullTryFilterMap next to PullAndThen in /Users/hamid/Src/lazyflow/src/pull.rs makes each fused run and take_while one pull level. Alternative: amend Decisions 4-5, T5, T6, G2 to two operators; T7 must then measure with a two-operator stage to keep the 4:1 margin.
   result: user chose adding Pipe::try_filter_map to lazyflow (spawned S21); ADR-011 stays as written
 - [ ] S21 running p0 work blocker S20 Add Pipe::try_filter_map (PullTryFilterMap) to lazyflow with tests, CHANGELOG and a 0.14.2 version bump, no publish (repo /Users/hamid/Src/lazyflow)
+  result: lazyflow commit c98fdf0 on branch s21-try-filter-map (/Users/hamid/Src/lazyflow/.claude/worktrees/s21-try-filter-map); PullTryFilterMap one pull level, loop over pull_next; 8 tests incl. 100k drops on 256 KiB thread (mutation-checked); gate.sh ok; awaiting review S23
 - [x] S22 done p0 review required S18 /adr-review of S18 branch worktree-agent-a51ad680ac6c028a9
   result: PASS; low: G4 filter matches a 255-stage linear test, so G4 needs S17 first (already after: S17); info: fold/collect/first/for_each terminal decode arms untested individually
+- [ ] S23 running p0 review required S21 Review lazyflow branch s21-try-filter-map
