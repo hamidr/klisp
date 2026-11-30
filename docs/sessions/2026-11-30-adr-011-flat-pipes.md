@@ -11,7 +11,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
   result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
 - [ ] S5 running p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4)
-- [ ] S6 pending p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5)
+- [ ] S6 pending p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
 - [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6)
 - [ ] S9 pending p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
@@ -25,5 +25,6 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S15 waiting p2 adr-request optional S14 StageArg abstraction for stage encode/decode
   brief: stage args are matched in parallel in encode_journal_stage_args (src/io.rs:~1422), write_pipe_stage_args (src/artifact.rs:~748), decode_pipe_stage (src/artifact.rs:~2198); head tags are string literals in both encoders and the decoder. Proposal: enum StageArg<'a> {Func, Value, Int} in src/value.rs with PipeStage::args() and PipeStage::from_tag_args(tag, args), same for PipeHead; each codec maps StageArg to its format. Current shape forces lockstep edits for any new stage or the T3 chain form.
 - [x] S16 done p1 review required S3 /adr-review of S3 branch worktree-agent-a9023425ff708285c
-  result: PASS; low: linear 300-stage G4 case is a codec round trip, not a VM resume (spawned S17); info: G5 covers only take stages; StageArg proposal repeated (S15)
-- [ ] S17 pending p1 work required S16 Rebuild the linear 300-stage G4 test as an in-VM build, suspend and resume from journal and cache once the cap counts post-fusion (after: S6)
+  result: PASS, corrected to FAIL after merge: decode of snapshot/artifact skips MAX_PIPE_DEPTH (only builtins.rs:8 checks; flat form lifts the nesting cap that bounded it), so a stored long pipe reaches the host via io.rs:839 (spawned blocker S18); low: linear 300-stage G4 case is a codec round trip, not a VM resume (spawned S17); info: G5 covers only take stages; StageArg proposal repeated (S15)
+- [ ] S17 pending p1 work required S16 Rebuild the linear 300-stage G4 test as an in-VM build, suspend and resume from journal and cache once the cap counts post-fusion (after: S6, S18)
+- [ ] S18 pending p0 work blocker S16 Enforce MAX_PIPE_DEPTH when decoding a pipe value or terminal from a snapshot or artifact, one shared check with the stage builtins; trim the linear 300-stage test under the cap until S17
