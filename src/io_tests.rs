@@ -2221,3 +2221,39 @@ fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_only_comb
         resumed_from_saved_journal_and_cache(&f, &COUNT_ARGS, &cache, &terminal, Value::Int(3));
     assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(3))));
 }
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_nested_merge_and_zip_over_fused_runs_when_decoded_then_depth_is_unchanged(
+) {
+    use crate::{PipeHead, PipeStage, PipeVal};
+    let map = || PipeStage::Map(reverse_func());
+    let prefix = from_list_123().append(PipeStage::Take(1)).append(map());
+    let left = Arc::new(prefix.append(map()).append(PipeStage::Drop(0)));
+    let right = prefix.append(PipeStage::Chunks(2));
+    let merged = PipeVal::new(PipeHead::Merge(vec![
+        Arc::clone(&left),
+        Arc::new(right),
+        Arc::clone(&left),
+    ]))
+    .append(map())
+    .append(PipeStage::Enumerate);
+    let pipe = PipeVal::new(PipeHead::Zip(Arc::new(merged), left))
+        .append(PipeStage::Take(5))
+        .append(map())
+        .append(PipeStage::Filter(reverse_func()));
+    assert_eq!(pipe.depth(), 10);
+    let text = snapshot_text_pending(pipe.clone());
+    let restored = IoCache::from_text(&text).expect("decodes");
+    let Some(crate::PipeTerminal::Count(decoded)) = restored.snapshot.and_then(|s| s.pending_pipe)
+    else {
+        panic!("expected a pending pipe/count");
+    };
+    assert_eq!(*decoded, pipe);
+    assert_eq!(decoded.depth(), pipe.depth());
+    let PipeHead::Zip(decoded_merge, decoded_left) = decoded.head() else {
+        panic!("expected a zip head");
+    };
+    assert_eq!(decoded_merge.depth(), 7);
+    assert_eq!(decoded_left.depth(), 4);
+}

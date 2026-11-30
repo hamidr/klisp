@@ -267,6 +267,7 @@ impl PipeStage {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PipeVal {
     head: Arc<PipeHead>,
+    head_depth: usize,
     chain: StageChain,
 }
 
@@ -374,8 +375,19 @@ impl fmt::Display for PipeTooDeep {
 impl PipeVal {
     /// A pipe with no stages reading from `head`.
     pub fn new(head: PipeHead) -> PipeVal {
+        let deepest_input = match &head {
+            PipeHead::FromList(_)
+            | PipeHead::Empty
+            | PipeHead::Once(_)
+            | PipeHead::Iterate { .. }
+            | PipeHead::Unfold { .. }
+            | PipeHead::Source { .. } => 0,
+            PipeHead::Merge(inputs) => inputs.iter().map(|p| p.depth()).max().unwrap_or(0),
+            PipeHead::Zip(a, b) => a.depth().max(b.depth()),
+        };
         PipeVal {
             head: Arc::new(head),
+            head_depth: deepest_input + 1,
             chain: StageChain::default(),
         }
     }
@@ -389,6 +401,7 @@ impl PipeVal {
     pub fn append(&self, stage: PipeStage) -> PipeVal {
         PipeVal {
             head: Arc::clone(&self.head),
+            head_depth: self.head_depth,
             chain: StageChain(Some(Arc::new(StageLink {
                 len: self.chain.len() + 1,
                 operators: self.chain.operators_after(&stage),
@@ -408,47 +421,14 @@ impl PipeVal {
         self.chain.len()
     }
 
-    fn upstreams(&self) -> Vec<&PipeVal> {
-        match self.head.as_ref() {
-            PipeHead::FromList(_)
-            | PipeHead::Empty
-            | PipeHead::Once(_)
-            | PipeHead::Iterate { .. }
-            | PipeHead::Unfold { .. }
-            | PipeHead::Source { .. } => Vec::new(),
-            PipeHead::Merge(ups) => ups.iter().map(Arc::as_ref).collect(),
-            PipeHead::Zip(a, b) => vec![a.as_ref(), b.as_ref()],
-        }
-    }
-
     /// Length of the longest upstream operator chain this pipe lowers to: the
     /// head counts one, a `merge` or `zip` head adds its deepest input, each
     /// unfused stage counts one, and each maximal run of fusable stages (see
-    /// [`PipeStage::is_fusable`]) counts one however long it is. Each chain
-    /// link stores its own count, so this never walks the stages.
+    /// [`PipeStage::is_fusable`]) counts one however long it is. The head's
+    /// count is fixed when the pipe is built and each chain link stores its
+    /// own, so this is `O(1)` and never walks the stages or the inputs.
     pub fn depth(&self) -> usize {
-        let mut memo: std::collections::HashMap<*const PipeVal, usize> =
-            std::collections::HashMap::new();
-        let mut stack: Vec<(&PipeVal, bool)> = vec![(self, false)];
-        while let Some((node, children_done)) = stack.pop() {
-            let key: *const PipeVal = node;
-            if memo.contains_key(&key) {
-                continue;
-            }
-            let ups = node.upstreams();
-            if children_done {
-                let deepest = ups
-                    .iter()
-                    .map(|u| memo[&(*u as *const PipeVal)])
-                    .max()
-                    .unwrap_or(0);
-                memo.insert(key, deepest + 1 + node.chain.operators());
-            } else {
-                stack.push((node, true));
-                stack.extend(ups.into_iter().map(|u| (u, false)));
-            }
-        }
-        memo[&(self as *const PipeVal)]
+        self.head_depth + self.chain.operators()
     }
 
     pub(crate) fn check_depth(&self) -> Result<(), PipeTooDeep> {

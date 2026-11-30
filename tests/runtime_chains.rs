@@ -290,3 +290,110 @@ fn given_a_100000_stage_chain_when_compared_and_dropped_on_a_host_thread_then_it
         drop(b);
     });
 }
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_merge_of_4000_once_pipes_and_4000_fused_maps_built_in_script_when_stepped_then_each_depth_check_is_constant_time(
+) {
+    let rounds = 4_000;
+    let (pipe, elapsed) = on_host_thread(move || {
+        let f = declare(
+            "wide_merge",
+            "(fn ^(io _) [s] (let [m (pipe/merge (map (fn [c] (pipe/once 1)) (chars s))) p (fold (fn [c p] (pipe/map p (fn [x] (+ x 1)))) m (chars s))] (! (pipe/count p))))",
+        )
+        .expect("declares");
+        let text = "a".repeat(rounds);
+        let started = std::time::Instant::now();
+        let step = f.step(
+            &[Value::text(&text)],
+            &klisp::Journal::new(),
+            &klisp::ChainLimits::unbounded(10_000_000),
+        );
+        let elapsed = started.elapsed();
+        match step.result.expect("steps") {
+            klisp::StepResult::Pipe {
+                terminal: klisp::PipeTerminal::Count(pipe),
+                ..
+            } => (klisp::PipeVal::clone(&pipe), elapsed),
+            other => panic!("expected a pipe/count terminal, got {other:?}"),
+        }
+    });
+    assert_eq!(pipe.stage_count(), rounds);
+    assert_eq!(pipe.depth(), 1 + 1 + 1);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "building took {elapsed:?}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+fn reference_depth(pipe: &klisp::PipeVal) -> usize {
+    use klisp::PipeHead;
+    let deepest_input = match pipe.head() {
+        PipeHead::Merge(inputs) => inputs.iter().map(|p| reference_depth(p)).max(),
+        PipeHead::Zip(a, b) => Some(reference_depth(a).max(reference_depth(b))),
+        _ => None,
+    };
+    let mut operators = 0;
+    let mut previous_fuses = false;
+    for stage in pipe.stages() {
+        if !(stage.is_fusable() && previous_fuses) {
+            operators += 1;
+        }
+        previous_fuses = stage.is_fusable();
+    }
+    deepest_input.unwrap_or(0) + 1 + operators
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_counted_then_depth_matches_the_graph_walk(
+) {
+    use klisp::{PipeHead, PipeStage, PipeVal};
+    use std::sync::Arc;
+    let map = script_stage(MAP_STAGE);
+    let filter = script_stage("(pipe/filter p (fn [x] (> x 0)))");
+    let prefix = from_list_pipe()
+        .append(PipeStage::Take(1))
+        .append(map.clone());
+    let left = prefix.append(map.clone()).append(PipeStage::Drop(2));
+    let right = prefix.append(PipeStage::Chunks(3)).append(filter.clone());
+    let shared = Arc::new(left.clone());
+    let merged = PipeVal::new(PipeHead::Merge(vec![
+        Arc::clone(&shared),
+        Arc::new(right.clone()),
+        Arc::clone(&shared),
+    ]))
+    .append(map.clone())
+    .append(PipeStage::Enumerate)
+    .append(filter);
+    let zipped = PipeVal::new(PipeHead::Zip(Arc::new(merged.clone()), shared))
+        .append(PipeStage::Take(4))
+        .append(map.clone());
+    let nested = PipeVal::new(PipeHead::Zip(
+        Arc::new(zipped.clone()),
+        Arc::new(PipeVal::new(PipeHead::Merge(vec![Arc::new(
+            zipped.clone(),
+        )]))),
+    ))
+    .append(map);
+    let pipes = [
+        from_list_pipe(),
+        PipeVal::new(PipeHead::Empty),
+        PipeVal::new(PipeHead::Once(Value::Int(1))),
+        PipeVal::new(PipeHead::Merge(Vec::new())),
+        prefix,
+        left,
+        right,
+        merged,
+        zipped,
+        nested,
+    ];
+    for pipe in &pipes {
+        assert_eq!(pipe.depth(), reference_depth(pipe), "depth of {pipe:?}");
+    }
+    assert_eq!(
+        pipes.iter().map(PipeVal::depth).collect::<Vec<_>>(),
+        [1, 1, 1, 1, 3, 4, 5, 9, 12, 15]
+    );
+}
