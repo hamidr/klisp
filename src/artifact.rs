@@ -6,6 +6,8 @@ use crate::edn_codec::{
 };
 #[cfg(feature = "io")]
 use crate::edn_codec::{decode_tuple_items, write_key, write_tuple};
+#[cfg(feature = "io")]
+use crate::eval::CallFrame;
 use crate::eval::Program;
 #[cfg(feature = "io")]
 use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal, KeyType};
@@ -458,8 +460,147 @@ fn write_cont_frame(out: &mut String, frame: &ContFrame) {
             }
             out.push_str("]]");
         }
-        ContFrame::ResumeVm { .. } => {
-            out.push_str("[\"resume_vm\"]");
+        ContFrame::ResumeVm {
+            frames,
+            stack,
+            wrap_done,
+        } => {
+            out.push_str("[\"resume_vm\" [");
+            for (i, f) in frames.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_call_frame(out, f);
+            }
+            out.push_str("] [");
+            for (i, v) in stack.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] ");
+            out.push_str(if *wrap_done { "true" } else { "false" });
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+fn write_call_frame(out: &mut String, frame: &CallFrame) {
+    match frame {
+        CallFrame::Bytecode {
+            chunk_id,
+            pc,
+            locals,
+        } => {
+            out.push_str("[\"bytecode\" ");
+            out.push_str(&chunk_id.to_string());
+            out.push(' ');
+            out.push_str(&pc.to_string());
+            out.push_str(" [");
+            for (i, v) in locals.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("]]");
+        }
+        CallFrame::MapLoop {
+            func,
+            items,
+            index,
+            out: mapped_out,
+            pos,
+        } => {
+            out.push_str("[\"map_loop\" ");
+            write_rt_value(out, func);
+            out.push_str(" [");
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] ");
+            out.push_str(&index.to_string());
+            out.push_str(" [");
+            for (i, v) in mapped_out.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] [");
+            out.push_str(&pos.line.to_string());
+            out.push(' ');
+            out.push_str(&pos.col.to_string());
+            out.push_str("]]");
+        }
+        CallFrame::FilterLoop {
+            func,
+            items,
+            index,
+            out: filtered_out,
+            pending,
+            pos,
+        } => {
+            out.push_str("[\"filter_loop\" ");
+            write_rt_value(out, func);
+            out.push_str(" [");
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] ");
+            out.push_str(&index.to_string());
+            out.push_str(" [");
+            for (i, v) in filtered_out.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] ");
+            match pending {
+                None => out.push_str("[\"none\"]"),
+                Some(v) => {
+                    out.push_str("[\"some\" ");
+                    write_rt_value(out, v);
+                    out.push(']');
+                }
+            }
+            out.push_str(" [");
+            out.push_str(&pos.line.to_string());
+            out.push(' ');
+            out.push_str(&pos.col.to_string());
+            out.push_str("]]");
+        }
+        CallFrame::FoldLoop {
+            func,
+            items,
+            index,
+            pos,
+        } => {
+            out.push_str("[\"fold_loop\" ");
+            write_rt_value(out, func);
+            out.push_str(" [");
+            for (i, v) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] ");
+            out.push_str(&index.to_string());
+            out.push_str(" [");
+            out.push_str(&pos.line.to_string());
+            out.push(' ');
+            out.push_str(&pos.col.to_string());
+            out.push_str("]]");
         }
     }
 }
@@ -1423,8 +1564,205 @@ fn decode_cont_frame(node: &Node) -> Result<ContFrame, ArtifactError> {
             }
             Ok(ContFrame::All { done, remaining })
         }
+        (
+            "resume_vm",
+            [_, Node {
+                kind: NodeKind::Vector(fnodes, _),
+                ..
+            }, Node {
+                kind: NodeKind::Vector(snodes, _),
+                ..
+            }, Node {
+                kind: NodeKind::Bool(wrap_done),
+                ..
+            }],
+        ) => {
+            let mut frames = Vec::with_capacity(fnodes.len());
+            for fn_node in fnodes {
+                frames.push(decode_call_frame(fn_node)?);
+            }
+            let mut stack = Vec::with_capacity(snodes.len());
+            for sn in snodes {
+                stack.push(decode_rt_value(sn)?);
+            }
+            Ok(ContFrame::ResumeVm {
+                frames,
+                stack,
+                wrap_done: *wrap_done,
+            })
+        }
         _ => Err(ArtifactError::InvalidFormat(
             "invalid cont frame".to_string(),
+        )),
+    }
+}
+
+#[cfg(feature = "io")]
+fn decode_usize(node: &Node) -> Result<usize, ArtifactError> {
+    let NodeKind::Int(n) = node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "expected usize int".to_string(),
+        ));
+    };
+    usize::try_from(n).map_err(|_| ArtifactError::InvalidFormat("usize out of range".to_string()))
+}
+
+#[cfg(feature = "io")]
+fn decode_pos(node: &Node) -> Result<Pos, ArtifactError> {
+    let NodeKind::Vector(parts, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "pos must be [line col]".to_string(),
+        ));
+    };
+    let [line_node, col_node] = parts.as_slice() else {
+        return Err(ArtifactError::InvalidFormat(
+            "pos must be [line col]".to_string(),
+        ));
+    };
+    Ok(Pos {
+        line: decode_u32(line_node)?,
+        col: decode_u32(col_node)?,
+    })
+}
+
+#[cfg(feature = "io")]
+fn decode_call_frame(node: &Node) -> Result<CallFrame, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "call frame must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "call frame missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        (
+            "bytecode",
+            [_, cid_node, pc_node, Node {
+                kind: NodeKind::Vector(lnodes, _),
+                ..
+            }],
+        ) => {
+            let chunk_id = decode_u32(cid_node)?;
+            let pc = decode_usize(pc_node)?;
+            let mut locals = Vec::with_capacity(lnodes.len());
+            for ln in lnodes {
+                locals.push(decode_rt_value(ln)?);
+            }
+            Ok(CallFrame::Bytecode {
+                chunk_id,
+                pc,
+                locals,
+            })
+        }
+        (
+            "map_loop",
+            [_, func_node, Node {
+                kind: NodeKind::Vector(inodes, _),
+                ..
+            }, idx_node, Node {
+                kind: NodeKind::Vector(onodes, _),
+                ..
+            }, pos_node],
+        ) => {
+            let func = decode_rt_value(func_node)?;
+            let mut items = Vec::with_capacity(inodes.len());
+            for n in inodes {
+                items.push(decode_rt_value(n)?);
+            }
+            let index = decode_usize(idx_node)?;
+            let mut out = Vec::with_capacity(onodes.len());
+            for n in onodes {
+                out.push(decode_rt_value(n)?);
+            }
+            let pos = decode_pos(pos_node)?;
+            Ok(CallFrame::MapLoop {
+                func,
+                items,
+                index,
+                out,
+                pos,
+            })
+        }
+        (
+            "filter_loop",
+            [_, func_node, Node {
+                kind: NodeKind::Vector(inodes, _),
+                ..
+            }, idx_node, Node {
+                kind: NodeKind::Vector(onodes, _),
+                ..
+            }, pending_node, pos_node],
+        ) => {
+            let func = decode_rt_value(func_node)?;
+            let mut items = Vec::with_capacity(inodes.len());
+            for n in inodes {
+                items.push(decode_rt_value(n)?);
+            }
+            let index = decode_usize(idx_node)?;
+            let mut out = Vec::with_capacity(onodes.len());
+            for n in onodes {
+                out.push(decode_rt_value(n)?);
+            }
+            let NodeKind::Vector(pitems, _) = &pending_node.kind else {
+                return Err(ArtifactError::InvalidFormat(
+                    "filter_loop pending must be vector".to_string(),
+                ));
+            };
+            let pending = match pitems.as_slice() {
+                [Node {
+                    kind: NodeKind::Str("none"),
+                    ..
+                }] => None,
+                [Node {
+                    kind: NodeKind::Str("some"),
+                    ..
+                }, val_node] => Some(decode_rt_value(val_node)?),
+                _ => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "invalid filter_loop pending".to_string(),
+                    ));
+                }
+            };
+            let pos = decode_pos(pos_node)?;
+            Ok(CallFrame::FilterLoop {
+                func,
+                items,
+                index,
+                out,
+                pending,
+                pos,
+            })
+        }
+        (
+            "fold_loop",
+            [_, func_node, Node {
+                kind: NodeKind::Vector(inodes, _),
+                ..
+            }, idx_node, pos_node],
+        ) => {
+            let func = decode_rt_value(func_node)?;
+            let mut items = Vec::with_capacity(inodes.len());
+            for n in inodes {
+                items.push(decode_rt_value(n)?);
+            }
+            let index = decode_usize(idx_node)?;
+            let pos = decode_pos(pos_node)?;
+            Ok(CallFrame::FoldLoop {
+                func,
+                items,
+                index,
+                pos,
+            })
+        }
+        _ => Err(ArtifactError::InvalidFormat(
+            "invalid call frame".to_string(),
         )),
     }
 }

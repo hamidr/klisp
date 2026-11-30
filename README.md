@@ -52,12 +52,16 @@ assert_eq!(restored.signature(), tier.signature());
 ## IO as values (`io` feature)
 
 With the `io` Cargo feature enabled, functions remain pure: they return inert
-`(io T)` values built from host-registered commands, `io/done`, `io/then`,
-`io/map`, `io/all`, `io/both`, `io/fail`, and `io/catch`.
-Only functions with a `^(io _)` return hint may return `(io T)`. The host
-executes each command and resumes evaluation through a replay-verified
-`Journal` (using `step`, `step_cached` with a serializable `IoCache` snapshot,
-or `step_batch` for frontier command batches):
+`(io T)` values built from host-registered commands, direct-style `!` /
+`io/await` (`((io 'a)) -> 'a`), or combinators (`io/done`, `io/then`, `io/map`,
+`io/all`, `io/both`, `io/fail`, `io/catch`).
+Only functions with a `^(io _)` return hint may return `(io T)` or use `!` /
+`io/await`. Inside a `^(io _)` function, `!` / `io/await` can be used directly
+in `let`, `if`, `cond`, `match`, and `map` / `filter` / `fold` callbacks, and a
+non-`io` body return is automatically lifted to `(io T)` (so a trailing
+`io/done` is optional). The host executes each command and resumes evaluation
+through a replay-verified `Journal` (using `step`, `step_cached` with a
+serializable `IoCache` snapshot, or `step_batch` for frontier command batches):
 
 ```rust
 # #[cfg(feature = "io")]
@@ -80,8 +84,7 @@ let notify = declare_with(
     &dialect,
     "notify",
     r#"(fn ^(io _) [url]
-         (io/then (post url "hi")
-                  (fn [status] (io/done (= status 200)))))"#,
+         (= (! (post url "hi")) 200))"#,
 )
 .expect("valid IO function");
 
@@ -234,8 +237,11 @@ klisp uses Clojure's EDN reader syntax (`()`, `[]`, `{}`, `#{}`, `:keywords`,
   - Lists, tuples, options, maps, sets, text: `car`, `cdr`, `cons`, `map`,
     `filter`, `fold`, `reverse`, `fst`, `snd`, `some`, `is_nil`, `get_or`,
     `contains`, `chars`, `str`.
-  - IO combinators (`io` feature): `io/done`, `io/then`, `io/map`, `io/all`,
-    `io/both`, `io/fail`, `io/catch`.
+  - IO operators and combinators (`io` feature): `!` / `io/await` (`((io 'a)) -> 'a`
+    inside `^(io _)` functions, including `map`, `filter`, and `fold` callbacks;
+    non-`io` body returns on `^(io _)` functions are automatically lifted to
+    `(io T)`), `io/done`, `io/then`, `io/map`, `io/all`, `io/both`, `io/fail`,
+    `io/catch`.
 - **Intentional departures from Clojure**:
   - Static type inference with homogeneous lists, maps, and sets (`'(...)`,
     `{...}`, `#{...}`), fixed-arity heterogeneous tuples `[e1 e2 ...]`, and no
@@ -276,10 +282,11 @@ cargo run --example host_app --all-features
 Optional language capabilities are selected through Cargo features:
 
 - `io`: `(io T)` values, `^(io _)` return hints, host command registration via
-  `Dialect::command`, combinators (`io/done`, `io/then`, `io/map`, `io/all`,
-  `io/both`, `io/fail`, `io/catch`), resumable `step` / `step_cached` /
-  `step_batch`, serializable `IoCache` continuation snapshots, `ChainLimits`,
-  and versioned text `Journal` (including `Journal::push_error`).
+  `Dialect::command`, direct-style `!` / `io/await`, combinators (`io/done`,
+  `io/then`, `io/map`, `io/all`, `io/both`, `io/fail`, `io/catch`), resumable
+  `step` / `step_cached` / `step_batch`, serializable `IoCache` continuation
+  snapshots, `ChainLimits`, and versioned text `Journal` (including
+  `Journal::push_error`).
 - `macros`: hygienic pattern macros (`defsyntax`, `?x`, `...`), host preludes
   via `Dialect::prelude`, opt-in `STANDARD_PRELUDE` (`pred`, `action`, `io/do`)
   via `Dialect::with_standard_prelude`, configurable `ExpansionLimits`, and

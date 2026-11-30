@@ -1316,6 +1316,150 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
     }
 }
 
+#[test]
+fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_and_catch() {
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "get_bal",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "is_active",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Bool),
+        ))
+        .command(CommandSig::new(
+            "check_opt",
+            vec![CommandType::Option(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Bool),
+        ));
+
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    // 1. Mid-fold with expensive pure prefix to verify O(1) resumption fuel savings
+    // after IoCache::to_text / IoCache::from_text round-trip.
+    let f_fold = declare_with(
+        &dialect,
+        "fold_snap",
+        r#"(fn ^(io _) [seed]
+             (let [burn (fold (fn [x acc] (+ acc x))
+                              0
+                              '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))
+                   total (fold (fn [uid acc] (+ acc (! (get_bal uid))))
+                               (+ seed burn)
+                               '(10 20 30))]
+               total))"#,
+    )
+    .unwrap();
+
+    let args = [Value::Int(5)];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    for (idx, (uid, bal)) in [(10, 100), (20, 200), (30, 300)].into_iter().enumerate() {
+        let step_out = f_fold.step_cached(&args, &journal, &mut cache, &limits);
+        assert_eq!(
+            step_out.result.unwrap(),
+            StepResult::Command {
+                index: idx,
+                command: Command {
+                    name: "get_bal".to_string(),
+                    args: vec![Value::Int(uid)],
+                },
+            }
+        );
+        // Serialize and restore IoCache at every mid-fold suspension
+        let saved_cache = cache.to_text();
+        cache = IoCache::from_text(&saved_cache).expect("valid mid-fold IoCache snapshot");
+        journal.push("get_bal", vec![Value::Int(uid)], Value::Int(bal));
+    }
+
+    let resumed_done = f_fold.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        resumed_done.result.unwrap(),
+        StepResult::Done(Value::Int(815))
+    );
+
+    let cold_replay = f_fold.step(&args, &journal, &limits);
+    assert_eq!(
+        cold_replay.result.unwrap(),
+        StepResult::Done(Value::Int(815))
+    );
+    assert!(
+        resumed_done.fuel_used * 3 < cold_replay.fuel_used,
+        "expected O(1) cached resume fuel ({}) to be < 1/3 of cold replay fuel ({})",
+        resumed_done.fuel_used,
+        cold_replay.fuel_used
+    );
+
+    // 2. Mid-filter (including filtering a list of `(option int)` where `pending` can be `Some(Value::Option(None))`),
+    // mid-map, nested Bytecode helper call, and io/catch frame around ResumeVm.
+    let f_complex = declare_with(
+        &dialect,
+        "complex_snap",
+        r#"(fn ^(io _) [offset]
+             (let [helper (fn [u] (+ (! (get_bal u)) offset))
+                   opts (filter (fn [opt] (! (check_opt opt)))
+                                (cons nil (cons (some 10) (cons (some 20) '()))))
+                   uids (map (fn [opt] (match opt nil 99 (some v) v)) opts)
+                   active (filter (fn [u] (! (is_active u))) uids)
+                   mapped (map (fn [u] (helper u)) active)
+                   recovered (! (io/catch
+                                  (get_bal 999)
+                                  (fn [_] (io/done (fold + 0 mapped)))))]
+               recovered))"#,
+    )
+    .unwrap();
+
+    let mut c_journal = Journal::new();
+    let mut c_cache = IoCache::new();
+    let c_args = [Value::Int(1)];
+
+    let expected_steps: Vec<(&str, Vec<Value>, Value)> = vec![
+        ("check_opt", vec![Value::nil()], Value::Bool(false)),
+        (
+            "check_opt",
+            vec![Value::some(Value::Int(10))],
+            Value::Bool(true),
+        ),
+        (
+            "check_opt",
+            vec![Value::some(Value::Int(20))],
+            Value::Bool(true),
+        ),
+        ("is_active", vec![Value::Int(10)], Value::Bool(true)),
+        ("is_active", vec![Value::Int(20)], Value::Bool(true)),
+        ("get_bal", vec![Value::Int(10)], Value::Int(100)),
+        ("get_bal", vec![Value::Int(20)], Value::Int(200)),
+        ("get_bal", vec![Value::Int(999)], Value::Int(10)),
+    ];
+
+    for (idx, (cmd_name, cmd_args, reply)) in expected_steps.into_iter().enumerate() {
+        let out = f_complex.step_cached(&c_args, &c_journal, &mut c_cache, &limits);
+        assert_eq!(
+            out.result.unwrap(),
+            StepResult::Command {
+                index: idx,
+                command: Command {
+                    name: cmd_name.to_string(),
+                    args: cmd_args.clone(),
+                },
+            }
+        );
+        let saved = c_cache.to_text();
+        c_cache = IoCache::from_text(&saved).expect("valid complex IoCache snapshot");
+        if cmd_name == "get_bal" && cmd_args == vec![Value::Int(999)] {
+            c_journal.push_error(cmd_name, cmd_args, "simulated failure");
+        } else {
+            c_journal.push(cmd_name, cmd_args, reply);
+        }
+    }
+
+    let c_done = f_complex.step_cached(&c_args, &c_journal, &mut c_cache, &limits);
+    assert_eq!(c_done.result.unwrap(), StepResult::Done(Value::Int(302)));
+}
+
 fn arb_scalar() -> impl Strategy<Value = Value> {
     prop_oneof![
         any::<i64>().prop_map(Value::Int),
