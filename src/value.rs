@@ -62,6 +62,59 @@ impl PartialEq for ListVal {
 #[derive(Clone, PartialEq)]
 pub struct Func(pub(crate) Callable);
 
+impl Drop for Func {
+    /// A closure built in a loop can capture the previous one, so captures
+    /// nest as deep as the loop ran; dropping them recursively would use one
+    /// stack frame per level. Uniquely owned captures are unlinked onto a
+    /// heap worklist instead.
+    fn drop(&mut self) {
+        let Callable::Closure { captures, .. } = &mut self.0 else {
+            return;
+        };
+        let Some(items) = Arc::get_mut(captures) else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(items);
+        while let Some(mut value) = pending.pop() {
+            detach_owned_children(&mut value, &mut pending);
+        }
+    }
+}
+
+fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
+    match value {
+        Value::Func(Func(Callable::Closure { captures, .. })) => {
+            if let Some(items) = Arc::get_mut(captures) {
+                out.append(items);
+            }
+        }
+        Value::List(list) => {
+            if let Some(items) = Arc::get_mut(&mut list.buf) {
+                out.append(items);
+            }
+        }
+        Value::Tuple(items) => {
+            if let Some(items) = Arc::get_mut(items) {
+                out.append(items);
+            }
+        }
+        Value::Map(map) => {
+            if let Some(map) = Arc::get_mut(map) {
+                out.extend(std::mem::take(map).into_values());
+            }
+        }
+        Value::Option(Some(inner)) => {
+            if let Some(inner) = Arc::get_mut(inner) {
+                out.push(std::mem::replace(inner, Value::Bool(false)));
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) enum Callable {
     Closure {

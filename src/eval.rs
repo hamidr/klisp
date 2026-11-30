@@ -216,7 +216,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 self.run_frames_step(frames, stack, 0)
             }
-            Value::Func(Func(Callable::Command(name))) => {
+            Value::Func(Func(Callable::Command(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 Ok(VmStep::Done(Value::Io(Io(Arc::new(IoVal::Command {
                     name: name.clone(),
@@ -224,7 +224,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 })))))
             }
             #[cfg(feature = "pipe")]
-            Value::Func(Func(Callable::PipeSource(name))) => {
+            Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 Ok(VmStep::Done(Value::Pipe(crate::value::Pipe(Arc::new(
                     crate::value::PipeVal::Source {
@@ -301,7 +301,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         match f {
             Value::Func(Func(Callable::Builtin(b))) => self.builtin(*b, args, pos),
             #[cfg(feature = "io")]
-            Value::Func(Func(Callable::Command(name))) => {
+            Value::Func(Func(Callable::Command(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 Ok(Value::Io(crate::value::Io(Arc::new(
                     crate::value::IoVal::Command {
@@ -311,7 +311,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 ))))
             }
             #[cfg(feature = "pipe")]
-            Value::Func(Func(Callable::PipeSource(name))) => {
+            Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 Ok(Value::Pipe(crate::value::Pipe(Arc::new(
                     crate::value::PipeVal::Source {
@@ -525,9 +525,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
             },
             #[cfg(feature = "io")]
-            Value::Func(Func(Callable::Command(name))) => {
+            Value::Func(Func(Callable::Command(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
-                let res = Value::Io(Io(Arc::new(IoVal::Command { name, args })));
+                let res = Value::Io(Io(Arc::new(IoVal::Command {
+                    name: Arc::clone(name),
+                    args,
+                })));
                 if is_tail {
                     if let Some(popped) = frames.pop() {
                         self.release_frame(&popped);
@@ -541,10 +544,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Ok(None)
             }
             #[cfg(feature = "pipe")]
-            Value::Func(Func(Callable::PipeSource(name))) => {
+            Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 let res = Value::Pipe(crate::value::Pipe(Arc::new(
-                    crate::value::PipeVal::Source { name, args },
+                    crate::value::PipeVal::Source {
+                        name: Arc::clone(name),
+                        args,
+                    },
                 )));
                 if is_tail {
                     if let Some(popped) = frames.pop() {
@@ -558,9 +564,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                 stack.push(res);
                 Ok(None)
             }
-            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
+            Value::Func(Func(Callable::Closure {
+                chunk_id,
+                ref captures,
+            })) => {
                 if is_tail {
-                    let new_frame = self.make_frame(chunk_id, &captures, args, pos)?;
+                    let new_frame = self.make_frame(chunk_id, captures, args, pos)?;
                     if let Some(last) = frames.last_mut() {
                         let old = std::mem::replace(last, new_frame);
                         self.release_frame(&old);
@@ -573,7 +582,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if base_depth + frames.len() >= self.limits.max_depth {
                         return body_error("recursion too deep", pos);
                     }
-                    let new_frame = self.make_frame(chunk_id, &captures, args, pos)?;
+                    let new_frame = self.make_frame(chunk_id, captures, args, pos)?;
                     frames.push(new_frame);
                     self.depth = base_depth + frames.len();
                     Ok(None)
