@@ -116,5 +116,5 @@ it runs at least one test.
 - [x] T3 Add `Value::Tuple` EDN `(tuple v1 .. vn)` serialization (`src/edn_codec.rs`, `src/journal.rs`, `src/artifact.rs`), `CommandType::Tuple(Vec<CommandType>)` host IO command boundary support (`src/io.rs`), user-facing README docs, and `tuple_codec_and_io` tests (after: T2).
 - [x] G1 Run `cargo test tuple_typing` and verify tuple inference, diagnostics, equatability, and `fst`/`snd` pass (after: T1).
 - [x] G2 Run `cargo test tuple_eval_and_patterns` and verify tuple evaluation, destructuring in `let`/`match`, and memory budget accounting pass (after: T2).
-- [ ] G3 Run `cargo test --all-features tuple_codec_and_io` and `cargo test --all-features journal_corpus_v1` and verify EDN round-tripping and `CommandType::Tuple` pass (after: T3).
+- [x] G3 Run `cargo test --all-features tuple_codec_and_io` and `cargo test --all-features journal_corpus_v1` and verify EDN round-tripping and `CommandType::Tuple` pass (after: T3).
 
