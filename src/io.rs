@@ -365,6 +365,15 @@ impl IoCache {
     pub fn from_text(text: &str) -> Result<Self, crate::ArtifactError> {
         crate::artifact::cache_from_text(text, crate::syntax::SourceLimits::default())
     }
+
+    /// Restores a continuation cache snapshot previously serialized by [`IoCache::to_text`]
+    /// under custom [`crate::SourceLimits`].
+    pub fn from_text_with(
+        text: &str,
+        limits: crate::syntax::SourceLimits,
+    ) -> Result<Self, crate::ArtifactError> {
+        crate::artifact::cache_from_text(text, limits)
+    }
 }
 
 pub(crate) fn drive_step(

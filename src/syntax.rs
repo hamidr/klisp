@@ -29,6 +29,323 @@ impl Default for SourceLimits {
     }
 }
 
+/// Pre-expansion summary of a single klisp declaration form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormInfo {
+    /// Leading symbol if the declaration is a non-empty list `(head ...)`.
+    pub head: Option<String>,
+    /// 1-based position of the head symbol (or of the form itself when `head` is `None`).
+    pub head_pos: Pos,
+    /// 1-based position of the declaration form.
+    pub form_pos: Pos,
+    /// `true` if any top-level or nested list in `source` is headed by `defsyntax`.
+    pub has_defsyntax: bool,
+    /// Byte offset in `source` immediately after the declaration form.
+    pub byte_len: usize,
+}
+
+struct CharCursor<'a> {
+    iter: std::iter::Peekable<std::str::CharIndices<'a>>,
+    line: u32,
+    col: u32,
+    max_bytes: usize,
+}
+
+impl<'a> CharCursor<'a> {
+    fn new(input: &'a str, max_bytes: usize) -> Self {
+        Self {
+            iter: input.char_indices().peekable(),
+            line: 1,
+            col: 1,
+            max_bytes,
+        }
+    }
+
+    fn peek_char(&mut self) -> Option<(usize, char, Pos)> {
+        self.iter.peek().copied().map(|(idx, ch)| {
+            (
+                idx,
+                ch,
+                Pos {
+                    line: self.line,
+                    col: self.col,
+                },
+            )
+        })
+    }
+
+    fn next_char(&mut self) -> Result<Option<(usize, char, Pos, usize)>, Diagnostic> {
+        let Some((idx, ch)) = self.iter.next() else {
+            return Ok(None);
+        };
+        let pos = Pos {
+            line: self.line,
+            col: self.col,
+        };
+        let end_idx = idx + ch.len_utf8();
+        if end_idx > self.max_bytes {
+            return Err(Diagnostic::unplaced(format!(
+                "declaration is larger than {} bytes",
+                self.max_bytes
+            )));
+        }
+        if ch == '\n' {
+            self.line = self.line.saturating_add(1);
+            self.col = 1;
+        } else {
+            self.col = self.col.saturating_add(1);
+        }
+        Ok(Some((idx, ch, pos, end_idx)))
+    }
+}
+
+/// Scans one balanced klisp form from the start of `input` under `limits` and
+/// returns the byte offset immediately after the form.
+///
+/// Leading whitespace, commas, and `;` line comments are skipped. String
+/// escapes (`\"`, `\\`), character literals (`\(`, `\)`, `\.`, `\space`), quote
+/// prefixes (`'`), and metadata prefixes (`^type`, `^(io _)`) are respected.
+/// Unclosed openers, unmatched/mismatched closers, and unterminated string
+/// literals return a [`Diagnostic`] with their 1-based [`Pos`].
+pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Diagnostic> {
+    let mut cursor = CharCursor::new(input, limits.max_bytes);
+    let mut stack: Vec<(char, Pos)> = Vec::new();
+    let mut pending_top_forms: usize = 1;
+    let mut started = false;
+    let mut last_prefix_pos = Pos { line: 1, col: 1 };
+
+    while let Some((_, ch, pos, end_idx)) = cursor.next_char()? {
+        if ch.is_whitespace() || ch == ',' {
+            continue;
+        }
+        if ch == ';' {
+            while let Some((_, c, _, _)) = cursor.next_char()? {
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if ch == '\'' {
+            started = true;
+            last_prefix_pos = pos;
+            continue;
+        }
+        if ch == '^' {
+            started = true;
+            last_prefix_pos = pos;
+            if stack.is_empty() {
+                pending_top_forms = pending_top_forms.saturating_add(1);
+            }
+            continue;
+        }
+        if ch == '"' {
+            started = true;
+            let mut closed_end = None;
+            while let Some((_, c, _, s_end)) = cursor.next_char()? {
+                if c == '\\' {
+                    if cursor.next_char()?.is_none() {
+                        return Err(Diagnostic::new(
+                            "unexpected end of input: unterminated string literal",
+                            pos,
+                        ));
+                    }
+                } else if c == '"' {
+                    closed_end = Some(s_end);
+                    break;
+                }
+            }
+            let Some(s_end) = closed_end else {
+                return Err(Diagnostic::new(
+                    "unexpected end of input: unterminated string literal",
+                    pos,
+                ));
+            };
+            if stack.is_empty() {
+                pending_top_forms = pending_top_forms.saturating_sub(1);
+                if pending_top_forms == 0 {
+                    return Ok(s_end);
+                }
+            }
+            continue;
+        }
+        if ch == '\\' {
+            started = true;
+            let Some((_, _, _, mut c_end)) = cursor.next_char()? else {
+                return Err(Diagnostic::new("invalid character literal", pos));
+            };
+            while let Some((_, next_c, _)) = cursor.peek_char() {
+                if next_c.is_ascii_alphanumeric() {
+                    let Some((_, _, _, next_end)) = cursor.next_char()? else {
+                        break;
+                    };
+                    c_end = next_end;
+                } else {
+                    break;
+                }
+            }
+            if stack.is_empty() {
+                pending_top_forms = pending_top_forms.saturating_sub(1);
+                if pending_top_forms == 0 {
+                    return Ok(c_end);
+                }
+            }
+            continue;
+        }
+        if ch == '#' && matches!(cursor.peek_char(), Some((_, '{', _))) {
+            let Some((_, _, brace_pos, _)) = cursor.next_char()? else {
+                unreachable!();
+            };
+            started = true;
+            stack.push(('{', brace_pos));
+            if stack.len() > limits.max_nesting {
+                return Err(Diagnostic::new(
+                    format!(
+                        "declaration nests forms more than {} levels deep",
+                        limits.max_nesting
+                    ),
+                    pos,
+                ));
+            }
+            continue;
+        }
+        if matches!(ch, '(' | '[' | '{') {
+            started = true;
+            stack.push((ch, pos));
+            if stack.len() > limits.max_nesting {
+                return Err(Diagnostic::new(
+                    format!(
+                        "declaration nests forms more than {} levels deep",
+                        limits.max_nesting
+                    ),
+                    pos,
+                ));
+            }
+            continue;
+        }
+        if matches!(ch, ')' | ']' | '}') {
+            let Some((open, open_pos)) = stack.pop() else {
+                return Err(Diagnostic::new(format!("unmatched `{ch}`"), pos));
+            };
+            let expected = match open {
+                '(' => ')',
+                '[' => ']',
+                '{' => '}',
+                _ => ')',
+            };
+            if ch != expected {
+                return Err(Diagnostic::new(
+                    format!(
+                        "unmatched `{ch}`: expected `{expected}` to close `{open}` opened at line {}, col {}",
+                        open_pos.line, open_pos.col
+                    ),
+                    pos,
+                ));
+            }
+            if stack.is_empty() {
+                pending_top_forms = pending_top_forms.saturating_sub(1);
+                if pending_top_forms == 0 {
+                    return Ok(end_idx);
+                }
+            }
+            continue;
+        }
+        started = true;
+        let mut atom_end = end_idx;
+        while let Some((_, next_c, _)) = cursor.peek_char() {
+            if next_c.is_whitespace()
+                || matches!(next_c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '"')
+            {
+                break;
+            }
+            let Some((_, _, _, next_end)) = cursor.next_char()? else {
+                break;
+            };
+            atom_end = next_end;
+        }
+        if stack.is_empty() {
+            pending_top_forms = pending_top_forms.saturating_sub(1);
+            if pending_top_forms == 0 {
+                return Ok(atom_end);
+            }
+        }
+    }
+
+    if let Some((open, open_pos)) = stack.pop() {
+        return Err(Diagnostic::new(
+            format!(
+                "unexpected end of input: unclosed `{open}` opened at line {}, col {}",
+                open_pos.line, open_pos.col
+            ),
+            open_pos,
+        ));
+    }
+    if started {
+        return Err(Diagnostic::new(
+            "unexpected end of input: a form is not closed",
+            last_prefix_pos,
+        ));
+    }
+    Err(Diagnostic::unplaced("the declaration is empty"))
+}
+
+/// Parses `source` under `limits` before macro expansion and reports the
+/// declaration's leading head symbol, its position, and whether any top-level
+/// or nested list is headed by `defsyntax`.
+pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diagnostic> {
+    check_limits_with(source, limits)?;
+    let mut reader = SourceReader::new(source);
+    let mut defs = Vec::new();
+    let mut body: Option<(Syntax, usize)> = None;
+    loop {
+        let node = parse(&mut reader).map_err(|e| read_error(&e))?;
+        if is_eof_node(&node, source) {
+            break;
+        }
+        let end_byte = node.span.1.ptr;
+        let form = from_node(&node);
+        if body.is_none() && form.is_defsyntax() {
+            defs.push((form, end_byte));
+        } else if body.is_none() {
+            body = Some((form, end_byte));
+        } else {
+            return Err(Diagnostic::new(
+                "a declaration is exactly one form; this starts a second one",
+                form.pos,
+            ));
+        }
+    }
+    let had_defs = !defs.is_empty();
+    let (main_form, byte_len) = match body {
+        Some(pair) => pair,
+        None => {
+            if let Some((first_def, end_byte)) = defs.into_iter().next() {
+                (first_def, end_byte)
+            } else {
+                return Err(Diagnostic::unplaced("the declaration is empty"));
+            }
+        }
+    };
+    let has_defsyntax = had_defs || main_form.contains_defsyntax().is_some();
+    let (head, head_pos) = match &main_form.kind {
+        SyntaxKind::List(items) => match items.first() {
+            Some(first) => match &first.kind {
+                SyntaxKind::Symbol(s) => (Some(s.to_string()), first.pos),
+                _ => (None, first.pos),
+            },
+            None => (None, main_form.pos),
+        },
+        _ => (None, main_form.pos),
+    };
+    Ok(FormInfo {
+        head,
+        head_pos,
+        form_pos: main_form.pos,
+        has_defsyntax,
+        byte_len,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Syntax {
     pub(crate) kind: SyntaxKind,
@@ -58,13 +375,28 @@ impl Syntax {
         Self { kind, pos }
     }
 
-    #[cfg(any(feature = "macros", feature = "modules"))]
     pub(crate) fn is_defsyntax(&self) -> bool {
         matches!(
             &self.kind,
             SyntaxKind::List(items)
                 if matches!(items.first().map(|n| &n.kind), Some(SyntaxKind::Symbol(s)) if s.as_ref() == "defsyntax")
         )
+    }
+
+    pub(crate) fn contains_defsyntax(&self) -> Option<Pos> {
+        if self.is_defsyntax() {
+            return Some(self.pos);
+        }
+        match &self.kind {
+            SyntaxKind::Quote(inner) => inner.contains_defsyntax(),
+            SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+                items.iter().find_map(Syntax::contains_defsyntax)
+            }
+            SyntaxKind::Map(entries) => entries
+                .iter()
+                .find_map(|(k, v)| k.contains_defsyntax().or_else(|| v.contains_defsyntax())),
+            _ => None,
+        }
     }
 
     #[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
@@ -248,6 +580,7 @@ pub(crate) fn parse_prelude_forms_with(
 pub(crate) fn parse_declaration_forms_with(
     source: &str,
     limits: SourceLimits,
+    forbid_user_macros: bool,
 ) -> Result<(Vec<Syntax>, Syntax), Diagnostic> {
     check_limits_with(source, limits)?;
     let mut reader = SourceReader::new(source);
@@ -264,6 +597,12 @@ pub(crate) fn parse_declaration_forms_with(
         }
         let form = from_node(&node);
         if form.is_defsyntax() {
+            if forbid_user_macros {
+                return Err(Diagnostic::new(
+                    "defsyntax is not allowed in declarations",
+                    form.pos,
+                ));
+            }
             defs.push(form);
         } else {
             break form;

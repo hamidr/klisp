@@ -1093,6 +1093,33 @@ fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
     }
 }
 
+/// Extracts the macro-free `:expanded` klisp source from a serialized
+/// [`CompiledFn`] artifact regardless of its `:version` number.
+///
+/// Hosts can call this when [`CompiledFn::from_artifact_text`] returns
+/// [`ArtifactError::UnsupportedVersion`] after a `klisp` upgrade and
+/// re-declare the function from the returned source string.
+pub fn artifact_expanded_text(text: &str) -> Result<String, ArtifactError> {
+    artifact_expanded_text_with(text, SourceLimits::default())
+}
+
+/// Extracts the macro-free `:expanded` klisp source from a serialized
+/// [`CompiledFn`] artifact under custom [`SourceLimits`], regardless of its
+/// `:version` number.
+pub fn artifact_expanded_text_with(
+    text: &str,
+    limits: SourceLimits,
+) -> Result<String, ArtifactError> {
+    let root = parse_single_root(text, limits)?;
+    let NodeKind::Map(pairs, _) = &root.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "root must be a map".to_string(),
+        ));
+    };
+    let _ver = decode_int_field(pairs, "version")?;
+    decode_str_field(pairs, "expanded")
+}
+
 pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledFn, ArtifactError> {
     let root = parse_single_root(text, limits)?;
     let NodeKind::Map(pairs, _) = &root.kind else {

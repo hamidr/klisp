@@ -180,3 +180,287 @@ fn given_a_clojure_defn_at_the_top_when_compiled_then_the_error_names_the_fn_for
         "{text}"
     );
 }
+
+#[test]
+fn host_parser_composition() {
+    use crate::{inspect_form, scan_balanced_form, FormInfo, Pos, SourceLimits};
+
+    let limits = SourceLimits::default();
+
+    // 1. Balanced form prefix scanning with trailing host delimiter `.` and next statement
+    let host_slice = r#"(fn [score]
+  ; ignore unmatched ( in comment and .) in string
+  (cond (>= score 90) "gold.)\"("
+        (>= score 50) (str '(\( \. \) \space))
+        :else         "bronze")).
++#fn next (fn [x] x)."#;
+    let end = scan_balanced_form(host_slice, limits).expect("balanced prefix");
+    assert_eq!(
+        &host_slice[..end],
+        r#"(fn [score]
+  ; ignore unmatched ( in comment and .) in string
+  (cond (>= score 90) "gold.)\"("
+        (>= score 50) (str '(\( \. \) \space))
+        :else         "bronze"))"#
+    );
+    assert_eq!(&host_slice[end..end + 1], ".");
+
+    // Vectors, maps, sets, quotes, and metadata prefixes
+    let vec_slice = "[1 #{:a :b} {:k \"v)\"}] trailing";
+    let vec_end = scan_balanced_form(vec_slice, limits).expect("balanced vector");
+    assert_eq!(&vec_slice[..vec_end], "[1 #{:a :b} {:k \"v)\"}]");
+
+    let quoted_slice = "'(1 2 3) rest";
+    let quoted_end = scan_balanced_form(quoted_slice, limits).expect("balanced quote");
+    assert_eq!(&quoted_slice[..quoted_end], "'(1 2 3)");
+
+    let meta_slice = "^(io _) (fn [x] x).";
+    let meta_end = scan_balanced_form(meta_slice, limits).expect("balanced meta form");
+    assert_eq!(&meta_slice[..meta_end], "^(io _) (fn [x] x)");
+
+    // Unclosed opener reports exact 1-based line and column of the opener
+    let unclosed = "(fn [x]\n  (+ x 1)";
+    let err = scan_balanced_form(unclosed, limits).unwrap_err();
+    assert_eq!(err.pos, Some(Pos { line: 1, col: 1 }));
+    assert!(err.message.contains("unclosed `(`"), "{}", err.message);
+
+    // Mismatched closer reports exact 1-based line and column of the closer
+    let mismatched = "(fn [x)\n  x)";
+    let err = scan_balanced_form(mismatched, limits).unwrap_err();
+    assert_eq!(err.pos, Some(Pos { line: 1, col: 7 }));
+    assert!(err.message.contains("unmatched `)`"), "{}", err.message);
+
+    // Unmatched closer at top level
+    let extra_close = ") (fn [x] x)";
+    let err = scan_balanced_form(extra_close, limits).unwrap_err();
+    assert_eq!(err.pos, Some(Pos { line: 1, col: 1 }));
+    assert!(err.message.contains("unmatched `)`"), "{}", err.message);
+
+    // Unterminated string reports opening quote position
+    let unterm_str = "(fn [x]\n  \"hello)";
+    let err = scan_balanced_form(unterm_str, limits).unwrap_err();
+    assert_eq!(err.pos, Some(Pos { line: 2, col: 3 }));
+    assert!(
+        err.message.contains("unterminated string"),
+        "{}",
+        err.message
+    );
+
+    // Empty input / comment-only input
+    let empty_err = scan_balanced_form("   ; only comment\n  ", limits).unwrap_err();
+    assert!(empty_err.message.contains("empty"), "{}", empty_err.message);
+
+    // Nesting and byte limits
+    let deep_err = scan_balanced_form(
+        "((((1))))",
+        SourceLimits {
+            max_bytes: 1024,
+            max_nesting: 3,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        deep_err.message.contains("more than 3 levels deep"),
+        "{}",
+        deep_err.message
+    );
+
+    let large_err = scan_balanced_form(
+        "(fn [x] (+ x 123456))",
+        SourceLimits {
+            max_bytes: 10,
+            max_nesting: 10,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        large_err.message.contains("larger than 10 bytes"),
+        "{}",
+        large_err.message
+    );
+
+    // 2. Pre-expansion form inspection
+    let fn_info = inspect_form("  (fn [x] (+ x 1))", limits).expect("inspect fn");
+    assert_eq!(
+        fn_info,
+        FormInfo {
+            head: Some("fn".to_string()),
+            head_pos: Pos { line: 1, col: 4 },
+            form_pos: Pos { line: 1, col: 3 },
+            has_defsyntax: false,
+            byte_len: 18,
+        }
+    );
+
+    let pred_info = inspect_form("(pred [x] (> x 0))", limits).expect("inspect pred");
+    assert_eq!(pred_info.head.as_deref(), Some("pred"));
+    assert_eq!(pred_info.head_pos, Pos { line: 1, col: 2 });
+    assert!(!pred_info.has_defsyntax);
+
+    let reserved_info = inspect_form("(trigger [x] x)", limits).expect("inspect trigger");
+    assert_eq!(reserved_info.head.as_deref(), Some("trigger"));
+
+    let top_macro_info = inspect_form("(defsyntax m ([?x] ?x))\n(fn [x] (m x))", limits)
+        .expect("inspect with top-level defsyntax");
+    assert_eq!(top_macro_info.head.as_deref(), Some("fn"));
+    assert!(top_macro_info.has_defsyntax);
+
+    let only_macro_info =
+        inspect_form("(defsyntax m ([?x] ?x))", limits).expect("inspect standalone defsyntax");
+    assert_eq!(only_macro_info.head.as_deref(), Some("defsyntax"));
+    assert!(only_macro_info.has_defsyntax);
+
+    let nested_macro_info =
+        inspect_form("(fn [x] (defsyntax m ([?y] ?y)))", limits).expect("inspect nested defsyntax");
+    assert_eq!(nested_macro_info.head.as_deref(), Some("fn"));
+    assert!(nested_macro_info.has_defsyntax);
+}
+
+#[test]
+fn host_dialect_and_diagnostics() {
+    use crate::{compile_core, Pos};
+
+    // 1. Coordinate-frame offsetting on Pos and Diagnostic
+    let p_line1 = Pos { line: 1, col: 3 };
+    assert_eq!(p_line1.offset_by(3, 12), Pos { line: 3, col: 14 });
+
+    let p_line2 = Pos { line: 2, col: 8 };
+    assert_eq!(p_line2.offset_by(3, 12), Pos { line: 4, col: 8 });
+
+    let body = "(fn [score]\n  (cond (>= score 90) \"gold\"\n        (>= score \"50\") \"silver\"\n        :else \"bronze\"))";
+    let diag = compile_core("tier", body).err().expect("type error");
+    assert_eq!(diag.pos, Some(Pos { line: 3, col: 19 }));
+
+    let shifted = diag.clone().with_base_pos(3, 12);
+    assert_eq!(shifted.pos, Some(Pos { line: 5, col: 19 }));
+
+    let rendered = diag.render_with_base("+#fn tier", body, 3, 12);
+    assert_eq!(
+        rendered,
+        "+#fn tier, line 5, col 19: expected int, found text\n          (>= score \"50\") \"silver\"\n                    ^"
+    );
+
+    let line1_body = "(fn [score] (if score 1 \"a\"))";
+    let line1_diag = compile_core("tier", line1_body)
+        .err()
+        .expect("line 1 type error");
+    assert_eq!(line1_diag.pos, Some(Pos { line: 1, col: 25 }));
+    let line1_rendered = line1_diag.render_with_base("+#fn tier", line1_body, 3, 12);
+    assert_eq!(
+        line1_rendered,
+        "+#fn tier, line 3, col 36: expected int, found text\n  (fn [score] (if score 1 \"a\"))\n                          ^"
+    );
+
+    // 2. Dialect::forbid_user_macros allows host prelude macros but refuses user defsyntax
+    #[cfg(feature = "macros")]
+    {
+        use crate::{declare_with, Dialect};
+
+        let dialect = Dialect::new()
+            .with_standard_prelude()
+            .forbid_user_macros(true);
+        assert!(dialect.user_macros_forbidden());
+
+        let pred_fn = declare_with(&dialect, "positive", "(pred [x] (> x 0))")
+            .expect("host prelude macro `pred` must expand when user macros are forbidden");
+        assert_eq!(pred_fn.signature().to_string(), "(int) -> bool");
+
+        let top_def = "(defsyntax my_id ([?x] ?x))\n(fn [x] (my_id x))";
+        let err = declare_with(&dialect, "f", top_def).unwrap_err();
+        assert_eq!(err.pos, Some(Pos { line: 1, col: 1 }));
+        assert_eq!(err.message, "defsyntax is not allowed in declarations");
+
+        let standalone_def = "(defsyntax my_id ([?x] ?x))";
+        let err = declare_with(&dialect, "f", standalone_def).unwrap_err();
+        assert_eq!(err.pos, Some(Pos { line: 1, col: 1 }));
+        assert_eq!(err.message, "defsyntax is not allowed in declarations");
+
+        let nested_def = "(fn [x]\n  (defsyntax my_id ([?y] ?y)))";
+        let err = declare_with(&dialect, "f", nested_def).unwrap_err();
+        assert_eq!(err.pos, Some(Pos { line: 2, col: 3 }));
+        assert_eq!(err.message, "defsyntax is not allowed in declarations");
+    }
+}
+
+#[test]
+fn artifact_version_fallback() {
+    use crate::{
+        artifact_expanded_text, artifact_expanded_text_with, declare, ArtifactError, CompiledFn,
+        Limits, SourceLimits, Value, DEFAULT_FUEL,
+    };
+
+    let orig = declare(
+        "tier",
+        r#"(fn [score]
+             (cond (>= score 90) "gold"
+                   (>= score 50) "silver"
+                   :else         "bronze"))"#,
+    )
+    .expect("declare tier");
+    let artifact_v1 = orig.to_artifact_text();
+    assert!(artifact_v1.starts_with("{:version 1 "));
+
+    for bumped_ver in [0i64, 2, 999] {
+        let bumped = artifact_v1.replacen("{:version 1 ", &format!("{{:version {bumped_ver} "), 1);
+        let err =
+            CompiledFn::from_artifact_text_with(&bumped, SourceLimits::default()).unwrap_err();
+        assert_eq!(err, ArtifactError::UnsupportedVersion(bumped_ver));
+
+        let expanded = artifact_expanded_text_with(&bumped, SourceLimits::default())
+            .expect("extract :expanded across artifact version");
+        assert_eq!(expanded, orig.expanded());
+        assert_eq!(
+            artifact_expanded_text(&bumped).expect("default limits"),
+            orig.expanded()
+        );
+
+        let recompiled = declare("tier", &expanded).expect("recompile from :expanded");
+        assert_eq!(recompiled.signature(), orig.signature());
+        let lim = Limits::unbounded(DEFAULT_FUEL);
+        for s in [95, 60, 10] {
+            assert_eq!(
+                recompiled.call(&[Value::Int(s)], &lim).result,
+                orig.call(&[Value::Int(s)], &lim).result
+            );
+        }
+    }
+
+    #[cfg(feature = "macros")]
+    {
+        use crate::{declare_with, Dialect};
+
+        let dialect = Dialect::new()
+            .with_standard_prelude()
+            .forbid_user_macros(true);
+        let pred_fn =
+            declare_with(&dialect, "adult", "(pred [age] (>= age 18))").expect("declare pred");
+        let future_artifact =
+            pred_fn
+                .to_artifact_text()
+                .replacen("{:version 1 ", "{:version 42 ", 1);
+        assert_eq!(
+            CompiledFn::from_artifact_text(&future_artifact).unwrap_err(),
+            ArtifactError::UnsupportedVersion(42)
+        );
+        let expanded =
+            artifact_expanded_text(&future_artifact).expect("extract macro-free :expanded");
+        // Re-declaring from :expanded succeeds with an empty Dialect (no macro prelude required)
+        let recompiled = declare("adult", &expanded).expect("recompile macro-free :expanded");
+        assert_eq!(recompiled.signature(), pred_fn.signature());
+        let lim = Limits::unbounded(DEFAULT_FUEL);
+        assert_eq!(
+            recompiled.call(&[Value::Int(21)], &lim).result.unwrap(),
+            Value::Bool(true)
+        );
+    }
+
+    #[cfg(feature = "io")]
+    {
+        use crate::IoCache;
+        let cache = IoCache::new();
+        let text = cache.to_text();
+        let restored =
+            IoCache::from_text_with(&text, SourceLimits::default()).expect("cache from_text_with");
+        assert_eq!(restored.to_text(), text);
+    }
+}

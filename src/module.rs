@@ -185,6 +185,12 @@ fn collect_single_decl(
             continue;
         }
         if form.is_defsyntax() {
+            if dialect.forbid_user_macros {
+                return Err(Diagnostic::new(
+                    "defsyntax is not allowed in declarations",
+                    form.pos,
+                ));
+            }
             if !body_forms.is_empty() {
                 return Err(Diagnostic::new(
                     "a declaration is exactly one form; this starts a second one",
@@ -297,6 +303,12 @@ fn collect_source(
         if form.is_defsyntax() {
             #[cfg(feature = "macros")]
             {
+                if dialect.forbid_user_macros {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        form.pos,
+                    ));
+                }
                 state.macro_defs.push((source_name.to_string(), form));
                 continue;
             }
@@ -309,6 +321,15 @@ fn collect_source(
             }
         }
         let (def_name, body) = lower::parse_def_header(&form)?;
+        #[cfg(feature = "macros")]
+        if dialect.forbid_user_macros {
+            if let Some(pos) = body.contains_defsyntax() {
+                return Err(Diagnostic::new(
+                    "defsyntax is not allowed in declarations",
+                    pos,
+                ));
+            }
+        }
         state.fn_defs.push(RawDef {
             name: def_name,
             source_name: source_name.to_string(),

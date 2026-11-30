@@ -42,7 +42,7 @@ mod testkit;
 #[cfg(test)]
 mod typing_tests;
 
-pub use artifact::ArtifactError;
+pub use artifact::{artifact_expanded_text, artifact_expanded_text_with, ArtifactError};
 pub use ast::Pos;
 pub use budget::{
     Budget, BudgetExceeded, Limits, Unlimited, CANCEL_POLL_STEPS, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
@@ -65,7 +65,10 @@ pub use module::read_confined_file;
 #[cfg(feature = "modules")]
 pub use module::{declare_module, Module};
 pub use signature::{BoundaryType, Signature};
-pub use syntax::{SourceLimits, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES};
+pub use syntax::{
+    inspect_form, scan_balanced_form, FormInfo, SourceLimits, DEFAULT_MAX_NESTING,
+    DEFAULT_MAX_SOURCE_BYTES,
+};
 #[cfg(feature = "pipe")]
 pub use value::{Func, Pipe, PipeTerminal, PipeVal};
 pub use value::{Key, ListVal, Value};
@@ -97,6 +100,8 @@ pub struct Dialect {
     preludes: Vec<String>,
     #[cfg(feature = "macros")]
     expansion_limits: ExpansionLimits,
+    #[cfg(feature = "macros")]
+    pub(crate) forbid_user_macros: bool,
     #[cfg(feature = "include")]
     loader: Option<IncludeLoader>,
 }
@@ -113,6 +118,7 @@ impl std::fmt::Debug for Dialect {
         {
             s.field("preludes", &self.preludes);
             s.field("expansion_limits", &self.expansion_limits);
+            s.field("forbid_user_macros", &self.forbid_user_macros);
         }
         #[cfg(feature = "include")]
         s.field("has_loader", &self.loader.is_some());
@@ -198,6 +204,21 @@ impl Dialect {
         self.expansion_limits
     }
 
+    /// When set to `true`, refuses `(defsyntax ...)` in user-supplied declaration
+    /// and module sources while still expanding macros registered via
+    /// [`Dialect::prelude`] or [`Dialect::with_standard_prelude`].
+    #[cfg(feature = "macros")]
+    pub fn forbid_user_macros(mut self, forbid: bool) -> Self {
+        self.forbid_user_macros = forbid;
+        self
+    }
+
+    /// Returns `true` if user-supplied `(defsyntax ...)` forms are forbidden.
+    #[cfg(feature = "macros")]
+    pub fn user_macros_forbidden(&self) -> bool {
+        self.forbid_user_macros
+    }
+
     /// Registers a custom source loader for `(include "name")` forms.
     #[cfg(feature = "include")]
     pub fn with_loader<F>(mut self, loader: F) -> Self
@@ -249,8 +270,25 @@ pub(crate) fn compile_core_with(
         #[cfg(feature = "include")]
         let (local_defs, body) = module::parse_declaration_with_includes(dialect, name, source)?;
         #[cfg(not(feature = "include"))]
-        let (local_defs, body) =
-            syntax::parse_declaration_forms_with(source, dialect.source_limits)?;
+        let (local_defs, body) = syntax::parse_declaration_forms_with(
+            source,
+            dialect.source_limits,
+            dialect.forbid_user_macros,
+        )?;
+        if dialect.forbid_user_macros {
+            if let Some(def) = local_defs.first() {
+                return Err(Diagnostic::new(
+                    "defsyntax is not allowed in declarations",
+                    def.pos,
+                ));
+            }
+            if let Some(pos) = body.contains_defsyntax() {
+                return Err(Diagnostic::new(
+                    "defsyntax is not allowed in declarations",
+                    pos,
+                ));
+            }
+        }
         macros::expand_declaration(
             &dialect.preludes,
             &local_defs,

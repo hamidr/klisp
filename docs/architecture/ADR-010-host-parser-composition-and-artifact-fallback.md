@@ -136,5 +136,5 @@ it runs at least one test.
 
 ## Tasks
 
-- [ ] T1 Add `scan_balanced_form`, `FormInfo`, `inspect_form`, `Dialect::forbid_user_macros`, `Pos::offset_by`, `Diagnostic::with_base_pos` / `render_with_base`, `artifact_expanded_text` / `artifact_expanded_text_with`, `IoCache::from_text_with`, user-facing `README.md` docs, and unit tests (`src/syntax.rs`, `src/ast.rs`, `src/diag.rs`, `src/artifact.rs`, `src/io.rs`, `src/lib.rs`, `src/module.rs`, `README.md`).
+- [x] T1 Add `scan_balanced_form`, `FormInfo`, `inspect_form`, `Dialect::forbid_user_macros`, `Pos::offset_by`, `Diagnostic::with_base_pos` / `render_with_base`, `artifact_expanded_text` / `artifact_expanded_text_with`, `IoCache::from_text_with`, user-facing `README.md` docs, and unit tests (`src/syntax.rs`, `src/ast.rs`, `src/diag.rs`, `src/artifact.rs`, `src/io.rs`, `src/lib.rs`, `src/module.rs`, `README.md`).
 - [ ] G1 Run `cargo test --all-features host_parser_composition`, `cargo test --all-features host_dialect_and_diagnostics`, and `cargo test --all-features artifact_version_fallback` and verify all three gates pass (after: T1).

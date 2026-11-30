@@ -47,7 +47,17 @@ assert_eq!(outcome.result.unwrap(), Value::text("gold"));
 let artifact = tier.to_artifact_text();
 let restored = klisp::CompiledFn::from_artifact_text(&artifact).expect("valid artifact");
 assert_eq!(restored.signature(), tier.signature());
+assert_eq!(klisp::artifact_expanded_text(&artifact).unwrap(), tier.expanded());
 ```
+
+When embedding `klisp` inside a larger host statement grammar, use
+`scan_balanced_form` to locate the end of a balanced s-expression prefix,
+`inspect_form` to inspect the declaration's leading head symbol and detect
+`defsyntax` before macro expansion, `Pos::offset_by` /
+`Diagnostic::render_with_base` to frame diagnostics in the outer request's line
+and column coordinates, and `artifact_expanded_text` /
+`artifact_expanded_text_with` to extract macro-free `:expanded` source across
+artifact format version upgrades.
 
 ## IO as values (`io` feature)
 
@@ -307,7 +317,8 @@ Optional language capabilities are selected through Cargo features:
   closure invocation via `CompiledFn::apply_func` and `CompiledFn::step_func`.
 - `macros`: hygienic pattern macros (`defsyntax`, `?x`, `...`), host preludes
   via `Dialect::prelude`, opt-in `STANDARD_PRELUDE` (`pred`, `action`, `io/do`)
-  via `Dialect::with_standard_prelude`, configurable `ExpansionLimits`, and
+  via `Dialect::with_standard_prelude`, `Dialect::forbid_user_macros` to
+  restrict `defsyntax` to host preludes, configurable `ExpansionLimits`, and
   macro-free source via `CompiledFn::expanded()`.
 - `include`: `(include "name")` via `Dialect::with_loader` with cycle detection
   and cumulative `SourceLimits`.
