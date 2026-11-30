@@ -1,16 +1,16 @@
 ---
-id: ADR-008
+id: ADR-009
 title: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
 status: accepted
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate
-depends_on: [ADR-001, ADR-004, ADR-005, ADR-006, ADR-007]
+depends_on: [ADR-001, ADR-004, ADR-005, ADR-006, ADR-007, ADR-008]
 supersedes: []
 superseded_by: []
 ---
 
-# ADR-008: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
+# ADR-009: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
 
 ## Context
 
@@ -137,7 +137,7 @@ back-pressured, bounded-memory or infinite stream processing:
   turns a bounded-memory stream of $10^6$ items into an unbounded in-memory and
   on-disk journal, defeating streaming back-pressure.
 - **Effectful per-element callbacks (`pipe/eval_map`, `pipe/for_each` taking
-  `(fn (A) (io B))`) in ADR-008**: either requires an unjournaled side-effect
+  `(fn (A) (io B))`) in ADR-009**: either requires an unjournaled side-effect
   runner that breaks ADR-001's replay guarantee or a per-element sub-journal
   that breaks streaming memory bounds; keeping stream callbacks pure keeps all
   IO at the stream source and terminal boundaries.
