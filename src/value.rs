@@ -212,6 +212,70 @@ pub enum PipeVal {
     },
 }
 
+/// Longest upstream chain of stages a pipe may have. Every pass over a pipe,
+/// in klisp and in the hosts that run it, follows this chain, so a stage
+/// that would make it longer is a body error.
+#[cfg(feature = "pipe")]
+pub const MAX_PIPE_DEPTH: usize = 256;
+
+#[cfg(feature = "pipe")]
+impl PipeVal {
+    fn upstreams(&self) -> Vec<&PipeVal> {
+        match self {
+            PipeVal::FromList(_)
+            | PipeVal::Empty
+            | PipeVal::Once(_)
+            | PipeVal::Iterate { .. }
+            | PipeVal::Unfold { .. }
+            | PipeVal::Source { .. } => Vec::new(),
+            PipeVal::Map(up, _)
+            | PipeVal::Filter(up, _)
+            | PipeVal::FilterMap(up, _)
+            | PipeVal::FlatMap(up, _)
+            | PipeVal::Take(up, _)
+            | PipeVal::Drop(up, _)
+            | PipeVal::TakeWhile(up, _)
+            | PipeVal::Chunks(up, _)
+            | PipeVal::Enumerate(up)
+            | PipeVal::EvalMap(up, _)
+            | PipeVal::Scan { upstream: up, .. }
+            | PipeVal::ChunksTimeout { upstream: up, .. }
+            | PipeVal::Throttle { upstream: up, .. }
+            | PipeVal::Debounce { upstream: up, .. }
+            | PipeVal::Timeout { upstream: up, .. }
+            | PipeVal::DelayBy { upstream: up, .. } => vec![up.as_ref()],
+            PipeVal::Merge(ups) => ups.iter().map(Arc::as_ref).collect(),
+            PipeVal::Zip(a, b) => vec![a.as_ref(), b.as_ref()],
+        }
+    }
+
+    /// Number of stages on the longest upstream chain, this stage included.
+    pub fn depth(&self) -> usize {
+        let mut memo: std::collections::HashMap<*const PipeVal, usize> =
+            std::collections::HashMap::new();
+        let mut stack: Vec<(&PipeVal, bool)> = vec![(self, false)];
+        while let Some((node, children_done)) = stack.pop() {
+            let key: *const PipeVal = node;
+            if memo.contains_key(&key) {
+                continue;
+            }
+            let ups = node.upstreams();
+            if children_done {
+                let deepest = ups
+                    .iter()
+                    .map(|u| memo[&(*u as *const PipeVal)])
+                    .max()
+                    .unwrap_or(0);
+                memo.insert(key, deepest + 1);
+            } else {
+                stack.push((node, true));
+                stack.extend(ups.into_iter().map(|u| (u, false)));
+            }
+        }
+        memo[&(self as *const PipeVal)]
+    }
+}
+
 /// Stream terminal operation returning `(io R)` and yielded via [`crate::StepResult::Pipe`].
 #[cfg(feature = "pipe")]
 #[derive(Clone, Debug, PartialEq)]

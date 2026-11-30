@@ -70,7 +70,7 @@ pub use syntax::{
     DEFAULT_MAX_SOURCE_BYTES,
 };
 #[cfg(feature = "pipe")]
-pub use value::{Func, Pipe, PipeTerminal, PipeVal};
+pub use value::{Func, Pipe, PipeTerminal, PipeVal, MAX_PIPE_DEPTH};
 pub use value::{Key, ListVal, Value};
 
 /// Opt-in standard prelude defining `pred`, `action`, and `io/do`.
