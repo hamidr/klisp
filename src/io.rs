@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::budget::Limits;
-use crate::eval::{Machine, Program, Stop};
+use crate::eval::{CallFrame, Machine, Program, Stop, VmStep};
 use crate::journal::JournalError;
 use crate::signature::BoundaryType;
 use crate::types::Type;
@@ -301,6 +301,11 @@ pub(crate) enum ContFrame {
         done: Vec<Value>,
         remaining: Vec<Arc<IoVal>>,
     },
+    ResumeVm {
+        frames: Vec<CallFrame>,
+        stack: Vec<Value>,
+        wrap_done: bool,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -390,25 +395,49 @@ pub(crate) fn drive_step_cached(
         }
     }
     cache.snapshot = None;
-    let result = match m.call_top(args.clone()) {
-        Ok(val) if !ret_io => finish_pure(val, ret_optional, journal),
-        Ok(Value::Io(io)) => drive_io(
-            &mut m,
-            program,
-            &args,
-            io.0,
-            Vec::new(),
-            0,
-            ret_optional,
-            journal,
-            cache,
-            limits.max_steps,
-        ),
-        Ok(_) => Err(CallError::Body {
-            reason: "IO function did not return an io value".to_string(),
-            pos: Pos::default(),
-        }),
-        Err(stop) => Err(map_stop(stop)),
+    let result = if !ret_io {
+        match m.call_top(args.clone()) {
+            Ok(val) => finish_pure(val, ret_optional, journal),
+            Err(stop) => Err(map_stop(stop)),
+        }
+    } else {
+        match m.call_top_step(args.clone()) {
+            Ok(VmStep::Done(Value::Io(io))) => drive_io(
+                &mut m,
+                program,
+                &args,
+                io.0,
+                Vec::new(),
+                0,
+                ret_optional,
+                journal,
+                cache,
+                limits.max_steps,
+            ),
+            Ok(VmStep::Done(_)) => Err(CallError::Body {
+                reason: "IO function did not return an io value".to_string(),
+                pos: Pos::default(),
+            }),
+            Ok(VmStep::Await {
+                io, frames, stack, ..
+            }) => drive_io(
+                &mut m,
+                program,
+                &args,
+                io,
+                vec![ContFrame::ResumeVm {
+                    frames,
+                    stack,
+                    wrap_done: false,
+                }],
+                0,
+                ret_optional,
+                journal,
+                cache,
+                limits.max_steps,
+            ),
+            Err(stop) => Err(map_stop(stop)),
+        }
     };
     let fuel_used = m.used.saturating_sub(start);
     m.release_all();
@@ -425,50 +454,94 @@ pub(crate) fn drive_step_batch(
 ) -> BatchStepOutcome {
     let start = limits.fuel_spent;
     let mut m = Machine::with_used(program, &limits.limits, start);
-    let result = match m.call_top(args) {
-        Ok(val) if !ret_io => finish_pure(val, ret_optional, journal).map(|r| match r {
-            StepResult::Done(v) => BatchStepResult::Done(v),
-            StepResult::Command { index, command } => {
-                BatchStepResult::Commands(vec![IndexedCommand { index, command }])
-            }
-        }),
-        Ok(Value::Io(io)) => {
-            let mut cmd_index = 0usize;
-            let mut batch = Vec::new();
-            match reduce_batch(
-                &mut m,
-                program,
-                io.0,
-                journal,
-                &mut cmd_index,
-                &mut batch,
-                limits.max_steps,
-            ) {
-                Ok(IoVal::Done(v)) => {
-                    if cmd_index < journal.len() {
-                        Err(CallError::Journal {
-                            index: cmd_index,
-                            reason: "journal has extra entries after function completed"
-                                .to_string(),
-                        })
-                    } else {
-                        Ok(BatchStepResult::Done(wrap_optional(v, ret_optional)))
-                    }
+    let result = if !ret_io {
+        match m.call_top(args) {
+            Ok(val) => finish_pure(val, ret_optional, journal).map(|r| match r {
+                StepResult::Done(v) => BatchStepResult::Done(v),
+                StepResult::Command { index, command } => {
+                    BatchStepResult::Commands(vec![IndexedCommand { index, command }])
                 }
-                Ok(IoVal::Fail(msg)) => Err(CallError::IoError(msg.to_string())),
-                Ok(_) => Ok(BatchStepResult::Commands(batch)),
-                Err(e) => Err(e),
-            }
+            }),
+            Err(stop) => Err(map_stop(stop)),
         }
-        Ok(_) => Err(CallError::Body {
-            reason: "IO function did not return an io value".to_string(),
-            pos: Pos::default(),
-        }),
-        Err(stop) => Err(map_stop(stop)),
+    } else {
+        let mut cmd_index = 0usize;
+        let mut batch = Vec::new();
+        let top_step = m.call_top_step(args);
+        match resolve_vm_step_batch(
+            &mut m,
+            program,
+            top_step,
+            false,
+            "IO function did not return an io value",
+            journal,
+            &mut cmd_index,
+            &mut batch,
+            limits.max_steps,
+        ) {
+            Ok(IoVal::Done(v)) => {
+                if cmd_index < journal.len() {
+                    Err(CallError::Journal {
+                        index: cmd_index,
+                        reason: "journal has extra entries after function completed".to_string(),
+                    })
+                } else {
+                    Ok(BatchStepResult::Done(wrap_optional(v, ret_optional)))
+                }
+            }
+            Ok(IoVal::Fail(msg)) => Err(CallError::IoError(msg.to_string())),
+            Ok(_) => Ok(BatchStepResult::Commands(batch)),
+            Err(e) => Err(e),
+        }
     };
     let fuel_used = m.used.saturating_sub(start);
     m.release_all();
     BatchStepOutcome { result, fuel_used }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_vm_step_batch(
+    m: &mut Machine<'_, '_>,
+    program: &Program,
+    mut step_res: Result<VmStep, Stop>,
+    wrap_done: bool,
+    not_io_reason: &str,
+    journal: &Journal,
+    cmd_index: &mut usize,
+    batch: &mut Vec<IndexedCommand>,
+    max_steps: usize,
+) -> Result<IoVal, CallError> {
+    loop {
+        match step_res.map_err(map_stop)? {
+            VmStep::Done(val) => {
+                if wrap_done {
+                    return Ok(IoVal::Done(val));
+                }
+                let Value::Io(next_io) = val else {
+                    return Err(CallError::Body {
+                        reason: not_io_reason.to_string(),
+                        pos: Pos::default(),
+                    });
+                };
+                return reduce_batch(m, program, next_io.0, journal, cmd_index, batch, max_steps);
+            }
+            VmStep::Await {
+                io, frames, stack, ..
+            } => match reduce_batch(m, program, io, journal, cmd_index, batch, max_steps)? {
+                IoVal::Done(v) => {
+                    step_res = m.resume_frames_step(frames, stack, v);
+                }
+                IoVal::Fail(s) => {
+                    m.release_suspended_frames(&frames);
+                    return Ok(IoVal::Fail(s));
+                }
+                other => {
+                    m.release_suspended_frames(&frames);
+                    return Ok(other);
+                }
+            },
+        }
+    }
 }
 
 fn reduce_batch(
@@ -517,16 +590,18 @@ fn reduce_batch(
             )? {
                 IoVal::Done(v) => {
                     m.spend(1).map_err(map_stop)?;
-                    let next = m
-                        .apply(&Value::Func(k.clone()), vec![v], Pos::default())
-                        .map_err(map_stop)?;
-                    let Value::Io(next_io) = next else {
-                        return Err(CallError::Body {
-                            reason: "io/then continuation did not return an io value".to_string(),
-                            pos: Pos::default(),
-                        });
-                    };
-                    reduce_batch(m, program, next_io.0, journal, cmd_index, batch, max_steps)
+                    let step_res = m.apply_step(&Value::Func(k.clone()), vec![v], Pos::default());
+                    resolve_vm_step_batch(
+                        m,
+                        program,
+                        step_res,
+                        false,
+                        "io/then continuation did not return an io value",
+                        journal,
+                        cmd_index,
+                        batch,
+                        max_steps,
+                    )
                 }
                 IoVal::Fail(s) => Ok(IoVal::Fail(s)),
                 other => Ok(IoVal::Then(Arc::new(other), k.clone())),
@@ -545,10 +620,10 @@ fn reduce_batch(
             )? {
                 IoVal::Done(v) => {
                     m.spend(1).map_err(map_stop)?;
-                    let mapped = m
-                        .apply(&Value::Func(f.clone()), vec![v], Pos::default())
-                        .map_err(map_stop)?;
-                    Ok(IoVal::Done(mapped))
+                    let step_res = m.apply_step(&Value::Func(f.clone()), vec![v], Pos::default());
+                    resolve_vm_step_batch(
+                        m, program, step_res, true, "", journal, cmd_index, batch, max_steps,
+                    )
                 }
                 IoVal::Fail(s) => Ok(IoVal::Fail(s)),
                 other => Ok(IoVal::Map(Arc::new(other), f.clone())),
@@ -568,20 +643,22 @@ fn reduce_batch(
                 IoVal::Done(v) => Ok(IoVal::Done(v)),
                 IoVal::Fail(s) => {
                     m.spend(1).map_err(map_stop)?;
-                    let next = m
-                        .apply(
-                            &Value::Func(h.clone()),
-                            vec![Value::Text(s)],
-                            Pos::default(),
-                        )
-                        .map_err(map_stop)?;
-                    let Value::Io(next_io) = next else {
-                        return Err(CallError::Body {
-                            reason: "io/catch handler did not return an io value".to_string(),
-                            pos: Pos::default(),
-                        });
-                    };
-                    reduce_batch(m, program, next_io.0, journal, cmd_index, batch, max_steps)
+                    let step_res = m.apply_step(
+                        &Value::Func(h.clone()),
+                        vec![Value::Text(s)],
+                        Pos::default(),
+                    );
+                    resolve_vm_step_batch(
+                        m,
+                        program,
+                        step_res,
+                        false,
+                        "io/catch handler did not return an io value",
+                        journal,
+                        cmd_index,
+                        batch,
+                        max_steps,
+                    )
                 }
                 other => Ok(IoVal::Catch(Arc::new(other), h.clone())),
             }
@@ -656,6 +733,13 @@ fn try_resume_cache(
             command,
         }));
     };
+    for c in &snap.conts {
+        if let ContFrame::ResumeVm { frames, .. } = c {
+            if let Err(stop) = m.charge_suspended_frames(frames) {
+                return Some(Err(map_stop(stop)));
+            }
+        }
+    }
     let next_io = match replay_entry(
         m,
         program,
@@ -708,6 +792,38 @@ fn map_stop(stop: Stop) -> CallError {
     }
 }
 
+fn step_to_io(
+    step: Result<VmStep, Stop>,
+    conts: &mut Vec<ContFrame>,
+    wrap_done: bool,
+    not_io_reason: &str,
+) -> Result<Arc<IoVal>, CallError> {
+    match step.map_err(map_stop)? {
+        VmStep::Done(val) => {
+            if wrap_done {
+                return Ok(Arc::new(IoVal::Done(val)));
+            }
+            let Value::Io(next_io) = val else {
+                return Err(CallError::Body {
+                    reason: not_io_reason.to_string(),
+                    pos: Pos::default(),
+                });
+            };
+            Ok(next_io.0)
+        }
+        VmStep::Await {
+            io, frames, stack, ..
+        } => {
+            conts.push(ContFrame::ResumeVm {
+                frames,
+                stack,
+                wrap_done,
+            });
+            Ok(io)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drive_io(
     m: &mut Machine<'_, '_>,
@@ -741,29 +857,32 @@ fn drive_io(
             IoVal::Fail(err_msg) => {
                 let mut handler = None;
                 while let Some(frame) = conts.pop() {
-                    if let ContFrame::Catch(h) = frame {
-                        handler = Some(h);
-                        break;
+                    match frame {
+                        ContFrame::Catch(h) => {
+                            handler = Some(h);
+                            break;
+                        }
+                        ContFrame::ResumeVm { frames, .. } => {
+                            m.release_suspended_frames(&frames);
+                        }
+                        _ => {}
                     }
                 }
                 let Some(h) = handler else {
                     return Err(CallError::IoError(err_msg.to_string()));
                 };
                 m.spend(1).map_err(map_stop)?;
-                let next = m
-                    .apply(
-                        &Value::Func(h),
-                        vec![Value::Text(err_msg.clone())],
-                        Pos::default(),
-                    )
-                    .map_err(map_stop)?;
-                let Value::Io(next_io) = next else {
-                    return Err(CallError::Body {
-                        reason: "io/catch handler did not return an io value".to_string(),
-                        pos: Pos::default(),
-                    });
-                };
-                cur = next_io.0;
+                let step = m.apply_step(
+                    &Value::Func(h),
+                    vec![Value::Text(err_msg.clone())],
+                    Pos::default(),
+                );
+                cur = step_to_io(
+                    step,
+                    &mut conts,
+                    false,
+                    "io/catch handler did not return an io value",
+                )?;
             }
             IoVal::All(items) => {
                 m.spend(1).map_err(map_stop)?;
@@ -793,24 +912,18 @@ fn drive_io(
                 match frame {
                     ContFrame::Then(k) => {
                         m.spend(1).map_err(map_stop)?;
-                        let next = m
-                            .apply(&Value::Func(k), vec![v.clone()], Pos::default())
-                            .map_err(map_stop)?;
-                        let Value::Io(next_io) = next else {
-                            return Err(CallError::Body {
-                                reason: "io/then continuation did not return an io value"
-                                    .to_string(),
-                                pos: Pos::default(),
-                            });
-                        };
-                        cur = next_io.0;
+                        let step = m.apply_step(&Value::Func(k), vec![v.clone()], Pos::default());
+                        cur = step_to_io(
+                            step,
+                            &mut conts,
+                            false,
+                            "io/then continuation did not return an io value",
+                        )?;
                     }
                     ContFrame::Map(f) => {
                         m.spend(1).map_err(map_stop)?;
-                        let mapped = m
-                            .apply(&Value::Func(f), vec![v.clone()], Pos::default())
-                            .map_err(map_stop)?;
-                        cur = Arc::new(IoVal::Done(mapped));
+                        let step = m.apply_step(&Value::Func(f), vec![v.clone()], Pos::default());
+                        cur = step_to_io(step, &mut conts, true, "")?;
                     }
                     ContFrame::Catch(_) => {
                         cur = Arc::new(IoVal::Done(v.clone()));
@@ -826,6 +939,19 @@ fn drive_io(
                         } else {
                             cur = Arc::new(IoVal::Done(Value::list(done)));
                         }
+                    }
+                    ContFrame::ResumeVm {
+                        frames,
+                        stack,
+                        wrap_done,
+                    } => {
+                        let step = m.resume_frames_step(frames, stack, v.clone());
+                        cur = step_to_io(
+                            step,
+                            &mut conts,
+                            wrap_done,
+                            "IO function did not return an io value",
+                        )?;
                     }
                 }
             }

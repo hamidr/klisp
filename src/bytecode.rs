@@ -1,3 +1,5 @@
+#[cfg(feature = "io")]
+use crate::ast::Hint;
 use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos};
 use crate::builtins::Builtin;
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,6 +51,8 @@ pub(crate) enum Op {
     NoMatch,
     Call(u16),
     TailCall(u16),
+    #[cfg(feature = "io")]
+    WrapIoDone,
     Return,
 }
 
@@ -131,7 +135,15 @@ fn compile_lambda(
         c.locals.push((Arc::clone(&p.name), slot));
     }
     let params_count = u16::try_from(lambda.params.len()).unwrap_or(u16::MAX);
-    c.emit_expr(&lambda.body, true);
+    #[cfg(feature = "io")]
+    let wrap_io = lambda.ret_hint == Some(Hint::Io);
+    #[cfg(not(feature = "io"))]
+    let wrap_io = false;
+    c.emit_expr(&lambda.body, !wrap_io);
+    #[cfg(feature = "io")]
+    if wrap_io {
+        c.emit(Op::WrapIoDone, lambda.body.pos);
+    }
     c.emit(Op::Return, lambda.body.pos);
     Chunk {
         params_count,

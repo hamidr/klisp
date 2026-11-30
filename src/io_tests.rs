@@ -1042,6 +1042,280 @@ fn journal_corpus_v1_resumes_and_checks_version() {
     );
 }
 
+#[test]
+fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch_and_catch() {
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "get_bal",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "is_active",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Bool),
+        ))
+        .command(CommandSig::new(
+            "lookup_tag",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Option(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "cmd1",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "cmd2",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    // 1. Direct-style ^(io _) function with ! and io/await inside let, if, match,
+    // returning a plain value without io/done.
+    let f_control = declare_with(
+        &dialect,
+        "direct_control",
+        r#"(fn ^(io _) [tag uid]
+             (let [maybe_bonus (! (lookup_tag tag))
+                   base (if (! (is_active uid))
+                          (io/await (get_bal uid))
+                          0)]
+               (match maybe_bonus
+                 nil base
+                 (some b) (+ base b))))"#,
+    )
+    .unwrap();
+    assert_eq!(f_control.signature().to_string(), "(text, int) -> (io int)");
+
+    // Also verify artifact round-trip with Op::WrapIoDone
+    let art = f_control.to_artifact_text();
+    let f_control = crate::CompiledFn::from_artifact_text(&art).expect("artifact round-trip");
+
+    // Calling CompiledFn::call (pure entry point) on an IO function fails cleanly without panic.
+    let pure_call = f_control.call(
+        &[Value::text("vip"), Value::Int(7)],
+        &crate::Limits::unbounded(DEFAULT_FUEL),
+    );
+    assert!(matches!(pure_call.result, Err(CallError::Body { .. })));
+
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let args = [Value::text("vip"), Value::Int(7)];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let s0 = f_control.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "lookup_tag".to_string(),
+                args: vec![Value::text("vip")],
+            },
+        }
+    );
+    journal.push(
+        "lookup_tag",
+        vec![Value::text("vip")],
+        Value::some(Value::Int(50)),
+    );
+
+    let s1 = f_control.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s1.result.unwrap(),
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "is_active".to_string(),
+                args: vec![Value::Int(7)],
+            },
+        }
+    );
+    journal.push("is_active", vec![Value::Int(7)], Value::Bool(true));
+
+    let s2 = f_control.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s2.result.unwrap(),
+        StepResult::Command {
+            index: 2,
+            command: Command {
+                name: "get_bal".to_string(),
+                args: vec![Value::Int(7)],
+            },
+        }
+    );
+    journal.push("get_bal", vec![Value::Int(7)], Value::Int(100));
+
+    let s3 = f_control.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(s3.result.unwrap(), StepResult::Done(Value::Int(150)));
+    // Full replay via step matches step_cached
+    assert_eq!(
+        f_control.step(&args, &journal, &limits).result.unwrap(),
+        StepResult::Done(Value::Int(150))
+    );
+
+    // 2. ! inside filter, map, and fold callbacks over lists
+    let f_loops = declare_with(
+        &dialect,
+        "higher_order_io",
+        r#"(fn ^(io _) [bonus]
+             (let [active (filter (fn [u] (! (is_active u))) '(10 20 30))
+                   bals (map (fn [u] (+ (! (get_bal u)) bonus)) active)]
+               (fold (fn [b acc] (+ acc b)) 0 bals)))"#,
+    )
+    .unwrap();
+    assert_eq!(f_loops.signature().to_string(), "(int) -> (io int)");
+
+    let f_fold_io = declare_with(
+        &dialect,
+        "fold_io",
+        r#"(fn ^(io _) [seed]
+             (fold (fn [uid acc] (+ acc (! (get_bal uid)))) seed '(10 20 30)))"#,
+    )
+    .unwrap();
+    assert_eq!(f_fold_io.signature().to_string(), "(int) -> (io int)");
+
+    let mut fold_journal = Journal::new();
+    let mut fold_cache = IoCache::new();
+    for (idx, (uid, bal)) in [(10, 100), (20, 250), (30, 50)].into_iter().enumerate() {
+        let step_out =
+            f_fold_io.step_cached(&[Value::Int(5)], &fold_journal, &mut fold_cache, &limits);
+        assert_eq!(
+            step_out.result.unwrap(),
+            StepResult::Command {
+                index: idx,
+                command: Command {
+                    name: "get_bal".to_string(),
+                    args: vec![Value::Int(uid)],
+                },
+            }
+        );
+        fold_journal.push("get_bal", vec![Value::Int(uid)], Value::Int(bal));
+    }
+    let fold_done =
+        f_fold_io.step_cached(&[Value::Int(5)], &fold_journal, &mut fold_cache, &limits);
+    assert_eq!(fold_done.result.unwrap(), StepResult::Done(Value::Int(405)));
+
+    let mut loop_journal = Journal::new();
+    loop_journal.push("is_active", vec![Value::Int(10)], Value::Bool(true));
+    loop_journal.push("is_active", vec![Value::Int(20)], Value::Bool(false));
+    loop_journal.push("is_active", vec![Value::Int(30)], Value::Bool(true));
+    loop_journal.push("get_bal", vec![Value::Int(10)], Value::Int(100));
+    loop_journal.push("get_bal", vec![Value::Int(30)], Value::Int(300));
+    let loop_done = f_loops.step(&[Value::Int(1)], &loop_journal, &limits);
+    assert_eq!(loop_done.result.unwrap(), StepResult::Done(Value::Int(402)));
+
+    // 3. (! (io/both (cmd1 "a") (cmd2 "b"))) under step_batch
+    let f_batch = declare_with(
+        &dialect,
+        "batch_await",
+        r#"(fn ^(io _) [k]
+             (let [pair (! (io/both (cmd1 k) (cmd2 k)))]
+               (fold + 0 pair)))"#,
+    )
+    .unwrap();
+    let mut batch_journal = Journal::new();
+    let b0 = f_batch.step_batch(&[Value::text("a")], &batch_journal, &limits);
+    assert_eq!(
+        b0.result.unwrap(),
+        BatchStepResult::Commands(vec![
+            IndexedCommand {
+                index: 0,
+                command: Command {
+                    name: "cmd1".to_string(),
+                    args: vec![Value::text("a")],
+                },
+            },
+            IndexedCommand {
+                index: 1,
+                command: Command {
+                    name: "cmd2".to_string(),
+                    args: vec![Value::text("a")],
+                },
+            },
+        ])
+    );
+    batch_journal.push("cmd1", vec![Value::text("a")], Value::Int(19));
+    batch_journal.push("cmd2", vec![Value::text("a")], Value::Int(23));
+    let b1 = f_batch.step_batch(&[Value::text("a")], &batch_journal, &limits);
+    assert_eq!(b1.result.unwrap(), BatchStepResult::Done(Value::Int(42)));
+
+    // 4. (! (io/catch ...)) recovery and uncaught (! (io/fail "boom")) unwinding
+    let f_catch = declare_with(
+        &dialect,
+        "catch_await",
+        r#"(fn ^(io _) [uid]
+             (+ 1 (! (io/catch (get_bal uid) (fn [_] (io/done 99))))))"#,
+    )
+    .unwrap();
+    let mut catch_journal = Journal::new();
+    catch_journal.push_error("get_bal", vec![Value::Int(1)], "db timeout");
+    let c_done = f_catch.step(&[Value::Int(1)], &catch_journal, &limits);
+    assert_eq!(c_done.result.unwrap(), StepResult::Done(Value::Int(100)));
+
+    let f_uncaught = declare_with(
+        &dialect,
+        "uncaught_await",
+        r#"(fn ^(io _) [x]
+             (+ x (! (io/fail "boom"))))"#,
+    )
+    .unwrap();
+    let u_done = f_uncaught.step(&[Value::Int(1)], &Journal::new(), &limits);
+    assert_eq!(u_done.result, Err(CallError::IoError("boom".to_string())));
+
+    // 5. Also verify `cond`, first-class `!` passed to `map`, and module `def ^(io _)` helper lifting
+    #[cfg(feature = "macros")]
+    {
+        let dialect_std = dialect.clone().with_standard_prelude();
+        let f_cond = declare_with(
+            &dialect_std,
+            "cond_await",
+            r#"(fn ^(io _) [uid]
+                 (cond
+                   (! (is_active uid)) (+ (! (get_bal uid)) 10)
+                   :else 0))"#,
+        )
+        .unwrap();
+        let mut cond_journal = Journal::new();
+        cond_journal.push("is_active", vec![Value::Int(9)], Value::Bool(true));
+        cond_journal.push("get_bal", vec![Value::Int(9)], Value::Int(90));
+        let cond_done = f_cond.step(&[Value::Int(9)], &cond_journal, &limits);
+        assert_eq!(cond_done.result.unwrap(), StepResult::Done(Value::Int(100)));
+    }
+
+    let f_first_class_await = declare_with(
+        &dialect,
+        "first_class_await",
+        r#"(fn ^(io _) []
+             (let [cmds (map get_bal '(10 20))]
+               (fold + 0 (map ! cmds))))"#,
+    )
+    .unwrap();
+    let mut fc_journal = Journal::new();
+    fc_journal.push("get_bal", vec![Value::Int(10)], Value::Int(15));
+    fc_journal.push("get_bal", vec![Value::Int(20)], Value::Int(27));
+    let fc_done = f_first_class_await.step(&[], &fc_journal, &limits);
+    assert_eq!(fc_done.result.unwrap(), StepResult::Done(Value::Int(42)));
+
+    #[cfg(feature = "modules")]
+    {
+        let m = crate::declare_module(
+            &dialect,
+            "io_mod",
+            r#"(def fetch_plus_one (fn ^(io _) [u] (+ (! (get_bal u)) 1)))
+               (def run_two (fn ^(io _) [a b] (+ (! (fetch_plus_one a)) (! (fetch_plus_one b)))))"#,
+        )
+        .unwrap();
+        let run_two = m.get("run_two").unwrap();
+        let mut mod_journal = Journal::new();
+        mod_journal.push("get_bal", vec![Value::Int(1)], Value::Int(10));
+        mod_journal.push("get_bal", vec![Value::Int(2)], Value::Int(20));
+        let mod_done = run_two.step(&[Value::Int(1), Value::Int(2)], &mod_journal, &limits);
+        assert_eq!(mod_done.result.unwrap(), StepResult::Done(Value::Int(32)));
+    }
+}
+
 fn arb_scalar() -> impl Strategy<Value = Value> {
     prop_oneof![
         any::<i64>().prop_map(Value::Int),

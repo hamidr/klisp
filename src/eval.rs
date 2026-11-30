@@ -1,7 +1,10 @@
 use crate::ast::{Lambda, Pos};
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
+use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule};
 use crate::value::{Callable, Func, Value};
+#[cfg(feature = "io")]
+use crate::value::{Io, IoVal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -73,10 +76,58 @@ impl Program {
     }
 }
 
-struct CallFrame {
-    chunk_id: u32,
-    pc: usize,
-    locals: Vec<Value>,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CallFrame {
+    Bytecode {
+        chunk_id: u32,
+        pc: usize,
+        locals: Vec<Value>,
+    },
+    MapLoop {
+        func: Value,
+        items: Vec<Value>,
+        index: usize,
+        out: Vec<Value>,
+        pos: Pos,
+    },
+    FilterLoop {
+        func: Value,
+        items: Vec<Value>,
+        index: usize,
+        out: Vec<Value>,
+        pending: Option<Value>,
+        pos: Pos,
+    },
+    FoldLoop {
+        func: Value,
+        items: Vec<Value>,
+        index: usize,
+        pos: Pos,
+    },
+}
+
+#[cfg(feature = "io")]
+impl CallFrame {
+    pub(crate) fn charged_values(&self) -> usize {
+        match self {
+            CallFrame::Bytecode { locals, .. } => locals.len(),
+            CallFrame::MapLoop { items, .. } => items.len(),
+            CallFrame::FilterLoop { out, .. } => out.len(),
+            CallFrame::FoldLoop { .. } => 0,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum VmStep {
+    Done(Value),
+    #[cfg(feature = "io")]
+    Await {
+        io: Arc<IoVal>,
+        frames: Vec<CallFrame>,
+        stack: Vec<Value>,
+        pos: Pos,
+    },
 }
 
 pub(crate) struct Machine<'p, 'l> {
@@ -126,6 +177,81 @@ impl<'p, 'l> Machine<'p, 'l> {
             captures: Arc::new(Vec::new()),
         }));
         self.apply(&f, args, Pos::default())
+    }
+
+    #[cfg(feature = "io")]
+    pub(crate) fn call_top_step(&mut self, args: Vec<Value>) -> Result<VmStep, Stop> {
+        let f = Value::Func(Func(Callable::Closure {
+            chunk_id: self.program.entry_chunk,
+            captures: Arc::new(Vec::new()),
+        }));
+        self.apply_step(&f, args, Pos::default())
+    }
+
+    #[cfg(feature = "io")]
+    pub(crate) fn apply_step(
+        &mut self,
+        f: &Value,
+        args: Vec<Value>,
+        pos: Pos,
+    ) -> Result<VmStep, Stop> {
+        match f {
+            Value::Func(Func(Callable::Builtin(b))) => {
+                let mut frames = Vec::new();
+                let mut stack = Vec::new();
+                if let Some(step) =
+                    self.invoke_builtin_in_vm(*b, args, pos, &mut frames, &mut stack, 0, true)?
+                {
+                    return Ok(step);
+                }
+                self.run_frames_step(frames, stack, 0)
+            }
+            Value::Func(Func(Callable::Command(name))) => {
+                self.alloc_values(args.len() + 1)?;
+                Ok(VmStep::Done(Value::Io(Io(Arc::new(IoVal::Command {
+                    name: name.clone(),
+                    args,
+                })))))
+            }
+            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
+                if self.depth >= self.limits.max_depth {
+                    return body_error("recursion too deep", pos);
+                }
+                let first_frame = self.make_frame(*chunk_id, captures, args, pos)?;
+                self.run_frames_step(vec![first_frame], Vec::new(), self.depth)
+            }
+            _ => body_error("not a function", pos),
+        }
+    }
+
+    #[cfg(feature = "io")]
+    pub(crate) fn resume_frames_step(
+        &mut self,
+        frames: Vec<CallFrame>,
+        mut stack: Vec<Value>,
+        resumed_val: Value,
+    ) -> Result<VmStep, Stop> {
+        if frames.is_empty() {
+            return Ok(VmStep::Done(resumed_val));
+        }
+        stack.push(resumed_val);
+        self.run_frames_step(frames, stack, 0)
+    }
+
+    #[cfg(feature = "io")]
+    pub(crate) fn charge_suspended_frames(&mut self, frames: &[CallFrame]) -> Result<(), Stop> {
+        let mut total_values = 0usize;
+        for f in frames {
+            total_values = total_values.saturating_add(f.charged_values());
+        }
+        self.alloc_values(total_values)
+    }
+
+    #[cfg(feature = "io")]
+    pub(crate) fn release_suspended_frames(&mut self, frames: &[CallFrame]) {
+        for f in frames {
+            self.release_frame(f);
+        }
     }
 
     pub(crate) fn spend(&mut self, n: u64) -> Result<(), Stop> {
@@ -197,7 +323,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         locals.extend_from_slice(captures);
         locals.extend(args);
         locals.resize(total, Value::nil());
-        Ok(CallFrame {
+        Ok(CallFrame::Bytecode {
             chunk_id,
             pc: 0,
             locals,
@@ -205,12 +331,11 @@ impl<'p, 'l> Machine<'p, 'l> {
     }
 
     fn release_frame(&mut self, frame: &CallFrame) {
-        let bytes = frame
-            .locals
-            .len()
-            .saturating_mul(std::mem::size_of::<Value>());
-        self.limits.budget.release(bytes);
-        self.charged = self.charged.saturating_sub(bytes);
+        if let CallFrame::Bytecode { locals, .. } = frame {
+            let bytes = locals.len().saturating_mul(std::mem::size_of::<Value>());
+            self.limits.budget.release(bytes);
+            self.charged = self.charged.saturating_sub(bytes);
+        }
     }
 
     fn run_closure(
@@ -236,6 +361,224 @@ impl<'p, 'l> Machine<'p, 'l> {
         res
     }
 
+    #[cfg(feature = "io")]
+    fn run_frames_step(
+        &mut self,
+        mut frames: Vec<CallFrame>,
+        mut stack: Vec<Value>,
+        base_depth: usize,
+    ) -> Result<VmStep, Stop> {
+        self.depth = base_depth + frames.len();
+        let res = self.exec_frames_step(&mut frames, &mut stack, base_depth);
+        match res {
+            Ok(VmStep::Done(val)) => {
+                for f in &frames {
+                    self.release_frame(f);
+                }
+                self.depth = base_depth;
+                Ok(VmStep::Done(val))
+            }
+            Ok(VmStep::Await {
+                io,
+                frames: suspended_frames,
+                stack: suspended_stack,
+                pos,
+            }) => {
+                self.depth = base_depth;
+                Ok(VmStep::Await {
+                    io,
+                    frames: suspended_frames,
+                    stack: suspended_stack,
+                    pos,
+                })
+            }
+            Err(stop) => {
+                for f in &frames {
+                    self.release_frame(f);
+                }
+                self.depth = base_depth;
+                Err(stop)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_call(
+        &mut self,
+        callee: Value,
+        args: Vec<Value>,
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+        is_tail: bool,
+        #[cfg(feature = "io")] can_await: bool,
+    ) -> Result<Option<Value>, Stop> {
+        match callee {
+            Value::Func(Func(Callable::Builtin(b))) => match b {
+                Builtin::Map => {
+                    let [f, Value::List(l)] = args.as_slice() else {
+                        return body_error("arguments are not a function and a list", pos);
+                    };
+                    if is_tail {
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                    }
+                    self.alloc_values(l.len())?;
+                    frames.push(CallFrame::MapLoop {
+                        func: f.clone(),
+                        items: l.as_slice().to_vec(),
+                        index: 0,
+                        out: Vec::with_capacity(l.len()),
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
+                Builtin::Filter => {
+                    let [f, Value::List(l)] = args.as_slice() else {
+                        return body_error("arguments are not a function and a list", pos);
+                    };
+                    if is_tail {
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                    }
+                    frames.push(CallFrame::FilterLoop {
+                        func: f.clone(),
+                        items: l.as_slice().to_vec(),
+                        index: 0,
+                        out: Vec::new(),
+                        pending: None,
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
+                Builtin::Fold => {
+                    let [f, init, Value::List(l)] = args.as_slice() else {
+                        return body_error("arguments are not a function, a seed and a list", pos);
+                    };
+                    if is_tail {
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                    }
+                    stack.push(init.clone());
+                    frames.push(CallFrame::FoldLoop {
+                        func: f.clone(),
+                        items: l.as_slice().to_vec(),
+                        index: 0,
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
+                _ => {
+                    #[cfg(feature = "io")]
+                    if b == Builtin::IoAwait && can_await {
+                        unreachable!("handled by invoke_builtin_in_vm");
+                    }
+                    let res = self.builtin(b, args, pos)?;
+                    if is_tail {
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                        self.depth = base_depth + frames.len();
+                        if frames.is_empty() {
+                            return Ok(Some(res));
+                        }
+                    }
+                    stack.push(res);
+                    Ok(None)
+                }
+            },
+            #[cfg(feature = "io")]
+            Value::Func(Func(Callable::Command(name))) => {
+                self.alloc_values(args.len() + 1)?;
+                let res = Value::Io(Io(Arc::new(IoVal::Command { name, args })));
+                if is_tail {
+                    if let Some(popped) = frames.pop() {
+                        self.release_frame(&popped);
+                    }
+                    self.depth = base_depth + frames.len();
+                    if frames.is_empty() {
+                        return Ok(Some(res));
+                    }
+                }
+                stack.push(res);
+                Ok(None)
+            }
+            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
+                if is_tail {
+                    let new_frame = self.make_frame(chunk_id, &captures, args, pos)?;
+                    if let Some(last) = frames.last_mut() {
+                        let old = std::mem::replace(last, new_frame);
+                        self.release_frame(&old);
+                    } else {
+                        frames.push(new_frame);
+                    }
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                } else {
+                    if base_depth + frames.len() >= self.limits.max_depth {
+                        return body_error("recursion too deep", pos);
+                    }
+                    let new_frame = self.make_frame(chunk_id, &captures, args, pos)?;
+                    frames.push(new_frame);
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
+            }
+            _ => body_error("not a function", pos),
+        }
+    }
+
+    #[cfg(feature = "io")]
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_builtin_in_vm(
+        &mut self,
+        b: Builtin,
+        args: Vec<Value>,
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+        is_tail: bool,
+    ) -> Result<Option<VmStep>, Stop> {
+        if b == Builtin::IoAwait {
+            let [Value::Io(io)] = args.as_slice() else {
+                return body_error("argument is not an io value", pos);
+            };
+            if is_tail {
+                if let Some(popped) = frames.pop() {
+                    self.release_frame(&popped);
+                }
+                self.depth = base_depth + frames.len();
+            }
+            return Ok(Some(VmStep::Await {
+                io: io.0.clone(),
+                frames: std::mem::take(frames),
+                stack: std::mem::take(stack),
+                pos,
+            }));
+        }
+        if let Some(res) = self.push_call(
+            Value::Func(Func(Callable::Builtin(b))),
+            args,
+            pos,
+            frames,
+            stack,
+            base_depth,
+            is_tail,
+            true,
+        )? {
+            return Ok(Some(VmStep::Done(res)));
+        }
+        Ok(None)
+    }
+
     fn exec_frames(
         &mut self,
         frames: &mut Vec<CallFrame>,
@@ -243,202 +586,433 @@ impl<'p, 'l> Machine<'p, 'l> {
         base_depth: usize,
     ) -> Result<Value, Stop> {
         let chunks = Arc::clone(&self.program.chunks);
-        while let Some(frame) = frames.last_mut() {
-            self.spend(1)?;
-            let chunk = &chunks[frame.chunk_id as usize];
-            let pc = frame.pc;
-            let op = &chunk.code[pc];
-            let pos = chunk.positions[pc];
-            frame.pc += 1;
-
-            match op {
-                Op::LoadInt(n) => stack.push(Value::Int(*n)),
-                Op::LoadFloat(x) => stack.push(Value::Float(*x)),
-                Op::LoadBool(b) => stack.push(Value::Bool(*b)),
-                Op::LoadChar(c) => stack.push(Value::Char(*c)),
-                Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
-                Op::LoadNil => stack.push(Value::nil()),
-                Op::LoadLocal(slot) => {
-                    stack.push(frame.locals[usize::from(*slot)].clone());
-                }
-                Op::StoreLocal(slot) => {
-                    let v = stack.pop().expect("operand on stack");
-                    frame.locals[usize::from(*slot)] = v;
-                }
-                Op::LoadGlobal(gid) => {
-                    stack.push(Value::Func(Func(Callable::Closure {
-                        chunk_id: *gid,
-                        captures: Arc::new(Vec::new()),
-                    })));
-                }
-                Op::LoadBuiltin(b) => {
-                    stack.push(Value::Func(Func(Callable::Builtin(*b))));
-                }
+        while !frames.is_empty() {
+            if let Some(res) = self.step_one_frame(
+                &chunks,
+                frames,
+                stack,
+                base_depth,
                 #[cfg(feature = "io")]
-                Op::LoadCommand(name) => {
-                    stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
-                }
-                Op::MakeClosure {
-                    chunk_id,
-                    capture_slots,
-                } => {
-                    let mut caps = Vec::with_capacity(capture_slots.len());
-                    for s in capture_slots {
-                        caps.push(frame.locals[usize::from(*s)].clone());
+                false,
+            )? {
+                match res {
+                    VmStep::Done(v) => return Ok(v),
+                    #[cfg(feature = "io")]
+                    VmStep::Await { .. } => {
+                        unreachable!("pure exec_frames cannot suspend on Await")
                     }
-                    stack.push(Value::Func(Func(Callable::Closure {
-                        chunk_id: *chunk_id,
-                        captures: Arc::new(caps),
-                    })));
-                }
-                Op::MakeList(n) => {
-                    let count = usize::from(*n);
-                    self.alloc_values(count)?;
-                    let split = stack.len() - count;
-                    let vals = stack.split_off(split);
-                    stack.push(Value::list(vals));
-                }
-                Op::MakeTuple(n) => {
-                    let count = usize::from(*n);
-                    self.alloc_values(count)?;
-                    let split = stack.len() - count;
-                    let vals = stack.split_off(split);
-                    stack.push(Value::tuple(vals));
-                }
-                Op::MakeSet(n) => {
-                    let count = usize::from(*n);
-                    self.alloc_values(count)?;
-                    let split = stack.len() - count;
-                    let vals = stack.split_off(split);
-                    let mut set = BTreeSet::new();
-                    for item in vals {
-                        let Some(key) = item.key() else {
-                            return body_error("set member is not a scalar", pos);
-                        };
-                        set.insert(key);
-                    }
-                    stack.push(Value::Set(Arc::new(set)));
-                }
-                Op::MakeMap(n) => {
-                    let count = usize::from(*n);
-                    self.alloc_values(count * 2)?;
-                    let split = stack.len() - count * 2;
-                    let items = stack.split_off(split);
-                    let mut map = BTreeMap::new();
-                    for pair in items.chunks(2) {
-                        let Some(key) = pair[0].key() else {
-                            return body_error("map key is not a scalar", pos);
-                        };
-                        map.insert(key, pair[1].clone());
-                    }
-                    stack.push(Value::Map(Arc::new(map)));
-                }
-                Op::JumpIfFalse(target) => {
-                    let cond = stack.pop().expect("condition on stack");
-                    let Value::Bool(b) = cond else {
-                        return body_error("condition is not a bool", pos);
-                    };
-                    if !b {
-                        frame.pc = *target as usize;
-                    }
-                }
-                Op::Jump(target) => {
-                    frame.pc = *target as usize;
-                }
-                Op::TryMatch { rule, fail_target } => {
-                    let scrut = stack.pop().expect("scrutinee on stack");
-                    if !match_rule(rule, &scrut, &mut frame.locals) {
-                        frame.pc = *fail_target as usize;
-                    }
-                }
-                Op::NoMatch => {
-                    return body_error("no match arm applies", pos);
-                }
-                Op::Call(argc) => {
-                    let count = usize::from(*argc);
-                    let split = stack.len() - count;
-                    let args = stack.split_off(split);
-                    let callee = stack.pop().expect("callee on stack");
-                    match callee {
-                        Value::Func(Func(Callable::Builtin(b))) => {
-                            let res = self.builtin(b, args, pos)?;
-                            stack.push(res);
-                        }
-                        #[cfg(feature = "io")]
-                        Value::Func(Func(Callable::Command(name))) => {
-                            self.alloc_values(args.len() + 1)?;
-                            stack.push(Value::Io(crate::value::Io(Arc::new(
-                                crate::value::IoVal::Command { name, args },
-                            ))));
-                        }
-                        Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
-                            if base_depth + frames.len() >= self.limits.max_depth {
-                                return body_error("recursion too deep", pos);
-                            }
-                            let new_frame = self.make_frame(chunk_id, &captures, args, pos)?;
-                            frames.push(new_frame);
-                            self.depth = base_depth + frames.len();
-                        }
-                        _ => return body_error("not a function", pos),
-                    }
-                }
-                Op::TailCall(argc) => {
-                    let count = usize::from(*argc);
-                    let split = stack.len() - count;
-                    let args = stack.split_off(split);
-                    let callee = stack.pop().expect("callee on stack");
-                    match callee {
-                        Value::Func(Func(Callable::Builtin(b))) => {
-                            let res = self.builtin(b, args, pos)?;
-                            if let Some(popped) = frames.pop() {
-                                self.release_frame(&popped);
-                            }
-                            self.depth = base_depth + frames.len();
-                            if frames.is_empty() {
-                                return Ok(res);
-                            }
-                            stack.push(res);
-                        }
-                        #[cfg(feature = "io")]
-                        Value::Func(Func(Callable::Command(name))) => {
-                            self.alloc_values(args.len() + 1)?;
-                            let res = Value::Io(crate::value::Io(Arc::new(
-                                crate::value::IoVal::Command { name, args },
-                            )));
-                            if let Some(popped) = frames.pop() {
-                                self.release_frame(&popped);
-                            }
-                            self.depth = base_depth + frames.len();
-                            if frames.is_empty() {
-                                return Ok(res);
-                            }
-                            stack.push(res);
-                        }
-                        Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
-                            let new_frame = self.make_frame(chunk_id, &captures, args, pos)?;
-                            let old = std::mem::replace(
-                                frames.last_mut().expect("active frame"),
-                                new_frame,
-                            );
-                            self.release_frame(&old);
-                        }
-                        _ => return body_error("not a function", pos),
-                    }
-                }
-                Op::Return => {
-                    let res = stack.pop().expect("return value on stack");
-                    if let Some(popped) = frames.pop() {
-                        self.release_frame(&popped);
-                    }
-                    self.depth = base_depth + frames.len();
-                    if frames.is_empty() {
-                        return Ok(res);
-                    }
-                    stack.push(res);
                 }
             }
         }
         body_error("empty call frame stack", Pos::default())
+    }
+
+    #[cfg(feature = "io")]
+    fn exec_frames_step(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<VmStep, Stop> {
+        let chunks = Arc::clone(&self.program.chunks);
+        while !frames.is_empty() {
+            if let Some(step) = self.step_one_frame(&chunks, frames, stack, base_depth, true)? {
+                return Ok(step);
+            }
+        }
+        body_error("empty call frame stack", Pos::default())
+    }
+
+    fn step_one_frame(
+        &mut self,
+        chunks: &[Chunk],
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+        #[cfg(feature = "io")] can_await: bool,
+    ) -> Result<Option<VmStep>, Stop> {
+        match frames.last_mut().expect("non-empty frames") {
+            CallFrame::MapLoop {
+                func,
+                items,
+                index,
+                out,
+                pos,
+            } => {
+                if *index > 0 {
+                    let mapped = stack.pop().expect("map callback result on stack");
+                    out.push(mapped);
+                }
+                if *index < items.len() {
+                    let item = items[*index].clone();
+                    let callee = func.clone();
+                    let call_pos = *pos;
+                    *index += 1;
+                    self.spend(1)?;
+                    #[cfg(feature = "io")]
+                    if can_await {
+                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                            return self.invoke_builtin_in_vm(
+                                *b,
+                                vec![item],
+                                call_pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(res) = self.push_call(
+                        callee,
+                        vec![item],
+                        call_pos,
+                        frames,
+                        stack,
+                        base_depth,
+                        false,
+                        #[cfg(feature = "io")]
+                        can_await,
+                    )? {
+                        return Ok(Some(VmStep::Done(res)));
+                    }
+                    return Ok(None);
+                }
+                let finished = Value::list(std::mem::take(out));
+                frames.pop();
+                self.depth = base_depth + frames.len();
+                if frames.is_empty() {
+                    return Ok(Some(VmStep::Done(finished)));
+                }
+                stack.push(finished);
+                Ok(None)
+            }
+            CallFrame::FilterLoop { pending, pos, .. } => {
+                if let Some(prev_item) = pending.take() {
+                    let pred_val = stack.pop().expect("filter callback result on stack");
+                    let call_pos = *pos;
+                    match pred_val {
+                        Value::Bool(true) => {
+                            self.alloc_values(1)?;
+                            if let Some(CallFrame::FilterLoop { out, .. }) = frames.last_mut() {
+                                out.push(prev_item);
+                            }
+                        }
+                        Value::Bool(false) => {}
+                        _ => return body_error("filter function did not return a bool", call_pos),
+                    }
+                }
+                let Some(CallFrame::FilterLoop {
+                    func,
+                    items,
+                    index,
+                    out,
+                    pending,
+                    pos,
+                }) = frames.last_mut()
+                else {
+                    unreachable!("FilterLoop at top of frames");
+                };
+                if *index < items.len() {
+                    let item = items[*index].clone();
+                    let callee = func.clone();
+                    let call_pos = *pos;
+                    *pending = Some(item.clone());
+                    *index += 1;
+                    self.spend(1)?;
+                    #[cfg(feature = "io")]
+                    if can_await {
+                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                            return self.invoke_builtin_in_vm(
+                                *b,
+                                vec![item],
+                                call_pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(res) = self.push_call(
+                        callee,
+                        vec![item],
+                        call_pos,
+                        frames,
+                        stack,
+                        base_depth,
+                        false,
+                        #[cfg(feature = "io")]
+                        can_await,
+                    )? {
+                        return Ok(Some(VmStep::Done(res)));
+                    }
+                    return Ok(None);
+                }
+                let finished = Value::list(std::mem::take(out));
+                frames.pop();
+                self.depth = base_depth + frames.len();
+                if frames.is_empty() {
+                    return Ok(Some(VmStep::Done(finished)));
+                }
+                stack.push(finished);
+                Ok(None)
+            }
+            CallFrame::FoldLoop {
+                func,
+                items,
+                index,
+                pos,
+            } => {
+                if *index < items.len() {
+                    let acc = stack.pop().expect("fold accumulator on stack");
+                    let item = items[*index].clone();
+                    let callee = func.clone();
+                    let call_pos = *pos;
+                    *index += 1;
+                    self.spend(1)?;
+                    #[cfg(feature = "io")]
+                    if can_await {
+                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                            return self.invoke_builtin_in_vm(
+                                *b,
+                                vec![item, acc],
+                                call_pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(res) = self.push_call(
+                        callee,
+                        vec![item, acc],
+                        call_pos,
+                        frames,
+                        stack,
+                        base_depth,
+                        false,
+                        #[cfg(feature = "io")]
+                        can_await,
+                    )? {
+                        return Ok(Some(VmStep::Done(res)));
+                    }
+                    return Ok(None);
+                }
+                let finished = stack.pop().expect("final fold accumulator on stack");
+                frames.pop();
+                self.depth = base_depth + frames.len();
+                if frames.is_empty() {
+                    return Ok(Some(VmStep::Done(finished)));
+                }
+                stack.push(finished);
+                Ok(None)
+            }
+            CallFrame::Bytecode { .. } => {
+                self.spend(1)?;
+                let CallFrame::Bytecode {
+                    chunk_id,
+                    pc: frame_pc,
+                    locals,
+                } = frames.last_mut().expect("active bytecode frame")
+                else {
+                    unreachable!();
+                };
+                let chunk = &chunks[*chunk_id as usize];
+                let pc = *frame_pc;
+                let op = &chunk.code[pc];
+                let pos = chunk.positions[pc];
+                *frame_pc += 1;
+
+                match op {
+                    Op::LoadInt(n) => stack.push(Value::Int(*n)),
+                    Op::LoadFloat(x) => stack.push(Value::Float(*x)),
+                    Op::LoadBool(b) => stack.push(Value::Bool(*b)),
+                    Op::LoadChar(c) => stack.push(Value::Char(*c)),
+                    Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
+                    Op::LoadNil => stack.push(Value::nil()),
+                    Op::LoadLocal(slot) => {
+                        stack.push(locals[usize::from(*slot)].clone());
+                    }
+                    Op::StoreLocal(slot) => {
+                        let v = stack.pop().expect("operand on stack");
+                        locals[usize::from(*slot)] = v;
+                    }
+                    Op::LoadGlobal(gid) => {
+                        stack.push(Value::Func(Func(Callable::Closure {
+                            chunk_id: *gid,
+                            captures: Arc::new(Vec::new()),
+                        })));
+                    }
+                    Op::LoadBuiltin(b) => {
+                        stack.push(Value::Func(Func(Callable::Builtin(*b))));
+                    }
+                    #[cfg(feature = "io")]
+                    Op::LoadCommand(name) => {
+                        stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
+                    }
+                    Op::MakeClosure {
+                        chunk_id: cid,
+                        capture_slots,
+                    } => {
+                        let mut caps = Vec::with_capacity(capture_slots.len());
+                        for s in capture_slots {
+                            caps.push(locals[usize::from(*s)].clone());
+                        }
+                        stack.push(Value::Func(Func(Callable::Closure {
+                            chunk_id: *cid,
+                            captures: Arc::new(caps),
+                        })));
+                    }
+                    Op::MakeList(n) => {
+                        let count = usize::from(*n);
+                        self.alloc_values(count)?;
+                        let split = stack.len() - count;
+                        let vals = stack.split_off(split);
+                        stack.push(Value::list(vals));
+                    }
+                    Op::MakeTuple(n) => {
+                        let count = usize::from(*n);
+                        self.alloc_values(count)?;
+                        let split = stack.len() - count;
+                        let vals = stack.split_off(split);
+                        stack.push(Value::tuple(vals));
+                    }
+                    Op::MakeSet(n) => {
+                        let count = usize::from(*n);
+                        self.alloc_values(count)?;
+                        let split = stack.len() - count;
+                        let vals = stack.split_off(split);
+                        let mut set = BTreeSet::new();
+                        for item in vals {
+                            let Some(key) = item.key() else {
+                                return body_error("set member is not a scalar", pos);
+                            };
+                            set.insert(key);
+                        }
+                        stack.push(Value::Set(Arc::new(set)));
+                    }
+                    Op::MakeMap(n) => {
+                        let count = usize::from(*n);
+                        self.alloc_values(count * 2)?;
+                        let split = stack.len() - count * 2;
+                        let items = stack.split_off(split);
+                        let mut map = BTreeMap::new();
+                        for pair in items.chunks(2) {
+                            let Some(key) = pair[0].key() else {
+                                return body_error("map key is not a scalar", pos);
+                            };
+                            map.insert(key, pair[1].clone());
+                        }
+                        stack.push(Value::Map(Arc::new(map)));
+                    }
+                    Op::JumpIfFalse(target) => {
+                        let cond = stack.pop().expect("condition on stack");
+                        let Value::Bool(b) = cond else {
+                            return body_error("condition is not a bool", pos);
+                        };
+                        if !b {
+                            let CallFrame::Bytecode { pc: frame_pc, .. } =
+                                frames.last_mut().expect("active bytecode frame")
+                            else {
+                                unreachable!();
+                            };
+                            *frame_pc = *target as usize;
+                        }
+                    }
+                    Op::Jump(target) => {
+                        *frame_pc = *target as usize;
+                    }
+                    Op::TryMatch { rule, fail_target } => {
+                        let scrut = stack.pop().expect("scrutinee on stack");
+                        if !match_rule(rule, &scrut, locals) {
+                            *frame_pc = *fail_target as usize;
+                        }
+                    }
+                    Op::NoMatch => {
+                        return body_error("no match arm applies", pos);
+                    }
+                    Op::Call(argc) => {
+                        let count = usize::from(*argc);
+                        let split = stack.len() - count;
+                        let args = stack.split_off(split);
+                        let callee = stack.pop().expect("callee on stack");
+                        #[cfg(feature = "io")]
+                        if can_await {
+                            if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                                return self.invoke_builtin_in_vm(
+                                    *b, args, pos, frames, stack, base_depth, false,
+                                );
+                            }
+                        }
+                        if let Some(res) = self.push_call(
+                            callee,
+                            args,
+                            pos,
+                            frames,
+                            stack,
+                            base_depth,
+                            false,
+                            #[cfg(feature = "io")]
+                            can_await,
+                        )? {
+                            return Ok(Some(VmStep::Done(res)));
+                        }
+                    }
+                    Op::TailCall(argc) => {
+                        let count = usize::from(*argc);
+                        let split = stack.len() - count;
+                        let args = stack.split_off(split);
+                        let callee = stack.pop().expect("callee on stack");
+                        #[cfg(feature = "io")]
+                        if can_await {
+                            if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                                return self.invoke_builtin_in_vm(
+                                    *b, args, pos, frames, stack, base_depth, true,
+                                );
+                            }
+                        }
+                        if let Some(res) = self.push_call(
+                            callee,
+                            args,
+                            pos,
+                            frames,
+                            stack,
+                            base_depth,
+                            true,
+                            #[cfg(feature = "io")]
+                            can_await,
+                        )? {
+                            return Ok(Some(VmStep::Done(res)));
+                        }
+                    }
+                    #[cfg(feature = "io")]
+                    Op::WrapIoDone => {
+                        let top = stack.pop().expect("return value on stack");
+                        match top {
+                            v @ Value::Io(_) => stack.push(v),
+                            v => {
+                                self.alloc_values(1)?;
+                                stack.push(Value::Io(Io(Arc::new(IoVal::Done(v)))));
+                            }
+                        }
+                    }
+                    Op::Return => {
+                        let res = stack.pop().expect("return value on stack");
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                        self.depth = base_depth + frames.len();
+                        if frames.is_empty() {
+                            return Ok(Some(VmStep::Done(res)));
+                        }
+                        stack.push(res);
+                    }
+                }
+                Ok(None)
+            }
+        }
     }
 }
 

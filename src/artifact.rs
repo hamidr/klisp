@@ -321,6 +321,8 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
+        #[cfg(feature = "io")]
+        Op::WrapIoDone => out.push_str("[\"wrap_io_done\"]"),
         Op::Return => out.push_str("[\"ret\"]"),
     }
 }
@@ -455,6 +457,9 @@ fn write_cont_frame(out: &mut String, frame: &ContFrame) {
                 write_io_val(out, io);
             }
             out.push_str("]]");
+        }
+        ContFrame::ResumeVm { .. } => {
+            out.push_str("[\"resume_vm\"]");
         }
     }
 }
@@ -1055,6 +1060,8 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
         ("no_match", [_]) => Ok(Op::NoMatch),
         ("call", [_, n]) => Ok(Op::Call(decode_u16(n)?)),
         ("tail_call", [_, n]) => Ok(Op::TailCall(decode_u16(n)?)),
+        #[cfg(feature = "io")]
+        ("wrap_io_done", [_]) => Ok(Op::WrapIoDone),
         ("ret", [_]) => Ok(Op::Return),
         _ => Err(ArtifactError::InvalidFormat(format!("invalid op `{tag}`"))),
     }
@@ -1250,6 +1257,14 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 height = height - need + 1;
             }
             Op::Return => {
+                if height < 1 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+            }
+            #[cfg(feature = "io")]
+            Op::WrapIoDone => {
                 if height < 1 {
                     return Err(ArtifactError::InvalidFormat(
                         "bytecode stack underflow".to_string(),
