@@ -1,7 +1,7 @@
 ---
 id: ADR-007
 title: Heterogeneous fixed-arity tuples with vector literals and pattern destructuring
-status: accepted
+status: implementing
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add fixed-arity heterogeneous tuples (tuple T1 .. Tn) with [e1 .. en] vector literals, destructuring, and fst/snd
@@ -107,3 +107,13 @@ it runs at least one test.
   verifies `Value::Tuple` round-tripping through `Journal::to_text` / `from_text`,
   `IoCache::to_text` / `from_text`, and `CommandType::Tuple` host commands while
   keeping `journal_corpus_v1` green.
+
+## Tasks
+
+- [ ] T1 Add `Type::Tuple(Vec<Type>)`, `[e1 .. en]` expression and pattern lowering (`Kind::Tuple`, `PatKind::Tuple`), `fst`/`snd` builtins, and Hindley-Milner tuple type inference and exhaustiveness rules (`tuple_typing` tests).
+- [ ] T2 Add `Value::Tuple(Arc<Vec<Value>>)`, `Op::MakeTuple` and tuple pattern matching in the bytecode compiler and VM (`src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`, `src/macros.rs`), and `tuple_eval_and_patterns` tests (after: T1).
+- [ ] T3 Add `Value::Tuple` EDN vector serialization (`src/edn_codec.rs`), `CommandType::Tuple(Vec<CommandType>)` host IO command boundary support (`src/io.rs`), user-facing README docs, and `tuple_codec_and_io` tests (after: T2).
+- [ ] G1 Run `cargo test tuple_typing` and verify tuple inference, diagnostics, equatability, and `fst`/`snd` pass (after: T1).
+- [ ] G2 Run `cargo test tuple_eval_and_patterns` and verify tuple evaluation, destructuring in `let`/`match`, and memory budget accounting pass (after: T2).
+- [ ] G3 Run `cargo test --all-features tuple_codec_and_io` and `cargo test --all-features journal_corpus_v1` and verify EDN round-tripping and `CommandType::Tuple` pass (after: T3).
+
