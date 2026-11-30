@@ -37,7 +37,11 @@ snapshot today.
 1. **One node per linear run.** A linear pipe is one value: a head (a
    source, `merge` or `zip`) and an ordered list of stages. `pipe/map` and
    every other stage builtin append to the list instead of wrapping.
-   Only `merge` and `zip` nest, one level per combinator.
+   Only `merge` and `zip` nest, one level per combinator. The list is a
+   shared, append-only chain behind `Arc`: each stage links to the one
+   before it, appending is O(1) and earlier pipes share their prefix.
+   A `stages()` iterator yields the stages in order, and the chain's
+   `Drop` is iterative.
 2. **Every klisp pass over a pipe is a loop.** Drop, memory accounting,
    journal encoding, the artifact and snapshot codec and the depth count
    iterate over the stage list; none recurses per stage.
@@ -67,6 +71,12 @@ snapshot today.
   in a crate klisp does not control.
 - **Keep nested encoding**: a pipe deeper than the decode nesting cap can
   never be resumed.
+- **A flat `Arc<Vec<Stage>>` copied on append**: the previous pipe is
+  usually still referenced from the VM stack, so a loop building n stages
+  copies O(n^2) elements, uncharged to fuel.
+- **A flat `Vec` with copies charged to fuel**: a long loop-built pipe
+  fails on fuel instead of being slow, which still refuses a legitimate
+  pipeline.
 
 ## Consequences
 
@@ -96,12 +106,3 @@ snapshot today.
   10-stage pipe into the flat form.
 - **G6 Suite.** `cargo test --all-features`, the bridge's tests and
   strict clippy over all features and targets (warnings denied) pass.
-
-## Open questions
-
-- **Append cost.** A copied stage list makes appending O(n), so a loop
-  building n stages is O(n^2) when the previous pipe is still referenced,
-  as it usually is from the VM stack. One alternative is shared,
-  append-only storage (a reverse-linked stage list walked by loops), which
-  is O(1) per append but is a linked chain again, so its drop must be
-  iterative.
