@@ -4,9 +4,11 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 
 - [x] S1 done p1 work required ADR-011 T1 Reshape PipeVal to head plus shared append-only stage chain
   result: merged 333707e after S14 /adr-review PASS; PipeVal is head + Arc-linked StageChain, iterative Drop/PartialEq, encoders byte-identical (golden-checked); bridge lowering and pipe_heap_bytes/depth already loop (covers T4, T2)
-- [ ] S2 pending p1 work required ADR-011 T2 Loop pipe_heap_bytes and depth count over stages() (after: S1)
-- [ ] S3 pending p1 work required ADR-011 T3 Flat "chain" encoding in journal, snapshot, artifact; decode both forms (after: S2)
-- [ ] S4 pending p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
+- [ ] S2 dropped p1 work required ADR-011 T2 Loop pipe_heap_bytes and depth count over stages() (after: S1)
+  result: covered by S1 (333707e): pipe_heap_bytes loops over chain links, depth() adds stage_count() in O(1); T2 ticked
+- [ ] S3 running p1 work required ADR-011 T3 Flat "chain" encoding in journal, snapshot, artifact; decode both forms (after: S2)
+- [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
+  result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
 - [ ] S5 pending p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4)
 - [ ] S6 pending p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5)
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
@@ -18,3 +20,5 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12)
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
+- [ ] S15 waiting p2 adr-request optional S14 StageArg abstraction for stage encode/decode
+  brief: stage args are matched in parallel in encode_journal_stage_args (src/io.rs:~1422), write_pipe_stage_args (src/artifact.rs:~748), decode_pipe_stage (src/artifact.rs:~2198); head tags are string literals in both encoders and the decoder. Proposal: enum StageArg<'a> {Func, Value, Int} in src/value.rs with PipeStage::args() and PipeStage::from_tag_args(tag, args), same for PipeHead; each codec maps StageArg to its format. Current shape forces lockstep edits for any new stage or the T3 chain form.
