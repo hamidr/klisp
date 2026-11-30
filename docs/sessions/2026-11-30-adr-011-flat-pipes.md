@@ -2,7 +2,7 @@
 
 Plan: ADR-011 (Flat pipe chains and stage fusion)
 
-- [ ] S1 pending p1 work required ADR-011 T1 Reshape PipeVal to head plus shared append-only stage chain
+- [ ] S1 running p1 work required ADR-011 T1 Reshape PipeVal to head plus shared append-only stage chain
 - [ ] S2 pending p1 work required ADR-011 T2 Loop pipe_heap_bytes and depth count over stages() (after: S1)
 - [ ] S3 pending p1 work required ADR-011 T3 Flat "chain" encoding in journal, snapshot, artifact; decode both forms (after: S2)
 - [ ] S4 pending p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
