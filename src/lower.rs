@@ -473,13 +473,16 @@ fn cond_form(rest: &[Item], pos: Pos) -> Res<E> {
             last[0].node.pos,
         ));
     }
-    let mut out = expr(&last[1])?;
-    for pair in pairs.iter().rev() {
-        let test = expr(&pair[0])?;
-        let tpos = test.pos;
-        out = node_expr(Kind::If(test, expr(&pair[1])?, out), tpos);
+    let default = expr(&last[1])?;
+    if pairs.is_empty() {
+        return Ok(default);
     }
-    Ok(out)
+    let mut clauses = Vec::with_capacity(pairs.len());
+    for pair in &pairs {
+        clauses.push((expr(&pair[0])?, expr(&pair[1])?));
+    }
+    let first_test = clauses[0].0.pos;
+    Ok(node_expr(Kind::Cond(clauses, default), first_test))
 }
 
 fn match_form(rest: &[Item], pos: Pos) -> Res<E> {
@@ -505,18 +508,24 @@ fn logic_form(rest: &[Item], pos: Pos, is_and: bool) -> Res<E> {
     };
     let truth = |b: bool, at: Pos| node_expr(Kind::Bool(b), at);
     let lpos = last.node.pos;
-    let mut out = node_expr(
+    let default = node_expr(
         Kind::If(expr(last)?, truth(true, lpos), truth(false, lpos)),
         lpos,
     );
-    for item in init.iter().rev() {
+    if init.is_empty() {
+        return Ok(default);
+    }
+    let mut clauses = Vec::with_capacity(init.len());
+    for item in init {
         let test = expr(item)?;
         let tpos = test.pos;
-        out = if is_and {
-            node_expr(Kind::If(test, out, truth(false, tpos)), tpos)
+        clauses.push(if is_and {
+            let failed = node_expr(Kind::If(test, truth(false, tpos), truth(true, tpos)), tpos);
+            (failed, truth(false, tpos))
         } else {
-            node_expr(Kind::If(test, truth(true, tpos), out), tpos)
-        };
+            (test, truth(true, tpos))
+        });
     }
-    Ok(out)
+    let first_test = clauses[0].0.pos;
+    Ok(node_expr(Kind::Cond(clauses, default), first_test))
 }

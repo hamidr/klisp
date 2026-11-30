@@ -45,6 +45,9 @@ pub enum Kind {
     Nil,
     Var(Arc<str>),
     If(E, E, E),
+    /// Clauses tried in order, then the default: kept flat so a long
+    /// `cond`, `and` or `or` never nests deeper than its source.
+    Cond(Vec<(E, E)>, E),
     Let(Vec<(Pat, E)>, E),
     Match(E, Vec<(Pat, E)>),
     Call(Vec<E>),

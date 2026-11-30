@@ -293,6 +293,22 @@ impl Compiler<'_> {
                 let end_pc = self.current_pc();
                 self.patch_jump(j_end, end_pc);
             }
+            Kind::Cond(clauses, default) => {
+                let mut to_end = Vec::with_capacity(clauses.len());
+                for (test, result) in clauses {
+                    self.emit_expr(test, false);
+                    let j_next = self.emit(Op::JumpIfFalse(0), test.pos);
+                    self.emit_expr(result, is_tail);
+                    to_end.push(self.emit(Op::Jump(0), result.pos));
+                    let next_pc = self.current_pc();
+                    self.patch_jump(j_next, next_pc);
+                }
+                self.emit_expr(default, is_tail);
+                let end_pc = self.current_pc();
+                for j in to_end {
+                    self.patch_jump(j, end_pc);
+                }
+            }
             Kind::Let(binds, body) => {
                 let mark_locals = self.locals.len();
                 let mark_slot = self.next_slot;
@@ -452,6 +468,13 @@ fn collect_lambda_captures(
             collect_lambda_captures(c, bound, outer_locals, out);
             collect_lambda_captures(t, bound, outer_locals, out);
             collect_lambda_captures(f, bound, outer_locals, out);
+        }
+        Kind::Cond(clauses, default) => {
+            for (test, result) in clauses {
+                collect_lambda_captures(test, bound, outer_locals, out);
+                collect_lambda_captures(result, bound, outer_locals, out);
+            }
+            collect_lambda_captures(default, bound, outer_locals, out);
         }
         Kind::Let(binds, body) => {
             let mut added = Vec::new();

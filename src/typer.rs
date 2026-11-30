@@ -229,6 +229,13 @@ fn collect_free_refs(
             collect_free_refs(t, bound, targets, out);
             collect_free_refs(f, bound, targets, out);
         }
+        Kind::Cond(clauses, default) => {
+            for (test, result) in clauses {
+                collect_free_refs(test, bound, targets, out);
+                collect_free_refs(result, bound, targets, out);
+            }
+            collect_free_refs(default, bound, targets, out);
+        }
         Kind::Let(binds, body) => {
             let mut added = Vec::new();
             for (pat, val) in binds {
@@ -433,6 +440,7 @@ impl Checker<'_> {
             Kind::Nil => Ok(Type::Option(Box::new(self.infer.fresh()))),
             Kind::Var(name) => self.var(name, e.pos),
             Kind::If(c, t, f) => self.if_expr(c, t, f),
+            Kind::Cond(clauses, default) => self.cond_expr(clauses, default),
             Kind::Let(binds, body) => self.let_expr(binds, body),
             Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos),
             Kind::Call(items) => self.call(items, e.pos),
@@ -888,6 +896,22 @@ impl Checker<'_> {
         let tt = self.expr(t)?;
         let ft = self.expr(f)?;
         self.join(&tt, &ft, f.pos)
+    }
+
+    fn cond_expr(&mut self, clauses: &[(E, E)], default: &E) -> Result<Type, TypeError> {
+        let mut results = Vec::with_capacity(clauses.len());
+        for (test, result) in clauses {
+            let ct = self.expr(test)?;
+            self.expect(&Type::Bool, &ct, test.pos)?;
+            results.push(self.expr(result)?);
+        }
+        let mut joined = self.expr(default)?;
+        let mut rest_pos = default.pos;
+        for ((test, _), ty) in clauses.iter().zip(&results).rev() {
+            joined = self.join(ty, &joined, rest_pos)?;
+            rest_pos = test.pos;
+        }
+        Ok(joined)
     }
 
     fn let_expr(&mut self, binds: &[(Pat, E)], body: &E) -> Result<Type, TypeError> {
