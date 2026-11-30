@@ -1,0 +1,10 @@
+# Session: adr-009-pipe-lazyflow (2026-11-30)
+
+- [ ] S1 pending p1 work required ADR-009 T1 Add pipe = ["io"] Cargo feature, Type::Pipe(Box<Type>), Dialect::pipe_source, pipe/* built-in declarations and Hindley-Milner type schemes (with in_io_scope = false purity enforcement on pure stream callbacks), and pipe_type_rules tests (Cargo.toml, src/types.rs, src/builtins.rs, src/typer.rs, src/lib.rs, src/typing_tests.rs)
+- [ ] S2 pending p1 work required ADR-009 T2 Add public PipeVal and PipeTerminal ASTs (Value::Pipe, IoVal::Pipe), PipeTerminal::to_journal_command, StepResult::Pipe, CompiledFn::apply_func and CompiledFn::step_func, IoCache / artifact EDN serialization for PipeVal and PipeTerminal, README.md docs, and pipe_step_and_snapshot tests (src/value.rs, src/builtins.rs, src/io.rs, src/artifact.rs, src/lib.rs, src/io_tests.rs, README.md) (after: S1)
+- [ ] S3 pending p1 work required ADR-009 T3 Create klisp-lazyflow bridge crate (klisp-lazyflow/Cargo.toml, klisp-lazyflow/src/lib.rs) lowering PipeVal and PipeTerminal into lazyflow::Pipe<Value> with PipeRegistry, PipeLimits (per_element_fuel, max_total_fuel, max_elements, CancelToken), and end-to-end async stream tests (after: S2)
+- [ ] S4 pending p1 gate required ADR-009 G1 Run cargo tree --all-features --edges normal --depth 1 and verify clojure-reader is the sole normal dependency of klisp (after: S1, S2)
+- [ ] S5 pending p1 gate required ADR-009 G2 Run cargo test --features pipe pipe_type_rules and verify (pipe T) inference and callback purity rules pass (after: S1)
+- [ ] S6 pending p1 gate required ADR-009 G3 Run cargo test --features pipe pipe_step_and_snapshot and verify apply_func, step_func, StepResult::Pipe, to_journal_command replay, and IoCache serialization pass (after: S2)
+- [ ] S7 pending p1 gate required ADR-009 G4 Run cargo test --manifest-path klisp-lazyflow/Cargo.toml and verify end-to-end lazyflow::Pipe<Value> execution, fan-out, pipe/eval_map, and PipeLimits enforcement pass (after: S3)
+- [ ] S8 pending p1 status required ADR-009 Set ADR-009 status to implemented after user confirmation (after: S4, S5, S6, S7)
