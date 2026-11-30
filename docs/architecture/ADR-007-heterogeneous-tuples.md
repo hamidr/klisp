@@ -1,7 +1,7 @@
 ---
 id: ADR-007
 title: Heterogeneous fixed-arity tuples with vector literals and pattern destructuring
-status: proposed
+status: accepted
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add fixed-arity heterogeneous tuples (tuple T1 .. Tn) with [e1 .. en] vector literals, destructuring, and fst/snd
