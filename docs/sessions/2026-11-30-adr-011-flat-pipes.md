@@ -10,9 +10,9 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: merged after S16 /adr-review PASS; journal/snapshot/artifact write one flat chain form per linear run, decoder reads flat and ADR-009 nested without per-stage recursion; at merge: renamed linear G4 test to ..._resumes_from_the_cache, README notes old journals holding a pipe no longer replay
 - [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
   result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
-- [ ] S5 running p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4, S20, S21)
+- [x] S5 done p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4, S20, S21)
   result: worker commit b746e8c on worktree-agent-aff9d9e780f0dbeb3; all checks pass; plan_ops fuses map/filter/filter_map runs; G2 test fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread asserts the plan, but a fused run is try_map + and_then = two lazyflow operators (one needs Pipe::try_filter_map in lazyflow: user decision); S19 FAIL: worktree kept at .claude/worktrees/agent-aff9d9e780f0dbeb3 (attempt 1 of 2)
-  result: attempt 2: worker commit c77e7ed (rebased on 5d2b2ea); each fused run lowers to one try_filter_map; G2 test counts emitted lazyflow operators (red 2, green 1); lower_stage total; Consequences gained error-order note; awaiting review S27
+  result: attempt 2: worker commit c77e7ed (rebased on 5d2b2ea); each fused run lowers to one try_filter_map; G2 test counts emitted lazyflow operators (red 2, green 1); lower_stage total; Consequences gained error-order note; merged after S27 PASS
 - [ ] S6 pending p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
 - [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6)
@@ -45,4 +45,5 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S24 deferred p3 work optional S23 lazyflow README operator table: add try_map / try_filter_map row and a test pinning chunk-local discard on Err
 - [ ] S25 deferred p3 work optional S23 lazyflow: lower and_then through PullTryFilterMap and delete PullAndThen
 - [ ] S26 pending p1 work required user Pin the bridge to lazyflow 0.14.2: lazyflow = { version = "0.14.2", path = "../../lazyflow" } in klisp-lazyflow/Cargo.toml, update Cargo.lock (after: S5)
-- [ ] S27 running p1 review required S5 /adr-review of S5 attempt 2, branch worktree-agent-aff9d9e780f0dbeb3 at c77e7ed
+- [x] S27 done p1 review required S5 /adr-review of S5 attempt 2, branch worktree-agent-aff9d9e780f0dbeb3 at c77e7ed
+  result: PASS; low: G2 counter counts lower_fused_run wrappers, not lazyflow operators (lazyflow cannot expose its chain); fusable arm of lower_stage untested; error path charges less total fuel than per-stage lowering

@@ -559,10 +559,122 @@ pub fn compile_pipe_with_state(
         limits,
         Arc::clone(&state),
     )?;
-    for stage in pipe_val.stages() {
-        pipe = lower_stage(pipe, stage, &compiled, &registry, limits, &state);
+    for op in plan_ops(pipe_val.stages()) {
+        pipe = match op {
+            LoweredOp::Fused(run) => lower_fused_run(pipe, run, &compiled, limits, &state),
+            LoweredOp::Single(stage) => {
+                lower_stage(pipe, stage, &compiled, &registry, limits, &state)
+            }
+        };
     }
     Ok(pipe)
+}
+
+enum FusedStep {
+    Map(Func),
+    Filter(Func),
+    FilterMap(Func),
+}
+
+impl FusedStep {
+    fn of(stage: &PipeStage) -> Option<FusedStep> {
+        match stage {
+            PipeStage::Map(func) => Some(FusedStep::Map(func.clone())),
+            PipeStage::Filter(func) => Some(FusedStep::Filter(func.clone())),
+            PipeStage::FilterMap(func) => Some(FusedStep::FilterMap(func.clone())),
+            _ => None,
+        }
+    }
+
+    fn apply(
+        &self,
+        elem: Value,
+        compiled: &CompiledFn,
+        limits: &PipeLimits,
+        state: &StreamBudgetState,
+    ) -> Result<Option<Value>, PipeError> {
+        match self {
+            FusedStep::Map(func) => {
+                eval_pure_func(compiled, func, &[elem], limits, state).map(Some)
+            }
+            FusedStep::Filter(func) => {
+                match eval_pure_func(compiled, func, std::slice::from_ref(&elem), limits, state)? {
+                    Value::Bool(true) => Ok(Some(elem)),
+                    Value::Bool(false) => Ok(None),
+                    _ => Err(PipeError::from("pipe/filter predicate must return bool")),
+                }
+            }
+            FusedStep::FilterMap(func) => {
+                match eval_pure_func(compiled, func, &[elem], limits, state)? {
+                    Value::Option(Some(v)) => Ok(Some((*v).clone())),
+                    Value::Option(None) => Ok(None),
+                    _ => Err(PipeError::from(
+                        "pipe/filter_map closure must return (option T)",
+                    )),
+                }
+            }
+        }
+    }
+}
+
+enum LoweredOp<'a> {
+    Fused(Vec<FusedStep>),
+    Single(&'a PipeStage),
+}
+
+fn plan_ops<'a>(stages: impl Iterator<Item = &'a PipeStage>) -> Vec<LoweredOp<'a>> {
+    let mut ops = Vec::new();
+    for stage in stages {
+        match (FusedStep::of(stage), ops.last_mut()) {
+            (Some(step), Some(LoweredOp::Fused(run))) => run.push(step),
+            (Some(step), _) => ops.push(LoweredOp::Fused(vec![step])),
+            (None, _) => ops.push(LoweredOp::Single(stage)),
+        }
+    }
+    ops
+}
+
+fn apply_fused_run(
+    run: &[FusedStep],
+    elem: Value,
+    compiled: &CompiledFn,
+    limits: &PipeLimits,
+    state: &StreamBudgetState,
+) -> Result<Option<Value>, PipeError> {
+    let mut cur = elem;
+    for step in run {
+        match step.apply(cur, compiled, limits, state)? {
+            Some(next) => cur = next,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn lower_fused_run(
+    up: Pipe<Value>,
+    run: Vec<FusedStep>,
+    compiled: &Arc<CompiledFn>,
+    limits: &PipeLimits,
+    state: &Arc<StreamBudgetState>,
+) -> Pipe<Value> {
+    let compiled = Arc::clone(compiled);
+    let lim = limits.clone();
+    let st = Arc::clone(state);
+    counted_fused_operator(
+        up.try_filter_map(move |elem| apply_fused_run(&run, elem, &compiled, &lim, &st)),
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static FUSED_RUN_OPERATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn counted_fused_operator<B: Send + 'static>(pipe: Pipe<B>) -> Pipe<B> {
+    #[cfg(test)]
+    FUSED_RUN_OPERATORS.with(|count| count.set(count.get() + 1));
+    pipe
 }
 
 fn compile_pipe_head(
@@ -676,36 +788,9 @@ fn lower_stage(
     let lim = limits.clone();
     let st = Arc::clone(state);
     match stage {
-        PipeStage::Map(func) => {
-            let func = func.clone();
-            up.try_map(move |elem| eval_pure_func(&compiled, &func, &[elem], &lim, &st))
-        }
-        PipeStage::Filter(func) => {
-            let func = func.clone();
-            up.try_map(move |elem| {
-                let keep =
-                    eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
-                match keep {
-                    Value::Bool(true) => Ok(Some(elem)),
-                    Value::Bool(false) => Ok(None),
-                    _ => Err(PipeError::from("pipe/filter predicate must return bool")),
-                }
-            })
-            .and_then(|opt| opt)
-        }
-        PipeStage::FilterMap(func) => {
-            let func = func.clone();
-            up.try_map(move |elem| {
-                let out = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
-                match out {
-                    Value::Option(Some(v)) => Ok(Some((*v).clone())),
-                    Value::Option(None) => Ok(None),
-                    _ => Err(PipeError::from(
-                        "pipe/filter_map closure must return (option T)",
-                    )),
-                }
-            })
-            .and_then(|opt| opt)
+        PipeStage::Map(_) | PipeStage::Filter(_) | PipeStage::FilterMap(_) => {
+            let run = FusedStep::of(stage).into_iter().collect();
+            lower_fused_run(up, run, &compiled, &lim, &st)
         }
         PipeStage::FlatMap(func) => {
             let func = func.clone();
@@ -1335,5 +1420,187 @@ mod tests {
         } else {
             panic!("expected int result");
         }
+    }
+
+    fn collected_pipe(src: &str) -> (Arc<CompiledFn>, Arc<PipeVal>) {
+        let compiled = Arc::new(declare("fused", src).expect("valid fused source"));
+        let step = compiled.step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL));
+        let Ok(StepResult::Pipe {
+            terminal: PipeTerminal::Collect(pipe),
+            ..
+        }) = step.result
+        else {
+            panic!("expected a pipe/collect terminal");
+        };
+        (compiled, pipe)
+    }
+
+    fn plan_shape(pipe: &PipeVal) -> Vec<Option<usize>> {
+        plan_ops(pipe.stages())
+            .iter()
+            .map(|op| match op {
+                LoweredOp::Fused(run) => Some(run.len()),
+                LoweredOp::Single(_) => None,
+            })
+            .collect()
+    }
+
+    async fn collect_with(
+        compiled: Arc<CompiledFn>,
+        pipe: Arc<PipeVal>,
+        limits: &PipeLimits,
+        state: Arc<StreamBudgetState>,
+    ) -> Result<Value, PipeError> {
+        run_terminal_with_state(
+            compiled,
+            &PipeTerminal::Collect(pipe),
+            Arc::new(PipeRegistry::new()),
+            limits,
+            state,
+        )
+        .await
+    }
+
+    fn ints(items: impl IntoIterator<Item = i64>) -> Value {
+        Value::list(items.into_iter().map(Value::Int).collect())
+    }
+
+    #[tokio::test]
+    async fn fused_run_of_map_filter_and_filter_map_yields_the_unfused_elements() {
+        let (compiled, pipe) = collected_pipe(
+            r#"(fn ^(io _) []
+                 (let [tripled (pipe/map (pipe/from_list '(1 2 3 4 5 6)) (fn [x] (* x 3)))
+                       evens (pipe/filter tripled (fn [x] (= (% x 2) 0)))
+                       big (pipe/filter_map evens (fn [x] (if (> x 6) (some (+ x 1)) nil)))
+                       scaled (pipe/map big (fn [x] (* x 10)))]
+                   (fold + 0 (! (pipe/collect scaled)))))"#,
+        );
+
+        assert_eq!(plan_shape(&pipe), vec![Some(4)]);
+        let out = collect_with(
+            compiled,
+            pipe,
+            &PipeLimits::default(),
+            Arc::new(StreamBudgetState::new()),
+        )
+        .await
+        .expect("fused run collects");
+        assert_eq!(out, ints([130, 190]));
+    }
+
+    #[tokio::test]
+    async fn fused_run_is_split_by_scan_and_take_into_two_fused_operators() {
+        let (compiled, pipe) = collected_pipe(
+            r#"(fn ^(io _) []
+                 (let [front (pipe/filter (pipe/map (pipe/from_list '(1 2 3 4)) (fn [x] (+ x 1)))
+                                          (fn [x] (> x 2)))
+                       sums (pipe/take (pipe/scan front 0 (fn [acc x] (+ acc x))) 2)
+                       back (pipe/filter_map (pipe/map sums (fn [x] (* x 2)))
+                                             (fn [x] (some (+ x 1))))]
+                   (fold + 0 (! (pipe/collect back)))))"#,
+        );
+
+        assert_eq!(plan_shape(&pipe), vec![Some(2), None, None, Some(2)]);
+        let out = collect_with(
+            compiled,
+            pipe,
+            &PipeLimits::default(),
+            Arc::new(StreamBudgetState::new()),
+        )
+        .await
+        .expect("split runs collect");
+        assert_eq!(out, ints([7, 15]));
+    }
+
+    #[tokio::test]
+    async fn fused_run_charges_per_element_fuel_per_stage_as_unfused_stages_did() {
+        let (one_compiled, one_map) = collected_pipe(
+            r#"(fn ^(io _) []
+                 (fold + 0 (! (pipe/collect (pipe/map (pipe/once 1) (fn [x] (+ x 1)))))))"#,
+        );
+        let one_state = Arc::new(StreamBudgetState::new());
+        collect_with(
+            one_compiled,
+            one_map,
+            &PipeLimits::default(),
+            Arc::clone(&one_state),
+        )
+        .await
+        .expect("one map collects");
+        let stage_fuel = one_state.total_fuel();
+        assert!(stage_fuel > 0);
+
+        let (compiled, four_maps) = collected_pipe(
+            r#"(fn ^(io _) []
+                 (let [inc (fn [x] (+ x 1))]
+                   (fold + 0 (! (pipe/collect (pipe/map (pipe/map (pipe/map (pipe/map (pipe/once 1) inc) inc) inc) inc))))))"#,
+        );
+        assert_eq!(plan_shape(&four_maps), vec![Some(4)]);
+
+        let fits = PipeLimits::default().with_per_element_fuel(stage_fuel);
+        let state = Arc::new(StreamBudgetState::new());
+        let out = collect_with(
+            Arc::clone(&compiled),
+            Arc::clone(&four_maps),
+            &fits,
+            Arc::clone(&state),
+        )
+        .await
+        .expect("each stage fits the per-element fuel");
+        assert_eq!(out, ints([5]));
+        assert_eq!(state.total_fuel(), stage_fuel * 4);
+
+        let short = PipeLimits::default().with_per_element_fuel(stage_fuel - 1);
+        let err = collect_with(
+            compiled,
+            four_maps,
+            &short,
+            Arc::new(StreamBudgetState::new()),
+        )
+        .await
+        .expect_err("a stage over the per-element fuel fails");
+        assert!(
+            err.to_string().contains("per-element fuel"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread() {
+        let worker = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let (compiled, seed) = collected_pipe(
+                    r#"(fn ^(io _) []
+                         (fold + 0 (! (pipe/collect (pipe/filter (pipe/map (pipe/from_list '(0 1 2 3 4 5 6 7 8 9))
+                                                                 (fn [x] (+ x 1)))
+                                                       (fn [x] (< x 5005)))))))"#,
+                );
+                let pair: Vec<PipeStage> = seed.stages().cloned().collect();
+                let pipe = (0..5_000).fold(PipeVal::new(seed.head().clone()), |pipe, _| {
+                    pair.iter().fold(pipe, |pipe, stage| pipe.append(stage.clone()))
+                });
+                assert_eq!(pipe.stage_count(), 10_000);
+                assert_eq!(plan_shape(&pipe), vec![Some(10_000)]);
+
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("current-thread runtime");
+                FUSED_RUN_OPERATORS.with(|count| count.set(0));
+                let out = runtime
+                    .block_on(collect_with(
+                        compiled,
+                        Arc::new(pipe),
+                        &PipeLimits::default(),
+                        Arc::new(StreamBudgetState::new()),
+                    ))
+                    .expect("10,000-stage pipe collects");
+                assert_eq!(FUSED_RUN_OPERATORS.with(std::cell::Cell::get), 1);
+                assert_eq!(out, ints(5_000..5_005));
+            })
+            .expect("spawn 2 MiB thread");
+        worker
+            .join()
+            .expect("fused run completes on a 2 MiB thread");
     }
 }
