@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 002
 
-**Next ADR number:** 007
+**Next ADR number:** 008
 
 ## PRDs
 
@@ -24,3 +24,4 @@ document, then regenerate.
 | [ADR-004](architecture/ADR-004-standalone-crate-and-feature-selection.md) | Standalone crate, Cargo-feature selection and host adapter boundary | implemented | 2/2 | -- | klisp is its own MIT crate; hosts pick features through Cargo features and wrap klisp in their own adapter crate |  |
 | [ADR-005](architecture/ADR-005-io-combinators-errors-and-batching.md) | IO combinators, recoverable errors and applicative command batching | implemented | 4/4 | ADR-001, ADR-002 | Add io/map, io/all, io/both, io/fail, io/catch, journal failure outcomes and parallel step_batch |  |
 | [ADR-006](architecture/ADR-006-bytecode-vm-and-serialization.md) | Stack bytecode VM with serializable compiled artifacts and IO continuation snapshots | implemented | 4/4 | ADR-001, ADR-003, ADR-004, ADR-005 | Replace tree-walk evaluator with a stack bytecode VM supporting artifact and IO snapshot serialization |  |
+| [ADR-007](architecture/ADR-007-native-pipe-type-with-lazyflow.md) | Native lazy stream blueprints (pipe T) backed by lazyflow under a pipe feature | proposed | -- | ADR-001, ADR-004, ADR-005, ADR-006 | Add a pure (pipe T) stream blueprint type and pipe/* builtins lowered to lazyflow::Pipe under an optional pipe feature |  |
