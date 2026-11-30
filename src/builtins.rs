@@ -303,7 +303,14 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a set and a member", pos),
             },
-            Builtin::Fst | Builtin::Snd => body_error("argument is not a 2-tuple", pos),
+            Builtin::Fst => match args.as_slice() {
+                [Value::Tuple(items)] if items.len() == 2 => Ok(items[0].clone()),
+                _ => body_error("argument is not a 2-tuple", pos),
+            },
+            Builtin::Snd => match args.as_slice() {
+                [Value::Tuple(items)] if items.len() == 2 => Ok(items[1].clone()),
+                _ => body_error("argument is not a 2-tuple", pos),
+            },
             #[cfg(feature = "io")]
             Builtin::IoDone => {
                 self.alloc_values(1)?;

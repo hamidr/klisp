@@ -585,17 +585,8 @@ fn hygiene_let(
                 let pat = &binds[b_idx];
                 if b_idx + 1 < binds.len() {
                     let val = hygiene_node(&binds[b_idx + 1], &inner, state);
-                    if let SyntaxKind::Symbol(name) = &pat.kind {
-                        if !is_pat_var(name) && name.as_ref() != "_" {
-                            let fresh = state.fresh_name(name);
-                            inner.insert(Arc::clone(name), Arc::clone(&fresh));
-                            new_binds.push(Syntax::new(SyntaxKind::Symbol(fresh), pat.pos));
-                            new_binds.push(val);
-                            b_idx += 2;
-                            continue;
-                        }
-                    }
-                    new_binds.push(pat.clone());
+                    let renamed_pat = hygiene_match_pat(pat, &mut inner, state);
+                    new_binds.push(renamed_pat);
                     new_binds.push(val);
                     b_idx += 2;
                 } else {
@@ -657,6 +648,13 @@ fn hygiene_match_pat(
             let fresh = state.fresh_name(name);
             renames.insert(Arc::clone(name), Arc::clone(&fresh));
             Syntax::new(SyntaxKind::Symbol(fresh), pat.pos)
+        }
+        SyntaxKind::Vector(children) => {
+            let mut out = Vec::with_capacity(children.len());
+            for child in children {
+                out.push(hygiene_match_pat(child, renames, state));
+            }
+            Syntax::new(SyntaxKind::Vector(out), pat.pos)
         }
         SyntaxKind::List(children)
             if matches!(
@@ -1060,11 +1058,7 @@ fn expand_let(
                 while let Some(pat) = b_iter.next() {
                     if let Some(val) = b_iter.next() {
                         let expanded_val = expand_node(val, &inner, depth, state)?;
-                        if let SyntaxKind::Symbol(name) = &pat.kind {
-                            if name.as_ref() != "_" {
-                                inner.insert(Arc::clone(name));
-                            }
-                        }
+                        collect_match_pat_vars(&pat, &mut inner);
                         new_binds.push(pat);
                         new_binds.push(expanded_val);
                     } else {
@@ -1112,6 +1106,11 @@ fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
     match &pat.kind {
         SyntaxKind::Symbol(name) if name.as_ref() != "_" && name.as_ref() != "'" => {
             locals.insert(Arc::clone(name));
+        }
+        SyntaxKind::Vector(children) => {
+            for child in children {
+                collect_match_pat_vars(child, locals);
+            }
         }
         SyntaxKind::List(children)
             if matches!(

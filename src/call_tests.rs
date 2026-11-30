@@ -384,3 +384,120 @@ proptest::proptest! {
         );
     }
 }
+
+#[test]
+fn tuple_eval_and_patterns_fst_snd_let_and_equality() {
+    let limits = Limits::unbounded(10_000);
+
+    let f_fst = function("f_fst", r#"(fn [^int x] (fst [x "hi"]))"#);
+    assert_eq!(
+        f_fst.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(10)
+    );
+
+    let f_snd = function("f_snd", r#"(fn [^int x] (snd [x "hi"]))"#);
+    assert_eq!(
+        f_snd.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::text("hi")
+    );
+
+    let f_let = function(
+        "f_let",
+        r#"(fn [x]
+             (let [[a b c] [(+ x 1) "two" true]]
+               (if c (str b ":" (if (= a 2) "two" "other")) "no")))"#,
+    );
+    assert_eq!(
+        f_let.call(&[Value::Int(1)], &limits).result.unwrap(),
+        Value::text("two:two")
+    );
+
+    let f_nested = function(
+        "f_nested",
+        "(fn [z] (let [[[x y] w] [[10 20] z]] (+ (+ x y) w)))",
+    );
+    assert_eq!(
+        f_nested.call(&[Value::Int(30)], &limits).result.unwrap(),
+        Value::Int(60)
+    );
+
+    let f_eq = function(
+        "f_eq",
+        r#"(fn [x] (and (= [x "a" [true 1]] [1 "a" [true 1]])
+                        (!= [x "a"] [2 "a"])))"#,
+    );
+    assert_eq!(
+        f_eq.call(&[Value::Int(1)], &limits).result.unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        f_eq.call(&[Value::Int(2)], &limits).result.unwrap(),
+        Value::Bool(false)
+    );
+}
+
+#[test]
+fn tuple_eval_and_patterns_match_and_artifact_round_trip() {
+    let limits = Limits::unbounded(50_000);
+    let f = function(
+        "step_pairs",
+        r#"(fn [n]
+             (let [items (cons [1 "one"] (cons [2 "two"] '()))
+                   opt (if (> n 0) (some [n "pos"]) nil)]
+               (match opt
+                 nil "none"
+                 (some [0 _]) "zero"
+                 (some [x tag])
+                   (match items
+                     (cons [k v] _) (if (= x k) v (str tag ":" v))
+                     '() tag))))"#,
+    );
+    assert_eq!(
+        f.call(&[Value::Int(0)], &limits).result.unwrap(),
+        Value::text("none")
+    );
+    assert_eq!(
+        f.call(&[Value::Int(1)], &limits).result.unwrap(),
+        Value::text("one")
+    );
+    assert_eq!(
+        f.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::text("pos:one")
+    );
+
+    let text = f.to_artifact_text();
+    let restored = CompiledFn::from_artifact_text(&text).expect("valid tuple artifact");
+    assert_eq!(restored.signature(), f.signature());
+    assert_eq!(restored.expanded(), f.expanded());
+    for arg in [-1, 0, 1, 2, 5] {
+        assert_eq!(
+            restored.call(&[Value::Int(arg)], &limits).result,
+            f.call(&[Value::Int(arg)], &limits).result
+        );
+    }
+
+    let redeclared = function("step_pairs", f.expanded());
+    assert_eq!(
+        redeclared.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::text("pos:one")
+    );
+}
+
+#[test]
+fn tuple_eval_and_patterns_memory_budget_accounting() {
+    let f = function(
+        "build_tuples",
+        r#"(fn [n]
+             (let [t1 [n "a" true [1 2 3] [4 5 6] [7 8 9]]
+                   t2 [t1 t1 t1 [10 20 30] [40 50 60]]]
+               (+ (fst [n "done"]) 1)))"#,
+    );
+    let meter = Meter {
+        cap: Some(128),
+        ..Meter::default()
+    };
+    let limits = Limits::unbounded(100_000).with_budget(&meter);
+    let out = f.call(&[Value::Int(1)], &limits);
+    assert!(matches!(out.result, Err(CallError::Memory)));
+    assert_eq!(meter.live.load(Ordering::SeqCst), 0);
+}

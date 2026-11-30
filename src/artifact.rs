@@ -268,6 +268,11 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
+        Op::MakeTuple(n) => {
+            out.push_str("[\"tuple\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
         Op::MakeSet(n) => {
             out.push_str("[\"set\" ");
             out.push_str(&n.to_string());
@@ -351,6 +356,16 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
             out.push_str("[\"some\" ");
             write_pat_rule(out, inner);
             out.push(']');
+        }
+        PatRule::Tuple(rules) => {
+            out.push_str("[\"tuple\" [");
+            for (i, r) in rules.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_pat_rule(out, r);
+            }
+            out.push_str("]]");
         }
     }
 }
@@ -545,6 +560,14 @@ fn write_rt_value(out: &mut String, v: &Value) {
                 write_rt_value(out, item);
             }
             out.push(']');
+        }
+        Value::Tuple(items) => {
+            out.push_str("(tuple");
+            for item in items.iter() {
+                out.push(' ');
+                write_rt_value(out, item);
+            }
+            out.push(')');
         }
         Value::Map(m) => {
             out.push('{');
@@ -1000,6 +1023,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             })
         }
         ("list", [_, n]) => Ok(Op::MakeList(decode_u16(n)?)),
+        ("tuple", [_, n]) => Ok(Op::MakeTuple(decode_u16(n)?)),
         ("set", [_, n]) => Ok(Op::MakeSet(decode_u16(n)?)),
         ("map", [_, n]) => Ok(Op::MakeMap(decode_u16(n)?)),
         ("jfalse", [_, t]) => Ok(Op::JumpIfFalse(decode_u32(t)?)),
@@ -1069,6 +1093,19 @@ fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
         )),
         ("nil", [_]) => Ok(PatRule::Nil),
         ("some", [_, inner]) => Ok(PatRule::Some(Box::new(decode_pat_rule(inner)?))),
+        (
+            "tuple",
+            [_, Node {
+                kind: NodeKind::Vector(rnodes, _),
+                ..
+            }],
+        ) => {
+            let mut rules = Vec::with_capacity(rnodes.len());
+            for rn in rnodes {
+                rules.push(decode_pat_rule(rn)?);
+            }
+            Ok(PatRule::Tuple(rules))
+        }
         _ => Err(ArtifactError::InvalidFormat(format!(
             "invalid pat rule `{tag}`"
         ))),
@@ -1165,7 +1202,7 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height -= 1;
             }
-            Op::MakeList(n) | Op::MakeSet(n) => {
+            Op::MakeList(n) | Op::MakeTuple(n) | Op::MakeSet(n) => {
                 let count = usize::from(*n);
                 if height < count {
                     return Err(ArtifactError::InvalidFormat(
@@ -1215,6 +1252,12 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
             verify_pat_rule(t, locals_count)
         }
         PatRule::Some(inner) => verify_pat_rule(inner, locals_count),
+        PatRule::Tuple(rules) => {
+            for r in rules {
+                verify_pat_rule(r, locals_count)?;
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1506,6 +1549,13 @@ fn decode_rt_value(node: &Node) -> Result<Value, ArtifactError> {
             #[cfg(feature = "io")]
             [head, inner] if matches!(head.kind, NodeKind::Symbol("io")) => {
                 Ok(Value::Io(crate::value::Io(Arc::new(decode_io_val(inner)?))))
+            }
+            [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
+                let mut vals = Vec::with_capacity(items.len());
+                for item in items {
+                    vals.push(decode_rt_value(item)?);
+                }
+                Ok(Value::tuple(vals))
             }
             _ => Err(ArtifactError::InvalidFormat(
                 "unsupported list form in value".to_string(),

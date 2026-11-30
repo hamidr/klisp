@@ -298,6 +298,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                     let vals = stack.split_off(split);
                     stack.push(Value::list(vals));
                 }
+                Op::MakeTuple(n) => {
+                    let count = usize::from(*n);
+                    self.alloc_values(count)?;
+                    let split = stack.len() - count;
+                    let vals = stack.split_off(split);
+                    stack.push(Value::tuple(vals));
+                }
                 Op::MakeSet(n) => {
                     let count = usize::from(*n);
                     self.alloc_values(count)?;
@@ -457,6 +464,13 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
             }
             None => false,
         },
+        (PatRule::Tuple(rules), Value::Tuple(items)) => {
+            rules.len() == items.len()
+                && rules
+                    .iter()
+                    .zip(items.iter())
+                    .all(|(r, item)| match_rule(r, item, locals))
+        }
         _ => false,
     }
 }

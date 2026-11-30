@@ -15,6 +15,7 @@ pub(crate) enum PatRule {
     Cons(Box<PatRule>, Box<PatRule>),
     Nil,
     Some(Box<PatRule>),
+    Tuple(Vec<PatRule>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,6 +37,7 @@ pub(crate) enum Op {
         capture_slots: Vec<u16>,
     },
     MakeList(u16),
+    MakeTuple(u16),
     MakeSet(u16),
     MakeMap(u16),
     JumpIfFalse(u32),
@@ -240,7 +242,7 @@ impl Compiler<'_> {
                     self.emit_expr(item, false);
                 }
                 let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
-                self.emit(Op::MakeList(n), pos);
+                self.emit(Op::MakeTuple(n), pos);
             }
             Kind::If(c, t, f) => {
                 self.emit_expr(c, false);
@@ -383,10 +385,11 @@ impl Compiler<'_> {
             PatKind::Nil => PatRule::Nil,
             PatKind::Some(inner) => PatRule::Some(Box::new(self.compile_pat_rule(inner))),
             PatKind::Tuple(pats) => {
+                let mut rules = Vec::with_capacity(pats.len());
                 for p in pats {
-                    let _ = self.compile_pat_rule(p);
+                    rules.push(self.compile_pat_rule(p));
                 }
-                PatRule::Wild
+                PatRule::Tuple(rules)
             }
         }
     }

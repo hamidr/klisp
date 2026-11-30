@@ -109,6 +109,7 @@ pub enum Value {
     Text(Arc<str>),
     Char(char),
     List(ListVal),
+    Tuple(Arc<Vec<Value>>),
     Map(Arc<BTreeMap<Key, Value>>),
     Set(Arc<BTreeSet<Key>>),
     Option(Option<Arc<Value>>),
@@ -124,6 +125,10 @@ impl Value {
 
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(ListVal::new(items))
+    }
+
+    pub fn tuple(items: Vec<Value>) -> Value {
+        Value::Tuple(Arc::new(items))
     }
 
     pub fn some(v: Value) -> Value {
@@ -142,6 +147,7 @@ impl Value {
             Value::Text(_) => "text",
             Value::Char(_) => "char",
             Value::List(_) => "list",
+            Value::Tuple(_) => "tuple",
             Value::Map(_) => "map",
             Value::Set(_) => "set",
             Value::Option(_) => "option",
@@ -177,6 +183,7 @@ impl Value {
         match self {
             Value::Text(s) => s.len(),
             Value::List(l) => l.as_slice().iter().map(|v| word + v.heap_bytes()).sum(),
+            Value::Tuple(items) => items.iter().map(|v| word + v.heap_bytes()).sum(),
             Value::Map(m) => m.values().map(|v| word * 2 + v.heap_bytes()).sum(),
             Value::Set(s) => s.len() * word,
             Value::Option(Some(v)) => word + v.heap_bytes(),
@@ -216,6 +223,7 @@ impl PartialEq for Value {
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a == b,
             (Value::List(a), Value::List(b)) => a.as_slice() == b.as_slice(),
+            (Value::Tuple(a), Value::Tuple(b)) => a == b,
             (Value::Map(a), Value::Map(b)) => a == b,
             (Value::Set(a), Value::Set(b)) => a == b,
             (Value::Option(a), Value::Option(b)) => a == b,
@@ -291,6 +299,16 @@ impl fmt::Display for Value {
                     write!(f, "{v}")?;
                 }
                 f.write_str(")")
+            }
+            Value::Tuple(items) => {
+                f.write_str("[")?;
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                f.write_str("]")
             }
             Value::Map(m) => {
                 f.write_str("{")?;

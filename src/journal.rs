@@ -102,7 +102,7 @@ fn write_value(out: &mut String, v: &Value) {
             }
             out.push('}');
         }
-        Value::Set(_) | Value::Func(_) | Value::Io(_) => out.push_str("nil"),
+        Value::Set(_) | Value::Tuple(_) | Value::Func(_) | Value::Io(_) => out.push_str("nil"),
     }
 }
 

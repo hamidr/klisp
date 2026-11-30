@@ -99,6 +99,27 @@ fn pattern_macros_hygiene_for_fn_and_match_binders() {
         g.call(&[Value::Int(41)], &limits).result.unwrap(),
         Value::Int(42)
     );
+
+    let tuple_hygiene_source = r#"
+(defsyntax swap_sum
+  ([?pair ?body]
+   (let [[a b] ?pair]
+     (match [b a]
+       [x y] (+ (+ x y) ?body)))))
+
+(fn [a b x y]
+  (swap_sum [10 20] (+ (+ a b) (+ x y))))
+"#;
+    let h = declared(&Dialect::new(), "h", tuple_hygiene_source);
+    assert_eq!(
+        h.call(
+            &[Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)],
+            &limits
+        )
+        .result
+        .unwrap(),
+        Value::Int(40)
+    );
 }
 
 #[test]
