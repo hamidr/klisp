@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use klisp::{
     BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn, DEFAULT_FUEL,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, Journal, Limits, PipeHead, PipeStage, PipeTerminal,
-    PipeVal, StepResult, Unlimited, Value,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, FusableStage, Journal, Limits, PipeHead, PipeStage,
+    PipeTerminal, PipeVal, StepResult, Unlimited, Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
 use lazyflow::pull::ChunkFut;
@@ -576,19 +576,17 @@ enum FusedStep {
     FilterMap(Func),
 }
 
-impl FusedStep {
-    fn of(stage: &PipeStage) -> Option<FusedStep> {
-        if !stage.is_fusable() {
-            return None;
-        }
+impl From<FusableStage<'_>> for FusedStep {
+    fn from(stage: FusableStage<'_>) -> FusedStep {
         match stage {
-            PipeStage::Map(func) => Some(FusedStep::Map(func.clone())),
-            PipeStage::Filter(func) => Some(FusedStep::Filter(func.clone())),
-            PipeStage::FilterMap(func) => Some(FusedStep::FilterMap(func.clone())),
-            _ => None,
+            FusableStage::Map(func) => FusedStep::Map(func.clone()),
+            FusableStage::Filter(func) => FusedStep::Filter(func.clone()),
+            FusableStage::FilterMap(func) => FusedStep::FilterMap(func.clone()),
         }
     }
+}
 
+impl FusedStep {
     fn apply(
         &self,
         elem: Value,
@@ -628,7 +626,7 @@ enum LoweredOp<'a> {
 fn plan_ops<'a>(stages: impl Iterator<Item = &'a PipeStage>) -> Vec<LoweredOp<'a>> {
     let mut ops = Vec::new();
     for stage in stages {
-        match (FusedStep::of(stage), ops.last_mut()) {
+        match (stage.fusable().map(FusedStep::from), ops.last_mut()) {
             (Some(step), Some(LoweredOp::Fused(run))) => run.push(step),
             (Some(step), _) => ops.push(LoweredOp::Fused(vec![step])),
             (None, _) => ops.push(LoweredOp::Single(stage)),
@@ -791,9 +789,17 @@ fn lower_stage(
     let lim = limits.clone();
     let st = Arc::clone(state);
     match stage {
-        PipeStage::Map(_) | PipeStage::Filter(_) | PipeStage::FilterMap(_) => {
-            let run = FusedStep::of(stage).into_iter().collect();
-            lower_fused_run(up, run, &compiled, &lim, &st)
+        PipeStage::Map(func) => {
+            let step = FusedStep::from(FusableStage::Map(func));
+            lower_fused_run(up, vec![step], &compiled, &lim, &st)
+        }
+        PipeStage::Filter(func) => {
+            let step = FusedStep::from(FusableStage::Filter(func));
+            lower_fused_run(up, vec![step], &compiled, &lim, &st)
+        }
+        PipeStage::FilterMap(func) => {
+            let step = FusedStep::from(FusableStage::FilterMap(func));
+            lower_fused_run(up, vec![step], &compiled, &lim, &st)
         }
         PipeStage::FlatMap(func) => {
             let func = func.clone();
@@ -1491,6 +1497,77 @@ mod tests {
         assert_eq!(out, ints([130, 190]));
     }
 
+    async fn collect_each_stage_lowered_alone(
+        compiled: Arc<CompiledFn>,
+        pipe: &PipeVal,
+    ) -> Result<Value, PipeError> {
+        let registry = Arc::new(PipeRegistry::new());
+        let limits = PipeLimits::default();
+        let state = Arc::new(StreamBudgetState::new());
+        let mut lowered = compile_pipe_head(
+            Arc::clone(&compiled),
+            pipe.head(),
+            Arc::clone(&registry),
+            &limits,
+            Arc::clone(&state),
+        )?;
+        for stage in pipe.stages() {
+            lowered = lower_stage(lowered, stage, &compiled, &registry, &limits, &state);
+        }
+        Ok(Value::list(lowered.collect().await?))
+    }
+
+    #[tokio::test]
+    async fn a_lone_map_filter_or_filter_map_lowers_as_a_one_step_fused_run() {
+        let cases = [
+            (
+                "(pipe/map (pipe/from_list '(1 2 3)) (fn [x] (* x 10)))",
+                ints([10, 20, 30]),
+            ),
+            (
+                "(pipe/filter (pipe/from_list '(1 2 3)) (fn [x] (> x 1)))",
+                ints([2, 3]),
+            ),
+            (
+                "(pipe/filter_map (pipe/from_list '(1 2 3)) (fn [x] (if (> x 2) (some (* x 7)) nil)))",
+                ints([21]),
+            ),
+        ];
+        for (stage_src, expected) in cases {
+            let (compiled, pipe) = collected_pipe(&format!(
+                "(fn ^(io _) [] (fold + 0 (! (pipe/collect {stage_src}))))"
+            ));
+            let stage = pipe.stages().next().expect("one stage");
+            assert!(
+                matches!(
+                    (stage, stage.fusable()),
+                    (PipeStage::Map(_), Some(FusableStage::Map(_)))
+                        | (PipeStage::Filter(_), Some(FusableStage::Filter(_)))
+                        | (PipeStage::FilterMap(_), Some(FusableStage::FilterMap(_)))
+                ),
+                "{stage_src} is fusable as its own kind"
+            );
+            assert_eq!(
+                plan_shape(&pipe),
+                vec![Some(1)],
+                "{stage_src} plans one run"
+            );
+            let fused = collect_with(
+                Arc::clone(&compiled),
+                Arc::clone(&pipe),
+                &PipeLimits::default(),
+                Arc::new(StreamBudgetState::new()),
+            )
+            .await
+            .expect("fused run collects");
+            assert_eq!(fused, expected, "{stage_src} through the fused plan");
+            let alone = collect_each_stage_lowered_alone(compiled, &pipe)
+                .await
+                .expect("stage lowered alone collects");
+            assert_eq!(alone, expected, "{stage_src} through lower_stage");
+        }
+    }
+
     #[tokio::test]
     async fn fused_run_is_split_by_scan_and_take_into_two_fused_operators() {
         let (compiled, pipe) = collected_pipe(
@@ -1505,10 +1582,6 @@ mod tests {
 
         assert_eq!(plan_shape(&pipe), vec![Some(2), None, None, Some(2)]);
         assert_eq!(pipe.depth(), 1 + plan_shape(&pipe).len());
-        assert!(
-            pipe.stages()
-                .all(|stage| FusedStep::of(stage).is_some() == stage.is_fusable())
-        );
         let out = collect_with(
             compiled,
             pipe,

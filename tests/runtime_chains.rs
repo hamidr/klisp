@@ -137,32 +137,74 @@ fn given_filter_and_filter_map_beside_map_when_counted_then_they_join_one_fused_
 }
 
 #[cfg(feature = "pipe")]
-#[test]
-fn given_each_stage_kind_when_asked_if_fusable_then_only_map_filter_and_filter_map_are() {
+fn expected_to_fuse(stage: &klisp::PipeStage) -> bool {
     use klisp::PipeStage;
-    for grow in [
+    match stage {
+        PipeStage::Map(_) | PipeStage::Filter(_) | PipeStage::FilterMap(_) => true,
+        PipeStage::FlatMap(_)
+        | PipeStage::Scan { .. }
+        | PipeStage::Take(_)
+        | PipeStage::Drop(_)
+        | PipeStage::TakeWhile(_)
+        | PipeStage::Chunks(_)
+        | PipeStage::Enumerate
+        | PipeStage::EvalMap(_)
+        | PipeStage::ChunksTimeout { .. }
+        | PipeStage::Throttle { .. }
+        | PipeStage::Debounce { .. }
+        | PipeStage::Timeout { .. }
+        | PipeStage::DelayBy { .. } => false,
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn one_stage_of_every_kind() -> Vec<klisp::PipeStage> {
+    use klisp::PipeStage;
+    let scripted = [
         MAP_STAGE,
         "(pipe/filter p (fn [x] (> x 0)))",
         "(pipe/filter_map p (fn [x] (some x)))",
-    ] {
-        assert!(script_stage(grow).is_fusable(), "{grow} fuses");
-    }
-    for grow in [
         "(pipe/flat_map p (fn [x] (pipe/once x)))",
-        "(pipe/take_while p (fn [x] (> x 0)))",
         "(pipe/scan p 0 (fn [acc x] (+ acc x)))",
-    ] {
-        assert!(!script_stage(grow).is_fusable(), "{grow} does not fuse");
-    }
-    for stage in [
+        "(pipe/take_while p (fn [x] (> x 0)))",
+        "(pipe/eval_map p (fn ^(io _) [x] (io/done x)))",
+    ];
+    let mut stages: Vec<PipeStage> = scripted.into_iter().map(script_stage).collect();
+    stages.extend([
         PipeStage::Take(1),
         PipeStage::Drop(1),
         PipeStage::Chunks(2),
         PipeStage::Enumerate,
+        PipeStage::ChunksTimeout {
+            size: 2,
+            timeout_ms: 1,
+        },
         PipeStage::Throttle { ms: 1 },
+        PipeStage::Debounce { ms: 1 },
+        PipeStage::Timeout { ms: 1 },
         PipeStage::DelayBy { ms: 1 },
-    ] {
-        assert!(!stage.is_fusable(), "{stage:?} does not fuse");
+    ]);
+    stages
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_each_stage_kind_when_asked_if_fusable_then_only_map_filter_and_filter_map_are() {
+    use klisp::{FusableStage, PipeStage};
+    let stages = one_stage_of_every_kind();
+    let kinds: std::collections::HashSet<_> = stages.iter().map(std::mem::discriminant).collect();
+    assert_eq!(kinds.len(), 16, "one stage of each of the 16 kinds");
+    for stage in &stages {
+        let fuses = expected_to_fuse(stage);
+        assert_eq!(stage.is_fusable(), fuses, "{stage:?} is_fusable");
+        let same_func = match (stage, stage.fusable()) {
+            (PipeStage::Map(f), Some(FusableStage::Map(g)))
+            | (PipeStage::Filter(f), Some(FusableStage::Filter(g)))
+            | (PipeStage::FilterMap(f), Some(FusableStage::FilterMap(g))) => std::ptr::eq(f, g),
+            (_, None) => !fuses,
+            (_, Some(_)) => false,
+        };
+        assert!(same_func, "{stage:?} fusable() names its own kind and func");
     }
 }
 

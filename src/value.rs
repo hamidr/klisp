@@ -191,17 +191,51 @@ pub enum PipeStage {
     DelayBy { ms: i64 },
 }
 
+/// A [`PipeStage`] that joins a fused run, borrowed from it by
+/// [`PipeStage::fusable`]. This is the one definition of the fusable set:
+/// klisp's depth count and a host's lowering both read it, and a host that
+/// matches it exhaustively stops compiling when a fusable kind is added.
+#[cfg(feature = "pipe")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FusableStage<'a> {
+    /// A `map` stage and its element function.
+    Map(&'a Func),
+    /// A `filter` stage and its predicate.
+    Filter(&'a Func),
+    /// A `filter_map` stage and its option-returning function.
+    FilterMap(&'a Func),
+}
+
 #[cfg(feature = "pipe")]
 impl PipeStage {
-    /// Whether this stage joins a fused run: a maximal run of consecutive
-    /// fusable stages lowers to one operator that applies them in a loop per
-    /// element, and counts once toward [`MAX_PIPE_DEPTH`]. Only `map`,
-    /// `filter` and `filter_map` fuse.
+    /// This stage as a [`FusableStage`] when it joins a fused run, else
+    /// `None`. A maximal run of consecutive fusable stages lowers to one
+    /// operator that applies them in a loop per element, and counts once
+    /// toward [`MAX_PIPE_DEPTH`]. Only `map`, `filter` and `filter_map` fuse.
+    pub fn fusable(&self) -> Option<FusableStage<'_>> {
+        match self {
+            PipeStage::Map(func) => Some(FusableStage::Map(func)),
+            PipeStage::Filter(func) => Some(FusableStage::Filter(func)),
+            PipeStage::FilterMap(func) => Some(FusableStage::FilterMap(func)),
+            PipeStage::FlatMap(_)
+            | PipeStage::Scan { .. }
+            | PipeStage::Take(_)
+            | PipeStage::Drop(_)
+            | PipeStage::TakeWhile(_)
+            | PipeStage::Chunks(_)
+            | PipeStage::Enumerate
+            | PipeStage::EvalMap(_)
+            | PipeStage::ChunksTimeout { .. }
+            | PipeStage::Throttle { .. }
+            | PipeStage::Debounce { .. }
+            | PipeStage::Timeout { .. }
+            | PipeStage::DelayBy { .. } => None,
+        }
+    }
+
+    /// Whether this stage joins a fused run; see [`PipeStage::fusable`].
     pub fn is_fusable(&self) -> bool {
-        matches!(
-            self,
-            PipeStage::Map(_) | PipeStage::Filter(_) | PipeStage::FilterMap(_)
-        )
+        self.fusable().is_some()
     }
 
     pub(crate) fn tag(&self) -> &'static str {
