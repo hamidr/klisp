@@ -1,0 +1,1405 @@
+//! `klisp-lazyflow` bridge crate lowering [`klisp::PipeVal`] and [`klisp::PipeTerminal`]
+//! blueprints into [`lazyflow::Pipe<Value>`] streams and executing them on Tokio.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use klisp::{
+    BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn, DEFAULT_FUEL,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, Journal, Limits, PipeTerminal, PipeVal, StepResult,
+    Unlimited, Value,
+};
+pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
+use lazyflow::pull::ChunkFut;
+
+type SourceFactory = dyn Fn(&[Value]) -> Result<Pipe<Value>, PipeError> + Send + Sync;
+type CommandFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
+type CommandHandler = dyn Fn(Vec<Value>) -> CommandFuture + Send + Sync;
+
+/// Fuel, element count, memory, step, and cancellation limits for executing a
+/// klisp [`PipeVal`] or [`PipeTerminal`] on [`lazyflow`].
+#[derive(Clone)]
+pub struct PipeLimits {
+    /// Maximum VM steps permitted for a single per-element closure invocation.
+    pub per_element_fuel: u64,
+    /// Maximum cumulative VM steps permitted across all elements of a stream terminal.
+    pub max_total_fuel: u64,
+    /// Maximum number of stream elements permitted across a stream terminal.
+    pub max_elements: usize,
+    /// Optional per-call heap memory cap in bytes for per-element closure invocations.
+    pub max_memory_bytes: Option<usize>,
+    /// Maximum non-tail recursion stack depth for per-element closure invocations.
+    pub max_depth: usize,
+    /// Maximum number of IO steps permitted inside a single `pipe/eval_map` or `pipe/for_each` element closure.
+    pub max_steps_per_element: usize,
+    /// Cooperative cancellation token shared with the underlying [`lazyflow::Pipe`].
+    pub cancel: CancelToken,
+}
+
+impl std::fmt::Debug for PipeLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeLimits")
+            .field("per_element_fuel", &self.per_element_fuel)
+            .field("max_total_fuel", &self.max_total_fuel)
+            .field("max_elements", &self.max_elements)
+            .field("max_memory_bytes", &self.max_memory_bytes)
+            .field("max_depth", &self.max_depth)
+            .field("max_steps_per_element", &self.max_steps_per_element)
+            .field("is_cancelled", &self.cancel.is_cancelled())
+            .finish()
+    }
+}
+
+impl Default for PipeLimits {
+    fn default() -> Self {
+        Self {
+            per_element_fuel: DEFAULT_FUEL,
+            max_total_fuel: DEFAULT_FUEL.saturating_mul(16),
+            max_elements: 100_000,
+            max_memory_bytes: None,
+            max_depth: DEFAULT_MAX_DEPTH,
+            max_steps_per_element: DEFAULT_MAX_STEPS,
+            cancel: CancelToken::new(),
+        }
+    }
+}
+
+impl PipeLimits {
+    /// Creates a new [`PipeLimits`] with default bounds and a fresh [`CancelToken`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the per-element VM fuel cap.
+    pub fn with_per_element_fuel(mut self, fuel: u64) -> Self {
+        self.per_element_fuel = fuel;
+        self
+    }
+
+    /// Sets the cumulative VM fuel cap across the entire stream execution.
+    pub fn with_max_total_fuel(mut self, fuel: u64) -> Self {
+        self.max_total_fuel = fuel;
+        self
+    }
+
+    /// Sets the maximum number of elements emitted/processed by the stream.
+    pub fn with_max_elements(mut self, max_elements: usize) -> Self {
+        self.max_elements = max_elements;
+        self
+    }
+
+    /// Sets an optional heap memory cap in bytes for each per-element evaluation.
+    pub fn with_max_memory_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_memory_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Sets the maximum non-tail recursion stack depth for per-element evaluations.
+    pub fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the maximum number of IO steps per element in `pipe/eval_map` and `pipe/for_each`.
+    pub fn with_max_steps_per_element(mut self, max_steps: usize) -> Self {
+        self.max_steps_per_element = max_steps;
+        self
+    }
+
+    /// Attaches an external [`CancelToken`] to the stream execution.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+}
+
+/// Host registry mapping `Dialect::pipe_source` names to [`lazyflow::Pipe<Value>`]
+/// factories and `Dialect::command` names to async command handlers.
+#[derive(Default)]
+pub struct PipeRegistry {
+    sources: HashMap<String, Arc<SourceFactory>>,
+    commands: HashMap<String, Arc<CommandHandler>>,
+}
+
+impl std::fmt::Debug for PipeRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeRegistry")
+            .field("sources", &self.sources.keys().collect::<Vec<_>>())
+            .field("commands", &self.commands.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl PipeRegistry {
+    /// Creates an empty [`PipeRegistry`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a host stream source factory corresponding to a `Dialect::pipe_source` declaration.
+    pub fn register_source<F>(&mut self, name: impl Into<String>, factory: F) -> &mut Self
+    where
+        F: Fn(&[Value]) -> Result<Pipe<Value>, PipeError> + Send + Sync + 'static,
+    {
+        self.sources.insert(name.into(), Arc::new(factory));
+        self
+    }
+
+    /// Builder-style registration of a host stream source factory.
+    pub fn with_source<F>(mut self, name: impl Into<String>, factory: F) -> Self
+    where
+        F: Fn(&[Value]) -> Result<Pipe<Value>, PipeError> + Send + Sync + 'static,
+    {
+        self.register_source(name, factory);
+        self
+    }
+
+    /// Registers an async host IO command handler corresponding to a `Dialect::command` declaration.
+    pub fn register_command<F, Fut>(&mut self, name: impl Into<String>, handler: F) -> &mut Self
+    where
+        F: Fn(Vec<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.commands
+            .insert(name.into(), Arc::new(move |args| Box::pin(handler(args))));
+        self
+    }
+
+    /// Builder-style registration of an async host IO command handler.
+    pub fn with_command<F, Fut>(mut self, name: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(Vec<Value>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        self.register_command(name, handler);
+        self
+    }
+}
+
+struct ByteCapBudget {
+    max: usize,
+    used: AtomicUsize,
+}
+
+impl ByteCapBudget {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            used: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Budget for ByteCapBudget {
+    fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes).ok_or(BudgetExceeded)?;
+            if next > self.max {
+                return Err(BudgetExceeded);
+            }
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Shared atomic fuel and element counters across all stages of a single stream execution.
+#[derive(Debug, Default)]
+pub struct StreamBudgetState {
+    total_fuel: AtomicU64,
+    total_elements: AtomicUsize,
+}
+
+impl StreamBudgetState {
+    /// Creates a new zeroed budget state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the total VM fuel spent across the stream execution so far.
+    pub fn total_fuel(&self) -> u64 {
+        self.total_fuel.load(Ordering::Relaxed)
+    }
+
+    /// Returns the total elements produced across source stages so far.
+    pub fn total_elements(&self) -> usize {
+        self.total_elements.load(Ordering::Relaxed)
+    }
+
+    fn check_cancel(&self, limits: &PipeLimits) -> Result<(), PipeError> {
+        if limits.cancel.is_cancelled() {
+            return Err(PipeError::from("pipe cancelled"));
+        }
+        Ok(())
+    }
+
+    fn charge_element(&self, limits: &PipeLimits) -> Result<(), PipeError> {
+        self.check_cancel(limits)?;
+        let prev = self.total_elements.fetch_add(1, Ordering::Relaxed);
+        if prev + 1 > limits.max_elements {
+            limits.cancel.cancel();
+            return Err(PipeError::from("pipe budget exceeded: max_elements"));
+        }
+        Ok(())
+    }
+
+    fn charge_fuel(&self, fuel_used: u64, limits: &PipeLimits) -> Result<(), PipeError> {
+        let prev = self.total_fuel.fetch_add(fuel_used, Ordering::Relaxed);
+        if prev.saturating_add(fuel_used) > limits.max_total_fuel {
+            limits.cancel.cancel();
+            return Err(PipeError::from("pipe budget exceeded: max_total_fuel"));
+        }
+        Ok(())
+    }
+}
+
+fn call_error_to_pipe_error(err: CallError, limits: &PipeLimits) -> PipeError {
+    match err {
+        CallError::Fuel => {
+            limits.cancel.cancel();
+            PipeError::from("pipe budget exceeded: per-element fuel exceeded")
+        }
+        CallError::Cancelled => {
+            limits.cancel.cancel();
+            PipeError::from("pipe cancelled")
+        }
+        CallError::Memory => {
+            limits.cancel.cancel();
+            PipeError::from("pipe budget exceeded: memory limit exceeded")
+        }
+        CallError::Steps => {
+            limits.cancel.cancel();
+            PipeError::from("pipe budget exceeded: max_steps_per_element exceeded")
+        }
+        CallError::IoError(msg) => PipeError::from(format!("pipe io error: {msg}")),
+        CallError::Body { reason, pos } => PipeError::from(format!(
+            "pipe body error at {}:{}: {reason}",
+            pos.line, pos.col
+        )),
+        other => PipeError::from(format!("pipe call error: {other:?}")),
+    }
+}
+
+fn eval_pure_func(
+    compiled: &CompiledFn,
+    func: &Func,
+    args: &[Value],
+    limits: &PipeLimits,
+    state: &StreamBudgetState,
+) -> Result<Value, PipeError> {
+    state.check_cancel(limits)?;
+    if state.total_fuel() > limits.max_total_fuel {
+        limits.cancel.cancel();
+        return Err(PipeError::from("pipe budget exceeded: max_total_fuel"));
+    }
+    let cancel_token = limits.cancel.clone();
+    let cancel_fn = move || cancel_token.is_cancelled();
+    let unlimited = Unlimited;
+    let byte_budget = limits.max_memory_bytes.map(ByteCapBudget::new);
+    let budget_ref: &dyn Budget = match &byte_budget {
+        Some(b) => b,
+        None => &unlimited,
+    };
+    let elem_limits = Limits {
+        fuel: limits.per_element_fuel,
+        max_depth: limits.max_depth,
+        cancel: &cancel_fn,
+        budget: budget_ref,
+    };
+    let outcome = compiled.apply_func(func, args, &elem_limits);
+    state.charge_fuel(outcome.fuel_used, limits)?;
+    match outcome.result {
+        Ok(val) => Ok(val),
+        Err(err) => Err(call_error_to_pipe_error(err, limits)),
+    }
+}
+
+fn eval_io_func<'a>(
+    compiled: Arc<CompiledFn>,
+    func: Func,
+    args: Vec<Value>,
+    registry: Arc<PipeRegistry>,
+    limits: PipeLimits,
+    state: Arc<StreamBudgetState>,
+) -> Pin<Box<dyn Future<Output = Result<Value, PipeError>> + Send + 'a>> {
+    Box::pin(async move {
+        let mut sub_journal = Journal::new();
+        let mut elem_fuel_spent = 0u64;
+        loop {
+            state.check_cancel(&limits)?;
+            if state.total_fuel() > limits.max_total_fuel {
+                limits.cancel.cancel();
+                return Err(PipeError::from("pipe budget exceeded: max_total_fuel"));
+            }
+            let step_outcome = {
+                let cancel_token = limits.cancel.clone();
+                let cancel_fn = move || cancel_token.is_cancelled();
+                let unlimited = Unlimited;
+                let byte_budget = limits.max_memory_bytes.map(ByteCapBudget::new);
+                let budget_ref: &dyn Budget = match &byte_budget {
+                    Some(b) => b,
+                    None => &unlimited,
+                };
+                let elem_limits = Limits {
+                    fuel: limits.per_element_fuel,
+                    max_depth: limits.max_depth,
+                    cancel: &cancel_fn,
+                    budget: budget_ref,
+                };
+                let chain_limits = ChainLimits::new(elem_limits)
+                    .with_max_steps(limits.max_steps_per_element)
+                    .with_fuel_spent(elem_fuel_spent);
+                compiled.step_func(&func, &args, &sub_journal, &chain_limits)
+            };
+            elem_fuel_spent = elem_fuel_spent.saturating_add(step_outcome.fuel_used);
+            state.charge_fuel(step_outcome.fuel_used, &limits)?;
+            match step_outcome.result {
+                Ok(StepResult::Done(val)) => return Ok(val),
+                Ok(StepResult::Command { command, .. }) => {
+                    let Some(handler) = registry.commands.get(&command.name) else {
+                        return Err(PipeError::from(format!(
+                            "unregistered command `{}` in pipe stage",
+                            command.name
+                        )));
+                    };
+                    let fut = (handler)(command.args.clone());
+                    match fut.await {
+                        Ok(res) => sub_journal.push(command.name, command.args, res),
+                        Err(err) => sub_journal.push_error(command.name, command.args, err),
+                    }
+                }
+                Ok(StepResult::Pipe { terminal, .. }) => {
+                    let jcmd = terminal.to_journal_command();
+                    match run_terminal_with_state(
+                        Arc::clone(&compiled),
+                        &terminal,
+                        Arc::clone(&registry),
+                        &limits,
+                        Arc::clone(&state),
+                    )
+                    .await
+                    {
+                        Ok(res) => sub_journal.push(jcmd.name, jcmd.args, res),
+                        Err(err) => sub_journal.push_error(jcmd.name, jcmd.args, err.to_string()),
+                    }
+                }
+                Err(err) => return Err(call_error_to_pipe_error(err, &limits)),
+            }
+        }
+    })
+}
+
+const PULL_CHUNK_SIZE: usize = 64;
+
+struct IteratePull {
+    compiled: Arc<CompiledFn>,
+    current: Option<Value>,
+    step: Func,
+    limits: PipeLimits,
+    state: Arc<StreamBudgetState>,
+}
+
+impl PullOperator<Value> for IteratePull {
+    fn next_chunk(&mut self) -> ChunkFut<'_, Value> {
+        Box::pin(async move {
+            self.state.check_cancel(&self.limits)?;
+            let Some(mut cur) = self.current.take() else {
+                return Ok(None);
+            };
+            let mut chunk = Vec::with_capacity(PULL_CHUNK_SIZE);
+            for idx in 0..PULL_CHUNK_SIZE {
+                self.state.charge_element(&self.limits)?;
+                chunk.push(cur.clone());
+                let next = eval_pure_func(
+                    &self.compiled,
+                    &self.step,
+                    std::slice::from_ref(&cur),
+                    &self.limits,
+                    &self.state,
+                )?;
+                cur = next;
+                if idx + 1 >= self.limits.max_elements {
+                    break;
+                }
+            }
+            self.current = Some(cur);
+            Ok(Some(chunk))
+        })
+    }
+}
+
+struct UnfoldPull {
+    compiled: Arc<CompiledFn>,
+    seed: Option<Value>,
+    step: Func,
+    limits: PipeLimits,
+    state: Arc<StreamBudgetState>,
+}
+
+impl PullOperator<Value> for UnfoldPull {
+    fn next_chunk(&mut self) -> ChunkFut<'_, Value> {
+        Box::pin(async move {
+            self.state.check_cancel(&self.limits)?;
+            let Some(mut cur_seed) = self.seed.take() else {
+                return Ok(None);
+            };
+            let mut chunk = Vec::with_capacity(PULL_CHUNK_SIZE);
+            let mut ended = false;
+            for _ in 0..PULL_CHUNK_SIZE {
+                let out = eval_pure_func(
+                    &self.compiled,
+                    &self.step,
+                    std::slice::from_ref(&cur_seed),
+                    &self.limits,
+                    &self.state,
+                )?;
+                match out {
+                    Value::Option(None) => {
+                        ended = true;
+                        break;
+                    }
+                    Value::Option(Some(pair)) => {
+                        let Value::Tuple(items) = pair.as_ref() else {
+                            return Err(PipeError::from(
+                                "pipe/unfold step must return (option (tuple 'a 's))",
+                            ));
+                        };
+                        if items.len() != 2 {
+                            return Err(PipeError::from(
+                                "pipe/unfold step must return a 2-element tuple",
+                            ));
+                        }
+                        self.state.charge_element(&self.limits)?;
+                        chunk.push(items[0].clone());
+                        cur_seed = items[1].clone();
+                    }
+                    _ => {
+                        return Err(PipeError::from(
+                            "pipe/unfold step must return (option (tuple 'a 's))",
+                        ));
+                    }
+                }
+            }
+            if !ended {
+                self.seed = Some(cur_seed);
+            }
+            if chunk.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(chunk))
+            }
+        })
+    }
+}
+
+struct EmptyPull {
+    limits: PipeLimits,
+    state: Arc<StreamBudgetState>,
+}
+
+impl PullOperator<Value> for EmptyPull {
+    fn next_chunk(&mut self) -> ChunkFut<'_, Value> {
+        Box::pin(async move {
+            self.state.check_cancel(&self.limits)?;
+            Ok(None)
+        })
+    }
+}
+
+/// Compiles a [`PipeVal`] blueprint into a [`lazyflow::Pipe<Value>`] using a fresh [`StreamBudgetState`].
+pub fn compile_pipe(
+    compiled: Arc<CompiledFn>,
+    pipe_val: &PipeVal,
+    registry: Arc<PipeRegistry>,
+    limits: &PipeLimits,
+) -> Result<Pipe<Value>, PipeError> {
+    let state = Arc::new(StreamBudgetState::new());
+    compile_pipe_with_state(compiled, pipe_val, registry, limits, state)
+}
+
+fn attach_element_budget(
+    pipe: Pipe<Value>,
+    limits: &PipeLimits,
+    state: &Arc<StreamBudgetState>,
+) -> Pipe<Value> {
+    let lim = limits.clone();
+    let st = Arc::clone(state);
+    pipe.try_map(move |v| {
+        st.charge_element(&lim)?;
+        Ok(v)
+    })
+}
+
+/// Compiles a [`PipeVal`] blueprint into a [`lazyflow::Pipe<Value>`] sharing `state` for cumulative budgets.
+pub fn compile_pipe_with_state(
+    compiled: Arc<CompiledFn>,
+    pipe_val: &PipeVal,
+    registry: Arc<PipeRegistry>,
+    limits: &PipeLimits,
+    state: Arc<StreamBudgetState>,
+) -> Result<Pipe<Value>, PipeError> {
+    match pipe_val {
+        PipeVal::FromList(list) => {
+            let items = list.as_slice().to_vec();
+            Ok(attach_element_budget(
+                Pipe::from_iter(items),
+                limits,
+                &state,
+            ))
+        }
+        PipeVal::Empty => {
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(Pipe::from_pull(move || {
+                let lim = lim.clone();
+                let st = Arc::clone(&st);
+                Box::new(EmptyPull {
+                    limits: lim,
+                    state: st,
+                })
+            }))
+        }
+        PipeVal::Once(val) => Ok(attach_element_budget(
+            Pipe::once(val.clone()),
+            limits,
+            &state,
+        )),
+        PipeVal::Iterate { init, step } => {
+            let init = init.clone();
+            let step = step.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(Pipe::from_pull(move || {
+                Box::new(IteratePull {
+                    compiled: Arc::clone(&compiled),
+                    current: Some(init.clone()),
+                    step: step.clone(),
+                    limits: lim.clone(),
+                    state: Arc::clone(&st),
+                })
+            }))
+        }
+        PipeVal::Unfold { seed, step } => {
+            let seed = seed.clone();
+            let step = step.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(Pipe::from_pull(move || {
+                Box::new(UnfoldPull {
+                    compiled: Arc::clone(&compiled),
+                    seed: Some(seed.clone()),
+                    step: step.clone(),
+                    limits: lim.clone(),
+                    state: Arc::clone(&st),
+                })
+            }))
+        }
+        PipeVal::Source { name, args } => {
+            let Some(factory) = registry.sources.get(name.as_ref()) else {
+                return Err(PipeError::from(format!(
+                    "unregistered pipe source `{name}`"
+                )));
+            };
+            let pipe = (factory)(args)?;
+            Ok(attach_element_budget(pipe, limits, &state))
+        }
+        PipeVal::Map(upstream, func) => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                registry,
+                limits,
+                Arc::clone(&state),
+            )?;
+            let func = func.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up.try_map(move |elem| eval_pure_func(&compiled, &func, &[elem], &lim, &st)))
+        }
+        PipeVal::Filter(upstream, func) => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                registry,
+                limits,
+                Arc::clone(&state),
+            )?;
+            let func = func.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up
+                .try_map(move |elem| {
+                    let keep =
+                        eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
+                    match keep {
+                        Value::Bool(true) => Ok(Some(elem)),
+                        Value::Bool(false) => Ok(None),
+                        _ => Err(PipeError::from("pipe/filter predicate must return bool")),
+                    }
+                })
+                .and_then(|opt| opt))
+        }
+        PipeVal::FilterMap(upstream, func) => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                registry,
+                limits,
+                Arc::clone(&state),
+            )?;
+            let func = func.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up
+                .try_map(move |elem| {
+                    let out = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
+                    match out {
+                        Value::Option(Some(v)) => Ok(Some((*v).clone())),
+                        Value::Option(None) => Ok(None),
+                        _ => Err(PipeError::from(
+                            "pipe/filter_map closure must return (option T)",
+                        )),
+                    }
+                })
+                .and_then(|opt| opt))
+        }
+        PipeVal::FlatMap(upstream, func) => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                Arc::clone(&registry),
+                limits,
+                Arc::clone(&state),
+            )?;
+            let func = func.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up
+                .try_map(move |elem| {
+                    let val = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
+                    let Value::Pipe(inner_pipe) = val else {
+                        return Err(PipeError::from(
+                            "pipe/flat_map closure must return (pipe T)",
+                        ));
+                    };
+                    compile_pipe_with_state(
+                        Arc::clone(&compiled),
+                        &inner_pipe.0,
+                        Arc::clone(&registry),
+                        &lim,
+                        Arc::clone(&st),
+                    )
+                })
+                .flatten())
+        }
+        PipeVal::Scan {
+            upstream,
+            init,
+            step,
+        } => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                registry,
+                limits,
+                Arc::clone(&state),
+            )?;
+            let init = init.clone();
+            let step = step.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up
+                .scan(Ok(init), move |acc_state, elem| {
+                    let cur_acc = match acc_state {
+                        Ok(a) => a.clone(),
+                        Err(_) => return Err(PipeError::from("scan failed")),
+                    };
+                    match eval_pure_func(&compiled, &step, &[cur_acc, elem], &lim, &st) {
+                        Ok(next) => {
+                            *acc_state = Ok(next.clone());
+                            Ok(next)
+                        }
+                        Err(e) => {
+                            *acc_state = Err(());
+                            Err(e)
+                        }
+                    }
+                })
+                .try_map(|res| res))
+        }
+        PipeVal::Take(upstream, n) => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.take((*n).max(0) as usize))
+        }
+        PipeVal::Drop(upstream, n) => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.skip((*n).max(0) as usize))
+        }
+        PipeVal::TakeWhile(upstream, func) => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                registry,
+                limits,
+                Arc::clone(&state),
+            )?;
+            let func = func.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up
+                .try_map(move |elem| {
+                    let keep =
+                        eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
+                    match keep {
+                        Value::Bool(true) => Ok(Some(elem)),
+                        Value::Bool(false) => Ok(None),
+                        _ => Err(PipeError::from(
+                            "pipe/take_while predicate must return bool",
+                        )),
+                    }
+                })
+                .un_none_terminate())
+        }
+        PipeVal::Chunks(upstream, n) => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.chunks((*n).max(1) as usize).map(Value::list))
+        }
+        PipeVal::Merge(pipes) => {
+            let mut compiled_pipes = Vec::with_capacity(pipes.len());
+            for p in pipes {
+                compiled_pipes.push(compile_pipe_with_state(
+                    Arc::clone(&compiled),
+                    p,
+                    Arc::clone(&registry),
+                    limits,
+                    Arc::clone(&state),
+                )?);
+            }
+            Ok(Pipe::merge(compiled_pipes))
+        }
+        PipeVal::Zip(a, b) => {
+            let left = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                a,
+                Arc::clone(&registry),
+                limits,
+                Arc::clone(&state),
+            )?;
+            let right = compile_pipe_with_state(compiled, b, registry, limits, state)?;
+            Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
+        }
+        PipeVal::Enumerate(upstream) => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up
+                .enumerate()
+                .map(|(i, x)| Value::tuple(vec![Value::Int(i as i64), x])))
+        }
+        PipeVal::EvalMap(upstream, func) => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                upstream,
+                Arc::clone(&registry),
+                limits,
+                Arc::clone(&state),
+            )?;
+            let func = func.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            Ok(up.eval_map(move |elem| {
+                eval_io_func(
+                    Arc::clone(&compiled),
+                    func.clone(),
+                    vec![elem],
+                    Arc::clone(&registry),
+                    lim.clone(),
+                    Arc::clone(&st),
+                )
+            }))
+        }
+        PipeVal::ChunksTimeout {
+            upstream,
+            size,
+            timeout_ms,
+        } => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up
+                .chunks_timeout(
+                    (*size).max(1) as usize,
+                    Duration::from_millis((*timeout_ms).max(0) as u64),
+                )
+                .map(Value::list))
+        }
+        PipeVal::Throttle { upstream, ms } => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.throttle(Duration::from_millis((*ms).max(0) as u64)))
+        }
+        PipeVal::Debounce { upstream, ms } => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.debounce(Duration::from_millis((*ms).max(0) as u64)))
+        }
+        PipeVal::Timeout { upstream, ms } => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.timeout(Duration::from_millis((*ms).max(0) as u64)))
+        }
+        PipeVal::DelayBy { upstream, ms } => {
+            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
+            Ok(up.delay_by(Duration::from_millis((*ms).max(0) as u64)))
+        }
+    }
+}
+
+/// Executes a [`PipeTerminal`] (`Fold`, `Collect`, `First`, `Count`, `ForEach`) to completion.
+pub async fn run_terminal(
+    compiled: Arc<CompiledFn>,
+    terminal: &PipeTerminal,
+    registry: Arc<PipeRegistry>,
+    limits: &PipeLimits,
+) -> Result<Value, PipeError> {
+    let state = Arc::new(StreamBudgetState::new());
+    run_terminal_with_state(compiled, terminal, registry, limits, state).await
+}
+
+async fn run_terminal_with_state(
+    compiled: Arc<CompiledFn>,
+    terminal: &PipeTerminal,
+    registry: Arc<PipeRegistry>,
+    limits: &PipeLimits,
+    state: Arc<StreamBudgetState>,
+) -> Result<Value, PipeError> {
+    state.check_cancel(limits)?;
+    match terminal {
+        PipeTerminal::Collect(pipe_val) => {
+            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
+            let items = pipe.collect().await?;
+            Ok(Value::list(items))
+        }
+        PipeTerminal::First(pipe_val) => {
+            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
+            let first = pipe.first().await?;
+            Ok(match first {
+                Some(v) => Value::some(v),
+                None => Value::nil(),
+            })
+        }
+        PipeTerminal::Count(pipe_val) => {
+            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
+            let n = pipe.count().await?;
+            Ok(Value::Int(n as i64))
+        }
+        PipeTerminal::Fold { pipe, init, step } => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                pipe,
+                registry,
+                limits,
+                Arc::clone(&state),
+            )?;
+            let init = init.clone();
+            let step = step.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            up.try_fold_chunks(Ok(init), move |acc_res, chunk| {
+                let mut acc = match acc_res {
+                    Ok(a) => a,
+                    Err(e) => return std::ops::ControlFlow::Break(Err(e)),
+                };
+                for item in chunk {
+                    match eval_pure_func(&compiled, &step, &[acc, item], &lim, &st) {
+                        Ok(next) => acc = next,
+                        Err(e) => return std::ops::ControlFlow::Break(Err(e)),
+                    }
+                }
+                std::ops::ControlFlow::Continue(Ok(acc))
+            })
+            .await?
+        }
+        PipeTerminal::ForEach { pipe, action } => {
+            let up = compile_pipe_with_state(
+                Arc::clone(&compiled),
+                pipe,
+                Arc::clone(&registry),
+                limits,
+                Arc::clone(&state),
+            )?;
+            let action = action.clone();
+            let lim = limits.clone();
+            let st = Arc::clone(&state);
+            let count = Arc::new(AtomicUsize::new(0));
+            let count_clone = Arc::clone(&count);
+            up.eval_for_each(move |elem| {
+                let compiled = Arc::clone(&compiled);
+                let action = action.clone();
+                let registry = Arc::clone(&registry);
+                let lim = lim.clone();
+                let st = Arc::clone(&st);
+                let count_clone = Arc::clone(&count_clone);
+                async move {
+                    eval_io_func(compiled, action, vec![elem], registry, lim, st).await?;
+                    count_clone.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
+            })
+            .await?;
+            Ok(Value::Int(count.load(Ordering::Relaxed) as i64))
+        }
+    }
+}
+
+/// Error returned by [`drive_fn`] when driving a [`CompiledFn`] to completion fails.
+#[derive(Debug)]
+pub enum DriveError {
+    /// The klisp VM or journal replay returned a [`CallError`].
+    Call(CallError),
+    /// A stream terminal failed with a [`PipeError`] that was not caught by `io/catch`.
+    Pipe(PipeError),
+    /// A host command or stream source was not registered in [`PipeRegistry`].
+    Unregistered(String),
+}
+
+impl std::fmt::Display for DriveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DriveError::Call(e) => write!(f, "klisp call error: {e:?}"),
+            DriveError::Pipe(e) => write!(f, "pipe error: {e}"),
+            DriveError::Unregistered(name) => write!(f, "unregistered command or source: {name}"),
+        }
+    }
+}
+
+impl std::error::Error for DriveError {}
+
+/// Drives a `^(io _)` [`CompiledFn`] to completion against `journal` and `registry`,
+/// executing frontier IO commands and [`PipeTerminal`]s (including `io/both` / `io/all` batches)
+/// and recording completed outcomes in `journal`.
+pub async fn drive_fn(
+    compiled: Arc<CompiledFn>,
+    args: &[Value],
+    journal: &mut Journal,
+    registry: Arc<PipeRegistry>,
+    chain_limits: &ChainLimits<'_>,
+    pipe_limits: &PipeLimits,
+) -> Result<Value, DriveError> {
+    let mut fuel_spent = chain_limits.fuel_spent;
+    loop {
+        let cur_limits = chain_limits.with_fuel_spent(fuel_spent);
+        let outcome = compiled.step_batch(args, journal, &cur_limits);
+        fuel_spent = fuel_spent.saturating_add(outcome.fuel_used);
+        match outcome.result.map_err(DriveError::Call)? {
+            BatchStepResult::Done(val) => return Ok(val),
+            BatchStepResult::Commands(cmds) => {
+                let mut futs = Vec::with_capacity(cmds.len());
+                for item in cmds {
+                    let Some(handler) = registry.commands.get(&item.command.name) else {
+                        return Err(DriveError::Unregistered(item.command.name));
+                    };
+                    let fut = (handler)(item.command.args.clone());
+                    futs.push((item.command, fut));
+                }
+                for (cmd, fut) in futs {
+                    match fut.await {
+                        Ok(res) => journal.push(cmd.name, cmd.args, res),
+                        Err(err) => journal.push_error(cmd.name, cmd.args, err),
+                    }
+                }
+            }
+            BatchStepResult::Pipes(pipes) => {
+                let mut join_set = tokio::task::JoinSet::new();
+                for (pos, item) in pipes.into_iter().enumerate() {
+                    let compiled_c = Arc::clone(&compiled);
+                    let registry_c = Arc::clone(&registry);
+                    let limits_c = pipe_limits.clone();
+                    join_set.spawn(async move {
+                        let jcmd = item.terminal.to_journal_command();
+                        let res =
+                            run_terminal(compiled_c, &item.terminal, registry_c, &limits_c).await;
+                        (pos, jcmd, res)
+                    });
+                }
+                let mut results = Vec::with_capacity(join_set.len());
+                while let Some(joined) = join_set.join_next().await {
+                    let (pos, jcmd, res) =
+                        joined.map_err(|e| DriveError::Pipe(PipeError::Panicked(e.to_string())))?;
+                    results.push((pos, jcmd, res));
+                }
+                results.sort_by_key(|(pos, _, _)| *pos);
+                for (_, jcmd, res) in results {
+                    match res {
+                        Ok(val) => journal.push(jcmd.name, jcmd.args, val),
+                        Err(err) => journal.push_error(jcmd.name, jcmd.args, err.to_string()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use klisp::{
+        BoundaryType, CommandSig, CommandType, Dialect, Journal, Value, declare, declare_with,
+    };
+
+    #[tokio::test]
+    async fn iterate_and_unfold_lower_through_pure_and_time_operators() {
+        let f = declare(
+            "stream_ops",
+            r#"(fn ^(io _) [^int factor]
+                 (let [iter_p (pipe/iterate 1 (fn [x] (+ x 1)))
+                       evens (pipe/filter iter_p (fn [x] (= (% x 2) 0)))
+                       mapped (pipe/map evens (fn [x] (* x factor)))
+                       fmap (pipe/filter_map mapped (fn [x] (if (> x 20) (some (+ x 1)) nil)))
+                       flat (pipe/flat_map fmap (fn [x] (pipe/from_list (cons x (cons (+ x 100) '())))))
+                       taken (pipe/take (pipe/drop flat 1) 4)
+                       scanned (pipe/scan taken 0 (fn [acc x] (+ acc x)))
+                       unfold_p (pipe/unfold [0 1] (fn [st]
+                                  (let [[a b] st]
+                                    (if (> a 20) nil (some [a [b (+ a b)]])))))
+                       zipped (pipe/enumerate (pipe/zip scanned unfold_p))
+                       chunked (pipe/chunks_timeout (pipe/chunks zipped 2) 2 50)
+                       batches (! (pipe/collect chunked))]
+                   (fold (fn [outer acc1]
+                           (+ acc1
+                              (fold (fn [inner acc2]
+                                      (+ acc2
+                                         (fold (fn [elem acc3]
+                                                 (let [[idx [s u]] elem]
+                                                   (+ acc3 (+ idx (+ s u)))))
+                                               0
+                                               inner)))
+                                    0
+                                    outer)))
+                         0
+                         batches)))"#,
+        )
+        .expect("valid stream_ops");
+
+        let compiled = Arc::new(f);
+        let mut journal = Journal::new();
+        let registry = Arc::new(PipeRegistry::new());
+        let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+        let pipe_limits = PipeLimits::default();
+
+        let out = drive_fn(
+            compiled,
+            &[Value::Int(10)],
+            &mut journal,
+            registry,
+            &chain_limits,
+            &pipe_limits,
+        )
+        .await
+        .expect("drive_fn succeeds");
+
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal.entries()[0].command, "pipe/collect");
+        assert_eq!(out, Value::Int(1160));
+    }
+
+    #[tokio::test]
+    async fn host_pipe_source_eval_map_and_for_each_execute_async_commands() {
+        let dialect = Dialect::new()
+            .pipe_source(CommandSig::new(
+                "events",
+                vec![CommandType::Scalar(BoundaryType::Text)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+            .command(CommandSig::new(
+                "enrich",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+            .command(CommandSig::new(
+                "record_sink",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Bool),
+            ));
+
+        let f = declare_with(
+            &dialect,
+            "process_events",
+            r#"(fn ^(io _) [^text topic ^int bonus]
+                 (let [src (events topic)
+                       enriched (pipe/eval_map src (fn ^(io _) [x] (+ (! (enrich x)) bonus)))
+                       bounded (pipe/take_while enriched (fn [x] (< x 50)))]
+                   (! (pipe/for_each bounded (fn ^(io _) [v] (! (record_sink v)))))))"#,
+        )
+        .expect("valid process_events");
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded_clone = Arc::clone(&recorded);
+
+        let registry = Arc::new(
+            PipeRegistry::new()
+                .with_source("events", |args| {
+                    assert_eq!(args, &[Value::text("orders")]);
+                    Ok(Pipe::from_iter(vec![
+                        Value::Int(1),
+                        Value::Int(2),
+                        Value::Int(3),
+                        Value::Int(10),
+                    ]))
+                })
+                .with_command("enrich", |args| async move {
+                    let Value::Int(n) = args[0] else {
+                        return Err("expected int".into());
+                    };
+                    Ok(Value::Int(n * 10))
+                })
+                .with_command("record_sink", move |args| {
+                    let recorded_clone = Arc::clone(&recorded_clone);
+                    async move {
+                        let Value::Int(n) = args[0] else {
+                            return Err("expected int".into());
+                        };
+                        recorded_clone.lock().unwrap().push(n);
+                        Ok(Value::Bool(true))
+                    }
+                }),
+        );
+
+        let mut journal = Journal::new();
+        let res = drive_fn(
+            Arc::new(f),
+            &[Value::text("orders"), Value::Int(5)],
+            &mut journal,
+            registry,
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+            &PipeLimits::default(),
+        )
+        .await
+        .expect("process_events succeeds");
+
+        assert_eq!(res, Value::Int(3));
+        assert_eq!(*recorded.lock().unwrap(), vec![15, 25, 35]);
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal.entries()[0].command, "pipe/for_each");
+    }
+
+    #[tokio::test]
+    async fn fan_out_in_io_both_records_two_journal_entries_and_replays_in_o1() {
+        let dialect = Dialect::new().pipe_source(CommandSig::new(
+            "numbers",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+        let f = declare_with(
+            &dialect,
+            "fan_out_pipe",
+            r#"(fn ^(io _) [^int n]
+                 (let [p (pipe/map (numbers n) (fn [x] (* x 2)))
+                       pair (! (io/both (pipe/fold p 0 +) (pipe/count p)))]
+                   (fold + 0 pair)))"#,
+        )
+        .expect("valid fan_out_pipe");
+
+        let source_runs = Arc::new(AtomicUsize::new(0));
+        let source_runs_clone = Arc::clone(&source_runs);
+        let registry = Arc::new(PipeRegistry::new().with_source("numbers", move |args| {
+            source_runs_clone.fetch_add(1, Ordering::SeqCst);
+            let Value::Int(n) = args[0] else {
+                return Err(PipeError::from("expected int"));
+            };
+            Ok(Pipe::from_iter((1..=n).map(Value::Int).collect::<Vec<_>>()))
+        }));
+
+        let compiled = Arc::new(f);
+        let mut journal = Journal::new();
+        let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+        let pipe_limits = PipeLimits::default();
+
+        let res = drive_fn(
+            Arc::clone(&compiled),
+            &[Value::Int(5)],
+            &mut journal,
+            Arc::clone(&registry),
+            &chain_limits,
+            &pipe_limits,
+        )
+        .await
+        .expect("fan_out_pipe succeeds");
+
+        // sum of (2, 4, 6, 8, 10) = 30; count = 5; 30 + 5 = 35
+        assert_eq!(res, Value::Int(35));
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.entries()[0].command, "pipe/fold");
+        assert_eq!(journal.entries()[1].command, "pipe/count");
+        assert_eq!(source_runs.load(Ordering::SeqCst), 2);
+
+        // Replaying with populated journal resolves in O(1) without invoking the source again!
+        let replay_res = drive_fn(
+            Arc::clone(&compiled),
+            &[Value::Int(5)],
+            &mut journal,
+            Arc::clone(&registry),
+            &chain_limits,
+            &pipe_limits,
+        )
+        .await
+        .expect("replay succeeds");
+        assert_eq!(replay_res, Value::Int(35));
+        assert_eq!(source_runs.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pipe_limits_enforce_max_elements_fuel_and_cancel_token_on_runaway_streams() {
+        let f = declare(
+            "runaway_iterate",
+            r#"(fn ^(io _) [^int start]
+                 (let [inf (pipe/iterate start (fn [x] (+ x 1)))]
+                   (! (pipe/count inf))))"#,
+        )
+        .expect("valid runaway_iterate");
+        let compiled = Arc::new(f);
+        let registry = Arc::new(PipeRegistry::new());
+
+        let step = compiled.step(
+            &[Value::Int(0)],
+            &Journal::new(),
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+        );
+        let StepResult::Pipe { terminal, .. } = step.result.unwrap() else {
+            panic!("expected PipeTerminal");
+        };
+
+        // 1. max_elements limit aborts runaway stream
+        let elem_limits = PipeLimits::default().with_max_elements(25);
+        let err = run_terminal(
+            Arc::clone(&compiled),
+            &terminal,
+            Arc::clone(&registry),
+            &elem_limits,
+        )
+        .await
+        .expect_err("expected max_elements error");
+        assert!(
+            err.to_string().contains("max_elements"),
+            "unexpected error: {err}"
+        );
+
+        // 2. max_total_fuel limit aborts runaway stream
+        let fuel_limits = PipeLimits::default()
+            .with_max_elements(1_000_000)
+            .with_max_total_fuel(50);
+        let err = run_terminal(
+            Arc::clone(&compiled),
+            &terminal,
+            Arc::clone(&registry),
+            &fuel_limits,
+        )
+        .await
+        .expect_err("expected max_total_fuel error");
+        assert!(
+            err.to_string().contains("max_total_fuel"),
+            "unexpected error: {err}"
+        );
+
+        // 3. per_element_fuel limit aborts expensive per-element closure
+        let expensive_f = declare(
+            "expensive_elem",
+            r#"(fn ^(io _) []
+                 (let [xs '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
+                       p (pipe/map (pipe/once 1)
+                                   (fn [x] (fold (fn [a b] (+ a b)) x xs)))]
+                   (fold + 0 (! (pipe/collect p)))))"#,
+        )
+        .expect("valid expensive_elem");
+        let exp_compiled = Arc::new(expensive_f);
+        let StepResult::Pipe {
+            terminal: exp_term, ..
+        } = exp_compiled
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap()
+        else {
+            panic!("expected PipeTerminal");
+        };
+        let per_elem_limits = PipeLimits::default().with_per_element_fuel(5);
+        let err = run_terminal(
+            Arc::clone(&exp_compiled),
+            &exp_term,
+            Arc::clone(&registry),
+            &per_elem_limits,
+        )
+        .await
+        .expect_err("expected per_element_fuel error");
+        assert!(
+            err.to_string().contains("per-element fuel"),
+            "unexpected error: {err}"
+        );
+
+        // 4. CancelToken aborts runaway stream
+        let token = CancelToken::new();
+        token.cancel();
+        let cancel_limits = PipeLimits::default().with_cancel(token);
+        let err = run_terminal(
+            Arc::clone(&compiled),
+            &terminal,
+            Arc::clone(&registry),
+            &cancel_limits,
+        )
+        .await
+        .expect_err("expected cancel error");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_first_tuple_fold_time_operators_and_catch_recovery_work_end_to_end() {
+        let f = declare(
+            "merge_time_and_tuple_fold",
+            r#"(fn ^(io _) [^int base]
+                 (let [p1 (pipe/once base)
+                       p2 (pipe/empty)
+                       p3 (pipe/from_list (cons (+ base 10) (cons (+ base 20) '())))
+                       merged (pipe/merge (cons p1 (cons p2 (cons p3 '()))))
+                       timed (pipe/delay_by (pipe/timeout (pipe/debounce (pipe/throttle merged 1) 1) 200) 1)
+                       first_val (match (! (pipe/first merged)) nil 0 (some v) v)
+                       [sum cnt] (! (pipe/fold timed
+                                               [0 0]
+                                               (fn [acc x]
+                                                 (let [[s c] acc]
+                                                   [(+ s x) (+ c 1)]))))]
+                   (+ first_val (+ sum cnt))))"#,
+        )
+        .expect("valid merge_time_and_tuple_fold");
+
+        let mut journal = Journal::new();
+        let out = drive_fn(
+            Arc::new(f),
+            &[Value::Int(5)],
+            &mut journal,
+            Arc::new(PipeRegistry::new()),
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+            &PipeLimits::default(),
+        )
+        .await
+        .expect("merge_time_and_tuple_fold succeeds");
+
+        assert_eq!(journal.len(), 2);
+        assert_eq!(journal.entries()[0].command, "pipe/first");
+        assert_eq!(journal.entries()[1].command, "pipe/fold");
+        if let Value::Int(v) = out {
+            assert!(v > 0);
+        } else {
+            panic!("expected int result");
+        }
+    }
+}

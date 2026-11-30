@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "klisp-lazyflow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Lazyflow Pipe<Value> lowering and execution driver for klisp (pipe T) stream blueprints."
+repository = "https://github.com/hamidr/klisp"
+
+[dependencies]
+klisp = { path = "..", features = ["pipe", "macros", "modules"] }
+lazyflow = { path = "../../lazyflow" }
+tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

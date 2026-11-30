@@ -252,7 +252,9 @@ klisp uses Clojure's EDN reader syntax (`()`, `[]`, `{}`, `#{}`, `:keywords`,
     `pipe/delay_by`); and `(io R)` terminals (`pipe/fold`, `pipe/collect`,
     `pipe/first`, `pipe/count`, `pipe/for_each`) yielding `StepResult::Pipe`
     (with `PipeTerminal::to_journal_command`, `CompiledFn::apply_func`, and
-    `CompiledFn::step_func` for external stream drivers).
+    `CompiledFn::step_func` for external stream drivers such as `klisp-lazyflow`
+    with `compile_pipe`, `run_terminal`, `drive_fn`, `PipeRegistry`, and
+    `PipeLimits`).
 - **Intentional departures from Clojure**:
   - Static type inference with homogeneous lists, maps, and sets (`'(...)`,
     `{...}`, `#{...}`), fixed-arity heterogeneous tuples `[e1 e2 ...]`, and no
