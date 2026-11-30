@@ -49,6 +49,62 @@ pub(crate) enum Builtin {
     IoBoth,
     #[cfg(feature = "io")]
     IoAwait,
+    #[cfg(feature = "pipe")]
+    PipeFromList,
+    #[cfg(feature = "pipe")]
+    PipeEmpty,
+    #[cfg(feature = "pipe")]
+    PipeOnce,
+    #[cfg(feature = "pipe")]
+    PipeIterate,
+    #[cfg(feature = "pipe")]
+    PipeUnfold,
+    #[cfg(feature = "pipe")]
+    PipeMap,
+    #[cfg(feature = "pipe")]
+    PipeFilter,
+    #[cfg(feature = "pipe")]
+    PipeFilterMap,
+    #[cfg(feature = "pipe")]
+    PipeFlatMap,
+    #[cfg(feature = "pipe")]
+    PipeScan,
+    #[cfg(feature = "pipe")]
+    PipeTake,
+    #[cfg(feature = "pipe")]
+    PipeDrop,
+    #[cfg(feature = "pipe")]
+    PipeTakeWhile,
+    #[cfg(feature = "pipe")]
+    PipeChunks,
+    #[cfg(feature = "pipe")]
+    PipeMerge,
+    #[cfg(feature = "pipe")]
+    PipeZip,
+    #[cfg(feature = "pipe")]
+    PipeEnumerate,
+    #[cfg(feature = "pipe")]
+    PipeEvalMap,
+    #[cfg(feature = "pipe")]
+    PipeChunksTimeout,
+    #[cfg(feature = "pipe")]
+    PipeThrottle,
+    #[cfg(feature = "pipe")]
+    PipeDebounce,
+    #[cfg(feature = "pipe")]
+    PipeTimeout,
+    #[cfg(feature = "pipe")]
+    PipeDelayBy,
+    #[cfg(feature = "pipe")]
+    PipeFold,
+    #[cfg(feature = "pipe")]
+    PipeCollect,
+    #[cfg(feature = "pipe")]
+    PipeFirst,
+    #[cfg(feature = "pipe")]
+    PipeCount,
+    #[cfg(feature = "pipe")]
+    PipeForEach,
 }
 
 const TABLE: &[(&str, Builtin)] = &[
@@ -80,6 +136,62 @@ const TABLE: &[(&str, Builtin)] = &[
     ("io/await", Builtin::IoAwait),
     #[cfg(feature = "io")]
     ("!", Builtin::IoAwait),
+    #[cfg(feature = "pipe")]
+    ("pipe/from_list", Builtin::PipeFromList),
+    #[cfg(feature = "pipe")]
+    ("pipe/empty", Builtin::PipeEmpty),
+    #[cfg(feature = "pipe")]
+    ("pipe/once", Builtin::PipeOnce),
+    #[cfg(feature = "pipe")]
+    ("pipe/iterate", Builtin::PipeIterate),
+    #[cfg(feature = "pipe")]
+    ("pipe/unfold", Builtin::PipeUnfold),
+    #[cfg(feature = "pipe")]
+    ("pipe/map", Builtin::PipeMap),
+    #[cfg(feature = "pipe")]
+    ("pipe/filter", Builtin::PipeFilter),
+    #[cfg(feature = "pipe")]
+    ("pipe/filter_map", Builtin::PipeFilterMap),
+    #[cfg(feature = "pipe")]
+    ("pipe/flat_map", Builtin::PipeFlatMap),
+    #[cfg(feature = "pipe")]
+    ("pipe/scan", Builtin::PipeScan),
+    #[cfg(feature = "pipe")]
+    ("pipe/take", Builtin::PipeTake),
+    #[cfg(feature = "pipe")]
+    ("pipe/drop", Builtin::PipeDrop),
+    #[cfg(feature = "pipe")]
+    ("pipe/take_while", Builtin::PipeTakeWhile),
+    #[cfg(feature = "pipe")]
+    ("pipe/chunks", Builtin::PipeChunks),
+    #[cfg(feature = "pipe")]
+    ("pipe/merge", Builtin::PipeMerge),
+    #[cfg(feature = "pipe")]
+    ("pipe/zip", Builtin::PipeZip),
+    #[cfg(feature = "pipe")]
+    ("pipe/enumerate", Builtin::PipeEnumerate),
+    #[cfg(feature = "pipe")]
+    ("pipe/eval_map", Builtin::PipeEvalMap),
+    #[cfg(feature = "pipe")]
+    ("pipe/chunks_timeout", Builtin::PipeChunksTimeout),
+    #[cfg(feature = "pipe")]
+    ("pipe/throttle", Builtin::PipeThrottle),
+    #[cfg(feature = "pipe")]
+    ("pipe/debounce", Builtin::PipeDebounce),
+    #[cfg(feature = "pipe")]
+    ("pipe/timeout", Builtin::PipeTimeout),
+    #[cfg(feature = "pipe")]
+    ("pipe/delay_by", Builtin::PipeDelayBy),
+    #[cfg(feature = "pipe")]
+    ("pipe/fold", Builtin::PipeFold),
+    #[cfg(feature = "pipe")]
+    ("pipe/collect", Builtin::PipeCollect),
+    #[cfg(feature = "pipe")]
+    ("pipe/first", Builtin::PipeFirst),
+    #[cfg(feature = "pipe")]
+    ("pipe/count", Builtin::PipeCount),
+    #[cfg(feature = "pipe")]
+    ("pipe/for_each", Builtin::PipeForEach),
     ("+", Builtin::Add),
     ("-", Builtin::Sub),
     ("*", Builtin::Mul),
@@ -399,6 +511,35 @@ impl Machine<'_, '_> {
                 },
                 _ => body_error("argument is not an io value", pos),
             },
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFromList
+            | Builtin::PipeEmpty
+            | Builtin::PipeOnce
+            | Builtin::PipeIterate
+            | Builtin::PipeUnfold
+            | Builtin::PipeMap
+            | Builtin::PipeFilter
+            | Builtin::PipeFilterMap
+            | Builtin::PipeFlatMap
+            | Builtin::PipeScan
+            | Builtin::PipeTake
+            | Builtin::PipeDrop
+            | Builtin::PipeTakeWhile
+            | Builtin::PipeChunks
+            | Builtin::PipeMerge
+            | Builtin::PipeZip
+            | Builtin::PipeEnumerate
+            | Builtin::PipeEvalMap
+            | Builtin::PipeChunksTimeout
+            | Builtin::PipeThrottle
+            | Builtin::PipeDebounce
+            | Builtin::PipeTimeout
+            | Builtin::PipeDelayBy
+            | Builtin::PipeFold
+            | Builtin::PipeCollect
+            | Builtin::PipeFirst
+            | Builtin::PipeCount
+            | Builtin::PipeForEach => body_error("pipe runtime values implemented in T2", pos),
         }
     }
 

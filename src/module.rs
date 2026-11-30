@@ -428,6 +428,8 @@ fn compile_collected(
         &lowered_defs,
         #[cfg(feature = "io")]
         &dialect.commands,
+        #[cfg(feature = "pipe")]
+        &dialect.pipe_sources,
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
 

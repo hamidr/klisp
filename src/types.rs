@@ -15,6 +15,8 @@ pub(crate) enum Type {
     Option(Box<Type>),
     #[cfg(feature = "io")]
     Io(Box<Type>),
+    #[cfg(feature = "pipe")]
+    Pipe(Box<Type>),
     Fn(Vec<Type>, Box<Type>),
 }
 
@@ -40,6 +42,8 @@ impl fmt::Display for Type {
             Type::Option(t) => write!(f, "(option {t})"),
             #[cfg(feature = "io")]
             Type::Io(t) => write!(f, "(io {t})"),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(t) => write!(f, "(pipe {t})"),
             Type::Fn(args, ret) => {
                 f.write_str("(fn (")?;
                 for (i, a) in args.iter().enumerate() {
@@ -85,6 +89,8 @@ impl Infer {
             Type::Option(e) => Type::Option(Box::new(self.resolve(&e))),
             #[cfg(feature = "io")]
             Type::Io(e) => Type::Io(Box::new(self.resolve(&e))),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(e) => Type::Pipe(Box::new(self.resolve(&e))),
             Type::Fn(args, ret) => Type::Fn(
                 args.iter().map(|a| self.resolve(a)).collect(),
                 Box::new(self.resolve(&ret)),
@@ -99,6 +105,8 @@ impl Infer {
             Type::List(e) | Type::Set(e) | Type::Option(e) => self.occurs(id, &e),
             #[cfg(feature = "io")]
             Type::Io(e) => self.occurs(id, &e),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(e) => self.occurs(id, &e),
             Type::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
             Type::Tuple(ts) => ts.iter().any(|e| self.occurs(id, e)),
             Type::Fn(args, ret) => args.iter().any(|a| self.occurs(id, a)) || self.occurs(id, &ret),
@@ -128,6 +136,8 @@ impl Infer {
             | (Type::Option(x), Type::Option(y)) => self.unify(x, y),
             #[cfg(feature = "io")]
             (Type::Io(x), Type::Io(y)) => self.unify(x, y),
+            #[cfg(feature = "pipe")]
+            (Type::Pipe(x), Type::Pipe(y)) => self.unify(x, y),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
             (Type::Tuple(xs), Type::Tuple(ys)) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))

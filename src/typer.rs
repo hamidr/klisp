@@ -31,6 +31,8 @@ fn is_equatable(t: &Type) -> bool {
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
+        #[cfg(feature = "pipe")]
+        Type::Pipe(_) => false,
     }
 }
 
@@ -44,6 +46,7 @@ pub(crate) fn check_lambda(
     name: &str,
     lambda: &Lambda,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
     let mut c = Checker {
         infer: Infer::default(),
@@ -52,6 +55,8 @@ pub(crate) fn check_lambda(
         self_ty: Type::Int,
         #[cfg(feature = "io")]
         commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
         #[cfg(feature = "io")]
         in_io_scope: false,
         #[cfg(feature = "modules")]
@@ -76,6 +81,7 @@ pub(crate) fn check_lambda(
 pub(crate) fn check_module_defs(
     defs: &[(Arc<str>, Arc<Lambda>)],
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<std::collections::BTreeMap<Arc<str>, Inferred>, TypeError> {
     let sccs = scc_order(defs);
     let mut c = Checker {
@@ -85,6 +91,8 @@ pub(crate) fn check_module_defs(
         self_ty: Type::Int,
         #[cfg(feature = "io")]
         commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
         #[cfg(feature = "io")]
         in_io_scope: false,
         defs: std::collections::BTreeMap::new(),
@@ -307,6 +315,8 @@ struct Checker<'a> {
     self_ty: Type,
     #[cfg(feature = "io")]
     commands: &'a [crate::io::CommandSig],
+    #[cfg(feature = "pipe")]
+    pipe_sources: &'a [crate::io::CommandSig],
     #[cfg(feature = "io")]
     in_io_scope: bool,
     #[cfg(feature = "modules")]
@@ -497,6 +507,16 @@ impl Checker<'_> {
             let ret = Type::Io(Box::new(cmd.ret.to_type()));
             return Ok(Type::Fn(params, Box::new(ret)));
         }
+        #[cfg(feature = "pipe")]
+        if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name.as_ref()) {
+            let params = src
+                .params
+                .iter()
+                .map(crate::io::CommandType::to_type)
+                .collect();
+            let ret = Type::Pipe(Box::new(src.ret.to_type()));
+            return Ok(Type::Fn(params, Box::new(ret)));
+        }
         let msg = match clojure_hint(name) {
             Some(hint) if hint.starts_with("declare") => {
                 format!("unknown symbol `{name}`: {hint}")
@@ -650,6 +670,196 @@ impl Checker<'_> {
                 let a = self.infer.fresh();
                 func(vec![Type::Io(Box::new(a.clone()))], a)
             }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFromList => {
+                let a = self.infer.fresh();
+                func(vec![list(&a)], Type::Pipe(Box::new(a)))
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeEmpty => {
+                let a = self.infer.fresh();
+                func(Vec::new(), Type::Pipe(Box::new(a)))
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeOnce => {
+                let a = self.infer.fresh();
+                func(vec![a.clone()], Type::Pipe(Box::new(a)))
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeIterate => {
+                let a = self.infer.fresh();
+                func(
+                    vec![a.clone(), func(vec![a.clone()], a.clone())],
+                    Type::Pipe(Box::new(a)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeUnfold => {
+                let (s, a) = (self.infer.fresh(), self.infer.fresh());
+                let step_ret = option(&Type::Tuple(vec![a.clone(), s.clone()]));
+                func(
+                    vec![s.clone(), func(vec![s], step_ret)],
+                    Type::Pipe(Box::new(a)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeMap => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![Type::Pipe(Box::new(a.clone())), func(vec![a], b.clone())],
+                    Type::Pipe(Box::new(b)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFilter | Builtin::PipeTakeWhile => {
+                let a = self.infer.fresh();
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        func(vec![a.clone()], Type::Bool),
+                    ],
+                    Type::Pipe(Box::new(a)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFilterMap => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![Type::Pipe(Box::new(a.clone())), func(vec![a], option(&b))],
+                    Type::Pipe(Box::new(b)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFlatMap => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let pipe_b = Type::Pipe(Box::new(b));
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        func(vec![a], pipe_b.clone()),
+                    ],
+                    pipe_b,
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeScan => {
+                let (a, s) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        s.clone(),
+                        func(vec![s.clone(), a], s.clone()),
+                    ],
+                    Type::Pipe(Box::new(s)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeTake
+            | Builtin::PipeDrop
+            | Builtin::PipeThrottle
+            | Builtin::PipeDebounce
+            | Builtin::PipeTimeout
+            | Builtin::PipeDelayBy => {
+                let a = self.infer.fresh();
+                let pipe_a = Type::Pipe(Box::new(a));
+                func(vec![pipe_a.clone(), Type::Int], pipe_a)
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeChunks => {
+                let a = self.infer.fresh();
+                func(
+                    vec![Type::Pipe(Box::new(a.clone())), Type::Int],
+                    Type::Pipe(Box::new(list(&a))),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeChunksTimeout => {
+                let a = self.infer.fresh();
+                func(
+                    vec![Type::Pipe(Box::new(a.clone())), Type::Int, Type::Int],
+                    Type::Pipe(Box::new(list(&a))),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeMerge => {
+                let a = self.infer.fresh();
+                let pipe_a = Type::Pipe(Box::new(a));
+                func(vec![list(&pipe_a)], pipe_a)
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeZip => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        Type::Pipe(Box::new(b.clone())),
+                    ],
+                    Type::Pipe(Box::new(Type::Tuple(vec![a, b]))),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeEnumerate => {
+                let a = self.infer.fresh();
+                func(
+                    vec![Type::Pipe(Box::new(a.clone()))],
+                    Type::Pipe(Box::new(Type::Tuple(vec![Type::Int, a]))),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeEvalMap => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        func(vec![a], Type::Io(Box::new(b.clone()))),
+                    ],
+                    Type::Pipe(Box::new(b)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFold => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        b.clone(),
+                        func(vec![b.clone(), a], b.clone()),
+                    ],
+                    Type::Io(Box::new(b)),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeCollect => {
+                let a = self.infer.fresh();
+                func(
+                    vec![Type::Pipe(Box::new(a.clone()))],
+                    Type::Io(Box::new(list(&a))),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeFirst => {
+                let a = self.infer.fresh();
+                func(
+                    vec![Type::Pipe(Box::new(a.clone()))],
+                    Type::Io(Box::new(option(&a))),
+                )
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeCount => {
+                let a = self.infer.fresh();
+                func(vec![Type::Pipe(Box::new(a))], Type::Io(Box::new(Type::Int)))
+            }
+            #[cfg(feature = "pipe")]
+            Builtin::PipeForEach => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![
+                        Type::Pipe(Box::new(a.clone())),
+                        func(vec![a], Type::Io(Box::new(b))),
+                    ],
+                    Type::Io(Box::new(Type::Int)),
+                )
+            }
         }
     }
 
@@ -778,13 +988,52 @@ impl Checker<'_> {
         Ok(Type::Text)
     }
 
+    #[cfg(feature = "pipe")]
+    fn is_pure_pipe_callback_arg(&self, head: &Expr, arg_idx: usize) -> bool {
+        let Kind::Var(name) = &head.kind else {
+            return false;
+        };
+        if self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name) {
+            return false;
+        }
+        #[cfg(feature = "modules")]
+        if self.defs.contains_key(name) {
+            return false;
+        }
+        matches!(
+            (Builtin::from_name(name), arg_idx),
+            (
+                Some(
+                    Builtin::PipeIterate
+                        | Builtin::PipeUnfold
+                        | Builtin::PipeMap
+                        | Builtin::PipeFilter
+                        | Builtin::PipeFilterMap
+                        | Builtin::PipeFlatMap
+                        | Builtin::PipeTakeWhile
+                ),
+                1
+            ) | (Some(Builtin::PipeScan | Builtin::PipeFold), 2)
+        )
+    }
+
     fn call(&mut self, items: &[E], pos: Pos) -> Result<Type, TypeError> {
         if self.is_str_builtin(&items[0]) {
             return self.str_call(&items[1..]);
         }
         let callee = self.expr(&items[0])?;
         let mut arg_types = Vec::with_capacity(items.len() - 1);
-        for a in &items[1..] {
+        for (idx, a) in items[1..].iter().enumerate() {
+            #[cfg(feature = "pipe")]
+            if self.is_pure_pipe_callback_arg(&items[0], idx) {
+                let prev = self.in_io_scope;
+                self.in_io_scope = false;
+                let res = self.expr(a);
+                self.in_io_scope = prev;
+                arg_types.push(res?);
+                continue;
+            }
+            let _ = idx;
             arg_types.push(self.expr(a)?);
         }
         match self.infer.shallow(&callee) {

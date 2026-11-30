@@ -514,3 +514,303 @@ fn io_await_typing_refuses_bang_and_io_await_outside_io_scope_and_non_io_arg() {
         );
     }
 }
+
+#[cfg(feature = "pipe")]
+fn pipe_dialect() -> crate::Dialect {
+    use crate::{BoundaryType, CommandSig, CommandType};
+    io_dialect().pipe_source(CommandSig::new(
+        "sse_events",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Scalar(BoundaryType::Int),
+    ))
+}
+
+#[cfg(feature = "pipe")]
+fn pipe_sig(name: &str, source: &str) -> String {
+    let d = pipe_dialect();
+    match crate::compile_with(&d, name, source) {
+        Ok(c) => c.signature.to_string(),
+        Err(diag) => panic!("{}", diag.render(name, source)),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn pipe_core_ret(name: &str, source: &str) -> String {
+    let d = pipe_dialect();
+    match crate::compile_core_with(&d, name, source) {
+        Ok(c) => c.inferred.ret.to_string(),
+        Err(diag) => panic!("{}", diag.render(name, source)),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn pipe_refused(name: &str, source: &str) -> String {
+    let d = pipe_dialect();
+    match crate::compile_with(&d, name, source) {
+        Ok(c) => panic!("`{source}` was accepted as {}", c.signature),
+        Err(diag) => diag.render(name, source),
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn pipe_type_rules_sources_operators_and_terminals() {
+    // Pure sources
+    assert_eq!(
+        pipe_core_ret("f", "(fn [x] (pipe/from_list (cons x '())))"),
+        "(pipe _)"
+    );
+    assert_eq!(pipe_core_ret("f", "(fn [] (pipe/empty))"), "(pipe _)");
+    assert_eq!(pipe_core_ret("f", "(fn [] (pipe/once 42))"), "(pipe int)");
+    assert_eq!(
+        pipe_core_ret("f", "(fn [n] (pipe/iterate n (fn [x] (+ x 1))))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            r#"(fn [n] (pipe/unfold n (fn [s] (if (< s 3) (some ["v" (+ s 1)]) nil))))"#
+        ),
+        "(pipe text)"
+    );
+    // Host pipe_source
+    assert_eq!(
+        pipe_core_ret("f", "(fn [url] (sse_events url))"),
+        "(pipe int)"
+    );
+    // Pure operators
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/map (pipe/once 1) (fn [x] (> x 0))))"),
+        "(pipe bool)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/filter (pipe/once 1) (fn [x] (> x 0))))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            r#"(fn [] (pipe/filter_map (pipe/once 1) (fn [x] (if (> x 0) (some "pos") nil))))"#
+        ),
+        "(pipe text)"
+    );
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            "(fn [] (pipe/flat_map (pipe/once 1) (fn [x] (pipe/once (+ x 1)))))"
+        ),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            "(fn [] (pipe/scan (pipe/once 1) 0 (fn [acc x] (+ acc x))))"
+        ),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/take (pipe/once 1) 5))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/drop (pipe/once 1) 2))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            "(fn [] (pipe/take_while (pipe/once 1) (fn [x] (< x 10))))"
+        ),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/chunks (pipe/once 1) 3))"),
+        "(pipe (list int))"
+    );
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            "(fn [] (pipe/merge (cons (pipe/once 1) (cons (pipe/once 2) '()))))"
+        ),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", r#"(fn [] (pipe/zip (pipe/once 1) (pipe/once "a")))"#),
+        "(pipe (tuple int text))"
+    );
+    assert_eq!(
+        pipe_core_ret("f", r#"(fn [] (pipe/enumerate (pipe/once "a")))"#),
+        "(pipe (tuple int text))"
+    );
+    // Time-based operators
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/chunks_timeout (pipe/once 1) 10 500))"),
+        "(pipe (list int))"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/throttle (pipe/once 1) 100))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/debounce (pipe/once 1) 100))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/timeout (pipe/once 1) 100))"),
+        "(pipe int)"
+    );
+    assert_eq!(
+        pipe_core_ret("f", "(fn [] (pipe/delay_by (pipe/once 1) 100))"),
+        "(pipe int)"
+    );
+    // Effectful operator & terminals
+    assert_eq!(
+        pipe_core_ret(
+            "f",
+            "(fn [] (pipe/eval_map (pipe/once 1) (fn [id] (fetch id))))"
+        ),
+        "(pipe text)"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn ^(io _) [n]
+               (let [p (pipe/take (pipe/iterate n (fn [x] (+ x 1))) 5)
+                     [sum cnt] (! (pipe/fold p [0 0] (fn [acc x] (let [[s c] acc] [(+ s x) (+ c 1)]))))]
+                 (+ sum cnt)))"
+        ),
+        "(int) -> (io int)"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn ^(io _) [n]
+               (let [xs (! (pipe/collect (pipe/once (+ n 1))))]
+                 (fold (fn [x acc] (+ x acc)) 0 xs)))"
+        ),
+        "(int) -> (io int)"
+    );
+    assert_eq!(
+        pipe_sig("f", "(fn ^(io _) [url] (! (pipe/first (sse_events url))))"),
+        "(text) -> (io int?)"
+    );
+    assert_eq!(
+        pipe_sig("f", "(fn ^(io _) [url] (! (pipe/count (sse_events url))))"),
+        "(text) -> (io int)"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn ^(io _) [n]
+               (pipe/for_each (pipe/once (+ n 1)) (fn [id] (fetch id))))"
+        ),
+        "(int) -> (io int)"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn pipe_type_rules_equatability_and_boundary_refusal() {
+    let eq_err = pipe_refused("f", "(fn [] (= (pipe/once 1) (pipe/once 1)))");
+    assert!(
+        eq_err.contains("values of type (pipe int) cannot be compared with `=` or `!=`"),
+        "{eq_err}"
+    );
+    let ne_err = pipe_refused("f", "(fn [] (!= [1 (pipe/once 1)] [1 (pipe/once 2)]))");
+    assert!(
+        ne_err.contains("cannot be compared with `=` or `!=`"),
+        "{ne_err}"
+    );
+    let boundary_err = pipe_refused("f", "(fn [x] (pipe/once (+ x 1)))");
+    assert!(
+        boundary_err.contains("the result has type (pipe int), which is not a boundary type"),
+        "{boundary_err}"
+    );
+    #[cfg(feature = "modules")]
+    {
+        let mod_src = r#"
+(def build_stream
+  (fn [start]
+    (pipe/take (pipe/filter (pipe/iterate start (fn [x] (+ x 1))) (fn [x] (> x 0))) 5)))
+
+(def run_stream
+  (fn ^(io _) [start]
+    (! (pipe/fold (build_stream start) 0 (fn [acc x] (+ acc x))))))
+"#;
+        let module = crate::declare_module(&pipe_dialect(), "m", mod_src).unwrap();
+        assert!(module.get("build_stream").is_none());
+        let run = module.get("run_stream").unwrap();
+        assert_eq!(run.signature().to_string(), "(int) -> (io int)");
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn pipe_type_rules_callback_purity_enforcement() {
+    // Pure stream callbacks must reject `!` and `io/await` even inside a `^(io _)` function
+    for (op, expr) in [
+        (
+            "pipe/iterate",
+            "(fn ^(io _) [x] (pipe/count (pipe/iterate x (fn [a] (! (get_balance a))))))",
+        ),
+        (
+            "pipe/unfold",
+            "(fn ^(io _) [x] (pipe/count (pipe/unfold x (fn [s] (some [(! (get_balance s)) s])))))",
+        ),
+        (
+            "pipe/map",
+            "(fn ^(io _) [x] (pipe/count (pipe/map (pipe/once x) (fn [a] (! (get_balance a))))))",
+        ),
+        (
+            "pipe/filter",
+            "(fn ^(io _) [x] (pipe/count (pipe/filter (pipe/once x) (fn [a] (> (io/await (get_balance a)) 0)))))",
+        ),
+        (
+            "pipe/filter_map",
+            "(fn ^(io _) [x] (pipe/count (pipe/filter_map (pipe/once x) (fn [a] (some (! (get_balance a)))))))",
+        ),
+        (
+            "pipe/flat_map",
+            "(fn ^(io _) [x] (pipe/count (pipe/flat_map (pipe/once x) (fn [a] (pipe/once (! (get_balance a)))))))",
+        ),
+        (
+            "pipe/scan",
+            "(fn ^(io _) [x] (pipe/count (pipe/scan (pipe/once x) 0 (fn [acc a] (+ acc (! (get_balance a)))))))",
+        ),
+        (
+            "pipe/take_while",
+            "(fn ^(io _) [x] (pipe/count (pipe/take_while (pipe/once x) (fn [a] (> (! (get_balance a)) 0)))))",
+        ),
+        (
+            "pipe/fold",
+            "(fn ^(io _) [x] (pipe/fold (pipe/once x) 0 (fn [acc a] (+ acc (! (get_balance a))))))",
+        ),
+    ] {
+        let err = pipe_refused("f", expr);
+        assert!(
+            err.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
+            "expected purity error for {op}, got: {err}"
+        );
+    }
+
+    // `pipe/eval_map` and `pipe/for_each` allow `^(io _)` callbacks using `!`
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn ^(io _) [x]
+               (let [p (pipe/eval_map (pipe/once (+ x 1))
+                                      (fn ^(io _) [id] (+ (! (get_balance id)) 10)))]
+                 (! (pipe/fold p 0 (fn [acc v] (+ acc v))))))"
+        ),
+        "(int) -> (io int)"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn ^(io _) [x]
+               (! (pipe/for_each (pipe/once (+ x 1))
+                                 (fn ^(io _) [id] (! (fetch id))))))"
+        ),
+        "(int) -> (io int)"
+    );
+}

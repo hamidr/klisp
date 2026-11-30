@@ -12,6 +12,8 @@ fn check_program(p: &(String, Arc<Lambda>, Program)) -> Result<Inferred, TypeErr
         &p.1,
         #[cfg(feature = "io")]
         &[],
+        #[cfg(feature = "pipe")]
+        &[],
     )
 }
 

@@ -87,6 +87,8 @@ pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
     #[cfg(feature = "io")]
     commands: Vec<CommandSig>,
+    #[cfg(feature = "pipe")]
+    pub(crate) pipe_sources: Vec<CommandSig>,
     #[cfg(feature = "macros")]
     preludes: Vec<String>,
     #[cfg(feature = "macros")]
@@ -101,6 +103,8 @@ impl std::fmt::Debug for Dialect {
         s.field("source_limits", &self.source_limits);
         #[cfg(feature = "io")]
         s.field("commands", &self.commands);
+        #[cfg(feature = "pipe")]
+        s.field("pipe_sources", &self.pipe_sources);
         #[cfg(feature = "macros")]
         {
             s.field("preludes", &self.preludes);
@@ -140,6 +144,19 @@ impl Dialect {
     #[cfg(feature = "io")]
     pub fn commands(&self) -> &[CommandSig] {
         &self.commands
+    }
+
+    /// Registers a host stream source with its parameter types and stream element type.
+    #[cfg(feature = "pipe")]
+    pub fn pipe_source(mut self, sig: CommandSig) -> Self {
+        self.pipe_sources.push(sig);
+        self
+    }
+
+    /// Returns the registered host stream sources.
+    #[cfg(feature = "pipe")]
+    pub fn pipe_sources(&self) -> &[CommandSig] {
+        &self.pipe_sources
     }
 
     /// Registers a macro prelude source containing `defsyntax` definitions.
@@ -246,6 +263,8 @@ pub(crate) fn compile_core_with(
         &lambda,
         #[cfg(feature = "io")]
         &dialect.commands,
+        #[cfg(feature = "pipe")]
+        &dialect.pipe_sources,
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
     let program = Program::new_single(
