@@ -57,7 +57,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S31 done p1 work required S28 Cache the head depth on PipeVal so depth() is O(1) and appends stop walking the merge/zip graph (after: S30)
   result: worker commit 2316ccb on worktree-agent-a76e3ba001ae8b900; head_depth cached in PipeVal::new, depth() = head_depth + chain.operators(); K=n=4000 guard 15.4 s red -> 0.01 s green; memo walk removed; merged after S35 PASS
 - [ ] S29 pending p1 work required S28 Guard nested flat_map at run time in the bridge: count inner-pipe nesting and fail the stream past the cap, so a closure-built flat_map chain cannot abort the host (after: S31)
-- [ ] S32 running p1 work required S28 Add the G1 test given_a_10000_stage_map_pipe_*: build, step, encode, decode and drop a 10,000-stage pipe/map chain on a 2 MiB thread (after: S6)
+- [x] S32 done p1 work required S28 Add the G1 test given_a_10000_stage_map_pipe_*: build, step, encode, decode and drop a 10,000-stage pipe/map chain on a 2 MiB thread (after: S6)
+  result: merged 2669984 (test only; reviewed inline by main, no review subagent); red on 41d9bd1 (cap refused 10,000 stages), green on main
 - [x] S33 done p1 review required S30 Review S30 branch worktree-agent-ae97ff97ced8da370 at 5844813
   result: PASS; both drift directions proven in scratch (new variant -> E0004 in bridge; removed variant -> counts still agree); low: guard only fires when the bridge builds, flake has no checks; run grouping rule still written twice (spawned optional S34)
 - [ ] S34 deferred p3 work optional S33 Bridge property test: depth() == 1 + plan_ops().len() over random stage sequences, so klisp's and the bridge's run grouping cannot drift

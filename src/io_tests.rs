@@ -2257,3 +2257,61 @@ fn given_a_snapshot_pending_nested_merge_and_zip_over_fused_runs_when_decoded_th
     assert_eq!(decoded_merge.depth(), 7);
     assert_eq!(decoded_left.depth(), 4);
 }
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_on_a_2_mib_thread_then_nothing_refuses_or_overflows(
+) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let f = declare_with(
+                &Dialect::new(),
+                "mapped",
+                "(fn ^(io _) [s] (let [p (fold (fn [c p] (pipe/map p (fn [x] (+ x 1)))) (pipe/from_list '(0)) (chars s))] (! (pipe/count p))))",
+            )
+            .expect("declares");
+            let args = [Value::text(&"a".repeat(10_000))];
+            let mut cache = IoCache::new();
+            let limits = ChainLimits::unbounded(10_000_000);
+            let step = f.step_cached(&args, &Journal::new(), &mut cache, &limits);
+            let Ok(StepResult::Pipe { terminal, .. }) = step.result else {
+                panic!("expected a pending pipe, got {:?}", step.result);
+            };
+            let crate::PipeTerminal::Count(pipe) = &terminal else {
+                panic!("expected pipe/count, got {terminal:?}");
+            };
+            assert_eq!(pipe.stage_count(), 10_000);
+            assert_eq!(pipe.depth(), 2);
+            let sized = |text: &str| crate::SourceLimits {
+                max_bytes: text.len(),
+                ..crate::SourceLimits::default()
+            };
+            let snapshot_text = cache.to_text();
+            let restored = IoCache::from_text_with(&snapshot_text, sized(&snapshot_text))
+                .expect("the snapshot decodes");
+            let Some(crate::PipeTerminal::Count(decoded)) =
+                restored.snapshot.as_ref().and_then(|s| s.pending_pipe.clone())
+            else {
+                panic!("expected a pending pipe/count after decoding");
+            };
+            assert_eq!(&decoded, pipe);
+            assert_eq!(decoded.depth(), 2);
+            let cmd = terminal.to_journal_command();
+            let Value::Tuple(chain) = &cmd.args[0] else {
+                panic!("expected a flat chain tuple, got {:?}", cmd.args[0]);
+            };
+            assert_eq!(chain[0], Value::text("chain"));
+            assert!(matches!(&chain[2], Value::List(l) if l.as_slice().len() == 10_000));
+            let mut journal = Journal::new();
+            journal.push(cmd.name, cmd.args, Value::Int(1));
+            let journal_text = journal.to_text();
+            let decoded_journal = Journal::from_text_with(&journal_text, sized(&journal_text))
+                .expect("the journal decodes");
+            assert_eq!(decoded_journal, journal);
+            drop((f, cache, restored, decoded, terminal, journal, decoded_journal));
+        })
+        .expect("spawns")
+        .join()
+        .expect("no refusal or stack overflow on a 2 MiB thread");
+}
