@@ -1,0 +1,5 @@
+# Session: adr-010-host-composition (2026-11-30)
+
+- [ ] S1 pending p1 work required ADR-010 T1 Add scan_balanced_form, FormInfo, inspect_form, Dialect::forbid_user_macros, Pos::offset_by, Diagnostic::with_base_pos / render_with_base, artifact_expanded_text / artifact_expanded_text_with, IoCache::from_text_with, user-facing README.md docs, and unit tests (src/syntax.rs, src/ast.rs, src/diag.rs, src/artifact.rs, src/io.rs, src/lib.rs, src/module.rs, README.md)
+- [ ] S2 pending p1 gate required ADR-010 G1 Run cargo test --all-features host_parser_composition, cargo test --all-features host_dialect_and_diagnostics, and cargo test --all-features artifact_version_fallback and verify all three gates pass (after: S1)
+- [ ] S3 pending p1 status required ADR-010 Set ADR-010 status to implemented after user confirmation (after: S2)
