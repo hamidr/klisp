@@ -1,7 +1,7 @@
 ---
 id: ADR-010
 title: Host parser composition, pre-expansion form inspection, and version-agnostic artifact fallback
-status: implementing
+status: implemented
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add scan_balanced_form, inspect_form, Dialect::forbid_user_macros, Diagnostic offset framing, and artifact_expanded_text
