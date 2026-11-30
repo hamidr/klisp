@@ -1,0 +1,273 @@
+# klisp
+
+An embeddable, statically typed, pure Clojure-flavored Lisp for Rust hosts.
+
+## Quick start
+
+Declare a function from source to infer and check its signature, then call it
+with typed arguments under a fuel and memory budget:
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let tier = declare(
+    "tier",
+    r#"(fn [score]
+         (cond (>= score 90) "gold"
+               (>= score 50) "silver"
+               :else         "bronze"))"#,
+)
+.expect("valid klisp function");
+
+assert_eq!(tier.signature().to_string(), "(int) -> text");
+
+let outcome = tier.call(&[Value::Int(95)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(outcome.result.unwrap(), Value::text("gold"));
+
+let artifact = tier.to_artifact_text();
+let restored = klisp::CompiledFn::from_artifact_text(&artifact).expect("valid artifact");
+assert_eq!(restored.signature(), tier.signature());
+```
+
+## IO as values (`io` feature)
+
+With the `io` Cargo feature enabled, functions remain pure: they return inert
+`(io T)` values built from host-registered commands, `io/done`, `io/then`,
+`io/map`, `io/all`, `io/both`, `io/fail`, and `io/catch`.
+Only functions with a `^(io _)` return hint may return `(io T)`. The host
+executes each command and resumes evaluation through a replay-verified
+`Journal` (using `step`, `step_cached` with a serializable `IoCache` snapshot,
+or `step_batch` for frontier command batches):
+
+```rust
+# #[cfg(feature = "io")]
+# fn main() {
+use klisp::{
+    declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache, Journal,
+    StepResult, Value, DEFAULT_FUEL,
+};
+
+let dialect = Dialect::new().command(CommandSig::new(
+    "post",
+    vec![
+        CommandType::Scalar(BoundaryType::Text),
+        CommandType::Scalar(BoundaryType::Text),
+    ],
+    CommandType::Scalar(BoundaryType::Int),
+));
+
+let notify = declare_with(
+    &dialect,
+    "notify",
+    r#"(fn ^(io _) [url]
+         (io/then (post url "hi")
+                  (fn [status] (io/done (= status 200)))))"#,
+)
+.expect("valid IO function");
+
+assert_eq!(notify.signature().to_string(), "(text) -> (io bool)");
+
+let args = [Value::text("https://example.test")];
+let mut journal = Journal::new();
+let mut cache = IoCache::new();
+let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+let step0 = notify.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    panic!("expected command");
+};
+assert_eq!(command.name, "post");
+
+journal.push(command.name, command.args, Value::Int(200));
+let saved_journal = journal.to_text();
+let saved_cache = cache.to_text();
+let restored_journal = Journal::from_text(&saved_journal).expect("valid journal");
+let mut restored_cache = IoCache::from_text(&saved_cache).expect("valid cache");
+
+let step1 = notify.step_cached(
+    &args,
+    &restored_journal,
+    &mut restored_cache,
+    &limits.with_fuel_spent(step0.fuel_used),
+);
+assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
+# }
+# #[cfg(not(feature = "io"))]
+# fn main() {}
+```
+
+## Pattern macros (`macros` feature)
+
+With the `macros` Cargo feature enabled, klisp supports hygienic pattern macros
+defined with `defsyntax` (vector patterns, `?x` pattern variables, and `...`
+repetition). Function kinds such as `pred` and `action` are macros over `fn`
+rather than built-in Rust roles.
+
+Hosts register macro preludes on a `Dialect` with `Dialect::prelude`, or opt in
+to the bundled `STANDARD_PRELUDE` (`pred`, `action`, `io/do`) via
+`Dialect::with_standard_prelude`. Expansion nesting depth and output node count
+are bounded by `ExpansionLimits` (`Dialect::with_expansion_limits`).
+`CompiledFn::expanded()` returns macro-free klisp source that can be declared
+again with an empty `Dialect`:
+
+```rust
+# #[cfg(feature = "macros")]
+# fn main() {
+use klisp::{declare, declare_with, Dialect, ExpansionLimits, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new()
+    .with_standard_prelude()
+    .prelude(
+        r#"(defsyntax add
+             ([?a ?b] (+ ?a ?b))
+             ([?a ?b ...] (+ ?a (add ?b ...))))"#,
+    )
+    .with_expansion_limits(ExpansionLimits::default());
+
+let adult = declare_with(&dialect, "adult", "(pred [age] (>= age 18))")
+    .expect("valid predicate");
+assert_eq!(adult.signature().to_string(), "(int) -> bool");
+
+let expanded = adult.expanded();
+let stored = declare("adult", expanded).expect("macro-free expansion");
+assert_eq!(stored.signature(), adult.signature());
+
+let sum3 = declare_with(&dialect, "sum3", "(fn [a b c] (add a b c))")
+    .expect("valid macro call");
+let outcome = sum3.call(
+    &[Value::Int(1), Value::Int(2), Value::Int(3)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(outcome.result.unwrap(), Value::Int(6));
+# }
+# #[cfg(not(feature = "macros"))]
+# fn main() {}
+```
+
+## Modules and includes (`modules`, `include`, `fs-loader` features)
+
+With `modules` enabled, `declare_module` compiles a multi-function source of
+`(def name (fn ...))` declarations that may call one another (including mutual
+recursion). Only functions whose parameter and return types are boundary types
+are exposed on `Module`; non-boundary functions remain private module helpers.
+
+With `include` enabled, `(include "name")` loads shared macro or function
+definitions through a host callback registered with `Dialect::with_loader` (or a
+root-confined file loader via `Dialect::with_fs_loader` and `read_confined_file`
+when `fs-loader` is enabled):
+
+```rust
+# #[cfg(all(feature = "modules", feature = "include"))]
+# fn main() {
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new().with_loader(|name| match name {
+    "math.klisp" => Ok("(def double (fn [x] (* x 2)))".to_string()),
+    other => Err(format!("unknown include: {other}")),
+});
+
+let module = declare_module(
+    &dialect,
+    "app",
+    r#"(include "math.klisp")
+       (def helper_list (fn [x] (cons x '())))
+       (def even_n (fn [^int n] (if (<= n 0) true (odd_n (- n 1)))))
+       (def odd_n  (fn [^int n] (if (<= n 0) false (even_n (- n 1)))))
+       (def quadruple (fn [x] (double (double x))))"#,
+)
+.expect("valid module");
+
+assert!(module.get("helper_list").is_none());
+let quad = module.get("quadruple").expect("public function");
+let out = quad.call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(12));
+# }
+# #[cfg(not(all(feature = "modules", feature = "include")))]
+# fn main() {}
+```
+
+## Language reference and Clojure departures
+
+klisp uses Clojure's EDN reader syntax (`()`, `[]`, `{}`, `#{}`, `:keywords`,
+`^type` hints, `'()` quoted lists) over statically inferred Hindley-Milner types:
+
+- **Boundary types**: `int` (`i64`), `float` (`f64`, finite only), `bool`, and
+  `text`. Return types may also be optional (`T?`, where `nil` is `None` and
+  `(some x)` / non-`nil` boundary returns wrap in `Some`) or IO actions
+  (`(io T)` / `(io T?)` with the `io` feature).
+- **Internal types**: `char`, homogeneous lists `'(...)`, maps `{k v}` (keys:
+  `int`, `bool`, `char`, `text`), sets `#{k ...}`, and first-class functions.
+- **Core forms**: `(fn [params] body)` (with optional `^int`, `^float`, `^text`,
+  `^bool` parameter/return hints or `^(io _)` return hint), `(let [x e ...] body)`,
+  `(if test then else)`, `(cond test expr ... :else expr)`,
+  `(match val pat expr ...)` (patterns: `_`, `name`, literals, `nil`, `(some p)`,
+  `'()`, `(cons h t)`), `(and e ...)`, `(or e ...)`, plus feature-gated
+  `(defsyntax name ([pat ...] tmpl) ...)`, `(def name (fn ...))`, and
+  `(include "name")`.
+- **Built-ins**:
+  - Arithmetic and comparison: `+`, `-`, `*`, `/`, `%`, `=`, `!=`, `<`, `>`,
+    `<=`, `>=`, `not`, `to_float` (no implicit int/float promotion; overflow and
+    division by zero return a `CallError::Body`).
+  - Lists, options, maps, sets, text: `car`, `cdr`, `cons`, `map`, `filter`,
+    `fold`, `reverse`, `some`, `is_nil`, `get_or`, `contains`, `chars`, `str`.
+  - IO combinators (`io` feature): `io/done`, `io/then`, `io/map`, `io/all`,
+    `io/both`, `io/fail`, `io/catch`.
+- **Intentional departures from Clojure**:
+  - Static type inference with no heterogeneous collections or dynamic `Any` type.
+  - `nil` is only valid for optional types (`(option T)`), tested with `is_nil`
+    and matched with `nil` / `(some x)` rather than truthiness (`if` and `cond`
+    require `bool` tests).
+  - Vectors `[...]` are used only for parameter lists, `let` bindings, and
+    `defsyntax` patterns; list literals are written `' (1 2 3)`.
+  - Strict, pure evaluation with no `defmacro`, lazy sequences, mutable atoms,
+    or ambient host IO.
+
+## REPL example
+
+Try declarations and modules interactively with the bundled example:
+
+```sh
+cargo run --example repl --features io,macros,modules,fs-loader
+```
+
+In the REPL, `:help` lists all commands (`:def`, `:name`, `:cmd`, `:reply`,
+`:batch`, `:journal`, `:artifact`, `:expanded`, `:source`, `:use`, `:list`,
+`:fuel`, `:quit`).
+
+To run an end-to-end host application example (combining `Dialect`, `include`,
+`defsyntax`, `declare_module`, fuel/memory budgets, `step_batch`, and durable
+workflow resumption from serialized `CompiledFn` bytecode, `Journal`, and
+`IoCache` snapshots):
+
+```sh
+cargo run --example host_app --all-features
+```
+
+## Features
+
+Optional language capabilities are selected through Cargo features:
+
+- `io`: `(io T)` values, `^(io _)` return hints, host command registration via
+  `Dialect::command`, combinators (`io/done`, `io/then`, `io/map`, `io/all`,
+  `io/both`, `io/fail`, `io/catch`), resumable `step` / `step_cached` /
+  `step_batch`, serializable `IoCache` continuation snapshots, `ChainLimits`,
+  and versioned text `Journal` (including `Journal::push_error`).
+- `macros`: hygienic pattern macros (`defsyntax`, `?x`, `...`), host preludes
+  via `Dialect::prelude`, opt-in `STANDARD_PRELUDE` (`pred`, `action`, `io/do`)
+  via `Dialect::with_standard_prelude`, configurable `ExpansionLimits`, and
+  macro-free source via `CompiledFn::expanded()`.
+- `include`: `(include "name")` via `Dialect::with_loader` with cycle detection
+  and cumulative `SourceLimits`.
+- `fs-loader` (implies `include`): root-confined file loading via
+  `Dialect::with_fs_loader` and `read_confined_file`.
+- `modules`: multi-function modules with `(def name (fn ...))` and mutual
+  recursion via `declare_module` and `Module`.
+
+With no features enabled, a source declares a single pure `fn` compiled to
+stack bytecode and serializable with `CompiledFn::to_artifact_text` /
+`CompiledFn::from_artifact_text`.
+
+## License
+
+Licensed under the MIT License (see `LICENSE`). Contains code derived from
+BLisp 0.4.7 (see `LICENSE-BLISP` and `NOTICE`).

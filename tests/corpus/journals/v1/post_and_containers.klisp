@@ -1,0 +1,3 @@
+{:version 1
+ :entries [{:command "post" :args ["https://example.test" "hello"] :result 200}
+           {:command "batch" :args [[1 2]] :result {"ok" 7}}]}

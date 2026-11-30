@@ -1,0 +1,322 @@
+use crate::builtins::Builtin;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+/// Scalar value suitable for use as a map key or set member (`int`, `bool`, `char`, `text`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    Int(i64),
+    Bool(bool),
+    Char(char),
+    Text(Arc<str>),
+}
+
+/// An immutable, slice-backed list value supporting `O(1)` [`ListVal::tail`].
+#[derive(Clone, Debug)]
+pub struct ListVal {
+    buf: Arc<Vec<Value>>,
+    off: usize,
+}
+
+impl ListVal {
+    pub fn new(items: Vec<Value>) -> Self {
+        ListVal {
+            buf: Arc::new(items),
+            off: 0,
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Value] {
+        &self.buf[self.off..]
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len() - self.off
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn head(&self) -> Option<&Value> {
+        self.as_slice().first()
+    }
+
+    pub fn tail(&self) -> ListVal {
+        ListVal {
+            buf: self.buf.clone(),
+            off: (self.off + 1).min(self.buf.len()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Func(pub(crate) Callable);
+
+#[derive(Clone)]
+pub(crate) enum Callable {
+    Closure {
+        chunk_id: u32,
+        captures: Arc<Vec<Value>>,
+    },
+    Builtin(Builtin),
+    #[cfg(feature = "io")]
+    Command(Arc<str>),
+}
+
+impl fmt::Debug for Func {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Callable::Closure { .. } => f.write_str("#<fn>"),
+            Callable::Builtin(b) => write!(f, "#<builtin {}>", b.name()),
+            #[cfg(feature = "io")]
+            Callable::Command(name) => write!(f, "#<command {name}>"),
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+#[derive(Clone)]
+pub struct Io(pub(crate) Arc<IoVal>);
+
+#[cfg(feature = "io")]
+impl fmt::Debug for Io {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("#<io>")
+    }
+}
+
+#[cfg(feature = "io")]
+#[derive(Clone, Debug)]
+pub(crate) enum IoVal {
+    Done(Value),
+    Fail(Arc<str>),
+    Command { name: Arc<str>, args: Vec<Value> },
+    Then(Arc<IoVal>, Func),
+    Map(Arc<IoVal>, Func),
+    Catch(Arc<IoVal>, Func),
+    All(Vec<Arc<IoVal>>),
+}
+
+/// A runtime value passed into, computed by, or returned from a klisp function.
+#[derive(Clone, Debug)]
+pub enum Value {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(Arc<str>),
+    Char(char),
+    List(ListVal),
+    Map(Arc<BTreeMap<Key, Value>>),
+    Set(Arc<BTreeSet<Key>>),
+    Option(Option<Arc<Value>>),
+    Func(Func),
+    #[cfg(feature = "io")]
+    Io(Io),
+}
+
+impl Value {
+    pub fn text(s: &str) -> Value {
+        Value::Text(Arc::from(s))
+    }
+
+    pub fn list(items: Vec<Value>) -> Value {
+        Value::List(ListVal::new(items))
+    }
+
+    pub fn some(v: Value) -> Value {
+        Value::Option(Some(Arc::new(v)))
+    }
+
+    pub fn nil() -> Value {
+        Value::Option(None)
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Int(_) => "int",
+            Value::Float(_) => "float",
+            Value::Bool(_) => "bool",
+            Value::Text(_) => "text",
+            Value::Char(_) => "char",
+            Value::List(_) => "list",
+            Value::Map(_) => "map",
+            Value::Set(_) => "set",
+            Value::Option(_) => "option",
+            Value::Func(_) => "function",
+            #[cfg(feature = "io")]
+            Value::Io(_) => "io",
+        }
+    }
+
+    pub fn key(&self) -> Option<Key> {
+        match self {
+            Value::Int(n) => Some(Key::Int(*n)),
+            Value::Bool(b) => Some(Key::Bool(*b)),
+            Value::Char(c) => Some(Key::Char(*c)),
+            Value::Text(s) => Some(Key::Text(s.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn compare(&self, other: &Value) -> Option<Ordering> {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
+            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+            (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
+            (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            _ => None,
+        }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        let word = std::mem::size_of::<Value>();
+        match self {
+            Value::Text(s) => s.len(),
+            Value::List(l) => l.as_slice().iter().map(|v| word + v.heap_bytes()).sum(),
+            Value::Map(m) => m.values().map(|v| word * 2 + v.heap_bytes()).sum(),
+            Value::Set(s) => s.len() * word,
+            Value::Option(Some(v)) => word + v.heap_bytes(),
+            #[cfg(feature = "io")]
+            Value::Io(io) => io_heap_bytes(&io.0, word),
+            _ => 0,
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+fn io_heap_bytes(io: &IoVal, word: usize) -> usize {
+    match io {
+        IoVal::Done(v) => word + v.heap_bytes(),
+        IoVal::Fail(s) => word + s.len(),
+        IoVal::Command { name, args } => {
+            word + name.len() + args.iter().map(|v| word + v.heap_bytes()).sum::<usize>()
+        }
+        IoVal::Then(inner, _) | IoVal::Map(inner, _) | IoVal::Catch(inner, _) => {
+            word * 2 + io_heap_bytes(inner, word)
+        }
+        IoVal::All(items) => {
+            word + items
+                .iter()
+                .map(|item| word + io_heap_bytes(item, word))
+                .sum::<usize>()
+        }
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Char(a), Value::Char(b)) => a == b,
+            (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::List(a), Value::List(b)) => a.as_slice() == b.as_slice(),
+            (Value::Map(a), Value::Map(b)) => a == b,
+            (Value::Set(a), Value::Set(b)) => a == b,
+            (Value::Option(a), Value::Option(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl From<i64> for Value {
+    fn from(n: i64) -> Value {
+        Value::Int(n)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(n: f64) -> Value {
+        Value::Float(n)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Value {
+        Value::Bool(b)
+    }
+}
+
+impl From<&str> for Value {
+    fn from(s: &str) -> Value {
+        Value::text(s)
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Key::Int(n) => write!(f, "{n}"),
+            Key::Bool(b) => write!(f, "{b}"),
+            Key::Char(c) => write_char(f, *c),
+            Key::Text(s) => write!(f, "{s:?}"),
+        }
+    }
+}
+
+fn write_char(f: &mut fmt::Formatter<'_>, c: char) -> fmt::Result {
+    match c {
+        ' ' => f.write_str("\\space"),
+        '\n' => f.write_str("\\newline"),
+        '\t' => f.write_str("\\tab"),
+        c => write!(f, "\\{c}"),
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Int(n) => write!(f, "{n}"),
+            Value::Float(x) => {
+                if x.fract() == 0.0 && x.abs() < 1e15 {
+                    write!(f, "{x:.1}")
+                } else {
+                    write!(f, "{x}")
+                }
+            }
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Text(s) => write!(f, "{s:?}"),
+            Value::Char(c) => write_char(f, *c),
+            Value::List(l) => {
+                f.write_str("'(")?;
+                for (i, v) in l.as_slice().iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                f.write_str(")")
+            }
+            Value::Map(m) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k} {v}")?;
+                }
+                f.write_str("}")
+            }
+            Value::Set(s) => {
+                f.write_str("#{")?;
+                for (i, k) in s.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, "{k}")?;
+                }
+                f.write_str("}")
+            }
+            Value::Option(None) => f.write_str("nil"),
+            Value::Option(Some(v)) => write!(f, "(some {v})"),
+            Value::Func(func) => write!(f, "{func:?}"),
+            #[cfg(feature = "io")]
+            Value::Io(_) => f.write_str("#<io>"),
+        }
+    }
+}

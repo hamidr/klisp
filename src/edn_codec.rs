@@ -1,0 +1,120 @@
+#[cfg(feature = "io")]
+use crate::value::Key;
+use clojure_reader::parse::{Node, NodeKind};
+
+pub(crate) fn write_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub(crate) fn write_float(out: &mut String, x: f64) {
+    let s = format!("{x}");
+    out.push_str(&s);
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        out.push_str(".0");
+    }
+}
+
+pub(crate) fn write_char(out: &mut String, c: char) {
+    match c {
+        ' ' => out.push_str("\\space"),
+        '\n' => out.push_str("\\newline"),
+        '\t' => out.push_str("\\tab"),
+        c => {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn write_key(out: &mut String, key: &Key) {
+    match key {
+        Key::Int(n) => out.push_str(&n.to_string()),
+        Key::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Key::Char(c) => write_char(out, *c),
+        Key::Text(s) => write_str(out, s),
+    }
+}
+
+pub(crate) fn is_blank(text: &str) -> bool {
+    text.lines().all(|l| {
+        l.split(';')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| c.is_whitespace() || c == ',')
+            .is_empty()
+    })
+}
+
+pub(crate) fn key_matches(node: &Node, expected: &str) -> bool {
+    matches!(node.kind, clojure_reader::parse::NodeKind::Key(k) if k == expected || k.strip_prefix(':') == Some(expected))
+}
+
+pub(crate) fn find_field<'a, 'e>(
+    pairs: &'a [(Node<'e>, Node<'e>)],
+    name: &str,
+) -> Option<&'a Node<'e>> {
+    pairs
+        .iter()
+        .find(|(k, _)| key_matches(k, name))
+        .map(|(_, v)| v)
+}
+
+pub(crate) fn unescape_str(s: &str) -> Result<String, &'static str> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            _ => return Err("invalid string escape"),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn check_text_limits(
+    text: &str,
+    max_bytes: usize,
+    max_nesting: usize,
+) -> Result<(), bool> {
+    if text.len() > max_bytes {
+        return Err(false);
+    }
+    let mut depth = 0usize;
+    for b in text.bytes() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > max_nesting {
+                    return Err(true);
+                }
+            }
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_eof_blank(node: &Node<'_>, source: &str) -> bool {
+    matches!(node.kind, NodeKind::Nil) && is_blank(&source[node.span.0.ptr..node.span.1.ptr])
+}

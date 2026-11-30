@@ -1,0 +1,419 @@
+use crate::ast::Pos;
+use crate::eval::{body_error, Machine, Stop};
+use crate::value::Value;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Builtin {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Gt,
+    Le,
+    Ge,
+    Eq,
+    Ne,
+    Not,
+    Chars,
+    Str,
+    Map,
+    Fold,
+    Filter,
+    Reverse,
+    Car,
+    Cdr,
+    Cons,
+    Some,
+    IsNil,
+    ToFloat,
+    GetOr,
+    Contains,
+    #[cfg(feature = "io")]
+    IoDone,
+    #[cfg(feature = "io")]
+    IoThen,
+    #[cfg(feature = "io")]
+    IoMap,
+    #[cfg(feature = "io")]
+    IoAll,
+    #[cfg(feature = "io")]
+    IoFail,
+    #[cfg(feature = "io")]
+    IoCatch,
+    #[cfg(feature = "io")]
+    IoBoth,
+}
+
+const TABLE: &[(&str, Builtin)] = &[
+    ("car", Builtin::Car),
+    ("cdr", Builtin::Cdr),
+    ("cons", Builtin::Cons),
+    ("some", Builtin::Some),
+    ("is_nil", Builtin::IsNil),
+    ("to_float", Builtin::ToFloat),
+    ("get_or", Builtin::GetOr),
+    ("contains", Builtin::Contains),
+    #[cfg(feature = "io")]
+    ("io/done", Builtin::IoDone),
+    #[cfg(feature = "io")]
+    ("io/then", Builtin::IoThen),
+    #[cfg(feature = "io")]
+    ("io/map", Builtin::IoMap),
+    #[cfg(feature = "io")]
+    ("io/all", Builtin::IoAll),
+    #[cfg(feature = "io")]
+    ("io/fail", Builtin::IoFail),
+    #[cfg(feature = "io")]
+    ("io/catch", Builtin::IoCatch),
+    #[cfg(feature = "io")]
+    ("io/both", Builtin::IoBoth),
+    ("+", Builtin::Add),
+    ("-", Builtin::Sub),
+    ("*", Builtin::Mul),
+    ("/", Builtin::Div),
+    ("%", Builtin::Rem),
+    ("<", Builtin::Lt),
+    (">", Builtin::Gt),
+    ("<=", Builtin::Le),
+    (">=", Builtin::Ge),
+    ("=", Builtin::Eq),
+    ("!=", Builtin::Ne),
+    ("not", Builtin::Not),
+    ("chars", Builtin::Chars),
+    ("str", Builtin::Str),
+    ("map", Builtin::Map),
+    ("fold", Builtin::Fold),
+    ("filter", Builtin::Filter),
+    ("reverse", Builtin::Reverse),
+];
+
+impl Builtin {
+    pub(crate) fn from_name(name: &str) -> Option<Builtin> {
+        TABLE.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        TABLE
+            .iter()
+            .find(|(_, b)| *b == self)
+            .map_or("?", |(n, _)| n)
+    }
+}
+
+fn checked(r: Option<i64>, pos: Pos) -> Result<Value, Stop> {
+    match r {
+        Some(n) => Ok(Value::Int(n)),
+        None => body_error("int overflow", pos),
+    }
+}
+
+fn finite(x: f64, pos: Pos) -> Result<Value, Stop> {
+    if x.is_finite() {
+        Ok(Value::Float(x))
+    } else {
+        body_error("float result is not finite", pos)
+    }
+}
+
+fn arithmetic(b: Builtin, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+    match args {
+        [Value::Int(x), Value::Int(y)] => match b {
+            Builtin::Add => checked(x.checked_add(*y), pos),
+            Builtin::Sub => checked(x.checked_sub(*y), pos),
+            Builtin::Mul => checked(x.checked_mul(*y), pos),
+            Builtin::Div if *y == 0 => body_error("division by zero", pos),
+            Builtin::Div => checked(x.checked_div(*y), pos),
+            Builtin::Rem if *y == 0 => body_error("division by zero", pos),
+            _ => checked(x.checked_rem(*y), pos),
+        },
+        [Value::Float(x), Value::Float(y)] => match b {
+            Builtin::Add => finite(x + y, pos),
+            Builtin::Sub => finite(x - y, pos),
+            Builtin::Mul => finite(x * y, pos),
+            Builtin::Div if *y == 0.0 => body_error("division by zero", pos),
+            Builtin::Div => finite(x / y, pos),
+            _ => body_error("% takes ints", pos),
+        },
+        _ => body_error("arguments are not two ints or two floats", pos),
+    }
+}
+
+fn lifted(v: &Value) -> Option<Option<&Value>> {
+    match v {
+        Value::Option(None) => Some(None),
+        Value::Option(Some(x)) => Some(Some(x)),
+        _ => None,
+    }
+}
+
+fn equal(a: &Value, b: &Value) -> bool {
+    match (lifted(a), lifted(b)) {
+        (None, None) => a == b,
+        (la, lb) => {
+            let (ua, ub) = (la.unwrap_or(Some(a)), lb.unwrap_or(Some(b)));
+            ua == ub
+        }
+    }
+}
+
+impl Machine<'_, '_> {
+    pub(crate) fn builtin(
+        &mut self,
+        b: Builtin,
+        args: Vec<Value>,
+        pos: Pos,
+    ) -> Result<Value, Stop> {
+        match b {
+            Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div | Builtin::Rem => {
+                arithmetic(b, &args, pos)
+            }
+            Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge => {
+                let ord = args[0].compare(&args[1]);
+                let Some(ord) = ord else {
+                    return body_error("values are not comparable", pos);
+                };
+                Ok(Value::Bool(match b {
+                    Builtin::Lt => ord.is_lt(),
+                    Builtin::Gt => ord.is_gt(),
+                    Builtin::Le => ord.is_le(),
+                    _ => ord.is_ge(),
+                }))
+            }
+            Builtin::Eq => Ok(Value::Bool(equal(&args[0], &args[1]))),
+            Builtin::Ne => Ok(Value::Bool(!equal(&args[0], &args[1]))),
+            Builtin::Not => match args.as_slice() {
+                [Value::Bool(x)] => Ok(Value::Bool(!x)),
+                _ => body_error("argument is not a bool", pos),
+            },
+            Builtin::Chars => match args.as_slice() {
+                [Value::Text(s)] => {
+                    let count = s.chars().count();
+                    self.spend(count as u64)?;
+                    self.alloc_values(count)?;
+                    Ok(Value::list(s.chars().map(Value::Char).collect()))
+                }
+                _ => body_error("argument is not text", pos),
+            },
+            Builtin::Str => self.str_of(&args, pos),
+            Builtin::Map => {
+                let [f, Value::List(l)] = args.as_slice() else {
+                    return body_error("arguments are not a function and a list", pos);
+                };
+                self.alloc_values(l.len())?;
+                let mut out = Vec::with_capacity(l.len());
+                for v in l.as_slice() {
+                    self.spend(1)?;
+                    out.push(self.apply(f, vec![v.clone()], pos)?);
+                }
+                Ok(Value::list(out))
+            }
+            Builtin::Filter => {
+                let [f, Value::List(l)] = args.as_slice() else {
+                    return body_error("arguments are not a function and a list", pos);
+                };
+                let mut out = Vec::new();
+                for v in l.as_slice() {
+                    self.spend(1)?;
+                    match self.apply(f, vec![v.clone()], pos)? {
+                        Value::Bool(true) => {
+                            self.alloc_values(1)?;
+                            out.push(v.clone());
+                        }
+                        Value::Bool(false) => {}
+                        _ => return body_error("filter function did not return a bool", pos),
+                    }
+                }
+                Ok(Value::list(out))
+            }
+            Builtin::Fold => {
+                let [f, init, Value::List(l)] = args.as_slice() else {
+                    return body_error("arguments are not a function, a seed and a list", pos);
+                };
+                let mut acc = init.clone();
+                for v in l.as_slice() {
+                    self.spend(1)?;
+                    acc = self.apply(f, vec![v.clone(), acc], pos)?;
+                }
+                Ok(acc)
+            }
+            Builtin::Reverse => match args.as_slice() {
+                [Value::List(l)] => {
+                    self.spend(l.len() as u64)?;
+                    self.alloc_values(l.len())?;
+                    Ok(Value::list(l.as_slice().iter().rev().cloned().collect()))
+                }
+                _ => body_error("argument is not a list", pos),
+            },
+            Builtin::Car => match args.as_slice() {
+                [Value::List(l)] => match l.head() {
+                    Some(v) => {
+                        self.alloc_values(1)?;
+                        Ok(Value::some(v.clone()))
+                    }
+                    None => Ok(Value::nil()),
+                },
+                _ => body_error("argument is not a list", pos),
+            },
+            Builtin::Cdr => match args.as_slice() {
+                [Value::List(l)] => Ok(Value::List(l.tail())),
+                _ => body_error("argument is not a list", pos),
+            },
+            Builtin::Cons => match args.as_slice() {
+                [head, Value::List(l)] => {
+                    self.spend(l.len() as u64 + 1)?;
+                    self.alloc_values(l.len() + 1)?;
+                    let mut out = Vec::with_capacity(l.len() + 1);
+                    out.push(head.clone());
+                    out.extend_from_slice(l.as_slice());
+                    Ok(Value::list(out))
+                }
+                _ => body_error("arguments are not an element and a list", pos),
+            },
+            Builtin::Some => {
+                self.alloc_values(1)?;
+                Ok(Value::some(args[0].clone()))
+            }
+            Builtin::IsNil => Ok(Value::Bool(matches!(args[0], Value::Option(None)))),
+            Builtin::ToFloat => match args.as_slice() {
+                [Value::Int(n)] => Ok(Value::Float(*n as f64)),
+                _ => body_error("argument is not an int", pos),
+            },
+            Builtin::GetOr => match args.as_slice() {
+                [Value::Map(m), key, default] => {
+                    let Some(key) = key.key() else {
+                        return body_error("map key is not a scalar", pos);
+                    };
+                    Ok(m.get(&key).cloned().unwrap_or_else(|| default.clone()))
+                }
+                _ => body_error("arguments are not a map, a key and a default", pos),
+            },
+            Builtin::Contains => match args.as_slice() {
+                [Value::Set(s), member] => {
+                    let Some(key) = member.key() else {
+                        return body_error("set member is not a scalar", pos);
+                    };
+                    Ok(Value::Bool(s.contains(&key)))
+                }
+                _ => body_error("arguments are not a set and a member", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoDone => {
+                self.alloc_values(1)?;
+                Ok(Value::Io(crate::value::Io(Arc::new(
+                    crate::value::IoVal::Done(args[0].clone()),
+                ))))
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoThen => match args.as_slice() {
+                [Value::Io(m), Value::Func(k)] => {
+                    self.alloc_values(2)?;
+                    Ok(Value::Io(crate::value::Io(Arc::new(
+                        crate::value::IoVal::Then(m.0.clone(), k.clone()),
+                    ))))
+                }
+                _ => body_error("arguments are not an io value and a function", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoMap => match args.as_slice() {
+                [Value::Func(f), Value::Io(m)] => {
+                    self.alloc_values(2)?;
+                    Ok(Value::Io(crate::value::Io(Arc::new(
+                        crate::value::IoVal::Map(m.0.clone(), f.clone()),
+                    ))))
+                }
+                _ => body_error("arguments are not a function and an io value", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoAll => match args.as_slice() {
+                [Value::List(l)] => {
+                    self.alloc_values(l.len())?;
+                    let mut items = Vec::with_capacity(l.len());
+                    for v in l.as_slice() {
+                        let Value::Io(io) = v else {
+                            return body_error("list element is not an io value", pos);
+                        };
+                        items.push(io.0.clone());
+                    }
+                    Ok(Value::Io(crate::value::Io(Arc::new(
+                        crate::value::IoVal::All(items),
+                    ))))
+                }
+                _ => body_error("argument is not a list of io values", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoFail => match args.as_slice() {
+                [Value::Text(msg)] => {
+                    self.alloc_values(1)?;
+                    Ok(Value::Io(crate::value::Io(Arc::new(
+                        crate::value::IoVal::Fail(msg.clone()),
+                    ))))
+                }
+                _ => body_error("argument is not text", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoCatch => match args.as_slice() {
+                [Value::Io(m), Value::Func(h)] => {
+                    self.alloc_values(2)?;
+                    Ok(Value::Io(crate::value::Io(Arc::new(
+                        crate::value::IoVal::Catch(m.0.clone(), h.clone()),
+                    ))))
+                }
+                _ => body_error("arguments are not an io value and a handler function", pos),
+            },
+            #[cfg(feature = "io")]
+            Builtin::IoBoth => match args.as_slice() {
+                [Value::Io(a), Value::Io(b)] => {
+                    self.alloc_values(2)?;
+                    Ok(Value::Io(crate::value::Io(Arc::new(
+                        crate::value::IoVal::All(vec![a.0.clone(), b.0.clone()]),
+                    ))))
+                }
+                _ => body_error("arguments are not two io values", pos),
+            },
+        }
+    }
+
+    fn str_of(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let mut out = String::new();
+        match args {
+            [Value::List(l)] => {
+                let mut bytes = 0usize;
+                for v in l.as_slice() {
+                    let Value::Char(c) = v else {
+                        return body_error("list holds a non-char", pos);
+                    };
+                    bytes += c.len_utf8();
+                }
+                self.spend(l.len() as u64)?;
+                self.alloc(bytes)?;
+                out.reserve(bytes);
+                for v in l.as_slice() {
+                    if let Value::Char(c) = v {
+                        out.push(*c);
+                    }
+                }
+            }
+            _ => {
+                let mut bytes = 0usize;
+                for v in args {
+                    let Value::Text(s) = v else {
+                        return body_error("argument is not text", pos);
+                    };
+                    bytes += s.len();
+                }
+                self.spend(bytes as u64)?;
+                self.alloc(bytes)?;
+                out.reserve(bytes);
+                for v in args {
+                    if let Value::Text(s) = v {
+                        out.push_str(s);
+                    }
+                }
+            }
+        }
+        Ok(Value::Text(Arc::from(out)))
+    }
+}

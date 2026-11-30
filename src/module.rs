@@ -1,0 +1,470 @@
+#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+use crate::diag::Diagnostic;
+#[cfg(feature = "modules")]
+use crate::eval::Program;
+#[cfg(feature = "modules")]
+use crate::lower;
+#[cfg(feature = "modules")]
+use crate::signature;
+#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+use crate::syntax::{self, Syntax};
+#[cfg(feature = "modules")]
+use crate::typer;
+#[cfg(feature = "modules")]
+use crate::CompiledFn;
+#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+use crate::Dialect;
+#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+use std::collections::BTreeMap;
+#[cfg(all(feature = "include", any(feature = "modules", feature = "macros")))]
+use std::collections::BTreeSet;
+#[cfg(feature = "fs-loader")]
+use std::path::{Component, Path};
+#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+use std::sync::Arc;
+
+/// Reads a UTF-8 file at `name` confined under `root`, refusing `..`, absolute
+/// paths, symlink escapes outside `root`, or files larger than `max_bytes`.
+#[cfg(feature = "fs-loader")]
+pub fn read_confined_file(
+    root: impl AsRef<Path>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let root = root.as_ref();
+    let rel = Path::new(name);
+    if rel.is_absolute() {
+        return Err(format!("include path `{name}` escapes root directory"));
+    }
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return Err(format!("include path `{name}` escapes root directory")),
+        }
+    }
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve include root: {e}"))?;
+    let candidate = canon_root.join(rel);
+    let canon_file = candidate
+        .canonicalize()
+        .map_err(|e| format!("cannot read `{name}`: {e}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err(format!("include path `{name}` escapes root directory"));
+    }
+    let meta = std::fs::metadata(&canon_file)
+        .map_err(|e| format!("cannot read metadata for `{name}`: {e}"))?;
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "file `{name}` ({} bytes) exceeds maximum size of {max_bytes} bytes",
+            meta.len()
+        ));
+    }
+    std::fs::read_to_string(&canon_file).map_err(|e| format!("cannot read `{name}`: {e}"))
+}
+
+#[cfg(feature = "fs-loader")]
+pub(crate) fn load_confined_file(root: &Path, name: &str) -> Result<String, String> {
+    read_confined_file(root, name, crate::syntax::DEFAULT_MAX_SOURCE_BYTES)
+}
+
+#[cfg(all(feature = "include", feature = "macros"))]
+pub(crate) fn parse_declaration_with_includes(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+) -> Result<(Vec<Syntax>, Syntax), Diagnostic> {
+    let mut included = BTreeSet::new();
+    let mut active_stack = vec![name.to_string()];
+    let mut total_bytes = 0usize;
+    let mut macro_defs: Vec<(String, Syntax)> = Vec::new();
+    let mut body_forms: Vec<Syntax> = Vec::new();
+    collect_single_decl(
+        dialect,
+        name,
+        source,
+        true,
+        &mut included,
+        &mut active_stack,
+        &mut total_bytes,
+        &mut macro_defs,
+        &mut body_forms,
+    )?;
+    if body_forms.is_empty() {
+        if macro_defs.is_empty() {
+            return Err(Diagnostic::unplaced("the declaration is empty"));
+        }
+        return Err(Diagnostic::unplaced(
+            "the declaration has no function form after defsyntax",
+        ));
+    }
+    if body_forms.len() > 1 {
+        return Err(Diagnostic::new(
+            "a declaration is exactly one form; this starts a second one",
+            body_forms[1].pos,
+        ));
+    }
+    let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
+    let mut out_macros = Vec::with_capacity(macro_defs.len());
+    for (src_name, mform) in macro_defs {
+        if let syntax::SyntaxKind::List(items) = &mform.kind {
+            if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
+                if let Some(prev_src) = defined_owners.insert(Arc::clone(mname), src_name.clone()) {
+                    return Err(Diagnostic::new(
+                        format!("`{mname}` is defined in both `{prev_src}` and `{src_name}`"),
+                        mform.pos,
+                    ));
+                }
+            }
+        }
+        out_macros.push(mform);
+    }
+    Ok((out_macros, body_forms.remove(0)))
+}
+
+#[cfg(all(feature = "include", feature = "macros"))]
+#[allow(clippy::too_many_arguments)]
+fn collect_single_decl(
+    dialect: &Dialect,
+    source_name: &str,
+    source: &str,
+    is_root: bool,
+    included: &mut BTreeSet<String>,
+    active_stack: &mut Vec<String>,
+    total_bytes: &mut usize,
+    macro_defs: &mut Vec<(String, Syntax)>,
+    body_forms: &mut Vec<Syntax>,
+) -> Result<(), Diagnostic> {
+    *total_bytes = total_bytes.saturating_add(source.len());
+    if *total_bytes > dialect.source_limits.max_bytes {
+        return Err(Diagnostic::unplaced(format!(
+            "declaration is larger than {} bytes",
+            dialect.source_limits.max_bytes
+        )));
+    }
+    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)?;
+    for form in forms {
+        if let Some(inc_res) = form.include_target() {
+            if !body_forms.is_empty() {
+                return Err(Diagnostic::new(
+                    "a declaration is exactly one form; this starts a second one",
+                    form.pos,
+                ));
+            }
+            let target = inc_res?;
+            let Some(loader) = &dialect.loader else {
+                return Err(Diagnostic::new(
+                    format!("cannot include `{target}`: no include loader configured on Dialect"),
+                    form.pos,
+                ));
+            };
+            if active_stack.iter().any(|s| s == target.as_ref()) {
+                return Err(Diagnostic::new(
+                    format!("include cycle detected involving `{target}`"),
+                    form.pos,
+                ));
+            }
+            if included.insert(target.to_string()) {
+                let loaded = loader(&target).map_err(|e| {
+                    Diagnostic::new(format!("failed to include `{target}`: {e}"), form.pos)
+                })?;
+                active_stack.push(target.to_string());
+                collect_single_decl(
+                    dialect,
+                    &target,
+                    &loaded,
+                    false,
+                    included,
+                    active_stack,
+                    total_bytes,
+                    macro_defs,
+                    body_forms,
+                )?;
+                active_stack.pop();
+            }
+            continue;
+        }
+        if form.is_defsyntax() {
+            if !body_forms.is_empty() {
+                return Err(Diagnostic::new(
+                    "a declaration is exactly one form; this starts a second one",
+                    form.pos,
+                ));
+            }
+            macro_defs.push((source_name.to_string(), form));
+        } else if is_root {
+            body_forms.push(form);
+        } else {
+            return Err(Diagnostic::new(
+                "included source without `modules` feature may only contain `include` and `defsyntax`",
+                form.pos,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A compiled module of named functions declared with [`declare_module`].
+///
+/// Only functions whose parameter and return types are boundary types are
+/// exposed to the host through [`Module::get`] and [`Module::functions`];
+/// non-boundary functions remain module-private helpers.
+#[cfg(feature = "modules")]
+#[derive(Debug)]
+pub struct Module {
+    name: String,
+    public_fns: BTreeMap<String, CompiledFn>,
+}
+
+#[cfg(feature = "modules")]
+impl Module {
+    /// Returns the module's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Looks up a public boundary-typed function by name.
+    pub fn get(&self, name: &str) -> Option<&CompiledFn> {
+        self.public_fns.get(name)
+    }
+
+    /// Returns all public boundary-typed functions in the module.
+    pub fn functions(&self) -> &BTreeMap<String, CompiledFn> {
+        &self.public_fns
+    }
+
+    /// Consumes the module and returns its public boundary-typed functions.
+    pub fn into_functions(self) -> BTreeMap<String, CompiledFn> {
+        self.public_fns
+    }
+}
+
+#[cfg(feature = "modules")]
+struct RawDef {
+    name: Arc<str>,
+    source_name: String,
+    body: Syntax,
+}
+
+#[cfg(feature = "modules")]
+struct CollectState {
+    #[cfg(feature = "include")]
+    included: BTreeSet<String>,
+    #[cfg(feature = "include")]
+    active_stack: Vec<String>,
+    total_bytes: usize,
+    macro_defs: Vec<(String, Syntax)>,
+    fn_defs: Vec<RawDef>,
+}
+
+/// Declares and type-checks a multi-function module source against `dialect`.
+#[cfg(feature = "modules")]
+pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Module, Diagnostic> {
+    let mut state = CollectState {
+        #[cfg(feature = "include")]
+        included: BTreeSet::new(),
+        #[cfg(feature = "include")]
+        active_stack: vec![name.to_string()],
+        total_bytes: 0,
+        macro_defs: Vec::new(),
+        fn_defs: Vec::new(),
+    };
+    collect_source(dialect, name, source, &mut state)?;
+    compile_collected(dialect, name, state)
+}
+
+#[cfg(feature = "modules")]
+fn collect_source(
+    dialect: &Dialect,
+    source_name: &str,
+    source: &str,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    state.total_bytes = state.total_bytes.saturating_add(source.len());
+    if state.total_bytes > dialect.source_limits.max_bytes {
+        return Err(Diagnostic::unplaced(format!(
+            "total module source exceeds {} bytes",
+            dialect.source_limits.max_bytes
+        )));
+    }
+    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)?;
+    for form in forms {
+        if let Some(inc_res) = form.include_target() {
+            let target = inc_res?;
+            handle_include(dialect, &target, form.pos, state)?;
+            continue;
+        }
+        if form.is_defsyntax() {
+            #[cfg(feature = "macros")]
+            {
+                state.macro_defs.push((source_name.to_string(), form));
+                continue;
+            }
+            #[cfg(not(feature = "macros"))]
+            {
+                return Err(Diagnostic::new(
+                    "defsyntax requires the `macros` feature",
+                    form.pos,
+                ));
+            }
+        }
+        let (def_name, body) = lower::parse_def_header(&form)?;
+        state.fn_defs.push(RawDef {
+            name: def_name,
+            source_name: source_name.to_string(),
+            body,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+fn handle_include(
+    dialect: &Dialect,
+    target: &str,
+    pos: crate::ast::Pos,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    let Some(loader) = &dialect.loader else {
+        return Err(Diagnostic::new(
+            format!("cannot include `{target}`: no include loader configured on Dialect"),
+            pos,
+        ));
+    };
+    if state.active_stack.iter().any(|s| s == target) {
+        return Err(Diagnostic::new(
+            format!("include cycle detected involving `{target}`"),
+            pos,
+        ));
+    }
+    if !state.included.insert(target.to_string()) {
+        return Ok(());
+    }
+    let loaded = loader(target)
+        .map_err(|e| Diagnostic::new(format!("failed to include `{target}`: {e}"), pos))?;
+    state.active_stack.push(target.to_string());
+    let res = collect_source(dialect, target, &loaded, state);
+    state.active_stack.pop();
+    res
+}
+
+#[cfg(all(feature = "modules", not(feature = "include")))]
+fn handle_include(
+    _dialect: &Dialect,
+    target: &str,
+    pos: crate::ast::Pos,
+    _state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    Err(Diagnostic::new(
+        format!("cannot include `{target}`: the `include` feature is not enabled"),
+        pos,
+    ))
+}
+
+#[cfg(feature = "modules")]
+#[allow(unused_variables)]
+fn compile_collected(
+    dialect: &Dialect,
+    module_name: &str,
+    state: CollectState,
+) -> Result<Module, Diagnostic> {
+    #[allow(unused_variables)]
+    let CollectState {
+        macro_defs,
+        fn_defs,
+        ..
+    } = state;
+    let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
+    #[cfg(feature = "macros")]
+    let local_macros: Vec<Syntax> = {
+        let mut out = Vec::with_capacity(macro_defs.len());
+        for (src_name, mform) in macro_defs {
+            if let syntax::SyntaxKind::List(items) = &mform.kind {
+                if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
+                    if let Some(prev_src) =
+                        defined_owners.insert(Arc::clone(mname), src_name.clone())
+                    {
+                        return Err(Diagnostic::new(
+                            format!("`{mname}` is defined in both `{prev_src}` and `{src_name}`"),
+                            mform.pos,
+                        ));
+                    }
+                }
+            }
+            out.push(mform);
+        }
+        out
+    };
+
+    let mut lowered_defs = Vec::with_capacity(fn_defs.len());
+    let mut expanded_texts = BTreeMap::new();
+    for raw in fn_defs {
+        if let Some(prev_src) =
+            defined_owners.insert(Arc::clone(&raw.name), raw.source_name.clone())
+        {
+            return Err(Diagnostic::new(
+                format!(
+                    "`{}` is defined in both `{prev_src}` and `{}`",
+                    raw.name, raw.source_name
+                ),
+                raw.body.pos,
+            ));
+        }
+        #[cfg(feature = "macros")]
+        let expanded_body = crate::macros::expand_declaration(
+            &dialect.preludes,
+            &local_macros,
+            raw.body,
+            dialect.expansion_limits,
+        )?;
+        #[cfg(not(feature = "macros"))]
+        let expanded_body = raw.body;
+        let lambda = lower::lower_form(&expanded_body)?;
+        expanded_texts.insert(Arc::clone(&raw.name), syntax::format_syntax(&expanded_body));
+        lowered_defs.push((raw.name, lambda));
+    }
+
+    let inferred_map = typer::check_module_defs(
+        &lowered_defs,
+        #[cfg(feature = "io")]
+        &dialect.commands,
+    )
+    .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+
+    let shared_chunks = Arc::new(crate::bytecode::compile_functions(
+        &lowered_defs,
+        #[cfg(feature = "io")]
+        &dialect.commands,
+    ));
+    #[cfg(feature = "io")]
+    let shared_digest = crate::artifact::chunks_digest(&shared_chunks);
+    let mut public_fns = BTreeMap::new();
+    for (idx, (def_name, lambda)) in lowered_defs.into_iter().enumerate() {
+        let inf = inferred_map.get(&def_name).expect("inferred");
+        if let Ok(sig) = signature::from_inferred(inf, &lambda) {
+            let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
+            let program = Program {
+                name: Arc::clone(&def_name),
+                #[cfg(feature = "io")]
+                commands: dialect.commands.clone(),
+                chunks: Arc::clone(&shared_chunks),
+                #[cfg(feature = "io")]
+                chunks_digest: shared_digest,
+                entry_chunk: u32::try_from(idx).unwrap_or(0),
+            };
+            public_fns.insert(
+                def_name.to_string(),
+                CompiledFn {
+                    program,
+                    signature: sig,
+                    expanded,
+                },
+            );
+        }
+    }
+
+    Ok(Module {
+        name: module_name.to_string(),
+        public_fns,
+    })
+}

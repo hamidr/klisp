@@ -1,0 +1,1545 @@
+use crate::ast::Pos;
+use crate::builtins::Builtin;
+use crate::bytecode::{Chunk, Op, PatRule};
+#[cfg(feature = "io")]
+use crate::edn_codec::write_key;
+use crate::edn_codec::{
+    check_text_limits, find_field, is_eof_blank, unescape_str, write_char, write_float, write_str,
+};
+use crate::eval::Program;
+#[cfg(feature = "io")]
+use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal, KeyType};
+use crate::signature::{BoundaryType, Signature};
+use crate::syntax::SourceLimits;
+#[cfg(feature = "io")]
+use crate::value::{Callable, Func, IoVal, Value};
+use crate::CompiledFn;
+use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
+#[cfg(feature = "io")]
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
+
+const ARTIFACT_VERSION: i64 = 1;
+
+/// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactError {
+    TooLarge,
+    TooDeep,
+    Parse(String),
+    UnsupportedVersion(i64),
+    InvalidFormat(String),
+}
+
+impl fmt::Display for ArtifactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArtifactError::TooLarge => write!(f, "artifact exceeds maximum byte length"),
+            ArtifactError::TooDeep => write!(f, "artifact exceeds maximum nesting depth"),
+            ArtifactError::Parse(msg) => write!(f, "artifact parse error: {msg}"),
+            ArtifactError::UnsupportedVersion(v) => {
+                write!(f, "unsupported artifact format version {v}")
+            }
+            ArtifactError::InvalidFormat(msg) => write!(f, "invalid artifact format: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactError {}
+
+pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
+    let mut out = String::new();
+    out.push_str("{:version 1 :name ");
+    write_str(&mut out, f.name());
+    out.push_str(" :expanded ");
+    write_str(&mut out, f.expanded());
+    out.push_str(" :signature {:params [");
+    for (i, p) in f.signature.params.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_str(&mut out, p.name());
+    }
+    out.push_str("] :ret ");
+    write_str(&mut out, f.signature.ret.name());
+    out.push_str(" :ret_optional ");
+    out.push_str(if f.signature.ret_optional {
+        "true"
+    } else {
+        "false"
+    });
+    #[cfg(feature = "io")]
+    {
+        out.push_str(" :ret_io ");
+        out.push_str(if f.signature.ret_io { "true" } else { "false" });
+    }
+    out.push('}');
+    #[cfg(feature = "io")]
+    {
+        out.push_str(" :commands [");
+        for (i, cmd) in f.program.commands.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_cmd_sig(&mut out, cmd);
+        }
+        out.push(']');
+    }
+    out.push_str(" :entry_chunk ");
+    out.push_str(&f.program.entry_chunk.to_string());
+    out.push_str(" :chunks [");
+    for (i, chunk) in f.program.chunks.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_chunk(&mut out, chunk);
+    }
+    out.push_str("]}");
+    out
+}
+
+#[cfg(feature = "io")]
+fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
+    out.push_str("{:name ");
+    write_str(out, &sig.name);
+    out.push_str(" :params [");
+    for (i, p) in sig.params.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_cmd_type(out, p);
+    }
+    out.push_str("] :ret ");
+    write_cmd_type(out, &sig.ret);
+    out.push('}');
+}
+
+#[cfg(feature = "io")]
+fn write_cmd_type(out: &mut String, ty: &CommandType) {
+    match ty {
+        CommandType::Scalar(b) => {
+            out.push_str("[\"scalar\" ");
+            write_str(out, b.name());
+            out.push(']');
+        }
+        CommandType::Option(b) => {
+            out.push_str("[\"option\" ");
+            write_str(out, b.name());
+            out.push(']');
+        }
+        CommandType::List(elem) => {
+            out.push_str("[\"list\" ");
+            write_cmd_type(out, elem);
+            out.push(']');
+        }
+        CommandType::Map(k, v) => {
+            out.push_str("[\"map\" ");
+            let kname = match k {
+                KeyType::Int => "int",
+                KeyType::Bool => "bool",
+                KeyType::Text => "text",
+            };
+            write_str(out, kname);
+            out.push(' ');
+            write_cmd_type(out, v);
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn chunks_text(chunks: &[Chunk]) -> String {
+    let mut out = String::new();
+    out.push('[');
+    for (i, chunk) in chunks.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_chunk(&mut out, chunk);
+    }
+    out.push(']');
+    out
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn chunks_digest(chunks: &[Chunk]) -> i64 {
+    let text = chunks_text(chunks);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash & 0x7fff_ffff_ffff_ffff) as i64
+}
+
+fn write_chunk(out: &mut String, chunk: &Chunk) {
+    out.push_str("{:params ");
+    out.push_str(&chunk.params_count.to_string());
+    out.push_str(" :locals ");
+    out.push_str(&chunk.locals_count.to_string());
+    out.push_str(" :code [");
+    for (i, (op, pos)) in chunk.code.iter().zip(&chunk.positions).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push('[');
+        out.push_str(&pos.line.to_string());
+        out.push(' ');
+        out.push_str(&pos.col.to_string());
+        out.push(' ');
+        write_op(out, op);
+        out.push(']');
+    }
+    out.push_str("]}");
+}
+
+fn write_op(out: &mut String, op: &Op) {
+    match op {
+        Op::LoadInt(n) => {
+            out.push_str("[\"int\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::LoadFloat(x) => {
+            out.push_str("[\"float\" ");
+            write_float(out, *x);
+            out.push(']');
+        }
+        Op::LoadBool(b) => {
+            out.push_str("[\"bool\" ");
+            out.push_str(if *b { "true" } else { "false" });
+            out.push(']');
+        }
+        Op::LoadChar(c) => {
+            out.push_str("[\"char\" ");
+            write_char(out, *c);
+            out.push(']');
+        }
+        Op::LoadText(s) => {
+            out.push_str("[\"text\" ");
+            write_str(out, s);
+            out.push(']');
+        }
+        Op::LoadNil => out.push_str("[\"nil\"]"),
+        Op::LoadLocal(s) => {
+            out.push_str("[\"load_local\" ");
+            out.push_str(&s.to_string());
+            out.push(']');
+        }
+        Op::StoreLocal(s) => {
+            out.push_str("[\"store_local\" ");
+            out.push_str(&s.to_string());
+            out.push(']');
+        }
+        Op::LoadGlobal(g) => {
+            out.push_str("[\"load_global\" ");
+            out.push_str(&g.to_string());
+            out.push(']');
+        }
+        Op::LoadBuiltin(b) => {
+            out.push_str("[\"load_builtin\" ");
+            write_str(out, b.name());
+            out.push(']');
+        }
+        #[cfg(feature = "io")]
+        Op::LoadCommand(name) => {
+            out.push_str("[\"load_command\" ");
+            write_str(out, name);
+            out.push(']');
+        }
+        Op::MakeClosure {
+            chunk_id,
+            capture_slots,
+        } => {
+            out.push_str("[\"closure\" ");
+            out.push_str(&chunk_id.to_string());
+            out.push_str(" [");
+            for (i, s) in capture_slots.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&s.to_string());
+            }
+            out.push_str("]]");
+        }
+        Op::MakeList(n) => {
+            out.push_str("[\"list\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::MakeSet(n) => {
+            out.push_str("[\"set\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::MakeMap(n) => {
+            out.push_str("[\"map\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::JumpIfFalse(t) => {
+            out.push_str("[\"jfalse\" ");
+            out.push_str(&t.to_string());
+            out.push(']');
+        }
+        Op::Jump(t) => {
+            out.push_str("[\"jump\" ");
+            out.push_str(&t.to_string());
+            out.push(']');
+        }
+        Op::TryMatch { rule, fail_target } => {
+            out.push_str("[\"match\" ");
+            out.push_str(&fail_target.to_string());
+            out.push(' ');
+            write_pat_rule(out, rule);
+            out.push(']');
+        }
+        Op::NoMatch => out.push_str("[\"no_match\"]"),
+        Op::Call(n) => {
+            out.push_str("[\"call\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::TailCall(n) => {
+            out.push_str("[\"tail_call\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::Return => out.push_str("[\"ret\"]"),
+    }
+}
+
+fn write_pat_rule(out: &mut String, rule: &PatRule) {
+    match rule {
+        PatRule::Wild => out.push_str("[\"wild\"]"),
+        PatRule::Var(s) => {
+            out.push_str("[\"var\" ");
+            out.push_str(&s.to_string());
+            out.push(']');
+        }
+        PatRule::Int(n) => {
+            out.push_str("[\"int\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        PatRule::Bool(b) => {
+            out.push_str("[\"bool\" ");
+            out.push_str(if *b { "true" } else { "false" });
+            out.push(']');
+        }
+        PatRule::Text(s) => {
+            out.push_str("[\"text\" ");
+            write_str(out, s);
+            out.push(']');
+        }
+        PatRule::Char(c) => {
+            out.push_str("[\"char\" ");
+            write_char(out, *c);
+            out.push(']');
+        }
+        PatRule::EmptyList => out.push_str("[\"empty\"]"),
+        PatRule::Cons(h, t) => {
+            out.push_str("[\"cons\" ");
+            write_pat_rule(out, h);
+            out.push(' ');
+            write_pat_rule(out, t);
+            out.push(']');
+        }
+        PatRule::Nil => out.push_str("[\"nil\"]"),
+        PatRule::Some(inner) => {
+            out.push_str("[\"some\" ");
+            write_pat_rule(out, inner);
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn cache_to_text(cache: &IoCache) -> String {
+    let mut out = String::new();
+    out.push_str("{:version 1 :snapshot ");
+    match &cache.snapshot {
+        None => out.push_str("nil"),
+        Some(snap) => {
+            out.push_str("{:chunks_digest ");
+            out.push_str(&snap.chunks_digest.to_string());
+            out.push_str(" :args [");
+            for (i, a) in snap.args.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(&mut out, a);
+            }
+            out.push_str("] :journal ");
+            out.push_str(&snap.journal.to_text());
+            out.push_str(" :pending_name ");
+            write_str(&mut out, &snap.pending_name);
+            out.push_str(" :pending_args [");
+            for (i, a) in snap.pending_args.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(&mut out, a);
+            }
+            out.push_str("] :conts [");
+            for (i, c) in snap.conts.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_cont_frame(&mut out, c);
+            }
+            out.push_str("]}");
+        }
+    }
+    out.push('}');
+    out
+}
+
+#[cfg(feature = "io")]
+fn write_cont_frame(out: &mut String, frame: &ContFrame) {
+    match frame {
+        ContFrame::Then(func) => {
+            out.push_str("[\"then\" ");
+            write_func(out, func);
+            out.push(']');
+        }
+        ContFrame::Map(func) => {
+            out.push_str("[\"map\" ");
+            write_func(out, func);
+            out.push(']');
+        }
+        ContFrame::Catch(func) => {
+            out.push_str("[\"catch\" ");
+            write_func(out, func);
+            out.push(']');
+        }
+        ContFrame::All { done, remaining } => {
+            out.push_str("[\"all\" [");
+            for (i, v) in done.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("] [");
+            for (i, io) in remaining.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_io_val(out, io);
+            }
+            out.push_str("]]");
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+fn write_func(out: &mut String, func: &Func) {
+    match &func.0 {
+        Callable::Closure { chunk_id, captures } => {
+            out.push_str("[\"closure\" ");
+            out.push_str(&chunk_id.to_string());
+            out.push_str(" [");
+            for (i, v) in captures.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, v);
+            }
+            out.push_str("]]");
+        }
+        Callable::Builtin(b) => {
+            out.push_str("[\"builtin\" ");
+            write_str(out, b.name());
+            out.push(']');
+        }
+        #[cfg(feature = "io")]
+        Callable::Command(name) => {
+            out.push_str("[\"command\" ");
+            write_str(out, name);
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+fn write_io_val(out: &mut String, io: &IoVal) {
+    match io {
+        IoVal::Done(v) => {
+            out.push_str("[\"done\" ");
+            write_rt_value(out, v);
+            out.push(']');
+        }
+        IoVal::Fail(s) => {
+            out.push_str("[\"fail\" ");
+            write_str(out, s);
+            out.push(']');
+        }
+        IoVal::Command { name, args } => {
+            out.push_str("[\"cmd\" ");
+            write_str(out, name);
+            out.push_str(" [");
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, a);
+            }
+            out.push_str("]]");
+        }
+        IoVal::Then(inner, k) => {
+            out.push_str("[\"then\" ");
+            write_io_val(out, inner);
+            out.push(' ');
+            write_func(out, k);
+            out.push(']');
+        }
+        IoVal::Map(inner, f) => {
+            out.push_str("[\"map\" ");
+            write_io_val(out, inner);
+            out.push(' ');
+            write_func(out, f);
+            out.push(']');
+        }
+        IoVal::Catch(inner, h) => {
+            out.push_str("[\"catch\" ");
+            write_io_val(out, inner);
+            out.push(' ');
+            write_func(out, h);
+            out.push(']');
+        }
+        IoVal::All(items) => {
+            out.push_str("[\"all\" [");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_io_val(out, item);
+            }
+            out.push_str("]]");
+        }
+    }
+}
+
+#[cfg(feature = "io")]
+fn write_rt_value(out: &mut String, v: &Value) {
+    match v {
+        Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Float(x) => write_float(out, *x),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Text(s) => write_str(out, s),
+        Value::Char(c) => write_char(out, *c),
+        Value::Option(None) => out.push_str("nil"),
+        Value::Option(Some(inner)) => {
+            out.push_str("(some ");
+            write_rt_value(out, inner);
+            out.push(')');
+        }
+        Value::List(l) => {
+            out.push('[');
+            for (i, item) in l.as_slice().iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(out, item);
+            }
+            out.push(']');
+        }
+        Value::Map(m) => {
+            out.push('{');
+            for (i, (k, val)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_key(out, k);
+                out.push(' ');
+                write_rt_value(out, val);
+            }
+            out.push('}');
+        }
+        Value::Set(s) => {
+            out.push_str("#{");
+            for (i, k) in s.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_key(out, k);
+            }
+            out.push('}');
+        }
+        Value::Func(func) => {
+            out.push_str("(func ");
+            write_func(out, func);
+            out.push(')');
+        }
+        #[cfg(feature = "io")]
+        Value::Io(io) => {
+            out.push_str("(io ");
+            write_io_val(out, &io.0);
+            out.push(')');
+        }
+    }
+}
+
+fn parse_single_root<'a>(text: &'a str, limits: SourceLimits) -> Result<Node<'a>, ArtifactError> {
+    check_text_limits(text, limits.max_bytes, limits.max_nesting).map_err(|deep| {
+        if deep {
+            ArtifactError::TooDeep
+        } else {
+            ArtifactError::TooLarge
+        }
+    })?;
+    let mut reader = SourceReader::new(text);
+    let node = parse(&mut reader).map_err(|e| ArtifactError::Parse(format!("{:?}", e.code)))?;
+    let next = parse(&mut reader).map_err(|e| ArtifactError::Parse(format!("{:?}", e.code)))?;
+    if !is_eof_blank(&next, text) {
+        return Err(ArtifactError::InvalidFormat(
+            "unexpected trailing data".to_string(),
+        ));
+    }
+    Ok(node)
+}
+
+fn decode_esc(s: &str) -> Result<String, ArtifactError> {
+    unescape_str(s).map_err(|e| ArtifactError::InvalidFormat(e.to_string()))
+}
+
+fn decode_str_field(pairs: &[(Node, Node)], name: &str) -> Result<String, ArtifactError> {
+    let Some(Node {
+        kind: NodeKind::Str(s),
+        ..
+    }) = find_field(pairs, name)
+    else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "missing string :{name}"
+        )));
+    };
+    decode_esc(s)
+}
+
+fn decode_int_field(pairs: &[(Node, Node)], name: &str) -> Result<i64, ArtifactError> {
+    let Some(Node {
+        kind: NodeKind::Int(n),
+        ..
+    }) = find_field(pairs, name)
+    else {
+        return Err(ArtifactError::InvalidFormat(format!("missing int :{name}")));
+    };
+    Ok(*n)
+}
+
+fn decode_bool_field(pairs: &[(Node, Node)], name: &str) -> Result<bool, ArtifactError> {
+    let Some(Node {
+        kind: NodeKind::Bool(b),
+        ..
+    }) = find_field(pairs, name)
+    else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "missing bool :{name}"
+        )));
+    };
+    Ok(*b)
+}
+
+fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
+    match name {
+        "int" => Ok(BoundaryType::Int),
+        "float" => Ok(BoundaryType::Float),
+        "bool" => Ok(BoundaryType::Bool),
+        "text" => Ok(BoundaryType::Text),
+        other => Err(ArtifactError::InvalidFormat(format!(
+            "unknown boundary type `{other}`"
+        ))),
+    }
+}
+
+pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledFn, ArtifactError> {
+    let root = parse_single_root(text, limits)?;
+    let NodeKind::Map(pairs, _) = &root.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "root must be a map".to_string(),
+        ));
+    };
+    let ver = decode_int_field(pairs, "version")?;
+    if ver != ARTIFACT_VERSION {
+        return Err(ArtifactError::UnsupportedVersion(ver));
+    }
+    let name = decode_str_field(pairs, "name")?;
+    let expanded = decode_str_field(pairs, "expanded")?;
+    let Some(Node {
+        kind: NodeKind::Map(sig_pairs, _),
+        ..
+    }) = find_field(pairs, "signature")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "missing map :signature".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Vector(param_nodes, _),
+        ..
+    }) = find_field(sig_pairs, "params")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "missing vector :params in signature".to_string(),
+        ));
+    };
+    let mut params = Vec::with_capacity(param_nodes.len());
+    for pn in param_nodes {
+        let NodeKind::Str(s) = &pn.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "signature param must be string".to_string(),
+            ));
+        };
+        params.push(decode_boundary(&decode_esc(s)?)?);
+    }
+    let ret = decode_boundary(&decode_str_field(sig_pairs, "ret")?)?;
+    let ret_optional = decode_bool_field(sig_pairs, "ret_optional")?;
+    #[cfg(feature = "io")]
+    let ret_io = find_field(sig_pairs, "ret_io")
+        .and_then(|n| match n.kind {
+            NodeKind::Bool(b) => Some(b),
+            _ => None,
+        })
+        .unwrap_or(false);
+
+    #[cfg(feature = "io")]
+    let commands = {
+        let mut cmds = Vec::new();
+        if let Some(Node {
+            kind: NodeKind::Vector(cmd_nodes, _),
+            ..
+        }) = find_field(pairs, "commands")
+        {
+            for cn in cmd_nodes {
+                cmds.push(decode_cmd_sig(cn)?);
+            }
+        }
+        cmds
+    };
+
+    let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
+        .map_err(|_| ArtifactError::InvalidFormat("invalid :entry_chunk".to_string()))?;
+    let Some(Node {
+        kind: NodeKind::Vector(chunk_nodes, _),
+        ..
+    }) = find_field(pairs, "chunks")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "missing vector :chunks".to_string(),
+        ));
+    };
+    let mut chunks = Vec::with_capacity(chunk_nodes.len());
+    for cn in chunk_nodes {
+        chunks.push(decode_chunk(cn)?);
+    }
+    verify_chunks(&chunks, entry_chunk)?;
+
+    let program = Program::from_bytecode(
+        Arc::from(name.as_str()),
+        Arc::new(chunks),
+        entry_chunk,
+        #[cfg(feature = "io")]
+        commands,
+    );
+    let signature = Signature {
+        params,
+        ret,
+        ret_optional,
+        #[cfg(feature = "io")]
+        ret_io,
+    };
+    Ok(CompiledFn {
+        program,
+        signature,
+        expanded,
+    })
+}
+
+#[cfg(feature = "io")]
+fn decode_cmd_sig(node: &Node) -> Result<CommandSig, ArtifactError> {
+    let NodeKind::Map(pairs, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "command sig must be map".to_string(),
+        ));
+    };
+    let name = decode_str_field(pairs, "name")?;
+    let Some(Node {
+        kind: NodeKind::Vector(pnodes, _),
+        ..
+    }) = find_field(pairs, "params")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "command sig missing :params".to_string(),
+        ));
+    };
+    let mut params = Vec::with_capacity(pnodes.len());
+    for pn in pnodes {
+        params.push(decode_cmd_type(pn)?);
+    }
+    let Some(ret_node) = find_field(pairs, "ret") else {
+        return Err(ArtifactError::InvalidFormat(
+            "command sig missing :ret".to_string(),
+        ));
+    };
+    let ret = decode_cmd_type(ret_node)?;
+    Ok(CommandSig::new(name, params, ret))
+}
+
+#[cfg(feature = "io")]
+fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "command type must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "command type missing tag".to_string(),
+        ));
+    };
+    match *tag {
+        "scalar" if items.len() == 2 => {
+            let NodeKind::Str(b) = &items[1].kind else {
+                return Err(ArtifactError::InvalidFormat("expected scalar name".into()));
+            };
+            Ok(CommandType::Scalar(decode_boundary(&decode_esc(b)?)?))
+        }
+        "option" if items.len() == 2 => {
+            let NodeKind::Str(b) = &items[1].kind else {
+                return Err(ArtifactError::InvalidFormat("expected option name".into()));
+            };
+            Ok(CommandType::Option(decode_boundary(&decode_esc(b)?)?))
+        }
+        "list" if items.len() == 2 => Ok(CommandType::list(decode_cmd_type(&items[1])?)),
+        "map" if items.len() == 3 => {
+            let NodeKind::Str(k) = &items[1].kind else {
+                return Err(ArtifactError::InvalidFormat("expected key type".into()));
+            };
+            let kty = match decode_esc(k)?.as_str() {
+                "int" => KeyType::Int,
+                "bool" => KeyType::Bool,
+                "text" => KeyType::Text,
+                other => {
+                    return Err(ArtifactError::InvalidFormat(format!(
+                        "invalid map key type `{other}`"
+                    )))
+                }
+            };
+            Ok(CommandType::map(kty, decode_cmd_type(&items[2])?))
+        }
+        _ => Err(ArtifactError::InvalidFormat(
+            "invalid command type".to_string(),
+        )),
+    }
+}
+
+fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
+    let NodeKind::Map(pairs, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "chunk must be map".to_string(),
+        ));
+    };
+    let params_count = u16::try_from(decode_int_field(pairs, "params")?)
+        .map_err(|_| ArtifactError::InvalidFormat("invalid chunk :params".to_string()))?;
+    let locals_count = u16::try_from(decode_int_field(pairs, "locals")?)
+        .map_err(|_| ArtifactError::InvalidFormat("invalid chunk :locals".to_string()))?;
+    let Some(Node {
+        kind: NodeKind::Vector(ins_nodes, _),
+        ..
+    }) = find_field(pairs, "code")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "chunk missing :code".to_string(),
+        ));
+    };
+    let mut code = Vec::with_capacity(ins_nodes.len());
+    let mut positions = Vec::with_capacity(ins_nodes.len());
+    for ins in ins_nodes {
+        let NodeKind::Vector(parts, _) = &ins.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "instruction entry must be [line col op]".to_string(),
+            ));
+        };
+        let [Node {
+            kind: NodeKind::Int(line),
+            ..
+        }, Node {
+            kind: NodeKind::Int(col),
+            ..
+        }, op_node] = parts.as_slice()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "instruction entry must be [line col op]".to_string(),
+            ));
+        };
+        positions.push(Pos {
+            line: u32::try_from(*line).unwrap_or(0),
+            col: u32::try_from(*col).unwrap_or(0),
+        });
+        code.push(decode_op(op_node)?);
+    }
+    Ok(Chunk {
+        params_count,
+        locals_count,
+        code,
+        positions,
+    })
+}
+
+fn decode_u16(node: &Node) -> Result<u16, ArtifactError> {
+    let NodeKind::Int(n) = node.kind else {
+        return Err(ArtifactError::InvalidFormat("expected u16 int".to_string()));
+    };
+    u16::try_from(n).map_err(|_| ArtifactError::InvalidFormat("u16 out of range".to_string()))
+}
+
+fn decode_u32(node: &Node) -> Result<u32, ArtifactError> {
+    let NodeKind::Int(n) = node.kind else {
+        return Err(ArtifactError::InvalidFormat("expected u32 int".to_string()));
+    };
+    u32::try_from(n).map_err(|_| ArtifactError::InvalidFormat("u32 out of range".to_string()))
+}
+
+fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "op must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat("op missing tag".to_string()));
+    };
+    match (*tag, items.as_slice()) {
+        (
+            "int",
+            [_, Node {
+                kind: NodeKind::Int(n),
+                ..
+            }],
+        ) => Ok(Op::LoadInt(*n)),
+        (
+            "float",
+            [_, Node {
+                kind: NodeKind::Double(x),
+                ..
+            }],
+        ) => Ok(Op::LoadFloat(x.0)),
+        (
+            "bool",
+            [_, Node {
+                kind: NodeKind::Bool(b),
+                ..
+            }],
+        ) => Ok(Op::LoadBool(*b)),
+        (
+            "char",
+            [_, Node {
+                kind: NodeKind::Char(c),
+                ..
+            }],
+        ) => Ok(Op::LoadChar(*c)),
+        (
+            "text",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Op::LoadText(Arc::from(decode_esc(s)?))),
+        ("nil", [_]) => Ok(Op::LoadNil),
+        ("load_local", [_, s]) => Ok(Op::LoadLocal(decode_u16(s)?)),
+        ("store_local", [_, s]) => Ok(Op::StoreLocal(decode_u16(s)?)),
+        ("load_global", [_, g]) => Ok(Op::LoadGlobal(decode_u32(g)?)),
+        (
+            "load_builtin",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => {
+            let bname = decode_esc(s)?;
+            let Some(b) = Builtin::from_name(&bname) else {
+                return Err(ArtifactError::InvalidFormat(format!(
+                    "unknown builtin `{bname}`"
+                )));
+            };
+            Ok(Op::LoadBuiltin(b))
+        }
+        #[cfg(feature = "io")]
+        (
+            "load_command",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Op::LoadCommand(Arc::from(decode_esc(s)?))),
+        (
+            "closure",
+            [_, cid, Node {
+                kind: NodeKind::Vector(slots, _),
+                ..
+            }],
+        ) => {
+            let chunk_id = decode_u32(cid)?;
+            let mut capture_slots = Vec::with_capacity(slots.len());
+            for s in slots {
+                capture_slots.push(decode_u16(s)?);
+            }
+            Ok(Op::MakeClosure {
+                chunk_id,
+                capture_slots,
+            })
+        }
+        ("list", [_, n]) => Ok(Op::MakeList(decode_u16(n)?)),
+        ("set", [_, n]) => Ok(Op::MakeSet(decode_u16(n)?)),
+        ("map", [_, n]) => Ok(Op::MakeMap(decode_u16(n)?)),
+        ("jfalse", [_, t]) => Ok(Op::JumpIfFalse(decode_u32(t)?)),
+        ("jump", [_, t]) => Ok(Op::Jump(decode_u32(t)?)),
+        ("match", [_, t, r]) => Ok(Op::TryMatch {
+            fail_target: decode_u32(t)?,
+            rule: decode_pat_rule(r)?,
+        }),
+        ("no_match", [_]) => Ok(Op::NoMatch),
+        ("call", [_, n]) => Ok(Op::Call(decode_u16(n)?)),
+        ("tail_call", [_, n]) => Ok(Op::TailCall(decode_u16(n)?)),
+        ("ret", [_]) => Ok(Op::Return),
+        _ => Err(ArtifactError::InvalidFormat(format!("invalid op `{tag}`"))),
+    }
+}
+
+fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "pat rule must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "pat rule missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        ("wild", [_]) => Ok(PatRule::Wild),
+        ("var", [_, s]) => Ok(PatRule::Var(decode_u16(s)?)),
+        (
+            "int",
+            [_, Node {
+                kind: NodeKind::Int(n),
+                ..
+            }],
+        ) => Ok(PatRule::Int(*n)),
+        (
+            "bool",
+            [_, Node {
+                kind: NodeKind::Bool(b),
+                ..
+            }],
+        ) => Ok(PatRule::Bool(*b)),
+        (
+            "text",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(PatRule::Text(Arc::from(decode_esc(s)?))),
+        (
+            "char",
+            [_, Node {
+                kind: NodeKind::Char(c),
+                ..
+            }],
+        ) => Ok(PatRule::Char(*c)),
+        ("empty", [_]) => Ok(PatRule::EmptyList),
+        ("cons", [_, h, t]) => Ok(PatRule::Cons(
+            Box::new(decode_pat_rule(h)?),
+            Box::new(decode_pat_rule(t)?),
+        )),
+        ("nil", [_]) => Ok(PatRule::Nil),
+        ("some", [_, inner]) => Ok(PatRule::Some(Box::new(decode_pat_rule(inner)?))),
+        _ => Err(ArtifactError::InvalidFormat(format!(
+            "invalid pat rule `{tag}`"
+        ))),
+    }
+}
+
+fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError> {
+    let num_chunks = u32::try_from(chunks.len()).unwrap_or(0);
+    if entry_chunk >= num_chunks {
+        return Err(ArtifactError::InvalidFormat(
+            "entry_chunk out of bounds".to_string(),
+        ));
+    }
+    for chunk in chunks {
+        let code_len = u32::try_from(chunk.code.len()).unwrap_or(0);
+        if code_len == 0 {
+            return Err(ArtifactError::InvalidFormat("empty chunk code".to_string()));
+        }
+        for op in &chunk.code {
+            match op {
+                Op::LoadLocal(s) | Op::StoreLocal(s) if *s >= chunk.locals_count => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "local slot out of bounds".to_string(),
+                    ));
+                }
+                Op::LoadGlobal(gid) if *gid >= num_chunks => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "global chunk id out of bounds".to_string(),
+                    ));
+                }
+                Op::MakeClosure {
+                    chunk_id,
+                    capture_slots,
+                } => {
+                    if *chunk_id >= num_chunks {
+                        return Err(ArtifactError::InvalidFormat(
+                            "closure chunk id out of bounds".to_string(),
+                        ));
+                    }
+                    if capture_slots.iter().any(|s| *s >= chunk.locals_count) {
+                        return Err(ArtifactError::InvalidFormat(
+                            "closure capture slot out of bounds".to_string(),
+                        ));
+                    }
+                }
+                Op::Jump(t) | Op::JumpIfFalse(t) if *t >= code_len => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "jump target out of bounds".to_string(),
+                    ));
+                }
+                Op::TryMatch {
+                    fail_target, rule, ..
+                } => {
+                    if *fail_target >= code_len {
+                        return Err(ArtifactError::InvalidFormat(
+                            "match target out of bounds".to_string(),
+                        ));
+                    }
+                    verify_pat_rule(rule, chunk.locals_count)?;
+                }
+                _ => {}
+            }
+        }
+        verify_chunk_stack(chunk)?;
+    }
+    Ok(())
+}
+
+fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
+    let mut height: usize = 0;
+    for op in &chunk.code {
+        match op {
+            Op::LoadInt(_)
+            | Op::LoadFloat(_)
+            | Op::LoadBool(_)
+            | Op::LoadChar(_)
+            | Op::LoadText(_)
+            | Op::LoadNil
+            | Op::LoadLocal(_)
+            | Op::LoadGlobal(_)
+            | Op::LoadBuiltin(_)
+            | Op::MakeClosure { .. } => {
+                height += 1;
+            }
+            #[cfg(feature = "io")]
+            Op::LoadCommand(_) => {
+                height += 1;
+            }
+            Op::StoreLocal(_) | Op::JumpIfFalse(_) | Op::TryMatch { .. } => {
+                if height < 1 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height -= 1;
+            }
+            Op::MakeList(n) | Op::MakeSet(n) => {
+                let count = usize::from(*n);
+                if height < count {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height = height - count + 1;
+            }
+            Op::MakeMap(n) => {
+                let count = usize::from(*n) * 2;
+                if height < count {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height = height - count + 1;
+            }
+            Op::Call(argc) | Op::TailCall(argc) => {
+                let need = usize::from(*argc) + 1;
+                if height < need {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height = height - need + 1;
+            }
+            Op::Return => {
+                if height < 1 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+            }
+            Op::Jump(_) | Op::NoMatch => {}
+        }
+    }
+    Ok(())
+}
+
+fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactError> {
+    match rule {
+        PatRule::Var(s) if *s >= locals_count => Err(ArtifactError::InvalidFormat(
+            "pattern var slot out of bounds".to_string(),
+        )),
+        PatRule::Cons(h, t) => {
+            verify_pat_rule(h, locals_count)?;
+            verify_pat_rule(t, locals_count)
+        }
+        PatRule::Some(inner) => verify_pat_rule(inner, locals_count),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCache, ArtifactError> {
+    let root = parse_single_root(text, limits)?;
+    let NodeKind::Map(pairs, _) = &root.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "root must be a map".to_string(),
+        ));
+    };
+    let ver = decode_int_field(pairs, "version")?;
+    if ver != ARTIFACT_VERSION {
+        return Err(ArtifactError::UnsupportedVersion(ver));
+    }
+    let Some(snap_node) = find_field(pairs, "snapshot") else {
+        return Err(ArtifactError::InvalidFormat(
+            "missing :snapshot field".to_string(),
+        ));
+    };
+    if matches!(snap_node.kind, NodeKind::Nil) {
+        return Ok(IoCache { snapshot: None });
+    }
+    let NodeKind::Map(spairs, _) = &snap_node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            ":snapshot must be map or nil".to_string(),
+        ));
+    };
+    let chunks_digest = decode_int_field(spairs, "chunks_digest")?;
+    let Some(Node {
+        kind: NodeKind::Vector(arg_nodes, _),
+        ..
+    }) = find_field(spairs, "args")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "snapshot missing :args".to_string(),
+        ));
+    };
+    let mut args = Vec::with_capacity(arg_nodes.len());
+    for a in arg_nodes {
+        args.push(decode_rt_value(a)?);
+    }
+    let Some(jnode) = find_field(spairs, "journal") else {
+        return Err(ArtifactError::InvalidFormat(
+            "snapshot missing :journal".to_string(),
+        ));
+    };
+    let j_slice = &text[jnode.span.0.ptr..jnode.span.1.ptr];
+    let journal = Journal::from_text_with(j_slice, limits)
+        .map_err(|e| ArtifactError::InvalidFormat(format!("invalid snapshot journal: {e}")))?;
+    let pending_name = Arc::from(decode_str_field(spairs, "pending_name")?);
+    let Some(Node {
+        kind: NodeKind::Vector(parg_nodes, _),
+        ..
+    }) = find_field(spairs, "pending_args")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "snapshot missing :pending_args".to_string(),
+        ));
+    };
+    let mut pending_args = Vec::with_capacity(parg_nodes.len());
+    for a in parg_nodes {
+        pending_args.push(decode_rt_value(a)?);
+    }
+    let Some(Node {
+        kind: NodeKind::Vector(c_nodes, _),
+        ..
+    }) = find_field(spairs, "conts")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "snapshot missing :conts".to_string(),
+        ));
+    };
+    let mut conts = Vec::with_capacity(c_nodes.len());
+    for cn in c_nodes {
+        conts.push(decode_cont_frame(cn)?);
+    }
+    Ok(IoCache {
+        snapshot: Some(CachedSnapshot {
+            chunks_digest,
+            args,
+            journal,
+            conts,
+            pending_name,
+            pending_args,
+        }),
+    })
+}
+
+#[cfg(feature = "io")]
+fn decode_cont_frame(node: &Node) -> Result<ContFrame, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "cont frame must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "cont frame missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        ("then", [_, f]) => Ok(ContFrame::Then(decode_func(f)?)),
+        ("map", [_, f]) => Ok(ContFrame::Map(decode_func(f)?)),
+        ("catch", [_, f]) => Ok(ContFrame::Catch(decode_func(f)?)),
+        (
+            "all",
+            [_, Node {
+                kind: NodeKind::Vector(dnodes, _),
+                ..
+            }, Node {
+                kind: NodeKind::Vector(rnodes, _),
+                ..
+            }],
+        ) => {
+            let mut done = Vec::with_capacity(dnodes.len());
+            for dn in dnodes {
+                done.push(decode_rt_value(dn)?);
+            }
+            let mut remaining = Vec::with_capacity(rnodes.len());
+            for rn in rnodes {
+                remaining.push(Arc::new(decode_io_val(rn)?));
+            }
+            Ok(ContFrame::All { done, remaining })
+        }
+        _ => Err(ArtifactError::InvalidFormat(
+            "invalid cont frame".to_string(),
+        )),
+    }
+}
+
+#[cfg(feature = "io")]
+fn decode_func(node: &Node) -> Result<Func, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "func must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat("func missing tag".to_string()));
+    };
+    match (*tag, items.as_slice()) {
+        (
+            "closure",
+            [_, cid, Node {
+                kind: NodeKind::Vector(cnodes, _),
+                ..
+            }],
+        ) => {
+            let chunk_id = decode_u32(cid)?;
+            let mut captures = Vec::with_capacity(cnodes.len());
+            for cn in cnodes {
+                captures.push(decode_rt_value(cn)?);
+            }
+            Ok(Func(Callable::Closure {
+                chunk_id,
+                captures: Arc::new(captures),
+            }))
+        }
+        (
+            "builtin",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => {
+            let bname = decode_esc(s)?;
+            let Some(b) = Builtin::from_name(&bname) else {
+                return Err(ArtifactError::InvalidFormat(format!(
+                    "unknown builtin `{bname}`"
+                )));
+            };
+            Ok(Func(Callable::Builtin(b)))
+        }
+        #[cfg(feature = "io")]
+        (
+            "command",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Func(Callable::Command(Arc::from(decode_esc(s)?)))),
+        _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
+    }
+}
+
+#[cfg(feature = "io")]
+fn decode_io_val(node: &Node) -> Result<IoVal, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "io_val must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "io_val missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        ("done", [_, v]) => Ok(IoVal::Done(decode_rt_value(v)?)),
+        (
+            "fail",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(IoVal::Fail(Arc::from(decode_esc(s)?))),
+        (
+            "cmd",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }, Node {
+                kind: NodeKind::Vector(anodes, _),
+                ..
+            }],
+        ) => {
+            let mut args = Vec::with_capacity(anodes.len());
+            for a in anodes {
+                args.push(decode_rt_value(a)?);
+            }
+            Ok(IoVal::Command {
+                name: Arc::from(decode_esc(s)?),
+                args,
+            })
+        }
+        ("then", [_, inner, k]) => Ok(IoVal::Then(
+            Arc::new(decode_io_val(inner)?),
+            decode_func(k)?,
+        )),
+        ("map", [_, inner, f]) => Ok(IoVal::Map(Arc::new(decode_io_val(inner)?), decode_func(f)?)),
+        ("catch", [_, inner, h]) => Ok(IoVal::Catch(
+            Arc::new(decode_io_val(inner)?),
+            decode_func(h)?,
+        )),
+        (
+            "all",
+            [_, Node {
+                kind: NodeKind::Vector(inodes, _),
+                ..
+            }],
+        ) => {
+            let mut out = Vec::with_capacity(inodes.len());
+            for item in inodes {
+                out.push(Arc::new(decode_io_val(item)?));
+            }
+            Ok(IoVal::All(out))
+        }
+        _ => Err(ArtifactError::InvalidFormat("invalid io_val".to_string())),
+    }
+}
+
+#[cfg(feature = "io")]
+fn decode_rt_value(node: &Node) -> Result<Value, ArtifactError> {
+    match &node.kind {
+        NodeKind::Int(n) => Ok(Value::Int(*n)),
+        NodeKind::Double(x) => {
+            if !x.0.is_finite() {
+                return Err(ArtifactError::InvalidFormat(
+                    "float must be finite".to_string(),
+                ));
+            }
+            Ok(Value::Float(x.0))
+        }
+        NodeKind::Bool(b) => Ok(Value::Bool(*b)),
+        NodeKind::Str(s) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
+        NodeKind::Char(c) => Ok(Value::Char(*c)),
+        NodeKind::Nil => Ok(Value::nil()),
+        NodeKind::List(children, _) => match children.as_slice() {
+            [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
+                Ok(Value::some(decode_rt_value(inner)?))
+            }
+            [head, inner] if matches!(head.kind, NodeKind::Symbol("func")) => {
+                Ok(Value::Func(decode_func(inner)?))
+            }
+            #[cfg(feature = "io")]
+            [head, inner] if matches!(head.kind, NodeKind::Symbol("io")) => {
+                Ok(Value::Io(crate::value::Io(Arc::new(decode_io_val(inner)?))))
+            }
+            _ => Err(ArtifactError::InvalidFormat(
+                "unsupported list form in value".to_string(),
+            )),
+        },
+        NodeKind::Vector(items, _) => {
+            let mut vals = Vec::with_capacity(items.len());
+            for item in items {
+                vals.push(decode_rt_value(item)?);
+            }
+            Ok(Value::list(vals))
+        }
+        NodeKind::Map(pairs, _) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in pairs {
+                let key = decode_rt_value(k)?
+                    .key()
+                    .ok_or_else(|| ArtifactError::InvalidFormat("invalid map key".to_string()))?;
+                map.insert(key, decode_rt_value(v)?);
+            }
+            Ok(Value::Map(Arc::new(map)))
+        }
+        NodeKind::Set(items, _) => {
+            let mut set = BTreeSet::new();
+            for item in items {
+                let key = decode_rt_value(item)?
+                    .key()
+                    .ok_or_else(|| ArtifactError::InvalidFormat("invalid set key".to_string()))?;
+                set.insert(key);
+            }
+            Ok(Value::Set(Arc::new(set)))
+        }
+        _ => Err(ArtifactError::InvalidFormat(
+            "unsupported value in artifact".to_string(),
+        )),
+    }
+}

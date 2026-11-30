@@ -1,0 +1,20 @@
+klisp contains code derived from BLisp 0.4.7
+(https://github.com/ytakano/blisp), copyright (c) 2020 Yuuki Takano and
+Fumiya Saito, distributed under the MIT License; the license text is in
+LICENSE-BLISP and applies to the derived files.
+
+Derived from BLisp (no line is carried over verbatim; the structure and the
+rules are):
+  - the type grammar and unification (src/types.rs, from semantics.rs),
+    reworked from a threaded substitution to a mutable one
+  - the inference rules for if, let, lambda, application, list and match
+    patterns (src/typer.rs, from semantics.rs)
+  - the evaluator's shape, an expression loop that reuses its frame for tail
+    calls and applies closures by environment (src/eval.rs, from runtime.rs),
+    and the prelude's built-in names (src/builtins.rs, from prelude.lisp)
+
+Everything BLisp's reader, macro expander, effect system, FFI, callbacks,
+Coq transpiler and garbage-collected heap provided is not carried over.
+
+klisp reads source with clojure-reader 0.7.1 (Zlib license,
+https://github.com/grinkers/clojure-reader), used as an ordinary dependency.

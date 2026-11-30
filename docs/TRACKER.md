@@ -1,0 +1,26 @@
+# ADR & PRD Tracker
+
+GENERATED FILE -- do not edit. Rebuild with `docmeta-tracker <docs-root>`.
+Every fact here comes from the frontmatter of the document it names; change the
+document, then regenerate.
+
+**Next PRD number:** 002
+
+**Next ADR number:** 007
+
+## PRDs
+
+| # | Title | Status | Phases | Depends On | Summary | Flags |
+| --- | --- | --- | --- | --- | --- | --- |
+| [PRD-001](product/PRD-001-klisp.md) | klisp, an embeddable Clojure-like Lisp for Rust hosts | accepted | 4/4 | -- | An embeddable Clojure-like Lisp for Rust: static types, pure by default, IO only through the host |  |
+
+## ADRs
+
+| # | Title | Status | Phases | Depends On | Summary | Flags |
+| --- | --- | --- | --- | --- | --- | --- |
+| [ADR-001](architecture/ADR-001-io-as-values-with-journal-steps.md) | IO as values, performed by the host through journaled steps | implemented | 4/4 | ADR-004 | IO is an inert (io T) value the host performs; functions resume through a replayed journal under chain limits |  |
+| [ADR-002](architecture/ADR-002-pattern-macros-and-function-kinds.md) | Pattern macros, with function kinds defined as macros | implemented | 9/9 | ADR-001, ADR-004 | Hygienic pattern macros (defsyntax, ?x) revived from BLisp; function kinds become prelude macros over fn |  |
+| [ADR-003](architecture/ADR-003-modules-def-and-include.md) | Module sources with def, cross-calls and include | implemented | 5/5 | ADR-002, ADR-004 | A source is a module of named defs that may call each other; include shares macros and defs through a loader |  |
+| [ADR-004](architecture/ADR-004-standalone-crate-and-feature-selection.md) | Standalone crate, Cargo-feature selection and host adapter boundary | implemented | 2/2 | -- | klisp is its own MIT crate; hosts pick features through Cargo features and wrap klisp in their own adapter crate |  |
+| [ADR-005](architecture/ADR-005-io-combinators-errors-and-batching.md) | IO combinators, recoverable errors and applicative command batching | implemented | 4/4 | ADR-001, ADR-002 | Add io/map, io/all, io/both, io/fail, io/catch, journal failure outcomes and parallel step_batch |  |
+| [ADR-006](architecture/ADR-006-bytecode-vm-and-serialization.md) | Stack bytecode VM with serializable compiled artifacts and IO continuation snapshots | implemented | 4/4 | ADR-001, ADR-003, ADR-004, ADR-005 | Replace tree-walk evaluator with a stack bytecode VM supporting artifact and IO snapshot serialization |  |

@@ -1,0 +1,472 @@
+use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos};
+use crate::builtins::Builtin;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PatRule {
+    Wild,
+    Var(u16),
+    Int(i64),
+    Bool(bool),
+    Text(Arc<str>),
+    Char(char),
+    EmptyList,
+    Cons(Box<PatRule>, Box<PatRule>),
+    Nil,
+    Some(Box<PatRule>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Op {
+    LoadInt(i64),
+    LoadFloat(f64),
+    LoadBool(bool),
+    LoadChar(char),
+    LoadText(Arc<str>),
+    LoadNil,
+    LoadLocal(u16),
+    StoreLocal(u16),
+    LoadGlobal(u32),
+    LoadBuiltin(Builtin),
+    #[cfg(feature = "io")]
+    LoadCommand(Arc<str>),
+    MakeClosure {
+        chunk_id: u32,
+        capture_slots: Vec<u16>,
+    },
+    MakeList(u16),
+    MakeSet(u16),
+    MakeMap(u16),
+    JumpIfFalse(u32),
+    Jump(u32),
+    TryMatch {
+        rule: PatRule,
+        fail_target: u32,
+    },
+    NoMatch,
+    Call(u16),
+    TailCall(u16),
+    Return,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Chunk {
+    pub(crate) params_count: u16,
+    pub(crate) locals_count: u16,
+    pub(crate) code: Vec<Op>,
+    pub(crate) positions: Vec<Pos>,
+}
+
+pub(crate) fn compile_functions(
+    defs: &[(Arc<str>, Arc<Lambda>)],
+    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+) -> Vec<Chunk> {
+    let mut globals = BTreeMap::new();
+    for (idx, (name, _)) in defs.iter().enumerate() {
+        globals.insert(Arc::clone(name), u32::try_from(idx).unwrap_or(u32::MAX));
+    }
+    #[cfg(feature = "io")]
+    let cmd_names: BTreeSet<Arc<str>> = commands
+        .iter()
+        .map(|c| Arc::from(c.name.as_str()))
+        .collect();
+    #[cfg(not(feature = "io"))]
+    let cmd_names: BTreeSet<Arc<str>> = BTreeSet::new();
+
+    let mut chunks = vec![
+        Chunk {
+            params_count: 0,
+            locals_count: 0,
+            code: Vec::new(),
+            positions: Vec::new(),
+        };
+        defs.len()
+    ];
+
+    for (idx, (_, lambda)) in defs.iter().enumerate() {
+        let chunk = compile_lambda(lambda, &[], &globals, &cmd_names, &mut chunks);
+        chunks[idx] = chunk;
+    }
+    chunks
+}
+
+struct Compiler<'a> {
+    globals: &'a BTreeMap<Arc<str>, u32>,
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    cmd_names: &'a BTreeSet<Arc<str>>,
+    chunks: &'a mut Vec<Chunk>,
+    locals: Vec<(Arc<str>, u16)>,
+    next_slot: u16,
+    max_slot: u16,
+    code: Vec<Op>,
+    positions: Vec<Pos>,
+}
+
+fn compile_lambda(
+    lambda: &Lambda,
+    captures: &[Arc<str>],
+    globals: &BTreeMap<Arc<str>, u32>,
+    #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
+    chunks: &mut Vec<Chunk>,
+) -> Chunk {
+    let mut c = Compiler {
+        globals,
+        cmd_names,
+        chunks,
+        locals: Vec::new(),
+        next_slot: 0,
+        max_slot: 0,
+        code: Vec::new(),
+        positions: Vec::new(),
+    };
+    for cap in captures {
+        let slot = c.alloc_slot();
+        c.locals.push((Arc::clone(cap), slot));
+    }
+    for p in &lambda.params {
+        let slot = c.alloc_slot();
+        c.locals.push((Arc::clone(&p.name), slot));
+    }
+    let params_count = u16::try_from(lambda.params.len()).unwrap_or(u16::MAX);
+    c.emit_expr(&lambda.body, true);
+    c.emit(Op::Return, lambda.body.pos);
+    Chunk {
+        params_count,
+        locals_count: c.max_slot,
+        code: c.code,
+        positions: c.positions,
+    }
+}
+
+impl Compiler<'_> {
+    fn alloc_slot(&mut self) -> u16 {
+        let s = self.next_slot;
+        self.next_slot = self.next_slot.saturating_add(1);
+        if self.next_slot > self.max_slot {
+            self.max_slot = self.next_slot;
+        }
+        s
+    }
+
+    fn lookup_local(&self, name: &Arc<str>) -> Option<u16> {
+        self.locals
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, s)| *s)
+    }
+
+    fn emit(&mut self, op: Op, pos: Pos) -> usize {
+        let idx = self.code.len();
+        self.code.push(op);
+        self.positions.push(pos);
+        idx
+    }
+
+    fn current_pc(&self) -> u32 {
+        u32::try_from(self.code.len()).unwrap_or(u32::MAX)
+    }
+
+    fn patch_jump(&mut self, idx: usize, target: u32) {
+        match &mut self.code[idx] {
+            Op::Jump(t) | Op::JumpIfFalse(t) => *t = target,
+            Op::TryMatch { fail_target, .. } => *fail_target = target,
+            _ => {}
+        }
+    }
+
+    fn emit_expr(&mut self, e: &Expr, is_tail: bool) {
+        let pos = e.pos;
+        match &e.kind {
+            Kind::Int(n) => {
+                self.emit(Op::LoadInt(*n), pos);
+            }
+            Kind::Float(x) => {
+                self.emit(Op::LoadFloat(*x), pos);
+            }
+            Kind::Bool(b) => {
+                self.emit(Op::LoadBool(*b), pos);
+            }
+            Kind::Char(ch) => {
+                self.emit(Op::LoadChar(*ch), pos);
+            }
+            Kind::Text(s) => {
+                self.emit(Op::LoadText(Arc::clone(s)), pos);
+            }
+            Kind::Nil => {
+                self.emit(Op::LoadNil, pos);
+            }
+            Kind::Var(name) => {
+                if let Some(slot) = self.lookup_local(name) {
+                    self.emit(Op::LoadLocal(slot), pos);
+                } else if let Some(&gid) = self.globals.get(name) {
+                    self.emit(Op::LoadGlobal(gid), pos);
+                } else if let Some(b) = Builtin::from_name(name) {
+                    self.emit(Op::LoadBuiltin(b), pos);
+                } else {
+                    #[cfg(feature = "io")]
+                    if self.cmd_names.contains(name) {
+                        self.emit(Op::LoadCommand(Arc::clone(name)), pos);
+                        return;
+                    }
+                    self.emit(Op::LoadNil, pos);
+                }
+            }
+            Kind::List(items) => {
+                for item in items {
+                    self.emit_expr(item, false);
+                }
+                let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
+                self.emit(Op::MakeList(n), pos);
+            }
+            Kind::Set(items) => {
+                for item in items {
+                    self.emit_expr(item, false);
+                }
+                let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
+                self.emit(Op::MakeSet(n), pos);
+            }
+            Kind::Map(pairs) => {
+                for (k, v) in pairs {
+                    self.emit_expr(k, false);
+                    self.emit_expr(v, false);
+                }
+                let n = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
+                self.emit(Op::MakeMap(n), pos);
+            }
+            Kind::If(c, t, f) => {
+                self.emit_expr(c, false);
+                let j_false = self.emit(Op::JumpIfFalse(0), c.pos);
+                self.emit_expr(t, is_tail);
+                let j_end = self.emit(Op::Jump(0), t.pos);
+                let false_pc = self.current_pc();
+                self.patch_jump(j_false, false_pc);
+                self.emit_expr(f, is_tail);
+                let end_pc = self.current_pc();
+                self.patch_jump(j_end, end_pc);
+            }
+            Kind::Let(binds, body) => {
+                let mark_locals = self.locals.len();
+                let mark_slot = self.next_slot;
+                for (pat, val) in binds {
+                    self.emit_expr(val, false);
+                    match &pat.kind {
+                        PatKind::Wild => {
+                            let s = self.alloc_slot();
+                            self.emit(Op::StoreLocal(s), pat.pos);
+                        }
+                        PatKind::Var(name) => {
+                            let s = self.alloc_slot();
+                            self.emit(Op::StoreLocal(s), pat.pos);
+                            self.locals.push((Arc::clone(name), s));
+                        }
+                        _ => {
+                            let rule = self.compile_pat_rule(pat);
+                            let fail = self.emit(
+                                Op::TryMatch {
+                                    rule,
+                                    fail_target: 0,
+                                },
+                                pat.pos,
+                            );
+                            let ok_jump = self.emit(Op::Jump(0), pat.pos);
+                            let fail_pc = self.current_pc();
+                            self.patch_jump(fail, fail_pc);
+                            self.emit(Op::NoMatch, pat.pos);
+                            let ok_pc = self.current_pc();
+                            self.patch_jump(ok_jump, ok_pc);
+                        }
+                    }
+                }
+                self.emit_expr(body, is_tail);
+                self.locals.truncate(mark_locals);
+                self.next_slot = mark_slot;
+            }
+            Kind::Match(scrutinee, arms) => {
+                self.emit_expr(scrutinee, false);
+                let scrut_slot = self.alloc_slot();
+                self.emit(Op::StoreLocal(scrut_slot), scrutinee.pos);
+                let mut end_jumps = Vec::with_capacity(arms.len());
+                for (pat, arm_body) in arms {
+                    let mark_locals = self.locals.len();
+                    let mark_slot = self.next_slot;
+                    self.emit(Op::LoadLocal(scrut_slot), pat.pos);
+                    let rule = self.compile_pat_rule(pat);
+                    let fail_idx = self.emit(
+                        Op::TryMatch {
+                            rule,
+                            fail_target: 0,
+                        },
+                        pat.pos,
+                    );
+                    self.emit_expr(arm_body, is_tail);
+                    end_jumps.push(self.emit(Op::Jump(0), arm_body.pos));
+                    let next_arm_pc = self.current_pc();
+                    self.patch_jump(fail_idx, next_arm_pc);
+                    self.locals.truncate(mark_locals);
+                    self.next_slot = mark_slot;
+                }
+                self.emit(Op::NoMatch, pos);
+                let end_pc = self.current_pc();
+                for j in end_jumps {
+                    self.patch_jump(j, end_pc);
+                }
+            }
+            Kind::Call(items) => {
+                for item in items {
+                    self.emit_expr(item, false);
+                }
+                let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
+                if is_tail {
+                    self.emit(Op::TailCall(argc), pos);
+                } else {
+                    self.emit(Op::Call(argc), pos);
+                }
+            }
+            Kind::Lambda(def) => {
+                let mut free = Vec::new();
+                let mut bound: BTreeSet<Arc<str>> =
+                    def.params.iter().map(|p| Arc::clone(&p.name)).collect();
+                collect_lambda_captures(&def.body, &mut bound, &self.locals, &mut free);
+                let mut capture_names = Vec::with_capacity(free.len());
+                let mut capture_slots = Vec::with_capacity(free.len());
+                for (name, slot) in free {
+                    capture_names.push(name);
+                    capture_slots.push(slot);
+                }
+                let child = compile_lambda(
+                    def,
+                    &capture_names,
+                    self.globals,
+                    self.cmd_names,
+                    self.chunks,
+                );
+                let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+                self.chunks.push(child);
+                self.emit(
+                    Op::MakeClosure {
+                        chunk_id,
+                        capture_slots,
+                    },
+                    pos,
+                );
+            }
+        }
+    }
+
+    fn compile_pat_rule(&mut self, pat: &Pat) -> PatRule {
+        match &pat.kind {
+            PatKind::Wild => PatRule::Wild,
+            PatKind::Var(name) => {
+                let slot = self.alloc_slot();
+                self.locals.push((Arc::clone(name), slot));
+                PatRule::Var(slot)
+            }
+            PatKind::Int(n) => PatRule::Int(*n),
+            PatKind::Bool(b) => PatRule::Bool(*b),
+            PatKind::Text(s) => PatRule::Text(Arc::clone(s)),
+            PatKind::Char(c) => PatRule::Char(*c),
+            PatKind::EmptyList => PatRule::EmptyList,
+            PatKind::Cons(h, t) => {
+                let hr = self.compile_pat_rule(h);
+                let tr = self.compile_pat_rule(t);
+                PatRule::Cons(Box::new(hr), Box::new(tr))
+            }
+            PatKind::Nil => PatRule::Nil,
+            PatKind::Some(inner) => PatRule::Some(Box::new(self.compile_pat_rule(inner))),
+        }
+    }
+}
+
+fn collect_lambda_captures(
+    e: &Expr,
+    bound: &mut BTreeSet<Arc<str>>,
+    outer_locals: &[(Arc<str>, u16)],
+    out: &mut Vec<(Arc<str>, u16)>,
+) {
+    match &e.kind {
+        Kind::Var(name) => {
+            if !bound.contains(name) && !out.iter().any(|(n, _)| n == name) {
+                if let Some((_, slot)) = outer_locals.iter().rev().find(|(n, _)| n == name) {
+                    out.push((Arc::clone(name), *slot));
+                }
+            }
+        }
+        Kind::If(c, t, f) => {
+            collect_lambda_captures(c, bound, outer_locals, out);
+            collect_lambda_captures(t, bound, outer_locals, out);
+            collect_lambda_captures(f, bound, outer_locals, out);
+        }
+        Kind::Let(binds, body) => {
+            let mut added = Vec::new();
+            for (pat, val) in binds {
+                collect_lambda_captures(val, bound, outer_locals, out);
+                let mut pvars = Vec::new();
+                collect_pat_names(pat, &mut pvars);
+                for v in pvars {
+                    if bound.insert(Arc::clone(&v)) {
+                        added.push(v);
+                    }
+                }
+            }
+            collect_lambda_captures(body, bound, outer_locals, out);
+            for v in added {
+                bound.remove(&v);
+            }
+        }
+        Kind::Match(scrut, arms) => {
+            collect_lambda_captures(scrut, bound, outer_locals, out);
+            for (pat, body) in arms {
+                let mut pvars = Vec::new();
+                collect_pat_names(pat, &mut pvars);
+                let mut added = Vec::new();
+                for v in pvars {
+                    if bound.insert(Arc::clone(&v)) {
+                        added.push(v);
+                    }
+                }
+                collect_lambda_captures(body, bound, outer_locals, out);
+                for v in added {
+                    bound.remove(&v);
+                }
+            }
+        }
+        Kind::Call(items) | Kind::List(items) | Kind::Set(items) => {
+            for item in items {
+                collect_lambda_captures(item, bound, outer_locals, out);
+            }
+        }
+        Kind::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_lambda_captures(k, bound, outer_locals, out);
+                collect_lambda_captures(v, bound, outer_locals, out);
+            }
+        }
+        Kind::Lambda(def) => {
+            let mut added = Vec::new();
+            for p in &def.params {
+                if bound.insert(Arc::clone(&p.name)) {
+                    added.push(Arc::clone(&p.name));
+                }
+            }
+            collect_lambda_captures(&def.body, bound, outer_locals, out);
+            for v in added {
+                bound.remove(&v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_pat_names(pat: &Pat, out: &mut Vec<Arc<str>>) {
+    match &pat.kind {
+        PatKind::Var(name) => out.push(Arc::clone(name)),
+        PatKind::Cons(h, t) => {
+            collect_pat_names(h, out);
+            collect_pat_names(t, out);
+        }
+        PatKind::Some(inner) => collect_pat_names(inner, out),
+        _ => {}
+    }
+}

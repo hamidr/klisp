@@ -1,0 +1,965 @@
+use crate::{
+    declare_with, BatchStepResult, BoundaryType, CallError, ChainLimits, Command, CommandSig,
+    CommandType, Dialect, IndexedCommand, IoCache, Journal, JournalError, Key, KeyType, StepResult,
+    Value, DEFAULT_FUEL,
+};
+use proptest::prelude::*;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+fn post_dialect() -> Dialect {
+    Dialect::new().command(CommandSig::new(
+        "post",
+        vec![
+            CommandType::Scalar(BoundaryType::Text),
+            CommandType::Scalar(BoundaryType::Text),
+        ],
+        CommandType::Scalar(BoundaryType::Int),
+    ))
+}
+
+fn refused(dialect: &Dialect, name: &str, source: &str) -> String {
+    match declare_with(dialect, name, source) {
+        Ok(f) => panic!("`{source}` was accepted as {}", f.signature()),
+        Err(d) => d.render(name, source),
+    }
+}
+
+#[test]
+fn io_result_refused_without_io_hint() {
+    let dialect = post_dialect();
+    let err = refused(&dialect, "notify", r#"(fn [url] (post url "hi"))"#);
+    assert!(err.contains("^(io _)"), "{err}");
+    let err_done = refused(&dialect, "done", "(fn [x] (io/done (+ x 1)))");
+    assert!(err_done.contains("^(io _)"), "{err_done}");
+}
+
+#[test]
+fn io_parameter_refused() {
+    let dialect = post_dialect();
+    let err = refused(&dialect, "bad", "(fn [^(io _) m] m)");
+    assert!(err.contains("parameters cannot be hinted ^(io _)"), "{err}");
+    let err_inferred = refused(
+        &dialect,
+        "bad2",
+        "(fn ^(io _) [m] (io/then m (fn [x] (io/done (+ x 1)))))",
+    );
+    assert!(
+        err_inferred.contains("not a boundary type"),
+        "{err_inferred}"
+    );
+}
+
+#[test]
+fn io_type_rules() {
+    let dialect = post_dialect();
+    let f_done = declare_with(&dialect, "d", "(fn ^(io _) [x] (io/done (+ x 1)))").unwrap();
+    assert_eq!(f_done.signature().to_string(), "(int) -> (io int)");
+    assert!(f_done.signature().ret_io);
+
+    let f_then = declare_with(
+        &dialect,
+        "t",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "hi")
+                      (fn [status] (io/done (= status 200)))))"#,
+    )
+    .unwrap();
+    assert_eq!(f_then.signature().to_string(), "(text) -> (io bool)");
+
+    let no_elim = refused(&dialect, "elim", r#"(fn [url] (+ 1 (post url "hi")))"#);
+    assert!(
+        no_elim.contains("expected int, found (io int)"),
+        "{no_elim}"
+    );
+
+    let eq_io = refused(
+        &dialect,
+        "eq_io",
+        "(fn [x] (= (io/done (+ x 1)) (io/done x)))",
+    );
+    assert!(eq_io.contains("cannot be compared"), "{eq_io}");
+
+    let ne_io = refused(
+        &dialect,
+        "ne_io",
+        "(fn [x] (!= (io/done (+ x 1)) (io/done x)))",
+    );
+    assert!(ne_io.contains("cannot be compared"), "{ne_io}");
+
+    let eq_fn = refused(
+        &dialect,
+        "eq_fn",
+        "(fn [x] (= (fn [y] (+ y x)) (fn [z] z)))",
+    );
+    assert!(eq_fn.contains("cannot be compared"), "{eq_fn}");
+}
+
+#[test]
+fn journal_step_drives_post_example() {
+    let dialect = post_dialect();
+    let f = declare_with(
+        &dialect,
+        "notify",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "hi")
+                      (fn [status] (io/done (= status 200)))))"#,
+    )
+    .unwrap();
+    let args = [Value::text("https://example.test")];
+    let mut journal = Journal::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let step0 = f.step(&args, &journal, &limits);
+    assert_eq!(
+        step0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "post".to_string(),
+                args: vec![Value::text("https://example.test"), Value::text("hi")],
+            },
+        }
+    );
+
+    journal.push(
+        "post",
+        vec![Value::text("https://example.test"), Value::text("hi")],
+        Value::Int(200),
+    );
+    let step1 = f.step(&args, &journal, &limits.with_fuel_spent(step0.fuel_used));
+    assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
+}
+
+#[test]
+fn given_cached_step_when_resumed_across_a_chain_then_it_avoids_replay_and_matches_step_result() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "tick",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "loop_io",
+        "(fn ^(io _) [n]
+           (if (<= n 0)
+             (io/done 0)
+             (io/then (tick n)
+                      (fn [next] (loop_io (- next 1))))))",
+    )
+    .unwrap();
+
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let mut cached_fuel = 0u64;
+    let mut uncached_fuel = 0u64;
+    let args = [Value::Int(4)];
+
+    loop {
+        let uncached = f.step(
+            &args,
+            &journal,
+            &ChainLimits::unbounded(DEFAULT_FUEL).with_fuel_spent(uncached_fuel),
+        );
+        uncached_fuel += uncached.fuel_used;
+
+        let cached = f.step_cached(
+            &args,
+            &journal,
+            &mut cache,
+            &ChainLimits::unbounded(DEFAULT_FUEL).with_fuel_spent(cached_fuel),
+        );
+        cached_fuel += cached.fuel_used;
+
+        assert_eq!(cached.result, uncached.result);
+        match cached.result.unwrap() {
+            StepResult::Done(v) => {
+                assert_eq!(v, Value::Int(0));
+                break;
+            }
+            StepResult::Command { index, command } => {
+                let next_n = 4 - (index as i64);
+                journal.push(command.name, command.args, Value::Int(next_n));
+            }
+        }
+    }
+    assert!(
+        cached_fuel < uncached_fuel,
+        "cached fuel {cached_fuel} should be strictly less than uncached replay fuel {uncached_fuel}"
+    );
+}
+
+#[test]
+fn given_cached_step_when_journal_or_args_diverge_from_cache_then_it_falls_back_to_full_replay() {
+    let dialect = post_dialect();
+    let f = declare_with(
+        &dialect,
+        "notify",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "hi")
+                      (fn [status] (io/done (= status 200)))))"#,
+    )
+    .unwrap();
+    let mut cache = IoCache::new();
+    let journal = Journal::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let s0 = f.step_cached(
+        &[Value::text("https://a.test")],
+        &journal,
+        &mut cache,
+        &limits,
+    );
+    assert!(matches!(
+        s0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+
+    let s_other_arg = f.step_cached(
+        &[Value::text("https://b.test")],
+        &journal,
+        &mut cache,
+        &limits,
+    );
+    assert_eq!(
+        s_other_arg.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "post".to_string(),
+                args: vec![Value::text("https://b.test"), Value::text("hi")],
+            },
+        }
+    );
+
+    let mut wrong_journal = Journal::new();
+    wrong_journal.push(
+        "post",
+        vec![Value::text("https://wrong.test"), Value::text("hi")],
+        Value::Int(200),
+    );
+    let diverged = f.step_cached(
+        &[Value::text("https://b.test")],
+        &wrong_journal,
+        &mut cache,
+        &limits,
+    );
+    assert!(matches!(
+        diverged.result,
+        Err(CallError::Journal { index: 0, .. })
+    ));
+}
+
+#[test]
+fn io_combinators_map_and_all_sequence_and_transform_io_values() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "sum_three",
+        "(fn ^(io _) [a b]
+           (io/map (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs))
+                   (io/all '((fetch a) (io/done 10) (fetch b)))))",
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(int, int) -> (io int)");
+
+    let args = [Value::Int(3), Value::Int(4)];
+    let mut journal = Journal::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let s0 = f.step(&args, &journal, &limits);
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch".to_string(),
+                args: vec![Value::Int(3)],
+            },
+        }
+    );
+    journal.push("fetch", vec![Value::Int(3)], Value::Int(30));
+
+    let s1 = f.step(&args, &journal, &limits);
+    assert_eq!(
+        s1.result.unwrap(),
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "fetch".to_string(),
+                args: vec![Value::Int(4)],
+            },
+        }
+    );
+    journal.push("fetch", vec![Value::Int(4)], Value::Int(40));
+
+    let s2 = f.step(&args, &journal, &limits);
+    assert_eq!(s2.result.unwrap(), StepResult::Done(Value::Int(80)));
+
+    let empty = declare_with(
+        &dialect,
+        "empty_all",
+        "(fn ^(io _) []
+           (io/map (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs))
+                   (io/all '())))",
+    )
+    .unwrap();
+    let s_empty = empty.step(&[], &Journal::new(), &limits);
+    assert_eq!(s_empty.result.unwrap(), StepResult::Done(Value::Int(0)));
+}
+
+#[test]
+fn io_error_channel_recovers_with_catch_and_round_trips_journal_errors() {
+    let dialect = post_dialect();
+    let f = declare_with(
+        &dialect,
+        "safe_post",
+        r#"(fn ^(io _) [url]
+             (io/catch
+               (io/then (post url "hi")
+                        (fn [status]
+                          (if (= status 200)
+                            (io/done "ok")
+                            (io/fail (str "bad status")))))
+               (fn [err] (io/done (str "recovered: " err)))))"#,
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(text) -> (io text)");
+
+    let args = [Value::text("https://example.test")];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let mut j_fail = Journal::new();
+    j_fail.push(
+        "post",
+        vec![Value::text("https://example.test"), Value::text("hi")],
+        Value::Int(500),
+    );
+    let out_fail = f.step(&args, &j_fail, &limits);
+    assert_eq!(
+        out_fail.result.unwrap(),
+        StepResult::Done(Value::text("recovered: bad status"))
+    );
+
+    let mut j_cmd_err = Journal::new();
+    j_cmd_err.push_error(
+        "post",
+        vec![Value::text("https://example.test"), Value::text("hi")],
+        "timeout",
+    );
+    let text = j_cmd_err.to_text();
+    assert_eq!(
+        text,
+        r#"{:version 1 :entries [{:command "post" :args ["https://example.test" "hi"] :error "timeout"}]}"#
+    );
+    let decoded = Journal::from_text(&text).expect("journal with :error parses");
+    assert_eq!(decoded, j_cmd_err);
+
+    let out_cmd_err = f.step(&args, &decoded, &limits);
+    assert_eq!(
+        out_cmd_err.result.unwrap(),
+        StepResult::Done(Value::text("recovered: timeout"))
+    );
+
+    let uncaught = declare_with(
+        &dialect,
+        "uncaught_post",
+        r#"(fn ^(io _) [url] (post url "hi"))"#,
+    )
+    .unwrap();
+    let out_uncaught = uncaught.step(&args, &decoded, &limits);
+    assert_eq!(
+        out_uncaught.result,
+        Err(CallError::IoError("timeout".to_string()))
+    );
+}
+
+#[test]
+fn io_applicative_batch_emits_frontier_commands_in_one_step_and_completes() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "fetch_pair",
+        "(fn ^(io _) [a b]
+           (io/map (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs))
+                   (io/both (fetch a) (fetch b))))",
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(int, int) -> (io int)");
+
+    let args = [Value::Int(10), Value::Int(20)];
+    let mut journal = Journal::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let b0 = f.step_batch(&args, &journal, &limits);
+    assert_eq!(
+        b0.result.unwrap(),
+        BatchStepResult::Commands(vec![
+            IndexedCommand {
+                index: 0,
+                command: Command {
+                    name: "fetch".to_string(),
+                    args: vec![Value::Int(10)],
+                },
+            },
+            IndexedCommand {
+                index: 1,
+                command: Command {
+                    name: "fetch".to_string(),
+                    args: vec![Value::Int(20)],
+                },
+            },
+        ])
+    );
+
+    journal.push("fetch", vec![Value::Int(10)], Value::Int(100));
+    journal.push("fetch", vec![Value::Int(20)], Value::Int(200));
+
+    let b1 = f.step_batch(&args, &journal, &limits.with_fuel_spent(b0.fuel_used));
+    assert_eq!(b1.result.unwrap(), BatchStepResult::Done(Value::Int(300)));
+}
+
+#[test]
+fn io_cache_snapshot_round_trip_resumes_across_instances_without_replaying_prefix() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "tick",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let src = "(fn ^(io _) [n]
+                 (if (<= n 0)
+                   (io/done 0)
+                   (io/then (tick n)
+                            (fn [next] (loop_io (- next 1))))))";
+    let f1 = declare_with(&dialect, "loop_io", src).unwrap();
+    let artifact_text = f1.to_artifact_text();
+    let f2 = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let args = [Value::Int(3)];
+
+    for expected_idx in 0..2 {
+        let out = f1.step_cached(
+            &args,
+            &journal,
+            &mut cache,
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+        );
+        match out.result.unwrap() {
+            StepResult::Command { index, command } => {
+                assert_eq!(index, expected_idx);
+                let next_n = 3 - (index as i64);
+                journal.push(command.name, command.args, Value::Int(next_n));
+            }
+            other => panic!("expected command, got {other:?}"),
+        }
+    }
+
+    let snapshot_text = cache.to_text();
+    let mut restored_cache = IoCache::from_text(&snapshot_text).expect("valid cache snapshot");
+
+    let cached_step2 = f2.step_cached(
+        &args,
+        &journal,
+        &mut restored_cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let uncached_step2 = f2.step(&args, &journal, &ChainLimits::unbounded(DEFAULT_FUEL));
+    assert_eq!(cached_step2.result, uncached_step2.result);
+    assert!(
+        cached_step2.fuel_used < uncached_step2.fuel_used,
+        "restored snapshot fuel {} must be less than full replay fuel {}",
+        cached_step2.fuel_used,
+        uncached_step2.fuel_used
+    );
+}
+
+#[test]
+fn given_recompiled_function_with_different_body_when_resumed_with_old_cache_then_it_detects_change_and_replays(
+) {
+    let dialect = post_dialect();
+    let f_v1 = declare_with(
+        &dialect,
+        "notify",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "hi")
+                      (fn [status] (io/done (= status 200)))))"#,
+    )
+    .unwrap();
+    let f_v2 = declare_with(
+        &dialect,
+        "notify",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "hi")
+                      (fn [status] (io/done (= status 201)))))"#,
+    )
+    .unwrap();
+
+    let args = [Value::text("https://example.test")];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let s0 = f_v1.step_cached(&args, &journal, &mut cache, &limits);
+    assert!(matches!(
+        s0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+
+    let snap_text = cache.to_text();
+    let mut restored_cache = IoCache::from_text(&snap_text).unwrap();
+
+    journal.push(
+        "post",
+        vec![Value::text("https://example.test"), Value::text("hi")],
+        Value::Int(200),
+    );
+    let out_on_v2 = f_v2.step_cached(&args, &journal, &mut restored_cache, &limits);
+    assert_eq!(
+        out_on_v2.result.unwrap(),
+        StepResult::Done(Value::Bool(false))
+    );
+}
+
+#[test]
+fn given_cache_with_map_catch_and_all_frames_when_serialized_then_it_round_trips_and_resumes() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "complex_io",
+        "(fn ^(io _) [a b]
+           (io/catch
+             (io/map (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs))
+                     (io/all '((fetch a) (fetch b))))
+             (fn [err] (io/done -1))))",
+    )
+    .unwrap();
+
+    let args = [Value::Int(1), Value::Int(2)];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let s0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert!(matches!(
+        s0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+
+    let text0 = cache.to_text();
+    let mut cache0 = IoCache::from_text(&text0).expect("map/catch/all snapshot parses");
+    journal.push("fetch", vec![Value::Int(1)], Value::Int(10));
+
+    let s1 = f.step_cached(&args, &journal, &mut cache0, &limits);
+    assert!(matches!(
+        s1.result,
+        Ok(StepResult::Command { index: 1, .. })
+    ));
+
+    let text1 = cache0.to_text();
+    let mut cache1 = IoCache::from_text(&text1).expect("second step snapshot parses");
+    journal.push("fetch", vec![Value::Int(2)], Value::Int(20));
+
+    let s2 = f.step_cached(&args, &journal, &mut cache1, &limits);
+    assert_eq!(s2.result.unwrap(), StepResult::Done(Value::Int(30)));
+}
+
+#[test]
+fn given_large_journal_result_when_replayed_under_small_memory_budget_then_it_fails_with_memory() {
+    use crate::{Budget, BudgetExceeded, Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct CapBudget {
+        live: AtomicUsize,
+        cap: usize,
+    }
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let next = self.live.fetch_add(bytes, Ordering::SeqCst) + bytes;
+            if next > self.cap {
+                self.live.fetch_sub(bytes, Ordering::SeqCst);
+                Err(BudgetExceeded)
+            } else {
+                Ok(())
+            }
+        }
+        fn release(&self, bytes: usize) {
+            self.live.fetch_sub(bytes, Ordering::SeqCst);
+        }
+    }
+
+    let dialect = Dialect::new().command(CommandSig::new(
+        "read_file",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Scalar(BoundaryType::Text),
+    ));
+    let f = declare_with(
+        &dialect,
+        "reader",
+        r#"(fn ^(io _) [path] (read_file path))"#,
+    )
+    .unwrap();
+
+    let mut journal = Journal::new();
+    let big_payload = "x".repeat(8_192);
+    journal.push(
+        "read_file",
+        vec![Value::text("a.txt")],
+        Value::text(&big_payload),
+    );
+
+    let budget = CapBudget {
+        live: AtomicUsize::new(0),
+        cap: 1_024,
+    };
+    let limits = ChainLimits::new(Limits::unbounded(DEFAULT_FUEL).with_budget(&budget));
+    let out = f.step(&[Value::text("a.txt")], &journal, &limits);
+    assert_eq!(out.result, Err(CallError::Memory));
+    assert_eq!(budget.live.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn chain_limits_hits_steps_fuel_result_type_and_journal() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "tick",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "loop_io",
+        "(fn ^(io _) [n]
+           (if (<= n 0)
+             (io/done 0)
+             (io/then (tick n)
+                      (fn [next] (loop_io (- next 1))))))",
+    )
+    .unwrap();
+
+    let mut journal = Journal::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL).with_max_steps(2);
+    for i in 0..2 {
+        let out = f.step(&[Value::Int(5)], &journal, &limits);
+        match out.result.unwrap() {
+            StepResult::Command { index, command } => {
+                assert_eq!(index, i);
+                let next_n = 5 - (i as i64);
+                journal.push(command.name, command.args, Value::Int(next_n));
+            }
+            other => panic!("expected command, got {other:?}"),
+        }
+    }
+    let over_steps = f.step(&[Value::Int(5)], &journal, &limits);
+    assert_eq!(over_steps.result, Err(CallError::Steps));
+
+    let mut bad_type = Journal::new();
+    bad_type.push("tick", vec![Value::Int(5)], Value::text("not-an-int"));
+    let res_type = f.step(
+        &[Value::Int(5)],
+        &bad_type,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(
+        res_type.result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "tick".to_string(),
+        })
+    );
+
+    let mut wrong_cmd = Journal::new();
+    wrong_cmd.push("other", vec![Value::Int(5)], Value::Int(5));
+    let diverged_cmd = f.step(
+        &[Value::Int(5)],
+        &wrong_cmd,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert!(matches!(
+        diverged_cmd.result,
+        Err(CallError::Journal { index: 0, .. })
+    ));
+
+    let mut wrong_args = Journal::new();
+    wrong_args.push("tick", vec![Value::Int(99)], Value::Int(5));
+    let diverged_args = f.step(
+        &[Value::Int(5)],
+        &wrong_args,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert!(matches!(
+        diverged_args.result,
+        Err(CallError::Journal { index: 0, .. })
+    ));
+
+    let mut extra = Journal::new();
+    extra.push("tick", vec![Value::Int(0)], Value::Int(0));
+    let trailing = f.step(
+        &[Value::Int(0)],
+        &extra,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert!(matches!(
+        trailing.result,
+        Err(CallError::Journal { index: 0, .. })
+    ));
+
+    let mut fuel_journal = Journal::new();
+    let step0 = f.step(
+        &[Value::Int(3)],
+        &fuel_journal,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let first_cost = step0.fuel_used;
+    fuel_journal.push("tick", vec![Value::Int(3)], Value::Int(3));
+    let tight = ChainLimits::unbounded(first_cost + 1).with_fuel_spent(first_cost);
+    let out_of_fuel = f.step(&[Value::Int(3)], &fuel_journal, &tight);
+    assert_eq!(out_of_fuel.result, Err(CallError::Fuel));
+}
+
+#[test]
+fn command_containers_accept_list_and_map_and_refuse_mismatches() {
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "batch",
+            vec![CommandType::list(CommandType::Scalar(BoundaryType::Int))],
+            CommandType::map(KeyType::Text, CommandType::Scalar(BoundaryType::Int)),
+        ))
+        .command(CommandSig::new(
+            "fetch_ids",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::list(CommandType::Scalar(BoundaryType::Int)),
+        ));
+
+    let f = declare_with(
+        &dialect,
+        "lookup",
+        r#"(fn ^(io _) [tag]
+             (io/then (fetch_ids tag)
+                      (fn [ids]
+                        (io/then (batch ids)
+                                 (fn [m] (io/done (get_or m "total" 0)))))))"#,
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(text) -> (io int)");
+
+    let bad_arg = refused(
+        &dialect,
+        "bad_batch",
+        r#"(fn ^(io _) [] (batch '("a" "b")))"#,
+    );
+    assert!(
+        bad_arg.contains("expected (list int), found (list text)"),
+        "{bad_arg}"
+    );
+
+    let mut journal = Journal::new();
+    let s0 = f.step(
+        &[Value::text("k")],
+        &journal,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch_ids".to_string(),
+                args: vec![Value::text("k")],
+            },
+        }
+    );
+
+    let mut bad_list = Journal::new();
+    bad_list.push(
+        "fetch_ids",
+        vec![Value::text("k")],
+        Value::list(vec![Value::text("bad")]),
+    );
+    assert!(matches!(
+        f.step(
+            &[Value::text("k")],
+            &bad_list,
+            &ChainLimits::unbounded(DEFAULT_FUEL)
+        )
+        .result,
+        Err(CallError::ResultType { index: 0, .. })
+    ));
+
+    let ids = Value::list(vec![Value::Int(1), Value::Int(2)]);
+    journal.push("fetch_ids", vec![Value::text("k")], ids.clone());
+    let s1 = f.step(
+        &[Value::text("k")],
+        &journal,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(
+        s1.result.unwrap(),
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "batch".to_string(),
+                args: vec![ids.clone()],
+            },
+        }
+    );
+
+    let mut bad_map = BTreeMap::new();
+    bad_map.insert(Key::Text(Arc::from("total")), Value::text("wrong"));
+    let mut bad_map_journal = journal.clone();
+    bad_map_journal.push("batch", vec![ids.clone()], Value::Map(Arc::new(bad_map)));
+    assert!(matches!(
+        f.step(
+            &[Value::text("k")],
+            &bad_map_journal,
+            &ChainLimits::unbounded(DEFAULT_FUEL)
+        )
+        .result,
+        Err(CallError::ResultType { index: 1, .. })
+    ));
+
+    let mut good_map = BTreeMap::new();
+    good_map.insert(Key::Text(Arc::from("total")), Value::Int(42));
+    journal.push("batch", vec![ids], Value::Map(Arc::new(good_map)));
+    let s2 = f.step(
+        &[Value::text("k")],
+        &journal,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(s2.result.unwrap(), StepResult::Done(Value::Int(42)));
+}
+
+#[test]
+fn journal_corpus_v1_resumes_and_checks_version() {
+    let text = include_str!("../tests/corpus/journals/v1/post_and_containers.klisp");
+    let journal = Journal::from_text(text).expect("v1 corpus journal parses");
+    assert_eq!(journal.len(), 2);
+
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "post",
+            vec![
+                CommandType::Scalar(BoundaryType::Text),
+                CommandType::Scalar(BoundaryType::Text),
+            ],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "batch",
+            vec![CommandType::list(CommandType::Scalar(BoundaryType::Int))],
+            CommandType::map(KeyType::Text, CommandType::Scalar(BoundaryType::Int)),
+        ));
+
+    let f = declare_with(
+        &dialect,
+        "resume_v1",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "hello")
+                      (fn [status]
+                        (io/then (batch '(1 2))
+                                 (fn [m] (io/done (+ status (get_or m "ok" 0))))))))"#,
+    )
+    .unwrap();
+
+    let out = f.step(
+        &[Value::text("https://example.test")],
+        &journal,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), StepResult::Done(Value::Int(207)));
+
+    assert_eq!(
+        Journal::from_text("{:version 99 :entries []}"),
+        Err(JournalError::UnsupportedVersion(99))
+    );
+}
+
+fn arb_scalar() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        any::<i64>().prop_map(Value::Int),
+        (-1e9f64..1e9f64)
+            .prop_filter("finite", |x| x.is_finite())
+            .prop_map(Value::Float),
+        any::<bool>().prop_map(Value::Bool),
+        "[a-zA-Z0-9 _\\-\"\\\\\n\t]{0,16}".prop_map(|s| Value::text(&s)),
+    ]
+}
+
+fn arb_journal_value() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        arb_scalar(),
+        Just(Value::nil()),
+        arb_scalar().prop_map(Value::some),
+    ];
+    leaf.prop_recursive(2, 16, 4, |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..4).prop_map(Value::list),
+            prop::collection::btree_map(
+                prop_oneof![
+                    any::<i64>().prop_map(Key::Int),
+                    any::<bool>().prop_map(Key::Bool),
+                    "[a-z]{1,6}".prop_map(|s| Key::Text(Arc::from(s))),
+                ],
+                inner,
+                0..4,
+            )
+            .prop_map(|m| Value::Map(Arc::new(m))),
+        ]
+    })
+}
+
+proptest! {
+    #[test]
+    fn journal_step_is_deterministic(status in 100i64..600, url in "[a-z]{1,12}") {
+        let dialect = post_dialect();
+        let f = declare_with(
+            &dialect,
+            "notify",
+            r#"(fn ^(io _) [url]
+                 (io/then (post url "hi")
+                          (fn [status] (io/done (= status 200)))))"#,
+        )
+        .unwrap();
+        let mut journal = Journal::new();
+        journal.push(
+            "post",
+            vec![Value::text(&url), Value::text("hi")],
+            Value::Int(status),
+        );
+        let args = [Value::text(&url)];
+        let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+        let a = f.step(&args, &journal, &limits);
+        let b = f.step(&args, &journal, &limits);
+        prop_assert_eq!(a.result, b.result);
+        prop_assert_eq!(a.fuel_used, b.fuel_used);
+    }
+
+    #[test]
+    fn journal_corpus_round_trips_all_value_shapes(
+        entries in prop::collection::vec(
+            ("[a-z_]{1,8}", prop::collection::vec(arb_journal_value(), 0..3), arb_journal_value()),
+            0..4,
+        )
+    ) {
+        let mut journal = Journal::new();
+        for (cmd, args, res) in entries {
+            journal.push(cmd, args, res);
+        }
+        let text = journal.to_text();
+        let decoded = Journal::from_text(&text).expect("serialized journal must parse");
+        prop_assert_eq!(journal, decoded);
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "klisp-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+klisp = { path = "..", features = ["io"] }
+
+[[bin]]
+name = "declare_and_step"
+path = "fuzz_targets/declare_and_step.rs"
+test = false
+doc = false
+bench = false

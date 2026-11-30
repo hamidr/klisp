@@ -1,0 +1,38 @@
+[package]
+name = "klisp"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Hamid"]
+description = "An embeddable, statically typed, pure Clojure-flavored Lisp for Rust hosts."
+repository = "https://github.com/hamidr/klisp"
+exclude = ["fuzz/"]
+
+[features]
+default = []
+macros = []
+include = []
+io = []
+modules = []
+fs-loader = ["include"]
+
+[dependencies]
+clojure-reader = { version = "=0.7.1", features = ["unstable"] }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+proptest = "1"
+
+# Per-call cost and compile cost. Local-only, gated on `KLISP_RUN_BENCH=1`.
+#
+# Run with:
+#   KLISP_RUN_BENCH=1 cargo bench --bench function_cost
+[[bench]]
+name = "function_cost"
+harness = false
+
+[[bench]]
+name = "step_replay"
+harness = false
+required-features = ["io"]

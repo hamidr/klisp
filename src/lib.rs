@@ -1,0 +1,534 @@
+#![doc = include_str!("../README.md")]
+
+mod artifact;
+mod ast;
+mod budget;
+mod builtins;
+mod bytecode;
+mod diag;
+mod edn_codec;
+mod eval;
+#[cfg(feature = "io")]
+mod io;
+#[cfg(feature = "io")]
+mod journal;
+mod lower;
+#[cfg(feature = "macros")]
+mod macros;
+#[cfg(any(feature = "modules", feature = "include"))]
+mod module;
+mod signature;
+mod syntax;
+mod typer;
+mod types;
+mod value;
+
+#[cfg(test)]
+mod builtin_tests;
+#[cfg(test)]
+mod call_tests;
+#[cfg(test)]
+mod core_tests;
+#[cfg(all(test, feature = "io"))]
+mod io_tests;
+#[cfg(test)]
+mod lower_tests;
+#[cfg(all(test, feature = "macros"))]
+mod macro_tests;
+#[cfg(all(test, any(feature = "modules", feature = "include")))]
+mod module_tests;
+#[cfg(test)]
+mod testkit;
+#[cfg(test)]
+mod typing_tests;
+
+pub use artifact::ArtifactError;
+pub use ast::Pos;
+pub use budget::{
+    Budget, BudgetExceeded, Limits, Unlimited, CANCEL_POLL_STEPS, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
+};
+pub use diag::Diagnostic;
+#[cfg(feature = "io")]
+pub use io::{
+    BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandType,
+    IndexedCommand, IoCache, Journal, JournalEntry, KeyType, StepOutcome, StepResult,
+    DEFAULT_MAX_STEPS,
+};
+#[cfg(feature = "io")]
+pub use journal::JournalError;
+#[cfg(feature = "macros")]
+pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPANSION_NODES};
+#[cfg(feature = "fs-loader")]
+pub use module::read_confined_file;
+#[cfg(feature = "modules")]
+pub use module::{declare_module, Module};
+pub use signature::{BoundaryType, Signature};
+pub use syntax::{SourceLimits, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES};
+pub use value::{Key, ListVal, Value};
+
+/// Opt-in standard prelude defining `pred`, `action`, and `io/do`.
+///
+/// This prelude is never loaded by default. Register it on a [`Dialect`] with
+/// [`Dialect::with_standard_prelude`] or [`Dialect::prelude`].
+#[cfg(feature = "macros")]
+pub const STANDARD_PRELUDE: &str = include_str!("../prelude/standard.klisp");
+
+use eval::Program;
+#[cfg(not(feature = "io"))]
+use eval::Stop;
+use std::sync::Arc;
+
+#[cfg(feature = "include")]
+type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// Host configuration passed to [`declare_with`].
+#[derive(Clone, Default)]
+pub struct Dialect {
+    pub(crate) source_limits: SourceLimits,
+    #[cfg(feature = "io")]
+    commands: Vec<CommandSig>,
+    #[cfg(feature = "macros")]
+    preludes: Vec<String>,
+    #[cfg(feature = "macros")]
+    expansion_limits: ExpansionLimits,
+    #[cfg(feature = "include")]
+    loader: Option<IncludeLoader>,
+}
+
+impl std::fmt::Debug for Dialect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("Dialect");
+        s.field("source_limits", &self.source_limits);
+        #[cfg(feature = "io")]
+        s.field("commands", &self.commands);
+        #[cfg(feature = "macros")]
+        {
+            s.field("preludes", &self.preludes);
+            s.field("expansion_limits", &self.expansion_limits);
+        }
+        #[cfg(feature = "include")]
+        s.field("has_loader", &self.loader.is_some());
+        s.finish()
+    }
+}
+
+impl Dialect {
+    /// Creates an empty dialect with no registered commands or preludes.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the maximum source byte length and delimiter nesting depth for declarations.
+    pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
+        self.source_limits = limits;
+        self
+    }
+
+    /// Returns the active source byte length and delimiter nesting bounds.
+    pub fn source_limits(&self) -> SourceLimits {
+        self.source_limits
+    }
+
+    /// Registers a host IO command with its typed signature.
+    #[cfg(feature = "io")]
+    pub fn command(mut self, sig: CommandSig) -> Self {
+        self.commands.push(sig);
+        self
+    }
+
+    /// Returns the registered host IO commands.
+    #[cfg(feature = "io")]
+    pub fn commands(&self) -> &[CommandSig] {
+        &self.commands
+    }
+
+    /// Registers a macro prelude source containing `defsyntax` definitions.
+    #[cfg(feature = "macros")]
+    pub fn prelude(mut self, source: impl Into<String>) -> Self {
+        self.preludes.push(source.into());
+        self
+    }
+
+    /// Registers the opt-in [`STANDARD_PRELUDE`] (`pred`, `action`, `io/do`).
+    ///
+    /// The standard prelude is never loaded by default; hosts call this method
+    /// when they want the standard function-kind and IO macros in scope.
+    #[cfg(feature = "macros")]
+    pub fn with_standard_prelude(self) -> Self {
+        self.prelude(STANDARD_PRELUDE)
+    }
+
+    /// Returns the registered macro prelude sources in registration order.
+    #[cfg(feature = "macros")]
+    pub fn preludes(&self) -> &[String] {
+        &self.preludes
+    }
+
+    /// Sets the nesting depth and node budget for macro expansion.
+    #[cfg(feature = "macros")]
+    pub fn with_expansion_limits(mut self, limits: ExpansionLimits) -> Self {
+        self.expansion_limits = limits;
+        self
+    }
+
+    /// Returns the active macro expansion bounds.
+    #[cfg(feature = "macros")]
+    pub fn expansion_limits(&self) -> ExpansionLimits {
+        self.expansion_limits
+    }
+
+    /// Registers a custom source loader for `(include "name")` forms.
+    #[cfg(feature = "include")]
+    pub fn with_loader<F>(mut self, loader: F) -> Self
+    where
+        F: Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    {
+        self.loader = Some(Arc::new(loader));
+        self
+    }
+
+    /// Registers a confined file-system loader rooted at `root`.
+    ///
+    /// Relative paths with `..` or absolute paths escaping `root` are refused.
+    #[cfg(feature = "fs-loader")]
+    pub fn with_fs_loader(self, root: impl Into<std::path::PathBuf>) -> Self {
+        let root = root.into();
+        self.with_loader(move |name| module::load_confined_file(&root, name))
+    }
+}
+
+pub(crate) struct Core {
+    pub(crate) program: Program,
+    pub(crate) lambda: Arc<ast::Lambda>,
+    pub(crate) inferred: typer::Inferred,
+    pub(crate) expanded: String,
+}
+
+pub(crate) struct Compiled {
+    pub(crate) program: Program,
+    pub(crate) signature: Signature,
+    pub(crate) expanded: String,
+}
+
+#[cfg(test)]
+pub(crate) fn compile_core(name: &str, source: &str) -> Result<Core, Diagnostic> {
+    compile_core_with(&Dialect::default(), name, source)
+}
+
+#[allow(unused_variables)]
+pub(crate) fn compile_core_with(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+) -> Result<Core, Diagnostic> {
+    #[cfg(test)]
+    lower::bump_reads();
+    #[cfg(feature = "macros")]
+    let expanded_node = {
+        #[cfg(feature = "include")]
+        let (local_defs, body) = module::parse_declaration_with_includes(dialect, name, source)?;
+        #[cfg(not(feature = "include"))]
+        let (local_defs, body) =
+            syntax::parse_declaration_forms_with(source, dialect.source_limits)?;
+        macros::expand_declaration(
+            &dialect.preludes,
+            &local_defs,
+            body,
+            dialect.expansion_limits,
+        )?
+    };
+    #[cfg(not(feature = "macros"))]
+    let expanded_node = syntax::parse_single_form_with(source, dialect.source_limits)?;
+    let lambda = lower::lower_form(&expanded_node)?;
+    let expanded = syntax::format_syntax(&expanded_node);
+    let inferred = typer::check_lambda(
+        name,
+        &lambda,
+        #[cfg(feature = "io")]
+        &dialect.commands,
+    )
+    .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+    let program = Program::new_single(
+        Arc::from(name),
+        &lambda,
+        #[cfg(feature = "io")]
+        dialect.commands.clone(),
+    );
+    Ok(Core {
+        program,
+        lambda,
+        inferred,
+        expanded,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn compile(name: &str, source: &str) -> Result<Compiled, Diagnostic> {
+    compile_with(&Dialect::default(), name, source)
+}
+
+pub(crate) fn compile_with(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+) -> Result<Compiled, Diagnostic> {
+    let core = compile_core_with(dialect, name, source)?;
+    let signature = signature::from_inferred(&core.inferred, &core.lambda)?;
+    Ok(Compiled {
+        program: core.program,
+        signature,
+        expanded: core.expanded,
+    })
+}
+
+/// A type-checked function compiled to stack bytecode.
+#[derive(Debug)]
+pub struct CompiledFn {
+    program: Program,
+    signature: Signature,
+    expanded: String,
+}
+
+/// Runtime error returned when evaluating a [`CompiledFn`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum CallError {
+    Arity {
+        expected: usize,
+        found: usize,
+    },
+    ArgType {
+        index: usize,
+        expected: BoundaryType,
+        found: &'static str,
+    },
+    Fuel,
+    Cancelled,
+    Memory,
+    #[cfg(feature = "io")]
+    Steps,
+    #[cfg(feature = "io")]
+    ResultType {
+        index: usize,
+        command: String,
+    },
+    #[cfg(feature = "io")]
+    Journal {
+        index: usize,
+        reason: String,
+    },
+    #[cfg(feature = "io")]
+    IoError(String),
+    Body {
+        reason: String,
+        pos: Pos,
+    },
+}
+
+/// Result and fuel consumed by one [`CompiledFn::call`] invocation.
+#[derive(Debug)]
+pub struct CallOutcome {
+    pub result: Result<Value, CallError>,
+    pub fuel_used: u64,
+}
+
+/// Declares a pure function using the default empty [`Dialect`].
+pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
+    declare_with(&Dialect::default(), name, source)
+}
+
+/// Declares and type-checks a function against a host [`Dialect`].
+pub fn declare_with(dialect: &Dialect, name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
+    let c = compile_with(dialect, name, source)?;
+    Ok(CompiledFn {
+        program: c.program,
+        signature: c.signature,
+        expanded: c.expanded,
+    })
+}
+
+fn accepts(expected: BoundaryType, v: &Value) -> bool {
+    matches!(
+        (expected, v),
+        (BoundaryType::Int, Value::Int(_))
+            | (BoundaryType::Float, Value::Float(_))
+            | (BoundaryType::Bool, Value::Bool(_))
+            | (BoundaryType::Text, Value::Text(_))
+    )
+}
+
+impl CompiledFn {
+    /// Returns the declared name of the function.
+    pub fn name(&self) -> &str {
+        &self.program.name
+    }
+
+    /// Returns the inferred boundary type signature of the function.
+    pub fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    /// Returns the definition as macro-free klisp source.
+    ///
+    /// Declaring the returned source again requires no macro prelude and
+    /// produces the same [`Signature`] and evaluation behavior, allowing hosts
+    /// to store either the original source or its expansion.
+    pub fn expanded(&self) -> &str {
+        &self.expanded
+    }
+
+    /// Serializes this compiled function (signature, expanded source, and
+    /// bytecode chunks) to versioned EDN text.
+    pub fn to_artifact_text(&self) -> String {
+        artifact::fn_to_text(self)
+    }
+
+    /// Restores a [`CompiledFn`] from versioned EDN text produced by
+    /// [`CompiledFn::to_artifact_text`] without re-running macro expansion or
+    /// Hindley-Milner type inference.
+    pub fn from_artifact_text(text: &str) -> Result<Self, ArtifactError> {
+        artifact::fn_from_text(text, SourceLimits::default())
+    }
+
+    /// Restores a [`CompiledFn`] from versioned EDN text under custom
+    /// [`SourceLimits`].
+    pub fn from_artifact_text_with(
+        text: &str,
+        limits: SourceLimits,
+    ) -> Result<Self, ArtifactError> {
+        artifact::fn_from_text(text, limits)
+    }
+
+    fn check_args(&self, args: &[Value]) -> Result<(), CallError> {
+        if args.len() != self.signature.params.len() {
+            return Err(CallError::Arity {
+                expected: self.signature.params.len(),
+                found: args.len(),
+            });
+        }
+        for (index, (arg, expected)) in args.iter().zip(&self.signature.params).enumerate() {
+            if !accepts(*expected, arg) {
+                return Err(CallError::ArgType {
+                    index,
+                    expected: *expected,
+                    found: arg.type_name(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates a function by replaying `journal` and stopping at the next
+    /// unrecorded IO command or the final return value.
+    #[cfg(feature = "io")]
+    pub fn step(&self, args: &[Value], journal: &Journal, limits: &ChainLimits<'_>) -> StepOutcome {
+        if let Err(e) = self.check_args(args) {
+            return StepOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
+        }
+        io::drive_step(
+            &self.program,
+            args.to_vec(),
+            self.signature.ret_optional,
+            self.signature.ret_io,
+            journal,
+            limits,
+        )
+    }
+
+    /// Evaluates or resumes an IO function using an in-memory [`IoCache`] to
+    /// avoid replaying prior steps when `journal` extends the cached prefix.
+    #[cfg(feature = "io")]
+    pub fn step_cached(
+        &self,
+        args: &[Value],
+        journal: &Journal,
+        cache: &mut IoCache,
+        limits: &ChainLimits<'_>,
+    ) -> StepOutcome {
+        if let Err(e) = self.check_args(args) {
+            return StepOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
+        }
+        io::drive_step_cached(
+            &self.program,
+            args.to_vec(),
+            self.signature.ret_optional,
+            self.signature.ret_io,
+            journal,
+            cache,
+            limits,
+        )
+    }
+
+    /// Evaluates an IO function by replaying `journal` and collecting the batch
+    /// of all unrecorded frontier IO commands across ready `io/both` and
+    /// `io/all` branches.
+    #[cfg(feature = "io")]
+    pub fn step_batch(
+        &self,
+        args: &[Value],
+        journal: &Journal,
+        limits: &ChainLimits<'_>,
+    ) -> BatchStepOutcome {
+        if let Err(e) = self.check_args(args) {
+            return BatchStepOutcome {
+                result: Err(e),
+                fuel_used: 0,
+            };
+        }
+        io::drive_step_batch(
+            &self.program,
+            args.to_vec(),
+            self.signature.ret_optional,
+            self.signature.ret_io,
+            journal,
+            limits,
+        )
+    }
+
+    /// Calls a pure function with `args` under the fuel, stack, cancellation,
+    /// and memory `limits`.
+    pub fn call(&self, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
+        #[cfg(feature = "io")]
+        {
+            let outcome = self.step(args, &Journal::new(), &ChainLimits::new(*limits));
+            let result = match outcome.result {
+                Ok(StepResult::Done(v)) => Ok(v),
+                Ok(StepResult::Command { .. }) => Err(CallError::Body {
+                    reason: "IO function must be run with step".to_string(),
+                    pos: Pos::default(),
+                }),
+                Err(e) => Err(e),
+            };
+            CallOutcome {
+                result,
+                fuel_used: outcome.fuel_used,
+            }
+        }
+        #[cfg(not(feature = "io"))]
+        {
+            if let Err(e) = self.check_args(args) {
+                return CallOutcome {
+                    result: Err(e),
+                    fuel_used: 0,
+                };
+            }
+            let (result, fuel_used) = eval::run_with(&self.program, args.to_vec(), limits);
+            let result = match result {
+                Ok(v) if self.signature.ret_optional && !matches!(v, Value::Option(_)) => {
+                    Ok(Value::some(v))
+                }
+                Ok(v) => Ok(v),
+                Err(Stop::Fuel) => Err(CallError::Fuel),
+                Err(Stop::Cancelled) => Err(CallError::Cancelled),
+                Err(Stop::Memory) => Err(CallError::Memory),
+                Err(Stop::Body(reason, pos)) => Err(CallError::Body { reason, pos }),
+            };
+            CallOutcome { result, fuel_used }
+        }
+    }
+}

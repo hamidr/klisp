@@ -1,0 +1,817 @@
+use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
+use crate::builtins::Builtin;
+use crate::types::{Infer, Type};
+use std::sync::Arc;
+
+#[derive(Debug)]
+pub(crate) struct TypeError {
+    pub(crate) msg: String,
+    pub(crate) pos: Pos,
+}
+
+#[derive(Debug)]
+pub(crate) struct Inferred {
+    pub(crate) params: Vec<Type>,
+    pub(crate) ret: Type,
+}
+
+enum Want {
+    Num,
+    Ord,
+    Eq,
+    Key(&'static str),
+}
+
+fn is_equatable(t: &Type) -> bool {
+    match t {
+        Type::Var(_) | Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => true,
+        Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable(e),
+        Type::Map(k, v) => is_equatable(k) && is_equatable(v),
+        Type::Fn(..) => false,
+        #[cfg(feature = "io")]
+        Type::Io(_) => false,
+    }
+}
+
+struct Constraint {
+    ty: Type,
+    pos: Pos,
+    want: Want,
+}
+
+pub(crate) fn check_lambda(
+    name: &str,
+    lambda: &Lambda,
+    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+) -> Result<Inferred, TypeError> {
+    let mut c = Checker {
+        infer: Infer::default(),
+        vars: Vec::new(),
+        self_name: name,
+        self_ty: Type::Int,
+        #[cfg(feature = "io")]
+        commands,
+        #[cfg(feature = "modules")]
+        defs: std::collections::BTreeMap::new(),
+        constraints: Vec::new(),
+    };
+    c.self_ty = c.infer.fresh();
+    let ty = c.lambda(lambda)?;
+    let self_ty = c.self_ty.clone();
+    c.expect(&self_ty, &ty, lambda.pos)?;
+    c.settle()?;
+    match c.infer.resolve(&ty) {
+        Type::Fn(params, ret) => Ok(Inferred { params, ret: *ret }),
+        _ => Err(TypeError {
+            msg: "declaration is not a function".to_string(),
+            pos: lambda.pos,
+        }),
+    }
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn check_module_defs(
+    defs: &[(Arc<str>, Arc<Lambda>)],
+    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+) -> Result<std::collections::BTreeMap<Arc<str>, Inferred>, TypeError> {
+    let sccs = scc_order(defs);
+    let mut c = Checker {
+        infer: Infer::default(),
+        vars: Vec::new(),
+        self_name: "",
+        self_ty: Type::Int,
+        #[cfg(feature = "io")]
+        commands,
+        defs: std::collections::BTreeMap::new(),
+        constraints: Vec::new(),
+    };
+    for group in sccs {
+        let mut group_tys = Vec::with_capacity(group.len());
+        for &idx in &group {
+            let (name, _) = &defs[idx];
+            let tv = c.infer.fresh();
+            c.defs.insert(Arc::clone(name), tv.clone());
+            group_tys.push((idx, tv));
+        }
+        for (idx, tv) in &group_tys {
+            let (_, lambda) = &defs[*idx];
+            let ty = c.lambda(lambda)?;
+            c.expect(tv, &ty, lambda.pos)?;
+        }
+        c.settle()?;
+        for (idx, tv) in group_tys {
+            let (name, _) = &defs[idx];
+            let resolved = c.infer.resolve(&tv);
+            c.defs.insert(Arc::clone(name), resolved);
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for (name, lambda) in defs {
+        let ty = c.infer.resolve(c.defs.get(name).expect("def typed"));
+        match ty {
+            Type::Fn(params, ret) => {
+                out.insert(Arc::clone(name), Inferred { params, ret: *ret });
+            }
+            _ => {
+                return Err(TypeError {
+                    msg: "declaration is not a function".to_string(),
+                    pos: lambda.pos,
+                })
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "modules")]
+fn scc_order(defs: &[(Arc<str>, Arc<Lambda>)]) -> Vec<Vec<usize>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut name_to_idx = BTreeMap::new();
+    for (i, (name, _)) in defs.iter().enumerate() {
+        name_to_idx.insert(Arc::clone(name), i);
+    }
+    let mut adj = vec![Vec::new(); defs.len()];
+    for (i, (_, lambda)) in defs.iter().enumerate() {
+        let mut refs = BTreeSet::new();
+        let mut bound: BTreeSet<Arc<str>> = lambda.params.iter().map(|p| p.name.clone()).collect();
+        collect_free_refs(&lambda.body, &mut bound, &name_to_idx, &mut refs);
+        adj[i] = refs.into_iter().collect();
+    }
+    struct Tarjan<'a> {
+        adj: &'a [Vec<usize>],
+        index: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        stack: Vec<usize>,
+        on_stack: Vec<bool>,
+        sccs: Vec<Vec<usize>>,
+    }
+    impl<'a> Tarjan<'a> {
+        fn strongconnect(&mut self, v: usize) {
+            self.indices[v] = Some(self.index);
+            self.lowlink[v] = self.index;
+            self.index += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+            for &w in &self.adj[v] {
+                if self.indices[w].is_none() {
+                    self.strongconnect(w);
+                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+                } else if self.on_stack[w] {
+                    self.lowlink[v] = self.lowlink[v].min(self.indices[w].unwrap());
+                }
+            }
+            if self.lowlink[v] == self.indices[v].unwrap() {
+                let mut comp = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    comp.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self.sccs.push(comp);
+            }
+        }
+    }
+    let n = defs.len();
+    let mut t = Tarjan {
+        adj: &adj,
+        index: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        stack: Vec::new(),
+        on_stack: vec![false; n],
+        sccs: Vec::new(),
+    };
+    for v in 0..n {
+        if t.indices[v].is_none() {
+            t.strongconnect(v);
+        }
+    }
+    t.sccs
+}
+
+#[cfg(feature = "modules")]
+fn collect_free_refs(
+    e: &Expr,
+    bound: &mut std::collections::BTreeSet<Arc<str>>,
+    targets: &std::collections::BTreeMap<Arc<str>, usize>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    match &e.kind {
+        Kind::Var(name) => {
+            if !bound.contains(name) {
+                if let Some(&idx) = targets.get(name) {
+                    out.insert(idx);
+                }
+            }
+        }
+        Kind::If(c, t, f) => {
+            collect_free_refs(c, bound, targets, out);
+            collect_free_refs(t, bound, targets, out);
+            collect_free_refs(f, bound, targets, out);
+        }
+        Kind::Let(binds, body) => {
+            let mut added = Vec::new();
+            for (pat, val) in binds {
+                collect_free_refs(val, bound, targets, out);
+                let mut pvars = Vec::new();
+                collect_pat_bound(pat, &mut pvars);
+                for v in pvars {
+                    if bound.insert(v.clone()) {
+                        added.push(v);
+                    }
+                }
+            }
+            collect_free_refs(body, bound, targets, out);
+            for v in added {
+                bound.remove(&v);
+            }
+        }
+        Kind::Match(scrut, arms) => {
+            collect_free_refs(scrut, bound, targets, out);
+            for (pat, body) in arms {
+                let mut pvars = Vec::new();
+                collect_pat_bound(pat, &mut pvars);
+                let mut added = Vec::new();
+                for v in pvars {
+                    if bound.insert(v.clone()) {
+                        added.push(v);
+                    }
+                }
+                collect_free_refs(body, bound, targets, out);
+                for v in added {
+                    bound.remove(&v);
+                }
+            }
+        }
+        Kind::Call(items) | Kind::List(items) | Kind::Set(items) => {
+            for item in items {
+                collect_free_refs(item, bound, targets, out);
+            }
+        }
+        Kind::Map(pairs) => {
+            for (k, v) in pairs {
+                collect_free_refs(k, bound, targets, out);
+                collect_free_refs(v, bound, targets, out);
+            }
+        }
+        Kind::Lambda(def) => {
+            let mut added = Vec::new();
+            for p in &def.params {
+                if bound.insert(p.name.clone()) {
+                    added.push(p.name.clone());
+                }
+            }
+            collect_free_refs(&def.body, bound, targets, out);
+            for v in added {
+                bound.remove(&v);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(feature = "modules")]
+fn collect_pat_bound(pat: &Pat, out: &mut Vec<Arc<str>>) {
+    match &pat.kind {
+        PatKind::Var(name) => out.push(name.clone()),
+        PatKind::Cons(a, b) => {
+            collect_pat_bound(a, out);
+            collect_pat_bound(b, out);
+        }
+        PatKind::Some(inner) => collect_pat_bound(inner, out),
+        _ => {}
+    }
+}
+
+struct Checker<'a> {
+    infer: Infer,
+    vars: Vec<(Arc<str>, Type)>,
+    self_name: &'a str,
+    self_ty: Type,
+    #[cfg(feature = "io")]
+    commands: &'a [crate::io::CommandSig],
+    #[cfg(feature = "modules")]
+    defs: std::collections::BTreeMap<Arc<str>, Type>,
+    constraints: Vec<Constraint>,
+}
+
+#[allow(unused_variables)]
+fn hint_type(infer: &mut Infer, h: Hint) -> (Type, &'static str) {
+    match h {
+        Hint::Int => (Type::Int, "int"),
+        Hint::Float => (Type::Float, "float"),
+        Hint::Text => (Type::Text, "text"),
+        Hint::Bool => (Type::Bool, "bool"),
+        #[cfg(feature = "io")]
+        Hint::Io => (Type::Io(Box::new(infer.fresh())), "(io _)"),
+    }
+}
+
+fn clojure_hint(name: &str) -> Option<String> {
+    match name {
+        "defn" | "defn-" => {
+            return Some("declare a function with `(fn [params] body)`".to_string());
+        }
+        "def" => {
+            #[cfg(feature = "modules")]
+            return Some(
+                "declare a module function at the top level with `(def name (fn [params] body))`"
+                    .to_string(),
+            );
+            #[cfg(not(feature = "modules"))]
+            return Some("declare a function with `(fn [params] body)`".to_string());
+        }
+        "reduce" => return Some("did you mean `fold`?".to_string()),
+        "first" => return Some("did you mean `car`?".to_string()),
+        "rest" => return Some("did you mean `cdr`?".to_string()),
+        "nil?" => return Some("did you mean `is_nil`?".to_string()),
+        _ => {}
+    }
+    let snake = name.trim_end_matches('?').replace('-', "_");
+    if snake != name && Builtin::from_name(&snake).is_some() {
+        return Some(format!("did you mean `{snake}`?"));
+    }
+    None
+}
+
+impl Checker<'_> {
+    fn expect(&mut self, expected: &Type, found: &Type, pos: Pos) -> Result<(), TypeError> {
+        if self.infer.unify(expected, found) {
+            return Ok(());
+        }
+        Err(TypeError {
+            msg: format!(
+                "expected {}, found {}",
+                self.infer.resolve(expected),
+                self.infer.resolve(found)
+            ),
+            pos,
+        })
+    }
+
+    fn require(&mut self, ty: &Type, pos: Pos, want: Want) {
+        self.constraints.push(Constraint {
+            ty: ty.clone(),
+            pos,
+            want,
+        });
+    }
+
+    fn settle(&mut self) -> Result<(), TypeError> {
+        for c in std::mem::take(&mut self.constraints) {
+            let t = self.infer.resolve(&c.ty);
+            let (ok, msg) = match (&c.want, &t) {
+                (Want::Num | Want::Ord, Type::Var(_)) => {
+                    self.infer.unify(&t, &Type::Int);
+                    (true, String::new())
+                }
+                (Want::Num, Type::Int | Type::Float) => (true, String::new()),
+                (Want::Num, _) => (false, format!("expected int or float, found {t}")),
+                (Want::Ord, Type::Int | Type::Float | Type::Text | Type::Char | Type::Bool) => {
+                    (true, String::new())
+                }
+                (Want::Ord, _) => (
+                    false,
+                    format!("expected int, float, text, char or bool, found {t}"),
+                ),
+                (Want::Eq, _) if is_equatable(&t) => (true, String::new()),
+                (Want::Eq, _) => (
+                    false,
+                    format!("values of type {t} cannot be compared with `=` or `!=`"),
+                ),
+                (Want::Key(_), Type::Var(_) | Type::Int | Type::Text | Type::Bool | Type::Char) => {
+                    (true, String::new())
+                }
+                (Want::Key(what), _) => (
+                    false,
+                    format!("{what} must be int, text, bool or char, found {t}"),
+                ),
+            };
+            if !ok {
+                return Err(TypeError { msg, pos: c.pos });
+            }
+        }
+        Ok(())
+    }
+
+    fn expr(&mut self, e: &Expr) -> Result<Type, TypeError> {
+        match &e.kind {
+            Kind::Int(_) => Ok(Type::Int),
+            Kind::Float(_) => Ok(Type::Float),
+            Kind::Bool(_) => Ok(Type::Bool),
+            Kind::Text(_) => Ok(Type::Text),
+            Kind::Char(_) => Ok(Type::Char),
+            Kind::Nil => Ok(Type::Option(Box::new(self.infer.fresh()))),
+            Kind::Var(name) => self.var(name, e.pos),
+            Kind::If(c, t, f) => self.if_expr(c, t, f),
+            Kind::Let(binds, body) => self.let_expr(binds, body),
+            Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos),
+            Kind::Call(items) => self.call(items, e.pos),
+            Kind::List(items) => {
+                let elem = self.elements(items)?;
+                Ok(Type::List(Box::new(elem)))
+            }
+            Kind::Set(items) => {
+                let elem = self.elements(items)?;
+                self.require(&elem, e.pos, Want::Key("set members"));
+                Ok(Type::Set(Box::new(elem)))
+            }
+            Kind::Map(pairs) => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                for (key, value) in pairs {
+                    let kt = self.expr(key)?;
+                    self.expect(&k, &kt, key.pos)?;
+                    let vt = self.expr(value)?;
+                    self.expect(&v, &vt, value.pos)?;
+                }
+                self.require(&k, e.pos, Want::Key("map keys"));
+                Ok(Type::Map(Box::new(k), Box::new(v)))
+            }
+            Kind::Lambda(def) => self.lambda(def),
+        }
+    }
+
+    fn elements(&mut self, items: &[E]) -> Result<Type, TypeError> {
+        let elem = self.infer.fresh();
+        for item in items {
+            let t = self.expr(item)?;
+            self.expect(&elem, &t, item.pos)?;
+        }
+        Ok(elem)
+    }
+
+    fn var(&mut self, name: &Arc<str>, pos: Pos) -> Result<Type, TypeError> {
+        if let Some((_, t)) = self.vars.iter().rev().find(|(n, _)| n == name) {
+            return Ok(t.clone());
+        }
+        if **name == *self.self_name {
+            return Ok(self.self_ty.clone());
+        }
+        #[cfg(feature = "modules")]
+        if let Some(t) = self.defs.get(name) {
+            return Ok(t.clone());
+        }
+        if let Some(b) = Builtin::from_name(name) {
+            return Ok(self.scheme(b, pos));
+        }
+        #[cfg(feature = "io")]
+        if let Some(cmd) = self.commands.iter().find(|c| c.name == name.as_ref()) {
+            let params = cmd
+                .params
+                .iter()
+                .map(crate::io::CommandType::to_type)
+                .collect();
+            let ret = Type::Io(Box::new(cmd.ret.to_type()));
+            return Ok(Type::Fn(params, Box::new(ret)));
+        }
+        let msg = match clojure_hint(name) {
+            Some(hint) if hint.starts_with("declare") => {
+                format!("unknown symbol `{name}`: {hint}")
+            }
+            Some(hint) => format!("unknown symbol `{name}`; {hint}"),
+            None => format!("unknown symbol `{name}`"),
+        };
+        Err(TypeError { msg, pos })
+    }
+
+    fn scheme(&mut self, b: Builtin, pos: Pos) -> Type {
+        let list = |t: &Type| Type::List(Box::new(t.clone()));
+        let option = |t: &Type| Type::Option(Box::new(t.clone()));
+        let func = |args: Vec<Type>, ret: Type| Type::Fn(args, Box::new(ret));
+        match b {
+            Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Num);
+                func(vec![a.clone(), a.clone()], a)
+            }
+            Builtin::Rem => func(vec![Type::Int, Type::Int], Type::Int),
+            Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Ord);
+                func(vec![a.clone(), a], Type::Bool)
+            }
+            Builtin::Eq | Builtin::Ne => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Eq);
+                func(vec![a.clone(), a], Type::Bool)
+            }
+            Builtin::Not => func(vec![Type::Bool], Type::Bool),
+            Builtin::Chars => func(vec![Type::Text], list(&Type::Char)),
+            Builtin::Str => func(vec![list(&Type::Char)], Type::Text),
+            Builtin::Map => {
+                let (a, r) = (self.infer.fresh(), self.infer.fresh());
+                func(vec![func(vec![a.clone()], r.clone()), list(&a)], list(&r))
+            }
+            Builtin::Fold => {
+                let (a, acc) = (self.infer.fresh(), self.infer.fresh());
+                func(
+                    vec![
+                        func(vec![a.clone(), acc.clone()], acc.clone()),
+                        acc.clone(),
+                        list(&a),
+                    ],
+                    acc,
+                )
+            }
+            Builtin::Filter => {
+                let a = self.infer.fresh();
+                func(vec![func(vec![a.clone()], Type::Bool), list(&a)], list(&a))
+            }
+            Builtin::Reverse => {
+                let a = self.infer.fresh();
+                func(vec![list(&a)], list(&a))
+            }
+            Builtin::Car => {
+                let a = self.infer.fresh();
+                func(vec![list(&a)], option(&a))
+            }
+            Builtin::Cdr => {
+                let a = self.infer.fresh();
+                func(vec![list(&a)], list(&a))
+            }
+            Builtin::Cons => {
+                let a = self.infer.fresh();
+                func(vec![a.clone(), list(&a)], list(&a))
+            }
+            Builtin::Some => {
+                let a = self.infer.fresh();
+                func(vec![a.clone()], option(&a))
+            }
+            Builtin::IsNil => {
+                let a = self.infer.fresh();
+                func(vec![option(&a)], Type::Bool)
+            }
+            Builtin::ToFloat => func(vec![Type::Int], Type::Float),
+            Builtin::GetOr => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(
+                    vec![
+                        Type::Map(Box::new(k.clone()), Box::new(v.clone())),
+                        k,
+                        v.clone(),
+                    ],
+                    v,
+                )
+            }
+            Builtin::Contains => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Key("set members"));
+                func(vec![Type::Set(Box::new(a.clone())), a], Type::Bool)
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoDone => {
+                let a = self.infer.fresh();
+                func(vec![a.clone()], Type::Io(Box::new(a)))
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoThen => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let io_a = Type::Io(Box::new(a.clone()));
+                let io_b = Type::Io(Box::new(b));
+                func(vec![io_a, func(vec![a], io_b.clone())], io_b)
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoMap => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let io_a = Type::Io(Box::new(a.clone()));
+                let io_b = Type::Io(Box::new(b.clone()));
+                func(vec![func(vec![a], b), io_a], io_b)
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoAll => {
+                let a = self.infer.fresh();
+                let io_a = Type::Io(Box::new(a.clone()));
+                func(vec![list(&io_a)], Type::Io(Box::new(list(&a))))
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoFail => {
+                let a = self.infer.fresh();
+                func(vec![Type::Text], Type::Io(Box::new(a)))
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoCatch => {
+                let a = self.infer.fresh();
+                let io_a = Type::Io(Box::new(a));
+                func(
+                    vec![io_a.clone(), func(vec![Type::Text], io_a.clone())],
+                    io_a,
+                )
+            }
+            #[cfg(feature = "io")]
+            Builtin::IoBoth => {
+                let a = self.infer.fresh();
+                let io_a = Type::Io(Box::new(a.clone()));
+                func(vec![io_a.clone(), io_a], Type::Io(Box::new(list(&a))))
+            }
+        }
+    }
+
+    fn join(&mut self, a: &Type, b: &Type, pos: Pos) -> Result<Type, TypeError> {
+        let (sa, sb) = (self.infer.shallow(a), self.infer.shallow(b));
+        let plain = |t: &Type| !matches!(t, Type::Var(_) | Type::Option(_));
+        match (&sa, &sb) {
+            (Type::Option(x), other) if plain(other) => {
+                self.expect(x, other, pos)?;
+                Ok(sa.clone())
+            }
+            (other, Type::Option(y)) if plain(other) => {
+                self.expect(y, other, pos)?;
+                Ok(sb.clone())
+            }
+            _ => {
+                self.expect(&sa, &sb, pos)?;
+                Ok(sa)
+            }
+        }
+    }
+
+    fn if_expr(&mut self, c: &E, t: &E, f: &E) -> Result<Type, TypeError> {
+        let ct = self.expr(c)?;
+        self.expect(&Type::Bool, &ct, c.pos)?;
+        let tt = self.expr(t)?;
+        let ft = self.expr(f)?;
+        self.join(&tt, &ft, f.pos)
+    }
+
+    fn let_expr(&mut self, binds: &[(Pat, E)], body: &E) -> Result<Type, TypeError> {
+        let mark = self.vars.len();
+        for (pat, value) in binds {
+            let vt = self.expr(value)?;
+            let pt = self.pat(pat)?;
+            self.expect(&pt, &vt, value.pos)?;
+        }
+        let ty = self.expr(body)?;
+        self.vars.truncate(mark);
+        Ok(ty)
+    }
+
+    fn match_expr(
+        &mut self,
+        scrutinee: &E,
+        arms: &[(Pat, E)],
+        pos: Pos,
+    ) -> Result<Type, TypeError> {
+        let st = self.expr(scrutinee)?;
+        let mut result: Option<Type> = None;
+        for (pat, body) in arms {
+            let mark = self.vars.len();
+            let pt = self.pat(pat)?;
+            self.expect(&st, &pt, pat.pos)?;
+            let bt = self.expr(body)?;
+            result = Some(match result {
+                None => bt,
+                Some(prev) => self.join(&prev, &bt, body.pos)?,
+            });
+            self.vars.truncate(mark);
+        }
+        if !exhaustive(arms) {
+            return Err(TypeError {
+                msg: "match is not exhaustive: add a `_` arm".to_string(),
+                pos,
+            });
+        }
+        Ok(result.unwrap_or_else(|| self.infer.fresh()))
+    }
+
+    fn pat(&mut self, p: &Pat) -> Result<Type, TypeError> {
+        match &p.kind {
+            PatKind::Wild => Ok(self.infer.fresh()),
+            PatKind::Var(name) => {
+                let t = self.infer.fresh();
+                self.vars.push((name.clone(), t.clone()));
+                Ok(t)
+            }
+            PatKind::Int(_) => Ok(Type::Int),
+            PatKind::Bool(_) => Ok(Type::Bool),
+            PatKind::Text(_) => Ok(Type::Text),
+            PatKind::Char(_) => Ok(Type::Char),
+            PatKind::EmptyList => Ok(Type::List(Box::new(self.infer.fresh()))),
+            PatKind::Cons(head, tail) => {
+                let ht = self.pat(head)?;
+                let tt = self.pat(tail)?;
+                self.expect(&tt, &Type::List(Box::new(ht)), tail.pos)?;
+                Ok(tt)
+            }
+            PatKind::Nil => Ok(Type::Option(Box::new(self.infer.fresh()))),
+            PatKind::Some(inner) => {
+                let it = self.pat(inner)?;
+                Ok(Type::Option(Box::new(it)))
+            }
+        }
+    }
+
+    fn is_str_builtin(&self, head: &Expr) -> bool {
+        let Kind::Var(name) = &head.kind else {
+            return false;
+        };
+        &**name == "str" && self.self_name != "str" && !self.vars.iter().any(|(n, _)| &**n == "str")
+    }
+
+    fn str_call(&mut self, args: &[E]) -> Result<Type, TypeError> {
+        let mut types = Vec::with_capacity(args.len());
+        for a in args {
+            types.push(self.expr(a)?);
+        }
+        let single_list =
+            types.len() == 1 && matches!(self.infer.shallow(&types[0]), Type::List(_));
+        if single_list {
+            self.expect(&Type::List(Box::new(Type::Char)), &types[0], args[0].pos)?;
+        } else {
+            for (t, a) in types.iter().zip(args) {
+                self.expect(&Type::Text, t, a.pos)?;
+            }
+        }
+        Ok(Type::Text)
+    }
+
+    fn call(&mut self, items: &[E], pos: Pos) -> Result<Type, TypeError> {
+        if self.is_str_builtin(&items[0]) {
+            return self.str_call(&items[1..]);
+        }
+        let callee = self.expr(&items[0])?;
+        let mut arg_types = Vec::with_capacity(items.len() - 1);
+        for a in &items[1..] {
+            arg_types.push(self.expr(a)?);
+        }
+        match self.infer.shallow(&callee) {
+            Type::Fn(params, ret) => {
+                if params.len() != arg_types.len() {
+                    return Err(TypeError {
+                        msg: format!(
+                            "expected {} arguments, found {}",
+                            params.len(),
+                            arg_types.len()
+                        ),
+                        pos,
+                    });
+                }
+                for ((param, found), arg) in params.iter().zip(&arg_types).zip(&items[1..]) {
+                    self.expect(param, found, arg.pos)?;
+                }
+                Ok(*ret)
+            }
+            _ => {
+                let ret = self.infer.fresh();
+                let want = Type::Fn(arg_types, Box::new(ret.clone()));
+                self.expect(&callee, &want, pos)?;
+                Ok(ret)
+            }
+        }
+    }
+
+    fn lambda(&mut self, def: &Lambda) -> Result<Type, TypeError> {
+        let mark = self.vars.len();
+        let mut params = Vec::with_capacity(def.params.len());
+        for p in &def.params {
+            let t = self.infer.fresh();
+            self.vars.push((p.name.clone(), t.clone()));
+            params.push(t);
+        }
+        let ret = self.expr(&def.body)?;
+        self.vars.truncate(mark);
+        for (p, t) in def.params.iter().zip(&params) {
+            if let Some(h) = p.hint {
+                let (ht, name) = hint_type(&mut self.infer, h);
+                if !self.infer.unify(t, &ht) {
+                    return Err(TypeError {
+                        msg: format!(
+                            "`{}` is hinted ^{name} but is used as {}",
+                            p.name,
+                            self.infer.resolve(t)
+                        ),
+                        pos: p.pos,
+                    });
+                }
+            }
+        }
+        if let Some(h) = def.ret_hint {
+            let (ht, name) = hint_type(&mut self.infer, h);
+            if !self.infer.unify(&ret, &ht) {
+                return Err(TypeError {
+                    msg: format!(
+                        "the result is hinted ^{name} but the body returns {}",
+                        self.infer.resolve(&ret)
+                    ),
+                    pos: def.body.pos,
+                });
+            }
+        }
+        Ok(Type::Fn(params, Box::new(ret)))
+    }
+}
+
+fn exhaustive(arms: &[(Pat, E)]) -> bool {
+    if arms.iter().any(|(p, _)| p.is_irrefutable()) {
+        return true;
+    }
+    let has = |f: &dyn Fn(&PatKind) -> bool| arms.iter().any(|(p, _)| f(&p.kind));
+    let list = has(&|k| matches!(k, PatKind::EmptyList))
+        && has(&|k| matches!(k, PatKind::Cons(h, t) if h.is_irrefutable() && t.is_irrefutable()));
+    let option = has(&|k| matches!(k, PatKind::Nil))
+        && has(&|k| matches!(k, PatKind::Some(p) if p.is_irrefutable()));
+    list || option
+}

@@ -1,0 +1,209 @@
+#[cfg(feature = "modules")]
+use crate::declare_module;
+#[cfg(any(feature = "modules", feature = "include"))]
+use crate::Dialect;
+#[cfg(any(feature = "modules", all(feature = "fs-loader", feature = "macros")))]
+use crate::{Limits, Value, DEFAULT_FUEL};
+
+#[cfg(feature = "modules")]
+#[test]
+fn module_defs_supports_cross_calls_and_mutual_recursion() {
+    let source = r#"
+(def double (fn [x] (* x 2)))
+(def even_n (fn ^bool [^int n] (if (<= n 0) true (odd_n (- n 1)))))
+(def odd_n (fn ^bool [^int n] (if (<= n 0) false (even_n (- n 1)))))
+(def check_double (fn [x] (if (even_n (double x)) (double x) 0)))
+"#;
+    let m = declare_module(&Dialect::new(), "math", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("math", source)));
+
+    assert_eq!(
+        m.get("double").unwrap().signature().to_string(),
+        "(int) -> int"
+    );
+    assert_eq!(
+        m.get("even_n").unwrap().signature().to_string(),
+        "(int) -> bool"
+    );
+    assert_eq!(
+        m.get("odd_n").unwrap().signature().to_string(),
+        "(int) -> bool"
+    );
+    let check = m.get("check_double").unwrap();
+    assert_eq!(check.signature().to_string(), "(int) -> int");
+    let out = check.call(&[Value::Int(7)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out.result.unwrap(), Value::Int(14));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn module_visibility_exposes_boundary_defs_and_hides_non_boundary_helpers() {
+    let source = r#"
+(def sum_list (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs)))
+(def first_char (fn [s] \a))
+(def sum_pair (fn [a b] (sum_list (cons a (cons b '())))))
+"#;
+    let m = declare_module(&Dialect::new(), "vis", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("vis", source)));
+
+    assert!(m.get("sum_list").is_none());
+    assert!(m.get("first_char").is_none());
+    let pub_fn = m.get("sum_pair").expect("boundary-typed def is public");
+    assert_eq!(pub_fn.signature().to_string(), "(int, int) -> int");
+    let out = pub_fn.call(
+        &[Value::Int(19), Value::Int(23)],
+        &Limits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), Value::Int(42));
+}
+
+#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[test]
+fn include_loader_shares_macros_and_defs_once_and_refuses_cycles_and_duplicates() {
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .with_loader(|name| match name {
+            "common" => Ok(r#"
+(defsyntax inc ([?x] (+ ?x 1)))
+(def helper (fn [x] (inc x)))
+"#
+            .to_string()),
+            "mid" => Ok(r#"
+(include "common")
+(def mid_fn (fn [x] (* 2 (helper x))))
+"#
+            .to_string()),
+            "cycle_a" => Ok(r#"(include "cycle_b") (def a (fn [x] x))"#.to_string()),
+            "cycle_b" => Ok(r#"(include "cycle_a") (def b (fn [x] x))"#.to_string()),
+            "dup_other" => Ok(r#"(def clash (fn [x] (+ x 1)))"#.to_string()),
+            other => Err(format!("not found: {other}")),
+        });
+
+    let src = r#"
+(include "common")
+(include "mid")
+(def main (fn [x] (+ (inc x) (mid_fn x))))
+"#;
+    let m =
+        declare_module(&dialect, "app", src).unwrap_or_else(|d| panic!("{}", d.render("app", src)));
+    let main_fn = m.get("main").unwrap();
+    let out = main_fn.call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out.result.unwrap(), Value::Int(18));
+
+    let cyc_src = r#"(include "cycle_a") (def main (fn [x] x))"#;
+    let cyc_err = declare_module(&dialect, "app", cyc_src)
+        .unwrap_err()
+        .render("app", cyc_src);
+    assert!(cyc_err.contains("cycle"), "{cyc_err}");
+
+    let dup_src = r#"
+(include "dup_other")
+(def clash (fn [x] (* x 2)))
+"#;
+    let dup_err = declare_module(&dialect, "app", dup_src)
+        .unwrap_err()
+        .render("app", dup_src);
+    assert!(
+        dup_err.contains("dup_other") && dup_err.contains("app"),
+        "{dup_err}"
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn include_without_loader_refused() {
+    let src = r#"(include "common") (def main (fn [x] x))"#;
+    let err = declare_module(&Dialect::new(), "app", src)
+        .unwrap_err()
+        .render("app", src);
+    assert!(err.contains("no include loader"), "{err}");
+}
+
+#[cfg(all(feature = "modules", feature = "fs-loader"))]
+#[test]
+fn fs_loader_confined_reads_under_root_and_refuses_escape() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tmp")
+        .join(format!("fs_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("lib.klisp"), "(def add10 (fn [x] (+ x 10)))\n").unwrap();
+
+    let dialect = Dialect::new().with_fs_loader(&root);
+    let ok_src = r#"(include "lib.klisp") (def run (fn [x] (add10 x)))"#;
+    let m = declare_module(&dialect, "app", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("app", ok_src)));
+    let run_fn = m.get("run").unwrap();
+    assert_eq!(
+        run_fn
+            .call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(15)
+    );
+
+    let esc_src = r#"(include "../escape.klisp") (def run (fn [x] x))"#;
+    let esc_err = declare_module(&dialect, "app", esc_src)
+        .unwrap_err()
+        .render("app", esc_src);
+    assert!(esc_err.contains("escapes"), "{esc_err}");
+
+    assert_eq!(
+        crate::read_confined_file(&root, "lib.klisp", 1024).unwrap(),
+        "(def add10 (fn [x] (+ x 10)))\n"
+    );
+    assert!(crate::read_confined_file(&root, "../escape.klisp", 1024)
+        .unwrap_err()
+        .contains("escapes"));
+    assert!(crate::read_confined_file(&root, "lib.klisp", 5)
+        .unwrap_err()
+        .contains("exceeds maximum size"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(all(feature = "include", not(feature = "modules")))]
+#[test]
+fn include_without_loader_refused_single_fn() {
+    let src = r#"(include "common") (fn [x] x)"#;
+    let err = crate::declare_with(&Dialect::new(), "app", src)
+        .unwrap_err()
+        .render("app", src);
+    assert!(
+        err.contains("no include loader") || err.contains("include"),
+        "{err}"
+    );
+}
+
+#[cfg(all(feature = "fs-loader", feature = "macros", not(feature = "modules")))]
+#[test]
+fn fs_loader_confined_shares_macros_in_single_fn_mode() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tmp")
+        .join(format!("fs_single_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("macros.klisp"),
+        "(defsyntax add10 ([?x] (+ ?x 10)))\n",
+    )
+    .unwrap();
+
+    let dialect = Dialect::new().with_fs_loader(&root);
+    let ok_src = r#"(include "macros.klisp") (fn [x] (add10 x))"#;
+    let f = crate::declare_with(&dialect, "run", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("run", ok_src)));
+    assert_eq!(
+        f.call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(15)
+    );
+
+    let esc_src = r#"(include "../escape.klisp") (fn [x] x)"#;
+    let esc_err = crate::declare_with(&dialect, "run", esc_src)
+        .unwrap_err()
+        .render("run", esc_src);
+    assert!(esc_err.contains("escapes"), "{esc_err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
