@@ -16,7 +16,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S6 done p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
   result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; merged after S28 PASS
 - [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S29, S30, S31)
-- [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6, S32)
+- [x] S8 done p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6, S32)
+  result: cargo test --features pipe given_a_10000_stage_map_pipe: 1 passed
 - [x] S9 done p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
   result: cargo test --manifest-path klisp-lazyflow/Cargo.toml fused_run: 4 passed, incl. fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread
 - [ ] S10 pending p1 gate required ADR-011 G3 Cap at most a quarter of measured overflow (after: S7)
