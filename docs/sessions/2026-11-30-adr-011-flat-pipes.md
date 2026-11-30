@@ -17,7 +17,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S9 pending p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
 - [ ] S10 pending p1 gate required ADR-011 G3 Cap at most a quarter of measured overflow (after: S7)
 - [ ] S11 pending p1 gate required ADR-011 G4 300-stage journal and snapshot resume (after: S3, S17)
-- [ ] S12 pending p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
+- [x] S12 done p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
+  result: cargo test --features pipe given_adr009_nested_encoding_when_decoded_then_flat: 1 passed
 - [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12)
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
