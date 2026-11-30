@@ -246,4 +246,4 @@ it runs at least one test.
 - [x] G1 Run `cargo tree --all-features --edges normal --depth 1` and verify `clojure-reader` is the sole normal dependency of `klisp` (after: T1, T2).
 - [x] G2 Run `cargo test --features pipe pipe_type_rules` and verify `(pipe T)` inference and callback purity rules pass (after: T1).
 - [x] G3 Run `cargo test --features pipe pipe_step_and_snapshot` and verify `apply_func`, `step_func`, `StepResult::Pipe`, `to_journal_command` replay, and `IoCache` serialization pass (after: T2).
-- [ ] G4 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml` and verify end-to-end `lazyflow::Pipe<Value>` execution, fan-out, `pipe/eval_map`, and `PipeLimits` enforcement pass (after: T3).
+- [x] G4 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml` and verify end-to-end `lazyflow::Pipe<Value>` execution, fan-out, `pipe/eval_map`, and `PipeLimits` enforcement pass (after: T3).

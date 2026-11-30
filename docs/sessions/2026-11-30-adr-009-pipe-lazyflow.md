@@ -12,5 +12,6 @@
   result: cargo test --features pipe pipe_type_rules -> test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 130 filtered out; finished in 0.01s
 - [x] S6 done p1 gate required ADR-009 G3 Run cargo test --features pipe pipe_step_and_snapshot and verify apply_func, step_func, StepResult::Pipe, to_journal_command replay, and IoCache serialization pass (after: S2)
   result: cargo test --features pipe pipe_step_and_snapshot -> test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 133 filtered out; finished in 0.01s
-- [ ] S7 pending p1 gate required ADR-009 G4 Run cargo test --manifest-path klisp-lazyflow/Cargo.toml and verify end-to-end lazyflow::Pipe<Value> execution, fan-out, pipe/eval_map, and PipeLimits enforcement pass (after: S3)
-- [ ] S8 pending p1 status required ADR-009 Set ADR-009 status to implemented after user confirmation (after: S4, S5, S6, S7)
+- [x] S7 done p1 gate required ADR-009 G4 Run cargo test --manifest-path klisp-lazyflow/Cargo.toml and verify end-to-end lazyflow::Pipe<Value> execution, fan-out, pipe/eval_map, and PipeLimits enforcement pass (after: S3)
+  result: cargo test --manifest-path klisp-lazyflow/Cargo.toml -> test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+- [ ] S8 waiting p1 status required ADR-009 Set ADR-009 status to implemented after user confirmation (after: S4, S5, S6, S7)
