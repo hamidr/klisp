@@ -1,7 +1,7 @@
 ---
 id: ADR-009
 title: Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver
-status: implementing
+status: implemented
 date: 2026-11-30
 status_date: 2026-11-30
 summary: Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate
