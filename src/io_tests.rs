@@ -1466,7 +1466,7 @@ fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_
 #[test]
 fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_and_cache_snapshots(
 ) {
-    use crate::{declare, CompiledFn, Limits, PipeTerminal, PipeVal};
+    use crate::{declare, CompiledFn, Limits, PipeHead, PipeStage, PipeTerminal, PipeVal};
 
     let dialect = Dialect::new()
         .command(CommandSig::new(
@@ -1553,40 +1553,33 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
         StepResult::Done(Value::Bool(true))
     );
 
-    // Walk down `DelayBy -> Timeout -> Debounce -> Throttle -> Scan -> EvalMap -> Map` to test apply_func & step_func
-    let PipeVal::DelayBy {
-        upstream: p1,
-        ms: 1,
-    } = pipe.as_ref()
-    else {
-        panic!("expected DelayBy");
+    // Walk the stages `Filter -> Map -> EvalMap -> Scan -> Throttle -> Debounce -> Timeout -> DelayBy` to test apply_func & step_func
+    let stages: Vec<&PipeStage> = pipe.stages().collect();
+    let [filter, map, eval_map, scan, timed @ ..] = stages.as_slice() else {
+        panic!("expected at least 4 stages, got {stages:?}");
     };
-    let PipeVal::Timeout {
-        upstream: p2,
-        ms: 100,
-    } = p1.as_ref()
-    else {
-        panic!("expected Timeout");
+    assert_eq!(
+        timed,
+        [
+            &PipeStage::Throttle { ms: 5 },
+            &PipeStage::Debounce { ms: 10 },
+            &PipeStage::Timeout { ms: 100 },
+            &PipeStage::DelayBy { ms: 1 },
+        ]
+    );
+    let PipeStage::Filter(filter_fn) = filter else {
+        panic!("expected Filter");
     };
-    let PipeVal::Debounce {
-        upstream: p3,
-        ms: 10,
-    } = p2.as_ref()
-    else {
-        panic!("expected Debounce");
+    let PipeStage::Map(map_fn) = map else {
+        panic!("expected Map");
     };
-    let PipeVal::Throttle {
-        upstream: p4,
-        ms: 5,
-    } = p3.as_ref()
-    else {
-        panic!("expected Throttle");
+    let PipeStage::EvalMap(eval_fn) = eval_map else {
+        panic!("expected EvalMap");
     };
-    let PipeVal::Scan {
-        upstream: p5,
+    let PipeStage::Scan {
         init: scan_init,
         step: scan_step,
-    } = p4.as_ref()
+    } = scan
     else {
         panic!("expected Scan");
     };
@@ -1598,9 +1591,6 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
     );
     assert_eq!(scan_out.result.unwrap(), Value::Int(17));
 
-    let PipeVal::EvalMap(p6, eval_fn) = p5.as_ref() else {
-        panic!("expected EvalMap");
-    };
     // Test step_func on `eval_map` closure which captured `factor = 2`
     let mut eval_journal = Journal::new();
     let eval_s0 = f.step_func(eval_fn, &[Value::Int(15)], &eval_journal, &limits);
@@ -1618,16 +1608,10 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
     let eval_s1 = f.step_func(eval_fn, &[Value::Int(15)], &eval_journal, &limits);
     assert_eq!(eval_s1.result.unwrap(), StepResult::Done(Value::Int(102)));
 
-    let PipeVal::Map(p7, map_fn) = p6.as_ref() else {
-        panic!("expected Map");
-    };
     // Test apply_func on `map` closure which captured `factor = 2`: `(* x factor)`
     let map_out = f.apply_func(map_fn, &[Value::Int(21)], &Limits::unbounded(DEFAULT_FUEL));
     assert_eq!(map_out.result.unwrap(), Value::Int(42));
 
-    let PipeVal::Filter(p8, filter_fn) = p7.as_ref() else {
-        panic!("expected Filter");
-    };
     // Test apply_func on `filter` closure which captured `floor = 5`: `(>= x floor)`
     assert_eq!(
         f.apply_func(
@@ -1649,16 +1633,16 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
         .unwrap(),
         Value::Bool(true)
     );
-    let PipeVal::Merge(branches) = p8.as_ref() else {
+    let PipeHead::Merge(branches) = pipe.head() else {
         panic!("expected Merge");
     };
     assert_eq!(branches.len(), 5);
     assert_eq!(
         branches[0].as_ref(),
-        &PipeVal::Source {
+        &PipeVal::new(PipeHead::Source {
             name: Arc::from("stream_ids"),
             args: vec![Value::text("orders")],
-        }
+        })
     );
 
     // 2. Round-trip IoCache::to_text / from_text while suspended at PipeTerminal::ForEach
@@ -1836,7 +1820,7 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
         lp0.result,
         Ok(StepResult::Command { index: 0, .. })
     ));
-    // Snapshot contains `p` (a `Value::Pipe` wrapping `PipeVal::Map(PipeVal::Source, Closure)`) in VM frame locals!
+    // Snapshot contains `p` (a `Value::Pipe` whose `PipeVal` is a `Source` head plus one `Map` stage) in VM frame locals!
     let lp_cache_text = lp_cache.to_text();
     assert!(lp_cache_text.contains("(pipe [\"map\""));
     let mut lp_cache =

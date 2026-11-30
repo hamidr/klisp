@@ -153,63 +153,139 @@ impl fmt::Debug for Pipe {
     }
 }
 
-/// Algebraic AST of lazy stream source and operator stages in a [`Pipe`].
+/// Where a [`PipeVal`] reads its elements from: a source, or a `merge` or
+/// `zip` combinator over other pipes.
 #[cfg(feature = "pipe")]
 #[derive(Clone, Debug, PartialEq)]
-pub enum PipeVal {
+pub enum PipeHead {
     FromList(ListVal),
     Empty,
     Once(Value),
-    Iterate {
-        init: Value,
-        step: Func,
-    },
-    Unfold {
-        seed: Value,
-        step: Func,
-    },
-    Source {
-        name: Arc<str>,
-        args: Vec<Value>,
-    },
-    Map(Arc<PipeVal>, Func),
-    Filter(Arc<PipeVal>, Func),
-    FilterMap(Arc<PipeVal>, Func),
-    FlatMap(Arc<PipeVal>, Func),
-    Scan {
-        upstream: Arc<PipeVal>,
-        init: Value,
-        step: Func,
-    },
-    Take(Arc<PipeVal>, i64),
-    Drop(Arc<PipeVal>, i64),
-    TakeWhile(Arc<PipeVal>, Func),
-    Chunks(Arc<PipeVal>, i64),
+    Iterate { init: Value, step: Func },
+    Unfold { seed: Value, step: Func },
+    Source { name: Arc<str>, args: Vec<Value> },
     Merge(Vec<Arc<PipeVal>>),
     Zip(Arc<PipeVal>, Arc<PipeVal>),
-    Enumerate(Arc<PipeVal>),
-    EvalMap(Arc<PipeVal>, Func),
-    ChunksTimeout {
-        upstream: Arc<PipeVal>,
-        size: i64,
-        timeout_ms: i64,
-    },
-    Throttle {
-        upstream: Arc<PipeVal>,
-        ms: i64,
-    },
-    Debounce {
-        upstream: Arc<PipeVal>,
-        ms: i64,
-    },
-    Timeout {
-        upstream: Arc<PipeVal>,
-        ms: i64,
-    },
-    DelayBy {
-        upstream: Arc<PipeVal>,
-        ms: i64,
-    },
+}
+
+/// One operator stage of a [`PipeVal`], applied to the elements the stages
+/// before it produce.
+#[cfg(feature = "pipe")]
+#[derive(Clone, Debug, PartialEq)]
+pub enum PipeStage {
+    Map(Func),
+    Filter(Func),
+    FilterMap(Func),
+    FlatMap(Func),
+    Scan { init: Value, step: Func },
+    Take(i64),
+    Drop(i64),
+    TakeWhile(Func),
+    Chunks(i64),
+    Enumerate,
+    EvalMap(Func),
+    ChunksTimeout { size: i64, timeout_ms: i64 },
+    Throttle { ms: i64 },
+    Debounce { ms: i64 },
+    Timeout { ms: i64 },
+    DelayBy { ms: i64 },
+}
+
+#[cfg(feature = "pipe")]
+impl PipeStage {
+    pub(crate) fn tag(&self) -> &'static str {
+        match self {
+            PipeStage::Map(_) => "map",
+            PipeStage::Filter(_) => "filter",
+            PipeStage::FilterMap(_) => "filter_map",
+            PipeStage::FlatMap(_) => "flat_map",
+            PipeStage::Scan { .. } => "scan",
+            PipeStage::Take(_) => "take",
+            PipeStage::Drop(_) => "drop",
+            PipeStage::TakeWhile(_) => "take_while",
+            PipeStage::Chunks(_) => "chunks",
+            PipeStage::Enumerate => "enumerate",
+            PipeStage::EvalMap(_) => "eval_map",
+            PipeStage::ChunksTimeout { .. } => "chunks_timeout",
+            PipeStage::Throttle { .. } => "throttle",
+            PipeStage::Debounce { .. } => "debounce",
+            PipeStage::Timeout { .. } => "timeout",
+            PipeStage::DelayBy { .. } => "delay_by",
+        }
+    }
+}
+
+/// A linear run of lazy stream stages over a [`PipeHead`]: the AST inside a
+/// [`Pipe`]. Stages live on a shared, append-only chain, so appending is
+/// `O(1)` and pipes built from a common prefix share it.
+#[cfg(feature = "pipe")]
+#[derive(Clone, Debug, PartialEq)]
+pub struct PipeVal {
+    head: Arc<PipeHead>,
+    chain: StageChain,
+}
+
+#[cfg(feature = "pipe")]
+#[derive(Clone, Default)]
+struct StageChain(Option<Arc<StageLink>>);
+
+#[cfg(feature = "pipe")]
+struct StageLink {
+    prev: StageChain,
+    stage: PipeStage,
+    len: usize,
+}
+
+#[cfg(feature = "pipe")]
+impl StageChain {
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |link| link.len)
+    }
+
+    fn links(&self) -> impl Iterator<Item = &StageLink> {
+        std::iter::successors(self.0.as_deref(), |link| link.prev.0.as_deref())
+    }
+
+    fn in_order(&self) -> std::iter::Rev<std::vec::IntoIter<&PipeStage>> {
+        let mut stages = Vec::with_capacity(self.len());
+        stages.extend(self.links().map(|link| &link.stage));
+        stages.into_iter().rev()
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl Drop for StageChain {
+    fn drop(&mut self) {
+        let mut next = self.0.take();
+        while let Some(link) = next {
+            next = Arc::into_inner(link).and_then(|mut owned| owned.prev.0.take());
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl PartialEq for StageChain {
+    fn eq(&self, other: &StageChain) -> bool {
+        let (mut a, mut b) = (self.0.as_ref(), other.0.as_ref());
+        loop {
+            match (a, b) {
+                (None, None) => return true,
+                (Some(x), Some(y)) if Arc::ptr_eq(x, y) => return true,
+                (Some(x), Some(y)) if x.len == y.len && x.stage == y.stage => {
+                    a = x.prev.0.as_ref();
+                    b = y.prev.0.as_ref();
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl fmt::Debug for StageChain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.in_order()).finish()
+    }
 }
 
 /// Longest upstream chain of stages a pipe may have. Every pass over a pipe,
@@ -220,36 +296,56 @@ pub const MAX_PIPE_DEPTH: usize = 256;
 
 #[cfg(feature = "pipe")]
 impl PipeVal {
-    fn upstreams(&self) -> Vec<&PipeVal> {
-        match self {
-            PipeVal::FromList(_)
-            | PipeVal::Empty
-            | PipeVal::Once(_)
-            | PipeVal::Iterate { .. }
-            | PipeVal::Unfold { .. }
-            | PipeVal::Source { .. } => Vec::new(),
-            PipeVal::Map(up, _)
-            | PipeVal::Filter(up, _)
-            | PipeVal::FilterMap(up, _)
-            | PipeVal::FlatMap(up, _)
-            | PipeVal::Take(up, _)
-            | PipeVal::Drop(up, _)
-            | PipeVal::TakeWhile(up, _)
-            | PipeVal::Chunks(up, _)
-            | PipeVal::Enumerate(up)
-            | PipeVal::EvalMap(up, _)
-            | PipeVal::Scan { upstream: up, .. }
-            | PipeVal::ChunksTimeout { upstream: up, .. }
-            | PipeVal::Throttle { upstream: up, .. }
-            | PipeVal::Debounce { upstream: up, .. }
-            | PipeVal::Timeout { upstream: up, .. }
-            | PipeVal::DelayBy { upstream: up, .. } => vec![up.as_ref()],
-            PipeVal::Merge(ups) => ups.iter().map(Arc::as_ref).collect(),
-            PipeVal::Zip(a, b) => vec![a.as_ref(), b.as_ref()],
+    /// A pipe with no stages reading from `head`.
+    pub fn new(head: PipeHead) -> PipeVal {
+        PipeVal {
+            head: Arc::new(head),
+            chain: StageChain::default(),
         }
     }
 
-    /// Number of stages on the longest upstream chain, this stage included.
+    /// The source or combinator this pipe's stages read from.
+    pub fn head(&self) -> &PipeHead {
+        &self.head
+    }
+
+    /// This pipe with `stage` appended, sharing this pipe's head and stages.
+    pub fn append(&self, stage: PipeStage) -> PipeVal {
+        PipeVal {
+            head: Arc::clone(&self.head),
+            chain: StageChain(Some(Arc::new(StageLink {
+                len: self.chain.len() + 1,
+                prev: self.chain.clone(),
+                stage,
+            }))),
+        }
+    }
+
+    /// The stages in the order they apply, first appended first.
+    pub fn stages(&self) -> impl DoubleEndedIterator<Item = &PipeStage> + ExactSizeIterator {
+        self.chain.in_order()
+    }
+
+    /// Number of stages on this pipe's own chain, excluding its head's inputs.
+    pub fn stage_count(&self) -> usize {
+        self.chain.len()
+    }
+
+    fn upstreams(&self) -> Vec<&PipeVal> {
+        match self.head.as_ref() {
+            PipeHead::FromList(_)
+            | PipeHead::Empty
+            | PipeHead::Once(_)
+            | PipeHead::Iterate { .. }
+            | PipeHead::Unfold { .. }
+            | PipeHead::Source { .. } => Vec::new(),
+            PipeHead::Merge(ups) => ups.iter().map(Arc::as_ref).collect(),
+            PipeHead::Zip(a, b) => vec![a.as_ref(), b.as_ref()],
+        }
+    }
+
+    /// Number of stages on the longest upstream chain, the head and every
+    /// stage included.
     pub fn depth(&self) -> usize {
         let mut memo: std::collections::HashMap<*const PipeVal, usize> =
             std::collections::HashMap::new();
@@ -266,7 +362,7 @@ impl PipeVal {
                     .map(|u| memo[&(*u as *const PipeVal)])
                     .max()
                     .unwrap_or(0);
-                memo.insert(key, deepest + 1);
+                memo.insert(key, deepest + 1 + node.stage_count());
             } else {
                 stack.push((node, true));
                 stack.extend(ups.into_iter().map(|u| (u, false)));
@@ -424,46 +520,55 @@ impl Value {
 
 #[cfg(feature = "pipe")]
 fn pipe_heap_bytes(pipe: &PipeVal, word: usize) -> usize {
-    match pipe {
-        PipeVal::FromList(l) => {
+    let head = match pipe.head() {
+        PipeHead::FromList(l) => {
             word + l
                 .as_slice()
                 .iter()
                 .map(|v| word + v.heap_bytes())
                 .sum::<usize>()
         }
-        PipeVal::Empty => word,
-        PipeVal::Once(v) => word + v.heap_bytes(),
-        PipeVal::Iterate { init, .. } => word * 2 + init.heap_bytes(),
-        PipeVal::Unfold { seed, .. } => word * 2 + seed.heap_bytes(),
-        PipeVal::Source { name, args } => {
+        PipeHead::Empty => word,
+        PipeHead::Once(v) => word + v.heap_bytes(),
+        PipeHead::Iterate { init, .. } => word * 2 + init.heap_bytes(),
+        PipeHead::Unfold { seed, .. } => word * 2 + seed.heap_bytes(),
+        PipeHead::Source { name, args } => {
             word + name.len() + args.iter().map(|v| word + v.heap_bytes()).sum::<usize>()
         }
-        PipeVal::Map(up, _)
-        | PipeVal::Filter(up, _)
-        | PipeVal::FilterMap(up, _)
-        | PipeVal::FlatMap(up, _)
-        | PipeVal::TakeWhile(up, _)
-        | PipeVal::EvalMap(up, _) => word * 2 + pipe_heap_bytes(up, word),
-        PipeVal::Scan { upstream, init, .. } => {
-            word * 3 + init.heap_bytes() + pipe_heap_bytes(upstream, word)
-        }
-        PipeVal::Take(up, _)
-        | PipeVal::Drop(up, _)
-        | PipeVal::Chunks(up, _)
-        | PipeVal::Enumerate(up)
-        | PipeVal::Throttle { upstream: up, .. }
-        | PipeVal::Debounce { upstream: up, .. }
-        | PipeVal::Timeout { upstream: up, .. }
-        | PipeVal::DelayBy { upstream: up, .. } => word * 2 + pipe_heap_bytes(up, word),
-        PipeVal::ChunksTimeout { upstream, .. } => word * 3 + pipe_heap_bytes(upstream, word),
-        PipeVal::Merge(items) => {
+        PipeHead::Merge(items) => {
             word + items
                 .iter()
                 .map(|p| word + pipe_heap_bytes(p, word))
                 .sum::<usize>()
         }
-        PipeVal::Zip(a, b) => word * 2 + pipe_heap_bytes(a, word) + pipe_heap_bytes(b, word),
+        PipeHead::Zip(a, b) => word * 2 + pipe_heap_bytes(a, word) + pipe_heap_bytes(b, word),
+    };
+    head + pipe
+        .chain
+        .links()
+        .map(|link| stage_heap_bytes(&link.stage, word))
+        .sum::<usize>()
+}
+
+#[cfg(feature = "pipe")]
+fn stage_heap_bytes(stage: &PipeStage, word: usize) -> usize {
+    match stage {
+        PipeStage::Scan { init, .. } => word * 3 + init.heap_bytes(),
+        PipeStage::ChunksTimeout { .. } => word * 3,
+        PipeStage::Map(_)
+        | PipeStage::Filter(_)
+        | PipeStage::FilterMap(_)
+        | PipeStage::FlatMap(_)
+        | PipeStage::TakeWhile(_)
+        | PipeStage::EvalMap(_)
+        | PipeStage::Take(_)
+        | PipeStage::Drop(_)
+        | PipeStage::Chunks(_)
+        | PipeStage::Enumerate
+        | PipeStage::Throttle { .. }
+        | PipeStage::Debounce { .. }
+        | PipeStage::Timeout { .. }
+        | PipeStage::DelayBy { .. } => word * 2,
     }
 }
 

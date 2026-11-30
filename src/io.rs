@@ -5,7 +5,7 @@ use crate::journal::JournalError;
 use crate::signature::BoundaryType;
 use crate::types::Type;
 #[cfg(feature = "pipe")]
-use crate::value::{Callable, PipeTerminal, PipeVal};
+use crate::value::{Callable, PipeHead, PipeStage, PipeTerminal, PipeVal};
 use crate::value::{Func, IoVal, Key, Value};
 use crate::CallError;
 use std::sync::Arc;
@@ -1372,125 +1372,72 @@ fn encode_journal_io(io: &IoVal) -> Value {
 
 #[cfg(feature = "pipe")]
 fn encode_journal_pipe(p: &PipeVal) -> Value {
-    match p {
-        PipeVal::FromList(l) => Value::tuple(vec![
+    let mut encoded = encode_journal_pipe_head(p.head());
+    for stage in p.stages() {
+        let mut items = vec![Value::text(stage.tag()), encoded];
+        items.extend(encode_journal_stage_args(stage));
+        encoded = Value::tuple(items);
+    }
+    encoded
+}
+
+#[cfg(feature = "pipe")]
+fn encode_journal_pipe_head(head: &PipeHead) -> Value {
+    match head {
+        PipeHead::FromList(l) => Value::tuple(vec![
             Value::text("from_list"),
             Value::list(l.as_slice().iter().map(encode_journal_value).collect()),
         ]),
-        PipeVal::Empty => Value::tuple(vec![Value::text("empty"), Value::nil()]),
-        PipeVal::Once(v) => Value::tuple(vec![Value::text("once"), encode_journal_value(v)]),
-        PipeVal::Iterate { init, step } => Value::tuple(vec![
+        PipeHead::Empty => Value::tuple(vec![Value::text("empty"), Value::nil()]),
+        PipeHead::Once(v) => Value::tuple(vec![Value::text("once"), encode_journal_value(v)]),
+        PipeHead::Iterate { init, step } => Value::tuple(vec![
             Value::text("iterate"),
             encode_journal_value(init),
             encode_journal_func(step),
         ]),
-        PipeVal::Unfold { seed, step } => Value::tuple(vec![
+        PipeHead::Unfold { seed, step } => Value::tuple(vec![
             Value::text("unfold"),
             encode_journal_value(seed),
             encode_journal_func(step),
         ]),
-        PipeVal::Source { name, args } => Value::tuple(vec![
+        PipeHead::Source { name, args } => Value::tuple(vec![
             Value::text("source"),
             Value::Text(name.clone()),
             Value::list(args.iter().map(encode_journal_value).collect()),
         ]),
-        PipeVal::Map(up, f) => Value::tuple(vec![
-            Value::text("map"),
-            encode_journal_pipe(up),
-            encode_journal_func(f),
-        ]),
-        PipeVal::Filter(up, f) => Value::tuple(vec![
-            Value::text("filter"),
-            encode_journal_pipe(up),
-            encode_journal_func(f),
-        ]),
-        PipeVal::FilterMap(up, f) => Value::tuple(vec![
-            Value::text("filter_map"),
-            encode_journal_pipe(up),
-            encode_journal_func(f),
-        ]),
-        PipeVal::FlatMap(up, f) => Value::tuple(vec![
-            Value::text("flat_map"),
-            encode_journal_pipe(up),
-            encode_journal_func(f),
-        ]),
-        PipeVal::Scan {
-            upstream,
-            init,
-            step,
-        } => Value::tuple(vec![
-            Value::text("scan"),
-            encode_journal_pipe(upstream),
-            encode_journal_value(init),
-            encode_journal_func(step),
-        ]),
-        PipeVal::Take(up, n) => Value::tuple(vec![
-            Value::text("take"),
-            encode_journal_pipe(up),
-            Value::Int(*n),
-        ]),
-        PipeVal::Drop(up, n) => Value::tuple(vec![
-            Value::text("drop"),
-            encode_journal_pipe(up),
-            Value::Int(*n),
-        ]),
-        PipeVal::TakeWhile(up, f) => Value::tuple(vec![
-            Value::text("take_while"),
-            encode_journal_pipe(up),
-            encode_journal_func(f),
-        ]),
-        PipeVal::Chunks(up, n) => Value::tuple(vec![
-            Value::text("chunks"),
-            encode_journal_pipe(up),
-            Value::Int(*n),
-        ]),
-        PipeVal::Merge(pipes) => Value::tuple(vec![
+        PipeHead::Merge(pipes) => Value::tuple(vec![
             Value::text("merge"),
             Value::list(pipes.iter().map(|p| encode_journal_pipe(p)).collect()),
         ]),
-        PipeVal::Zip(a, b) => Value::tuple(vec![
+        PipeHead::Zip(a, b) => Value::tuple(vec![
             Value::text("zip"),
             encode_journal_pipe(a),
             encode_journal_pipe(b),
         ]),
-        PipeVal::Enumerate(up) => {
-            Value::tuple(vec![Value::text("enumerate"), encode_journal_pipe(up)])
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn encode_journal_stage_args(stage: &PipeStage) -> Vec<Value> {
+    match stage {
+        PipeStage::Map(f)
+        | PipeStage::Filter(f)
+        | PipeStage::FilterMap(f)
+        | PipeStage::FlatMap(f)
+        | PipeStage::TakeWhile(f)
+        | PipeStage::EvalMap(f) => vec![encode_journal_func(f)],
+        PipeStage::Scan { init, step } => {
+            vec![encode_journal_value(init), encode_journal_func(step)]
         }
-        PipeVal::EvalMap(up, f) => Value::tuple(vec![
-            Value::text("eval_map"),
-            encode_journal_pipe(up),
-            encode_journal_func(f),
-        ]),
-        PipeVal::ChunksTimeout {
-            upstream,
-            size,
-            timeout_ms,
-        } => Value::tuple(vec![
-            Value::text("chunks_timeout"),
-            encode_journal_pipe(upstream),
-            Value::Int(*size),
-            Value::Int(*timeout_ms),
-        ]),
-        PipeVal::Throttle { upstream, ms } => Value::tuple(vec![
-            Value::text("throttle"),
-            encode_journal_pipe(upstream),
-            Value::Int(*ms),
-        ]),
-        PipeVal::Debounce { upstream, ms } => Value::tuple(vec![
-            Value::text("debounce"),
-            encode_journal_pipe(upstream),
-            Value::Int(*ms),
-        ]),
-        PipeVal::Timeout { upstream, ms } => Value::tuple(vec![
-            Value::text("timeout"),
-            encode_journal_pipe(upstream),
-            Value::Int(*ms),
-        ]),
-        PipeVal::DelayBy { upstream, ms } => Value::tuple(vec![
-            Value::text("delay_by"),
-            encode_journal_pipe(upstream),
-            Value::Int(*ms),
-        ]),
+        PipeStage::Take(n) | PipeStage::Drop(n) | PipeStage::Chunks(n) => vec![Value::Int(*n)],
+        PipeStage::Enumerate => Vec::new(),
+        PipeStage::ChunksTimeout { size, timeout_ms } => {
+            vec![Value::Int(*size), Value::Int(*timeout_ms)]
+        }
+        PipeStage::Throttle { ms }
+        | PipeStage::Debounce { ms }
+        | PipeStage::Timeout { ms }
+        | PipeStage::DelayBy { ms } => vec![Value::Int(*ms)],
     }
 }
 

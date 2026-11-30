@@ -109,7 +109,7 @@ snapshot today.
 
 ## Tasks
 
-- [ ] T1 Reshape `PipeVal` to a head plus a shared append-only stage chain behind `Arc`, with a `stages()` iterator and an iterative `Drop`; stage builtins append, and every consumer (encoders, codec, the bridge) is adapted to compile and pass unchanged in behavior (`src/value.rs`, `src/builtins.rs`, `src/io.rs`, `src/artifact.rs`, `klisp-lazyflow/src/lib.rs`, `README.md`)
+- [x] T1 Reshape `PipeVal` to a head plus a shared append-only stage chain behind `Arc`, with a `stages()` iterator and an iterative `Drop`; stage builtins append, and every consumer (encoders, codec, the bridge) is adapted to compile and pass unchanged in behavior (`src/value.rs`, `src/builtins.rs`, `src/io.rs`, `src/artifact.rs`, `klisp-lazyflow/src/lib.rs`, `README.md`)
 - [ ] T2 Make `pipe_heap_bytes` and the depth count loops over `stages()` (`src/value.rs`, `src/builtins.rs`) (after: T1)
 - [ ] T3 Encode a linear run as one `("chain" head [stage ...])` form in journals, snapshots and artifacts with iterative encoders, and decode both the flat form and ADR-009's nested form (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T2)
 - [ ] T4 Lower a pipe in the bridge by iterating over the stage list, one operator per stage (`klisp-lazyflow/src/lib.rs`) (after: T1)

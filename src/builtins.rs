@@ -529,20 +529,29 @@ impl Machine<'_, '_> {
             Builtin::PipeFromList => match args.as_slice() {
                 [Value::List(l)] => {
                     self.alloc_values(1)?;
-                    pipe_stage(crate::value::PipeVal::FromList(l.clone()), pos)
+                    pipe_stage(
+                        crate::value::PipeVal::new(crate::value::PipeHead::FromList(l.clone())),
+                        pos,
+                    )
                 }
                 _ => body_error("argument is not a list", pos),
             },
             #[cfg(feature = "pipe")]
             Builtin::PipeEmpty => {
                 self.alloc_values(1)?;
-                pipe_stage(crate::value::PipeVal::Empty, pos)
+                pipe_stage(
+                    crate::value::PipeVal::new(crate::value::PipeHead::Empty),
+                    pos,
+                )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeOnce => match args.as_slice() {
                 [v] => {
                     self.alloc_values(1)?;
-                    pipe_stage(crate::value::PipeVal::Once(v.clone()), pos)
+                    pipe_stage(
+                        crate::value::PipeVal::new(crate::value::PipeHead::Once(v.clone())),
+                        pos,
+                    )
                 }
                 _ => body_error("expected 1 argument", pos),
             },
@@ -551,10 +560,10 @@ impl Machine<'_, '_> {
                 [init, Value::Func(step)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::Iterate {
+                        crate::value::PipeVal::new(crate::value::PipeHead::Iterate {
                             init: init.clone(),
                             step: step.clone(),
-                        },
+                        }),
                         pos,
                     )
                 }
@@ -565,10 +574,10 @@ impl Machine<'_, '_> {
                 [seed, Value::Func(step)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::Unfold {
+                        crate::value::PipeVal::new(crate::value::PipeHead::Unfold {
                             seed: seed.clone(),
                             step: step.clone(),
-                        },
+                        }),
                         pos,
                     )
                 }
@@ -578,7 +587,7 @@ impl Machine<'_, '_> {
             Builtin::PipeMap => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::Map(p.0.clone(), f.clone()), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::Map(f.clone())), pos)
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
@@ -586,7 +595,7 @@ impl Machine<'_, '_> {
             Builtin::PipeFilter => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::Filter(p.0.clone(), f.clone()), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::Filter(f.clone())), pos)
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
@@ -595,7 +604,7 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::FilterMap(p.0.clone(), f.clone()),
+                        p.0.append(crate::value::PipeStage::FilterMap(f.clone())),
                         pos,
                     )
                 }
@@ -605,7 +614,7 @@ impl Machine<'_, '_> {
             Builtin::PipeFlatMap => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::FlatMap(p.0.clone(), f.clone()), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::FlatMap(f.clone())), pos)
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
@@ -614,11 +623,10 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), init, Value::Func(step)] => {
                     self.alloc_values(3)?;
                     pipe_stage(
-                        crate::value::PipeVal::Scan {
-                            upstream: p.0.clone(),
+                        p.0.append(crate::value::PipeStage::Scan {
                             init: init.clone(),
                             step: step.clone(),
-                        },
+                        }),
                         pos,
                     )
                 }
@@ -631,7 +639,7 @@ impl Machine<'_, '_> {
             Builtin::PipeTake => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(n)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::Take(p.0.clone(), *n), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::Take(*n)), pos)
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
@@ -639,7 +647,7 @@ impl Machine<'_, '_> {
             Builtin::PipeDrop => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(n)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::Drop(p.0.clone(), *n), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::Drop(*n)), pos)
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
@@ -648,7 +656,7 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::TakeWhile(p.0.clone(), f.clone()),
+                        p.0.append(crate::value::PipeStage::TakeWhile(f.clone())),
                         pos,
                     )
                 }
@@ -658,7 +666,7 @@ impl Machine<'_, '_> {
             Builtin::PipeChunks => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(n)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::Chunks(p.0.clone(), *n), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::Chunks(*n)), pos)
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
@@ -673,7 +681,10 @@ impl Machine<'_, '_> {
                         };
                         pipes.push(p.0.clone());
                     }
-                    pipe_stage(crate::value::PipeVal::Merge(pipes), pos)
+                    pipe_stage(
+                        crate::value::PipeVal::new(crate::value::PipeHead::Merge(pipes)),
+                        pos,
+                    )
                 }
                 _ => body_error("argument is not a list of pipes", pos),
             },
@@ -681,7 +692,13 @@ impl Machine<'_, '_> {
             Builtin::PipeZip => match args.as_slice() {
                 [Value::Pipe(a), Value::Pipe(b)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::Zip(a.0.clone(), b.0.clone()), pos)
+                    pipe_stage(
+                        crate::value::PipeVal::new(crate::value::PipeHead::Zip(
+                            a.0.clone(),
+                            b.0.clone(),
+                        )),
+                        pos,
+                    )
                 }
                 _ => body_error("arguments are not two pipes", pos),
             },
@@ -689,7 +706,7 @@ impl Machine<'_, '_> {
             Builtin::PipeEnumerate => match args.as_slice() {
                 [Value::Pipe(p)] => {
                     self.alloc_values(1)?;
-                    pipe_stage(crate::value::PipeVal::Enumerate(p.0.clone()), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::Enumerate), pos)
                 }
                 _ => body_error("argument is not a pipe", pos),
             },
@@ -697,7 +714,7 @@ impl Machine<'_, '_> {
             Builtin::PipeEvalMap => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
-                    pipe_stage(crate::value::PipeVal::EvalMap(p.0.clone(), f.clone()), pos)
+                    pipe_stage(p.0.append(crate::value::PipeStage::EvalMap(f.clone())), pos)
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
@@ -706,11 +723,10 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Int(size), Value::Int(timeout_ms)] => {
                     self.alloc_values(3)?;
                     pipe_stage(
-                        crate::value::PipeVal::ChunksTimeout {
-                            upstream: p.0.clone(),
+                        p.0.append(crate::value::PipeStage::ChunksTimeout {
                             size: *size,
                             timeout_ms: *timeout_ms,
-                        },
+                        }),
                         pos,
                     )
                 }
@@ -721,10 +737,7 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::Throttle {
-                            upstream: p.0.clone(),
-                            ms: *ms,
-                        },
+                        p.0.append(crate::value::PipeStage::Throttle { ms: *ms }),
                         pos,
                     )
                 }
@@ -735,10 +748,7 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::Debounce {
-                            upstream: p.0.clone(),
-                            ms: *ms,
-                        },
+                        p.0.append(crate::value::PipeStage::Debounce { ms: *ms }),
                         pos,
                     )
                 }
@@ -749,10 +759,7 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::Timeout {
-                            upstream: p.0.clone(),
-                            ms: *ms,
-                        },
+                        p.0.append(crate::value::PipeStage::Timeout { ms: *ms }),
                         pos,
                     )
                 }
@@ -763,10 +770,7 @@ impl Machine<'_, '_> {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
                     pipe_stage(
-                        crate::value::PipeVal::DelayBy {
-                            upstream: p.0.clone(),
-                            ms: *ms,
-                        },
+                        p.0.append(crate::value::PipeStage::DelayBy { ms: *ms }),
                         pos,
                     )
                 }

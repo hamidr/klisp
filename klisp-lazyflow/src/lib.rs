@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use klisp::{
     BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn, DEFAULT_FUEL,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, Journal, Limits, PipeTerminal, PipeVal, StepResult,
-    Unlimited, Value,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, Journal, Limits, PipeHead, PipeStage, PipeTerminal,
+    PipeVal, StepResult, Unlimited, Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
 use lazyflow::pull::ChunkFut;
@@ -552,8 +552,28 @@ pub fn compile_pipe_with_state(
     limits: &PipeLimits,
     state: Arc<StreamBudgetState>,
 ) -> Result<Pipe<Value>, PipeError> {
-    match pipe_val {
-        PipeVal::FromList(list) => {
+    let mut pipe = compile_pipe_head(
+        Arc::clone(&compiled),
+        pipe_val.head(),
+        Arc::clone(&registry),
+        limits,
+        Arc::clone(&state),
+    )?;
+    for stage in pipe_val.stages() {
+        pipe = lower_stage(pipe, stage, &compiled, &registry, limits, &state);
+    }
+    Ok(pipe)
+}
+
+fn compile_pipe_head(
+    compiled: Arc<CompiledFn>,
+    head: &PipeHead,
+    registry: Arc<PipeRegistry>,
+    limits: &PipeLimits,
+    state: Arc<StreamBudgetState>,
+) -> Result<Pipe<Value>, PipeError> {
+    match head {
+        PipeHead::FromList(list) => {
             let items = list.as_slice().to_vec();
             Ok(attach_element_budget(
                 Pipe::from_iter(items),
@@ -561,7 +581,7 @@ pub fn compile_pipe_with_state(
                 &state,
             ))
         }
-        PipeVal::Empty => {
+        PipeHead::Empty => {
             let lim = limits.clone();
             let st = Arc::clone(&state);
             Ok(Pipe::from_pull(move || {
@@ -573,12 +593,12 @@ pub fn compile_pipe_with_state(
                 })
             }))
         }
-        PipeVal::Once(val) => Ok(attach_element_budget(
+        PipeHead::Once(val) => Ok(attach_element_budget(
             Pipe::once(val.clone()),
             limits,
             &state,
         )),
-        PipeVal::Iterate { init, step } => {
+        PipeHead::Iterate { init, step } => {
             let init = init.clone();
             let step = step.clone();
             let lim = limits.clone();
@@ -593,7 +613,7 @@ pub fn compile_pipe_with_state(
                 })
             }))
         }
-        PipeVal::Unfold { seed, step } => {
+        PipeHead::Unfold { seed, step } => {
             let seed = seed.clone();
             let step = step.clone();
             let lim = limits.clone();
@@ -608,7 +628,7 @@ pub fn compile_pipe_with_state(
                 })
             }))
         }
-        PipeVal::Source { name, args } => {
+        PipeHead::Source { name, args } => {
             let Some(factory) = registry.sources.get(name.as_ref()) else {
                 return Err(PipeError::from(format!(
                     "unregistered pipe source `{name}`"
@@ -617,168 +637,7 @@ pub fn compile_pipe_with_state(
             let pipe = (factory)(args)?;
             Ok(attach_element_budget(pipe, limits, &state))
         }
-        PipeVal::Map(upstream, func) => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                registry,
-                limits,
-                Arc::clone(&state),
-            )?;
-            let func = func.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up.try_map(move |elem| eval_pure_func(&compiled, &func, &[elem], &lim, &st)))
-        }
-        PipeVal::Filter(upstream, func) => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                registry,
-                limits,
-                Arc::clone(&state),
-            )?;
-            let func = func.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up
-                .try_map(move |elem| {
-                    let keep =
-                        eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
-                    match keep {
-                        Value::Bool(true) => Ok(Some(elem)),
-                        Value::Bool(false) => Ok(None),
-                        _ => Err(PipeError::from("pipe/filter predicate must return bool")),
-                    }
-                })
-                .and_then(|opt| opt))
-        }
-        PipeVal::FilterMap(upstream, func) => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                registry,
-                limits,
-                Arc::clone(&state),
-            )?;
-            let func = func.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up
-                .try_map(move |elem| {
-                    let out = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
-                    match out {
-                        Value::Option(Some(v)) => Ok(Some((*v).clone())),
-                        Value::Option(None) => Ok(None),
-                        _ => Err(PipeError::from(
-                            "pipe/filter_map closure must return (option T)",
-                        )),
-                    }
-                })
-                .and_then(|opt| opt))
-        }
-        PipeVal::FlatMap(upstream, func) => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                Arc::clone(&registry),
-                limits,
-                Arc::clone(&state),
-            )?;
-            let func = func.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up
-                .try_map(move |elem| {
-                    let val = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
-                    let Value::Pipe(inner_pipe) = val else {
-                        return Err(PipeError::from(
-                            "pipe/flat_map closure must return (pipe T)",
-                        ));
-                    };
-                    compile_pipe_with_state(
-                        Arc::clone(&compiled),
-                        &inner_pipe.0,
-                        Arc::clone(&registry),
-                        &lim,
-                        Arc::clone(&st),
-                    )
-                })
-                .flatten())
-        }
-        PipeVal::Scan {
-            upstream,
-            init,
-            step,
-        } => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                registry,
-                limits,
-                Arc::clone(&state),
-            )?;
-            let init = init.clone();
-            let step = step.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up
-                .scan(Ok(init), move |acc_state, elem| {
-                    let cur_acc = match acc_state {
-                        Ok(a) => a.clone(),
-                        Err(_) => return Err(PipeError::from("scan failed")),
-                    };
-                    match eval_pure_func(&compiled, &step, &[cur_acc, elem], &lim, &st) {
-                        Ok(next) => {
-                            *acc_state = Ok(next.clone());
-                            Ok(next)
-                        }
-                        Err(e) => {
-                            *acc_state = Err(());
-                            Err(e)
-                        }
-                    }
-                })
-                .try_map(|res| res))
-        }
-        PipeVal::Take(upstream, n) => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.take((*n).max(0) as usize))
-        }
-        PipeVal::Drop(upstream, n) => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.skip((*n).max(0) as usize))
-        }
-        PipeVal::TakeWhile(upstream, func) => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                registry,
-                limits,
-                Arc::clone(&state),
-            )?;
-            let func = func.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up
-                .try_map(move |elem| {
-                    let keep =
-                        eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
-                    match keep {
-                        Value::Bool(true) => Ok(Some(elem)),
-                        Value::Bool(false) => Ok(None),
-                        _ => Err(PipeError::from(
-                            "pipe/take_while predicate must return bool",
-                        )),
-                    }
-                })
-                .un_none_terminate())
-        }
-        PipeVal::Chunks(upstream, n) => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.chunks((*n).max(1) as usize).map(Value::list))
-        }
-        PipeVal::Merge(pipes) => {
+        PipeHead::Merge(pipes) => {
             let mut compiled_pipes = Vec::with_capacity(pipes.len());
             for p in pipes {
                 compiled_pipes.push(compile_pipe_with_state(
@@ -791,7 +650,7 @@ pub fn compile_pipe_with_state(
             }
             Ok(Pipe::merge(compiled_pipes))
         }
-        PipeVal::Zip(a, b) => {
+        PipeHead::Zip(a, b) => {
             let left = compile_pipe_with_state(
                 Arc::clone(&compiled),
                 a,
@@ -802,24 +661,118 @@ pub fn compile_pipe_with_state(
             let right = compile_pipe_with_state(compiled, b, registry, limits, state)?;
             Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
         }
-        PipeVal::Enumerate(upstream) => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up
-                .enumerate()
-                .map(|(i, x)| Value::tuple(vec![Value::Int(i as i64), x])))
-        }
-        PipeVal::EvalMap(upstream, func) => {
-            let up = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                upstream,
-                Arc::clone(&registry),
-                limits,
-                Arc::clone(&state),
-            )?;
+    }
+}
+
+fn lower_stage(
+    up: Pipe<Value>,
+    stage: &PipeStage,
+    compiled: &Arc<CompiledFn>,
+    registry: &Arc<PipeRegistry>,
+    limits: &PipeLimits,
+    state: &Arc<StreamBudgetState>,
+) -> Pipe<Value> {
+    let compiled = Arc::clone(compiled);
+    let lim = limits.clone();
+    let st = Arc::clone(state);
+    match stage {
+        PipeStage::Map(func) => {
             let func = func.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(up.eval_map(move |elem| {
+            up.try_map(move |elem| eval_pure_func(&compiled, &func, &[elem], &lim, &st))
+        }
+        PipeStage::Filter(func) => {
+            let func = func.clone();
+            up.try_map(move |elem| {
+                let keep =
+                    eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
+                match keep {
+                    Value::Bool(true) => Ok(Some(elem)),
+                    Value::Bool(false) => Ok(None),
+                    _ => Err(PipeError::from("pipe/filter predicate must return bool")),
+                }
+            })
+            .and_then(|opt| opt)
+        }
+        PipeStage::FilterMap(func) => {
+            let func = func.clone();
+            up.try_map(move |elem| {
+                let out = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
+                match out {
+                    Value::Option(Some(v)) => Ok(Some((*v).clone())),
+                    Value::Option(None) => Ok(None),
+                    _ => Err(PipeError::from(
+                        "pipe/filter_map closure must return (option T)",
+                    )),
+                }
+            })
+            .and_then(|opt| opt)
+        }
+        PipeStage::FlatMap(func) => {
+            let func = func.clone();
+            let registry = Arc::clone(registry);
+            up.try_map(move |elem| {
+                let val = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
+                let Value::Pipe(inner_pipe) = val else {
+                    return Err(PipeError::from(
+                        "pipe/flat_map closure must return (pipe T)",
+                    ));
+                };
+                compile_pipe_with_state(
+                    Arc::clone(&compiled),
+                    &inner_pipe.0,
+                    Arc::clone(&registry),
+                    &lim,
+                    Arc::clone(&st),
+                )
+            })
+            .flatten()
+        }
+        PipeStage::Scan { init, step } => {
+            let init = init.clone();
+            let step = step.clone();
+            up.scan(Ok(init), move |acc_state, elem| {
+                let cur_acc = match acc_state {
+                    Ok(a) => a.clone(),
+                    Err(_) => return Err(PipeError::from("scan failed")),
+                };
+                match eval_pure_func(&compiled, &step, &[cur_acc, elem], &lim, &st) {
+                    Ok(next) => {
+                        *acc_state = Ok(next.clone());
+                        Ok(next)
+                    }
+                    Err(e) => {
+                        *acc_state = Err(());
+                        Err(e)
+                    }
+                }
+            })
+            .try_map(|res| res)
+        }
+        PipeStage::Take(n) => up.take((*n).max(0) as usize),
+        PipeStage::Drop(n) => up.skip((*n).max(0) as usize),
+        PipeStage::TakeWhile(func) => {
+            let func = func.clone();
+            up.try_map(move |elem| {
+                let keep =
+                    eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
+                match keep {
+                    Value::Bool(true) => Ok(Some(elem)),
+                    Value::Bool(false) => Ok(None),
+                    _ => Err(PipeError::from(
+                        "pipe/take_while predicate must return bool",
+                    )),
+                }
+            })
+            .un_none_terminate()
+        }
+        PipeStage::Chunks(n) => up.chunks((*n).max(1) as usize).map(Value::list),
+        PipeStage::Enumerate => up
+            .enumerate()
+            .map(|(i, x)| Value::tuple(vec![Value::Int(i as i64), x])),
+        PipeStage::EvalMap(func) => {
+            let func = func.clone();
+            let registry = Arc::clone(registry);
+            up.eval_map(move |elem| {
                 eval_io_func(
                     Arc::clone(&compiled),
                     func.clone(),
@@ -828,37 +781,18 @@ pub fn compile_pipe_with_state(
                     lim.clone(),
                     Arc::clone(&st),
                 )
-            }))
+            })
         }
-        PipeVal::ChunksTimeout {
-            upstream,
-            size,
-            timeout_ms,
-        } => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up
-                .chunks_timeout(
-                    (*size).max(1) as usize,
-                    Duration::from_millis((*timeout_ms).max(0) as u64),
-                )
-                .map(Value::list))
-        }
-        PipeVal::Throttle { upstream, ms } => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.throttle(Duration::from_millis((*ms).max(0) as u64)))
-        }
-        PipeVal::Debounce { upstream, ms } => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.debounce(Duration::from_millis((*ms).max(0) as u64)))
-        }
-        PipeVal::Timeout { upstream, ms } => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.timeout(Duration::from_millis((*ms).max(0) as u64)))
-        }
-        PipeVal::DelayBy { upstream, ms } => {
-            let up = compile_pipe_with_state(compiled, upstream, registry, limits, state)?;
-            Ok(up.delay_by(Duration::from_millis((*ms).max(0) as u64)))
-        }
+        PipeStage::ChunksTimeout { size, timeout_ms } => up
+            .chunks_timeout(
+                (*size).max(1) as usize,
+                Duration::from_millis((*timeout_ms).max(0) as u64),
+            )
+            .map(Value::list),
+        PipeStage::Throttle { ms } => up.throttle(Duration::from_millis((*ms).max(0) as u64)),
+        PipeStage::Debounce { ms } => up.debounce(Duration::from_millis((*ms).max(0) as u64)),
+        PipeStage::Timeout { ms } => up.timeout(Duration::from_millis((*ms).max(0) as u64)),
+        PipeStage::DelayBy { ms } => up.delay_by(Duration::from_millis((*ms).max(0) as u64)),
     }
 }
 

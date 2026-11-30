@@ -16,7 +16,7 @@ use crate::syntax::SourceLimits;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func, IoVal, Value};
 #[cfg(feature = "pipe")]
-use crate::value::{Pipe, PipeTerminal, PipeVal};
+use crate::value::{Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal};
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
 #[cfg(feature = "io")]
@@ -667,8 +667,22 @@ fn write_func(out: &mut String, func: &Func) {
 
 #[cfg(feature = "pipe")]
 fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
-    match pipe {
-        PipeVal::FromList(l) => {
+    for stage in pipe.stages().rev() {
+        out.push_str("[\"");
+        out.push_str(stage.tag());
+        out.push_str("\" ");
+    }
+    write_pipe_head(out, pipe.head());
+    for stage in pipe.stages() {
+        write_pipe_stage_args(out, stage);
+        out.push(']');
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_head(out: &mut String, head: &PipeHead) {
+    match head {
+        PipeHead::FromList(l) => {
             out.push_str("[\"from_list\" [");
             for (i, v) in l.as_slice().iter().enumerate() {
                 if i > 0 {
@@ -678,27 +692,27 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
             }
             out.push_str("]]");
         }
-        PipeVal::Empty => out.push_str("[\"empty\"]"),
-        PipeVal::Once(v) => {
+        PipeHead::Empty => out.push_str("[\"empty\"]"),
+        PipeHead::Once(v) => {
             out.push_str("[\"once\" ");
             write_rt_value(out, v);
             out.push(']');
         }
-        PipeVal::Iterate { init, step } => {
+        PipeHead::Iterate { init, step } => {
             out.push_str("[\"iterate\" ");
             write_rt_value(out, init);
             out.push(' ');
             write_func(out, step);
             out.push(']');
         }
-        PipeVal::Unfold { seed, step } => {
+        PipeHead::Unfold { seed, step } => {
             out.push_str("[\"unfold\" ");
             write_rt_value(out, seed);
             out.push(' ');
             write_func(out, step);
             out.push(']');
         }
-        PipeVal::Source { name, args } => {
+        PipeHead::Source { name, args } => {
             out.push_str("[\"source\" ");
             write_str(out, name);
             out.push_str(" [");
@@ -710,76 +724,7 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
             }
             out.push_str("]]");
         }
-        PipeVal::Map(up, f) => {
-            out.push_str("[\"map\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            write_func(out, f);
-            out.push(']');
-        }
-        PipeVal::Filter(up, f) => {
-            out.push_str("[\"filter\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            write_func(out, f);
-            out.push(']');
-        }
-        PipeVal::FilterMap(up, f) => {
-            out.push_str("[\"filter_map\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            write_func(out, f);
-            out.push(']');
-        }
-        PipeVal::FlatMap(up, f) => {
-            out.push_str("[\"flat_map\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            write_func(out, f);
-            out.push(']');
-        }
-        PipeVal::Scan {
-            upstream,
-            init,
-            step,
-        } => {
-            out.push_str("[\"scan\" ");
-            write_pipe_val(out, upstream);
-            out.push(' ');
-            write_rt_value(out, init);
-            out.push(' ');
-            write_func(out, step);
-            out.push(']');
-        }
-        PipeVal::Take(up, n) => {
-            out.push_str("[\"take\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            out.push_str(&n.to_string());
-            out.push(']');
-        }
-        PipeVal::Drop(up, n) => {
-            out.push_str("[\"drop\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            out.push_str(&n.to_string());
-            out.push(']');
-        }
-        PipeVal::TakeWhile(up, f) => {
-            out.push_str("[\"take_while\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            write_func(out, f);
-            out.push(']');
-        }
-        PipeVal::Chunks(up, n) => {
-            out.push_str("[\"chunks\" ");
-            write_pipe_val(out, up);
-            out.push(' ');
-            out.push_str(&n.to_string());
-            out.push(']');
-        }
-        PipeVal::Merge(pipes) => {
+        PipeHead::Merge(pipes) => {
             out.push_str("[\"merge\" [");
             for (i, p) in pipes.iter().enumerate() {
                 if i > 0 {
@@ -789,65 +734,50 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
             }
             out.push_str("]]");
         }
-        PipeVal::Zip(a, b) => {
+        PipeHead::Zip(a, b) => {
             out.push_str("[\"zip\" ");
             write_pipe_val(out, a);
             out.push(' ');
             write_pipe_val(out, b);
             out.push(']');
         }
-        PipeVal::Enumerate(up) => {
-            out.push_str("[\"enumerate\" ");
-            write_pipe_val(out, up);
-            out.push(']');
-        }
-        PipeVal::EvalMap(up, f) => {
-            out.push_str("[\"eval_map\" ");
-            write_pipe_val(out, up);
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_stage_args(out: &mut String, stage: &PipeStage) {
+    match stage {
+        PipeStage::Map(f)
+        | PipeStage::Filter(f)
+        | PipeStage::FilterMap(f)
+        | PipeStage::FlatMap(f)
+        | PipeStage::TakeWhile(f)
+        | PipeStage::EvalMap(f) => {
             out.push(' ');
             write_func(out, f);
-            out.push(']');
         }
-        PipeVal::ChunksTimeout {
-            upstream,
-            size,
-            timeout_ms,
-        } => {
-            out.push_str("[\"chunks_timeout\" ");
-            write_pipe_val(out, upstream);
+        PipeStage::Scan { init, step } => {
+            out.push(' ');
+            write_rt_value(out, init);
+            out.push(' ');
+            write_func(out, step);
+        }
+        PipeStage::Take(n)
+        | PipeStage::Drop(n)
+        | PipeStage::Chunks(n)
+        | PipeStage::Throttle { ms: n }
+        | PipeStage::Debounce { ms: n }
+        | PipeStage::Timeout { ms: n }
+        | PipeStage::DelayBy { ms: n } => {
+            out.push(' ');
+            out.push_str(&n.to_string());
+        }
+        PipeStage::Enumerate => {}
+        PipeStage::ChunksTimeout { size, timeout_ms } => {
             out.push(' ');
             out.push_str(&size.to_string());
             out.push(' ');
             out.push_str(&timeout_ms.to_string());
-            out.push(']');
-        }
-        PipeVal::Throttle { upstream, ms } => {
-            out.push_str("[\"throttle\" ");
-            write_pipe_val(out, upstream);
-            out.push(' ');
-            out.push_str(&ms.to_string());
-            out.push(']');
-        }
-        PipeVal::Debounce { upstream, ms } => {
-            out.push_str("[\"debounce\" ");
-            write_pipe_val(out, upstream);
-            out.push(' ');
-            out.push_str(&ms.to_string());
-            out.push(']');
-        }
-        PipeVal::Timeout { upstream, ms } => {
-            out.push_str("[\"timeout\" ");
-            write_pipe_val(out, upstream);
-            out.push(' ');
-            out.push_str(&ms.to_string());
-            out.push(']');
-        }
-        PipeVal::DelayBy { upstream, ms } => {
-            out.push_str("[\"delay_by\" ");
-            write_pipe_val(out, upstream);
-            out.push(' ');
-            out.push_str(&ms.to_string());
-            out.push(']');
         }
     }
 }
@@ -2188,7 +2118,19 @@ fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
             "pipe_val missing tag".to_string(),
         ));
     };
-    match (*tag, items.as_slice()) {
+    if let Some(head) = decode_pipe_head(tag, items)? {
+        return Ok(PipeVal::new(head));
+    }
+    let [_, up, args @ ..] = items.as_slice() else {
+        return Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string()));
+    };
+    let stage = decode_pipe_stage(tag, args)?;
+    Ok(decode_pipe_val(up)?.append(stage))
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_head(tag: &str, items: &[Node]) -> Result<Option<PipeHead>, ArtifactError> {
+    let head = match (tag, items) {
         (
             "from_list",
             [_, Node {
@@ -2200,18 +2142,18 @@ fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
             for n in inodes {
                 vals.push(decode_rt_value(n)?);
             }
-            Ok(PipeVal::FromList(crate::value::ListVal::new(vals)))
+            PipeHead::FromList(crate::value::ListVal::new(vals))
         }
-        ("empty", [_]) => Ok(PipeVal::Empty),
-        ("once", [_, v]) => Ok(PipeVal::Once(decode_rt_value(v)?)),
-        ("iterate", [_, init, step]) => Ok(PipeVal::Iterate {
+        ("empty", [_]) => PipeHead::Empty,
+        ("once", [_, v]) => PipeHead::Once(decode_rt_value(v)?),
+        ("iterate", [_, init, step]) => PipeHead::Iterate {
             init: decode_rt_value(init)?,
             step: decode_func(step)?,
-        }),
-        ("unfold", [_, seed, step]) => Ok(PipeVal::Unfold {
+        },
+        ("unfold", [_, seed, step]) => PipeHead::Unfold {
             seed: decode_rt_value(seed)?,
             step: decode_func(step)?,
-        }),
+        },
         (
             "source",
             [_, Node {
@@ -2226,48 +2168,11 @@ fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
             for a in anodes {
                 args.push(decode_rt_value(a)?);
             }
-            Ok(PipeVal::Source {
+            PipeHead::Source {
                 name: Arc::from(decode_esc(s)?),
                 args,
-            })
+            }
         }
-        ("map", [_, up, f]) => Ok(PipeVal::Map(
-            Arc::new(decode_pipe_val(up)?),
-            decode_func(f)?,
-        )),
-        ("filter", [_, up, f]) => Ok(PipeVal::Filter(
-            Arc::new(decode_pipe_val(up)?),
-            decode_func(f)?,
-        )),
-        ("filter_map", [_, up, f]) => Ok(PipeVal::FilterMap(
-            Arc::new(decode_pipe_val(up)?),
-            decode_func(f)?,
-        )),
-        ("flat_map", [_, up, f]) => Ok(PipeVal::FlatMap(
-            Arc::new(decode_pipe_val(up)?),
-            decode_func(f)?,
-        )),
-        ("scan", [_, upstream, init, step]) => Ok(PipeVal::Scan {
-            upstream: Arc::new(decode_pipe_val(upstream)?),
-            init: decode_rt_value(init)?,
-            step: decode_func(step)?,
-        }),
-        ("take", [_, up, n]) => Ok(PipeVal::Take(
-            Arc::new(decode_pipe_val(up)?),
-            decode_i64(n)?,
-        )),
-        ("drop", [_, up, n]) => Ok(PipeVal::Drop(
-            Arc::new(decode_pipe_val(up)?),
-            decode_i64(n)?,
-        )),
-        ("take_while", [_, up, f]) => Ok(PipeVal::TakeWhile(
-            Arc::new(decode_pipe_val(up)?),
-            decode_func(f)?,
-        )),
-        ("chunks", [_, up, n]) => Ok(PipeVal::Chunks(
-            Arc::new(decode_pipe_val(up)?),
-            decode_i64(n)?,
-        )),
         (
             "merge",
             [_, Node {
@@ -2279,36 +2184,47 @@ fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
             for pn in pnodes {
                 pipes.push(Arc::new(decode_pipe_val(pn)?));
             }
-            Ok(PipeVal::Merge(pipes))
+            PipeHead::Merge(pipes)
         }
-        ("zip", [_, a, b]) => Ok(PipeVal::Zip(
-            Arc::new(decode_pipe_val(a)?),
-            Arc::new(decode_pipe_val(b)?),
-        )),
-        ("enumerate", [_, up]) => Ok(PipeVal::Enumerate(Arc::new(decode_pipe_val(up)?))),
-        ("eval_map", [_, up, f]) => Ok(PipeVal::EvalMap(
-            Arc::new(decode_pipe_val(up)?),
-            decode_func(f)?,
-        )),
-        ("chunks_timeout", [_, upstream, size, timeout_ms]) => Ok(PipeVal::ChunksTimeout {
-            upstream: Arc::new(decode_pipe_val(upstream)?),
+        ("zip", [_, a, b]) => {
+            PipeHead::Zip(Arc::new(decode_pipe_val(a)?), Arc::new(decode_pipe_val(b)?))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(head))
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_stage(tag: &str, args: &[Node]) -> Result<PipeStage, ArtifactError> {
+    match (tag, args) {
+        ("map", [f]) => Ok(PipeStage::Map(decode_func(f)?)),
+        ("filter", [f]) => Ok(PipeStage::Filter(decode_func(f)?)),
+        ("filter_map", [f]) => Ok(PipeStage::FilterMap(decode_func(f)?)),
+        ("flat_map", [f]) => Ok(PipeStage::FlatMap(decode_func(f)?)),
+        ("scan", [init, step]) => Ok(PipeStage::Scan {
+            init: decode_rt_value(init)?,
+            step: decode_func(step)?,
+        }),
+        ("take", [n]) => Ok(PipeStage::Take(decode_i64(n)?)),
+        ("drop", [n]) => Ok(PipeStage::Drop(decode_i64(n)?)),
+        ("take_while", [f]) => Ok(PipeStage::TakeWhile(decode_func(f)?)),
+        ("chunks", [n]) => Ok(PipeStage::Chunks(decode_i64(n)?)),
+        ("enumerate", []) => Ok(PipeStage::Enumerate),
+        ("eval_map", [f]) => Ok(PipeStage::EvalMap(decode_func(f)?)),
+        ("chunks_timeout", [size, timeout_ms]) => Ok(PipeStage::ChunksTimeout {
             size: decode_i64(size)?,
             timeout_ms: decode_i64(timeout_ms)?,
         }),
-        ("throttle", [_, upstream, ms]) => Ok(PipeVal::Throttle {
-            upstream: Arc::new(decode_pipe_val(upstream)?),
+        ("throttle", [ms]) => Ok(PipeStage::Throttle {
             ms: decode_i64(ms)?,
         }),
-        ("debounce", [_, upstream, ms]) => Ok(PipeVal::Debounce {
-            upstream: Arc::new(decode_pipe_val(upstream)?),
+        ("debounce", [ms]) => Ok(PipeStage::Debounce {
             ms: decode_i64(ms)?,
         }),
-        ("timeout", [_, upstream, ms]) => Ok(PipeVal::Timeout {
-            upstream: Arc::new(decode_pipe_val(upstream)?),
+        ("timeout", [ms]) => Ok(PipeStage::Timeout {
             ms: decode_i64(ms)?,
         }),
-        ("delay_by", [_, upstream, ms]) => Ok(PipeVal::DelayBy {
-            upstream: Arc::new(decode_pipe_val(upstream)?),
+        ("delay_by", [ms]) => Ok(PipeStage::DelayBy {
             ms: decode_i64(ms)?,
         }),
         _ => Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string())),

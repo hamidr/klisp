@@ -227,10 +227,10 @@ impl<'p, 'l> Machine<'p, 'l> {
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 Ok(VmStep::Done(Value::Pipe(crate::value::Pipe(Arc::new(
-                    crate::value::PipeVal::Source {
+                    crate::value::PipeVal::new(crate::value::PipeHead::Source {
                         name: name.clone(),
                         args,
-                    },
+                    }),
                 )))))
             }
             Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
@@ -314,10 +314,10 @@ impl<'p, 'l> Machine<'p, 'l> {
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 Ok(Value::Pipe(crate::value::Pipe(Arc::new(
-                    crate::value::PipeVal::Source {
+                    crate::value::PipeVal::new(crate::value::PipeHead::Source {
                         name: name.clone(),
                         args,
-                    },
+                    }),
                 ))))
             }
             Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
@@ -546,12 +546,12 @@ impl<'p, 'l> Machine<'p, 'l> {
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
-                let res = Value::Pipe(crate::value::Pipe(Arc::new(
-                    crate::value::PipeVal::Source {
+                let res = Value::Pipe(crate::value::Pipe(Arc::new(crate::value::PipeVal::new(
+                    crate::value::PipeHead::Source {
                         name: Arc::clone(name),
                         args,
                     },
-                )));
+                ))));
                 if is_tail {
                     if let Some(popped) = frames.pop() {
                         self.release_frame(&popped);
