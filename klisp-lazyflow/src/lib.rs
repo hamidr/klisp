@@ -578,6 +578,9 @@ enum FusedStep {
 
 impl FusedStep {
     fn of(stage: &PipeStage) -> Option<FusedStep> {
+        if !stage.is_fusable() {
+            return None;
+        }
         match stage {
             PipeStage::Map(func) => Some(FusedStep::Map(func.clone())),
             PipeStage::Filter(func) => Some(FusedStep::Filter(func.clone())),
@@ -1501,6 +1504,11 @@ mod tests {
         );
 
         assert_eq!(plan_shape(&pipe), vec![Some(2), None, None, Some(2)]);
+        assert_eq!(pipe.depth(), 1 + plan_shape(&pipe).len());
+        assert!(
+            pipe.stages()
+                .all(|stage| FusedStep::of(stage).is_some() == stage.is_fusable())
+        );
         let out = collect_with(
             compiled,
             pipe,
@@ -1582,6 +1590,7 @@ mod tests {
                 });
                 assert_eq!(pipe.stage_count(), 10_000);
                 assert_eq!(plan_shape(&pipe), vec![Some(10_000)]);
+                assert_eq!(pipe.depth(), 1 + plan_shape(&pipe).len());
 
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()

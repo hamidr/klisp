@@ -117,7 +117,7 @@ snapshot today.
 - [x] T3 Encode a linear run as one `("chain" head [stage ...])` form in journals, snapshots and artifacts with iterative encoders, and decode both the flat form and ADR-009's nested form (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T2)
 - [x] T4 Lower a pipe in the bridge by iterating over the stage list, one operator per stage (`klisp-lazyflow/src/lib.rs`) (after: T1)
 - [x] T5 Fuse each maximal run of `map`, `filter` and `filter_map` stages into one lazyflow operator applying them in a loop per element (`klisp-lazyflow/src/lib.rs`) (after: T4)
-- [ ] T6 Make the depth count follow the post-fusion operator chain: unfused stages plus combinator nesting, a fused run counted as one (`src/value.rs`, `src/builtins.rs`, `tests/runtime_chains.rs`) (after: T2, T5)
+- [x] T6 Make the depth count follow the post-fusion operator chain: unfused stages plus combinator nesting, a fused run counted as one (`src/value.rs`, `src/builtins.rs`, `tests/runtime_chains.rs`) (after: T2, T5)
 - [ ] T7 Add the cap measurement test, set `MAX_PIPE_DEPTH` to at most a quarter of the measured overflow count, and record the figure in this ADR (`src/value.rs`, `tests/`, this ADR) (after: T6)
 - [ ] G1 Run `cargo test --features pipe given_a_10000_stage_map_pipe` and verify the 10,000-stage chain builds, steps, encodes, decodes and drops on a 2 MiB thread (after: T3, T6)
 - [ ] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml fused_run` and verify a 10,000-stage `map`/`filter` pipe runs on a 2 MiB thread with one operator for the run (after: T5, T6)

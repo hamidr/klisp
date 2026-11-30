@@ -2156,6 +2156,36 @@ fn given_a_snapshot_pending_a_pipe_exactly_at_the_cap_when_decoded_then_it_resto
 
 #[cfg(feature = "pipe")]
 #[test]
+fn given_a_snapshot_pending_a_10000_stage_map_pipe_when_decoded_then_the_fused_run_is_within_the_cap(
+) {
+    let pipe = (0..10_000).fold(from_list_123(), |p, _| {
+        p.append(crate::PipeStage::Map(reverse_func()))
+    });
+    assert_eq!(pipe.depth(), 2);
+    let text = snapshot_text_pending(pipe.clone());
+    let limits = crate::SourceLimits {
+        max_bytes: text.len(),
+        ..crate::SourceLimits::default()
+    };
+    let restored = IoCache::from_text_with(&text, limits).expect("a fused map run decodes");
+    let pending = restored.snapshot.and_then(|s| s.pending_pipe);
+    assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_maps_split_by_takes_past_the_cap_when_decoded_then_it_fails_naming_the_cap(
+) {
+    let pipe = (0..crate::MAX_PIPE_DEPTH as i64).fold(from_list_123(), |p, n| {
+        p.append(crate::PipeStage::Map(reverse_func()))
+            .append(crate::PipeStage::Take(n))
+    });
+    let text = snapshot_text_pending(pipe);
+    assert_refused_past_the_pipe_cap(IoCache::from_text(&text));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
 fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_only_combinators_nest() {
     use crate::{PipeHead, PipeStage, PipeVal};
     let left = from_list_123()

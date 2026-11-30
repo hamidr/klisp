@@ -13,10 +13,10 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S5 done p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4, S20, S21)
   result: worker commit b746e8c on worktree-agent-aff9d9e780f0dbeb3; all checks pass; plan_ops fuses map/filter/filter_map runs; G2 test fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread asserts the plan, but a fused run is try_map + and_then = two lazyflow operators (one needs Pipe::try_filter_map in lazyflow: user decision); S19 FAIL: worktree kept at .claude/worktrees/agent-aff9d9e780f0dbeb3 (attempt 1 of 2)
   result: attempt 2: worker commit c77e7ed (rebased on 5d2b2ea); each fused run lowers to one try_filter_map; G2 test counts emitted lazyflow operators (red 2, green 1); lower_stage total; Consequences gained error-order note; merged after S27 PASS
-- [ ] S6 running p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
-  result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; awaiting review S28
-- [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6)
-- [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6)
+- [x] S6 done p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
+  result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; merged after S28 PASS
+- [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S29, S30, S31)
+- [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6, S32)
 - [ ] S9 pending p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
 - [ ] S10 pending p1 gate required ADR-011 G3 Cap at most a quarter of measured overflow (after: S7)
 - [ ] S11 pending p1 gate required ADR-011 G4 300-stage journal and snapshot resume (after: S3, S17)
@@ -49,4 +49,9 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: done in main (one-line config change, no worker); bridge tests 9 passed, clippy -D warnings clean
 - [x] S27 done p1 review required S5 /adr-review of S5 attempt 2, branch worktree-agent-aff9d9e780f0dbeb3 at c77e7ed
   result: PASS; low: G2 counter counts lower_fused_run wrappers, not lazyflow operators (lazyflow cannot expose its chain); fusable arm of lower_stage untested; error path charges less total fuel than per-stage lowering
-- [ ] S28 running p1 review required S6 /adr-review of S6 branch worktree-agent-ab0da581e3f0b607b at 23a70fa
+- [x] S28 done p1 review required S6 /adr-review of S6 branch worktree-agent-ab0da581e3f0b607b at 23a70fa
+  result: PASS; spawned S29 (nested flat_map aborts at ~800 levels on 2 MiB, uncounted), S30 (is_fusable/FusedStep drift), S31 (check_depth quadratic, uncharged), S32 (G1 test does not exist); S17 also fixes the stale TODO at io_tests.rs:2037; S7 must measure with the worst-case (two-operator) stage
+- [ ] S30 pending p1 work required S28 Make the fusable set one definition: PipeStage::fusable() -> Option<FusableStage> matched exhaustively by the bridge's FusedStep and lower_stage, is_fusable() = fusable().is_some() (after: S6)
+- [ ] S31 pending p1 work required S28 Cache the head depth on PipeVal so depth() is O(1) and appends stop walking the merge/zip graph (after: S30)
+- [ ] S29 pending p1 work required S28 Guard nested flat_map at run time in the bridge: count inner-pipe nesting and fail the stream past the cap, so a closure-built flat_map chain cannot abort the host (after: S31)
+- [ ] S32 pending p1 work required S28 Add the G1 test given_a_10000_stage_map_pipe_*: build, step, encode, decode and drop a 10,000-stage pipe/map chain on a 2 MiB thread (after: S6)

@@ -193,6 +193,17 @@ pub enum PipeStage {
 
 #[cfg(feature = "pipe")]
 impl PipeStage {
+    /// Whether this stage joins a fused run: a maximal run of consecutive
+    /// fusable stages lowers to one operator that applies them in a loop per
+    /// element, and counts once toward [`MAX_PIPE_DEPTH`]. Only `map`,
+    /// `filter` and `filter_map` fuse.
+    pub fn is_fusable(&self) -> bool {
+        matches!(
+            self,
+            PipeStage::Map(_) | PipeStage::Filter(_) | PipeStage::FilterMap(_)
+        )
+    }
+
     pub(crate) fn tag(&self) -> &'static str {
         match self {
             PipeStage::Map(_) => "map",
@@ -234,12 +245,26 @@ struct StageLink {
     prev: StageChain,
     stage: PipeStage,
     len: usize,
+    operators: usize,
 }
 
 #[cfg(feature = "pipe")]
 impl StageChain {
     fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |link| link.len)
+    }
+
+    fn operators(&self) -> usize {
+        self.0.as_ref().map_or(0, |link| link.operators)
+    }
+
+    fn ends_fusable(&self) -> bool {
+        self.0.as_ref().is_some_and(|link| link.stage.is_fusable())
+    }
+
+    fn operators_after(&self, stage: &PipeStage) -> usize {
+        let joins_run = stage.is_fusable() && self.ends_fusable();
+        self.operators() + usize::from(!joins_run)
     }
 
     fn links(&self) -> impl Iterator<Item = &StageLink> {
@@ -288,10 +313,12 @@ impl fmt::Debug for StageChain {
     }
 }
 
-/// Longest upstream chain of stages a pipe may have. Every pass over a pipe,
-/// in klisp and in the hosts that run it, follows this chain, so a stage
-/// that would make it longer is a body error, and a stored pipe that is
-/// longer fails to decode.
+/// Longest upstream operator chain a pipe may lower to, as counted by
+/// [`PipeVal::depth`]: the head, each stage that does not fuse, one per
+/// maximal run of fusable stages (see [`PipeStage::is_fusable`]), and one per
+/// `merge` or `zip` over its deepest input. A host runs a pipe by recursing
+/// once per operator on this chain, so a stage that would make it longer is a
+/// body error, and a stored pipe that is longer fails to decode.
 #[cfg(feature = "pipe")]
 pub const MAX_PIPE_DEPTH: usize = 256;
 
@@ -302,7 +329,10 @@ pub(crate) struct PipeTooDeep;
 #[cfg(feature = "pipe")]
 impl fmt::Display for PipeTooDeep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "a pipe may chain at most {MAX_PIPE_DEPTH} stages")
+        write!(
+            f,
+            "a pipe may chain at most {MAX_PIPE_DEPTH} stages, counting each run of map, filter and filter_map as one"
+        )
     }
 }
 
@@ -327,6 +357,7 @@ impl PipeVal {
             head: Arc::clone(&self.head),
             chain: StageChain(Some(Arc::new(StageLink {
                 len: self.chain.len() + 1,
+                operators: self.chain.operators_after(&stage),
                 prev: self.chain.clone(),
                 stage,
             }))),
@@ -356,8 +387,11 @@ impl PipeVal {
         }
     }
 
-    /// Number of stages on the longest upstream chain, the head and every
-    /// stage included.
+    /// Length of the longest upstream operator chain this pipe lowers to: the
+    /// head counts one, a `merge` or `zip` head adds its deepest input, each
+    /// unfused stage counts one, and each maximal run of fusable stages (see
+    /// [`PipeStage::is_fusable`]) counts one however long it is. Each chain
+    /// link stores its own count, so this never walks the stages.
     pub fn depth(&self) -> usize {
         let mut memo: std::collections::HashMap<*const PipeVal, usize> =
             std::collections::HashMap::new();
@@ -374,7 +408,7 @@ impl PipeVal {
                     .map(|u| memo[&(*u as *const PipeVal)])
                     .max()
                     .unwrap_or(0);
-                memo.insert(key, deepest + 1 + node.stage_count());
+                memo.insert(key, deepest + 1 + node.chain.operators());
             } else {
                 stack.push((node, true));
                 stack.extend(ups.into_iter().map(|u| (u, false)));
