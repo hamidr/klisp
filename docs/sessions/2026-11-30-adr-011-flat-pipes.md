@@ -7,6 +7,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S2 dropped p1 work required ADR-011 T2 Loop pipe_heap_bytes and depth count over stages() (after: S1)
   result: covered by S1 (333707e): pipe_heap_bytes loops over chain links, depth() adds stage_count() in O(1); T2 ticked
 - [ ] S3 running p1 work required ADR-011 T3 Flat "chain" encoding in journal, snapshot, artifact; decode both forms (after: S2)
+  result: worker commit 817f987 on worktree-agent-a9023425ff708285c (.claude/worktrees/agent-a9023425ff708285c); all checks pass; G4 tests exist (zip of two 150-stage runs in VM, 300-stage linear via Rust API since cap is 256); G5 test given_adr009_nested_encoding_when_decoded_then_flat; awaiting review S16
 - [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
   result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
 - [ ] S5 pending p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4)
@@ -22,3 +23,4 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
 - [ ] S15 waiting p2 adr-request optional S14 StageArg abstraction for stage encode/decode
   brief: stage args are matched in parallel in encode_journal_stage_args (src/io.rs:~1422), write_pipe_stage_args (src/artifact.rs:~748), decode_pipe_stage (src/artifact.rs:~2198); head tags are string literals in both encoders and the decoder. Proposal: enum StageArg<'a> {Func, Value, Int} in src/value.rs with PipeStage::args() and PipeStage::from_tag_args(tag, args), same for PipeHead; each codec maps StageArg to its format. Current shape forces lockstep edits for any new stage or the T3 chain form.
+- [ ] S16 running p1 review required S3 /adr-review of S3 branch worktree-agent-a9023425ff708285c
