@@ -247,3 +247,122 @@ fn given_equality_on_functions_when_declared_then_it_is_refused() {
     let text = refused("f", "(fn [x] (= (fn [y] (+ y x)) (fn [z] z)))");
     assert!(text.contains("cannot be compared"), "{text}");
 }
+
+#[test]
+fn tuple_typing_inferred_type_and_boundary_rejection() {
+    let c = crate::compile_core("f", r#"(fn [] [1 "a"])"#).unwrap();
+    assert_eq!(c.inferred.ret.to_string(), "(tuple int text)");
+    let text = refused("f", r#"(fn [] [1 "a"])"#);
+    assert!(
+        text.contains("the result has type (tuple int text), which is not a boundary type"),
+        "{text}"
+    );
+}
+
+#[test]
+fn tuple_typing_fst_snd_and_let_destructuring() {
+    assert_eq!(
+        sig("f", r#"(fn [x] (let [p [x "tag"]] (+ (fst p) 1)))"#),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [^int x] (let [p [x "tag"]] (snd p)))"#),
+        "(int) -> text"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [x] (let [[a b c] [(+ x 1) "hi" true]] (if c a 0)))"#
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [x] (let [[a [b c]] [(+ x 1) ["ok" true]]] (if c b "no")))"#
+        ),
+        "(int) -> text"
+    );
+}
+
+#[test]
+fn tuple_typing_arity_mismatch_and_fst_on_triple_refused() {
+    let text = refused("f", r#"(fn [b] (if b (fst [1 2]) (fst [1 2 3])))"#);
+    assert!(
+        text.contains("expected (tuple _ _), found (tuple int int int)"),
+        "{text}"
+    );
+    let text2 = refused("f", "(fn [x] (let [[a b] [x 1 2]] a))");
+    assert!(
+        text2.contains("expected (tuple _ _), found (tuple _ int int)"),
+        "{text2}"
+    );
+}
+
+#[test]
+fn tuple_typing_zero_and_one_element_vectors_refused() {
+    let empty_expr = refused("f", "(fn [] [])");
+    assert!(
+        empty_expr.contains("a tuple needs at least 2 elements"),
+        "{empty_expr}"
+    );
+    let one_expr = refused("f", "(fn [] [1])");
+    assert!(
+        one_expr.contains("a tuple needs at least 2 elements"),
+        "{one_expr}"
+    );
+    let empty_pat = refused("f", "(fn [x] (let [[] [1 2]] x))");
+    assert!(
+        empty_pat.contains("a tuple pattern needs at least 2 elements"),
+        "{empty_pat}"
+    );
+    let one_pat = refused("f", "(fn [x] (let [[a] [1 2]] a))");
+    assert!(
+        one_pat.contains("a tuple pattern needs at least 2 elements"),
+        "{one_pat}"
+    );
+}
+
+#[test]
+fn tuple_typing_equatability_and_exhaustiveness() {
+    assert_eq!(
+        sig("f", r#"(fn [x] (= [x "a" [true 2]] [1 "a" [false 2]]))"#),
+        "(int) -> bool"
+    );
+    let fn_in_tuple = refused("f", "(fn [x] (= [1 (fn [y] (+ y x))] [1 (fn [z] z)]))");
+    assert!(
+        fn_in_tuple.contains("cannot be compared with `=` or `!=`"),
+        "{fn_in_tuple}"
+    );
+    #[cfg(feature = "io")]
+    {
+        let io_in_tuple = refused("f", "(fn [] (= [1 (io/done 2)] [1 (io/done 3)]))");
+        assert!(
+            io_in_tuple.contains("cannot be compared with `=` or `!=`"),
+            "{io_in_tuple}"
+        );
+    }
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [x] (match [x "ok"] [a b] (if (> a 0) b "none")))"#
+        ),
+        "(int) -> text"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [s] (match (car (chars s)) nil 0 (some c) (match [c 1] [a n] n)))"#
+        ),
+        "(text) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [s] (match [(car (chars s)) 1] [nil n] 0 [(some _) n] n))"#,
+        ),
+        "(text) -> int"
+    );
+    let non_exh = refused("f", r#"(fn [x] (match [x "a"] [1 b] b))"#);
+    assert!(non_exh.contains("match is not exhaustive"), "{non_exh}");
+}

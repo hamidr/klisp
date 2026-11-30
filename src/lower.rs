@@ -244,10 +244,17 @@ fn expr(item: &Item) -> Res<E> {
             "a keyword is only valid as the `:else` of cond",
             pos,
         )),
-        SyntaxKind::Vector(_) => Err(Diagnostic::new(
-            "a vector is only valid as a parameter or binding list; write a list as '(...)",
-            pos,
-        )),
+        SyntaxKind::Vector(nodes) => {
+            let children = items(nodes)?;
+            if children.len() < 2 {
+                return Err(Diagnostic::new("a tuple needs at least 2 elements", pos));
+            }
+            let mut elems = Vec::with_capacity(children.len());
+            for child in children {
+                elems.push(expr(&child)?);
+            }
+            Ok(node_expr(Kind::Tuple(elems), pos))
+        }
         SyntaxKind::List(children) => list_form(children, pos),
         SyntaxKind::Quote(inner) => expr(&Item {
             node: inner,
@@ -366,6 +373,20 @@ fn pattern(item: &Item) -> Res<Pat> {
             SyntaxKind::Char(c) => PatKind::Char(*c),
             SyntaxKind::Str(s) => PatKind::Text(Arc::clone(s)),
             SyntaxKind::Nil => PatKind::Nil,
+            SyntaxKind::Vector(nodes) => {
+                let children = items(nodes)?;
+                if children.len() < 2 {
+                    return Err(Diagnostic::new(
+                        "a tuple pattern needs at least 2 elements",
+                        pos,
+                    ));
+                }
+                let mut pats = Vec::with_capacity(children.len());
+                for child in children {
+                    pats.push(pattern(&child)?);
+                }
+                PatKind::Tuple(pats)
+            }
             SyntaxKind::List(children) => list_pattern(children, pos)?,
             _ => return Err(Diagnostic::new("this is not a pattern", pos)),
         }

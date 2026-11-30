@@ -27,6 +27,7 @@ fn is_equatable(t: &Type) -> bool {
         Type::Var(_) | Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => true,
         Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable(e),
         Type::Map(k, v) => is_equatable(k) && is_equatable(v),
+        Type::Tuple(ts) => ts.iter().all(is_equatable),
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
@@ -246,7 +247,7 @@ fn collect_free_refs(
                 }
             }
         }
-        Kind::Call(items) | Kind::List(items) | Kind::Set(items) => {
+        Kind::Call(items) | Kind::List(items) | Kind::Set(items) | Kind::Tuple(items) => {
             for item in items {
                 collect_free_refs(item, bound, targets, out);
             }
@@ -282,6 +283,11 @@ fn collect_pat_bound(pat: &Pat, out: &mut Vec<Arc<str>>) {
             collect_pat_bound(b, out);
         }
         PatKind::Some(inner) => collect_pat_bound(inner, out),
+        PatKind::Tuple(pats) => {
+            for p in pats {
+                collect_pat_bound(p, out);
+            }
+        }
         _ => {}
     }
 }
@@ -430,6 +436,13 @@ impl Checker<'_> {
                 self.require(&k, e.pos, Want::Key("map keys"));
                 Ok(Type::Map(Box::new(k), Box::new(v)))
             }
+            Kind::Tuple(items) => {
+                let mut tys = Vec::with_capacity(items.len());
+                for item in items {
+                    tys.push(self.expr(item)?);
+                }
+                Ok(Type::Tuple(tys))
+            }
             Kind::Lambda(def) => self.lambda(def),
         }
     }
@@ -561,6 +574,14 @@ impl Checker<'_> {
                 let a = self.infer.fresh();
                 self.require(&a, pos, Want::Key("set members"));
                 func(vec![Type::Set(Box::new(a.clone())), a], Type::Bool)
+            }
+            Builtin::Fst => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(vec![Type::Tuple(vec![a.clone(), b])], a)
+            }
+            Builtin::Snd => {
+                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                func(vec![Type::Tuple(vec![a, b.clone()])], b)
             }
             #[cfg(feature = "io")]
             Builtin::IoDone => {
@@ -701,6 +722,13 @@ impl Checker<'_> {
                 let it = self.pat(inner)?;
                 Ok(Type::Option(Box::new(it)))
             }
+            PatKind::Tuple(pats) => {
+                let mut tys = Vec::with_capacity(pats.len());
+                for pat in pats {
+                    tys.push(self.pat(pat)?);
+                }
+                Ok(Type::Tuple(tys))
+            }
         }
     }
 
@@ -805,13 +833,47 @@ impl Checker<'_> {
 }
 
 fn exhaustive(arms: &[(Pat, E)]) -> bool {
-    if arms.iter().any(|(p, _)| p.is_irrefutable()) {
+    let pats: Vec<&Pat> = arms.iter().map(|(p, _)| p).collect();
+    exhaustive_pats(&pats)
+}
+
+fn exhaustive_pats(pats: &[&Pat]) -> bool {
+    if pats.iter().any(|p| p.is_irrefutable()) {
         return true;
     }
-    let has = |f: &dyn Fn(&PatKind) -> bool| arms.iter().any(|(p, _)| f(&p.kind));
+    let has = |f: &dyn Fn(&PatKind) -> bool| pats.iter().any(|p| f(&p.kind));
     let list = has(&|k| matches!(k, PatKind::EmptyList))
         && has(&|k| matches!(k, PatKind::Cons(h, t) if h.is_irrefutable() && t.is_irrefutable()));
     let option = has(&|k| matches!(k, PatKind::Nil))
         && has(&|k| matches!(k, PatKind::Some(p) if p.is_irrefutable()));
-    list || option
+    if list || option {
+        return true;
+    }
+    // Check if a set of tuple patterns of arity N covers all cases when every
+    // position but one is irrefutable and the remaining position is covered exhaustively.
+    let Some(arity) = pats.iter().find_map(|p| match &p.kind {
+        PatKind::Tuple(sub) => Some(sub.len()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let tuples: Vec<&[Pat]> = pats
+        .iter()
+        .filter_map(|p| match &p.kind {
+            PatKind::Tuple(sub) if sub.len() == arity => Some(sub.as_slice()),
+            _ => None,
+        })
+        .collect();
+    (0..arity).any(|focus| {
+        let focused: Vec<&Pat> = tuples
+            .iter()
+            .filter(|sub| {
+                sub.iter()
+                    .enumerate()
+                    .all(|(i, p)| i == focus || p.is_irrefutable())
+            })
+            .map(|sub| &sub[focus])
+            .collect();
+        exhaustive_pats(&focused)
+    })
 }

@@ -11,6 +11,7 @@ pub(crate) enum Type {
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Set(Box<Type>),
+    Tuple(Vec<Type>),
     Option(Box<Type>),
     #[cfg(feature = "io")]
     Io(Box<Type>),
@@ -29,6 +30,13 @@ impl fmt::Display for Type {
             Type::List(t) => write!(f, "(list {t})"),
             Type::Map(k, v) => write!(f, "(map {k} {v})"),
             Type::Set(t) => write!(f, "(set {t})"),
+            Type::Tuple(ts) => {
+                f.write_str("(tuple")?;
+                for t in ts {
+                    write!(f, " {t}")?;
+                }
+                f.write_str(")")
+            }
             Type::Option(t) => write!(f, "(option {t})"),
             #[cfg(feature = "io")]
             Type::Io(t) => write!(f, "(io {t})"),
@@ -73,6 +81,7 @@ impl Infer {
             Type::List(e) => Type::List(Box::new(self.resolve(&e))),
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(&k)), Box::new(self.resolve(&v))),
             Type::Set(e) => Type::Set(Box::new(self.resolve(&e))),
+            Type::Tuple(ts) => Type::Tuple(ts.iter().map(|e| self.resolve(e)).collect()),
             Type::Option(e) => Type::Option(Box::new(self.resolve(&e))),
             #[cfg(feature = "io")]
             Type::Io(e) => Type::Io(Box::new(self.resolve(&e))),
@@ -91,6 +100,7 @@ impl Infer {
             #[cfg(feature = "io")]
             Type::Io(e) => self.occurs(id, &e),
             Type::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
+            Type::Tuple(ts) => ts.iter().any(|e| self.occurs(id, e)),
             Type::Fn(args, ret) => args.iter().any(|a| self.occurs(id, a)) || self.occurs(id, &ret),
             _ => false,
         }
@@ -119,6 +129,9 @@ impl Infer {
             #[cfg(feature = "io")]
             (Type::Io(x), Type::Io(y)) => self.unify(x, y),
             (Type::Map(k1, v1), Type::Map(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
+            (Type::Tuple(xs), Type::Tuple(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
+            }
             (Type::Fn(a1, r1), Type::Fn(a2, r2)) => {
                 a1.len() == a2.len()
                     && a1.iter().zip(a2).all(|(x, y)| self.unify(x, y))

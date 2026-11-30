@@ -110,7 +110,7 @@ it runs at least one test.
 
 ## Tasks
 
-- [ ] T1 Add `Type::Tuple(Vec<Type>)`, `[e1 .. en]` expression and pattern lowering (`Kind::Tuple`, `PatKind::Tuple`), `fst`/`snd` builtins, and Hindley-Milner tuple type inference and exhaustiveness rules (`tuple_typing` tests).
+- [x] T1 Add `Type::Tuple(Vec<Type>)`, `[e1 .. en]` expression and pattern lowering (`Kind::Tuple`, `PatKind::Tuple`), `fst`/`snd` builtins, and Hindley-Milner tuple type inference and exhaustiveness rules (`tuple_typing` tests).
 - [ ] T2 Add `Value::Tuple(Arc<Vec<Value>>)`, `Op::MakeTuple` and tuple pattern matching in the bytecode compiler and VM (`src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`, `src/macros.rs`), and `tuple_eval_and_patterns` tests (after: T1).
 - [ ] T3 Add `Value::Tuple` EDN vector serialization (`src/edn_codec.rs`), `CommandType::Tuple(Vec<CommandType>)` host IO command boundary support (`src/io.rs`), user-facing README docs, and `tuple_codec_and_io` tests (after: T2).
 - [ ] G1 Run `cargo test tuple_typing` and verify tuple inference, diagnostics, equatability, and `fst`/`snd` pass (after: T1).

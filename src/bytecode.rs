@@ -235,6 +235,13 @@ impl Compiler<'_> {
                 let n = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
                 self.emit(Op::MakeMap(n), pos);
             }
+            Kind::Tuple(items) => {
+                for item in items {
+                    self.emit_expr(item, false);
+                }
+                let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
+                self.emit(Op::MakeList(n), pos);
+            }
             Kind::If(c, t, f) => {
                 self.emit_expr(c, false);
                 let j_false = self.emit(Op::JumpIfFalse(0), c.pos);
@@ -375,6 +382,12 @@ impl Compiler<'_> {
             }
             PatKind::Nil => PatRule::Nil,
             PatKind::Some(inner) => PatRule::Some(Box::new(self.compile_pat_rule(inner))),
+            PatKind::Tuple(pats) => {
+                for p in pats {
+                    let _ = self.compile_pat_rule(p);
+                }
+                PatRule::Wild
+            }
         }
     }
 }
@@ -432,7 +445,7 @@ fn collect_lambda_captures(
                 }
             }
         }
-        Kind::Call(items) | Kind::List(items) | Kind::Set(items) => {
+        Kind::Call(items) | Kind::List(items) | Kind::Set(items) | Kind::Tuple(items) => {
             for item in items {
                 collect_lambda_captures(item, bound, outer_locals, out);
             }
@@ -467,6 +480,11 @@ fn collect_pat_names(pat: &Pat, out: &mut Vec<Arc<str>>) {
             collect_pat_names(t, out);
         }
         PatKind::Some(inner) => collect_pat_names(inner, out),
+        PatKind::Tuple(pats) => {
+            for p in pats {
+                collect_pat_names(p, out);
+            }
+        }
         _ => {}
     }
 }

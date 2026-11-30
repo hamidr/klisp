@@ -118,9 +118,9 @@ fn given_a_second_form_when_compiled_then_it_is_refused() {
 }
 
 #[test]
-fn given_a_vector_in_expression_position_when_compiled_then_the_error_suggests_a_list() {
-    let text = refused("f", "(fn [x] [1 2 3])");
-    assert!(text.contains("write a list as '(...)"), "{text}");
+fn given_a_vector_in_expression_position_when_compiled_then_it_lowers_as_a_tuple() {
+    let c = compiled("f", "(fn [x] [1 2 3])");
+    assert_eq!(c.inferred.ret.to_string(), "(tuple int int int)");
 }
 
 #[test]

@@ -31,6 +31,7 @@ pub enum Kind {
     List(Vec<E>),
     Map(Vec<(E, E)>),
     Set(Vec<E>),
+    Tuple(Vec<E>),
     Lambda(Arc<Lambda>),
 }
 
@@ -77,10 +78,15 @@ pub enum PatKind {
     Cons(Box<Pat>, Box<Pat>),
     Nil,
     Some(Box<Pat>),
+    Tuple(Vec<Pat>),
 }
 
 impl Pat {
     pub fn is_irrefutable(&self) -> bool {
-        matches!(self.kind, PatKind::Wild | PatKind::Var(_))
+        match &self.kind {
+            PatKind::Wild | PatKind::Var(_) => true,
+            PatKind::Tuple(pats) => pats.iter().all(Pat::is_irrefutable),
+            _ => false,
+        }
     }
 }

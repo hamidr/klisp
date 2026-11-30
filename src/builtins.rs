@@ -31,6 +31,8 @@ pub(crate) enum Builtin {
     ToFloat,
     GetOr,
     Contains,
+    Fst,
+    Snd,
     #[cfg(feature = "io")]
     IoDone,
     #[cfg(feature = "io")]
@@ -56,6 +58,8 @@ const TABLE: &[(&str, Builtin)] = &[
     ("to_float", Builtin::ToFloat),
     ("get_or", Builtin::GetOr),
     ("contains", Builtin::Contains),
+    ("fst", Builtin::Fst),
+    ("snd", Builtin::Snd),
     #[cfg(feature = "io")]
     ("io/done", Builtin::IoDone),
     #[cfg(feature = "io")]
@@ -299,6 +303,7 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a set and a member", pos),
             },
+            Builtin::Fst | Builtin::Snd => body_error("argument is not a 2-tuple", pos),
             #[cfg(feature = "io")]
             Builtin::IoDone => {
                 self.alloc_values(1)?;
