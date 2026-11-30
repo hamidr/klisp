@@ -1372,13 +1372,19 @@ fn encode_journal_io(io: &IoVal) -> Value {
 
 #[cfg(feature = "pipe")]
 fn encode_journal_pipe(p: &PipeVal) -> Value {
-    let mut encoded = encode_journal_pipe_head(p.head());
-    for stage in p.stages() {
-        let mut items = vec![Value::text(stage.tag()), encoded];
-        items.extend(encode_journal_stage_args(stage));
-        encoded = Value::tuple(items);
+    let head = encode_journal_pipe_head(p.head());
+    if p.stage_count() == 0 {
+        return head;
     }
-    encoded
+    let stages = p
+        .stages()
+        .map(|stage| {
+            let mut items = vec![Value::text(stage.tag())];
+            items.extend(encode_journal_stage_args(stage));
+            Value::tuple(items)
+        })
+        .collect();
+    Value::tuple(vec![Value::text("chain"), head, Value::list(stages)])
 }
 
 #[cfg(feature = "pipe")]
@@ -1430,7 +1436,7 @@ fn encode_journal_stage_args(stage: &PipeStage) -> Vec<Value> {
             vec![encode_journal_value(init), encode_journal_func(step)]
         }
         PipeStage::Take(n) | PipeStage::Drop(n) | PipeStage::Chunks(n) => vec![Value::Int(*n)],
-        PipeStage::Enumerate => Vec::new(),
+        PipeStage::Enumerate => vec![Value::nil()],
         PipeStage::ChunksTimeout { size, timeout_ms } => {
             vec![Value::Int(*size), Value::Int(*timeout_ms)]
         }

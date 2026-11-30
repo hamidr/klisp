@@ -6,8 +6,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: merged 333707e after S14 /adr-review PASS; PipeVal is head + Arc-linked StageChain, iterative Drop/PartialEq, encoders byte-identical (golden-checked); bridge lowering and pipe_heap_bytes/depth already loop (covers T4, T2)
 - [ ] S2 dropped p1 work required ADR-011 T2 Loop pipe_heap_bytes and depth count over stages() (after: S1)
   result: covered by S1 (333707e): pipe_heap_bytes loops over chain links, depth() adds stage_count() in O(1); T2 ticked
-- [ ] S3 running p1 work required ADR-011 T3 Flat "chain" encoding in journal, snapshot, artifact; decode both forms (after: S2)
-  result: worker commit 817f987 on worktree-agent-a9023425ff708285c (.claude/worktrees/agent-a9023425ff708285c); all checks pass; G4 tests exist (zip of two 150-stage runs in VM, 300-stage linear via Rust API since cap is 256); G5 test given_adr009_nested_encoding_when_decoded_then_flat; awaiting review S16
+- [x] S3 done p1 work required ADR-011 T3 Flat "chain" encoding in journal, snapshot, artifact; decode both forms (after: S2)
+  result: merged after S16 /adr-review PASS; journal/snapshot/artifact write one flat chain form per linear run, decoder reads flat and ADR-009 nested without per-stage recursion; at merge: renamed linear G4 test to ..._resumes_from_the_cache, README notes old journals holding a pipe no longer replay
 - [ ] S4 dropped p1 work required ADR-011 T4 Bridge lowers by iterating the stage list (after: S1)
   result: covered by S1 (333707e): compile_pipe_with_state lowers the head then loops stages() via lower_stage, one operator per stage; T4 ticked
 - [ ] S5 pending p1 work required ADR-011 T5 Fuse map/filter/filter_map runs into one lazyflow operator (after: S4)
@@ -16,11 +16,13 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S8 pending p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6)
 - [ ] S9 pending p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
 - [ ] S10 pending p1 gate required ADR-011 G3 Cap at most a quarter of measured overflow (after: S7)
-- [ ] S11 pending p1 gate required ADR-011 G4 300-stage journal and snapshot resume (after: S3)
+- [ ] S11 pending p1 gate required ADR-011 G4 300-stage journal and snapshot resume (after: S3, S17)
 - [ ] S12 pending p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
 - [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12)
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
 - [ ] S15 waiting p2 adr-request optional S14 StageArg abstraction for stage encode/decode
   brief: stage args are matched in parallel in encode_journal_stage_args (src/io.rs:~1422), write_pipe_stage_args (src/artifact.rs:~748), decode_pipe_stage (src/artifact.rs:~2198); head tags are string literals in both encoders and the decoder. Proposal: enum StageArg<'a> {Func, Value, Int} in src/value.rs with PipeStage::args() and PipeStage::from_tag_args(tag, args), same for PipeHead; each codec maps StageArg to its format. Current shape forces lockstep edits for any new stage or the T3 chain form.
-- [ ] S16 running p1 review required S3 /adr-review of S3 branch worktree-agent-a9023425ff708285c
+- [x] S16 done p1 review required S3 /adr-review of S3 branch worktree-agent-a9023425ff708285c
+  result: PASS; low: linear 300-stage G4 case is a codec round trip, not a VM resume (spawned S17); info: G5 covers only take stages; StageArg proposal repeated (S15)
+- [ ] S17 pending p1 work required S16 Rebuild the linear 300-stage G4 test as an in-VM build, suspend and resume from journal and cache once the cap counts post-fusion (after: S6)

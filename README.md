@@ -315,7 +315,12 @@ Optional language capabilities are selected through Cargo features:
   source or a `merge`/`zip` over other pipes, read with `head()`, plus an
   ordered, shared, append-only stage list read with `stages()`; each stage
   builtin appends one `PipeStage` in `O(1)`, leaving the pipe it extends
-  unchanged), host stream sources via `Dialect::pipe_source`, `pipe/*`
+  unchanged; journals, `IoCache` snapshots and artifacts encode a pipe with
+  stages as one flat `["chain" head [stage ...]]` form, so encoded nesting
+  grows only with `merge`/`zip`; snapshot and artifact decoding also accepts
+  the older nested one-form-per-stage encoding within `SourceLimits`, while a
+  journal recorded before the flat form that holds a pipe no longer replays), host stream sources via
+  `Dialect::pipe_source`, `pipe/*`
   sources, operators, and `(io R)` terminals, `StepResult::Pipe`,
   `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded
   closure invocation via `CompiledFn::apply_func` and `CompiledFn::step_func`.

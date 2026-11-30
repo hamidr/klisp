@@ -1822,7 +1822,9 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
     ));
     // Snapshot contains `p` (a `Value::Pipe` whose `PipeVal` is a `Source` head plus one `Map` stage) in VM frame locals!
     let lp_cache_text = lp_cache.to_text();
-    assert!(lp_cache_text.contains("(pipe [\"map\""));
+    assert!(
+        lp_cache_text.contains("(pipe [\"chain\" [\"source\" \"stream_ids\" [\"ev\"]] [[\"map\"")
+    );
     let mut lp_cache =
         IoCache::from_text(&lp_cache_text).expect("round-trip Value::Pipe in locals");
     lp_journal.push("fetch_score", vec![Value::Int(10)], Value::Int(2));
@@ -1922,4 +1924,208 @@ proptest! {
         let decoded = Journal::from_text(&text).expect("serialized journal must parse");
         prop_assert_eq!(journal, decoded);
     }
+}
+
+#[cfg(feature = "pipe")]
+const COUNT_ARGS: [Value; 1] = [Value::Int(1)];
+
+#[cfg(feature = "pipe")]
+fn suspended_counting(pipe: crate::PipeVal) -> (crate::CompiledFn, IoCache, crate::PipeTerminal) {
+    let f = declare_with(
+        &Dialect::new(),
+        "count",
+        "(fn ^(io _) [n] (! (pipe/count (pipe/take (pipe/from_list '(1 2 3)) n))))",
+    )
+    .expect("declares");
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        &COUNT_ARGS,
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert!(matches!(step.result, Ok(StepResult::Pipe { index: 0, .. })));
+    let terminal = crate::PipeTerminal::Count(Arc::new(pipe));
+    let snapshot = cache.snapshot.as_mut().expect("suspended");
+    let cmd = terminal.to_journal_command();
+    snapshot.pending_name = Arc::from(cmd.name);
+    snapshot.pending_args = cmd.args;
+    snapshot.pending_pipe = Some(terminal.clone());
+    (f, cache, terminal)
+}
+
+#[cfg(feature = "pipe")]
+fn resumed_from_saved_journal_and_cache(
+    f: &crate::CompiledFn,
+    args: &[Value],
+    cache: &IoCache,
+    terminal: &crate::PipeTerminal,
+    result: Value,
+) -> (Result<StepResult, CallError>, Result<StepResult, CallError>) {
+    let mut restored = IoCache::from_text(&cache.to_text()).expect("snapshot restores");
+    let pending = restored
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.pending_pipe.clone());
+    assert_eq!(pending.as_ref(), Some(terminal));
+    let cmd = terminal.to_journal_command();
+    let mut journal = Journal::new();
+    journal.push(cmd.name, cmd.args, result);
+    let restored_journal = Journal::from_text(&journal.to_text()).expect("journal restores");
+    assert_eq!(restored_journal, journal);
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let from_cache = f.step_cached(args, &restored_journal, &mut restored, &limits);
+    let from_journal = f.step(args, &restored_journal, &limits);
+    (from_cache.result, from_journal.result)
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_300_stage_pipe_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache()
+{
+    let f = declare_with(
+        &Dialect::new(),
+        "zipped",
+        "(fn ^(io _) [s] (let [grow (fn [p] (fold (fn [c q] (pipe/map q (fn [x] (+ x 1)))) p (chars s)))] (! (pipe/count (pipe/zip (grow (pipe/from_list '(0 1))) (grow (pipe/from_list '(10 20))))))))",
+    )
+    .expect("declares");
+    let args = [Value::text(&"a".repeat(150))];
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        &args,
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let Ok(StepResult::Pipe { terminal, .. }) = step.result else {
+        panic!("expected a pipe terminal, got {:?}", step.result);
+    };
+    let crate::PipeTerminal::Count(pipe) = &terminal else {
+        panic!("expected pipe/count");
+    };
+    let crate::PipeHead::Zip(a, b) = pipe.head() else {
+        panic!("expected a zip head");
+    };
+    assert_eq!(a.stage_count() + b.stage_count(), 300);
+    let (from_cache, from_journal) =
+        resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(2));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(2))));
+    assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(2))));
+}
+
+#[cfg(feature = "pipe")]
+fn reverse_func() -> crate::value::Func {
+    crate::value::Func(crate::value::Callable::Builtin(
+        crate::builtins::Builtin::Reverse,
+    ))
+}
+
+#[cfg(feature = "pipe")]
+fn from_list_123() -> crate::PipeVal {
+    crate::PipeVal::new(crate::PipeHead::FromList(crate::ListVal::new(vec![
+        Value::Int(1),
+        Value::Int(2),
+        Value::Int(3),
+    ])))
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_from_the_cache() {
+    use crate::PipeStage;
+    let pipe = (0..300i64).fold(from_list_123(), |p, n| {
+        p.append(match n % 5 {
+            0 => PipeStage::Take(n),
+            1 => PipeStage::Map(reverse_func()),
+            2 => PipeStage::Enumerate,
+            3 => PipeStage::ChunksTimeout {
+                size: n,
+                timeout_ms: 2,
+            },
+            _ => PipeStage::Scan {
+                init: Value::Int(n),
+                step: reverse_func(),
+            },
+        })
+    });
+    let (f, cache, terminal) = suspended_counting(pipe);
+    let (from_cache, _) =
+        resumed_from_saved_journal_and_cache(&f, &COUNT_ARGS, &cache, &terminal, Value::Int(7));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(7))));
+}
+
+#[cfg(feature = "pipe")]
+fn take_stages_snapshot(stages: i64) -> (IoCache, crate::PipeTerminal, String, String) {
+    let pipe = (0..stages).fold(from_list_123(), |p, n| p.append(crate::PipeStage::Take(n)));
+    let (_, cache, terminal) = suspended_counting(pipe);
+    let head = "[\"from_list\" [1 2 3]]".to_string();
+    let nested = (0..stages).fold(head.clone(), |inner, n| format!("[\"take\" {inner} {n}]"));
+    let flat_stages: Vec<String> = (0..stages).map(|n| format!("[\"take\" {n}]")).collect();
+    let flat = format!("[\"chain\" {head} [{}]]", flat_stages.join(" "));
+    (cache, terminal, nested, flat)
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_adr009_nested_encoding_when_decoded_then_flat() {
+    let (cache, terminal, nested, flat) = take_stages_snapshot(10);
+    let flat_text = cache.to_text();
+    assert!(flat_text.contains(&flat), "expected {flat} in {flat_text}");
+    let nested_text = flat_text.replace(&flat, &nested);
+    let decoded = IoCache::from_text(&nested_text).expect("nested form decodes");
+    let pending = decoded
+        .snapshot
+        .as_ref()
+        .and_then(|s| s.pending_pipe.clone());
+    assert_eq!(pending, Some(terminal));
+    assert_eq!(decoded.to_text(), flat_text);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_adr009_nested_encoding_deeper_than_the_nesting_cap_when_decoded_then_it_is_too_deep() {
+    let (cache, _, nested, flat) = take_stages_snapshot(150);
+    let nested_text = cache.to_text().replace(&flat, &nested);
+    assert_eq!(
+        IoCache::from_text(&nested_text).err(),
+        Some(crate::ArtifactError::TooDeep)
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_only_combinators_nest() {
+    use crate::{PipeHead, PipeStage, PipeVal};
+    let left = from_list_123()
+        .append(PipeStage::Take(1))
+        .append(PipeStage::Map(reverse_func()));
+    let right = PipeVal::new(PipeHead::Once(Value::Int(2))).append(PipeStage::Drop(0));
+    let merged = PipeVal::new(PipeHead::Merge(vec![Arc::new(left), Arc::new(right)]))
+        .append(PipeStage::Chunks(2))
+        .append(PipeStage::Enumerate);
+    let other = PipeVal::new(PipeHead::Empty).append(PipeStage::Throttle { ms: 5 });
+    let pipe = PipeVal::new(PipeHead::Zip(Arc::new(merged), Arc::new(other)))
+        .append(PipeStage::Take(5))
+        .append(PipeStage::Filter(reverse_func()));
+    let (f, cache, terminal) = suspended_counting(pipe);
+    let text = cache.to_text();
+    let left_run = "[\"chain\" [\"zip\" [\"chain\" [\"merge\" [[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 1] [\"map\" ";
+    assert!(text.contains(left_run), "expected {left_run} in {text}");
+    for run in [
+        "[\"chain\" [\"once\" 2] [[\"drop\" 0]]]",
+        "[[\"chunks\" 2] [\"enumerate\"]]",
+        "[\"chain\" [\"empty\"] [[\"throttle\" 5]]]",
+        "[[\"take\" 5] [\"filter\" ",
+    ] {
+        assert!(text.contains(run), "expected {run} in {text}");
+    }
+    let journal_pipe = terminal.to_journal_command().args[0].clone();
+    let Value::Tuple(items) = &journal_pipe else {
+        panic!("expected a tuple, got {journal_pipe:?}");
+    };
+    assert_eq!(items[0], Value::text("chain"));
+    assert!(matches!(&items[2], Value::List(l) if l.as_slice().len() == 2));
+    let (from_cache, _) =
+        resumed_from_saved_journal_and_cache(&f, &COUNT_ARGS, &cache, &terminal, Value::Int(3));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(3))));
 }
