@@ -1,7 +1,7 @@
 ---
 id: ADR-011
 title: Flat pipe chains and stage fusion
-status: proposed
+status: accepted
 date: 2026-11-30
 status_date: 2026-11-30
 summary: A linear pipe is one node with a stage list, walked by loops, encoded flat, fused per stateless run in lazyflow
