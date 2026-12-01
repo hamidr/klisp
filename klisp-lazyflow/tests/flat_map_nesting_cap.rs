@@ -11,7 +11,8 @@
 //! its exit status. The cap's error is the terminal's error result, recorded
 //! in the journal with `push_error`.
 
-use std::process::Command;
+mod common;
+
 use std::sync::Arc;
 
 use klisp::{
@@ -19,6 +20,8 @@ use klisp::{
     declare_module,
 };
 use klisp_lazyflow::{DriveError, PipeLimits, PipeRegistry, drive_fn};
+
+use common::assert_child_passes;
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
 const MARGIN_STACK_BYTES: usize = STACK_BYTES / 4;
@@ -119,21 +122,6 @@ fn assert_fails_on_the_nesting_cap(out: Result<Value, String>, journal: &Journal
 fn child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread() {
     let (out, journal) = drive_on_a_2_mib_thread("collect_nested", vec![Value::Int(1000)]);
     assert_fails_on_the_nesting_cap(out, &journal);
-}
-
-fn assert_child_passes(child_test: &str) {
-    let exe = std::env::current_exe().expect("test binary path");
-    let output = Command::new(exe)
-        .args([child_test, "--exact", "--ignored", "--nocapture"])
-        .output()
-        .expect("run child test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "child ended with {}:\n{stderr}",
-        output.status
-    );
 }
 
 #[test]

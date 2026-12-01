@@ -11,7 +11,8 @@
 //! process: the test re-invokes this binary on an ignored test and reads its
 //! exit status.
 
-use std::process::Command;
+mod common;
+
 use std::sync::Arc;
 
 use klisp::{
@@ -19,6 +20,8 @@ use klisp::{
     declare_module,
 };
 use klisp_lazyflow::{DriveError, PipeLimits, PipeRegistry, drive_fn};
+
+use common::assert_child_passes;
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
 const NESTING_CAP_ERROR: &str = "pipe nesting exceeds MAX_PIPE_DEPTH";
@@ -112,21 +115,6 @@ fn assert_fails_on_the_nesting_cap(out: Result<Value, String>, journal: &Journal
     assert!(
         recorded.contains(NESTING_CAP_ERROR),
         "unexpected recorded error: {recorded}"
-    );
-}
-
-fn assert_child_passes(child_test: &str) {
-    let exe = std::env::current_exe().expect("test binary path");
-    let output = Command::new(exe)
-        .args([child_test, "--exact", "--ignored", "--nocapture"])
-        .output()
-        .expect("run child test");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "child ended with {}:\n{stderr}",
-        output.status
     );
 }
 

@@ -8,7 +8,8 @@
 //! passing the probe and the stack size in an environment variable, and read
 //! the exit status.
 
-use std::process::Command;
+mod common;
+
 use std::sync::Arc;
 
 use klisp::{
@@ -16,6 +17,8 @@ use klisp::{
     PipeTerminal, PipeVal, StepResult, Value, declare,
 };
 use klisp_lazyflow::{Pipe, PipeError, PipeLimits, PipeRegistry, run_terminal};
+
+use common::{ChildRun, run_ignored_test};
 
 const MEASURE_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MARGIN_STACK_BYTES: usize = MEASURE_STACK_BYTES / 4;
@@ -286,23 +289,23 @@ enum Search {
 }
 
 fn probe_in_child(probe: &Probe, depth: usize, stack_bytes: usize) -> Outcome {
-    let exe = std::env::current_exe().expect("test binary path");
-    let output = Command::new(exe)
-        .args([PROBE_TEST, "--exact", "--ignored", "--nocapture"])
-        .env(PROBE_ENV, encode(probe, depth, stack_bytes))
-        .output()
-        .expect("run probe child");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.success() {
+    let spec = encode(probe, depth, stack_bytes);
+    let run = run_ignored_test(PROBE_TEST, &[(PROBE_ENV, &spec)]);
+    outcome(probe, depth, &run)
+}
+
+fn outcome(probe: &Probe, depth: usize, run: &ChildRun) -> Outcome {
+    if run.status.success() {
         return Outcome::Runs;
     }
-    if stderr.contains(NESTING_CAP_ERROR) {
+    if run.stderr.contains(NESTING_CAP_ERROR) {
         return Outcome::Stops(Stop::Refused);
     }
     assert!(
-        stderr.contains("has overflowed its stack"),
-        "{probe} at depth {depth} failed without a stack overflow or the nesting cap ({}):\n{stderr}",
-        output.status
+        run.overflowed_its_stack(),
+        "{probe} at depth {depth} failed without a stack overflow or the nesting cap ({}):\n{}",
+        run.status,
+        run.stderr
     );
     Outcome::Stops(Stop::Overflows)
 }
