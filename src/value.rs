@@ -276,6 +276,15 @@ pub struct PipeVal {
     chain: StageChain,
 }
 
+/// Identity of one shared stage prefix, yielded by
+/// [`PipeVal::stage_prefixes`]: the stages up to and including one appended
+/// stage, as one allocation. Two ids are equal when the prefixes are the same
+/// allocation. An id names its prefix only while a pipe holding the prefix is
+/// alive; once the prefix is freed, a new one may reuse the id.
+#[cfg(feature = "pipe")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StagePrefixId(usize);
+
 #[cfg(feature = "pipe")]
 #[derive(Clone, Default)]
 struct StageChain(Option<Arc<StageLink>>);
@@ -462,6 +471,20 @@ impl PipeVal {
         self.chain.in_order()
     }
 
+    /// The stages last-appended first, each paired with the
+    /// [`StagePrefixId`] of the shared prefix that ends at it. Pipes built by
+    /// appending to one pipe yield the same ids for the stages they share,
+    /// so a host can cache work per prefix and do it once however many pipes
+    /// extend that prefix.
+    pub fn stage_prefixes(&self) -> impl Iterator<Item = (StagePrefixId, &PipeStage)> {
+        self.chain.links().map(|link| {
+            (
+                StagePrefixId(std::ptr::from_ref(link) as usize),
+                &link.stage,
+            )
+        })
+    }
+
     /// Number of stages on this pipe's own chain, excluding its head's inputs.
     pub fn stage_count(&self) -> usize {
         self.chain.len()
@@ -514,8 +537,29 @@ impl PipeVal {
         mut head_form: impl FnMut(&PipeHead, &[usize]) -> String,
         mut stage_form: impl FnMut(&PipeStage) -> String,
     ) -> Vec<PipeNode<'_>> {
-        let address = |pipe: &PipeVal| std::ptr::from_ref(pipe);
         let mut keys = NodeKeys::default();
+        let distinct = self.distinct_nodes(&mut keys, &mut head_form, &mut stage_form);
+        let mut table = PrefixTable {
+            points: keys.prefix_points(distinct.iter().map(|node| node.key)),
+            keys: &keys,
+            index: HashMap::new(),
+            nodes: Vec::new(),
+        };
+        let mut written = Vec::with_capacity(distinct.len());
+        for node in distinct {
+            let inputs = node.inputs.iter().map(|&i| written[i]).collect();
+            written.push(table.emit(node.pipe.head(), inputs, node.key));
+        }
+        table.nodes
+    }
+
+    fn distinct_nodes<'a>(
+        &'a self,
+        keys: &mut NodeKeys<'a>,
+        head_form: &mut impl FnMut(&PipeHead, &[usize]) -> String,
+        stage_form: &mut impl FnMut(&PipeStage) -> String,
+    ) -> Vec<DistinctNode<'a>> {
+        let address = |pipe: &PipeVal| std::ptr::from_ref(pipe);
         let mut visited = HashMap::new();
         let mut by_key = HashMap::new();
         let mut nodes = Vec::new();
@@ -543,11 +587,11 @@ impl PipeVal {
                 .map(|input| visited[&address(input)])
                 .collect();
             let key = (
-                keys.head(&pipe.head, &inputs, &mut head_form),
-                keys.chain(&pipe.chain, &mut stage_form),
+                keys.head(&pipe.head, &inputs, head_form),
+                keys.chain(&pipe.chain, stage_form),
             );
             let index = *by_key.entry(key).or_insert_with(|| {
-                nodes.push(PipeNode { pipe, inputs });
+                nodes.push(DistinctNode { pipe, inputs, key });
                 nodes.len() - 1
             });
             visited.insert(address(pipe), index);
@@ -556,23 +600,45 @@ impl PipeVal {
     }
 }
 
+/// A node's structural key: its head's id and its chain's id, both from
+/// [`NodeKeys`].
+#[cfg(feature = "pipe")]
+type NodeKey = (usize, usize);
+
+/// One structurally distinct pipe of a node table, its inputs named by their
+/// indices among the distinct pipes before it.
+#[cfg(feature = "pipe")]
+struct DistinctNode<'a> {
+    pipe: &'a PipeVal,
+    inputs: Vec<usize>,
+    key: NodeKey,
+}
+
 /// Structural ids for the parts of a node, assigned while one node table is
 /// written. A head's form depends only on the head and its inputs' node
 /// indices, so it is rendered once per head allocation. A chain's id is its
 /// last link's, interned from the previous link's id and the stage's form, so
 /// each link is rendered once and equal stage sequences share an id however
-/// they were allocated.
+/// they were allocated. The chain ids form a trie: each non-empty id names
+/// its parent id and one link that ends it.
 #[cfg(feature = "pipe")]
 #[derive(Default)]
-struct NodeKeys {
+struct NodeKeys<'a> {
     head_by_address: HashMap<*const PipeHead, usize>,
     head_by_form: HashMap<String, usize>,
     link_by_address: HashMap<*const StageLink, usize>,
     link_by_form: HashMap<(usize, String), usize>,
+    links: Vec<InternedLink<'a>>,
 }
 
 #[cfg(feature = "pipe")]
-impl NodeKeys {
+struct InternedLink<'a> {
+    parent: usize,
+    link: &'a StageLink,
+}
+
+#[cfg(feature = "pipe")]
+impl<'a> NodeKeys<'a> {
     const EMPTY_CHAIN: usize = 0;
 
     fn head(
@@ -596,7 +662,7 @@ impl NodeKeys {
 
     fn chain(
         &mut self,
-        chain: &StageChain,
+        chain: &'a StageChain,
         render: &mut impl FnMut(&PipeStage) -> String,
     ) -> usize {
         let mut unseen = Vec::new();
@@ -609,14 +675,109 @@ impl NodeKeys {
             unseen.push(link);
         }
         for link in unseen.into_iter().rev() {
-            let next = self.link_by_form.len() + 1;
+            let parent = id;
+            let next = self.links.len() + 1;
             id = *self
                 .link_by_form
-                .entry((id, render(&link.stage)))
+                .entry((parent, render(&link.stage)))
                 .or_insert(next);
+            if id == next {
+                self.links.push(InternedLink { parent, link });
+            }
             self.link_by_address.insert(std::ptr::from_ref(link), id);
         }
         id
+    }
+
+    fn link(&self, id: usize) -> &InternedLink<'a> {
+        &self.links[id - 1]
+    }
+
+    /// The keys a table writes as nodes: every written key, and every
+    /// non-empty stage prefix past which two or more written chains on one
+    /// head continue. Each trie edge is counted once, so this is linear in
+    /// the distinct stages.
+    fn prefix_points(&self, written: impl Iterator<Item = NodeKey>) -> HashSet<NodeKey> {
+        let mut points = HashSet::new();
+        let mut reached = HashSet::new();
+        let mut continuations: HashMap<NodeKey, usize> = HashMap::new();
+        for (head, chain) in written {
+            points.insert((head, chain));
+            let mut child = chain;
+            while child != Self::EMPTY_CHAIN && reached.insert((head, child)) {
+                let parent = self.link(child).parent;
+                if parent != Self::EMPTY_CHAIN {
+                    let count = continuations.entry((head, parent)).or_insert(0);
+                    *count += 1;
+                    if *count == 2 {
+                        points.insert((head, parent));
+                    }
+                }
+                child = parent;
+            }
+        }
+        points
+    }
+}
+
+/// Writes a node table: each point from [`NodeKeys::prefix_points`] once,
+/// as a chain over its head or as an extension of the nearest non-empty point
+/// it continues, emitted just before the first node that needs it.
+#[cfg(feature = "pipe")]
+struct PrefixTable<'k, 'a> {
+    keys: &'k NodeKeys<'a>,
+    points: HashSet<NodeKey>,
+    index: HashMap<NodeKey, usize>,
+    nodes: Vec<PipeNode<'a>>,
+}
+
+#[cfg(feature = "pipe")]
+impl<'a> PrefixTable<'_, 'a> {
+    fn emit(&mut self, head: &'a PipeHead, inputs: Vec<usize>, key: NodeKey) -> usize {
+        let mut unwritten = Vec::new();
+        let mut at = key;
+        let mut base = loop {
+            if let Some(&index) = self.index.get(&at) {
+                break Some(index);
+            }
+            let (below, stages) = self.segment(at);
+            unwritten.push((at, stages));
+            match below {
+                Some(point) => at = point,
+                None => break None,
+            }
+        };
+        let mut inputs = Some(inputs);
+        for (at, stages) in unwritten.into_iter().rev() {
+            self.nodes.push(match base {
+                Some(base) => PipeNode::Extend { base, stages },
+                None => PipeNode::Chain {
+                    head,
+                    inputs: inputs.take().unwrap_or_default(),
+                    stages,
+                },
+            });
+            base = Some(self.nodes.len() - 1);
+            self.index.insert(at, self.nodes.len() - 1);
+        }
+        self.index[&key]
+    }
+
+    fn segment(&self, (head, chain): NodeKey) -> (Option<NodeKey>, Vec<&'a PipeStage>) {
+        let mut stages = Vec::new();
+        let mut id = chain;
+        let mut below = None;
+        while id != NodeKeys::EMPTY_CHAIN {
+            let link = self.keys.link(id);
+            stages.push(&link.link.stage);
+            id = link.parent;
+            if id != NodeKeys::EMPTY_CHAIN && self.points.contains(&(head, id)) {
+                below = Some((head, id));
+                break;
+            }
+        }
+        stages.reverse();
+        (below, stages)
     }
 }
 
@@ -678,9 +839,16 @@ impl fmt::Debug for PipeVal {
 }
 
 #[cfg(feature = "pipe")]
-pub(crate) struct PipeNode<'a> {
-    pub(crate) pipe: &'a PipeVal,
-    pub(crate) inputs: Vec<usize>,
+pub(crate) enum PipeNode<'a> {
+    Chain {
+        head: &'a PipeHead,
+        inputs: Vec<usize>,
+        stages: Vec<&'a PipeStage>,
+    },
+    Extend {
+        base: usize,
+        stages: Vec<&'a PipeStage>,
+    },
 }
 
 #[cfg(feature = "pipe")]

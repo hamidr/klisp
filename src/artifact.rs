@@ -673,7 +673,7 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
         if i > 0 {
             out.push(' ');
         }
-        write_pipe_node(out, node.pipe, &node.inputs);
+        write_pipe_node(out, node);
     }
     out.push_str("] ");
     out.push_str(&(nodes.len() - 1).to_string());
@@ -697,15 +697,33 @@ pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
 }
 
 #[cfg(feature = "pipe")]
-fn write_pipe_node(out: &mut String, pipe: &PipeVal, inputs: &[usize]) {
-    if pipe.stage_count() == 0 {
-        write_pipe_head(out, pipe.head(), inputs);
-        return;
-    }
-    out.push_str("[\"chain\" ");
-    write_pipe_head(out, pipe.head(), inputs);
+fn write_pipe_node(out: &mut String, node: &PipeNode<'_>) {
+    let stages = match node {
+        PipeNode::Chain {
+            head,
+            inputs,
+            stages,
+        } if stages.is_empty() => {
+            write_pipe_head(out, head, inputs);
+            return;
+        }
+        PipeNode::Chain {
+            head,
+            inputs,
+            stages,
+        } => {
+            out.push_str("[\"chain\" ");
+            write_pipe_head(out, head, inputs);
+            stages
+        }
+        PipeNode::Extend { base, stages } => {
+            out.push_str("[\"extend\" ");
+            out.push_str(&base.to_string());
+            stages
+        }
+    };
     out.push_str(" [");
-    for (i, stage) in pipe.stages().enumerate() {
+    for (i, stage) in stages.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
@@ -2220,15 +2238,42 @@ fn earlier_pipe_node(built: &[Arc<PipeVal>], input: &Node) -> Result<Arc<PipeVal
 #[cfg(feature = "pipe")]
 fn decode_pipe_node(node: &Node, resolve: &mut ResolveInput<'_>) -> Result<PipeVal, ArtifactError> {
     let (tag, items) = tagged_pipe_form(node)?;
-    if tag == "chain" {
-        return decode_pipe_chain(items, resolve);
+    match tag {
+        "chain" => return decode_pipe_chain(items, resolve),
+        "extend" => return decode_pipe_extend(items, resolve),
+        _ => {}
     }
     let Some(head) = decode_pipe_head(tag, items, resolve)? else {
         return Err(ArtifactError::InvalidFormat(
-            "a pipe node must be a chain or a head".to_string(),
+            "a pipe node must be a chain, an extend or a head".to_string(),
         ));
     };
     Ok(PipeVal::new(head))
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_extend(
+    items: &[Node],
+    resolve: &mut ResolveInput<'_>,
+) -> Result<PipeVal, ArtifactError> {
+    let [_, base, Node {
+        kind: NodeKind::Vector(stage_nodes, _),
+        ..
+    }] = items
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "invalid pipe extend".to_string(),
+        ));
+    };
+    append_pipe_stages((*resolve(base)?).clone(), stage_nodes)
+}
+
+#[cfg(feature = "pipe")]
+fn append_pipe_stages(pipe: PipeVal, stage_nodes: &[Node]) -> Result<PipeVal, ArtifactError> {
+    stage_nodes.iter().try_fold(pipe, |pipe, stage_node| {
+        let (tag, stage_items) = tagged_pipe_form(stage_node)?;
+        Ok(pipe.append(decode_pipe_stage(tag, &stage_items[1..])?))
+    })
 }
 
 #[cfg(feature = "pipe")]
@@ -2303,12 +2348,7 @@ fn decode_pipe_chain(
             "pipe chain head must be a source, merge or zip".to_string(),
         ));
     };
-    let mut pipe = PipeVal::new(head);
-    for stage_node in stage_nodes {
-        let (tag, stage_items) = tagged_pipe_form(stage_node)?;
-        pipe = pipe.append(decode_pipe_stage(tag, &stage_items[1..])?);
-    }
-    Ok(pipe)
+    append_pipe_stages(PipeVal::new(head), stage_nodes)
 }
 
 #[cfg(feature = "pipe")]

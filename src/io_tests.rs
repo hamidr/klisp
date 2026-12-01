@@ -2825,3 +2825,221 @@ fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_t
         .join()
         .expect("no stack overflow on a 2 MiB thread");
 }
+
+#[cfg(feature = "pipe")]
+fn reverse_map() -> crate::PipeStage {
+    use crate::value::{Callable, Func};
+    crate::PipeStage::Map(Func(Callable::Builtin(crate::builtins::Builtin::Reverse)))
+}
+
+#[cfg(feature = "pipe")]
+fn merge_of_take_extensions(prefix: &crate::PipeVal, extensions: i64) -> crate::PipeVal {
+    crate::PipeVal::new(crate::PipeHead::Merge(
+        (0..extensions)
+            .map(|n| Arc::new(prefix.append(crate::PipeStage::Take(n))))
+            .collect(),
+    ))
+}
+
+#[cfg(feature = "pipe")]
+fn sized_to(text: &str) -> crate::SourceLimits {
+    crate::SourceLimits {
+        max_bytes: text.len(),
+        ..crate::SourceLimits::default()
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn pending_count_pipe(cache: IoCache) -> Arc<crate::PipeVal> {
+    let Some(crate::PipeTerminal::Count(pipe)) = cache.snapshot.and_then(|s| s.pending_pipe) else {
+        panic!("expected a pending pipe/count");
+    };
+    pipe
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_pipes_that_extend_one_long_prefix_by_one_distinct_stage_when_encoded_then_the_text_is_linear_and_decodes_with_the_prefix_shared(
+) {
+    const EXTENSIONS: i64 = 1_000;
+    const BYTES_PER_EXTENSION: usize = 48;
+    const SNAPSHOT_ENCODINGS: usize = 2;
+    let prefix = (0..10_000).fold(from_list_123(), |p, _| p.append(reverse_map()));
+    let merged = merge_of_take_extensions(&prefix, EXTENSIONS);
+    let one = prefix.append(crate::PipeStage::Take(0));
+    let extensions = usize::try_from(EXTENSIONS).expect("fits");
+    let snapshot = snapshot_text_pending(merged.clone());
+    let snapshot_bound = snapshot_text_pending(one.clone()).len()
+        + SNAPSHOT_ENCODINGS * extensions * BYTES_PER_EXTENSION;
+    assert!(
+        snapshot.len() <= snapshot_bound,
+        "snapshot text is {} bytes, over the linear bound {snapshot_bound}",
+        snapshot.len()
+    );
+    let (_, journal) = snapshot_and_journal_text(merged.clone());
+    let (_, journal_one) = snapshot_and_journal_text(one);
+    let journal_bound = journal_one.len() + extensions * BYTES_PER_EXTENSION;
+    assert!(
+        journal.len() <= journal_bound,
+        "journal text is {} bytes, over the linear bound {journal_bound}",
+        journal.len()
+    );
+    let decoded = pending_count_pipe(
+        IoCache::from_text_with(&snapshot, sized_to(&snapshot)).expect("the snapshot decodes"),
+    );
+    assert_eq!(*decoded, merged);
+    let crate::PipeHead::Merge(inputs) = decoded.head() else {
+        panic!("expected a merge");
+    };
+    let prefix_end = |pipe: &crate::PipeVal| pipe.stage_prefixes().nth(1).map(|(id, _)| id);
+    let first = prefix_end(&inputs[0]).expect("the prefix has stages");
+    assert!(
+        inputs.iter().all(|input| prefix_end(input) == Some(first)),
+        "every decoded extension shares one prefix allocation"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_two_pipes_that_extend_one_prefix_when_encoded_then_the_prefix_is_its_own_node_and_each_extends_it(
+) {
+    use crate::PipeStage::Take;
+    let prefix = from_list_123().append(Take(0)).append(Take(1));
+    let merged = crate::PipeVal::new(crate::PipeHead::Merge(vec![
+        Arc::new(prefix.append(Take(2))),
+        Arc::new(prefix.append(Take(3))),
+    ]));
+    let table = "[\"pipes\" [[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 0] [\"take\" 1]]] [\"extend\" 0 [[\"take\" 2]]] [\"extend\" 0 [[\"take\" 3]]] [\"merge\" [1 2]]] 3]";
+    let (snapshot, _) = snapshot_and_journal_text(merged.clone());
+    assert!(snapshot.contains(table), "expected {table} in {snapshot}");
+    let (_, _, terminal) = suspended_counting(merged);
+    let cmd = terminal.to_journal_command();
+    let Value::Tuple(journal_table) = &cmd.args[0] else {
+        panic!("expected a pipe node table, got {:?}", cmd.args[0]);
+    };
+    let Value::List(nodes) = &journal_table[1] else {
+        panic!("expected a node list, got {:?}", journal_table[1]);
+    };
+    let extend = Value::tuple(vec![
+        Value::text("extend"),
+        Value::Int(0),
+        Value::list(vec![Value::tuple(vec![Value::text("take"), Value::Int(2)])]),
+    ]);
+    assert_eq!(nodes.as_slice().get(1), Some(&extend));
+}
+
+#[cfg(feature = "pipe")]
+fn takes(base: crate::PipeVal, from: i64, to: i64) -> crate::PipeVal {
+    (from..to).fold(base, |p, n| p.append(crate::PipeStage::Take(n)))
+}
+
+#[cfg(feature = "pipe")]
+fn merge_of(inputs: Vec<crate::PipeVal>) -> crate::PipeVal {
+    crate::PipeVal::new(crate::PipeHead::Merge(
+        inputs.into_iter().map(Arc::new).collect(),
+    ))
+}
+
+#[cfg(feature = "pipe")]
+fn zip_of(a: crate::PipeVal, b: crate::PipeVal) -> crate::PipeVal {
+    crate::PipeVal::new(crate::PipeHead::Zip(Arc::new(a), Arc::new(b)))
+}
+
+#[cfg(feature = "pipe")]
+fn branching_extensions_sharing_every_prefix() -> crate::PipeVal {
+    let prefix = takes(from_list_123(), 0, 30);
+    let a = prefix.append(crate::PipeStage::Take(100));
+    let shared_101 = prefix.append(crate::PipeStage::Take(101));
+    let b = takes(shared_101.clone(), 102, 103);
+    let c = takes(shared_101, 103, 104);
+    let zipped = zip_of(a.clone(), b.clone());
+    let once = crate::PipeVal::new(crate::PipeHead::Once(Value::Int(1)));
+    merge_of(vec![
+        a,
+        b,
+        c,
+        prefix,
+        takes(once, 0, 1),
+        takes(zipped.clone(), 5, 6),
+        takes(zipped, 6, 7),
+    ])
+}
+
+#[cfg(feature = "pipe")]
+fn branching_extensions_built_apart_in_reverse() -> crate::PipeVal {
+    let prefix = || takes(from_list_123(), 0, 30);
+    let zipped = || {
+        let b = takes(prefix().append(crate::PipeStage::Take(101)), 102, 103);
+        let a = prefix().append(crate::PipeStage::Take(100));
+        zip_of(a, b)
+    };
+    let g = takes(zipped(), 6, 7);
+    let f = takes(zipped(), 5, 6);
+    let e = takes(
+        crate::PipeVal::new(crate::PipeHead::Once(Value::Int(1))),
+        0,
+        1,
+    );
+    let d = prefix();
+    let c = takes(prefix().append(crate::PipeStage::Take(101)), 103, 104);
+    let b = takes(prefix().append(crate::PipeStage::Take(101)), 102, 103);
+    let a = prefix().append(crate::PipeStage::Take(100));
+    merge_of(vec![a, b, c, d, e, f, g])
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_pipes_extending_shared_prefixes_when_built_with_different_sharing_or_order_then_the_encoding_is_the_same_and_round_trips(
+) {
+    let shared = branching_extensions_sharing_every_prefix();
+    let apart = branching_extensions_built_apart_in_reverse();
+    assert_eq!(shared, apart);
+    let (shared_snapshot, shared_journal) = snapshot_and_journal_text(shared.clone());
+    let (apart_snapshot, apart_journal) = snapshot_and_journal_text(apart);
+    assert_eq!(shared_snapshot, apart_snapshot);
+    assert_eq!(shared_journal, apart_journal);
+    assert!(
+        shared_snapshot.contains("[\"extend\" "),
+        "expected extend nodes in {shared_snapshot}"
+    );
+    let decoded = pending_count_pipe(IoCache::from_text(&shared_snapshot).expect("decodes"));
+    assert_eq!(*decoded, shared);
+    let (redecoded_snapshot, _) = snapshot_and_journal_text((*decoded).clone());
+    assert_eq!(redecoded_snapshot, shared_snapshot);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_table_whose_extend_base_is_missing_later_itself_or_not_an_index_when_decoded_then_it_is_refused(
+) {
+    for table in [
+        "[\"pipes\" [[\"extend\" 0 [[\"take\" 1]]]] 0]",
+        "[\"pipes\" [[\"extend\" 1 [[\"take\" 1]]] [\"from_list\" [1 2 3]]] 0]",
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"extend\" 5 [[\"take\" 1]]]] 1]",
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"extend\" -1 [[\"take\" 1]]]] 1]",
+    ] {
+        assert_invalid_format_naming(decode_with_pipe_table(table), "is not an earlier node");
+    }
+    let nested =
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"extend\" [\"from_list\" [1 2 3]] [[\"take\" 1]]]] 1]";
+    assert_invalid_format_naming(decode_with_pipe_table(nested), "must be a node index");
+    let no_stages = "[\"pipes\" [[\"from_list\" [1 2 3]] [\"extend\" 0]] 1]";
+    assert_invalid_format_naming(decode_with_pipe_table(no_stages), "invalid pipe extend");
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_table_whose_extend_node_passes_the_depth_cap_when_decoded_then_it_is_refused_even_off_the_root(
+) {
+    let at_cap: Vec<String> = (0..crate::MAX_PIPE_DEPTH - 1)
+        .map(|n| format!("[\"take\" {n}]"))
+        .collect();
+    let base = format!("[\"chain\" [\"from_list\" [1 2 3]] [{}]]", at_cap.join(" "));
+    let at_cap_alone = format!("[\"pipes\" [{base}] 0]");
+    assert!(
+        decode_with_pipe_table(&at_cap_alone).is_ok(),
+        "the base is at the cap"
+    );
+    let past = format!("[\"pipes\" [{base} [\"extend\" 0 [[\"take\" 0]]]] 0]");
+    assert_refused_past_the_pipe_cap(decode_with_pipe_table(&past));
+}

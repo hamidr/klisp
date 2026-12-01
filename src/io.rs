@@ -1385,20 +1385,28 @@ fn journal_node_index(index: usize) -> Value {
 
 #[cfg(feature = "pipe")]
 fn encode_journal_pipe_node(node: &PipeNode<'_>) -> Value {
-    let p = node.pipe;
-    let head = encode_journal_pipe_head(p.head(), &node.inputs);
-    if p.stage_count() == 0 {
-        return head;
-    }
-    let stages = p
-        .stages()
+    let (tag, from, stages) = match node {
+        PipeNode::Chain {
+            head,
+            inputs,
+            stages,
+        } if stages.is_empty() => return encode_journal_pipe_head(head, inputs),
+        PipeNode::Chain {
+            head,
+            inputs,
+            stages,
+        } => ("chain", encode_journal_pipe_head(head, inputs), stages),
+        PipeNode::Extend { base, stages } => ("extend", journal_node_index(*base), stages),
+    };
+    let stages = stages
+        .iter()
         .map(|stage| {
             let mut items = vec![Value::text(stage.tag())];
             items.extend(encode_journal_stage_args(stage));
             Value::tuple(items)
         })
         .collect();
-    Value::tuple(vec![Value::text("chain"), head, Value::list(stages)])
+    Value::tuple(vec![Value::text(tag), from, Value::list(stages)])
 }
 
 #[cfg(feature = "pipe")]

@@ -318,15 +318,19 @@ Optional language capabilities are selected through Cargo features:
   unchanged; journals, `IoCache` snapshots and artifacts encode a pipe as one
   node table `["pipes" [node ...] root]`, where each node is one linear run,
   `["chain" head [stage ...]]` or a bare head, a `merge` or `zip` head names
-  its inputs by the index of an earlier node, and structurally equal nodes
-  are written once, so encoded nesting stays constant at any pipe depth,
-  sharing never multiplies the text, and encoded sharing follows structure,
+  its inputs by the index of an earlier node, structurally equal nodes
+  are written once, and a stage prefix that two or more written chains
+  continue past is its own node, which they name as
+  `["extend" i [stage ...]]` (node i's pipe with more stages), so encoded
+  nesting stays constant at any pipe depth, pipes that extend one long
+  prefix write it once, sharing never multiplies the text, and encoded
+  sharing follows structure,
   not which inputs happen to share an `Arc` (a pipe rebuilt from a restored
   snapshot encodes the same as the original);
   `PipeTerminal::to_journal_command` carries the same table as tuples;
   snapshot and artifact decoding rebuilds each node once, so inputs that
-  name one node share an `Arc`, refuses an input index that is not an
-  earlier node, also accepts the older tree forms (nested
+  name one node share an `Arc` and extensions of one node share its
+  stages, refuses an input or extend index that is not an earlier node, also accepts the older tree forms (nested
   one-form-per-stage, or nested `chain` forms) within `SourceLimits`, and
   refuses any decoded pipe deeper than `MAX_PIPE_DEPTH`, the same cap the
   stage builtins enforce; a journal recorded before the node table that
@@ -345,7 +349,10 @@ Optional language capabilities are selected through Cargo features:
   bounded only by `PipeLimits::max_total_fuel` (default 16,000,000, about
   4 s of debug-build CPU per stream with trivial closures), not by the
   per-call fuel limit, so a host that needs a tighter bound lowers it;
-  the depth cap does not see
+  `PipeVal::stage_prefixes` yields each stage, last first, with a
+  `StagePrefixId` naming the shared prefix that ends at it, so a host can
+  do per-prefix work once however many pipes extend that prefix; the
+  depth cap does not see
   `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
   host running untrusted code should not rely on it to bound that nesting),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,
