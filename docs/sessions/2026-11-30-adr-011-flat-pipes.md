@@ -135,7 +135,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: folded into S59 by the user: the shared-value brainstorm also considers journal entries referring to an earlier entry's pipe table
 - [x] S62 done p2 work optional user Run /plan-work ADR-013 (run-time pipe nesting limits) to append its tasks to this session (after: S58)
   result: planned as S69-S76 below; ADR-013 set implementing with ## Tasks; Decision 4 corrected to the Lowering struct
-- [ ] S63 pending p2 work optional user Run /plan-work ADR-012 (shared pipe stage arguments) to append its tasks to this session (after: S58, S76)
+- [x] S63 done p2 work optional user Run /plan-work ADR-012 (shared pipe stage arguments) to append its tasks to this session (after: S58, S76)
+  result: planned as S87-S94 below; ADR-012 set implementing with ## Tasks
 - [x] S64 done p1 work required ADR-011 T13 Persistent fused segment lists so a pipe that extends the previous one plans in O(1) more (chained extensions at the cap: 466 ms, 927 MB today); add that shape to the G9 probe (after: S48)
   result: worker commit a18207b on worktree-agent-ab9ecd663b2735102; FusedRun is an Arc-linked segment list, extension O(1); chained extensions at the cap lower 454 ms -> 25 ms, heap peak 811 MB -> 5.8 MB (red -> green, own allocator test); deviation: operators walk the segment list per element (Vec per element for multi-segment runs) instead of materializing per use; G9: source-headed chained now slowest, 40-43 ms at the cap; all checks green; merged after S66 PASS; at merge: MAX_PIPE_OPERATORS doc comment points at the ADR, ADR cap figures widened to observed ranges
 - [ ] S65 running p3 work optional S55 Small T10 follow-ups: refuse empty extend nodes in the decoder, opaque Debug for StagePrefixId, direct stage_prefixes test (sharing a value-carrying head that chains branch at is left to S59) (after: S64)
@@ -182,3 +183,12 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS; refactor behavior-preserving; '1 passed' rule cannot false-fail (--exact); child headroom equals in-process (explicit 2 MiB thread); medium: for_each one level past the cap still ran in-process with the same thin margin; low: io_closure doc lacked the calibration target; low: crate-wide allow(dead_code) could be per-item; low: env-driven probe child failed under --include-ignored (fixed in S86)
 - [x] S86 done p1 work required S85 Run for_each one level past the cap in a child; calibration target in io_closure_nesting_cap docs; per-item allow(dead_code) on assert_child_passes; the env-driven probe child returns when its variable is unset
   result: done in main by the control plane (test glue, about 30 lines); bridge clippy -D warnings clean; bridge tests with --include-ignored --skip measure all pass (io_closure_nesting_cap 13, pipe_depth_cap 4)
+- [ ] S87 deferred p1 work required ADR-012 T1 Guard test: all 16 stages round-trip, journal tag and arg count match, artifact and journal text equal literals captured from the current writers (after: S65)
+  result: held by the user at planning (hold exit); return it to pending to start ADR-012; S88-S94 wait on it
+- [ ] S88 pending p1 work required ADR-012 T2 StageArg and PipeStage::args(); both writers loop over args(); journal pads nil on empty; delete the per-stage writers (after: S87)
+- [ ] S89 pending p1 work required ADR-012 T3 StageArgReader and PipeStage::decode with finish; artifact decoder implements the reader (after: S87)
+- [ ] S90 pending p1 gate required ADR-012 G1 Round-trip test passes for all 16 variants (after: S88, S89)
+- [ ] S91 pending p1 gate required ADR-012 G2 No PipeStage::[A-Z] matches in src/io.rs and src/artifact.rs (after: S88, S89)
+- [ ] S92 pending p1 gate required ADR-012 G3 Captured byte literals unchanged (after: S90)
+- [ ] S93 pending p1 gate required ADR-012 G4 Full suite, bridge tests, strict clippy (after: S87, S88, S89, S90, S91, S92)
+- [ ] S94 pending p2 status required ADR-012 Ask the user whether to set ADR-012 implemented (after: S93)
