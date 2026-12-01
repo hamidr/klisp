@@ -158,5 +158,5 @@ as the owner of this gap.
 - [x] G1 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_a_closure_that_nests_flat_map_1000_deep` and verify a body error naming the cap on a 2 MiB thread, no abort (after: T1)
 - [x] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_flat_map_nesting_that_sums_to_the_cap` and verify the at-cap pipe runs to completion (after: T1)
 - [ ] G3 Run the stack-size margin test and the ADR-011 measurement and verify the probes and deepest allowed `flat_map` nesting run on 512 KiB, at-cap io-closure nesting runs on 2 MiB, and the measurement passes (after: T2)
-- [ ] G5 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_io_closures_that_nest_pipe_terminals_1000_deep` and verify the terminal's error result names the cap, no abort (after: T4)
+- [x] G5 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_io_closures_that_nest_pipe_terminals_1000_deep` and verify the terminal's error result names the cap, no abort (after: T4)
 - [ ] G4 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T1, T2, T3, T4, G1, G2, G3, G5)
