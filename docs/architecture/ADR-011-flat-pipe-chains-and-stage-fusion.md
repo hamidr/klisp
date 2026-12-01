@@ -158,12 +158,10 @@ snapshot today.
   though its depth is small; the refusal is a body error at the builtin.
 - `pipe/flat_map`, `pipe/take_while` and the timed stages stay unfused,
   and each still costs one level of run-time recursion.
-- `MAX_PIPE_DEPTH` bounds only the nesting a pipe has when it is built or
-  decoded. A `pipe/flat_map` closure that returns pipes which themselves
-  `flat_map` nests at run time, unseen by the count, and about 800 such
-  levels still abort the host on a 2 MiB thread. Decision 5's guarantee
-  covers built and decoded pipes only; a separate ADR on run-time nesting
-  limits owns the rest.
+- ADR-013 closes run-time nesting: pipes that `pipe/flat_map` compiles,
+  and pipe terminals run inside `eval_map` closures and `for_each` actions,
+  are charged against `MAX_PIPE_DEPTH`, and past it the stream fails with a
+  cap error instead of aborting the host.
 - G3 measured, in a debug build on a 2 MiB thread, the operator depth at
   which lowering plus a run first overflows: 895 for nested `zip` and
   1,390 for nested `merge`, which overflow while the bridge lowers them

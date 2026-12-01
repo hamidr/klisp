@@ -375,10 +375,10 @@ impl fmt::Debug for StageChain {
 /// body error, and a stored pipe that is longer fails to decode. The value is
 /// under a quarter of the measured worst case (ADR-011 G3): a `zip` nesting
 /// of depth 895 overflows a 2 MiB thread while the bridge lowers it in a
-/// debug build (rustc 1.100.0, aarch64-darwin), the shallowest overflow of
-/// every probed stage kind and head. Pipes that `flat_map` compiles, or that
-/// io closures run, while a stream runs are charged against the same cap
-/// (ADR-013).
+/// debug build (rustc 1.100.0, lazyflow 0.14.3, aarch64-darwin), the
+/// shallowest overflow of every probed stage kind and head that the cap does
+/// not refuse first. Pipes that `flat_map` compiles, or that io closures
+/// run, while a stream runs are charged against the same cap (ADR-013).
 #[cfg(feature = "pipe")]
 pub const MAX_PIPE_DEPTH: usize = 176;
 

@@ -15,8 +15,8 @@ superseded_by: []
 ## Context
 
 ADR-011 caps the operator chain a pipe has when it is built or decoded at
-`MAX_PIPE_DEPTH` (176), a quarter of the measured overflow point. It does
-not see nesting that only appears while a pipe runs.
+`MAX_PIPE_DEPTH` (176), under a quarter of the measured overflow point. It
+does not see nesting that only appears while a pipe runs.
 
 Two places compile a pipe during a run. The bridge's `FlatMap` lowering
 evaluates the closure for each element and compiles the pipe it returns.
@@ -125,9 +125,9 @@ name a separate ADR as the owner of this gap.
 - A program that nests `flat_map` deeper than the cap now gets a stream
   error instead of an abort. Because the charge is conservative, the error
   can come up to one outer depth early.
-- ADR-011's Consequences line on run-time nesting changes to say ADR-013
-  closes it, once this ADR is implemented. The README pipe paragraph says
-  the cap also covers run-time `flat_map` nesting.
+- ADR-011's Consequences line on run-time nesting says ADR-013 closes it.
+  The README pipe paragraph says the cap also covers run-time nesting and
+  warns about the debug-build stack at-cap `for_each` nesting needs.
 
 ## Measurement plan
 
@@ -161,7 +161,7 @@ name a separate ADR as the owner of this gap.
 
 - [x] T1 Add a base-depth field to the bridge's `Lowering`, started at 0 by `compile_pipe` and `compile_pipe_with_state`; `flat_map` lowering compiles each inner pipe with `base + root depth` and fails the stream with a `PipeError` naming the nesting cap past `MAX_PIPE_DEPTH`; G1's test written first (it aborts before the change) and G2's test (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`)
 - [x] T2 Measure the margin by stack size in the always-run suite (every ADR-011 G3 probe at `MAX_PIPE_DEPTH` and the deepest `flat_map` nesting the cap allows run on a 512 KiB thread; at-cap io-closure terminal nesting runs on 2 MiB) and record the figures with build provenance (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1, T4)
-- [ ] T3 Update ADR-011's Consequences line on run-time nesting to say ADR-013 closes it, and the README pipe paragraph to say the cap also covers run-time `flat_map` nesting (`docs/architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md`, `README.md`) (after: T1)
+- [x] T3 Update ADR-011's Consequences line on run-time nesting to say ADR-013 closes it, and the README pipe paragraph to say the cap also covers run-time `flat_map` nesting (`docs/architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md`, `README.md`) (after: T1)
 - [x] T4 Charge pipe terminals run inside `eval_map` closures and `for_each` actions with the calling stage's base, passed as a captured value, refusing past `MAX_PIPE_DEPTH`; G5's test written first (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T1)
 - [x] G1 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_a_closure_that_nests_flat_map_1000_deep` and verify a body error naming the cap on a 2 MiB thread, no abort (after: T1)
 - [x] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_flat_map_nesting_that_sums_to_the_cap` and verify the at-cap pipe runs to completion (after: T1)

@@ -360,9 +360,12 @@ Optional language capabilities are selected through Cargo features:
   `StagePrefixId` naming the shared prefix that ends at it, so a host can
   do per-prefix work once however many pipes extend that prefix, and
   `klisp-lazyflow` plans each shared prefix once per compile,
-  source-headed or not; the depth cap does not see
-  `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
-  host running untrusted code should not rely on it to bound that nesting),
+  source-headed or not; the depth cap also covers nesting built while the
+  pipe runs (`pipe/flat_map`, and pipe terminals run inside `pipe/eval_map`
+  closures and `pipe/for_each` actions), ending the stream with an error
+  past it; at-cap `pipe/for_each` nesting needs nearly 2 MiB of stack in a
+  debug build (about 310 KiB in release), so a host running untrusted
+  scripts in a debug build should give pipe threads more than 2 MiB),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,
   operators, and `(io R)` terminals, `StepResult::Pipe`,
   `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded
