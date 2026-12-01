@@ -59,7 +59,9 @@ snapshot today.
    the writer emits a stage prefix as its own node where two or more
    written chains continue past it, so pipes that extend one long prefix
    write it once. Where prefixes branch depends only on structure, so the
-   output stays canonical. The decoder builds
+   output stays canonical. A snapshot paused on a pipe terminal writes the
+   pipe once: the pending command's arguments are rebuilt from it on
+   restore instead of being written a second time. The decoder builds
    nodes in order, refuses a reference to a missing or later node, and
    checks every node with `check_limits` (depth and expanded operators). It still accepts the tree forms
    (ADR-009's nested form and a tree of `chain` forms) within the nesting
@@ -243,6 +245,10 @@ snapshot today.
   1,000 + 10,000 stages, decodes them with the prefix shared, and lowers
   their merge in under 100 ms; a merge at the operator cap of such
   extensions (5,461) also lowers in under 100 ms.
+- **G11 One copy per snapshot.** `cargo test --features pipe
+  given_a_snapshot_pending_on_a_pipe_terminal_when_written` finds the
+  pipe's table once in the snapshot text, restores it, and resumes and
+  replays as before.
 - **G6 Suite.** `cargo test --all-features`, the bridge's tests and
   strict clippy over all features and targets (warnings denied) pass.
 
@@ -268,4 +274,6 @@ snapshot today.
 - [ ] G10 Run the shared-prefix test and verify linear text and a shared decoded prefix (after: T10)
 - [x] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [x] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
+- [ ] T12 Write a pending pipe terminal's pipe once in `IoCache` snapshots and rebuild the pending command's arguments from it on restore, after confirming they are always derivable (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T10)
+- [ ] G11 Run the one-copy snapshot test and verify the pipe appears once and resume and replay are unchanged (after: T12)
+- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
