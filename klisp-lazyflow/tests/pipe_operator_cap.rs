@@ -8,7 +8,74 @@ use klisp::{
     ChainLimits, CompiledFn, DEFAULT_FUEL, Journal, MAX_PIPE_OPERATORS, PipeHead, PipeStage,
     PipeTerminal, PipeVal, StepResult, Value, declare,
 };
-use klisp_lazyflow::{PipeLimits, PipeRegistry, compile_pipe, run_terminal};
+use klisp_lazyflow::{Pipe, PipeLimits, PipeRegistry, PullOperator, compile_pipe, run_terminal};
+use lazyflow::pull::ChunkFut;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct OneShot(Option<Vec<Value>>);
+
+impl PullOperator<Value> for OneShot {
+    fn next_chunk(&mut self) -> ChunkFut<'_, Value> {
+        let next = self.0.take();
+        Box::pin(async move { Ok(next) })
+    }
+}
+
+fn single_use_source_registry(calls: &Arc<AtomicUsize>) -> Arc<PipeRegistry> {
+    let calls = Arc::clone(calls);
+    Arc::new(PipeRegistry::new().with_source("oneshot", move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Pipe::from_pull_once(OneShot(Some(vec![
+            Value::Int(1),
+            Value::Int(2),
+        ]))))
+    }))
+}
+
+#[test]
+fn given_a_single_use_host_source_shared_by_a_merge_and_a_zip_when_collected_then_each_use_calls_the_factory()
+ {
+    let (compiled, map) = map_template();
+    let shared = Arc::new(
+        PipeVal::new(PipeHead::Source {
+            name: Arc::from("oneshot"),
+            args: Vec::new(),
+        })
+        .append(map),
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    let collect = |head: PipeHead| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let out = runtime.block_on(run_terminal(
+            Arc::clone(&compiled),
+            &PipeTerminal::Collect(Arc::new(PipeVal::new(head))),
+            single_use_source_registry(&calls),
+            &PipeLimits::default(),
+        ));
+        (calls.load(Ordering::SeqCst), out)
+    };
+    let (calls, merged) = collect(PipeHead::Merge(vec![
+        Arc::clone(&shared),
+        Arc::clone(&shared),
+    ]));
+    assert_eq!(calls, 2, "the merge calls the factory once per use");
+    let Ok(Value::List(merged)) = merged else {
+        panic!("the merge collects a list, got {merged:?}");
+    };
+    let mut merged = merged.as_slice().to_vec();
+    merged.sort_by(|a, b| a.compare(b).expect("ints compare"));
+    assert_eq!(merged, [1, 1, 2, 2].map(Value::Int));
+    let (calls, zipped) = collect(PipeHead::Zip(Arc::clone(&shared), shared));
+    assert_eq!(calls, 2, "the zip calls the factory once per use");
+    let pairs = [1, 2].map(|n| Value::tuple(vec![Value::Int(n), Value::Int(n)]));
+    assert_eq!(
+        zipped.expect("the zip collects"),
+        Value::list(pairs.to_vec())
+    );
+}
 
 const MAP_SRC: &str = r#"(fn ^(io _) []
   (fold + 0 (! (pipe/collect (pipe/map (pipe/once 1) (fn [x] x))))))"#;

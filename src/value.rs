@@ -272,6 +272,7 @@ pub struct PipeVal {
     head_depth: usize,
     head_operators: usize,
     head_bytes: usize,
+    reads_host_source: bool,
     chain: StageChain,
 }
 
@@ -420,10 +421,13 @@ impl PipeVal {
     pub fn new(head: PipeHead) -> PipeVal {
         let deepest_input = head.inputs().map(|p| p.depth()).max().unwrap_or(0);
         let input_operators = saturating_sum(head.inputs().map(|p| p.expanded_operators()));
+        let reads_host_source =
+            matches!(head, PipeHead::Source { .. }) || head.inputs().any(|p| p.reads_host_source());
         PipeVal {
             head_depth: deepest_input + 1,
             head_operators: input_operators.saturating_add(1),
             head_bytes: head_heap_bytes(&head),
+            reads_host_source,
             head: Arc::new(head),
             chain: StageChain::default(),
         }
@@ -441,6 +445,7 @@ impl PipeVal {
             head_depth: self.head_depth,
             head_operators: self.head_operators,
             head_bytes: self.head_bytes,
+            reads_host_source: self.reads_host_source,
             chain: StageChain(Some(Arc::new(StageLink {
                 len: self.chain.len() + 1,
                 operators: self.chain.operators_after(&stage),
@@ -478,6 +483,15 @@ impl PipeVal {
     /// this is `O(1)` however the inputs are shared.
     pub fn expanded_operators(&self) -> usize {
         self.head_operators.saturating_add(self.chain.operators())
+    }
+
+    /// Whether this pipe or any input reads a host [`PipeHead::Source`]. Each
+    /// use of such a pipe must call the source's factory again, since a host
+    /// source may yield its elements only once, so a host lowers it per use
+    /// rather than sharing one lowered copy. Fixed when the pipe is built, so
+    /// this is `O(1)`.
+    pub fn reads_host_source(&self) -> bool {
+        self.reads_host_source
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {

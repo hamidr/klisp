@@ -449,13 +449,83 @@ fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_heap
 }
 
 #[cfg(feature = "pipe")]
+fn heads_and_stages_holding_values() -> Vec<klisp::PipeVal> {
+    use klisp::{PipeHead, PipeStage, PipeVal};
+    use std::sync::Arc;
+    let PipeStage::Map(step) = script_stage(MAP_STAGE) else {
+        panic!("expected a map stage");
+    };
+    let iterate = PipeVal::new(PipeHead::Iterate {
+        init: Value::text("seed"),
+        step: step.clone(),
+    });
+    let unfold = PipeVal::new(PipeHead::Unfold {
+        seed: Value::list(vec![Value::Int(1), Value::text("ab")]),
+        step: step.clone(),
+    });
+    let source = PipeVal::new(PipeHead::Source {
+        name: Arc::from("ticks"),
+        args: vec![Value::text("abc"), Value::Int(2)],
+    })
+    .append(PipeStage::Scan {
+        init: Value::text("acc"),
+        step,
+    })
+    .append(PipeStage::ChunksTimeout {
+        size: 2,
+        timeout_ms: 5,
+    });
+    let once = PipeVal::new(PipeHead::Once(Value::text("hello")));
+    let shared = Arc::new(source.clone());
+    let merged = PipeVal::new(PipeHead::Merge(vec![
+        Arc::new(iterate.clone()),
+        Arc::clone(&shared),
+        shared,
+    ]));
+    let zipped = PipeVal::new(PipeHead::Zip(
+        Arc::new(unfold.clone()),
+        Arc::new(once.clone()),
+    ));
+    vec![iterate, unfold, source, once, merged, zipped]
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_heads_and_stages_holding_values_when_heap_bytes_is_read_then_the_values_count() {
+    for pipe in heads_and_stages_holding_values() {
+        let expected = reference_heap_bytes(&pipe);
+        let pipe = Value::Pipe(klisp::Pipe(std::sync::Arc::new(pipe)));
+        assert_eq!(pipe.heap_bytes(), expected, "heap bytes of {pipe:?}");
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_pipes_with_and_without_a_host_source_when_asked_then_only_those_reading_one_say_so() {
+    let readers = heads_and_stages_holding_values()
+        .iter()
+        .map(klisp::PipeVal::reads_host_source)
+        .collect::<Vec<_>>();
+    assert_eq!(readers, [false, false, true, false, true, false]);
+    assert!(
+        every_head_kind_and_nested_merge_and_zip_with_shared_prefixes()
+            .iter()
+            .all(|pipe| !pipe.reads_host_source())
+    );
+}
+
+#[cfg(feature = "pipe")]
 fn reference_heap_bytes(pipe: &klisp::PipeVal) -> usize {
-    use klisp::PipeHead;
+    use klisp::{PipeHead, PipeStage};
     let word = std::mem::size_of::<Value>();
+    let values = |items: &[Value]| items.iter().map(|v| word + v.heap_bytes()).sum::<usize>();
     let head = match pipe.head() {
-        PipeHead::FromList(list) => word + std::mem::size_of_val(list.as_slice()),
+        PipeHead::FromList(list) => word + values(list.as_slice()),
         PipeHead::Empty => word,
-        PipeHead::Once(_) => word,
+        PipeHead::Once(v) => word + v.heap_bytes(),
+        PipeHead::Iterate { init, .. } => word * 2 + init.heap_bytes(),
+        PipeHead::Unfold { seed, .. } => word * 2 + seed.heap_bytes(),
+        PipeHead::Source { name, args } => word + name.len() + values(args),
         PipeHead::Merge(inputs) => {
             word + inputs
                 .iter()
@@ -463,7 +533,14 @@ fn reference_heap_bytes(pipe: &klisp::PipeVal) -> usize {
                 .sum::<usize>()
         }
         PipeHead::Zip(a, b) => word * 2 + reference_heap_bytes(a) + reference_heap_bytes(b),
-        other => panic!("no reference for {other:?}"),
     };
-    head + pipe.stage_count() * word * 2
+    let stages: usize = pipe
+        .stages()
+        .map(|stage| match stage {
+            PipeStage::Scan { init, .. } => word * 3 + init.heap_bytes(),
+            PipeStage::ChunksTimeout { .. } => word * 3,
+            _ => word * 2,
+        })
+        .sum();
+    head + stages
 }

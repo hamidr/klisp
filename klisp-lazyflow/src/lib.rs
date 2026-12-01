@@ -600,6 +600,9 @@ impl<'a> Lowering<'a> {
     }
 
     fn input(&mut self, input: &Arc<PipeVal>) -> Result<Pipe<Value>, PipeError> {
+        if input.reads_host_source() {
+            return self.pipe(input);
+        }
         let key = Arc::as_ptr(input);
         if let Some(lowered) = self.lowered_inputs.get(&key) {
             return Ok(lowered.clone());
