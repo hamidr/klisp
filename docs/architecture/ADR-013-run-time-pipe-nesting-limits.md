@@ -24,7 +24,9 @@ And an `eval_map` closure or a `for_each` action is an io function that may
 itself run a pipe terminal (`(! (pipe/collect ...))`): `eval_io_func` sends
 the `StepResult::Pipe` to `run_terminal_with_state`, which compiles that
 pipe from base 0. Review S77 nested the second form 180 levels deep, each
-level a depth-2 pipe, and overflowed a 2 MiB debug thread. Pulls recurse, so while an inner pipe is being pulled, the stack
+level a depth-2 pipe, and overflowed a 2 MiB debug thread.
+
+Pulls recurse, so while an inner pipe is being pulled, the stack
 holds the outer chain's operators from the `flat_map` on, plus the inner
 pipe's operators, plus those of any `flat_map` inside it. The run-time stack
 depth is therefore about the sum of `depth()` along the active `flat_map`
