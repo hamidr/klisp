@@ -21,7 +21,7 @@ const SEARCH_START: usize = 16;
 const SEARCH_CEILING: usize = 1 << 16;
 const SOURCE_NAME: &str = "ticks";
 const FLAT_MAP_INNER_DEPTH: usize = 1;
-const NESTING_CAP_ERROR: &str = "flat_map nesting exceeds MAX_PIPE_DEPTH";
+const NESTING_CAP_ERROR: &str = "pipe nesting exceeds MAX_PIPE_DEPTH";
 
 const FUNC_STAGES_SRC: &str = r#"(fn ^(io _) []
   (let [p (pipe/once 1)

@@ -19,7 +19,7 @@ use klisp::{
 use klisp_lazyflow::{DriveError, PipeLimits, PipeRegistry, drive_fn};
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
-const NESTING_CAP_ERROR: &str = "flat_map nesting exceeds MAX_PIPE_DEPTH";
+const NESTING_CAP_ERROR: &str = "pipe nesting exceeds MAX_PIPE_DEPTH";
 const CHILD_TEST: &str = "child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread";
 
 const NESTING_SRC: &str = r#"

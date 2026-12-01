@@ -45,11 +45,10 @@ as the owner of this gap.
 1. **One budget across run-time nesting.** Lowering carries a base depth.
    When `flat_map` compiles an inner pipe, the inner pipe must satisfy
    `base + inner.depth() <= MAX_PIPE_DEPTH`. There is no separate run-time
-   cap: G3's probes already include run-time pull recursion (the linear
-   `flat_map` figure, 917, is above the 707 the cap comes from), and each
-   nesting level is charged at least 2 (a head and a `flat_map`), so the
-   shared cap keeps at least its 4x margin. G3 below measures the nested
-   shape to confirm it.
+   cap: each `flat_map` nesting level is charged at least 2 (a head and a
+   `flat_map`), so for `flat_map` nesting the shared cap keeps its 4x
+   margin, which G3 measures. Terminals nested in io closures (Decision 3)
+   do not keep it: see Consequences.
 2. **An inner pipe is charged the whole outer depth.** The base passed to
    an inner pipe is the enclosing base plus the `depth()` of the whole pipe
    being compiled at that level (the root handed to `compile_nested`), even
@@ -61,13 +60,17 @@ as the owner of this gap.
 3. **Terminals run inside io closures are charged too.** When an
    `eval_map` closure or a `for_each` action runs a pipe terminal, that
    terminal's pipe is compiled with the base of the stage that called the
-   closure (the same `base + root depth` a `flat_map` there would get),
-   carried through the stream's shared state instead of restarting at 0,
-   and refused the same way past `MAX_PIPE_DEPTH`.
+   closure instead of restarting at 0, and refused the same way past
+   `MAX_PIPE_DEPTH`. An `eval_map` stage passes its `base + root depth`, as
+   a `flat_map` there would; a `for_each` action passes `base` plus its own
+   pipe's depth, without a charge for the terminal itself. The base is a
+   value captured per stage and passed to the closure call, not a field on
+   the stream's shared state, which concurrent `merge` inputs share. A root
+   terminal is not re-checked: its pipe was bounded when built or decoded.
 4. **Past the cap, the stream fails.** The inner compile returns a
-   `PipeError` ("flat_map nesting exceeds MAX_PIPE_DEPTH"). The terminal
-   returns it as its error result, recorded with `push_error`
-   (klisp-lazyflow/src/lib.rs:397), like other pipe errors. The stream
+   `PipeError` ("pipe nesting exceeds MAX_PIPE_DEPTH"). The terminal
+   returns it as its error result, recorded with `push_error` like other
+   pipe errors. The stream
    stops and the host never aborts.
 5. **No public signature change.** `compile_pipe` and
    `compile_pipe_with_state` keep their signatures and start the bridge's
@@ -75,7 +78,8 @@ as the owner of this gap.
    field of `Lowering`, so every internal recursion within one compile
    carries it: the `merge` and `zip` inputs as well as the `flat_map`
    lowering, which builds the inner pipe's `Lowering` with the raised base.
-   Only the `flat_map` lowering raises it. The `Lowering` memo and prefix
+   The `flat_map` lowering and terminals run inside io closures (Decision
+   3) raise it. The `Lowering` memo and prefix
    plans stay keyed by pointer, since the base is constant within one
    compile.
 
@@ -96,8 +100,20 @@ as the owner of this gap.
 ## Consequences
 
 - ADR-011's promise extends to run time: no pipe a klisp program builds,
-  decodes or creates in a `flat_map` can overflow the host's stack, for
-  hosts whose stack is at least the measured 2 MiB.
+  decodes, creates in a `flat_map` or runs inside an io closure can
+  overflow the host's stack, for hosts whose stack is at least the
+  measured 2 MiB.
+- The margin is thin for terminals nested in io closures, by the
+  maintainer's choice. Each such level costs about 11 KiB of stack in a
+  debug build against about 2.3 KiB per operator. At the cap, nested
+  `eval_map` terminals (88 levels) need about 1,083 KiB, and nested
+  `for_each` terminals (176 levels, charged one operator each) need about
+  2,045 KiB, about 3 KiB under 2 MiB (review S81, aarch64-darwin debug,
+  16 KiB pages). A host calling in from a deeper stack, or a toolchain or
+  code change, can make at-cap `for_each` nesting abort a debug host.
+  Release builds need about 310 KiB. Counting the `for_each` terminal
+  itself, or a surcharge per io-closure level, would restore headroom;
+  both were offered and declined.
 - A program that nests `flat_map` deeper than the cap now gets a stream
   error instead of an abort. Because the charge is conservative, the error
   can come up to one outer depth early.
@@ -116,10 +132,11 @@ as the owner of this gap.
   given_flat_map_nesting_that_sums_to_the_cap` runs a pipe whose depth
   summed over its `flat_map` levels equals `MAX_PIPE_DEPTH` to completion.
 - **G3 Margin measured.** The cap now refuses run-time nesting before it
-  can overflow, so the margin is measured by stack size instead: the
-  deepest run-time nesting the cap allows (`flat_map` and io-closure
-  terminals at `MAX_PIPE_DEPTH`) runs on a thread of at most 512 KiB in a
-  debug build, a 4x margin under 2 MiB. The ADR-011 measurement (`cargo
+  can overflow, so the margin is measured by stack size instead, in the
+  always-run suite: every ADR-011 G3 probe at `MAX_PIPE_DEPTH` and the
+  deepest `flat_map` nesting the cap allows run on a 512 KiB thread in a
+  debug build, a 4x margin under 2 MiB; the deepest io-closure terminal
+  nesting the cap allows (`eval_map` and `for_each`) runs on 2 MiB. The ADR-011 measurement (`cargo
   test --manifest-path klisp-lazyflow/Cargo.toml --test pipe_depth_cap --
   --ignored measure`) still passes, treating a cap refusal as the end of a
   probe's search.
@@ -135,11 +152,11 @@ as the owner of this gap.
 ## Tasks
 
 - [x] T1 Add a base-depth field to the bridge's `Lowering`, started at 0 by `compile_pipe` and `compile_pipe_with_state`; `flat_map` lowering compiles each inner pipe with `base + root depth` and fails the stream with a `PipeError` naming the nesting cap past `MAX_PIPE_DEPTH`; G1's test written first (it aborts before the change) and G2's test (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`)
-- [ ] T2 Measure the margin by stack size in the always-run suite (every ADR-011 G3 probe at `MAX_PIPE_DEPTH`, and the deepest run-time nesting the cap allows, run on a 512 KiB thread) and record the figures with build provenance (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1, T4)
+- [ ] T2 Measure the margin by stack size in the always-run suite (every ADR-011 G3 probe at `MAX_PIPE_DEPTH` and the deepest `flat_map` nesting the cap allows run on a 512 KiB thread; at-cap io-closure terminal nesting runs on 2 MiB) and record the figures with build provenance (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1, T4)
 - [ ] T3 Update ADR-011's Consequences line on run-time nesting to say ADR-013 closes it, and the README pipe paragraph to say the cap also covers run-time `flat_map` nesting (`docs/architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md`, `README.md`) (after: T1)
-- [ ] T4 Charge pipe terminals run inside `eval_map` closures and `for_each` actions with the calling stage's base, carried through the stream's shared state, refusing past `MAX_PIPE_DEPTH`; G5's test written first (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T1)
+- [x] T4 Charge pipe terminals run inside `eval_map` closures and `for_each` actions with the calling stage's base, passed as a captured value, refusing past `MAX_PIPE_DEPTH`; G5's test written first (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T1)
 - [x] G1 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_a_closure_that_nests_flat_map_1000_deep` and verify a body error naming the cap on a 2 MiB thread, no abort (after: T1)
 - [x] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_flat_map_nesting_that_sums_to_the_cap` and verify the at-cap pipe runs to completion (after: T1)
-- [ ] G3 Run the stack-size margin test and the ADR-011 measurement and verify the deepest allowed run-time nesting runs on at most 512 KiB and the measurement passes (after: T2)
+- [ ] G3 Run the stack-size margin test and the ADR-011 measurement and verify the probes and deepest allowed `flat_map` nesting run on 512 KiB, at-cap io-closure nesting runs on 2 MiB, and the measurement passes (after: T2)
 - [ ] G5 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_io_closures_that_nest_pipe_terminals_1000_deep` and verify the terminal's error result names the cap, no abort (after: T4)
 - [ ] G4 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T1, T2, T3, T4, G1, G2, G3, G5)

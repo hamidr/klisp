@@ -335,6 +335,7 @@ fn eval_io_func<'a>(
     registry: Arc<PipeRegistry>,
     limits: PipeLimits,
     state: Arc<StreamBudgetState>,
+    base: usize,
 ) -> Pin<Box<dyn Future<Output = Result<Value, PipeError>> + Send + 'a>> {
     Box::pin(async move {
         let mut sub_journal = Journal::new();
@@ -384,15 +385,21 @@ fn eval_io_func<'a>(
                 }
                 Ok(StepResult::Pipe { terminal, .. }) => {
                     let jcmd = terminal.to_journal_command();
-                    match run_terminal_with_state(
-                        Arc::clone(&compiled),
-                        &terminal,
-                        Arc::clone(&registry),
-                        &limits,
-                        Arc::clone(&state),
-                    )
-                    .await
-                    {
+                    let outcome = match charge_nesting(base, terminal_pipe(&terminal)) {
+                        Ok(()) => {
+                            run_terminal_with_state(
+                                Arc::clone(&compiled),
+                                &terminal,
+                                Arc::clone(&registry),
+                                &limits,
+                                Arc::clone(&state),
+                                base,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    match outcome {
                         Ok(res) => sub_journal.push(jcmd.name, jcmd.args, res),
                         Err(err) => sub_journal.push_error(jcmd.name, jcmd.args, err.to_string()),
                     }
@@ -567,11 +574,11 @@ fn compile_nested(
     Lowering::new(compiled, registry, limits, state, inner_base).pipe(pipe_val)
 }
 
-fn charge_flat_map_nesting(base: usize, inner: &PipeVal) -> Result<(), PipeError> {
+fn charge_nesting(base: usize, inner: &PipeVal) -> Result<(), PipeError> {
     let depth = base.saturating_add(inner.depth());
     if depth > MAX_PIPE_DEPTH {
         return Err(PipeError::from(format!(
-            "flat_map nesting exceeds MAX_PIPE_DEPTH ({MAX_PIPE_DEPTH}): an inner pipe of depth {} \
+            "pipe nesting exceeds MAX_PIPE_DEPTH ({MAX_PIPE_DEPTH}): an inner pipe of depth {} \
              would run under {base} enclosing operators",
             inner.depth()
         )));
@@ -1086,7 +1093,7 @@ fn lower_stage(
                         "pipe/flat_map closure must return (pipe T)",
                     ));
                 };
-                charge_flat_map_nesting(inner_base, &inner_pipe.0)?;
+                charge_nesting(inner_base, &inner_pipe.0)?;
                 compile_nested(
                     Arc::clone(&compiled),
                     &inner_pipe.0,
@@ -1151,6 +1158,7 @@ fn lower_stage(
                     Arc::clone(&registry),
                     lim.clone(),
                     Arc::clone(&st),
+                    inner_base,
                 )
             })
         }
@@ -1175,7 +1183,17 @@ pub async fn run_terminal(
     limits: &PipeLimits,
 ) -> Result<Value, PipeError> {
     let state = Arc::new(StreamBudgetState::new());
-    run_terminal_with_state(compiled, terminal, registry, limits, state).await
+    run_terminal_with_state(compiled, terminal, registry, limits, state, 0).await
+}
+
+fn terminal_pipe(terminal: &PipeTerminal) -> &PipeVal {
+    match terminal {
+        PipeTerminal::Collect(pipe)
+        | PipeTerminal::First(pipe)
+        | PipeTerminal::Count(pipe)
+        | PipeTerminal::Fold { pipe, .. }
+        | PipeTerminal::ForEach { pipe, .. } => pipe,
+    }
 }
 
 async fn run_terminal_with_state(
@@ -1184,16 +1202,17 @@ async fn run_terminal_with_state(
     registry: Arc<PipeRegistry>,
     limits: &PipeLimits,
     state: Arc<StreamBudgetState>,
+    base: usize,
 ) -> Result<Value, PipeError> {
     state.check_cancel(limits)?;
     match terminal {
         PipeTerminal::Collect(pipe_val) => {
-            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
+            let pipe = compile_nested(compiled, pipe_val, registry, limits, state, base)?;
             let items = pipe.collect().await?;
             Ok(Value::list(items))
         }
         PipeTerminal::First(pipe_val) => {
-            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
+            let pipe = compile_nested(compiled, pipe_val, registry, limits, state, base)?;
             let first = pipe.first().await?;
             Ok(match first {
                 Some(v) => Value::some(v),
@@ -1201,17 +1220,18 @@ async fn run_terminal_with_state(
             })
         }
         PipeTerminal::Count(pipe_val) => {
-            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
+            let pipe = compile_nested(compiled, pipe_val, registry, limits, state, base)?;
             let n = pipe.count().await?;
             Ok(Value::Int(n as i64))
         }
         PipeTerminal::Fold { pipe, init, step } => {
-            let up = compile_pipe_with_state(
+            let up = compile_nested(
                 Arc::clone(&compiled),
                 pipe,
                 registry,
                 limits,
                 Arc::clone(&state),
+                base,
             )?;
             let init = init.clone();
             let step = step.clone();
@@ -1233,13 +1253,15 @@ async fn run_terminal_with_state(
             .await?
         }
         PipeTerminal::ForEach { pipe, action } => {
-            let up = compile_pipe_with_state(
+            let up = compile_nested(
                 Arc::clone(&compiled),
                 pipe,
                 Arc::clone(&registry),
                 limits,
                 Arc::clone(&state),
+                base,
             )?;
+            let action_base = base.saturating_add(pipe.depth());
             let action = action.clone();
             let lim = limits.clone();
             let st = Arc::clone(&state);
@@ -1253,7 +1275,8 @@ async fn run_terminal_with_state(
                 let st = Arc::clone(&st);
                 let count_clone = Arc::clone(&count_clone);
                 async move {
-                    eval_io_func(compiled, action, vec![elem], registry, lim, st).await?;
+                    eval_io_func(compiled, action, vec![elem], registry, lim, st, action_base)
+                        .await?;
                     count_clone.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 }
@@ -1866,6 +1889,7 @@ mod tests {
             Arc::new(PipeRegistry::new()),
             limits,
             state,
+            0,
         )
         .await
     }
