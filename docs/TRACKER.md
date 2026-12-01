@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 002
 
-**Next ADR number:** 012
+**Next ADR number:** 013
 
 ## PRDs
 
@@ -29,3 +29,4 @@ document, then regenerate.
 | [ADR-009](architecture/ADR-009-native-pipe-type-with-lazyflow.md) | Native lazy stream blueprints (pipe T) and external klisp-lazyflow driver | implemented | 7/7 | ADR-001, ADR-004, ADR-005, ADR-006, ADR-007, ADR-008 | Add a pure (pipe T) stream blueprint type and PipeVal AST in klisp, executed externally by a klisp-lazyflow bridge crate |  |
 | [ADR-010](architecture/ADR-010-host-parser-composition-and-artifact-fallback.md) | Host parser composition, pre-expansion form inspection, and version-agnostic artifact fallback | implemented | 2/2 | ADR-002, ADR-004, ADR-006 | Add scan_balanced_form, inspect_form, Dialect::forbid_user_macros, Diagnostic offset framing, and artifact_expanded_text |  |
 | [ADR-011](architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md) | Flat pipe chains and stage fusion | implementing | 10/13 | ADR-009 | A linear pipe is one node with a stage list, walked by loops, encoded flat, fused per stateless run in lazyflow |  |
+| [ADR-012](architecture/ADR-012-shared-pipe-stage-arguments.md) | Shared pipe stage arguments for the stage codecs | proposed | -- | ADR-009, ADR-011 | PipeStage owns its argument list and its decoding, so journal and artifact codecs match three argument kinds |  |

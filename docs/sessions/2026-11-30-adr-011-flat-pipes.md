@@ -28,7 +28,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12)
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
-- [ ] S15 waiting p2 adr-request optional S14 StageArg abstraction for stage encode/decode
+- [x] S15 done p2 adr-request optional S14 StageArg abstraction for stage encode/decode
+  result: brainstormed; written as ADR-012 (proposed): PipeStage::args() and PipeStage::decode with a typed reader, journal enumerate drops nil, all-variant round-trip test; next /adr-sound 012
   brief: stage args are matched in parallel in encode_journal_stage_args (src/io.rs:~1422), write_pipe_stage_args (src/artifact.rs:~748), decode_pipe_stage (src/artifact.rs:~2198); head tags are string literals in both encoders and the decoder. Proposal: enum StageArg<'a> {Func, Value, Int} in src/value.rs with PipeStage::args() and PipeStage::from_tag_args(tag, args), same for PipeHead; each codec maps StageArg to its format. Current shape forces lockstep edits for any new stage or the T3 chain form.
 - [x] S16 done p1 review required S3 /adr-review of S3 branch worktree-agent-a9023425ff708285c
   result: PASS, corrected to FAIL after merge: decode of snapshot/artifact skips MAX_PIPE_DEPTH (only builtins.rs:8 checks; flat form lifts the nesting cap that bounded it), so a stored long pipe reaches the host via io.rs:839 (spawned blocker S18); low: linear 300-stage G4 case is a codec round trip, not a VM resume (spawned S17); info: G5 covers only take stages; StageArg proposal repeated (S15)
