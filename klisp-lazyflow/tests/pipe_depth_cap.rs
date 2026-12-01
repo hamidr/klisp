@@ -296,6 +296,11 @@ fn probe_in_child(probe: &Probe, depth: usize, stack_bytes: usize) -> Outcome {
 
 fn outcome(probe: &Probe, depth: usize, run: &ChildRun) -> Outcome {
     if run.status.success() {
+        assert!(
+            run.passed(),
+            "the child for {probe} at depth {depth} exited cleanly but matched no test named {PROBE_TEST}:\n{}",
+            run.stdout
+        );
         return Outcome::Runs;
     }
     if run.stderr.contains(NESTING_CAP_ERROR) {
@@ -342,6 +347,15 @@ fn probe_lowers_and_runs_the_pipe_named_in_the_environment() {
     let spec = std::env::var(PROBE_ENV).expect("probe spec in the environment");
     let (probe, depth, stack_bytes) = decode(&spec);
     lower_and_run_on_a_thread(probe, depth, stack_bytes);
+}
+
+#[test]
+#[should_panic(expected = "matched no test")]
+fn given_a_probe_child_that_matches_no_test_when_its_run_is_classified_then_it_fails_instead_of_counting_as_running()
+ {
+    let probe = every_probe().remove(0);
+    let run = run_ignored_test("no_probe_test_has_this_name", &[]);
+    outcome(&probe, MAX_PIPE_DEPTH, &run);
 }
 
 #[test]
