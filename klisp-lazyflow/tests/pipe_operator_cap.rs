@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use klisp::{
-    ChainLimits, CompiledFn, DEFAULT_FUEL, Journal, PipeHead, PipeStage, PipeTerminal, PipeVal,
-    StepResult, Value, declare,
+    ChainLimits, CompiledFn, DEFAULT_FUEL, Journal, MAX_PIPE_OPERATORS, PipeHead, PipeStage,
+    PipeTerminal, PipeVal, StepResult, Value, declare,
 };
 use klisp_lazyflow::{PipeLimits, PipeRegistry, compile_pipe, run_terminal};
 
@@ -91,7 +91,10 @@ fn given_a_merge_and_a_zip_of_one_shared_input_when_collected_then_each_use_runs
     let pairs = (1..=3)
         .map(|n| Value::tuple(vec![Value::Int(n), Value::Int(n)]))
         .collect();
-    assert_eq!(collect(zipped).expect("the zip collects"), Value::list(pairs));
+    assert_eq!(
+        collect(zipped).expect("the zip collects"),
+        Value::list(pairs)
+    );
 }
 
 #[test]
@@ -104,4 +107,108 @@ fn given_a_merge_of_1000_uses_of_one_10000_stage_map_pipe_when_lowered_then_it_t
         took < BUDGET,
         "lowering 1,000 uses of a 10,000-stage pipe took {took:?}"
     );
+}
+
+const MEASURED_OPERATORS: usize = 1 << 15;
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    SelfMerge,
+    SelfZip,
+    MergeOfOnce,
+    MergeOfTake,
+    MergeOfMap,
+    MergeOfZips,
+}
+
+const SHAPES: [Shape; 6] = [
+    Shape::SelfMerge,
+    Shape::SelfZip,
+    Shape::MergeOfOnce,
+    Shape::MergeOfTake,
+    Shape::MergeOfMap,
+    Shape::MergeOfZips,
+];
+
+fn self_nested(operators: usize, wrap: fn(Arc<PipeVal>) -> PipeHead) -> PipeVal {
+    let mut pipe = once_pipe();
+    loop {
+        let next = PipeVal::new(wrap(Arc::new(pipe.clone())));
+        if next.expanded_operators() > operators {
+            return pipe;
+        }
+        pipe = next;
+    }
+}
+
+fn fan_out(operators: usize, input: PipeVal) -> PipeVal {
+    let uses = (operators - 1) / input.expanded_operators();
+    merge_of_uses(uses, input)
+}
+
+impl Shape {
+    fn build(self, operators: usize, map: &PipeStage) -> PipeVal {
+        match self {
+            Shape::SelfMerge => {
+                self_nested(operators, |p| PipeHead::Merge(vec![Arc::clone(&p), p]))
+            }
+            Shape::SelfZip => self_nested(operators, |p| PipeHead::Zip(Arc::clone(&p), p)),
+            Shape::MergeOfOnce => fan_out(operators, once_pipe()),
+            Shape::MergeOfTake => fan_out(operators, once_pipe().append(PipeStage::Take(9))),
+            Shape::MergeOfMap => fan_out(operators, once_pipe().append(map.clone())),
+            Shape::MergeOfZips => fan_out(
+                operators,
+                PipeVal::new(PipeHead::Zip(Arc::new(once_pipe()), Arc::new(once_pipe()))),
+            ),
+        }
+    }
+}
+
+fn run_start_time(compiled: &Arc<CompiledFn>, pipe: PipeVal) -> Duration {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    let terminal = PipeTerminal::First(Arc::new(pipe));
+    let start = Instant::now();
+    let first = runtime.block_on(run_terminal(
+        Arc::clone(compiled),
+        &terminal,
+        Arc::new(PipeRegistry::new()),
+        &PipeLimits::default(),
+    ));
+    let took = start.elapsed();
+    first.expect("the pipe yields a first element");
+    took
+}
+
+#[test]
+#[ignore = "timing measurement for ADR-011 G9"]
+fn measure_run_start_time_per_expanded_operator() {
+    let (compiled, map) = map_template();
+    let fan_out = merge_of_uses(1_000, appended(&map, 10_000));
+    println!(
+        "1,000 uses of a 10,000-stage map pipe lower in {:?}",
+        lowering_time(&compiled, &fan_out)
+    );
+    let mut worst = Duration::ZERO;
+    for shape in SHAPES {
+        let pipe = shape.build(MEASURED_OPERATORS, &map);
+        let operators = pipe.expanded_operators();
+        let per_operator = run_start_time(&compiled, pipe) / operators as u32;
+        println!("{shape:?}: {operators} operators, {per_operator:?} per operator");
+        worst = worst.max(per_operator);
+    }
+    println!(
+        "worst {worst:?} per operator: {} operators start in {BUDGET:?}",
+        BUDGET.as_nanos() / worst.as_nanos()
+    );
+    for shape in SHAPES {
+        let pipe = shape.build(MAX_PIPE_OPERATORS, &map);
+        let operators = pipe.expanded_operators();
+        assert!(operators <= MAX_PIPE_OPERATORS);
+        let took = run_start_time(&compiled, pipe);
+        println!("{shape:?} at the cap: {operators} operators start in {took:?}");
+        assert!(took < BUDGET, "{shape:?} at the cap starts in {took:?}");
+    }
 }

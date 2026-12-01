@@ -90,7 +90,10 @@ snapshot today.
    construction and in O(1) like its depth, the operator count lowering
    builds (its own operators plus every input's count, saturating) and its
    heap bytes counted the same way. Builtins and the decoder refuse a pipe
-   whose count passes `MAX_PIPE_OPERATORS`, set from G9's measurement.
+   whose count passes `MAX_PIPE_OPERATORS`, set from G9's measurement:
+   a self-merge, the slowest probed shape, reaches its first element in
+   1.9 to 2.7 us per operator in a debug build, so 36,764 or more operators
+   start in 100 ms, and `MAX_PIPE_OPERATORS` is 16,384, under half of that.
    `pipe_heap_bytes` and `PipeVal` equality read the cached values instead
    of walking the inputs.
 
@@ -157,6 +160,17 @@ snapshot today.
   lazyflow 0.14.3.
   `MAX_PIPE_DEPTH` is 176, a quarter of 707; the 256 that f6fb557 chose
   was over a third.
+- G9 measured, in a debug build after memoized lowering, the time from
+  `run_terminal` to the first element per expanded operator at about
+  32,768 operators: 1.9 to 2.7 us for a self-merge over three runs, 0.7 us
+  for a self-zip, 0.8 to 0.9 us for a merge of `once` heads, and 0.3 to
+  0.45 us for merges of `take`, `map` or `zip` inputs. At the cap of
+  16,384, a self-merge starts in about 31 ms and every other shape in at
+  most 14 ms. Memoizing lowering took a merge of 1,000 uses of one
+  10,000-stage `map` pipe from 368 ms to 1 ms. Measured on aarch64-darwin
+  against lazyflow 0.14.3 by the ignored test
+  `measure_run_start_time_per_expanded_operator` in
+  `klisp-lazyflow/tests/pipe_operator_cap.rs`.
 
 ## Measurement plan
 
@@ -219,7 +233,7 @@ snapshot today.
 - [x] G4 Run `cargo test --features pipe given_a_300_stage_pipe_when_snapshotted` and verify resume from the journal and the `IoCache` snapshot (after: T3)
 - [x] G5 Run the nested-decode test and verify ADR-009's nested encoding of a 10-stage pipe decodes into the flat form (after: T3)
 - [x] T8 Encode a pipe as one node table `("pipes" [node ...] root)` with merge/zip inputs as earlier-node indices, written iteratively with structurally equal nodes written once, in journals, snapshots and artifacts; decode it bottom-up with index checks and `check_depth`, keep decoding the tree forms; `ARTIFACT_VERSION` stays 1, because the decoder still reads every earlier pipe form and a bump would refuse v0.1.0 artifacts (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T3, T7)
-- [ ] T9 Cache an expanded operator count and heap bytes on `PipeVal` at construction (saturating), refuse past `MAX_PIPE_OPERATORS` at the builtins and decode, make `pipe_heap_bytes` and `PipeVal` equality O(1) on shared inputs, and measure the cap (`src/value.rs`, `src/builtins.rs`, `src/artifact.rs`, `klisp-lazyflow/tests/`, `README.md`) (after: T8)
+- [x] T9 Cache an expanded operator count and heap bytes on `PipeVal` at construction (saturating), refuse past `MAX_PIPE_OPERATORS` at the builtins and decode, make `pipe_heap_bytes` and `PipeVal` equality O(1) on shared inputs, and measure the cap (`src/value.rs`, `src/builtins.rs`, `src/artifact.rs`, `klisp-lazyflow/tests/`, `README.md`) (after: T8)
 - [ ] G9 Run the operator-cap measurement and refusal tests and verify the cap lowers in under 100 ms and the self-merge is refused at the builtin and at decode (after: T9)
 - [ ] T10 Add `("extend" i [stage ...])` prefix nodes, written where two or more chains continue past a prefix, keyed by structure, decoded with the prefix shared and each node depth-checked; the bridge lowers a shared stage prefix once per compile and extends clones of it (`src/value.rs`, `src/io.rs`, `src/artifact.rs`, `README.md`) (after: T9)
 - [ ] G10 Run the shared-prefix test and verify linear text and a shared decoded prefix (after: T10)
