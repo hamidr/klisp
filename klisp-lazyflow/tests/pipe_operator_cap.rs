@@ -258,6 +258,44 @@ fn given_pipes_that_extend_a_fused_prefix_by_one_more_map_when_their_merge_is_lo
     );
 }
 
+const CHAINED_EXTENSIONS_AT_THE_CAP: usize = 8_191;
+
+fn merge_of_chained_extensions(base: PipeVal, stage: &PipeStage, count: usize) -> PipeVal {
+    let chain = (0..count).scan(base, |pipe, _| {
+        *pipe = pipe.append(stage.clone());
+        Some(Arc::new(pipe.clone()))
+    });
+    PipeVal::new(PipeHead::Merge(chain.collect()))
+}
+
+#[test]
+fn given_a_merge_of_pipes_each_extending_the_previous_one_at_the_operator_cap_when_lowered_then_it_takes_under_100_ms()
+ {
+    let (compiled, map) = map_template();
+    for (head, base, factory_calls) in [
+        ("once", once_pipe(), 0),
+        (
+            "source",
+            source_pipe("oneshot"),
+            CHAINED_EXTENSIONS_AT_THE_CAP,
+        ),
+    ] {
+        let pipe = merge_of_chained_extensions(base, &map, CHAINED_EXTENSIONS_AT_THE_CAP);
+        assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let took = lowering_time(&compiled, &pipe, single_use_source_registry(&calls));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            factory_calls,
+            "each {head}-headed use calls the factory once"
+        );
+        assert!(
+            took < BUDGET,
+            "lowering {CHAINED_EXTENSIONS_AT_THE_CAP} {head}-headed chained extensions took {took:?}"
+        );
+    }
+}
+
 #[test]
 fn given_two_extensions_of_one_single_use_source_prefix_when_collected_then_each_calls_the_factory_and_yields_its_own_run()
  {
@@ -304,9 +342,11 @@ enum Shape {
     MergeOfTimeout,
     MergeOfDelayBy,
     MergeOfSourceHeadedMap,
+    MergeOfChainedMaps,
+    MergeOfSourceHeadedChainedMaps,
 }
 
-const SHAPES: [Shape; 11] = [
+const SHAPES: [Shape; 13] = [
     Shape::SelfMerge,
     Shape::SelfZip,
     Shape::SelfMergeOverTimers,
@@ -318,6 +358,8 @@ const SHAPES: [Shape; 11] = [
     Shape::MergeOfTimeout,
     Shape::MergeOfDelayBy,
     Shape::MergeOfSourceHeadedMap,
+    Shape::MergeOfChainedMaps,
+    Shape::MergeOfSourceHeadedChainedMaps,
 ];
 
 fn self_nested(operators: usize, leaf: PipeVal, wrap: fn(Arc<PipeVal>) -> PipeHead) -> PipeVal {
@@ -374,6 +416,12 @@ impl Shape {
             Shape::MergeOfDelayBy => fan_out(operators, once_then(&[DELAY_BY])),
             Shape::MergeOfSourceHeadedMap => {
                 fan_out(operators, appended(source_pipe("ends"), map, 10_000))
+            }
+            Shape::MergeOfChainedMaps => {
+                merge_of_chained_extensions(once_pipe(), map, (operators - 1) / 2)
+            }
+            Shape::MergeOfSourceHeadedChainedMaps => {
+                merge_of_chained_extensions(source_pipe("ends"), map, (operators - 1) / 2)
             }
         }
     }
@@ -473,6 +521,14 @@ fn measure_run_start_time_per_expanded_operator() {
                 lowering_time(&compiled, &pipe, registry)
             );
         }
+    }
+    for (head, base) in [("once", once_pipe()), ("source", source_pipe("oneshot"))] {
+        let pipe = merge_of_chained_extensions(base, &map, CHAINED_EXTENSIONS_AT_THE_CAP);
+        let registry = single_use_source_registry(&Arc::new(AtomicUsize::new(0)));
+        println!(
+            "{CHAINED_EXTENSIONS_AT_THE_CAP} {head}-headed pipes, each one map past the previous, lower in {:?}",
+            lowering_time(&compiled, &pipe, registry)
+        );
     }
     let host = Host::new(compiled);
     let mut worst = Duration::ZERO;

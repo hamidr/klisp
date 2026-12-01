@@ -96,7 +96,8 @@ snapshot today.
    builds (its own operators plus every input's count, saturating) and its
    heap bytes counted the same way. Builtins and the decoder refuse a pipe
    whose count passes `MAX_PIPE_OPERATORS`, set from G9's measurement:
-   a self-merge, the slowest probed shape, reaches its first element in
+   the slowest probed shapes, a self-merge and a merge of source-headed
+   pipes each one `map` past the previous, reach their first element in
    1.9 to 2.7 us of start-up CPU per operator in a debug build, so 36,764
    or more operators start in 100 ms, and `MAX_PIPE_OPERATORS` is 16,384,
    under half of that.
@@ -183,11 +184,15 @@ snapshot today.
   `zip`, `throttle`, `timeout` or `delay_by` inputs, and 1.5 us for a merge
   of uses of one 10,000-stage `map` pipe over a host source that ends at
   once (each use calls the factory; the source yields nothing, so no
-  closure runs). At the cap of 16,384, over four starts each, a self-merge
-  starts in at most 33 ms, the source-headed merge in at most 25 ms and
-  every other shape in at most 14 ms. Tearing a started pipe down costs
-  about as much again (a self-merge at the cap, 54 ms): `merge` spawns one task per
-  input and aborts them on drop, and a current-thread runtime drops the
+  closure runs), and, for a merge of pipes each one `map` past the previous
+  (T13), 1.9 us over `once` heads and 2.4 to 2.5 us over that host source.
+  At the cap of 16,384, over four starts each and across the runs of
+  T13 and review S66, the source-headed chained merge starts in at most
+  44 ms, a self-merge in at most 43 ms, the `once`-headed chained merge in
+  at most 34 ms, the source-headed merge in at most 37 ms and every other
+  shape in at most 14 ms; single runs vary by up to about 25%. Tearing a
+  started pipe down costs about as much again (a self-merge at the cap,
+  54 ms): `merge` spawns one task per input and aborts them on drop, and a current-thread runtime drops the
   aborted tasks only on its next `block_on`. A host that starts pipes back
   to back without letting the runtime run in between pays that teardown
   inside the next start, so four undrained self-merge starts at the cap
@@ -204,6 +209,10 @@ snapshot today.
   before), 8,191 source-headed uses in 9.1 ms (7.4 ms before). T10's
   extend nodes took the snapshot of those 1,000 extensions from
   720,119,856 bytes to 795,942 (journal 463,935).
+  Holding fused runs as persistent segment lists (T13) took a merge of
+  8,191 pipes, each one `map` past the previous, from 454 ms and an
+  811 MB heap peak to 24 ms and 5.8 MB to lower; source-headed, from
+  436 ms to 20 ms, one factory call per use.
   Measured on aarch64-darwin against lazyflow 0.14.3 by the ignored test
   `measure_run_start_time_per_expanded_operator` in
   `klisp-lazyflow/tests/pipe_operator_cap.rs`.
@@ -245,7 +254,10 @@ snapshot today.
   uses of one 10,000-stage `map` pipe lowers in under 100 ms (memoized). A
   merge of two uses of one single-use host source calls the factory twice
   and yields both runs, and 8,191 uses of one source-headed
-  10,000-stage `map` pipe lower in under 100 ms. `cargo test --features pipe
+  10,000-stage `map` pipe lower in under 100 ms. A merge of 8,191 pipes,
+  each one `map` past the previous, lowers in under 100 ms `once`- and
+  source-headed, one factory call per use, and with a heap peak under
+  16 MiB. `cargo test --features pipe
   given_a_self_merge_nested_past_the_operator_cap` is refused at the
   builtin and at decode, and `heap_bytes` on it returns in O(1).
 - **G10 Shared prefix.** `cargo test --features pipe
@@ -285,7 +297,7 @@ snapshot today.
 - [x] G10 Run the shared-prefix test and verify linear text and a shared decoded prefix (after: T10)
 - [x] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [x] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
-- [ ] T13 Hold fused runs as persistent segment lists so planning a pipe that extends the previous one costs O(1) more, and add chained extensions to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T10)
+- [x] T13 Hold fused runs as persistent segment lists so planning a pipe that extends the previous one costs O(1) more, and add chained extensions to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T10)
 - [ ] T12 Write a pending pipe terminal's pipe once in `IoCache` snapshots and rebuild the pending command's arguments from it on restore, after confirming they are always derivable (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T10)
 - [ ] G11 Run the one-copy snapshot test and verify the pipe appears once and resume and replay are unchanged (after: T12)
 - [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, T13, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
