@@ -28,9 +28,11 @@ depth is therefore about the sum of `depth()` along the active `flat_map`
 path.
 
 A closure that returns a pipe which itself `flat_map`s, recursively, aborts
-the host on a 2 MiB thread at about 800 to 900 levels. ADR-011's G3
-measured the `flat_map` overflow at 917 in a debug build, inside
-`Machine::alloc` during the run. ADR-011's Consequences name a separate ADR
+the host on a 2 MiB thread at about 800 levels (ADR-011 review S28). For a
+linear chain of `flat_map` stages, ADR-011's G3 measured the overflow at
+917 in a debug build, inside `Machine::alloc` during the run;
+`MAX_PIPE_DEPTH` comes from the smallest figure, 707, for nested `zip` and
+`merge` while the bridge lowers them. ADR-011's Consequences name a separate ADR
 as the owner of this gap.
 
 ## Decision
@@ -38,20 +40,30 @@ as the owner of this gap.
 1. **One budget across run-time nesting.** Lowering carries a base depth.
    When `flat_map` compiles an inner pipe, the inner pipe must satisfy
    `base + inner.depth() <= MAX_PIPE_DEPTH`. There is no separate run-time
-   cap: the 917 figure behind `MAX_PIPE_DEPTH` already includes run-time
-   recursion, so the shared cap keeps its 4x margin.
+   cap: G3's probes already include run-time pull recursion (the linear
+   `flat_map` figure, 917, is above the 707 the cap comes from), and each
+   nesting level is charged at least 2 (a head and a `flat_map`), so the
+   shared cap keeps at least its 4x margin. G3 below measures the nested
+   shape to confirm it.
 2. **An inner pipe is charged the whole outer depth.** The base passed to
-   an inner pipe is the enclosing base plus the outer pipe's `depth()`.
-   This is O(1). It over-counts by at most the operators upstream of the
-   `flat_map`, which errs toward refusing. A `merge` or `zip` inside an
-   inner pipe is already counted by that pipe's `depth()`.
+   an inner pipe is the enclosing base plus the `depth()` of the whole pipe
+   being compiled at that level (the root handed to `compile_nested`), even
+   when the `flat_map` sits inside one of its `merge` or `zip` inputs: the
+   operators above that input are on the stack too. This is O(1). It
+   over-counts by at most the operators upstream of the `flat_map`, which
+   errs toward refusing. A `merge` or `zip` inside an inner pipe is already
+   counted by that pipe's `depth()`.
 3. **Past the cap, the stream fails.** The inner compile returns a
-   `PipeError` ("flat_map nesting exceeds MAX_PIPE_DEPTH"), which the
-   terminal surfaces as a body error, like other pipe errors. The stream
+   `PipeError` ("flat_map nesting exceeds MAX_PIPE_DEPTH"). The terminal
+   returns it as its error result, recorded with `push_error`
+   (klisp-lazyflow/src/lib.rs:397), like other pipe errors. The stream
    stops and the host never aborts.
-4. **No public signature change.** `compile_pipe_with_state` keeps its
-   signature and calls a private `compile_nested` with base 0. Only the
-   `flat_map` lowering passes a nonzero base.
+4. **No public signature change.** `compile_pipe` and
+   `compile_pipe_with_state` keep their signatures and call a private
+   `compile_nested` with base 0. Every internal recursion goes through
+   `compile_nested` and carries the base: the `merge` and `zip` inputs
+   (klisp-lazyflow/src/lib.rs:756-774) as well as the `flat_map` lowering.
+   Only the `flat_map` lowering raises it.
 
 ### Rejected alternatives
 
