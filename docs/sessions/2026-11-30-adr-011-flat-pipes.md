@@ -48,7 +48,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS; low: G4 filter matches a 255-stage linear test, so G4 needs S17 first (already after: S17); info: fold/collect/first/for_each terminal decode arms untested individually
 - [x] S23 done p0 review required S21 Review lazyflow branch s21-try-filter-map
   result: PASS; consistent with try_map (chunk-local discard of Ok outputs before an Err, inherited); spawned optional S24, S25
-- [ ] S24 deferred p3 work optional S23 lazyflow README operator table: add try_map / try_filter_map row and a test pinning chunk-local discard on Err
+- [ ] S24 running p3 work optional S23 lazyflow README operator table: add try_map / try_filter_map row and a test pinning chunk-local discard on Err
 - [ ] S25 deferred p3 work optional S23 lazyflow: lower and_then through PullTryFilterMap and delete PullAndThen
 - [x] S26 done p1 work required user Pin the bridge to lazyflow 0.14.2: lazyflow = { version = "0.14.2", path = "../../lazyflow" } in klisp-lazyflow/Cargo.toml, update Cargo.lock (after: S5)
   result: done in main (one-line config change, no worker); bridge tests 9 passed, clippy -D warnings clean
