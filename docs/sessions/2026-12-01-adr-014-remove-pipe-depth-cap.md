@@ -6,6 +6,7 @@ Plan: ADR-014 (Remove MAX_PIPE_DEPTH via trampoline lazyflow and iterative bridg
   result: attempt 1: worker commit 0f33479 on adr-014-t1 (/Users/hamid/Src/klisp/tmp/wt-adr-014-t1); S9 FAIL (spawned nested terminal leaks on outer future drop; PipeVal::drop can share detach_pipe_val_children); retrying attempt 2 on same worktree
   result: attempt 2: merged 70b3114 after S10 PASS; JoinSet abort-on-drop + unified PipeVal::drop sharing detach_pipe_val_children; full feature matrix + bridge + clippy + fmt green
 - [ ] S2 running p1 work required ADR-014 T2 Remove MAX_PIPE_DEPTH, PipeVal depth-cap enforcement, and bridge inner_base/charge_nesting; replace MAX_PIPE_OPERATORS with DEFAULT_MAX_PIPE_OPERATORS = 16_384 and configurable max_pipe_operators on Limits, SourceLimits, and PipeLimits (after: S1)
+  result: worker commit 2ea641d on adr-014-t2 (/Users/hamid/Src/klisp/tmp/wt-adr-014-t2); zero MAX_PIPE_DEPTH remaining; configurable max_pipe_operators on Limits/SourceLimits/PipeLimits tested stricter and looser; 4 obsolete depth-cap test files deleted; full feature matrix + bridge + clippy + fmt green; awaiting review S11
 - [ ] S3 pending p1 work required ADR-014 T3 Replace pipe_depth_cap.rs, flat_map_nesting_cap.rs, io_closure_nesting_cap.rs, and tests/common/mod.rs with portable 256 KiB stack-safety tests (G1 1,000-deep merge/zip + snapshot round-trip, G2 500+ nested flat_map/eval_map/for_each + fuel-bounded infinite recursion); update README.md and ADR-011 notes (after: S2)
 - [ ] S4 pending p1 gate required ADR-014 G1 cargo test --manifest-path klisp-lazyflow/Cargo.toml deep_merge_and_zip_1000_on_256k_stack passes on 256 KiB debug thread (after: S3)
 - [ ] S5 pending p1 gate required ADR-014 G2 cargo test --manifest-path klisp-lazyflow/Cargo.toml deep_runtime_nesting_on_256k_stack passes on 256 KiB debug thread (after: S3)
@@ -16,3 +17,4 @@ Plan: ADR-014 (Remove MAX_PIPE_DEPTH via trampoline lazyflow and iterative bridg
   result: FAIL; high: bare tokio::spawn in eval_io_func detaches/leaks nested terminal on outer future drop (use JoinSet or AbortOnDrop); medium: PipeVal::drop only detaches Merge/Zip and can share detach_pipe_val_children
 - [x] S10 done p1 review required S1 Review S1 attempt 2 branch adr-014-t1 at 26179f2
   result: PASS; JoinSet abort-on-drop and unified PipeVal::drop verified; all checks clean
+- [ ] S11 running p1 review required S2 Review S2 branch adr-014-t2 at 2ea641d
