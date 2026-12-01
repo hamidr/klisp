@@ -2299,6 +2299,11 @@ fn decode_pipe_extend(
             "invalid pipe extend".to_string(),
         ));
     };
+    if stage_nodes.is_empty() {
+        return Err(ArtifactError::InvalidFormat(
+            "a pipe extend with no stages aliases its base node and is not canonical".to_string(),
+        ));
+    }
     append_pipe_stages((*resolve(base)?).clone(), stage_nodes)
 }
 

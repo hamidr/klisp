@@ -2969,6 +2969,18 @@ fn given_a_pipe_table_whose_root_is_not_a_node_when_decoded_then_it_is_refused()
 
 #[cfg(feature = "pipe")]
 #[test]
+fn given_a_pipe_table_extend_node_with_no_stages_when_decoded_then_it_is_refused_as_non_canonical()
+{
+    for table in [
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"extend\" 0 []]] 1]",
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"extend\" 0 []] [\"merge\" [0 1]]] 2]",
+    ] {
+        assert_invalid_format_naming(decode_with_pipe_table(table), "pipe extend with no stages");
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
 fn given_a_pipe_table_node_with_a_nested_input_when_decoded_then_it_is_refused() {
     let table = "[\"pipes\" [[\"merge\" [[\"from_list\" [1 2 3]]]]] 0]";
     assert_invalid_format_naming(decode_with_pipe_table(table), "must be a node index");
