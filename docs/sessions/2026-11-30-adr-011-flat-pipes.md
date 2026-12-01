@@ -65,8 +65,9 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: worker commit 5844813 on worktree-agent-ae97ff97ced8da370; all checks pass; FusableStage + exhaustive PipeStage::fusable, bridge From<FusableStage> for FusedStep with no wildcard, lower_stage builds one-step runs per variant; merged after S33 PASS; README cap paragraph rewrapped and the misplaced journal clause moved at merge
 - [x] S31 done p1 work required S28 Cache the head depth on PipeVal so depth() is O(1) and appends stop walking the merge/zip graph (after: S30)
   result: worker commit 2316ccb on worktree-agent-a76e3ba001ae8b900; head_depth cached in PipeVal::new, depth() = head_depth + chain.operators(); K=n=4000 guard 15.4 s red -> 0.01 s green; memo walk removed; merged after S35 PASS
-- [ ] S29 waiting p1 adr-request required S28 Run-time nesting limits: bound flat_map nesting that closures build while a pipe runs, so it cannot abort the host
+- [x] S29 done p1 adr-request required S28 Run-time nesting limits: bound flat_map nesting that closures build while a pipe runs, so it cannot abort the host
   result: waiting on the user: needs /brainstorm and a new ADR; user chose a separate ADR plus documenting the limit now (ADR-011 Consequences, README); S7 no longer waits on it
+  result: brainstormed; written as ADR-013 (proposed): base depth carried through lowering, flat_map inner pipes charged base + outer depth against MAX_PIPE_DEPTH, stream error past it; next /adr-sound 013
 - [x] S32 done p1 work required S28 Add the G1 test given_a_10000_stage_map_pipe_*: build, step, encode, decode and drop a 10,000-stage pipe/map chain on a 2 MiB thread (after: S6)
   result: merged 2669984 (test only; reviewed inline by main, no review subagent); red on 41d9bd1 (cap refused 10,000 stages), green on main
 - [x] S33 done p1 review required S30 Review S30 branch worktree-agent-ae97ff97ced8da370 at 5844813
