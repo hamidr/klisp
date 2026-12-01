@@ -76,9 +76,14 @@ snapshot today.
    measurement, not chosen: a `zip` or `merge` nesting of depth 707
    overflows a 2 MiB thread in a debug build, the shallowest of every
    probed stage kind and head, so `MAX_PIPE_DEPTH` is 176.
-6. **A second cap bounds the expanded size.** Lowering builds one operator
-   chain per use of an input, so a `merge` of one input with itself, nested
-   n deep, costs 2^n even at a small depth. Each `PipeVal` caches, at
+6. **A second cap bounds the expanded size.** Starting a pipe builds one
+   operator chain per use of an input, so a `merge` of one input with
+   itself, nested n deep, costs 2^n even at a small depth. The bridge
+   lowers each distinct input once per compile, keyed by pointer, and
+   clones the lowered lazyflow `Pipe` for every further use; clones run
+   independently, so behavior is unchanged, and lowering costs O(distinct
+   stages), already paid for in fuel or text size. What stays expanded is
+   the run-start cost, one unit per post-fusion operator. Each `PipeVal` caches, at
    construction and in O(1) like its depth, the operator count lowering
    builds (its own operators plus every input's count, saturating) and its
    heap bytes counted the same way. Builtins and the decoder refuse a pipe
@@ -175,10 +180,14 @@ snapshot today.
   journal and the `IoCache` snapshot.
 - **G8 Shared inputs.** `cargo test --features pipe
   given_a_merge_of_one_shared_input_nested_40_deep` encodes the pipe in
-  text linear in its node count, decodes it, and finds the input shared.
-- **G9 Expanded size.** A test measures lowering time per operator in a
-  debug build, and `MAX_PIPE_OPERATORS` is set so a pipe at the cap lowers
-  in under 100 ms, recorded in this ADR. `cargo test --features pipe
+  text linear in its node count at 4 to 40 levels. At 8 levels, under the
+  operator cap, it decodes and finds the input shared; at 40 levels G9
+  shows decode refuses it.
+- **G9 Expanded size.** A test measures run-start time (lowering plus the
+  first element) per post-fusion operator in a debug build, and
+  `MAX_PIPE_OPERATORS` is set so a pipe at the cap reaches its first
+  element in under 100 ms, recorded in this ADR. A merge of 1,000 uses of
+  one 10,000-stage `map` pipe lowers in under 100 ms (memoized). `cargo test --features pipe
   given_a_self_merge_nested_past_the_operator_cap` is refused at the
   builtin and at decode, and `heap_bytes` on it returns in O(1).
 - **G10 Shared prefix.** `cargo test --features pipe
