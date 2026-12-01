@@ -33,12 +33,13 @@ depth is therefore about the sum of `depth()` along the active `flat_map`
 path.
 
 A closure that returns a pipe which itself `flat_map`s, recursively, aborts
-the host on a 2 MiB thread at about 800 levels (ADR-011 review S28). For a
-linear chain of `flat_map` stages, ADR-011's G3 measured the overflow at
-917 in a debug build, inside `Machine::alloc` during the run;
-`MAX_PIPE_DEPTH` comes from the smallest figure, 707, for nested `zip` and
-`merge` while the bridge lowers them. ADR-011's Consequences name a separate ADR
-as the owner of this gap.
+the host on a 2 MiB thread at about 800 levels (ADR-011 review S28). Before
+this ADR, ADR-011's G3 measured a linear chain of `flat_map` stages
+overflowing during the run, inside `Machine::alloc`, short of the
+combinator figure. `MAX_PIPE_DEPTH` comes from the smallest figure, 895
+for nested `zip` while the bridge lowers it (1,390 for `merge`; debug,
+rustc 1.100.0, lazyflow 0.14.3, aarch64-darwin). ADR-011's Consequences
+name a separate ADR as the owner of this gap.
 
 ## Decision
 
@@ -114,6 +115,13 @@ as the owner of this gap.
   Release builds need about 310 KiB. Counting the `for_each` terminal
   itself, or a surcharge per io-closure level, would restore headroom;
   both were offered and declined.
+- G3 holds the margin in the always-run suite (aarch64-darwin, rustc
+  1.100.0, lazyflow 0.14.3, debug, 16 KiB pages): every ADR-011 probe at
+  the deepest depth the cap allows and the G2 nesting run on a 512 KiB
+  thread. Halving that stack overflows 29 of the 80 probes; the G2
+  nesting still runs on 256 KiB and overflows on 128 KiB. Replayed at
+  4f40979, the probe test fails on 512 KiB for `zip` and `merge` at
+  depth 176, the drift review S80 found.
 - A program that nests `flat_map` deeper than the cap now gets a stream
   error instead of an abort. Because the charge is conservative, the error
   can come up to one outer depth early.
@@ -152,7 +160,7 @@ as the owner of this gap.
 ## Tasks
 
 - [x] T1 Add a base-depth field to the bridge's `Lowering`, started at 0 by `compile_pipe` and `compile_pipe_with_state`; `flat_map` lowering compiles each inner pipe with `base + root depth` and fails the stream with a `PipeError` naming the nesting cap past `MAX_PIPE_DEPTH`; G1's test written first (it aborts before the change) and G2's test (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`)
-- [ ] T2 Measure the margin by stack size in the always-run suite (every ADR-011 G3 probe at `MAX_PIPE_DEPTH` and the deepest `flat_map` nesting the cap allows run on a 512 KiB thread; at-cap io-closure terminal nesting runs on 2 MiB) and record the figures with build provenance (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1, T4)
+- [x] T2 Measure the margin by stack size in the always-run suite (every ADR-011 G3 probe at `MAX_PIPE_DEPTH` and the deepest `flat_map` nesting the cap allows run on a 512 KiB thread; at-cap io-closure terminal nesting runs on 2 MiB) and record the figures with build provenance (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1, T4)
 - [ ] T3 Update ADR-011's Consequences line on run-time nesting to say ADR-013 closes it, and the README pipe paragraph to say the cap also covers run-time `flat_map` nesting (`docs/architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md`, `README.md`) (after: T1)
 - [x] T4 Charge pipe terminals run inside `eval_map` closures and `for_each` actions with the calling stage's base, passed as a captured value, refusing past `MAX_PIPE_DEPTH`; G5's test written first (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T1)
 - [x] G1 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_a_closure_that_nests_flat_map_1000_deep` and verify a body error naming the cap on a 2 MiB thread, no abort (after: T1)

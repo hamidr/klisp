@@ -4,10 +4,12 @@
 //!
 //! G1 nests 1,000 levels, each a `map` over a `flat_map`: the `map` below each
 //! `flat_map` stays on the stack while the inner pipe is pulled, so 1,000 such
-//! levels overflow a 2 MiB debug thread when uncapped. An overflow aborts the
-//! process, so that case runs in a child process: the test re-invokes this
-//! binary on an ignored test and reads its exit status. The cap's error is
-//! the terminal's error result, recorded in the journal with `push_error`.
+//! levels overflow a 2 MiB debug thread when uncapped. G2 runs the deepest
+//! nesting the cap allows on a 512 KiB thread, a quarter of 2 MiB, to hold
+//! ADR-013 G3's margin. An overflow aborts the process, so both cases run in a
+//! child process: the test re-invokes this binary on an ignored test and reads
+//! its exit status. The cap's error is the terminal's error result, recorded
+//! in the journal with `push_error`.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -19,8 +21,8 @@ use klisp::{
 use klisp_lazyflow::{DriveError, PipeLimits, PipeRegistry, drive_fn};
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
+const MARGIN_STACK_BYTES: usize = STACK_BYTES / 4;
 const NESTING_CAP_ERROR: &str = "pipe nesting exceeds MAX_PIPE_DEPTH";
-const CHILD_TEST: &str = "child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread";
 
 const NESTING_SRC: &str = r#"
 (def leaf
@@ -60,8 +62,16 @@ fn drive_on_a_2_mib_thread(
     name: &'static str,
     args: Vec<Value>,
 ) -> (Result<Value, String>, Journal) {
+    drive_on_a_thread(STACK_BYTES, name, args)
+}
+
+fn drive_on_a_thread(
+    stack_bytes: usize,
+    name: &'static str,
+    args: Vec<Value>,
+) -> (Result<Value, String>, Journal) {
     std::thread::Builder::new()
-        .stack_size(STACK_BYTES)
+        .stack_size(stack_bytes)
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -82,7 +92,7 @@ fn drive_on_a_2_mib_thread(
             });
             (out, journal)
         })
-        .expect("spawn 2 MiB thread")
+        .expect("spawn drive thread")
         .join()
         .expect("drive runs without a panic")
 }
@@ -111,12 +121,10 @@ fn child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread() {
     assert_fails_on_the_nesting_cap(out, &journal);
 }
 
-#[test]
-fn given_a_closure_that_nests_flat_map_1000_deep_each_level_a_map_over_a_flat_map_when_collected_on_a_2_mib_thread_then_the_terminal_returns_the_nesting_cap_error()
- {
+fn assert_child_passes(child_test: &str) {
     let exe = std::env::current_exe().expect("test binary path");
     let output = Command::new(exe)
-        .args([CHILD_TEST, "--exact", "--ignored", "--nocapture"])
+        .args([child_test, "--exact", "--ignored", "--nocapture"])
         .output()
         .expect("run child test");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -129,13 +137,29 @@ fn given_a_closure_that_nests_flat_map_1000_deep_each_level_a_map_over_a_flat_ma
 }
 
 #[test]
-fn given_flat_map_nesting_that_sums_to_the_cap_when_collected_on_a_2_mib_thread_then_it_runs_to_completion()
+fn given_a_closure_that_nests_flat_map_1000_deep_each_level_a_map_over_a_flat_map_when_collected_on_a_2_mib_thread_then_the_terminal_returns_the_nesting_cap_error()
  {
+    assert_child_passes("child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread");
+}
+
+#[test]
+#[ignore = "child process of given_flat_map_nesting_that_sums_to_the_cap_when_collected_on_a_512_kib_thread_then_it_runs_to_completion"]
+fn child_collects_flat_map_nesting_that_sums_to_the_cap_on_a_512_kib_thread() {
     let levels = (MAX_PIPE_DEPTH - LEAF_DEPTH) / LEVEL_DEPTH;
     assert_eq!(levels * LEVEL_DEPTH + LEAF_DEPTH, MAX_PIPE_DEPTH);
-    let (out, journal) = drive_on_a_2_mib_thread("collect_nested", vec![Value::Int(levels as i64)]);
+    let (out, journal) = drive_on_a_thread(
+        MARGIN_STACK_BYTES,
+        "collect_nested",
+        vec![Value::Int(levels as i64)],
+    );
     assert_eq!(out, Ok(Value::Int(0)));
     assert_eq!(journal.entries()[0].error, None);
+}
+
+#[test]
+fn given_flat_map_nesting_that_sums_to_the_cap_when_collected_on_a_512_kib_thread_then_it_runs_to_completion()
+ {
+    assert_child_passes("child_collects_flat_map_nesting_that_sums_to_the_cap_on_a_512_kib_thread");
 }
 
 #[test]

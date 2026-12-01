@@ -1,9 +1,12 @@
 //! ADR-011 G3: the operator depth at which lowering plus a run of a pipe
 //! overflows a 2 MiB thread, and `MAX_PIPE_DEPTH` held to a quarter of it.
+//! ADR-013 G3 holds that margin in the always-run suite: every probe at the
+//! deepest depth the cap allows runs on a 512 KiB thread, a quarter of 2 MiB.
 //!
-//! A stack overflow aborts the process, so the measurement runs each probe in
-//! a child process: it re-invokes this test binary on the ignored probe test,
-//! passing the probe in an environment variable, and reads the exit status.
+//! A stack overflow aborts the process, so both run each probe in a child
+//! process: they re-invoke this test binary on the ignored probe test,
+//! passing the probe and the stack size in an environment variable, and read
+//! the exit status.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -14,7 +17,8 @@ use klisp::{
 };
 use klisp_lazyflow::{Pipe, PipeError, PipeLimits, PipeRegistry, run_terminal};
 
-const STACK_BYTES: usize = 2 * 1024 * 1024;
+const MEASURE_STACK_BYTES: usize = 2 * 1024 * 1024;
+const MARGIN_STACK_BYTES: usize = MEASURE_STACK_BYTES / 4;
 const PROBE_ENV: &str = "KLISP_PIPE_DEPTH_PROBE";
 const PROBE_TEST: &str = "probe_lowers_and_runs_the_pipe_named_in_the_environment";
 const SEARCH_START: usize = 16;
@@ -208,12 +212,12 @@ fn every_probe() -> Vec<Probe> {
     probes
 }
 
-fn encode(probe: &Probe, depth: usize) -> String {
-    format!("{}|{}|{depth}", probe.kind, probe.head)
+fn encode(probe: &Probe, depth: usize, stack_bytes: usize) -> String {
+    format!("{}|{}|{depth}|{stack_bytes}", probe.kind, probe.head)
 }
 
-fn decode(spec: &str) -> (Probe, usize) {
-    let [kind, head_name, depth] = spec.split('|').collect::<Vec<_>>()[..] else {
+fn decode(spec: &str) -> (Probe, usize, usize) {
+    let [kind, head_name, depth, stack_bytes] = spec.split('|').collect::<Vec<_>>()[..] else {
         panic!("malformed probe spec {spec}");
     };
     let head = LINEAR_HEADS
@@ -224,13 +228,21 @@ fn decode(spec: &str) -> (Probe, usize) {
         kind: kind.to_string(),
         head,
     };
-    (probe, depth.parse().expect("probe depth"))
+    (
+        probe,
+        depth.parse().expect("probe depth"),
+        stack_bytes.parse().expect("probe stack size"),
+    )
 }
 
-fn collect_on_a_2_mib_thread(probe: &Probe, depth: usize) -> Result<Value, PipeError> {
+fn collect_on_a_thread(
+    probe: &Probe,
+    depth: usize,
+    stack_bytes: usize,
+) -> Result<Value, PipeError> {
     let probe = probe.clone();
     std::thread::Builder::new()
-        .stack_size(STACK_BYTES)
+        .stack_size(stack_bytes)
         .spawn(move || {
             let templates = Templates::new();
             let pipe = templates.build(&probe, depth);
@@ -245,13 +257,13 @@ fn collect_on_a_2_mib_thread(probe: &Probe, depth: usize) -> Result<Value, PipeE
                 &PipeLimits::default(),
             ))
         })
-        .expect("spawn 2 MiB thread")
+        .expect("spawn probe thread")
         .join()
         .expect("probe runs without a panic")
 }
 
-fn lower_and_run_on_a_2_mib_thread(probe: Probe, depth: usize) {
-    match collect_on_a_2_mib_thread(&probe, depth) {
+fn lower_and_run_on_a_thread(probe: Probe, depth: usize, stack_bytes: usize) {
+    match collect_on_a_thread(&probe, depth, stack_bytes) {
         Ok(Value::List(items)) => assert!(!items.is_empty(), "{probe} yields elements"),
         other => panic!("{probe} at depth {depth} collected {other:?}"),
     }
@@ -273,11 +285,11 @@ enum Search {
     StopsAt(usize, Stop),
 }
 
-fn probe_in_child(probe: &Probe, depth: usize) -> Outcome {
+fn probe_in_child(probe: &Probe, depth: usize, stack_bytes: usize) -> Outcome {
     let exe = std::env::current_exe().expect("test binary path");
     let output = Command::new(exe)
         .args([PROBE_TEST, "--exact", "--ignored", "--nocapture"])
-        .env(PROBE_ENV, encode(probe, depth))
+        .env(PROBE_ENV, encode(probe, depth, stack_bytes))
         .output()
         .expect("run probe child");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -299,7 +311,7 @@ fn smallest_stopping_depth(probe: &Probe) -> Search {
     let mut runs = 1;
     let mut stops = SEARCH_START;
     let mut stop = loop {
-        match probe_in_child(probe, stops) {
+        match probe_in_child(probe, stops, MEASURE_STACK_BYTES) {
             Outcome::Stops(stop) => break stop,
             Outcome::Runs if stops >= SEARCH_CEILING => return Search::RunsAtTheCeiling,
             Outcome::Runs => {
@@ -310,7 +322,7 @@ fn smallest_stopping_depth(probe: &Probe) -> Search {
     };
     while stops - runs > 1 {
         let mid = runs + (stops - runs) / 2;
-        match probe_in_child(probe, mid) {
+        match probe_in_child(probe, mid, MEASURE_STACK_BYTES) {
             Outcome::Runs => runs = mid,
             Outcome::Stops(found) => {
                 stops = mid;
@@ -322,11 +334,11 @@ fn smallest_stopping_depth(probe: &Probe) -> Search {
 }
 
 #[test]
-#[ignore = "child process of measure_the_operator_depth_that_overflows_a_2_mib_thread"]
+#[ignore = "child process of the overflow measurement and the 512 KiB margin test"]
 fn probe_lowers_and_runs_the_pipe_named_in_the_environment() {
     let spec = std::env::var(PROBE_ENV).expect("probe spec in the environment");
-    let (probe, depth) = decode(&spec);
-    lower_and_run_on_a_2_mib_thread(probe, depth);
+    let (probe, depth, stack_bytes) = decode(&spec);
+    lower_and_run_on_a_thread(probe, depth, stack_bytes);
 }
 
 #[test]
@@ -343,6 +355,10 @@ fn measure_the_operator_depth_that_overflows_a_2_mib_thread() {
                 }
             }
             Search::StopsAt(depth, Stop::Refused) => {
+                assert!(
+                    probe.flat_maps(),
+                    "{probe} was refused by the nesting cap at depth {depth}, but only flat_map probes nest at run time"
+                );
                 println!("{probe}: refused at depth {depth} by the cap");
                 refused.push(format!("{probe} at {depth}"));
             }
@@ -362,22 +378,36 @@ fn measure_the_operator_depth_that_overflows_a_2_mib_thread() {
 }
 
 #[test]
-fn given_every_operator_kind_and_head_when_a_pipe_is_max_pipe_depth_deep_then_it_lowers_and_runs_on_a_2_mib_thread()
+fn given_every_operator_kind_and_head_when_a_pipe_is_as_deep_as_the_cap_allows_then_it_lowers_and_runs_on_a_512_kib_thread()
  {
-    for probe in every_probe() {
-        let depth = match probe.flat_maps() {
-            true => MAX_PIPE_DEPTH - FLAT_MAP_INNER_DEPTH,
-            false => MAX_PIPE_DEPTH,
-        };
-        lower_and_run_on_a_2_mib_thread(probe, depth);
-    }
+    let overflowed: Vec<String> = every_probe()
+        .into_iter()
+        .filter_map(|probe| {
+            let depth = match probe.flat_maps() {
+                true => MAX_PIPE_DEPTH - FLAT_MAP_INNER_DEPTH,
+                false => MAX_PIPE_DEPTH,
+            };
+            match probe_in_child(&probe, depth, MARGIN_STACK_BYTES) {
+                Outcome::Runs => None,
+                Outcome::Stops(Stop::Overflows) => Some(format!("{probe} at depth {depth}")),
+                Outcome::Stops(Stop::Refused) => {
+                    panic!("{probe} at depth {depth} was refused by the nesting cap")
+                }
+            }
+        })
+        .collect();
+    assert!(
+        overflowed.is_empty(),
+        "overflowed a {MARGIN_STACK_BYTES}-byte thread: {}",
+        overflowed.join(", ")
+    );
 }
 
 #[test]
 fn given_a_flat_map_pipe_max_pipe_depth_deep_when_its_inner_pipe_is_charged_the_whole_root_depth_then_the_stream_fails_on_the_nesting_cap()
  {
     for probe in every_probe().into_iter().filter(Probe::flat_maps) {
-        let err = collect_on_a_2_mib_thread(&probe, MAX_PIPE_DEPTH)
+        let err = collect_on_a_thread(&probe, MAX_PIPE_DEPTH, MEASURE_STACK_BYTES)
             .expect_err("the inner pipe passes the cap");
         assert!(
             err.to_string().contains(NESTING_CAP_ERROR),

@@ -75,9 +75,10 @@ snapshot today.
 5. **The cap counts what still recurses.** `MAX_PIPE_DEPTH` bounds the
    lazyflow operator chain after fusion: unfused stages plus combinator
    nesting. A fused run counts as one. Its value is set from G3's
-   measurement, not chosen: a `zip` or `merge` nesting of depth 707
-   overflows a 2 MiB thread in a debug build, the shallowest of every
-   probed stage kind and head, so `MAX_PIPE_DEPTH` is 176.
+   measurement, not chosen: a `zip` nesting of depth 895 overflows a
+   2 MiB thread in a debug build, the shallowest of every probed stage
+   kind and head that the cap does not refuse first, so `MAX_PIPE_DEPTH`
+   is 176, under a quarter of it.
 6. **A second cap bounds the expanded size.** Starting a pipe builds one
    operator chain per use of an input, so a `merge` of one input with
    itself, nested n deep, costs 2^n even at a small depth. The bridge
@@ -164,16 +165,21 @@ snapshot today.
   covers built and decoded pipes only; a separate ADR on run-time nesting
   limits owns the rest.
 - G3 measured, in a debug build on a 2 MiB thread, the operator depth at
-  which lowering plus a run first overflows: 707 for nested `zip` or
-  `merge`, which overflow while the bridge lowers them (its head and
-  chain compilers recurse once per combinator), against 917 for
-  `flat_map`, the worst linear stage, and 2,510 for `take`. Depth counts
-  `depth()`, so 707 is 706 combinators over a `once` head. The probed heads
-  (`from_list`, `once`, a host source) do not move the figure; `iterate`,
-  `unfold` and `empty` were not probed. Measured on aarch64-darwin against
-  lazyflow 0.14.3.
-  `MAX_PIPE_DEPTH` is 176, a quarter of 707; the 256 that f6fb557 chose
-  was over a third.
+  which lowering plus a run first overflows: 895 for nested `zip` and
+  1,390 for nested `merge`, which overflow while the bridge lowers them
+  (its head and chain compilers recurse once per combinator), against 998
+  for `take_while`, the worst linear stage, and 2,510 for `take`.
+  `flat_map` probes never overflow: ADR-013's run-time nesting charge
+  refuses them at 176. Depth counts `depth()`, so 895 is 894 combinators
+  over a `once` head. The probed heads (`from_list`, `once`, a host
+  source) do not move the figure; `iterate`, `unfold` and `empty` were not
+  probed. Measured on aarch64-darwin with rustc 1.100.0 against lazyflow
+  0.14.3, at ADR-013 T2.
+  `MAX_PIPE_DEPTH` is 176, under a quarter of 895; the 256 that f6fb557
+  chose was over a third of the figure then measured. The figure moves
+  with the code: it fell to 674 at 4f40979 unnoticed, so ADR-013 G3 now
+  runs every probe at the cap on a 512 KiB thread in the always-run
+  suite.
 - G9 measured, in a debug build after memoized lowering, the start-up CPU
   from `run_terminal` to the first element per expanded operator at about
   32,768 operators, on one reused current-thread runtime with a paused
