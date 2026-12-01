@@ -27,7 +27,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: cargo test --features pipe given_a_300_stage_pipe_when_snapshotted: 2 passed (linear 300-stage and zip of two 150-stage runs)
 - [x] S12 done p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
   result: cargo test --features pipe given_adr009_nested_encoding_when_decoded_then_flat: 1 passed
-- [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41, S43, S44)
+- [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41, S43, S44, S48, S49)
   result: reopened by the ADR-011 T8 amendment; earlier PASS in main at 9b2ccd5: root 174+22+3+15+4 passed, bridge 10 + pipe_depth_cap 1 passed (2 ignored), clippy -D warnings clean for root and bridge
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
@@ -97,3 +97,5 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS; replay after restore green for 5 cases (4 red on 5ea1f4c); encoding deterministic across sharing and build order; every feature combination builds; io already depended on artifact; low: re-rendering chains per allocation (1,000 equal 10,001-stage pipes 1.9 s, main 4.1 s), journal renders artifact text only as a key (1.4-3x main), forms stored twice; follow-ups S46, and chain-render caching folded into S43
 - [ ] S46 pending p3 work optional S45 Commit the closure-capture and pipes-in-a-list replay-after-restore cases as tests (red on 5ea1f4c, green on c317046)
 - [ ] S47 deferred p3 work optional user Lower merge/zip in the bridge with an explicit stack instead of recursion (compile_pipe_head), then re-run the G3 measurement and raise MAX_PIPE_DEPTH to a quarter of the new minimum (about 229 if flat_map at 917 becomes the limit); run after ADR-013 lands, since both touch compile_nested
+- [ ] S48 pending p1 work required ADR-011 T10 Prefix nodes ("extend" i [stage ...]) written where two or more chains continue past a prefix, keyed by structure, decoded shared (after: S43)
+- [ ] S49 pending p1 gate required ADR-011 G10 1,000 pipes extending one 10,000-stage prefix encode linear and decode shared (after: S48)

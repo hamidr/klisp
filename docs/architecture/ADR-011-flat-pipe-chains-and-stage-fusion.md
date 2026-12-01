@@ -54,7 +54,12 @@ snapshot today.
    the pipe iteratively and write structurally equal nodes once, keyed by
    each node's encoded form with its inputs already turned into indices,
    so sharing never multiplies the text and the encoding depends only on
-   the pipe's structure, not on which `Arc`s happen to be shared. The decoder builds
+   the pipe's structure, not on which `Arc`s happen to be shared. A node
+   may also be `("extend" i [stage ...])`, node i's pipe with more stages:
+   the writer emits a stage prefix as its own node where two or more
+   written chains continue past it, so pipes that extend one long prefix
+   write it once. Where prefixes branch depends only on structure, so the
+   output stays canonical. The decoder builds
    nodes in order, refuses a reference to a missing or later node, and
    checks the root with `check_depth`. It still accepts the tree forms
    (ADR-009's nested form and a tree of `chain` forms) within the nesting
@@ -176,6 +181,10 @@ snapshot today.
   in under 100 ms, recorded in this ADR. `cargo test --features pipe
   given_a_self_merge_nested_past_the_operator_cap` is refused at the
   builtin and at decode, and `heap_bytes` on it returns in O(1).
+- **G10 Shared prefix.** `cargo test --features pipe
+  given_pipes_that_extend_one_long_prefix` encodes 1,000 pipes, each one
+  distinct stage past a shared 10,000-stage prefix, in text linear in
+  1,000 + 10,000 stages, and decodes them with the prefix shared.
 - **G6 Suite.** `cargo test --all-features`, the bridge's tests and
   strict clippy over all features and targets (warnings denied) pass.
 
@@ -196,6 +205,8 @@ snapshot today.
 - [x] T8 Encode a pipe as one node table `("pipes" [node ...] root)` with merge/zip inputs as earlier-node indices, written iteratively with structurally equal nodes written once, in journals, snapshots and artifacts; decode it bottom-up with index checks and `check_depth`, keep decoding the tree forms; `ARTIFACT_VERSION` stays 1, because the decoder still reads every earlier pipe form and a bump would refuse v0.1.0 artifacts (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T3, T7)
 - [ ] T9 Cache an expanded operator count and heap bytes on `PipeVal` at construction (saturating), refuse past `MAX_PIPE_OPERATORS` at the builtins and decode, make `pipe_heap_bytes` and `PipeVal` equality O(1) on shared inputs, and measure the cap (`src/value.rs`, `src/builtins.rs`, `src/artifact.rs`, `klisp-lazyflow/tests/`, `README.md`) (after: T8)
 - [ ] G9 Run the operator-cap measurement and refusal tests and verify the cap lowers in under 100 ms and the self-merge is refused at the builtin and at decode (after: T9)
+- [ ] T10 Add `("extend" i [stage ...])` prefix nodes, written where two or more chains continue past a prefix, keyed by structure, decoded with the prefix shared and each node depth-checked (`src/value.rs`, `src/io.rs`, `src/artifact.rs`, `README.md`) (after: T9)
+- [ ] G10 Run the shared-prefix test and verify linear text and a shared decoded prefix (after: T10)
 - [x] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [x] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, G1, G2, G3, G4, G5, G7, G8, G9)
+- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, G1, G2, G3, G4, G5, G7, G8, G9, G10)
