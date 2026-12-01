@@ -124,7 +124,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: worker commit 9f2d50d on worktree-agent-af574634b38ca883a; derivability confirmed (only drive_io's IoVal::Pipe branch sets pending_pipe, from to_journal_command); writer omits :pending_name/:pending_args when :pending_pipe is set, decoder rebuilds them, old snapshots still decode; G11 red (2 tables) -> green; G10 snapshot 795,942 -> 332,029 bytes; all checks green; merged after S67 PASS
 - [x] S57 done p1 gate required ADR-011 G11 Snapshot pending on a pipe terminal holds the pipe once; resume and replay unchanged (after: S56)
   result: PASS in main: given_a_snapshot_pending_on_a_pipe_terminal 2 passed
-- [ ] S58 pending p2 status required ADR-011 Report the gate results and ask the user whether to set ADR-011 implemented (after: S13)
+- [x] S58 done p2 status required ADR-011 Report the gate results and ask the user whether to set ADR-011 implemented (after: S13)
+  result: user chose implemented after G6 PASS (24/24)
 - [ ] S59 pending p2 adr-request optional user Snapshot-wide shared-value table: write every shared Arc value (closure captures, lists, maps, pipes) once per snapshot, generalizing the pipe node table, with bounded decode; run /brainstorm (after: S58)
 - [ ] S60 pending p3 work optional user README: recommend host-side compression (gzip or zstd) for stored snapshots and journals, which are highly repetitive text (after: S56)
 - [ ] S61 deferred p3 work optional user Journal references: let repeated pipe terminal entries refer to an earlier entry's pipe table instead of repeating it; skipped for now because replay compares arguments and it pays only for many terminals over big pipes
