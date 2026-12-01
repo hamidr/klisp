@@ -146,11 +146,15 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: worker commit fe8fbe3; io-only decode of a pipe snapshot names the pipe feature (red: missing string :pending_name -> green); helpers compare to_journal_command; four derived-command tests permanent; all-features 251 and io-only tests pass, clippy clean both builds; reviewed inline by main (10-line decoder change plus tests); merged
 - [ ] S69 running p1 work required ADR-013 T1 Base-depth field on the bridge's Lowering; flat_map inner pipes charged base + root depth against MAX_PIPE_DEPTH, PipeError past it; G1 test first, G2 test
   result: worker commit 0b859ed on worktree-agent-ade16aaf82eed7a7e; Lowering.inner_base set by private compile_nested; flat_map charges base + root depth, PipeError naming the cap via push_error; G1 red SIGABRT stack overflow -> green error; G2 and Decision 2 (merge-input padding 172 ok, 173 refused) red -> green; G1 levels are map-over-flat_map (plain flat_map levels overflow only at 1,400-1,600); ADR-011 at-cap flat_map probes moved to MAX_PIPE_DEPTH - 1 with a new test that full-depth flat_map now gets the cap error (accepted over-count); T2 must handle the G3 probes now erroring instead of overflowing; all checks green; awaiting review S77
-- [ ] S70 pending p1 work required ADR-013 T2 Run-time flat_map nesting probe in the G3 measurement, figure recorded (after: S69)
+  result: S77 FAIL: attempt 1 of 2; worktree kept; attempt 2: measure treats a cap refusal as the end of a probe's search (ADR-011 G3 passes again); io-closure terminals are T4 (S78)
+- [ ] S70 pending p1 work required ADR-013 T2 Measure the run-time margin by stack size: the deepest nesting the cap allows (flat_map and io-closure terminals) runs on at most 512 KiB; record it (after: S69, S78)
 - [ ] S71 pending p2 work required ADR-013 T3 ADR-011 Consequences and README say the cap covers run-time flat_map nesting (after: S69)
 - [ ] S72 pending p1 gate required ADR-013 G1 1,000-deep recursive flat_map gives a body error on a 2 MiB thread, no abort (after: S69)
 - [ ] S73 pending p1 gate required ADR-013 G2 flat_map nesting summing to the cap runs to completion (after: S69)
-- [ ] S74 pending p1 gate required ADR-013 G3 run-time flat_map probe overflows at >= 4 * MAX_PIPE_DEPTH (after: S70)
-- [ ] S75 pending p1 gate required ADR-013 G4 Full suite, bridge tests, strict clippy (after: S69, S70, S71, S72, S73, S74)
+- [ ] S74 pending p1 gate required ADR-013 G3 deepest allowed run-time nesting runs on at most 512 KiB; ADR-011 measurement passes (after: S70)
+- [ ] S75 pending p1 gate required ADR-013 G4 Full suite, bridge tests, strict clippy (after: S69, S70, S71, S72, S73, S74, S78, S79)
 - [ ] S76 pending p2 status required ADR-013 Ask the user whether to set ADR-013 implemented (after: S75)
-- [ ] S77 running p1 review required S69 Review S69 branch worktree-agent-ade16aaf82eed7a7e at 0b859ed
+- [x] S77 done p1 review required S69 Review S69 branch worktree-agent-ade16aaf82eed7a7e at 0b859ed
+  result: FAIL: medium: the ADR-011 G3 measurement now fails (flat_map probes hit the cap error before overflowing: 'flat_map over from_list at depth 256 failed without a stack overflow'); high, pre-existing scope gap: eval_map closures and for_each actions that run pipe terminals compile from base 0, aborting a 2 MiB thread at about 180 levels (user chose to amend ADR-013: Decision 3, T4, G5); low: G1 wording; flat_map charge itself sound, margin plausible (at-cap nested shape runs on 256 KiB)
+- [ ] S78 pending p1 work required ADR-013 T4 Charge pipe terminals run inside eval_map closures and for_each actions with the calling stage's base via the stream's shared state; G5 test first (after: S69)
+- [ ] S79 pending p1 gate required ADR-013 G5 io-closure terminals nested 1,000 deep give the cap error, no abort (after: S78)
