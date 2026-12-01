@@ -1,7 +1,7 @@
 ---
 id: ADR-013
 title: Run-time pipe nesting limits
-status: proposed
+status: accepted
 date: 2026-12-01
 status_date: 2026-12-01
 summary: The bridge charges pipes compiled by flat_map at run time against MAX_PIPE_DEPTH, failing the stream past it
