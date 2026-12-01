@@ -27,7 +27,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: cargo test --features pipe given_a_300_stage_pipe_when_snapshotted: 2 passed (linear 300-stage and zip of two 150-stage runs)
 - [x] S12 done p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
   result: cargo test --features pipe given_adr009_nested_encoding_when_decoded_then_flat: 1 passed
-- [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41)
+- [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41, S43, S44)
   result: reopened by the ADR-011 T8 amendment; earlier PASS in main at 9b2ccd5: root 174+22+3+15+4 passed, bridge 10 + pipe_depth_cap 1 passed (2 ignored), clippy -D warnings clean for root and bridge
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
@@ -81,6 +81,10 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: reproduced on worktree-agent-a12e855d7228aa6af at 866214b (two ignored failing tests): 48 nested merges (depth 49) or 48 fst-projected zips (depth 97) fail IoCache::from_text and Journal::from_text with TooDeep; cause: check_text_limits pre-scan at DEFAULT_MAX_NESTING 100 vs tree-shaped pipe encoding (merge 2, zip 1, chain 1 per level); user chose the flat pipe node table: ADR-011 amended (Decision 3, T8, G7, G8, G6 reopened); fix is S39
 - [ ] S39 running p1 work required ADR-011 T8 Node-table pipe encoding ("pipes" [node ...] root) in journals, snapshots and artifacts; iterative writers dedup shared inputs; bottom-up decode with index checks and check_depth; builds on S38's failing tests at 866214b (after: S38)
   result: worker commits 1ff5e94 (S38 tests) and 5ea1f4c on worktree-agent-a37465a449399adb9; PipeVal::node_table() iterative post-order walk dedups by pointer; table decoder checks indices and every node's depth; G7 (176-deep merge and zip) and G8 red -> green; lib 182 passed, clippy clean; awaiting review S42
+  result: S42 FAIL: attempt 1 of 2; worktree kept; attempt 2: structural dedup, replay-after-restore regression test, per-node depth test, README rewrap
 - [ ] S40 pending p1 gate required ADR-011 G7 At-cap nested merge and zip pipes resume from journal and snapshot (after: S39)
 - [ ] S41 pending p1 gate required ADR-011 G8 Shared-input pipe encodes linear in node count and decodes shared (after: S39)
-- [ ] S42 running p1 review required S39 Review S39 branch worktree-agent-a37465a449399adb9 at 5ea1f4c
+- [x] S42 done p1 review required S39 Review S39 branch worktree-agent-a37465a449399adb9 at 5ea1f4c
+  result: FAIL: node_table dedups by Arc identity, so values restored from a snapshot rebuild a pipe with different sharing and replay diverges (command `pipe/count` arguments diverged from journal; main returns Done(Int(16))); medium: exponential walks over shared pipes (pipe_heap_bytes, derived PartialEq/Debug, bridge lowering) now reachable from a 3 KB table; low: no test pins the per-node depth check; info: README:330 wrap, T8 box
+- [ ] S43 pending p1 work required ADR-011 T9 Expanded operator count and heap bytes cached on PipeVal, MAX_PIPE_OPERATORS refused at builtins and decode, O(1) heap_bytes and equality, measured cap (after: S39)
+- [ ] S44 pending p1 gate required ADR-011 G9 Operator cap lowers in under 100 ms; self-merge refused at builtin and decode (after: S43)

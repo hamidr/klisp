@@ -51,8 +51,10 @@ snapshot today.
    head names its inputs by the index of an earlier node. Encoded nesting
    is therefore constant at any pipe depth, so every pipe the builtins
    accept fits the text nesting cap (`SourceLimits`, 100). The writers walk
-   the pipe iteratively and give an input shared by identity (one `Arc`)
-   one node, so sharing never multiplies the text. The decoder builds
+   the pipe iteratively and write structurally equal nodes once, keyed by
+   each node's encoded form with its inputs already turned into indices,
+   so sharing never multiplies the text and the encoding depends only on
+   the pipe's structure, not on which `Arc`s happen to be shared. The decoder builds
    nodes in order, refuses a reference to a missing or later node, and
    checks the root with `check_depth`. It still accepts the tree forms
    (ADR-009's nested form and a tree of `chain` forms) within the nesting
@@ -69,6 +71,15 @@ snapshot today.
    measurement, not chosen: a `zip` or `merge` nesting of depth 707
    overflows a 2 MiB thread in a debug build, the shallowest of every
    probed stage kind and head, so `MAX_PIPE_DEPTH` is 176.
+6. **A second cap bounds the expanded size.** Lowering builds one operator
+   chain per use of an input, so a `merge` of one input with itself, nested
+   n deep, costs 2^n even at a small depth. Each `PipeVal` caches, at
+   construction and in O(1) like its depth, the operator count lowering
+   builds (its own operators plus every input's count, saturating) and its
+   heap bytes counted the same way. Builtins and the decoder refuse a pipe
+   whose count passes `MAX_PIPE_OPERATORS`, set from G9's measurement.
+   `pipe_heap_bytes` and `PipeVal` equality read the cached values instead
+   of walking the inputs.
 
 ### Rejected alternatives
 
@@ -107,9 +118,13 @@ snapshot today.
   elements fail in different stages of one chunk the surfaced error can
   differ from per-stage lowering.
 - Journal command arguments carry the node table, so a host reading
-  `to_journal_command` sees indices instead of nested inputs. The encoding
-  of a pipe depends on which of its inputs share an `Arc`; a deterministic
-  replay rebuilds the same sharing, so replay comparison is unaffected.
+  `to_journal_command` sees indices instead of nested inputs. Because nodes
+  are keyed by structure, a pipe rebuilt from values restored out of a
+  snapshot encodes the same as the original, so replay comparison is
+  unaffected. Keying by `Arc` identity was tried first and broke replay
+  after a snapshot restore.
+- A pipe that ran before may now be refused for its expanded size even
+  though its depth is small; the refusal is a body error at the builtin.
 - `pipe/flat_map`, `pipe/take_while` and the timed stages stay unfused,
   and each still costs one level of run-time recursion.
 - `MAX_PIPE_DEPTH` bounds only the nesting a pipe has when it is built or
@@ -156,6 +171,11 @@ snapshot today.
 - **G8 Shared inputs.** `cargo test --features pipe
   given_a_merge_of_one_shared_input_nested_40_deep` encodes the pipe in
   text linear in its node count, decodes it, and finds the input shared.
+- **G9 Expanded size.** A test measures lowering time per operator in a
+  debug build, and `MAX_PIPE_OPERATORS` is set so a pipe at the cap lowers
+  in under 100 ms, recorded in this ADR. `cargo test --features pipe
+  given_a_self_merge_nested_past_the_operator_cap` is refused at the
+  builtin and at decode, and `heap_bytes` on it returns in O(1).
 - **G6 Suite.** `cargo test --all-features`, the bridge's tests and
   strict clippy over all features and targets (warnings denied) pass.
 
@@ -174,6 +194,8 @@ snapshot today.
 - [x] G4 Run `cargo test --features pipe given_a_300_stage_pipe_when_snapshotted` and verify resume from the journal and the `IoCache` snapshot (after: T3)
 - [x] G5 Run the nested-decode test and verify ADR-009's nested encoding of a 10-stage pipe decodes into the flat form (after: T3)
 - [ ] T8 Encode a pipe as one node table `("pipes" [node ...] root)` with merge/zip inputs as earlier-node indices, written iteratively with shared inputs (same `Arc`) as one node, in journals, snapshots and artifacts; decode it bottom-up with index checks and `check_depth`, keep decoding the tree forms; `ARTIFACT_VERSION` stays 1, because the decoder still reads every earlier pipe form and a bump would refuse v0.1.0 artifacts (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T3, T7)
+- [ ] T9 Cache an expanded operator count and heap bytes on `PipeVal` at construction (saturating), refuse past `MAX_PIPE_OPERATORS` at the builtins and decode, make `pipe_heap_bytes` and `PipeVal` equality O(1) on shared inputs, and measure the cap (`src/value.rs`, `src/builtins.rs`, `src/artifact.rs`, `klisp-lazyflow/tests/`, `README.md`) (after: T8)
+- [ ] G9 Run the operator-cap measurement and refusal tests and verify the cap lowers in under 100 ms and the self-merge is refused at the builtin and at decode (after: T9)
 - [ ] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [ ] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, G1, G2, G3, G4, G5, G7, G8)
+- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, G1, G2, G3, G4, G5, G7, G8, G9)
