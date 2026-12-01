@@ -1,12 +1,12 @@
 ---
 id: ADR-014
 title: Remove MAX_PIPE_DEPTH via trampoline lazyflow and iterative bridge
-status: implementing
+status: implemented
 date: 2026-12-01
 status_date: 2026-12-01
 summary: Pin lazyflow 0.14.4, make bridge lowering and nested terminals stack-safe, remove MAX_PIPE_DEPTH, supersede ADR-013
 depends_on: [ADR-011, ADR-013]
-supersedes: []
+supersedes: [ADR-013]
 superseded_by: []
 ---
 

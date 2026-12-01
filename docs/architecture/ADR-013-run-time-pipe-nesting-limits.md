@@ -1,13 +1,13 @@
 ---
 id: ADR-013
 title: Run-time pipe nesting limits
-status: implemented
+status: superseded
 date: 2026-12-01
 status_date: 2026-12-01
 summary: The bridge charges pipes compiled by flat_map at run time against MAX_PIPE_DEPTH, failing the stream past it
 depends_on: [ADR-011]
 supersedes: []
-superseded_by: []
+superseded_by: [ADR-014]
 ---
 
 # ADR-013: Run-time pipe nesting limits
