@@ -36,13 +36,7 @@ fn single_use_source_registry(calls: &Arc<AtomicUsize>) -> Arc<PipeRegistry> {
 fn given_a_single_use_host_source_shared_by_a_merge_and_a_zip_when_collected_then_each_use_calls_the_factory()
  {
     let (compiled, map) = map_template();
-    let shared = Arc::new(
-        PipeVal::new(PipeHead::Source {
-            name: Arc::from("oneshot"),
-            args: Vec::new(),
-        })
-        .append(map),
-    );
+    let shared = Arc::new(source_pipe("oneshot").append(map));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -100,24 +94,30 @@ fn once_pipe() -> PipeVal {
     PipeVal::new(PipeHead::Once(Value::Int(1)))
 }
 
+fn source_pipe(name: &str) -> PipeVal {
+    PipeVal::new(PipeHead::Source {
+        name: Arc::from(name),
+        args: Vec::new(),
+    })
+}
+
 fn merge_of_uses(uses: usize, input: PipeVal) -> PipeVal {
     let shared = Arc::new(input);
     PipeVal::new(PipeHead::Merge(vec![shared; uses]))
 }
 
-fn appended(stage: &PipeStage, count: usize) -> PipeVal {
-    (0..count).fold(once_pipe(), |pipe, _| pipe.append(stage.clone()))
+fn appended(base: PipeVal, stage: &PipeStage, count: usize) -> PipeVal {
+    (0..count).fold(base, |pipe, _| pipe.append(stage.clone()))
 }
 
-fn lowering_time(compiled: &Arc<CompiledFn>, pipe: &PipeVal) -> Duration {
+fn lowering_time(
+    compiled: &Arc<CompiledFn>,
+    pipe: &PipeVal,
+    registry: Arc<PipeRegistry>,
+) -> Duration {
     let start = Instant::now();
-    let lowered = compile_pipe(
-        Arc::clone(compiled),
-        pipe,
-        Arc::new(PipeRegistry::new()),
-        &PipeLimits::default(),
-    )
-    .expect("pipe lowers");
+    let lowered = compile_pipe(Arc::clone(compiled), pipe, registry, &PipeLimits::default())
+        .expect("pipe lowers");
     let took = start.elapsed();
     drop(lowered);
     took
@@ -168,11 +168,30 @@ fn given_a_merge_and_a_zip_of_one_shared_input_when_collected_then_each_use_runs
 fn given_a_merge_of_1000_uses_of_one_10000_stage_map_pipe_when_lowered_then_it_takes_under_100_ms()
 {
     let (compiled, map) = map_template();
-    let pipe = merge_of_uses(1_000, appended(&map, 10_000));
-    let took = lowering_time(&compiled, &pipe);
+    let pipe = merge_of_uses(1_000, appended(once_pipe(), &map, 10_000));
+    let took = lowering_time(&compiled, &pipe, Arc::new(PipeRegistry::new()));
     assert!(
         took < BUDGET,
         "lowering 1,000 uses of a 10,000-stage pipe took {took:?}"
+    );
+}
+
+#[test]
+fn given_8191_uses_of_one_source_headed_10000_stage_map_pipe_when_lowered_then_it_takes_under_100_ms()
+ {
+    let (compiled, map) = map_template();
+    let pipe = merge_of_uses(8_191, appended(source_pipe("oneshot"), &map, 10_000));
+    assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let took = lowering_time(&compiled, &pipe, single_use_source_registry(&calls));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        8_191,
+        "each use calls the factory"
+    );
+    assert!(
+        took < BUDGET,
+        "lowering 8,191 uses of a source-headed 10,000-stage pipe took {took:?}"
     );
 }
 
@@ -191,9 +210,10 @@ enum Shape {
     MergeOfThrottle,
     MergeOfTimeout,
     MergeOfDelayBy,
+    MergeOfSourceHeadedMap,
 }
 
-const SHAPES: [Shape; 10] = [
+const SHAPES: [Shape; 11] = [
     Shape::SelfMerge,
     Shape::SelfZip,
     Shape::SelfMergeOverTimers,
@@ -204,6 +224,7 @@ const SHAPES: [Shape; 10] = [
     Shape::MergeOfThrottle,
     Shape::MergeOfTimeout,
     Shape::MergeOfDelayBy,
+    Shape::MergeOfSourceHeadedMap,
 ];
 
 fn self_nested(operators: usize, leaf: PipeVal, wrap: fn(Arc<PipeVal>) -> PipeHead) -> PipeVal {
@@ -258,6 +279,9 @@ impl Shape {
             Shape::MergeOfThrottle => fan_out(operators, once_then(&[THROTTLE])),
             Shape::MergeOfTimeout => fan_out(operators, once_then(&[TIMEOUT])),
             Shape::MergeOfDelayBy => fan_out(operators, once_then(&[DELAY_BY])),
+            Shape::MergeOfSourceHeadedMap => {
+                fan_out(operators, appended(source_pipe("ends"), map, 10_000))
+            }
         }
     }
 }
@@ -265,10 +289,12 @@ impl Shape {
 /// One reused current-thread runtime, as a host runs pipes. Its clock is
 /// paused, so a timer stage's wait advances the clock instead of the wall
 /// time, and a start measures CPU spent lowering and reaching the first
-/// element, not timer waits.
+/// element, not timer waits. Its `ends` source yields nothing, so a pipe over
+/// it runs to its end without evaluating a closure, which fuel meters.
 struct Host {
     runtime: tokio::runtime::Runtime,
     compiled: Arc<CompiledFn>,
+    registry: Arc<PipeRegistry>,
 }
 
 struct Start {
@@ -283,7 +309,14 @@ impl Host {
             .start_paused(true)
             .build()
             .expect("current-thread runtime");
-        Host { runtime, compiled }
+        let registry = Arc::new(
+            PipeRegistry::new().with_source("ends", |_| Ok(Pipe::from_pull_once(OneShot(None)))),
+        );
+        Host {
+            runtime,
+            compiled,
+            registry,
+        }
     }
 
     fn first_element(&self, pipe: PipeVal) -> Duration {
@@ -292,11 +325,11 @@ impl Host {
         let first = self.runtime.block_on(run_terminal(
             Arc::clone(&self.compiled),
             &terminal,
-            Arc::new(PipeRegistry::new()),
+            Arc::clone(&self.registry),
             &PipeLimits::default(),
         ));
         let took = start.elapsed();
-        first.expect("the pipe yields a first element");
+        first.expect("the pipe runs to its first element or its end");
         took
     }
 
@@ -321,10 +354,19 @@ impl Host {
 #[ignore = "timing measurement for ADR-011 G9"]
 fn measure_run_start_time_per_expanded_operator() {
     let (compiled, map) = map_template();
-    let fan_out = merge_of_uses(1_000, appended(&map, 10_000));
+    let fan_out = merge_of_uses(1_000, appended(once_pipe(), &map, 10_000));
     println!(
         "1,000 uses of a 10,000-stage map pipe lower in {:?}",
-        lowering_time(&compiled, &fan_out)
+        lowering_time(&compiled, &fan_out, Arc::new(PipeRegistry::new()))
+    );
+    let source_fan_out = merge_of_uses(8_191, appended(source_pipe("oneshot"), &map, 10_000));
+    println!(
+        "8,191 uses of a source-headed 10,000-stage map pipe lower in {:?}",
+        lowering_time(
+            &compiled,
+            &source_fan_out,
+            single_use_source_registry(&Arc::new(AtomicUsize::new(0)))
+        )
     );
     let host = Host::new(compiled);
     let mut worst = Duration::ZERO;

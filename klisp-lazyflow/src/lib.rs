@@ -561,6 +561,7 @@ struct Lowering<'a> {
     limits: &'a PipeLimits,
     state: Arc<StreamBudgetState>,
     lowered_inputs: HashMap<*const PipeVal, Pipe<Value>>,
+    plans: HashMap<*const PipeVal, Arc<[LoweredOp<'a>]>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -576,16 +577,21 @@ impl<'a> Lowering<'a> {
             limits,
             state,
             lowered_inputs: HashMap::new(),
+            plans: HashMap::new(),
         }
     }
 
-    fn pipe(&mut self, pipe_val: &PipeVal) -> Result<Pipe<Value>, PipeError> {
+    fn pipe(&mut self, pipe_val: &'a PipeVal) -> Result<Pipe<Value>, PipeError> {
         let mut pipe = self.head(pipe_val.head())?;
-        for op in plan_ops(pipe_val.stages()) {
+        for op in self.plan(pipe_val).iter() {
             pipe = match op {
-                LoweredOp::Fused(run) => {
-                    lower_fused_run(pipe, run, &self.compiled, self.limits, &self.state)
-                }
+                LoweredOp::Fused(run) => lower_fused_run(
+                    pipe,
+                    Arc::clone(run),
+                    &self.compiled,
+                    self.limits,
+                    &self.state,
+                ),
                 LoweredOp::Single(stage) => lower_stage(
                     pipe,
                     stage,
@@ -599,7 +605,15 @@ impl<'a> Lowering<'a> {
         Ok(pipe)
     }
 
-    fn input(&mut self, input: &Arc<PipeVal>) -> Result<Pipe<Value>, PipeError> {
+    fn plan(&mut self, pipe_val: &'a PipeVal) -> Arc<[LoweredOp<'a>]> {
+        let plan = self
+            .plans
+            .entry(std::ptr::from_ref(pipe_val))
+            .or_insert_with(|| plan_ops(pipe_val.stages()).into());
+        Arc::clone(plan)
+    }
+
+    fn input(&mut self, input: &'a Arc<PipeVal>) -> Result<Pipe<Value>, PipeError> {
         if input.reads_host_source() {
             return self.pipe(input);
         }
@@ -662,20 +676,30 @@ impl FusedStep {
 }
 
 enum LoweredOp<'a> {
-    Fused(Vec<FusedStep>),
+    Fused(Arc<[FusedStep]>),
     Single(&'a PipeStage),
 }
 
 fn plan_ops<'a>(stages: impl Iterator<Item = &'a PipeStage>) -> Vec<LoweredOp<'a>> {
     let mut ops = Vec::new();
+    let mut run = Vec::new();
     for stage in stages {
-        match (stage.fusable().map(FusedStep::from), ops.last_mut()) {
-            (Some(step), Some(LoweredOp::Fused(run))) => run.push(step),
-            (Some(step), _) => ops.push(LoweredOp::Fused(vec![step])),
-            (None, _) => ops.push(LoweredOp::Single(stage)),
+        match stage.fusable() {
+            Some(step) => run.push(FusedStep::from(step)),
+            None => {
+                close_fused_run(&mut ops, &mut run);
+                ops.push(LoweredOp::Single(stage));
+            }
         }
     }
+    close_fused_run(&mut ops, &mut run);
     ops
+}
+
+fn close_fused_run(ops: &mut Vec<LoweredOp<'_>>, run: &mut Vec<FusedStep>) {
+    if !run.is_empty() {
+        ops.push(LoweredOp::Fused(std::mem::take(run).into()));
+    }
 }
 
 fn apply_fused_run(
@@ -697,7 +721,7 @@ fn apply_fused_run(
 
 fn lower_fused_run(
     up: Pipe<Value>,
-    run: Vec<FusedStep>,
+    run: Arc<[FusedStep]>,
     compiled: &Arc<CompiledFn>,
     limits: &PipeLimits,
     state: &Arc<StreamBudgetState>,
@@ -721,8 +745,8 @@ fn counted_fused_operator<B: Send + 'static>(pipe: Pipe<B>) -> Pipe<B> {
     pipe
 }
 
-impl Lowering<'_> {
-    fn head(&mut self, head: &PipeHead) -> Result<Pipe<Value>, PipeError> {
+impl<'a> Lowering<'a> {
+    fn head(&mut self, head: &'a PipeHead) -> Result<Pipe<Value>, PipeError> {
         let compiled = Arc::clone(&self.compiled);
         let registry = Arc::clone(&self.registry);
         let limits = self.limits;
@@ -822,15 +846,15 @@ fn lower_stage(
     match stage {
         PipeStage::Map(func) => {
             let step = FusedStep::from(FusableStage::Map(func));
-            lower_fused_run(up, vec![step], &compiled, &lim, &st)
+            lower_fused_run(up, Arc::new([step]), &compiled, &lim, &st)
         }
         PipeStage::Filter(func) => {
             let step = FusedStep::from(FusableStage::Filter(func));
-            lower_fused_run(up, vec![step], &compiled, &lim, &st)
+            lower_fused_run(up, Arc::new([step]), &compiled, &lim, &st)
         }
         PipeStage::FilterMap(func) => {
             let step = FusedStep::from(FusableStage::FilterMap(func));
-            lower_fused_run(up, vec![step], &compiled, &lim, &st)
+            lower_fused_run(up, Arc::new([step]), &compiled, &lim, &st)
         }
         PipeStage::FlatMap(func) => {
             let func = func.clone();
