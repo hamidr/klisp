@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 002
 
-**Next ADR number:** 014
+**Next ADR number:** 015
 
 ## PRDs
 
@@ -31,3 +31,4 @@ document, then regenerate.
 | [ADR-011](architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md) | Flat pipe chains and stage fusion | implemented | 24/24 | ADR-009 | A linear pipe is one node with a stage list, walked by loops, encoded flat, fused per stateless run in lazyflow |  |
 | [ADR-012](architecture/ADR-012-shared-pipe-stage-arguments.md) | Shared pipe stage arguments for the stage codecs | accepted | 0/7 | ADR-006, ADR-009, ADR-011 | PipeStage owns its argument list and its decoding, so journal and artifact codecs match three argument kinds |  |
 | [ADR-013](architecture/ADR-013-run-time-pipe-nesting-limits.md) | Run-time pipe nesting limits | implemented | 9/9 | ADR-011 | The bridge charges pipes compiled by flat_map at run time against MAX_PIPE_DEPTH, failing the stream past it |  |
+| [ADR-014](architecture/ADR-014-remove-pipe-depth-cap-with-trampoline-lazyflow.md) | Remove MAX_PIPE_DEPTH via trampoline lazyflow and iterative bridge | proposed | -- | ADR-011, ADR-013 | Pin lazyflow 0.14.4, make bridge lowering and nested terminals stack-safe, remove MAX_PIPE_DEPTH, supersede ADR-013 |  |
