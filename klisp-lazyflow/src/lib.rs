@@ -1,5 +1,5 @@
 //! `klisp-lazyflow` bridge crate lowering [`klisp::PipeVal`] and [`klisp::PipeTerminal`]
-//! blueprints into [`lazyflow::Pipe<Value>`] streams and executing them on Tokio.
+//! blueprints into [`Pipe<Value>`](Pipe) streams and executing them on Tokio.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -39,7 +39,7 @@ pub struct PipeLimits {
     pub max_pipe_operators: usize,
     /// Maximum number of IO steps permitted inside a single `pipe/eval_map` or `pipe/for_each` element closure.
     pub max_steps_per_element: usize,
-    /// Cooperative cancellation token shared with the underlying [`lazyflow::Pipe`].
+    /// Cooperative cancellation token shared with the underlying [`Pipe`].
     pub cancel: CancelToken,
 }
 
@@ -128,7 +128,7 @@ impl PipeLimits {
     }
 }
 
-/// Host registry mapping `Dialect::pipe_source` names to [`lazyflow::Pipe<Value>`]
+/// Host registry mapping `Dialect::pipe_source` names to [`Pipe<Value>`](Pipe)
 /// factories and `Dialect::command` names to async command handlers.
 #[derive(Default)]
 pub struct PipeRegistry {
@@ -542,7 +542,7 @@ impl PullOperator<Value> for EmptyPull {
     }
 }
 
-/// Compiles a [`PipeVal`] blueprint into a [`lazyflow::Pipe<Value>`] using a fresh [`StreamBudgetState`].
+/// Compiles a [`PipeVal`] blueprint into a [`Pipe<Value>`](Pipe) using a fresh [`StreamBudgetState`].
 pub fn compile_pipe(
     compiled: Arc<CompiledFn>,
     pipe_val: &PipeVal,
@@ -566,7 +566,7 @@ fn attach_element_budget(
     })
 }
 
-/// Compiles a [`PipeVal`] blueprint into a [`lazyflow::Pipe<Value>`] sharing `state` for cumulative budgets.
+/// Compiles a [`PipeVal`] blueprint into a [`Pipe<Value>`](Pipe) sharing `state` for cumulative budgets.
 pub fn compile_pipe_with_state(
     compiled: Arc<CompiledFn>,
     pipe_val: &PipeVal,
