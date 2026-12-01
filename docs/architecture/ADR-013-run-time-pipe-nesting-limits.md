@@ -1,7 +1,7 @@
 ---
 id: ADR-013
 title: Run-time pipe nesting limits
-status: accepted
+status: implementing
 date: 2026-12-01
 status_date: 2026-12-01
 summary: The bridge charges pipes compiled by flat_map at run time against MAX_PIPE_DEPTH, failing the stream past it
@@ -59,11 +59,14 @@ as the owner of this gap.
    (klisp-lazyflow/src/lib.rs:397), like other pipe errors. The stream
    stops and the host never aborts.
 4. **No public signature change.** `compile_pipe` and
-   `compile_pipe_with_state` keep their signatures and call a private
-   `compile_nested` with base 0. Every internal recursion goes through
-   `compile_nested` and carries the base: the `merge` and `zip` inputs
-   (klisp-lazyflow/src/lib.rs:756-774) as well as the `flat_map` lowering.
-   Only the `flat_map` lowering raises it.
+   `compile_pipe_with_state` keep their signatures and start the bridge's
+   private `Lowering` (added by ADR-011 T9) with base 0. The base is a
+   field of `Lowering`, so every internal recursion within one compile
+   carries it: the `merge` and `zip` inputs as well as the `flat_map`
+   lowering, which builds the inner pipe's `Lowering` with the raised base.
+   Only the `flat_map` lowering raises it. The `Lowering` memo and prefix
+   plans stay keyed by pointer, since the base is constant within one
+   compile.
 
 ### Rejected alternatives
 
@@ -106,3 +109,13 @@ as the owner of this gap.
   overflow figure is still at least `4 * MAX_PIPE_DEPTH`.
 - **G4 Suite.** `cargo test --all-features`, the bridge's tests and strict
   clippy over all features and targets (warnings denied) pass.
+
+## Tasks
+
+- [ ] T1 Add a base-depth field to the bridge's `Lowering`, started at 0 by `compile_pipe` and `compile_pipe_with_state`; `flat_map` lowering compiles each inner pipe with `base + root depth` and fails the stream with a `PipeError` naming the nesting cap past `MAX_PIPE_DEPTH`; G1's test written first (it aborts before the change) and G2's test (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`)
+- [ ] T2 Add a run-time `flat_map` nesting probe to the ADR-011 G3 measurement and record its overflow figure (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1)
+- [ ] T3 Update ADR-011's Consequences line on run-time nesting to say ADR-013 closes it, and the README pipe paragraph to say the cap also covers run-time `flat_map` nesting (`docs/architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md`, `README.md`) (after: T1)
+- [ ] G1 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_a_closure_that_nests_flat_map_1000_deep` and verify a body error naming the cap on a 2 MiB thread, no abort (after: T1)
+- [ ] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml given_flat_map_nesting_that_sums_to_the_cap` and verify the at-cap pipe runs to completion (after: T1)
+- [ ] G3 Run the ignored `pipe_depth_cap` measurement and verify the run-time `flat_map` probe overflows at no less than `4 * MAX_PIPE_DEPTH` (after: T2)
+- [ ] G4 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T1, T2, T3, G1, G2, G3)
