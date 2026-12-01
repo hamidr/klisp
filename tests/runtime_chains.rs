@@ -544,3 +544,12 @@ fn reference_heap_bytes(pipe: &klisp::PipeVal) -> usize {
         .sum();
     head + stages
 }
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_stage_prefix_id_when_debug_formatted_then_it_names_no_address() {
+    let pipe = from_list_pipe().append(klisp::PipeStage::Take(1));
+    let (id, _) = pipe.stage_prefixes().next().expect("one stage");
+    assert_eq!(format!("{id:?}"), "StagePrefixId(..)");
+    assert_eq!(format!("{id:#?}"), "StagePrefixId(..)");
+}

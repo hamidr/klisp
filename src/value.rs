@@ -282,8 +282,15 @@ pub struct PipeVal {
 /// allocation. An id names its prefix only while a pipe holding the prefix is
 /// alive; once the prefix is freed, a new one may reuse the id.
 #[cfg(feature = "pipe")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StagePrefixId(usize);
+
+#[cfg(feature = "pipe")]
+impl fmt::Debug for StagePrefixId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("StagePrefixId(..)")
+    }
+}
 
 #[cfg(feature = "pipe")]
 #[derive(Clone, Default)]
