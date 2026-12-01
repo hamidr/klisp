@@ -142,7 +142,7 @@ snapshot today.
 - [x] T7 Add the cap measurement test, set `MAX_PIPE_DEPTH` to at most a quarter of the measured overflow count, and record the figure in this ADR (`src/value.rs`, `tests/`, this ADR) (after: T6)
 - [x] G1 Run `cargo test --features pipe given_a_10000_stage_map_pipe` and verify the 10,000-stage chain builds, steps, encodes, decodes and drops on a 2 MiB thread (after: T3, T6)
 - [x] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml fused_run` and verify a 10,000-stage `map`/`filter` pipe runs on a 2 MiB thread with one operator for the run (after: T5, T6)
-- [ ] G3 Run the cap measurement test and verify `MAX_PIPE_DEPTH` is at most a quarter of the printed overflow count and the figure is recorded in this ADR (after: T7)
+- [x] G3 Run the cap measurement test and verify `MAX_PIPE_DEPTH` is at most a quarter of the printed overflow count and the figure is recorded in this ADR (after: T7)
 - [x] G4 Run `cargo test --features pipe given_a_300_stage_pipe_when_snapshotted` and verify resume from the journal and the `IoCache` snapshot (after: T3)
 - [x] G5 Run the nested-decode test and verify ADR-009's nested encoding of a 10-stage pipe decodes into the flat form (after: T3)
 - [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, G1, G2, G3, G4, G5)

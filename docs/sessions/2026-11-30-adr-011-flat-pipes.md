@@ -21,7 +21,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: cargo test --features pipe given_a_10000_stage_map_pipe: 1 passed
 - [x] S9 done p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
   result: cargo test --manifest-path klisp-lazyflow/Cargo.toml fused_run: 4 passed, incl. fused_run_of_10000_map_and_filter_stages_is_one_operator_on_a_2_mib_thread
-- [ ] S10 pending p1 gate required ADR-011 G3 Cap at most a quarter of measured overflow (after: S7)
+- [x] S10 done p1 gate required ADR-011 G3 Cap at most a quarter of measured overflow (after: S7)
+  result: PASS in main: overflow at 707 unfused operators (kind zip over once); 176 * 4 = 704 <= 707; recorded in ADR-011
 - [x] S11 done p1 gate required ADR-011 G4 300-stage journal and snapshot resume (after: S3, S17)
   result: cargo test --features pipe given_a_300_stage_pipe_when_snapshotted: 2 passed (linear 300-stage and zip of two 150-stage runs)
 - [x] S12 done p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
