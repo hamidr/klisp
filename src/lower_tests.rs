@@ -256,6 +256,7 @@ fn host_parser_composition() {
         SourceLimits {
             max_bytes: 1024,
             max_nesting: 3,
+            ..SourceLimits::default()
         },
     )
     .unwrap_err();
@@ -270,6 +271,7 @@ fn host_parser_composition() {
         SourceLimits {
             max_bytes: 10,
             max_nesting: 10,
+            ..SourceLimits::default()
         },
     )
     .unwrap_err();

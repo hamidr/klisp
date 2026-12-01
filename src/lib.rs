@@ -46,6 +46,7 @@ pub use artifact::{artifact_expanded_text, artifact_expanded_text_with, Artifact
 pub use ast::Pos;
 pub use budget::{
     Budget, BudgetExceeded, Limits, Unlimited, CANCEL_POLL_STEPS, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_PIPE_OPERATORS,
 };
 pub use diag::Diagnostic;
 #[cfg(feature = "pipe")]
@@ -72,7 +73,6 @@ pub use syntax::{
 #[cfg(feature = "pipe")]
 pub use value::{
     Func, FusableStage, Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId,
-    MAX_PIPE_DEPTH, MAX_PIPE_OPERATORS,
 };
 pub use value::{Key, ListVal, Value};
 

@@ -304,7 +304,8 @@ impl PipeStage {
     /// This stage as a [`FusableStage`] when it joins a fused run, else
     /// `None`. A maximal run of consecutive fusable stages lowers to one
     /// operator that applies them in a loop per element, and counts once
-    /// toward [`MAX_PIPE_DEPTH`]. Only `map`, `filter` and `filter_map` fuse.
+    /// toward [`PipeVal::expanded_operators`]. Only `map`, `filter` and
+    /// `filter_map` fuse.
     pub fn fusable(&self) -> Option<FusableStage<'_>> {
         match self {
             PipeStage::Map(func) => Some(FusableStage::Map(func)),
@@ -360,7 +361,6 @@ impl PipeStage {
 #[derive(Clone)]
 pub struct PipeVal {
     head: Arc<PipeHead>,
-    head_depth: usize,
     head_operators: usize,
     head_bytes: usize,
     reads_host_source: bool,
@@ -478,58 +478,6 @@ impl fmt::Debug for StageChain {
     }
 }
 
-/// Longest upstream operator chain a pipe may lower to, as counted by
-/// [`PipeVal::depth`]: the head, each stage that does not fuse, one per
-/// maximal run of fusable stages (see [`PipeStage::is_fusable`]), and one per
-/// `merge` or `zip` over its deepest input. A host runs a pipe by recursing
-/// once per operator on this chain, so a stage that would make it longer is a
-/// body error, and a stored pipe that is longer fails to decode. The value is
-/// under a quarter of the measured worst case (ADR-011 G3): a `zip` nesting
-/// of depth 895 overflows a 2 MiB thread while the bridge lowers it in a
-/// debug build (rustc 1.100.0, lazyflow 0.14.3, aarch64-darwin), the
-/// shallowest overflow of every probed stage kind and head that the cap does
-/// not refuse first. Pipes that `flat_map` compiles, or that io closures
-/// run, while a stream runs are charged against the same cap (ADR-013).
-#[cfg(feature = "pipe")]
-pub const MAX_PIPE_DEPTH: usize = 176;
-
-/// Most operators a pipe may build when it starts, as counted by
-/// [`PipeVal::expanded_operators`]: each use of a shared input counts its
-/// operators again, so a `merge` of one input with itself, nested n deep,
-/// counts about 2^(n+1) at depth n+1. A host may lower a shared input once,
-/// but starting the pipe builds one operator per use, so a stage, `merge` or
-/// `zip` that would pass this count is a body error, and a stored pipe that
-/// passes it fails to decode. The value is under half of the measured
-/// figure (ADR-011 G9): in a debug build the slowest probed shapes take 1.9
-/// to 2.7 us of start-up CPU per operator to reach their first element, so
-/// 36,764 or more operators start in 100 ms. ADR-011 records the observed
-/// start and teardown times at this cap per shape.
-#[cfg(feature = "pipe")]
-pub const MAX_PIPE_OPERATORS: usize = 16_384;
-
-#[cfg(feature = "pipe")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PipeRefusal {
-    TooDeep,
-    TooManyOperators,
-}
-
-#[cfg(feature = "pipe")]
-impl fmt::Display for PipeRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PipeRefusal::TooDeep => write!(
-                f,
-                "a pipe may chain at most {MAX_PIPE_DEPTH} stages, counting each run of map, filter and filter_map as one"
-            ),
-            PipeRefusal::TooManyOperators => write!(
-                f,
-                "a pipe may start at most {MAX_PIPE_OPERATORS} operators, counting each use of a shared input"
-            ),
-        }
-    }
-}
-
 #[cfg(feature = "pipe")]
 const WORD: usize = std::mem::size_of::<Value>();
 
@@ -541,12 +489,10 @@ fn saturating_sum(parts: impl IntoIterator<Item = usize>) -> usize {
 impl PipeVal {
     /// A pipe with no stages reading from `head`.
     pub fn new(head: PipeHead) -> PipeVal {
-        let deepest_input = head.inputs().map(|p| p.depth()).max().unwrap_or(0);
         let input_operators = saturating_sum(head.inputs().map(|p| p.expanded_operators()));
         let reads_host_source =
             matches!(head, PipeHead::Source { .. }) || head.inputs().any(|p| p.reads_host_source());
         PipeVal {
-            head_depth: deepest_input + 1,
             head_operators: input_operators.saturating_add(1),
             head_bytes: head_heap_bytes(&head),
             reads_host_source,
@@ -564,7 +510,6 @@ impl PipeVal {
     pub fn append(&self, stage: PipeStage) -> PipeVal {
         PipeVal {
             head: Arc::clone(&self.head),
-            head_depth: self.head_depth,
             head_operators: self.head_operators,
             head_bytes: self.head_bytes,
             reads_host_source: self.reads_host_source,
@@ -604,21 +549,12 @@ impl PipeVal {
         self.chain.len()
     }
 
-    /// Length of the longest upstream operator chain this pipe lowers to: the
-    /// head counts one, a `merge` or `zip` head adds its deepest input, each
-    /// unfused stage counts one, and each maximal run of fusable stages (see
-    /// [`PipeStage::is_fusable`]) counts one however long it is. The head's
-    /// count is fixed when the pipe is built and each chain link stores its
-    /// own, so this is `O(1)` and never walks the stages or the inputs.
-    pub fn depth(&self) -> usize {
-        self.head_depth + self.chain.operators()
-    }
-
-    /// Number of operators a host builds when this pipe starts: the operators
-    /// [`PipeVal::depth`] counts on this pipe's own chain plus every input's
-    /// count, once per use, so an input shared by two uses counts twice. The
-    /// sum saturates at `usize::MAX` and is fixed when the pipe is built, so
-    /// this is `O(1)` however the inputs are shared.
+    /// Number of operators a host builds when this pipe starts: the head, each
+    /// unfused stage, one per maximal run of fusable stages (see
+    /// [`PipeStage::is_fusable`]), plus every input's count, once per use, so
+    /// an input shared by two uses counts twice. The sum saturates at
+    /// `usize::MAX` and is fixed when the pipe is built, so this is `O(1)`
+    /// however the inputs are shared.
     pub fn expanded_operators(&self) -> usize {
         self.head_operators.saturating_add(self.chain.operators())
     }
@@ -636,12 +572,12 @@ impl PipeVal {
         self.head_bytes.saturating_add(self.chain.bytes())
     }
 
-    pub(crate) fn check_limits(&self) -> Result<(), PipeRefusal> {
-        if self.depth() > MAX_PIPE_DEPTH {
-            return Err(PipeRefusal::TooDeep);
-        }
-        if self.expanded_operators() > MAX_PIPE_OPERATORS {
-            return Err(PipeRefusal::TooManyOperators);
+    /// Refuses the pipe when [`PipeVal::expanded_operators`] exceeds `max_operators`.
+    pub fn check_operator_limit(&self, max_operators: usize) -> Result<(), String> {
+        if self.expanded_operators() > max_operators {
+            return Err(format!(
+                "a pipe may start at most {max_operators} operators, counting each use of a shared input"
+            ));
         }
         Ok(())
     }
@@ -907,8 +843,7 @@ impl PartialEq for PipeVal {
             if std::ptr::eq(a, b) {
                 continue;
             }
-            if (a.head_depth, a.head_operators, a.head_bytes)
-                != (b.head_depth, b.head_operators, b.head_bytes)
+            if (a.head_operators, a.head_bytes) != (b.head_operators, b.head_bytes)
                 || a.chain != b.chain
             {
                 return false;
@@ -946,7 +881,6 @@ impl fmt::Debug for PipeVal {
             head => out.field("head", head),
         };
         out.field("stages", &self.chain)
-            .field("depth", &self.depth())
             .field("expanded_operators", &self.expanded_operators())
             .finish()
     }

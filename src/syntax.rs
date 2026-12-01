@@ -11,13 +11,15 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
 /// Default maximum delimiter nesting depth (`(`, `[`, `{`).
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
-/// Bounds on source byte size and delimiter nesting depth.
+/// Bounds on source byte size, delimiter nesting depth, and decoded pipe operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceLimits {
     /// Maximum source length in bytes (across all included files combined).
     pub max_bytes: usize,
     /// Maximum delimiter nesting depth (`(`, `[`, `{`).
     pub max_nesting: usize,
+    /// Maximum expanded operator count for pipes decoded from text snapshots.
+    pub max_pipe_operators: usize,
 }
 
 impl Default for SourceLimits {
@@ -25,6 +27,7 @@ impl Default for SourceLimits {
         Self {
             max_bytes: DEFAULT_MAX_SOURCE_BYTES,
             max_nesting: DEFAULT_MAX_NESTING,
+            max_pipe_operators: crate::budget::DEFAULT_MAX_PIPE_OPERATORS,
         }
     }
 }

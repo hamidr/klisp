@@ -29,17 +29,22 @@ fn given_a_closure_chain_built_in_a_loop_when_called_and_dropped_on_a_host_threa
 }
 
 #[cfg(feature = "pipe")]
-fn pipe_chain(grow: &'static str, rounds: usize) -> Result<klisp::PipeVal, klisp::CallError> {
+fn pipe_chain_with_cap(
+    grow: &'static str,
+    rounds: usize,
+    max_pipe_operators: usize,
+) -> Result<klisp::PipeVal, klisp::CallError> {
     on_host_thread(move || {
         let src = format!(
             "(fn ^(io _) [s] (let [p (fold (fn [c p] {grow}) (pipe/from_list '(0)) (chars s))] (! (pipe/count p))))"
         );
         let f = declare("stages", &src).expect("declares");
         let text = "a".repeat(rounds);
+        let limits = Limits::unbounded(10_000_000).with_max_pipe_operators(max_pipe_operators);
         let step = f.step(
             &[Value::text(&text)],
             &klisp::Journal::new(),
-            &klisp::ChainLimits::unbounded(10_000_000),
+            &klisp::ChainLimits::new(limits),
         );
         match step.result? {
             klisp::StepResult::Pipe {
@@ -52,17 +57,22 @@ fn pipe_chain(grow: &'static str, rounds: usize) -> Result<klisp::PipeVal, klisp
 }
 
 #[cfg(feature = "pipe")]
+fn pipe_chain(grow: &'static str, rounds: usize) -> Result<klisp::PipeVal, klisp::CallError> {
+    pipe_chain_with_cap(grow, rounds, klisp::DEFAULT_MAX_PIPE_OPERATORS)
+}
+
+#[cfg(feature = "pipe")]
 const MAP_STAGE: &str = "(pipe/map p (fn [x] (+ x 1)))";
 
 #[cfg(feature = "pipe")]
 const TAKE_STAGE: &str = "(pipe/take p 1000)";
 
 #[cfg(feature = "pipe")]
-fn assert_stage_cap(err: klisp::CallError) {
-    assert!(
-        format!("{err:?}").contains(&format!("at most {} stages", klisp::MAX_PIPE_DEPTH)),
-        "expected the stage cap, got {err:?}"
-    );
+#[test]
+fn given_300_take_stages_when_stepped_then_they_are_accepted_without_depth_cap() {
+    let pipe = pipe_chain(TAKE_STAGE, 300).expect("300 take stages are accepted");
+    assert_eq!(pipe.stage_count(), 300);
+    assert_eq!(pipe.expanded_operators(), 301);
 }
 
 #[cfg(feature = "pipe")]
@@ -71,34 +81,44 @@ fn given_10000_map_stages_built_in_script_when_stepped_on_a_host_thread_then_the
 ) {
     let pipe = pipe_chain(MAP_STAGE, 10_000).expect("a fused map run is accepted");
     assert_eq!(pipe.stage_count(), 10_000);
-    assert_eq!(pipe.depth(), 2);
+    assert_eq!(pipe.expanded_operators(), 2);
 }
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_300_alternating_map_and_take_stages_when_stepped_then_the_unfused_chain_is_a_body_error() {
-    let err =
-        pipe_chain("(pipe/take (pipe/map p (fn [x] (+ x 1))) 1000)", 150).expect_err("refused");
-    assert_stage_cap(err);
+fn given_300_alternating_map_and_take_stages_when_stepped_then_they_are_accepted() {
+    let pipe = pipe_chain("(pipe/take (pipe/map p (fn [x] (+ x 1))) 1000)", 150)
+        .expect("300 alternating stages are accepted");
+    assert_eq!(pipe.stage_count(), 300);
+    assert_eq!(pipe.expanded_operators(), 301);
 }
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_take_stages_chained_past_the_cap_when_stepped_on_a_host_thread_then_it_is_a_body_error() {
-    assert_stage_cap(pipe_chain(TAKE_STAGE, 10_000).expect_err("refused"));
+fn given_stricter_limits_max_pipe_operators_when_stepped_then_pipe_past_cap_is_refused() {
+    let ok = pipe_chain_with_cap(TAKE_STAGE, 3, 4).expect("4 operators allowed");
+    assert_eq!(ok.expanded_operators(), 4);
+    let err = pipe_chain_with_cap(TAKE_STAGE, 4, 4).expect_err("5 operators refused");
+    assert!(
+        format!("{err:?}").contains("at most 4 operators"),
+        "expected operator cap error, got {err:?}"
+    );
 }
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_take_stages_exactly_at_the_cap_when_stepped_on_a_host_thread_then_they_are_accepted() {
-    let pipe = pipe_chain(TAKE_STAGE, klisp::MAX_PIPE_DEPTH - 1).expect("at the cap");
-    assert_eq!(pipe.depth(), klisp::MAX_PIPE_DEPTH);
-}
-
-#[cfg(feature = "pipe")]
-#[test]
-fn given_take_stages_one_past_the_cap_when_stepped_on_a_host_thread_then_it_is_a_body_error() {
-    assert_stage_cap(pipe_chain(TAKE_STAGE, klisp::MAX_PIPE_DEPTH).expect_err("refused"));
+fn given_looser_limits_max_pipe_operators_when_stepped_then_pipe_above_default_is_allowed() {
+    let self_merge = "(pipe/merge (cons p (cons p '())))";
+    let default_err = pipe_chain(self_merge, 14).expect_err("default cap refuses 32767 operators");
+    assert!(
+        format!("{default_err:?}").contains(&format!(
+            "at most {} operators",
+            klisp::DEFAULT_MAX_PIPE_OPERATORS
+        )),
+        "expected default operator cap, got {default_err:?}"
+    );
+    let pipe = pipe_chain_with_cap(self_merge, 14, 40_000).expect("looser cap allows");
+    assert_eq!(pipe.expanded_operators(), (1usize << 15) - 1);
 }
 
 #[cfg(feature = "pipe")]
@@ -122,7 +142,7 @@ fn given_a_map_run_split_by_a_take_when_counted_then_it_is_two_runs_plus_the_tak
         .append(map.clone())
         .append(map);
     assert_eq!(pipe.stage_count(), 5);
-    assert_eq!(pipe.depth(), 1 + 1 + 1 + 1);
+    assert_eq!(pipe.expanded_operators(), 1 + 1 + 1 + 1);
 }
 
 #[cfg(feature = "pipe")]
@@ -133,7 +153,7 @@ fn given_filter_and_filter_map_beside_map_when_counted_then_they_join_one_fused_
         .append(script_stage(MAP_STAGE))
         .append(script_stage("(pipe/filter_map p (fn [x] (some x)))"))
         .append(klisp::PipeStage::Enumerate);
-    assert_eq!(pipe.depth(), 1 + 1 + 1);
+    assert_eq!(pipe.expanded_operators(), 1 + 1 + 1);
 }
 
 #[cfg(feature = "pipe")]
@@ -210,7 +230,7 @@ fn given_each_stage_kind_when_asked_if_fusable_then_only_map_filter_and_filter_m
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_merge_and_zip_over_fused_runs_when_counted_then_each_combinator_adds_one_over_its_deepest_input(
+fn given_merge_and_zip_over_fused_runs_when_counted_then_expanded_operators_counts_each_input_and_run(
 ) {
     use klisp::{PipeHead, PipeStage, PipeVal};
     use std::sync::Arc;
@@ -219,18 +239,18 @@ fn given_merge_and_zip_over_fused_runs_when_counted_then_each_combinator_adds_on
     let taken = from_list_pipe()
         .append(PipeStage::Take(1))
         .append(PipeStage::Take(2));
-    assert_eq!(mapped.depth(), 2);
-    assert_eq!(taken.depth(), 3);
+    assert_eq!(mapped.expanded_operators(), 2);
+    assert_eq!(taken.expanded_operators(), 3);
     let merged = PipeVal::new(PipeHead::Merge(vec![
         Arc::new(mapped.clone()),
         Arc::new(taken),
     ]))
     .append(map.clone())
     .append(map);
-    assert_eq!(merged.depth(), 3 + 1 + 1);
+    assert_eq!(merged.expanded_operators(), 2 + 3 + 1 + 1);
     let zipped =
         PipeVal::new(PipeHead::Zip(Arc::new(merged), Arc::new(mapped))).append(PipeStage::Take(1));
-    assert_eq!(zipped.depth(), 5 + 1 + 1);
+    assert_eq!(zipped.expanded_operators(), 7 + 2 + 1 + 1);
 }
 
 #[cfg(feature = "pipe")]
@@ -273,7 +293,7 @@ fn given_stages_appended_one_by_one_when_iterated_then_stages_yields_them_in_app
         .collect();
     assert_eq!(order, [0, 1, 2, 3, 4]);
     assert_eq!(pipe.stage_count(), 5);
-    assert_eq!(pipe.depth(), 6);
+    assert_eq!(pipe.expanded_operators(), 6);
 }
 
 #[cfg(feature = "pipe")]
@@ -319,30 +339,11 @@ fn given_a_merge_of_4000_once_pipes_and_4000_fused_maps_built_in_script_when_ste
         }
     });
     assert_eq!(pipe.stage_count(), rounds);
-    assert_eq!(pipe.depth(), 1 + 1 + 1);
+    assert_eq!(pipe.expanded_operators(), rounds + 2);
     assert!(
         elapsed < std::time::Duration::from_secs(2),
         "building took {elapsed:?}"
     );
-}
-
-#[cfg(feature = "pipe")]
-fn reference_depth(pipe: &klisp::PipeVal) -> usize {
-    use klisp::PipeHead;
-    let deepest_input = match pipe.head() {
-        PipeHead::Merge(inputs) => inputs.iter().map(|p| reference_depth(p)).max(),
-        PipeHead::Zip(a, b) => Some(reference_depth(a).max(reference_depth(b))),
-        _ => None,
-    };
-    let mut operators = 0;
-    let mut previous_fuses = false;
-    for stage in pipe.stages() {
-        if !(stage.is_fusable() && previous_fuses) {
-            operators += 1;
-        }
-        previous_fuses = stage.is_fusable();
-    }
-    deepest_input.unwrap_or(0) + 1 + operators
 }
 
 #[cfg(feature = "pipe")]
@@ -387,21 +388,6 @@ fn every_head_kind_and_nested_merge_and_zip_with_shared_prefixes() -> [klisp::Pi
         zipped,
         nested,
     ]
-}
-
-#[cfg(feature = "pipe")]
-#[test]
-fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_counted_then_depth_matches_the_graph_walk(
-) {
-    use klisp::PipeVal;
-    let pipes = every_head_kind_and_nested_merge_and_zip_with_shared_prefixes();
-    for pipe in &pipes {
-        assert_eq!(pipe.depth(), reference_depth(pipe), "depth of {pipe:?}");
-    }
-    assert_eq!(
-        pipes.iter().map(PipeVal::depth).collect::<Vec<_>>(),
-        [1, 1, 1, 1, 3, 4, 5, 9, 12, 15]
-    );
 }
 
 #[cfg(feature = "pipe")]

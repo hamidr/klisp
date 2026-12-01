@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use klisp::{
-    ChainLimits, CompiledFn, DEFAULT_FUEL, Journal, MAX_PIPE_OPERATORS, PipeHead, PipeStage,
-    PipeTerminal, PipeVal, StepResult, Value, declare,
+    ChainLimits, CompiledFn, DEFAULT_FUEL, DEFAULT_MAX_PIPE_OPERATORS, Journal, PipeHead,
+    PipeStage, PipeTerminal, PipeVal, StepResult, Value, declare,
 };
 use klisp_lazyflow::{Pipe, PipeLimits, PipeRegistry, PullOperator, compile_pipe, run_terminal};
 use lazyflow::pull::ChunkFut;
@@ -181,7 +181,7 @@ fn given_8191_uses_of_one_source_headed_10000_stage_map_pipe_when_lowered_then_i
  {
     let (compiled, map) = map_template();
     let pipe = merge_of_uses(8_191, appended(source_pipe("oneshot"), &map, 10_000));
-    assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+    assert!(pipe.expanded_operators() <= DEFAULT_MAX_PIPE_OPERATORS);
     let calls = Arc::new(AtomicUsize::new(0));
     let took = lowering_time(&compiled, &pipe, single_use_source_registry(&calls));
     assert_eq!(
@@ -216,7 +216,7 @@ fn given_pipes_that_extend_one_long_prefix_by_one_distinct_take_when_their_merge
     let prefix = appended(once_pipe(), &map, 10_000);
     for extensions in [1_000, EXTENSIONS_AT_THE_CAP] {
         let pipe = merge_of_extensions(&prefix, PipeStage::Take, extensions);
-        assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+        assert!(pipe.expanded_operators() <= DEFAULT_MAX_PIPE_OPERATORS);
         let took = lowering_time(&compiled, &pipe, Arc::new(PipeRegistry::new()));
         assert!(
             took < BUDGET,
@@ -231,7 +231,7 @@ fn given_source_headed_pipes_that_extend_one_long_prefix_at_the_operator_cap_whe
     let (compiled, map) = map_template();
     let prefix = appended(source_pipe("oneshot"), &map, 10_000);
     let pipe = merge_of_extensions(&prefix, PipeStage::Take, EXTENSIONS_AT_THE_CAP);
-    assert_eq!(pipe.expanded_operators(), MAX_PIPE_OPERATORS);
+    assert_eq!(pipe.expanded_operators(), DEFAULT_MAX_PIPE_OPERATORS);
     let calls = Arc::new(AtomicUsize::new(0));
     let took = lowering_time(&compiled, &pipe, single_use_source_registry(&calls));
     assert_eq!(
@@ -281,7 +281,7 @@ fn given_a_merge_of_pipes_each_extending_the_previous_one_at_the_operator_cap_wh
         ),
     ] {
         let pipe = merge_of_chained_extensions(base, &map, CHAINED_EXTENSIONS_AT_THE_CAP);
-        assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+        assert!(pipe.expanded_operators() <= DEFAULT_MAX_PIPE_OPERATORS);
         let calls = Arc::new(AtomicUsize::new(0));
         let took = lowering_time(&compiled, &pipe, single_use_source_registry(&calls));
         assert_eq!(
@@ -548,7 +548,7 @@ fn measure_run_start_time_per_expanded_operator() {
         BUDGET.as_nanos() / worst.as_nanos()
     );
     let undrained: Vec<Duration> = (0..REPEATS)
-        .map(|_| host.first_element(Shape::SelfMerge.build(MAX_PIPE_OPERATORS, &map)))
+        .map(|_| host.first_element(Shape::SelfMerge.build(DEFAULT_MAX_PIPE_OPERATORS, &map)))
         .collect();
     println!(
         "SelfMerge at the cap, {REPEATS} starts without draining aborted tasks: {undrained:?}, then {:?} to drain",
@@ -556,7 +556,7 @@ fn measure_run_start_time_per_expanded_operator() {
     );
     for shape in SHAPES {
         let starts: Vec<Start> = (0..REPEATS)
-            .map(|_| host.start(shape.build(MAX_PIPE_OPERATORS, &map)))
+            .map(|_| host.start(shape.build(DEFAULT_MAX_PIPE_OPERATORS, &map)))
             .collect();
         let slowest = starts.iter().map(|s| s.first).max().expect("repeats");
         let teardown = starts.iter().map(|s| s.teardown).max().expect("repeats");

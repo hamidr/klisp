@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use klisp::{
-    ChainLimits, DEFAULT_FUEL, Journal, MAX_PIPE_OPERATORS, PipeHead, PipeTerminal, PipeVal,
-    StepResult, Value, declare,
+    ChainLimits, DEFAULT_FUEL, DEFAULT_MAX_PIPE_OPERATORS, Journal, PipeHead, PipeTerminal,
+    PipeVal, StepResult, Value, declare,
 };
 use klisp_lazyflow::{PipeLimits, PipeRegistry, compile_pipe};
 
@@ -64,7 +64,7 @@ fn given_a_merge_of_pipes_each_extending_the_previous_one_at_the_operator_cap_wh
         },
     );
     let pipe = PipeVal::new(PipeHead::Merge(chain.collect()));
-    assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+    assert!(pipe.expanded_operators() <= DEFAULT_MAX_PIPE_OPERATORS);
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
     let lowered = compile_pipe(

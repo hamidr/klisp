@@ -181,6 +181,14 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.charged = 0;
     }
 
+    #[cfg(feature = "pipe")]
+    pub(crate) fn pipe_stage(&self, stage: crate::value::PipeVal, pos: Pos) -> Result<Value, Stop> {
+        if let Err(msg) = stage.check_operator_limit(self.limits.max_pipe_operators) {
+            return body_error(msg, pos);
+        }
+        Ok(Value::Pipe(crate::value::Pipe(Arc::new(stage))))
+    }
+
     pub(crate) fn call_top(&mut self, args: Vec<Value>) -> Result<Value, Stop> {
         let f = Value::Func(Func(Callable::Closure {
             chunk_id: self.program.entry_chunk,
@@ -226,12 +234,14 @@ impl<'p, 'l> Machine<'p, 'l> {
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
-                Ok(VmStep::Done(Value::Pipe(crate::value::Pipe(Arc::new(
+                let pipe = self.pipe_stage(
                     crate::value::PipeVal::new(crate::value::PipeHead::Source {
                         name: name.clone(),
                         args,
                     }),
-                )))))
+                    pos,
+                )?;
+                Ok(VmStep::Done(pipe))
             }
             Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
                 if self.depth >= self.limits.max_depth {
@@ -313,12 +323,13 @@ impl<'p, 'l> Machine<'p, 'l> {
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
-                Ok(Value::Pipe(crate::value::Pipe(Arc::new(
+                self.pipe_stage(
                     crate::value::PipeVal::new(crate::value::PipeHead::Source {
                         name: name.clone(),
                         args,
                     }),
-                ))))
+                    pos,
+                )
             }
             Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
                 self.run_closure(*chunk_id, captures, args, pos)
@@ -546,12 +557,13 @@ impl<'p, 'l> Machine<'p, 'l> {
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
-                let res = Value::Pipe(crate::value::Pipe(Arc::new(crate::value::PipeVal::new(
-                    crate::value::PipeHead::Source {
+                let res = self.pipe_stage(
+                    crate::value::PipeVal::new(crate::value::PipeHead::Source {
                         name: Arc::clone(name),
                         args,
-                    },
-                ))));
+                    }),
+                    pos,
+                )?;
                 if is_tail {
                     if let Some(popped) = frames.pop() {
                         self.release_frame(&popped);

@@ -232,6 +232,7 @@ fn given_custom_source_limits_on_dialect_when_declared_then_byte_and_nesting_cap
     let small_bytes = Dialect::new().with_source_limits(SourceLimits {
         max_bytes: 20,
         max_nesting: 100,
+        ..SourceLimits::default()
     });
     let err_bytes = declare_with(&small_bytes, "f", "(fn [x] (+ x 123456789))").unwrap_err();
     assert!(
@@ -243,6 +244,7 @@ fn given_custom_source_limits_on_dialect_when_declared_then_byte_and_nesting_cap
     let shallow_nest = Dialect::new().with_source_limits(SourceLimits {
         max_bytes: 65_536,
         max_nesting: 3,
+        ..SourceLimits::default()
     });
     let err_nest = declare_with(&shallow_nest, "f", "(fn [x] (+ 1 (+ 2 (+ 3 x))))").unwrap_err();
     assert!(

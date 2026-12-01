@@ -2074,9 +2074,9 @@ fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_fro
         .count();
     assert_eq!(splitters, 4);
     assert!(
-        pipe.depth() < 16,
-        "depth {} is not well under the cap",
-        pipe.depth()
+        pipe.expanded_operators() < 16,
+        "expanded_operators {} is not well under 16",
+        pipe.expanded_operators()
     );
     let (from_cache, from_journal) =
         resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(2));
@@ -2137,49 +2137,12 @@ fn snapshot_text_pending(terminal_pipe: crate::PipeVal) -> String {
 }
 
 #[cfg(feature = "pipe")]
-fn assert_refused_past_the_pipe_cap(decoded: Result<IoCache, crate::ArtifactError>) {
-    let err = decoded.expect_err("decoding refuses the pipe");
-    let cap = format!("at most {} stages", crate::MAX_PIPE_DEPTH);
-    assert!(
-        matches!(&err, crate::ArtifactError::InvalidFormat(msg) if msg.contains(&cap)),
-        "expected an error naming {cap}, got {err:?}"
-    );
-}
-
-#[cfg(feature = "pipe")]
 #[test]
-fn given_a_snapshot_pending_a_pipe_one_stage_past_the_cap_when_decoded_then_it_fails_naming_the_cap(
-) {
-    let text = snapshot_text_pending(take_pipe(crate::MAX_PIPE_DEPTH));
-    assert_refused_past_the_pipe_cap(IoCache::from_text(&text));
-}
-
-#[cfg(feature = "pipe")]
-#[test]
-fn given_a_snapshot_pending_a_merge_whose_input_reaches_past_the_cap_when_decoded_then_it_fails_naming_the_cap(
-) {
-    let input = take_pipe(crate::MAX_PIPE_DEPTH - 1);
-    let merged = crate::PipeVal::new(crate::PipeHead::Merge(vec![Arc::new(input)]));
-    let text = snapshot_text_pending(merged);
-    assert_refused_past_the_pipe_cap(IoCache::from_text(&text));
-}
-
-#[cfg(feature = "pipe")]
-#[test]
-fn given_a_snapshot_holding_a_pipe_value_past_the_cap_when_decoded_then_it_fails_naming_the_cap() {
-    let (_, mut cache, _) = suspended_counting(from_list_123());
-    let deep = Value::Pipe(crate::Pipe(Arc::new(take_pipe(crate::MAX_PIPE_DEPTH))));
-    cache.snapshot.as_mut().expect("suspended").args = vec![deep];
-    assert_refused_past_the_pipe_cap(IoCache::from_text(&cache.to_text()));
-}
-
-#[cfg(feature = "pipe")]
-#[test]
-fn given_a_snapshot_pending_a_pipe_exactly_at_the_cap_when_decoded_then_it_restores() {
-    let pipe = take_pipe(crate::MAX_PIPE_DEPTH - 1);
-    assert_eq!(pipe.depth(), crate::MAX_PIPE_DEPTH);
+fn given_a_snapshot_pending_300_take_stages_when_decoded_then_it_restores() {
+    let pipe = take_pipe(300);
+    assert_eq!(pipe.expanded_operators(), 301);
     let text = snapshot_text_pending(pipe.clone());
-    let restored = IoCache::from_text(&text).expect("a pipe at the cap decodes");
+    let restored = IoCache::from_text(&text).expect("300 take stages decode");
     let pending = restored.snapshot.and_then(|s| s.pending_pipe);
     assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
 }
@@ -2191,7 +2154,7 @@ fn given_a_snapshot_pending_a_10000_stage_map_pipe_when_decoded_then_the_fused_r
     let pipe = (0..10_000).fold(from_list_123(), |p, _| {
         p.append(crate::PipeStage::Map(reverse_func()))
     });
-    assert_eq!(pipe.depth(), 2);
+    assert_eq!(pipe.expanded_operators(), 2);
     let text = snapshot_text_pending(pipe.clone());
     let limits = crate::SourceLimits {
         max_bytes: text.len(),
@@ -2204,14 +2167,50 @@ fn given_a_snapshot_pending_a_10000_stage_map_pipe_when_decoded_then_the_fused_r
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_snapshot_pending_maps_split_by_takes_past_the_cap_when_decoded_then_it_fails_naming_the_cap(
-) {
-    let pipe = (0..crate::MAX_PIPE_DEPTH as i64).fold(from_list_123(), |p, n| {
-        p.append(crate::PipeStage::Map(reverse_func()))
-            .append(crate::PipeStage::Take(n))
-    });
-    let text = snapshot_text_pending(pipe);
-    assert_refused_past_the_pipe_cap(IoCache::from_text(&text));
+fn given_stricter_source_limits_max_pipe_operators_when_decoded_then_pipe_past_cap_is_refused() {
+    let pipe4 = take_pipe(3);
+    let pipe5 = take_pipe(4);
+    assert_eq!(pipe4.expanded_operators(), 4);
+    assert_eq!(pipe5.expanded_operators(), 5);
+    let limits = crate::SourceLimits {
+        max_pipe_operators: 4,
+        ..crate::SourceLimits::default()
+    };
+    let text4 = snapshot_text_pending(pipe4.clone());
+    let restored = IoCache::from_text_with(&text4, limits).expect("4 operators decode");
+    assert_eq!(
+        restored.snapshot.and_then(|s| s.pending_pipe),
+        Some(crate::PipeTerminal::Count(Arc::new(pipe4)))
+    );
+
+    let text5 = snapshot_text_pending(pipe5);
+    let err = IoCache::from_text_with(&text5, limits).expect_err("5 operators refused");
+    assert!(
+        matches!(&err, crate::ArtifactError::InvalidFormat(msg) if msg.contains("at most 4 operators")),
+        "expected operator cap error, got {err:?}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_looser_source_limits_max_pipe_operators_when_decoded_then_pipe_above_default_is_allowed() {
+    let pipe = merge_of_one_shared_input_nested(14);
+    assert!(pipe.expanded_operators() > crate::DEFAULT_MAX_PIPE_OPERATORS);
+    let text = snapshot_text_pending(pipe.clone());
+    let default_err = IoCache::from_text(&text).expect_err("default cap refuses");
+    assert!(
+        matches!(&default_err, crate::ArtifactError::InvalidFormat(msg) if msg.contains(&operator_cap_message())),
+        "expected default operator cap, got {default_err:?}"
+    );
+    let looser = crate::SourceLimits {
+        max_pipe_operators: pipe.expanded_operators(),
+        ..crate::SourceLimits::default()
+    };
+    let restored = IoCache::from_text_with(&text, looser).expect("looser cap decodes");
+    assert_eq!(
+        restored.snapshot.and_then(|s| s.pending_pipe),
+        Some(crate::PipeTerminal::Count(Arc::new(pipe)))
+    );
 }
 
 #[cfg(feature = "pipe")]
@@ -2282,7 +2281,7 @@ fn given_a_snapshot_pending_nested_merge_and_zip_over_fused_runs_when_decoded_th
         .append(PipeStage::Take(5))
         .append(map())
         .append(PipeStage::Filter(reverse_func()));
-    assert_eq!(pipe.depth(), 10);
+    let expected_operators = pipe.expanded_operators();
     let text = snapshot_text_pending(pipe.clone());
     let restored = IoCache::from_text(&text).expect("decodes");
     let Some(crate::PipeTerminal::Count(decoded)) = restored.snapshot.and_then(|s| s.pending_pipe)
@@ -2290,12 +2289,12 @@ fn given_a_snapshot_pending_nested_merge_and_zip_over_fused_runs_when_decoded_th
         panic!("expected a pending pipe/count");
     };
     assert_eq!(*decoded, pipe);
-    assert_eq!(decoded.depth(), pipe.depth());
+    assert_eq!(decoded.expanded_operators(), expected_operators);
     let PipeHead::Zip(decoded_merge, decoded_left) = decoded.head() else {
         panic!("expected a zip head");
     };
-    assert_eq!(decoded_merge.depth(), 7);
-    assert_eq!(decoded_left.depth(), 4);
+    assert_eq!(decoded_left.expanded_operators(), 4);
+    assert!(decoded_merge.expanded_operators() > decoded_left.expanded_operators());
 }
 
 #[cfg(feature = "pipe")]
@@ -2322,7 +2321,7 @@ fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_o
                 panic!("expected pipe/count, got {terminal:?}");
             };
             assert_eq!(pipe.stage_count(), 10_000);
-            assert_eq!(pipe.depth(), 2);
+            assert_eq!(pipe.expanded_operators(), 2);
             let sized = |text: &str| crate::SourceLimits {
                 max_bytes: text.len(),
                 ..crate::SourceLimits::default()
@@ -2336,7 +2335,7 @@ fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_o
                 panic!("expected a pending pipe/count after decoding");
             };
             assert_eq!(&decoded, pipe);
-            assert_eq!(decoded.depth(), 2);
+            assert_eq!(decoded.expanded_operators(), 2);
             let cmd = terminal.to_journal_command();
             let Value::Tuple(table) = &cmd.args[0] else {
                 panic!("expected a pipe node table, got {:?}", cmd.args[0]);
@@ -2394,17 +2393,17 @@ fn suspended_on_combinators_nested_by_fold(
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_pipe_of_nested_merges_at_the_cap_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
+fn given_a_pipe_of_200_nested_merges_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
     let (f, args, cache, terminal) = suspended_on_combinators_nested_by_fold(
         "(pipe/from_list '(0 1))",
         "(pipe/merge (cons q '()))",
-        crate::MAX_PIPE_DEPTH - 1,
+        200,
     );
     let crate::PipeTerminal::Count(pipe) = &terminal else {
         panic!("expected pipe/count");
     };
-    assert_eq!(pipe.depth(), crate::MAX_PIPE_DEPTH);
+    assert_eq!(pipe.expanded_operators(), 201);
     let (from_cache, from_journal) =
         resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(2));
     assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(2))));
@@ -2413,17 +2412,17 @@ fn given_a_pipe_of_nested_merges_at_the_cap_when_snapshotted_mid_run_then_it_res
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_pipe_of_nested_zips_at_the_cap_projected_by_fst_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
+fn given_a_pipe_of_200_nested_zips_projected_by_fst_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
     let (f, args, cache, terminal) = suspended_on_combinators_nested_by_fold(
         "(pipe/take (pipe/from_list '(0 1)) 2)",
         "(pipe/map (pipe/zip q (pipe/once 0)) fst)",
-        (crate::MAX_PIPE_DEPTH - 2) / 2,
+        200,
     );
     let crate::PipeTerminal::Count(pipe) = &terminal else {
         panic!("expected pipe/count");
     };
-    assert_eq!(pipe.depth(), crate::MAX_PIPE_DEPTH);
+    assert_eq!(pipe.expanded_operators(), 2 + 200 * 3);
     let (from_cache, from_journal) =
         resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(1));
     assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(1))));
@@ -2701,13 +2700,13 @@ fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_i
         }
     }
     let pipe = merge_of_one_shared_input_nested(8);
-    assert_eq!(pipe.depth(), 9);
+    assert_eq!(pipe.expanded_operators(), (1usize << 9) - 1);
     let restored = IoCache::from_text(&snapshot_text_pending(pipe)).expect("decodes");
     let Some(crate::PipeTerminal::Count(decoded)) = restored.snapshot.and_then(|s| s.pending_pipe)
     else {
         panic!("expected a pending pipe/count");
     };
-    assert_eq!(decoded.depth(), 9);
+    assert_eq!(decoded.expanded_operators(), (1usize << 9) - 1);
     assert_merges_of_one_shared_input(&decoded, 8);
 }
 
@@ -2732,7 +2731,7 @@ fn self_merges_nested_by_fold(levels: usize) -> Result<crate::PipeTerminal, crat
 
 #[cfg(feature = "pipe")]
 fn operator_cap_message() -> String {
-    format!("at most {} operators", crate::MAX_PIPE_OPERATORS)
+    format!("at most {} operators", crate::DEFAULT_MAX_PIPE_OPERATORS)
 }
 
 #[cfg(feature = "pipe")]
@@ -3047,7 +3046,7 @@ fn given_equal_inputs_in_separate_arcs_when_encoded_then_snapshot_and_journal_ma
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_then_it_is_refused_at_the_cap_without_overflow(
+fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_then_it_decodes_and_drops_without_overflow(
 ) {
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
@@ -3063,7 +3062,14 @@ fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_t
                 max_bytes: text.len(),
                 ..crate::SourceLimits::default()
             };
-            assert_refused_past_the_pipe_cap(IoCache::from_text_with(&text, limits));
+            let restored = IoCache::from_text_with(&text, limits).expect("5000 merges decode");
+            let Some(crate::PipeTerminal::Count(pipe)) =
+                restored.snapshot.and_then(|s| s.pending_pipe)
+            else {
+                panic!("expected pending pipe/count");
+            };
+            assert_eq!(pipe.expanded_operators(), 5_001);
+            drop(pipe);
         })
         .expect("spawns")
         .join()
@@ -3272,17 +3278,27 @@ fn given_a_pipe_table_whose_extend_base_is_missing_later_itself_or_not_an_index_
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_pipe_table_whose_extend_node_passes_the_depth_cap_when_decoded_then_it_is_refused_even_off_the_root(
+fn given_a_pipe_table_whose_extend_node_passes_the_operator_cap_when_decoded_then_it_is_refused_even_off_the_root(
 ) {
-    let at_cap: Vec<String> = (0..crate::MAX_PIPE_DEPTH - 1)
-        .map(|n| format!("[\"take\" {n}]"))
-        .collect();
-    let base = format!("[\"chain\" [\"from_list\" [1 2 3]] [{}]]", at_cap.join(" "));
+    let base = "[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 0] [\"take\" 1] [\"take\" 2]]]";
     let at_cap_alone = format!("[\"pipes\" [{base}] 0]");
+    let past = format!("[\"pipes\" [{base} [\"extend\" 0 [[\"take\" 3]]]] 0]");
+    let limits = crate::SourceLimits {
+        max_pipe_operators: 4,
+        ..crate::SourceLimits::default()
+    };
+    let template = snapshot_text_pending(from_list_123());
+    let marker = "[\"pipes\" [[\"from_list\" [1 2 3]]] 0]";
+    assert!(template.contains(marker));
+    let at_cap_text = template.replace(marker, &at_cap_alone);
     assert!(
-        decode_with_pipe_table(&at_cap_alone).is_ok(),
+        IoCache::from_text_with(&at_cap_text, limits).is_ok(),
         "the base is at the cap"
     );
-    let past = format!("[\"pipes\" [{base} [\"extend\" 0 [[\"take\" 0]]]] 0]");
-    assert_refused_past_the_pipe_cap(decode_with_pipe_table(&past));
+    let past_text = template.replace(marker, &past);
+    let err = IoCache::from_text_with(&past_text, limits).expect_err("off-root extend refused");
+    assert!(
+        matches!(&err, crate::ArtifactError::InvalidFormat(msg) if msg.contains("at most 4 operators")),
+        "expected operator cap error, got {err:?}"
+    );
 }

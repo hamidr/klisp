@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use klisp::{
     BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn, DEFAULT_FUEL,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, FusableStage, Journal, Limits, MAX_PIPE_DEPTH,
-    PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId, StepResult, Unlimited, Value,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_PIPE_OPERATORS, DEFAULT_MAX_STEPS, Func, FusableStage, Journal,
+    Limits, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId, StepResult, Unlimited,
+    Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
 use lazyflow::pull::ChunkFut;
@@ -34,6 +35,8 @@ pub struct PipeLimits {
     pub max_memory_bytes: Option<usize>,
     /// Maximum non-tail recursion stack depth for per-element closure invocations.
     pub max_depth: usize,
+    /// Maximum expanded operator count for pipes lowered or built during stream execution.
+    pub max_pipe_operators: usize,
     /// Maximum number of IO steps permitted inside a single `pipe/eval_map` or `pipe/for_each` element closure.
     pub max_steps_per_element: usize,
     /// Cooperative cancellation token shared with the underlying [`lazyflow::Pipe`].
@@ -48,6 +51,7 @@ impl std::fmt::Debug for PipeLimits {
             .field("max_elements", &self.max_elements)
             .field("max_memory_bytes", &self.max_memory_bytes)
             .field("max_depth", &self.max_depth)
+            .field("max_pipe_operators", &self.max_pipe_operators)
             .field("max_steps_per_element", &self.max_steps_per_element)
             .field("is_cancelled", &self.cancel.is_cancelled())
             .finish()
@@ -62,6 +66,7 @@ impl Default for PipeLimits {
             max_elements: 100_000,
             max_memory_bytes: None,
             max_depth: DEFAULT_MAX_DEPTH,
+            max_pipe_operators: DEFAULT_MAX_PIPE_OPERATORS,
             max_steps_per_element: DEFAULT_MAX_STEPS,
             cancel: CancelToken::new(),
         }
@@ -101,6 +106,12 @@ impl PipeLimits {
     /// Sets the maximum non-tail recursion stack depth for per-element evaluations.
     pub fn with_max_depth(mut self, max_depth: usize) -> Self {
         self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the maximum expanded operator count for pipes lowered or built during stream execution.
+    pub fn with_max_pipe_operators(mut self, max_pipe_operators: usize) -> Self {
+        self.max_pipe_operators = max_pipe_operators;
         self
     }
 
@@ -317,6 +328,7 @@ fn eval_pure_func(
     let elem_limits = Limits {
         fuel: limits.per_element_fuel,
         max_depth: limits.max_depth,
+        max_pipe_operators: limits.max_pipe_operators,
         cancel: &cancel_fn,
         budget: budget_ref,
     };
@@ -335,7 +347,6 @@ fn eval_io_func<'a>(
     registry: Arc<PipeRegistry>,
     limits: PipeLimits,
     state: Arc<StreamBudgetState>,
-    base: usize,
 ) -> Pin<Box<dyn Future<Output = Result<Value, PipeError>> + Send + 'a>> {
     Box::pin(async move {
         let mut sub_journal = Journal::new();
@@ -358,6 +369,7 @@ fn eval_io_func<'a>(
                 let elem_limits = Limits {
                     fuel: limits.per_element_fuel,
                     max_depth: limits.max_depth,
+                    max_pipe_operators: limits.max_pipe_operators,
                     cancel: &cancel_fn,
                     budget: budget_ref,
                 };
@@ -385,30 +397,22 @@ fn eval_io_func<'a>(
                 }
                 Ok(StepResult::Pipe { terminal, .. }) => {
                     let jcmd = terminal.to_journal_command();
-                    let outcome = match charge_nesting(base, terminal_pipe(&terminal)) {
-                        Ok(()) => {
-                            let mut join_set = tokio::task::JoinSet::new();
-                            let compiled = Arc::clone(&compiled);
-                            let registry = Arc::clone(&registry);
-                            let limits = limits.clone();
-                            let state = Arc::clone(&state);
-                            join_set.spawn(async move {
-                                run_terminal_with_state(
-                                    compiled, &terminal, registry, &limits, state, base,
-                                )
-                                .await
-                            });
-                            match join_set.join_next().await {
-                                Some(Ok(res)) => res,
-                                Some(Err(join_err)) => Err(PipeError::from(format!(
-                                    "nested pipe terminal task failed: {join_err}"
-                                ))),
-                                None => Err(PipeError::from(
-                                    "nested pipe terminal task ended without a result",
-                                )),
-                            }
-                        }
-                        Err(err) => Err(err),
+                    let mut join_set = tokio::task::JoinSet::new();
+                    let compiled = Arc::clone(&compiled);
+                    let registry = Arc::clone(&registry);
+                    let limits = limits.clone();
+                    let state = Arc::clone(&state);
+                    join_set.spawn(async move {
+                        run_terminal_with_state(compiled, &terminal, registry, &limits, state).await
+                    });
+                    let outcome = match join_set.join_next().await {
+                        Some(Ok(res)) => res,
+                        Some(Err(join_err)) => Err(PipeError::from(format!(
+                            "nested pipe terminal task failed: {join_err}"
+                        ))),
+                        None => Err(PipeError::from(
+                            "nested pipe terminal task ended without a result",
+                        )),
                     };
                     match outcome {
                         Ok(res) => sub_journal.push(jcmd.name, jcmd.args, res),
@@ -570,31 +574,10 @@ pub fn compile_pipe_with_state(
     limits: &PipeLimits,
     state: Arc<StreamBudgetState>,
 ) -> Result<Pipe<Value>, PipeError> {
-    compile_nested(compiled, pipe_val, registry, limits, state, 0)
-}
-
-fn compile_nested(
-    compiled: Arc<CompiledFn>,
-    pipe_val: &PipeVal,
-    registry: Arc<PipeRegistry>,
-    limits: &PipeLimits,
-    state: Arc<StreamBudgetState>,
-    base: usize,
-) -> Result<Pipe<Value>, PipeError> {
-    let inner_base = base.saturating_add(pipe_val.depth());
-    Lowering::new(compiled, registry, limits, state, inner_base).pipe(pipe_val)
-}
-
-fn charge_nesting(base: usize, inner: &PipeVal) -> Result<(), PipeError> {
-    let depth = base.saturating_add(inner.depth());
-    if depth > MAX_PIPE_DEPTH {
-        return Err(PipeError::from(format!(
-            "pipe nesting exceeds MAX_PIPE_DEPTH ({MAX_PIPE_DEPTH}): an inner pipe of depth {} \
-             would run under {base} enclosing operators",
-            inner.depth()
-        )));
-    }
-    Ok(())
+    pipe_val
+        .check_operator_limit(limits.max_pipe_operators)
+        .map_err(PipeError::from)?;
+    Lowering::new(compiled, registry, limits, state).pipe(pipe_val)
 }
 
 struct Lowering<'a> {
@@ -602,7 +585,6 @@ struct Lowering<'a> {
     registry: Arc<PipeRegistry>,
     limits: &'a PipeLimits,
     state: Arc<StreamBudgetState>,
-    inner_base: usize,
     lowered_inputs: HashMap<*const PipeVal, Pipe<Value>>,
     plans: PrefixPlans<'a>,
 }
@@ -613,14 +595,12 @@ impl<'a> Lowering<'a> {
         registry: Arc<PipeRegistry>,
         limits: &'a PipeLimits,
         state: Arc<StreamBudgetState>,
-        inner_base: usize,
     ) -> Lowering<'a> {
         Lowering {
             compiled,
             registry,
             limits,
             state,
-            inner_base,
             lowered_inputs: HashMap::new(),
             plans: PrefixPlans::default(),
         }
@@ -650,7 +630,6 @@ impl<'a> Lowering<'a> {
                     &self.registry,
                     self.limits,
                     &self.state,
-                    self.inner_base,
                 ),
             };
         }
@@ -1177,7 +1156,6 @@ fn lower_stage(
     registry: &Arc<PipeRegistry>,
     limits: &PipeLimits,
     state: &Arc<StreamBudgetState>,
-    inner_base: usize,
 ) -> Pipe<Value> {
     let compiled = Arc::clone(compiled);
     let lim = limits.clone();
@@ -1205,14 +1183,12 @@ fn lower_stage(
                         "pipe/flat_map closure must return (pipe T)",
                     ));
                 };
-                charge_nesting(inner_base, &inner_pipe.0)?;
-                compile_nested(
+                compile_pipe_with_state(
                     Arc::clone(&compiled),
                     &inner_pipe.0,
                     Arc::clone(&registry),
                     &lim,
                     Arc::clone(&st),
-                    inner_base,
                 )
             })
             .flatten()
@@ -1270,7 +1246,6 @@ fn lower_stage(
                     Arc::clone(&registry),
                     lim.clone(),
                     Arc::clone(&st),
-                    inner_base,
                 )
             })
         }
@@ -1295,17 +1270,7 @@ pub async fn run_terminal(
     limits: &PipeLimits,
 ) -> Result<Value, PipeError> {
     let state = Arc::new(StreamBudgetState::new());
-    run_terminal_with_state(compiled, terminal, registry, limits, state, 0).await
-}
-
-fn terminal_pipe(terminal: &PipeTerminal) -> &PipeVal {
-    match terminal {
-        PipeTerminal::Collect(pipe)
-        | PipeTerminal::First(pipe)
-        | PipeTerminal::Count(pipe)
-        | PipeTerminal::Fold { pipe, .. }
-        | PipeTerminal::ForEach { pipe, .. } => pipe,
-    }
+    run_terminal_with_state(compiled, terminal, registry, limits, state).await
 }
 
 async fn run_terminal_with_state(
@@ -1314,17 +1279,16 @@ async fn run_terminal_with_state(
     registry: Arc<PipeRegistry>,
     limits: &PipeLimits,
     state: Arc<StreamBudgetState>,
-    base: usize,
 ) -> Result<Value, PipeError> {
     state.check_cancel(limits)?;
     match terminal {
         PipeTerminal::Collect(pipe_val) => {
-            let pipe = compile_nested(compiled, pipe_val, registry, limits, state, base)?;
+            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
             let items = pipe.collect().await?;
             Ok(Value::list(items))
         }
         PipeTerminal::First(pipe_val) => {
-            let pipe = compile_nested(compiled, pipe_val, registry, limits, state, base)?;
+            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
             let first = pipe.first().await?;
             Ok(match first {
                 Some(v) => Value::some(v),
@@ -1332,18 +1296,17 @@ async fn run_terminal_with_state(
             })
         }
         PipeTerminal::Count(pipe_val) => {
-            let pipe = compile_nested(compiled, pipe_val, registry, limits, state, base)?;
+            let pipe = compile_pipe_with_state(compiled, pipe_val, registry, limits, state)?;
             let n = pipe.count().await?;
             Ok(Value::Int(n as i64))
         }
         PipeTerminal::Fold { pipe, init, step } => {
-            let up = compile_nested(
+            let up = compile_pipe_with_state(
                 Arc::clone(&compiled),
                 pipe,
                 registry,
                 limits,
                 Arc::clone(&state),
-                base,
             )?;
             let init = init.clone();
             let step = step.clone();
@@ -1365,15 +1328,13 @@ async fn run_terminal_with_state(
             .await?
         }
         PipeTerminal::ForEach { pipe, action } => {
-            let up = compile_nested(
+            let up = compile_pipe_with_state(
                 Arc::clone(&compiled),
                 pipe,
                 Arc::clone(&registry),
                 limits,
                 Arc::clone(&state),
-                base,
             )?;
-            let action_base = base.saturating_add(pipe.depth());
             let action = action.clone();
             let lim = limits.clone();
             let st = Arc::clone(&state);
@@ -1387,8 +1348,7 @@ async fn run_terminal_with_state(
                 let st = Arc::clone(&st);
                 let count_clone = Arc::clone(&count_clone);
                 async move {
-                    eval_io_func(compiled, action, vec![elem], registry, lim, st, action_base)
-                        .await?;
+                    eval_io_func(compiled, action, vec![elem], registry, lim, st).await?;
                     count_clone.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 }
@@ -2001,7 +1961,6 @@ mod tests {
             Arc::new(PipeRegistry::new()),
             limits,
             state,
-            0,
         )
         .await
     }
@@ -2045,19 +2004,10 @@ mod tests {
             Arc::clone(&registry),
             &limits,
             Arc::clone(&state),
-            pipe.depth(),
         )
         .head(pipe.head())?;
         for stage in pipe.stages() {
-            lowered = lower_stage(
-                lowered,
-                stage,
-                &compiled,
-                &registry,
-                &limits,
-                &state,
-                pipe.depth(),
-            );
+            lowered = lower_stage(lowered, stage, &compiled, &registry, &limits, &state);
         }
         Ok(Value::list(lowered.collect().await?))
     }
@@ -2126,7 +2076,7 @@ mod tests {
         );
 
         assert_eq!(plan_shape(&pipe), vec![Some(2), None, None, Some(2)]);
-        assert_eq!(pipe.depth(), 1 + plan_shape(&pipe).len());
+        assert_eq!(pipe.expanded_operators(), 1 + plan_shape(&pipe).len());
         let out = collect_with(
             compiled,
             pipe,
@@ -2208,7 +2158,7 @@ mod tests {
                 });
                 assert_eq!(pipe.stage_count(), 10_000);
                 assert_eq!(plan_shape(&pipe), vec![Some(10_000)]);
-                assert_eq!(pipe.depth(), 1 + plan_shape(&pipe).len());
+                assert_eq!(pipe.expanded_operators(), 1 + plan_shape(&pipe).len());
 
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .build()
@@ -2413,15 +2363,6 @@ mod tests {
         }
     }
 
-    fn bridge_depth<'a>(plans: &mut PrefixPlans<'a>, pipe: &'a PipeVal) -> usize {
-        let deepest_input = lowered_inputs(pipe.head())
-            .into_iter()
-            .map(|input| bridge_depth(plans, input))
-            .max()
-            .unwrap_or(0);
-        1 + deepest_input + plans.plan(pipe).len()
-    }
-
     fn bridge_operators<'a>(plans: &mut PrefixPlans<'a>, pipe: &'a PipeVal) -> usize {
         let input_operators: usize = lowered_inputs(pipe.head())
             .into_iter()
@@ -2458,7 +2399,6 @@ mod tests {
         for &index in &case.plan_order {
             let pipe = linear[index];
             let plan = plans.plan(pipe);
-            prop_assert_eq!(pipe.depth(), 1 + plan.len());
             prop_assert_eq!(pipe.expanded_operators(), 1 + plan.len());
             prop_assert_eq!(bridge_grouping(&plan), spec_grouping(pipe));
         }
@@ -2466,7 +2406,6 @@ mod tests {
             bridge_grouping(&plans.plan(&combined)),
             spec_grouping(&combined)
         );
-        prop_assert_eq!(combined.depth(), bridge_depth(&mut plans, &combined));
         prop_assert_eq!(
             combined.expanded_operators(),
             bridge_operators(&mut plans, &combined)
@@ -2475,7 +2414,7 @@ mod tests {
     }
 
     #[test]
-    fn depth_and_expanded_operators_count_the_operators_the_bridge_plans_for_any_stage_chain() {
+    fn expanded_operators_counts_the_operators_the_bridge_plans_for_any_stage_chain() {
         use proptest::test_runner::{Config, TestRunner};
         let (_, sample) = collected_pipe(
             r#"(fn ^(io _) []
@@ -2640,5 +2579,93 @@ mod tests {
             .await
             .expect("dropping outer future must abort the spawned nested terminal")
             .expect("drop guard fired");
+    }
+
+    #[tokio::test]
+    async fn given_stricter_pipe_limits_max_pipe_operators_when_lowering_then_pipe_past_cap_is_refused()
+     {
+        let compiled = Arc::new(declare("noop", "(fn [^int x] x)").expect("declares"));
+        let registry = Arc::new(PipeRegistry::new());
+        let pipe4 = (0..3).fold(PipeVal::new(PipeHead::Once(Value::Int(7))), |p, _| {
+            p.append(PipeStage::Take(1))
+        });
+        let pipe5 = pipe4.append(PipeStage::Take(1));
+        assert_eq!(pipe4.expanded_operators(), 4);
+        assert_eq!(pipe5.expanded_operators(), 5);
+
+        let limits = PipeLimits::default().with_max_pipe_operators(4);
+        let ok = compile_pipe(
+            Arc::clone(&compiled),
+            &pipe4,
+            Arc::clone(&registry),
+            &limits,
+        )
+        .expect("4 operators allowed")
+        .collect()
+        .await
+        .expect("collects");
+        assert_eq!(ok, vec![Value::Int(7)]);
+
+        let err = compile_pipe(
+            Arc::clone(&compiled),
+            &pipe5,
+            Arc::clone(&registry),
+            &limits,
+        )
+        .err()
+        .expect("5 operators refused");
+        assert!(
+            err.to_string().contains("at most 4 operators"),
+            "unexpected error: {err}"
+        );
+
+        let term_err = run_terminal(
+            compiled,
+            &PipeTerminal::Count(Arc::new(pipe5)),
+            registry,
+            &limits,
+        )
+        .await
+        .expect_err("terminal refuses 5 operators");
+        assert!(
+            term_err.to_string().contains("at most 4 operators"),
+            "unexpected terminal error: {term_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn given_looser_pipe_limits_max_pipe_operators_when_lowering_then_pipe_above_default_is_allowed()
+     {
+        let compiled = Arc::new(declare("noop", "(fn [^int x] x)").expect("declares"));
+        let registry = Arc::new(PipeRegistry::new());
+        let over_default = (0..14).fold(PipeVal::new(PipeHead::Empty), |p, _| {
+            let shared = Arc::new(p);
+            PipeVal::new(PipeHead::Merge(vec![Arc::clone(&shared), shared]))
+        });
+        assert!(over_default.expanded_operators() > DEFAULT_MAX_PIPE_OPERATORS);
+
+        let default_err = compile_pipe(
+            Arc::clone(&compiled),
+            &over_default,
+            Arc::clone(&registry),
+            &PipeLimits::default(),
+        )
+        .err()
+        .expect("default cap refuses");
+        assert!(
+            default_err
+                .to_string()
+                .contains(&format!("at most {DEFAULT_MAX_PIPE_OPERATORS} operators")),
+            "unexpected error: {default_err}"
+        );
+
+        let looser =
+            PipeLimits::default().with_max_pipe_operators(over_default.expanded_operators());
+        let out = compile_pipe(compiled, &over_default, registry, &looser)
+            .expect("looser cap allows")
+            .collect()
+            .await
+            .expect("collects");
+        assert!(out.is_empty());
     }
 }

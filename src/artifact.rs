@@ -1766,7 +1766,18 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
 }
 
 #[cfg(feature = "io")]
+#[derive(Clone, Copy)]
+struct SnapshotDecoder {
+    #[cfg(feature = "pipe")]
+    max_pipe_operators: usize,
+}
+
+#[cfg(feature = "io")]
 pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCache, ArtifactError> {
+    let decoder = SnapshotDecoder {
+        #[cfg(feature = "pipe")]
+        max_pipe_operators: limits.max_pipe_operators,
+    };
     let root = parse_single_root(text, limits)?;
     let NodeKind::Map(pairs, _) = &root.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -1802,7 +1813,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     };
     let mut args = Vec::with_capacity(arg_nodes.len());
     for a in arg_nodes {
-        args.push(decode_rt_value(a)?);
+        args.push(decoder.decode_rt_value(a)?);
     }
     let Some(jnode) = find_field(spairs, "journal") else {
         return Err(ArtifactError::InvalidFormat(
@@ -1814,7 +1825,9 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         .map_err(|e| ArtifactError::InvalidFormat(format!("invalid snapshot journal: {e}")))?;
     #[cfg(feature = "pipe")]
     let pending_pipe = match find_field(spairs, "pending_pipe") {
-        Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => Some(decode_pipe_terminal(pnode)?),
+        Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => {
+            Some(decoder.decode_pipe_terminal(pnode)?)
+        }
         _ => None,
     };
     #[cfg(feature = "pipe")]
@@ -1823,7 +1836,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
             let cmd = term.to_journal_command();
             (Arc::from(cmd.name), cmd.args)
         }
-        None => decode_pending_command(spairs)?,
+        None => decoder.decode_pending_command(spairs)?,
     };
     #[cfg(not(feature = "pipe"))]
     let (pending_name, pending_args) = match find_field(spairs, "pending_pipe") {
@@ -1833,7 +1846,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
                     .to_string(),
             ));
         }
-        _ => decode_pending_command(spairs)?,
+        _ => decoder.decode_pending_command(spairs)?,
     };
     let Some(Node {
         kind: NodeKind::Vector(c_nodes, _),
@@ -1846,7 +1859,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     };
     let mut conts = Vec::with_capacity(c_nodes.len());
     for cn in c_nodes {
-        conts.push(decode_cont_frame(cn)?);
+        conts.push(decoder.decode_cont_frame(cn)?);
     }
     Ok(IoCache {
         snapshot: Some(CachedSnapshot {
@@ -1863,96 +1876,305 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
 }
 
 #[cfg(feature = "io")]
-fn decode_pending_command(
-    spairs: &[(Node<'_>, Node<'_>)],
-) -> Result<(Arc<str>, Vec<Value>), ArtifactError> {
-    let pending_name = Arc::from(decode_str_field(spairs, "pending_name")?);
-    let Some(Node {
-        kind: NodeKind::Vector(parg_nodes, _),
-        ..
-    }) = find_field(spairs, "pending_args")
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "snapshot missing :pending_args".to_string(),
-        ));
-    };
-    let mut pending_args = Vec::with_capacity(parg_nodes.len());
-    for a in parg_nodes {
-        pending_args.push(decode_rt_value(a)?);
+impl SnapshotDecoder {
+    fn decode_pending_command(
+        self,
+        spairs: &[(Node<'_>, Node<'_>)],
+    ) -> Result<(Arc<str>, Vec<Value>), ArtifactError> {
+        let pending_name = Arc::from(decode_str_field(spairs, "pending_name")?);
+        let Some(Node {
+            kind: NodeKind::Vector(parg_nodes, _),
+            ..
+        }) = find_field(spairs, "pending_args")
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "snapshot missing :pending_args".to_string(),
+            ));
+        };
+        let mut pending_args = Vec::with_capacity(parg_nodes.len());
+        for a in parg_nodes {
+            pending_args.push(self.decode_rt_value(a)?);
+        }
+        Ok((pending_name, pending_args))
     }
-    Ok((pending_name, pending_args))
-}
 
-#[cfg(feature = "io")]
-fn decode_cont_frame(node: &Node) -> Result<ContFrame, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "cont frame must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "cont frame missing tag".to_string(),
-        ));
-    };
-    match (*tag, items.as_slice()) {
-        ("then", [_, f]) => Ok(ContFrame::Then(decode_func(f)?)),
-        ("map", [_, f]) => Ok(ContFrame::Map(decode_func(f)?)),
-        ("catch", [_, f]) => Ok(ContFrame::Catch(decode_func(f)?)),
-        (
-            "all",
-            [_, Node {
-                kind: NodeKind::Vector(dnodes, _),
-                ..
-            }, Node {
-                kind: NodeKind::Vector(rnodes, _),
-                ..
-            }],
-        ) => {
-            let mut done = Vec::with_capacity(dnodes.len());
-            for dn in dnodes {
-                done.push(decode_rt_value(dn)?);
+    fn decode_cont_frame(self, node: &Node) -> Result<ContFrame, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "cont frame must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "cont frame missing tag".to_string(),
+            ));
+        };
+        match (*tag, items.as_slice()) {
+            ("then", [_, f]) => Ok(ContFrame::Then(self.decode_func(f)?)),
+            ("map", [_, f]) => Ok(ContFrame::Map(self.decode_func(f)?)),
+            ("catch", [_, f]) => Ok(ContFrame::Catch(self.decode_func(f)?)),
+            (
+                "all",
+                [_, Node {
+                    kind: NodeKind::Vector(dnodes, _),
+                    ..
+                }, Node {
+                    kind: NodeKind::Vector(rnodes, _),
+                    ..
+                }],
+            ) => {
+                let mut done = Vec::with_capacity(dnodes.len());
+                for dn in dnodes {
+                    done.push(self.decode_rt_value(dn)?);
+                }
+                let mut remaining = Vec::with_capacity(rnodes.len());
+                for rn in rnodes {
+                    remaining.push(Arc::new(self.decode_io_val(rn)?));
+                }
+                Ok(ContFrame::All { done, remaining })
             }
-            let mut remaining = Vec::with_capacity(rnodes.len());
-            for rn in rnodes {
-                remaining.push(Arc::new(decode_io_val(rn)?));
+            (
+                "resume_vm",
+                [_, Node {
+                    kind: NodeKind::Vector(fnodes, _),
+                    ..
+                }, Node {
+                    kind: NodeKind::Vector(snodes, _),
+                    ..
+                }, Node {
+                    kind: NodeKind::Bool(wrap_done),
+                    ..
+                }],
+            ) => {
+                let mut frames = Vec::with_capacity(fnodes.len());
+                for fn_node in fnodes {
+                    frames.push(self.decode_call_frame(fn_node)?);
+                }
+                let mut stack = Vec::with_capacity(snodes.len());
+                for sn in snodes {
+                    stack.push(self.decode_rt_value(sn)?);
+                }
+                Ok(ContFrame::ResumeVm {
+                    frames,
+                    stack,
+                    wrap_done: *wrap_done,
+                })
             }
-            Ok(ContFrame::All { done, remaining })
+            _ => Err(ArtifactError::InvalidFormat(
+                "invalid cont frame".to_string(),
+            )),
         }
-        (
-            "resume_vm",
-            [_, Node {
-                kind: NodeKind::Vector(fnodes, _),
-                ..
-            }, Node {
-                kind: NodeKind::Vector(snodes, _),
-                ..
-            }, Node {
-                kind: NodeKind::Bool(wrap_done),
-                ..
-            }],
-        ) => {
-            let mut frames = Vec::with_capacity(fnodes.len());
-            for fn_node in fnodes {
-                frames.push(decode_call_frame(fn_node)?);
+    }
+
+    fn decode_call_frame(self, node: &Node) -> Result<CallFrame, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "call frame must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "call frame missing tag".to_string(),
+            ));
+        };
+        match (*tag, items.as_slice()) {
+            (
+                "bytecode",
+                [_, cid_node, pc_node, Node {
+                    kind: NodeKind::Vector(lnodes, _),
+                    ..
+                }],
+            ) => {
+                let chunk_id = decode_u32(cid_node)?;
+                let pc = decode_usize(pc_node)?;
+                let mut locals = Vec::with_capacity(lnodes.len());
+                for ln in lnodes {
+                    locals.push(self.decode_rt_value(ln)?);
+                }
+                Ok(CallFrame::Bytecode {
+                    chunk_id,
+                    pc,
+                    locals,
+                })
             }
-            let mut stack = Vec::with_capacity(snodes.len());
-            for sn in snodes {
-                stack.push(decode_rt_value(sn)?);
+            (
+                "map_loop",
+                [_, func_node, Node {
+                    kind: NodeKind::Vector(inodes, _),
+                    ..
+                }, idx_node, Node {
+                    kind: NodeKind::Vector(onodes, _),
+                    ..
+                }, pos_node],
+            ) => {
+                let func = self.decode_rt_value(func_node)?;
+                let mut items = Vec::with_capacity(inodes.len());
+                for n in inodes {
+                    items.push(self.decode_rt_value(n)?);
+                }
+                let index = decode_usize(idx_node)?;
+                let mut out = Vec::with_capacity(onodes.len());
+                for n in onodes {
+                    out.push(self.decode_rt_value(n)?);
+                }
+                let pos = decode_pos(pos_node)?;
+                Ok(CallFrame::MapLoop {
+                    func,
+                    items,
+                    index,
+                    out,
+                    pos,
+                })
             }
-            Ok(ContFrame::ResumeVm {
-                frames,
-                stack,
-                wrap_done: *wrap_done,
-            })
+            (
+                "filter_loop",
+                [_, func_node, Node {
+                    kind: NodeKind::Vector(inodes, _),
+                    ..
+                }, idx_node, Node {
+                    kind: NodeKind::Vector(onodes, _),
+                    ..
+                }, pending_node, pos_node],
+            ) => {
+                let func = self.decode_rt_value(func_node)?;
+                let mut items = Vec::with_capacity(inodes.len());
+                for n in inodes {
+                    items.push(self.decode_rt_value(n)?);
+                }
+                let index = decode_usize(idx_node)?;
+                let mut out = Vec::with_capacity(onodes.len());
+                for n in onodes {
+                    out.push(self.decode_rt_value(n)?);
+                }
+                let NodeKind::Vector(pitems, _) = &pending_node.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "filter_loop pending must be vector".to_string(),
+                    ));
+                };
+                let pending = match pitems.as_slice() {
+                    [Node {
+                        kind: NodeKind::Str("none"),
+                        ..
+                    }] => None,
+                    [Node {
+                        kind: NodeKind::Str("some"),
+                        ..
+                    }, val_node] => Some(self.decode_rt_value(val_node)?),
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "invalid filter_loop pending".to_string(),
+                        ));
+                    }
+                };
+                let pos = decode_pos(pos_node)?;
+                Ok(CallFrame::FilterLoop {
+                    func,
+                    items,
+                    index,
+                    out,
+                    pending,
+                    pos,
+                })
+            }
+            (
+                "fold_loop",
+                [_, func_node, Node {
+                    kind: NodeKind::Vector(inodes, _),
+                    ..
+                }, idx_node, pos_node],
+            ) => {
+                let func = self.decode_rt_value(func_node)?;
+                let mut items = Vec::with_capacity(inodes.len());
+                for n in inodes {
+                    items.push(self.decode_rt_value(n)?);
+                }
+                let index = decode_usize(idx_node)?;
+                let pos = decode_pos(pos_node)?;
+                Ok(CallFrame::FoldLoop {
+                    func,
+                    items,
+                    index,
+                    pos,
+                })
+            }
+            _ => Err(ArtifactError::InvalidFormat(
+                "invalid call frame".to_string(),
+            )),
         }
-        _ => Err(ArtifactError::InvalidFormat(
-            "invalid cont frame".to_string(),
-        )),
+    }
+
+    fn decode_func(self, node: &Node) -> Result<Func, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "func must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat("func missing tag".to_string()));
+        };
+        match (*tag, items.as_slice()) {
+            (
+                "closure",
+                [_, cid, Node {
+                    kind: NodeKind::Vector(cnodes, _),
+                    ..
+                }],
+            ) => {
+                let chunk_id = decode_u32(cid)?;
+                let mut captures = Vec::with_capacity(cnodes.len());
+                for cn in cnodes {
+                    captures.push(self.decode_rt_value(cn)?);
+                }
+                Ok(Func(Callable::Closure {
+                    chunk_id,
+                    captures: Arc::new(captures),
+                }))
+            }
+            (
+                "builtin",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }],
+            ) => {
+                let bname = decode_esc(s)?;
+                let Some(b) = Builtin::from_name(&bname) else {
+                    return Err(ArtifactError::InvalidFormat(format!(
+                        "unknown builtin `{bname}`"
+                    )));
+                };
+                Ok(Func(Callable::Builtin(b)))
+            }
+            #[cfg(feature = "io")]
+            (
+                "command",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }],
+            ) => Ok(Func(Callable::Command(Arc::from(decode_esc(s)?)))),
+            #[cfg(feature = "pipe")]
+            (
+                "pipe_source",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }],
+            ) => Ok(Func(Callable::PipeSource(Arc::from(decode_esc(s)?)))),
+            _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
+        }
     }
 }
 
@@ -1984,215 +2206,6 @@ fn decode_pos(node: &Node) -> Result<Pos, ArtifactError> {
     })
 }
 
-#[cfg(feature = "io")]
-fn decode_call_frame(node: &Node) -> Result<CallFrame, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "call frame must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "call frame missing tag".to_string(),
-        ));
-    };
-    match (*tag, items.as_slice()) {
-        (
-            "bytecode",
-            [_, cid_node, pc_node, Node {
-                kind: NodeKind::Vector(lnodes, _),
-                ..
-            }],
-        ) => {
-            let chunk_id = decode_u32(cid_node)?;
-            let pc = decode_usize(pc_node)?;
-            let mut locals = Vec::with_capacity(lnodes.len());
-            for ln in lnodes {
-                locals.push(decode_rt_value(ln)?);
-            }
-            Ok(CallFrame::Bytecode {
-                chunk_id,
-                pc,
-                locals,
-            })
-        }
-        (
-            "map_loop",
-            [_, func_node, Node {
-                kind: NodeKind::Vector(inodes, _),
-                ..
-            }, idx_node, Node {
-                kind: NodeKind::Vector(onodes, _),
-                ..
-            }, pos_node],
-        ) => {
-            let func = decode_rt_value(func_node)?;
-            let mut items = Vec::with_capacity(inodes.len());
-            for n in inodes {
-                items.push(decode_rt_value(n)?);
-            }
-            let index = decode_usize(idx_node)?;
-            let mut out = Vec::with_capacity(onodes.len());
-            for n in onodes {
-                out.push(decode_rt_value(n)?);
-            }
-            let pos = decode_pos(pos_node)?;
-            Ok(CallFrame::MapLoop {
-                func,
-                items,
-                index,
-                out,
-                pos,
-            })
-        }
-        (
-            "filter_loop",
-            [_, func_node, Node {
-                kind: NodeKind::Vector(inodes, _),
-                ..
-            }, idx_node, Node {
-                kind: NodeKind::Vector(onodes, _),
-                ..
-            }, pending_node, pos_node],
-        ) => {
-            let func = decode_rt_value(func_node)?;
-            let mut items = Vec::with_capacity(inodes.len());
-            for n in inodes {
-                items.push(decode_rt_value(n)?);
-            }
-            let index = decode_usize(idx_node)?;
-            let mut out = Vec::with_capacity(onodes.len());
-            for n in onodes {
-                out.push(decode_rt_value(n)?);
-            }
-            let NodeKind::Vector(pitems, _) = &pending_node.kind else {
-                return Err(ArtifactError::InvalidFormat(
-                    "filter_loop pending must be vector".to_string(),
-                ));
-            };
-            let pending = match pitems.as_slice() {
-                [Node {
-                    kind: NodeKind::Str("none"),
-                    ..
-                }] => None,
-                [Node {
-                    kind: NodeKind::Str("some"),
-                    ..
-                }, val_node] => Some(decode_rt_value(val_node)?),
-                _ => {
-                    return Err(ArtifactError::InvalidFormat(
-                        "invalid filter_loop pending".to_string(),
-                    ));
-                }
-            };
-            let pos = decode_pos(pos_node)?;
-            Ok(CallFrame::FilterLoop {
-                func,
-                items,
-                index,
-                out,
-                pending,
-                pos,
-            })
-        }
-        (
-            "fold_loop",
-            [_, func_node, Node {
-                kind: NodeKind::Vector(inodes, _),
-                ..
-            }, idx_node, pos_node],
-        ) => {
-            let func = decode_rt_value(func_node)?;
-            let mut items = Vec::with_capacity(inodes.len());
-            for n in inodes {
-                items.push(decode_rt_value(n)?);
-            }
-            let index = decode_usize(idx_node)?;
-            let pos = decode_pos(pos_node)?;
-            Ok(CallFrame::FoldLoop {
-                func,
-                items,
-                index,
-                pos,
-            })
-        }
-        _ => Err(ArtifactError::InvalidFormat(
-            "invalid call frame".to_string(),
-        )),
-    }
-}
-
-#[cfg(feature = "io")]
-fn decode_func(node: &Node) -> Result<Func, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "func must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat("func missing tag".to_string()));
-    };
-    match (*tag, items.as_slice()) {
-        (
-            "closure",
-            [_, cid, Node {
-                kind: NodeKind::Vector(cnodes, _),
-                ..
-            }],
-        ) => {
-            let chunk_id = decode_u32(cid)?;
-            let mut captures = Vec::with_capacity(cnodes.len());
-            for cn in cnodes {
-                captures.push(decode_rt_value(cn)?);
-            }
-            Ok(Func(Callable::Closure {
-                chunk_id,
-                captures: Arc::new(captures),
-            }))
-        }
-        (
-            "builtin",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }],
-        ) => {
-            let bname = decode_esc(s)?;
-            let Some(b) = Builtin::from_name(&bname) else {
-                return Err(ArtifactError::InvalidFormat(format!(
-                    "unknown builtin `{bname}`"
-                )));
-            };
-            Ok(Func(Callable::Builtin(b)))
-        }
-        #[cfg(feature = "io")]
-        (
-            "command",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }],
-        ) => Ok(Func(Callable::Command(Arc::from(decode_esc(s)?)))),
-        #[cfg(feature = "pipe")]
-        (
-            "pipe_source",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }],
-        ) => Ok(Func(Callable::PipeSource(Arc::from(decode_esc(s)?)))),
-        _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
-    }
-}
-
 #[cfg(feature = "pipe")]
 fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
     let NodeKind::Int(n) = node.kind else {
@@ -2202,55 +2215,304 @@ fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
 }
 
 #[cfg(feature = "pipe")]
-fn decode_top_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
-    let pipe = decode_pipe_val(node)?;
-    pipe.check_limits().map_err(pipe_refused)?;
-    Ok(pipe)
-}
-
-#[cfg(feature = "pipe")]
 type ResolveInput<'r> = dyn FnMut(&Node<'_>) -> Result<Arc<PipeVal>, ArtifactError> + 'r;
 
 #[cfg(feature = "pipe")]
-fn pipe_refused(e: crate::value::PipeRefusal) -> ArtifactError {
-    ArtifactError::InvalidFormat(format!("stored pipe refused: {e}"))
+fn pipe_refused(msg: String) -> ArtifactError {
+    ArtifactError::InvalidFormat(format!("stored pipe refused: {msg}"))
 }
 
 #[cfg(feature = "pipe")]
-fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
-    match tagged_pipe_form(node)? {
-        ("pipes", items) => decode_pipe_table(items),
-        _ => decode_pipe_tree(node),
+impl SnapshotDecoder {
+    fn decode_top_pipe_val(self, node: &Node) -> Result<PipeVal, ArtifactError> {
+        let pipe = self.decode_pipe_val(node)?;
+        pipe.check_operator_limit(self.max_pipe_operators)
+            .map_err(pipe_refused)?;
+        Ok(pipe)
     }
-}
 
-#[cfg(feature = "pipe")]
-fn decode_pipe_table(items: &[Node]) -> Result<PipeVal, ArtifactError> {
-    let [_, Node {
-        kind: NodeKind::Vector(node_forms, _),
-        ..
-    }, Node {
-        kind: NodeKind::Int(root),
-        ..
-    }] = items
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "invalid pipe node table".to_string(),
-        ));
-    };
-    let mut built: Vec<Arc<PipeVal>> = Vec::with_capacity(node_forms.len());
-    for form in node_forms {
-        let pipe = decode_pipe_node(form, &mut |input| earlier_pipe_node(&built, input))?;
-        pipe.check_limits().map_err(pipe_refused)?;
-        built.push(Arc::new(pipe));
+    fn decode_pipe_val(self, node: &Node) -> Result<PipeVal, ArtifactError> {
+        match tagged_pipe_form(node)? {
+            ("pipes", items) => self.decode_pipe_table(items),
+            _ => self.decode_pipe_tree(node),
+        }
     }
-    let root = usize::try_from(*root)
-        .ok()
-        .filter(|&i| i < built.len())
-        .ok_or_else(|| {
-            ArtifactError::InvalidFormat(format!("pipe table root {root} is not a node"))
-        })?;
-    Ok(Arc::unwrap_or_clone(built.swap_remove(root)))
+
+    fn decode_pipe_table(self, items: &[Node]) -> Result<PipeVal, ArtifactError> {
+        let [_, Node {
+            kind: NodeKind::Vector(node_forms, _),
+            ..
+        }, Node {
+            kind: NodeKind::Int(root),
+            ..
+        }] = items
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "invalid pipe node table".to_string(),
+            ));
+        };
+        let mut built: Vec<Arc<PipeVal>> = Vec::with_capacity(node_forms.len());
+        for form in node_forms {
+            let pipe =
+                self.decode_pipe_node(form, &mut |input| earlier_pipe_node(&built, input))?;
+            pipe.check_operator_limit(self.max_pipe_operators)
+                .map_err(pipe_refused)?;
+            built.push(Arc::new(pipe));
+        }
+        let root = usize::try_from(*root)
+            .ok()
+            .filter(|&i| i < built.len())
+            .ok_or_else(|| {
+                ArtifactError::InvalidFormat(format!("pipe table root {root} is not a node"))
+            })?;
+        Ok(Arc::unwrap_or_clone(built.swap_remove(root)))
+    }
+
+    fn decode_pipe_node(
+        self,
+        node: &Node,
+        resolve: &mut ResolveInput<'_>,
+    ) -> Result<PipeVal, ArtifactError> {
+        let (tag, items) = tagged_pipe_form(node)?;
+        match tag {
+            "chain" => return self.decode_pipe_chain(items, resolve),
+            "extend" => return self.decode_pipe_extend(items, resolve),
+            _ => {}
+        }
+        let Some(head) = self.decode_pipe_head(tag, items, resolve)? else {
+            return Err(ArtifactError::InvalidFormat(
+                "a pipe node must be a chain, an extend or a head".to_string(),
+            ));
+        };
+        Ok(PipeVal::new(head))
+    }
+
+    fn decode_pipe_extend(
+        self,
+        items: &[Node],
+        resolve: &mut ResolveInput<'_>,
+    ) -> Result<PipeVal, ArtifactError> {
+        let [_, base, Node {
+            kind: NodeKind::Vector(stage_nodes, _),
+            ..
+        }] = items
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "invalid pipe extend".to_string(),
+            ));
+        };
+        if stage_nodes.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                "a pipe extend with no stages aliases its base node and is not canonical"
+                    .to_string(),
+            ));
+        }
+        self.append_pipe_stages((*resolve(base)?).clone(), stage_nodes)
+    }
+
+    fn append_pipe_stages(
+        self,
+        pipe: PipeVal,
+        stage_nodes: &[Node],
+    ) -> Result<PipeVal, ArtifactError> {
+        stage_nodes.iter().try_fold(pipe, |pipe, stage_node| {
+            let (tag, stage_items) = tagged_pipe_form(stage_node)?;
+            Ok(pipe.append(self.decode_pipe_stage(tag, &stage_items[1..])?))
+        })
+    }
+
+    fn decode_pipe_tree(self, node: &Node) -> Result<PipeVal, ArtifactError> {
+        let mut nested_stages = Vec::new();
+        let mut current = node;
+        let mut decode_tree_input = |input: &Node| self.decode_pipe_val(input).map(Arc::new);
+        let base = loop {
+            let (tag, items) = tagged_pipe_form(current)?;
+            if tag == "chain" {
+                break self.decode_pipe_chain(items, &mut decode_tree_input)?;
+            }
+            if let Some(head) = self.decode_pipe_head(tag, items, &mut decode_tree_input)? {
+                break PipeVal::new(head);
+            }
+            let [_, up, args @ ..] = items else {
+                return Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string()));
+            };
+            nested_stages.push((tag, args));
+            current = up;
+        };
+        nested_stages
+            .into_iter()
+            .rev()
+            .try_fold(base, |pipe, (tag, args)| {
+                Ok(pipe.append(self.decode_pipe_stage(tag, args)?))
+            })
+    }
+
+    fn decode_pipe_chain(
+        self,
+        items: &[Node],
+        resolve: &mut ResolveInput<'_>,
+    ) -> Result<PipeVal, ArtifactError> {
+        let [_, head_node, Node {
+            kind: NodeKind::Vector(stage_nodes, _),
+            ..
+        }] = items
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "invalid pipe chain".to_string(),
+            ));
+        };
+        let (tag, head_items) = tagged_pipe_form(head_node)?;
+        let Some(head) = self.decode_pipe_head(tag, head_items, resolve)? else {
+            return Err(ArtifactError::InvalidFormat(
+                "pipe chain head must be a source, merge or zip".to_string(),
+            ));
+        };
+        self.append_pipe_stages(PipeVal::new(head), stage_nodes)
+    }
+
+    fn decode_pipe_head(
+        self,
+        tag: &str,
+        items: &[Node],
+        resolve: &mut ResolveInput<'_>,
+    ) -> Result<Option<PipeHead>, ArtifactError> {
+        let head = match (tag, items) {
+            (
+                "from_list",
+                [_, Node {
+                    kind: NodeKind::Vector(inodes, _),
+                    ..
+                }],
+            ) => {
+                let mut vals = Vec::with_capacity(inodes.len());
+                for n in inodes {
+                    vals.push(self.decode_rt_value(n)?);
+                }
+                PipeHead::FromList(crate::value::ListVal::new(vals))
+            }
+            ("empty", [_]) => PipeHead::Empty,
+            ("once", [_, v]) => PipeHead::Once(self.decode_rt_value(v)?),
+            ("iterate", [_, init, step]) => PipeHead::Iterate {
+                init: self.decode_rt_value(init)?,
+                step: self.decode_func(step)?,
+            },
+            ("unfold", [_, seed, step]) => PipeHead::Unfold {
+                seed: self.decode_rt_value(seed)?,
+                step: self.decode_func(step)?,
+            },
+            (
+                "source",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }, Node {
+                    kind: NodeKind::Vector(anodes, _),
+                    ..
+                }],
+            ) => {
+                let mut args = Vec::with_capacity(anodes.len());
+                for a in anodes {
+                    args.push(self.decode_rt_value(a)?);
+                }
+                PipeHead::Source {
+                    name: Arc::from(decode_esc(s)?),
+                    args,
+                }
+            }
+            (
+                "merge",
+                [_, Node {
+                    kind: NodeKind::Vector(pnodes, _),
+                    ..
+                }],
+            ) => {
+                let mut pipes = Vec::with_capacity(pnodes.len());
+                for pn in pnodes {
+                    pipes.push(resolve(pn)?);
+                }
+                PipeHead::Merge(pipes)
+            }
+            ("zip", [_, a, b]) => PipeHead::Zip(resolve(a)?, resolve(b)?),
+            _ => return Ok(None),
+        };
+        Ok(Some(head))
+    }
+
+    fn decode_pipe_stage(self, tag: &str, args: &[Node]) -> Result<PipeStage, ArtifactError> {
+        match (tag, args) {
+            ("map", [f]) => Ok(PipeStage::Map(self.decode_func(f)?)),
+            ("filter", [f]) => Ok(PipeStage::Filter(self.decode_func(f)?)),
+            ("filter_map", [f]) => Ok(PipeStage::FilterMap(self.decode_func(f)?)),
+            ("flat_map", [f]) => Ok(PipeStage::FlatMap(self.decode_func(f)?)),
+            ("scan", [init, step]) => Ok(PipeStage::Scan {
+                init: self.decode_rt_value(init)?,
+                step: self.decode_func(step)?,
+            }),
+            ("take", [n]) => Ok(PipeStage::Take(decode_i64(n)?)),
+            ("drop", [n]) => Ok(PipeStage::Drop(decode_i64(n)?)),
+            ("take_while", [f]) => Ok(PipeStage::TakeWhile(self.decode_func(f)?)),
+            ("chunks", [n]) => Ok(PipeStage::Chunks(decode_i64(n)?)),
+            ("enumerate", []) => Ok(PipeStage::Enumerate),
+            ("eval_map", [f]) => Ok(PipeStage::EvalMap(self.decode_func(f)?)),
+            ("chunks_timeout", [size, timeout_ms]) => Ok(PipeStage::ChunksTimeout {
+                size: decode_i64(size)?,
+                timeout_ms: decode_i64(timeout_ms)?,
+            }),
+            ("throttle", [ms]) => Ok(PipeStage::Throttle {
+                ms: decode_i64(ms)?,
+            }),
+            ("debounce", [ms]) => Ok(PipeStage::Debounce {
+                ms: decode_i64(ms)?,
+            }),
+            ("timeout", [ms]) => Ok(PipeStage::Timeout {
+                ms: decode_i64(ms)?,
+            }),
+            ("delay_by", [ms]) => Ok(PipeStage::DelayBy {
+                ms: decode_i64(ms)?,
+            }),
+            _ => Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string())),
+        }
+    }
+
+    fn decode_pipe_terminal(self, node: &Node) -> Result<PipeTerminal, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "pipe_terminal must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "pipe_terminal missing tag".to_string(),
+            ));
+        };
+        match (*tag, items.as_slice()) {
+            ("fold", [_, pipe, init, step]) => Ok(PipeTerminal::Fold {
+                pipe: Arc::new(self.decode_top_pipe_val(pipe)?),
+                init: self.decode_rt_value(init)?,
+                step: self.decode_func(step)?,
+            }),
+            ("collect", [_, pipe]) => Ok(PipeTerminal::Collect(Arc::new(
+                self.decode_top_pipe_val(pipe)?,
+            ))),
+            ("first", [_, pipe]) => Ok(PipeTerminal::First(Arc::new(
+                self.decode_top_pipe_val(pipe)?,
+            ))),
+            ("count", [_, pipe]) => Ok(PipeTerminal::Count(Arc::new(
+                self.decode_top_pipe_val(pipe)?,
+            ))),
+            ("for_each", [_, pipe, action]) => Ok(PipeTerminal::ForEach {
+                pipe: Arc::new(self.decode_top_pipe_val(pipe)?),
+                action: self.decode_func(action)?,
+            }),
+            _ => Err(ArtifactError::InvalidFormat(
+                "invalid pipe_terminal".to_string(),
+            )),
+        }
+    }
 }
 
 #[cfg(feature = "pipe")]
@@ -2266,83 +2528,6 @@ fn earlier_pipe_node(built: &[Arc<PipeVal>], input: &Node) -> Result<Arc<PipeVal
         .cloned()
         .ok_or_else(|| {
             ArtifactError::InvalidFormat(format!("pipe node input {index} is not an earlier node"))
-        })
-}
-
-#[cfg(feature = "pipe")]
-fn decode_pipe_node(node: &Node, resolve: &mut ResolveInput<'_>) -> Result<PipeVal, ArtifactError> {
-    let (tag, items) = tagged_pipe_form(node)?;
-    match tag {
-        "chain" => return decode_pipe_chain(items, resolve),
-        "extend" => return decode_pipe_extend(items, resolve),
-        _ => {}
-    }
-    let Some(head) = decode_pipe_head(tag, items, resolve)? else {
-        return Err(ArtifactError::InvalidFormat(
-            "a pipe node must be a chain, an extend or a head".to_string(),
-        ));
-    };
-    Ok(PipeVal::new(head))
-}
-
-#[cfg(feature = "pipe")]
-fn decode_pipe_extend(
-    items: &[Node],
-    resolve: &mut ResolveInput<'_>,
-) -> Result<PipeVal, ArtifactError> {
-    let [_, base, Node {
-        kind: NodeKind::Vector(stage_nodes, _),
-        ..
-    }] = items
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "invalid pipe extend".to_string(),
-        ));
-    };
-    if stage_nodes.is_empty() {
-        return Err(ArtifactError::InvalidFormat(
-            "a pipe extend with no stages aliases its base node and is not canonical".to_string(),
-        ));
-    }
-    append_pipe_stages((*resolve(base)?).clone(), stage_nodes)
-}
-
-#[cfg(feature = "pipe")]
-fn append_pipe_stages(pipe: PipeVal, stage_nodes: &[Node]) -> Result<PipeVal, ArtifactError> {
-    stage_nodes.iter().try_fold(pipe, |pipe, stage_node| {
-        let (tag, stage_items) = tagged_pipe_form(stage_node)?;
-        Ok(pipe.append(decode_pipe_stage(tag, &stage_items[1..])?))
-    })
-}
-
-#[cfg(feature = "pipe")]
-fn decode_tree_input(input: &Node) -> Result<Arc<PipeVal>, ArtifactError> {
-    decode_pipe_val(input).map(Arc::new)
-}
-
-#[cfg(feature = "pipe")]
-fn decode_pipe_tree(node: &Node) -> Result<PipeVal, ArtifactError> {
-    let mut nested_stages = Vec::new();
-    let mut current = node;
-    let base = loop {
-        let (tag, items) = tagged_pipe_form(current)?;
-        if tag == "chain" {
-            break decode_pipe_chain(items, &mut decode_tree_input)?;
-        }
-        if let Some(head) = decode_pipe_head(tag, items, &mut decode_tree_input)? {
-            break PipeVal::new(head);
-        }
-        let [_, up, args @ ..] = items else {
-            return Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string()));
-        };
-        nested_stages.push((tag, args));
-        current = up;
-    };
-    nested_stages
-        .into_iter()
-        .rev()
-        .try_fold(base, |pipe, (tag, args)| {
-            Ok(pipe.append(decode_pipe_stage(tag, args)?))
         })
 }
 
@@ -2367,314 +2552,155 @@ fn tagged_pipe_form<'n, 'e>(
     Ok((tag, items))
 }
 
-#[cfg(feature = "pipe")]
-fn decode_pipe_chain(
-    items: &[Node],
-    resolve: &mut ResolveInput<'_>,
-) -> Result<PipeVal, ArtifactError> {
-    let [_, head_node, Node {
-        kind: NodeKind::Vector(stage_nodes, _),
-        ..
-    }] = items
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "invalid pipe chain".to_string(),
-        ));
-    };
-    let (tag, head_items) = tagged_pipe_form(head_node)?;
-    let Some(head) = decode_pipe_head(tag, head_items, resolve)? else {
-        return Err(ArtifactError::InvalidFormat(
-            "pipe chain head must be a source, merge or zip".to_string(),
-        ));
-    };
-    append_pipe_stages(PipeVal::new(head), stage_nodes)
-}
-
-#[cfg(feature = "pipe")]
-fn decode_pipe_head(
-    tag: &str,
-    items: &[Node],
-    resolve: &mut ResolveInput<'_>,
-) -> Result<Option<PipeHead>, ArtifactError> {
-    let head = match (tag, items) {
-        (
-            "from_list",
-            [_, Node {
-                kind: NodeKind::Vector(inodes, _),
-                ..
-            }],
-        ) => {
-            let mut vals = Vec::with_capacity(inodes.len());
-            for n in inodes {
-                vals.push(decode_rt_value(n)?);
-            }
-            PipeHead::FromList(crate::value::ListVal::new(vals))
-        }
-        ("empty", [_]) => PipeHead::Empty,
-        ("once", [_, v]) => PipeHead::Once(decode_rt_value(v)?),
-        ("iterate", [_, init, step]) => PipeHead::Iterate {
-            init: decode_rt_value(init)?,
-            step: decode_func(step)?,
-        },
-        ("unfold", [_, seed, step]) => PipeHead::Unfold {
-            seed: decode_rt_value(seed)?,
-            step: decode_func(step)?,
-        },
-        (
-            "source",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }, Node {
-                kind: NodeKind::Vector(anodes, _),
-                ..
-            }],
-        ) => {
-            let mut args = Vec::with_capacity(anodes.len());
-            for a in anodes {
-                args.push(decode_rt_value(a)?);
-            }
-            PipeHead::Source {
-                name: Arc::from(decode_esc(s)?),
-                args,
-            }
-        }
-        (
-            "merge",
-            [_, Node {
-                kind: NodeKind::Vector(pnodes, _),
-                ..
-            }],
-        ) => {
-            let mut pipes = Vec::with_capacity(pnodes.len());
-            for pn in pnodes {
-                pipes.push(resolve(pn)?);
-            }
-            PipeHead::Merge(pipes)
-        }
-        ("zip", [_, a, b]) => PipeHead::Zip(resolve(a)?, resolve(b)?),
-        _ => return Ok(None),
-    };
-    Ok(Some(head))
-}
-
-#[cfg(feature = "pipe")]
-fn decode_pipe_stage(tag: &str, args: &[Node]) -> Result<PipeStage, ArtifactError> {
-    match (tag, args) {
-        ("map", [f]) => Ok(PipeStage::Map(decode_func(f)?)),
-        ("filter", [f]) => Ok(PipeStage::Filter(decode_func(f)?)),
-        ("filter_map", [f]) => Ok(PipeStage::FilterMap(decode_func(f)?)),
-        ("flat_map", [f]) => Ok(PipeStage::FlatMap(decode_func(f)?)),
-        ("scan", [init, step]) => Ok(PipeStage::Scan {
-            init: decode_rt_value(init)?,
-            step: decode_func(step)?,
-        }),
-        ("take", [n]) => Ok(PipeStage::Take(decode_i64(n)?)),
-        ("drop", [n]) => Ok(PipeStage::Drop(decode_i64(n)?)),
-        ("take_while", [f]) => Ok(PipeStage::TakeWhile(decode_func(f)?)),
-        ("chunks", [n]) => Ok(PipeStage::Chunks(decode_i64(n)?)),
-        ("enumerate", []) => Ok(PipeStage::Enumerate),
-        ("eval_map", [f]) => Ok(PipeStage::EvalMap(decode_func(f)?)),
-        ("chunks_timeout", [size, timeout_ms]) => Ok(PipeStage::ChunksTimeout {
-            size: decode_i64(size)?,
-            timeout_ms: decode_i64(timeout_ms)?,
-        }),
-        ("throttle", [ms]) => Ok(PipeStage::Throttle {
-            ms: decode_i64(ms)?,
-        }),
-        ("debounce", [ms]) => Ok(PipeStage::Debounce {
-            ms: decode_i64(ms)?,
-        }),
-        ("timeout", [ms]) => Ok(PipeStage::Timeout {
-            ms: decode_i64(ms)?,
-        }),
-        ("delay_by", [ms]) => Ok(PipeStage::DelayBy {
-            ms: decode_i64(ms)?,
-        }),
-        _ => Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string())),
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn decode_pipe_terminal(node: &Node) -> Result<PipeTerminal, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "pipe_terminal must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "pipe_terminal missing tag".to_string(),
-        ));
-    };
-    match (*tag, items.as_slice()) {
-        ("fold", [_, pipe, init, step]) => Ok(PipeTerminal::Fold {
-            pipe: Arc::new(decode_top_pipe_val(pipe)?),
-            init: decode_rt_value(init)?,
-            step: decode_func(step)?,
-        }),
-        ("collect", [_, pipe]) => Ok(PipeTerminal::Collect(Arc::new(decode_top_pipe_val(pipe)?))),
-        ("first", [_, pipe]) => Ok(PipeTerminal::First(Arc::new(decode_top_pipe_val(pipe)?))),
-        ("count", [_, pipe]) => Ok(PipeTerminal::Count(Arc::new(decode_top_pipe_val(pipe)?))),
-        ("for_each", [_, pipe, action]) => Ok(PipeTerminal::ForEach {
-            pipe: Arc::new(decode_top_pipe_val(pipe)?),
-            action: decode_func(action)?,
-        }),
-        _ => Err(ArtifactError::InvalidFormat(
-            "invalid pipe_terminal".to_string(),
-        )),
-    }
-}
-
 #[cfg(feature = "io")]
-fn decode_io_val(node: &Node) -> Result<IoVal, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "io_val must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "io_val missing tag".to_string(),
-        ));
-    };
-    match (*tag, items.as_slice()) {
-        ("done", [_, v]) => Ok(IoVal::Done(decode_rt_value(v)?)),
-        (
-            "fail",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }],
-        ) => Ok(IoVal::Fail(Arc::from(decode_esc(s)?))),
-        (
-            "cmd",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }, Node {
-                kind: NodeKind::Vector(anodes, _),
-                ..
-            }],
-        ) => {
-            let mut args = Vec::with_capacity(anodes.len());
-            for a in anodes {
-                args.push(decode_rt_value(a)?);
+impl SnapshotDecoder {
+    fn decode_io_val(self, node: &Node) -> Result<IoVal, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "io_val must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "io_val missing tag".to_string(),
+            ));
+        };
+        match (*tag, items.as_slice()) {
+            ("done", [_, v]) => Ok(IoVal::Done(self.decode_rt_value(v)?)),
+            (
+                "fail",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }],
+            ) => Ok(IoVal::Fail(Arc::from(decode_esc(s)?))),
+            (
+                "cmd",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }, Node {
+                    kind: NodeKind::Vector(anodes, _),
+                    ..
+                }],
+            ) => {
+                let mut args = Vec::with_capacity(anodes.len());
+                for a in anodes {
+                    args.push(self.decode_rt_value(a)?);
+                }
+                Ok(IoVal::Command {
+                    name: Arc::from(decode_esc(s)?),
+                    args,
+                })
             }
-            Ok(IoVal::Command {
-                name: Arc::from(decode_esc(s)?),
-                args,
-            })
-        }
-        ("then", [_, inner, k]) => Ok(IoVal::Then(
-            Arc::new(decode_io_val(inner)?),
-            decode_func(k)?,
-        )),
-        ("map", [_, inner, f]) => Ok(IoVal::Map(Arc::new(decode_io_val(inner)?), decode_func(f)?)),
-        ("catch", [_, inner, h]) => Ok(IoVal::Catch(
-            Arc::new(decode_io_val(inner)?),
-            decode_func(h)?,
-        )),
-        (
-            "all",
-            [_, Node {
-                kind: NodeKind::Vector(inodes, _),
-                ..
-            }],
-        ) => {
-            let mut out = Vec::with_capacity(inodes.len());
-            for item in inodes {
-                out.push(Arc::new(decode_io_val(item)?));
-            }
-            Ok(IoVal::All(out))
-        }
-        #[cfg(feature = "pipe")]
-        ("pipe", [_, term]) => Ok(IoVal::Pipe(decode_pipe_terminal(term)?)),
-        _ => Err(ArtifactError::InvalidFormat("invalid io_val".to_string())),
-    }
-}
-
-#[cfg(feature = "io")]
-fn decode_rt_value(node: &Node) -> Result<Value, ArtifactError> {
-    match &node.kind {
-        NodeKind::Int(n) => Ok(Value::Int(*n)),
-        NodeKind::Double(x) => {
-            if !x.0.is_finite() {
-                return Err(ArtifactError::InvalidFormat(
-                    "float must be finite".to_string(),
-                ));
-            }
-            Ok(Value::Float(x.0))
-        }
-        NodeKind::Bool(b) => Ok(Value::Bool(*b)),
-        NodeKind::Str(s) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
-        NodeKind::Char(c) => Ok(Value::Char(*c)),
-        NodeKind::Nil => Ok(Value::nil()),
-        NodeKind::List(children, _) => match children.as_slice() {
-            [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
-                Ok(Value::some(decode_rt_value(inner)?))
-            }
-            [head, inner] if matches!(head.kind, NodeKind::Symbol("func")) => {
-                Ok(Value::Func(decode_func(inner)?))
-            }
-            #[cfg(feature = "io")]
-            [head, inner] if matches!(head.kind, NodeKind::Symbol("io")) => {
-                Ok(Value::Io(crate::value::Io(Arc::new(decode_io_val(inner)?))))
+            ("then", [_, inner, k]) => Ok(IoVal::Then(
+                Arc::new(self.decode_io_val(inner)?),
+                self.decode_func(k)?,
+            )),
+            ("map", [_, inner, f]) => Ok(IoVal::Map(
+                Arc::new(self.decode_io_val(inner)?),
+                self.decode_func(f)?,
+            )),
+            ("catch", [_, inner, h]) => Ok(IoVal::Catch(
+                Arc::new(self.decode_io_val(inner)?),
+                self.decode_func(h)?,
+            )),
+            (
+                "all",
+                [_, Node {
+                    kind: NodeKind::Vector(inodes, _),
+                    ..
+                }],
+            ) => {
+                let mut out = Vec::with_capacity(inodes.len());
+                for item in inodes {
+                    out.push(Arc::new(self.decode_io_val(item)?));
+                }
+                Ok(IoVal::All(out))
             }
             #[cfg(feature = "pipe")]
-            [head, inner] if matches!(head.kind, NodeKind::Symbol("pipe")) => {
-                Ok(Value::Pipe(Pipe(Arc::new(decode_top_pipe_val(inner)?))))
+            ("pipe", [_, term]) => Ok(IoVal::Pipe(self.decode_pipe_terminal(term)?)),
+            _ => Err(ArtifactError::InvalidFormat("invalid io_val".to_string())),
+        }
+    }
+
+    fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
+        match &node.kind {
+            NodeKind::Int(n) => Ok(Value::Int(*n)),
+            NodeKind::Double(x) => {
+                if !x.0.is_finite() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "float must be finite".to_string(),
+                    ));
+                }
+                Ok(Value::Float(x.0))
             }
-            [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
-                let items = decode_tuple_items(items)
-                    .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
+            NodeKind::Bool(b) => Ok(Value::Bool(*b)),
+            NodeKind::Str(s) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
+            NodeKind::Char(c) => Ok(Value::Char(*c)),
+            NodeKind::Nil => Ok(Value::nil()),
+            NodeKind::List(children, _) => match children.as_slice() {
+                [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
+                    Ok(Value::some(self.decode_rt_value(inner)?))
+                }
+                [head, inner] if matches!(head.kind, NodeKind::Symbol("func")) => {
+                    Ok(Value::Func(self.decode_func(inner)?))
+                }
+                #[cfg(feature = "io")]
+                [head, inner] if matches!(head.kind, NodeKind::Symbol("io")) => Ok(Value::Io(
+                    crate::value::Io(Arc::new(self.decode_io_val(inner)?)),
+                )),
+                #[cfg(feature = "pipe")]
+                [head, inner] if matches!(head.kind, NodeKind::Symbol("pipe")) => Ok(Value::Pipe(
+                    Pipe(Arc::new(self.decode_top_pipe_val(inner)?)),
+                )),
+                [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
+                    let items = decode_tuple_items(items)
+                        .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
+                    let mut vals = Vec::with_capacity(items.len());
+                    for item in items {
+                        vals.push(self.decode_rt_value(item)?);
+                    }
+                    Ok(Value::tuple(vals))
+                }
+                _ => Err(ArtifactError::InvalidFormat(
+                    "unsupported list form in value".to_string(),
+                )),
+            },
+            NodeKind::Vector(items, _) => {
                 let mut vals = Vec::with_capacity(items.len());
                 for item in items {
-                    vals.push(decode_rt_value(item)?);
+                    vals.push(self.decode_rt_value(item)?);
                 }
-                Ok(Value::tuple(vals))
+                Ok(Value::list(vals))
+            }
+            NodeKind::Map(pairs, _) => {
+                let mut map = BTreeMap::new();
+                for (k, v) in pairs {
+                    let key = self.decode_rt_value(k)?.key().ok_or_else(|| {
+                        ArtifactError::InvalidFormat("invalid map key".to_string())
+                    })?;
+                    map.insert(key, self.decode_rt_value(v)?);
+                }
+                Ok(Value::Map(Arc::new(map)))
+            }
+            NodeKind::Set(items, _) => {
+                let mut set = BTreeSet::new();
+                for item in items {
+                    let key = self.decode_rt_value(item)?.key().ok_or_else(|| {
+                        ArtifactError::InvalidFormat("invalid set key".to_string())
+                    })?;
+                    set.insert(key);
+                }
+                Ok(Value::Set(Arc::new(set)))
             }
             _ => Err(ArtifactError::InvalidFormat(
-                "unsupported list form in value".to_string(),
+                "unsupported value in artifact".to_string(),
             )),
-        },
-        NodeKind::Vector(items, _) => {
-            let mut vals = Vec::with_capacity(items.len());
-            for item in items {
-                vals.push(decode_rt_value(item)?);
-            }
-            Ok(Value::list(vals))
         }
-        NodeKind::Map(pairs, _) => {
-            let mut map = BTreeMap::new();
-            for (k, v) in pairs {
-                let key = decode_rt_value(k)?
-                    .key()
-                    .ok_or_else(|| ArtifactError::InvalidFormat("invalid map key".to_string()))?;
-                map.insert(key, decode_rt_value(v)?);
-            }
-            Ok(Value::Map(Arc::new(map)))
-        }
-        NodeKind::Set(items, _) => {
-            let mut set = BTreeSet::new();
-            for item in items {
-                let key = decode_rt_value(item)?
-                    .key()
-                    .ok_or_else(|| ArtifactError::InvalidFormat("invalid set key".to_string()))?;
-                set.insert(key);
-            }
-            Ok(Value::Set(Arc::new(set)))
-        }
-        _ => Err(ArtifactError::InvalidFormat(
-            "unsupported value in artifact".to_string(),
-        )),
     }
 }
