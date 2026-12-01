@@ -349,7 +349,9 @@ fn smallest_stopping_depth(probe: &Probe) -> Search {
 #[test]
 #[ignore = "child process of the overflow measurement and the 512 KiB margin test"]
 fn probe_lowers_and_runs_the_pipe_named_in_the_environment() {
-    let spec = std::env::var(PROBE_ENV).expect("probe spec in the environment");
+    let Ok(spec) = std::env::var(PROBE_ENV) else {
+        return;
+    };
     let (probe, depth, stack_bytes) = decode(&spec);
     lower_and_run_on_a_thread(probe, depth, stack_bytes);
 }

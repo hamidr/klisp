@@ -9,9 +9,12 @@
 //! action runs the next level. Uncapped, 1,000 such levels overflow a 2 MiB
 //! debug thread, which aborts the process, so those cases run in a child
 //! process: the test re-invokes this binary on an ignored test and reads its
-//! exit status. The cases at the cap run in a child too: their margin on a
-//! 2 MiB debug thread is thin (about 3 KiB for `for_each_levels`), and an
-//! overflow there must fail that test, not abort the whole binary.
+//! exit status. The cases at the cap, and `for_each_levels` one level past it
+//! (refused only at its deepest level, so it needs the same stack), run in a
+//! child too: their margin on a 2 MiB debug thread is thin (about 3 KiB for
+//! `for_each_levels`, measured on aarch64-darwin debug with rustc 1.100.0 and
+//! lazyflow 0.14.3), and an overflow there must fail that test, not abort the
+//! whole binary.
 
 mod common;
 
@@ -199,11 +202,19 @@ fn given_for_each_actions_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on
 }
 
 #[test]
-fn given_for_each_actions_nesting_pipe_terminals_one_level_past_the_cap_when_run_then_the_terminal_returns_the_nesting_cap_error()
- {
+#[ignore = "child process of given_for_each_actions_nesting_pipe_terminals_one_level_past_the_cap_when_run_then_the_terminal_returns_the_nesting_cap_error"]
+fn child_runs_for_each_actions_nesting_pipe_terminals_one_level_past_the_cap_on_a_2_mib_thread() {
     let levels = levels_at_the_cap(FOR_EACH_LEVEL_DEPTH) + 1;
     let (out, journal) = drive_on_a_2_mib_thread("for_each_levels", vec![Value::Int(levels)]);
     assert_fails_on_the_nesting_cap(out, &journal, "pipe/for_each");
+}
+
+#[test]
+fn given_for_each_actions_nesting_pipe_terminals_one_level_past_the_cap_when_run_then_the_terminal_returns_the_nesting_cap_error()
+ {
+    assert_child_passes(
+        "child_runs_for_each_actions_nesting_pipe_terminals_one_level_past_the_cap_on_a_2_mib_thread",
+    );
 }
 
 fn flat_levels_under(eval_map_levels: usize) -> usize {

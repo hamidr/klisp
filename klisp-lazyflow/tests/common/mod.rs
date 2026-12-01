@@ -4,8 +4,6 @@
 //! that might overflow in a child: they re-invoke this binary on an ignored
 //! test with `--exact --ignored` and read the exit status and output.
 
-#![allow(dead_code)]
-
 use std::process::{Command, ExitStatus};
 
 /// The exit status and output of an ignored test run in a child process.
@@ -45,6 +43,7 @@ pub fn run_ignored_test(test: &str, envs: &[(&str, &str)]) -> ChildRun {
 
 /// Runs the ignored test `child_test` in a child process and fails unless it
 /// ran and passed, naming a stack overflow when the child aborted on one.
+#[allow(dead_code)]
 pub fn assert_child_passes(child_test: &str) {
     let run = run_ignored_test(child_test, &[]);
     assert!(
