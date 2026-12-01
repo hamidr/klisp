@@ -68,6 +68,6 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: merged 2669984 (test only; reviewed inline by main, no review subagent); red on 41d9bd1 (cap refused 10,000 stages), green on main
 - [x] S33 done p1 review required S30 Review S30 branch worktree-agent-ae97ff97ced8da370 at 5844813
   result: PASS; both drift directions proven in scratch (new variant -> E0004 in bridge; removed variant -> counts still agree); low: guard only fires when the bridge builds, flake has no checks; run grouping rule still written twice (spawned optional S34)
-- [ ] S34 deferred p3 work optional S33 Bridge property test: depth() == 1 + plan_ops().len() over random stage sequences, so klisp's and the bridge's run grouping cannot drift
+- [ ] S34 pending p3 work optional S33 Bridge proptest (add proptest as a klisp-lazyflow dev-dependency): over random sequences of all 16 stage kinds on a linear head, depth() == 1 + plan_ops().len(), so klisp's and the bridge's run grouping cannot drift
 - [x] S35 done p1 review required S31 Review S31 branch worktree-agent-a76e3ba001ae8b900 at 2316ccb
   result: PASS; every PipeVal is built via new/append so head_depth always matches; no overflow possible; timing guard 0.01 s vs 2 s bound, 16.6 s on parent; minor: compare head_depth before head in PartialEq
