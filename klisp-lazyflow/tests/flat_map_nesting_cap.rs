@@ -10,6 +10,11 @@
 //! child process: the test re-invokes this binary on an ignored test and reads
 //! its exit status. The cap's error is the terminal's error result, recorded
 //! in the journal with `push_error`.
+//!
+//! The 512 KiB margin is calibrated on aarch64-darwin debug builds (rustc
+//! 1.100.0, lazyflow 0.14.3). On a new target, run
+//! `cargo test --manifest-path klisp-lazyflow/Cargo.toml --test pipe_depth_cap -- --ignored measure`
+//! before trusting or changing the cap.
 
 mod common;
 

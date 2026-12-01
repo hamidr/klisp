@@ -7,6 +7,11 @@
 //! process: they re-invoke this test binary on the ignored probe test,
 //! passing the probe and the stack size in an environment variable, and read
 //! the exit status.
+//!
+//! The 512 KiB margin is calibrated on aarch64-darwin debug builds (rustc
+//! 1.100.0, lazyflow 0.14.3). On a new target, run
+//! `cargo test --manifest-path klisp-lazyflow/Cargo.toml --test pipe_depth_cap -- --ignored measure`
+//! before trusting or changing the cap.
 
 mod common;
 
