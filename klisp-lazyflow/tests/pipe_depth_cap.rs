@@ -1,0 +1,332 @@
+//! ADR-011 G3: the operator depth at which lowering plus a run of a pipe
+//! overflows a 2 MiB thread, and `MAX_PIPE_DEPTH` held to a quarter of it.
+//!
+//! A stack overflow aborts the process, so the measurement runs each probe in
+//! a child process: it re-invokes this test binary on the ignored probe test,
+//! passing the probe in an environment variable, and reads the exit status.
+
+use std::process::Command;
+use std::sync::Arc;
+
+use klisp::{
+    ChainLimits, CompiledFn, DEFAULT_FUEL, Journal, MAX_PIPE_DEPTH, PipeHead, PipeStage,
+    PipeTerminal, PipeVal, StepResult, Value, declare,
+};
+use klisp_lazyflow::{Pipe, PipeLimits, PipeRegistry, run_terminal};
+
+const STACK_BYTES: usize = 2 * 1024 * 1024;
+const PROBE_ENV: &str = "KLISP_PIPE_DEPTH_PROBE";
+const PROBE_TEST: &str = "probe_lowers_and_runs_the_pipe_named_in_the_environment";
+const SEARCH_START: usize = 16;
+const SEARCH_CEILING: usize = 1 << 16;
+const SOURCE_NAME: &str = "ticks";
+
+const FUNC_STAGES_SRC: &str = r#"(fn ^(io _) []
+  (let [p (pipe/once 1)
+        mapped (pipe/map p (fn [x] x))
+        scanned (pipe/scan mapped 0 (fn [acc x] x))
+        kept (pipe/take_while scanned (fn [x] true))
+        flat (pipe/flat_map kept (fn [x] (pipe/once x)))
+        evaled (pipe/eval_map flat (fn ^(io _) [x] (io/done x)))]
+    (fold + 0 (! (pipe/collect evaled)))))"#;
+
+const UNFUSED_KINDS: [&str; 13] = [
+    "scan",
+    "take_while",
+    "flat_map",
+    "eval_map",
+    "take",
+    "drop",
+    "chunks",
+    "enumerate",
+    "chunks_timeout",
+    "throttle",
+    "debounce",
+    "timeout",
+    "delay_by",
+];
+
+const LINEAR_HEADS: [&str; 3] = ["from_list", "once", "source"];
+
+struct Templates {
+    compiled: Arc<CompiledFn>,
+    map: PipeStage,
+    unfused: Vec<(&'static str, PipeStage)>,
+}
+
+impl Templates {
+    fn new() -> Templates {
+        let compiled = Arc::new(declare("depth_cap", FUNC_STAGES_SRC).expect("valid stage source"));
+        let step = compiled.step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL));
+        let Ok(StepResult::Pipe {
+            terminal: PipeTerminal::Collect(pipe),
+            ..
+        }) = step.result
+        else {
+            panic!("expected a pipe/collect terminal");
+        };
+        let [map, scan, take_while, flat_map, eval_map]: [PipeStage; 5] = pipe
+            .stages()
+            .cloned()
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("five scripted stages");
+        let unfused = vec![
+            ("scan", scan),
+            ("take_while", take_while),
+            ("flat_map", flat_map),
+            ("eval_map", eval_map),
+            ("take", PipeStage::Take(i64::MAX)),
+            ("drop", PipeStage::Drop(0)),
+            ("chunks", PipeStage::Chunks(1)),
+            ("enumerate", PipeStage::Enumerate),
+            (
+                "chunks_timeout",
+                PipeStage::ChunksTimeout {
+                    size: 1,
+                    timeout_ms: 60_000,
+                },
+            ),
+            ("throttle", PipeStage::Throttle { ms: 0 }),
+            ("debounce", PipeStage::Debounce { ms: 0 }),
+            ("timeout", PipeStage::Timeout { ms: 60_000 }),
+            ("delay_by", PipeStage::DelayBy { ms: 0 }),
+        ];
+        Templates {
+            compiled,
+            map,
+            unfused,
+        }
+    }
+
+    fn unfused(&self, kind: &str) -> PipeStage {
+        self.unfused
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .map(|(_, stage)| stage.clone())
+            .unwrap_or_else(|| panic!("unknown stage kind {kind}"))
+    }
+
+    fn build(&self, probe: &Probe, depth: usize) -> PipeVal {
+        let pipe = match probe.kind.as_str() {
+            "zip" => nested(depth, |inner| {
+                PipeHead::Zip(Arc::new(inner), Arc::new(once_pipe()))
+            }),
+            "merge" => nested(depth, |inner| {
+                PipeHead::Merge(vec![Arc::new(inner), Arc::new(once_pipe())])
+            }),
+            kind => {
+                let cycle = match kind.strip_prefix("map+") {
+                    Some(unfused) => vec![self.map.clone(), self.unfused(unfused)],
+                    None => vec![self.unfused(kind)],
+                };
+                let mut pipe = PipeVal::new(head(probe.head));
+                for stage in cycle.iter().cycle() {
+                    if pipe.depth() >= depth {
+                        break;
+                    }
+                    pipe = pipe.append(stage.clone());
+                }
+                pipe
+            }
+        };
+        assert_eq!(pipe.depth(), depth, "{probe} builds to the asked depth");
+        pipe
+    }
+}
+
+fn once_pipe() -> PipeVal {
+    PipeVal::new(PipeHead::Once(Value::Int(1)))
+}
+
+fn nested(depth: usize, wrap: impl Fn(PipeVal) -> PipeHead) -> PipeVal {
+    let mut pipe = once_pipe();
+    while pipe.depth() < depth {
+        pipe = PipeVal::new(wrap(pipe));
+    }
+    pipe
+}
+
+fn head(name: &str) -> PipeHead {
+    match name {
+        "from_list" => match Value::list(vec![Value::Int(1)]) {
+            Value::List(list) => PipeHead::FromList(list),
+            other => panic!("Value::list built {other:?}"),
+        },
+        "once" => PipeHead::Once(Value::Int(1)),
+        "source" => PipeHead::Source {
+            name: Arc::from(SOURCE_NAME),
+            args: Vec::new(),
+        },
+        other => panic!("unknown head {other}"),
+    }
+}
+
+fn registry() -> Arc<PipeRegistry> {
+    Arc::new(
+        PipeRegistry::new().with_source(SOURCE_NAME, |_| Ok(Pipe::from_iter(vec![Value::Int(1)]))),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Probe {
+    kind: String,
+    head: &'static str,
+}
+
+impl std::fmt::Display for Probe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} over {}", self.kind, self.head)
+    }
+}
+
+fn every_probe() -> Vec<Probe> {
+    let linear_kinds = UNFUSED_KINDS
+        .iter()
+        .map(|kind| kind.to_string())
+        .chain(UNFUSED_KINDS.iter().map(|kind| format!("map+{kind}")));
+    let mut probes: Vec<Probe> = linear_kinds
+        .flat_map(|kind| {
+            LINEAR_HEADS.iter().map(move |head| Probe {
+                kind: kind.clone(),
+                head,
+            })
+        })
+        .collect();
+    probes.extend(["zip", "merge"].map(|kind| Probe {
+        kind: kind.to_string(),
+        head: "once",
+    }));
+    probes
+}
+
+fn encode(probe: &Probe, depth: usize) -> String {
+    format!("{}|{}|{depth}", probe.kind, probe.head)
+}
+
+fn decode(spec: &str) -> (Probe, usize) {
+    let [kind, head_name, depth] = spec.split('|').collect::<Vec<_>>()[..] else {
+        panic!("malformed probe spec {spec}");
+    };
+    let head = LINEAR_HEADS
+        .into_iter()
+        .find(|name| *name == head_name)
+        .unwrap_or_else(|| panic!("unknown head {head_name}"));
+    let probe = Probe {
+        kind: kind.to_string(),
+        head,
+    };
+    (probe, depth.parse().expect("probe depth"))
+}
+
+fn lower_and_run_on_a_2_mib_thread(probe: Probe, depth: usize) {
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let templates = Templates::new();
+            let pipe = templates.build(&probe, depth);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime");
+            let out = runtime.block_on(run_terminal(
+                Arc::clone(&templates.compiled),
+                &PipeTerminal::Collect(Arc::new(pipe)),
+                registry(),
+                &PipeLimits::default(),
+            ));
+            match out {
+                Ok(Value::List(items)) => assert!(!items.is_empty(), "{probe} yields elements"),
+                other => panic!("{probe} at depth {depth} collected {other:?}"),
+            }
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("probe runs to completion");
+}
+
+enum Outcome {
+    Runs,
+    Overflows,
+}
+
+fn probe_in_child(probe: &Probe, depth: usize) -> Outcome {
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = Command::new(exe)
+        .args([PROBE_TEST, "--exact", "--ignored", "--nocapture"])
+        .env(PROBE_ENV, encode(probe, depth))
+        .output()
+        .expect("run probe child");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() {
+        return Outcome::Runs;
+    }
+    assert!(
+        stderr.contains("has overflowed its stack"),
+        "{probe} at depth {depth} failed without a stack overflow ({}):\n{stderr}",
+        output.status
+    );
+    Outcome::Overflows
+}
+
+fn smallest_overflowing_depth(probe: &Probe) -> Option<usize> {
+    let mut runs = 1;
+    let mut overflows = SEARCH_START;
+    loop {
+        match probe_in_child(probe, overflows) {
+            Outcome::Overflows => break,
+            Outcome::Runs if overflows >= SEARCH_CEILING => return None,
+            Outcome::Runs => {
+                runs = overflows;
+                overflows *= 2;
+            }
+        }
+    }
+    while overflows - runs > 1 {
+        let mid = runs + (overflows - runs) / 2;
+        match probe_in_child(probe, mid) {
+            Outcome::Runs => runs = mid,
+            Outcome::Overflows => overflows = mid,
+        }
+    }
+    Some(overflows)
+}
+
+#[test]
+#[ignore = "child process of measure_the_operator_depth_that_overflows_a_2_mib_thread"]
+fn probe_lowers_and_runs_the_pipe_named_in_the_environment() {
+    let spec = std::env::var(PROBE_ENV).expect("probe spec in the environment");
+    let (probe, depth) = decode(&spec);
+    lower_and_run_on_a_2_mib_thread(probe, depth);
+}
+
+#[test]
+#[ignore = "spawns about a thousand child processes; run for ADR-011 G3"]
+fn measure_the_operator_depth_that_overflows_a_2_mib_thread() {
+    let mut worst: Option<(usize, Probe)> = None;
+    for probe in every_probe() {
+        match smallest_overflowing_depth(&probe) {
+            Some(depth) => {
+                println!("{probe}: overflows at depth {depth}");
+                if worst.as_ref().is_none_or(|(least, _)| depth < *least) {
+                    worst = Some((depth, probe));
+                }
+            }
+            None => println!("{probe}: runs at depth {SEARCH_CEILING}"),
+        }
+    }
+    let (depth, probe) = worst.expect("some probe overflows");
+    println!("overflow at {depth} unfused operators (kind {probe})");
+    assert!(
+        MAX_PIPE_DEPTH * 4 <= depth,
+        "MAX_PIPE_DEPTH {MAX_PIPE_DEPTH} exceeds a quarter of {depth}"
+    );
+}
+
+#[test]
+fn given_every_operator_kind_and_head_when_a_pipe_is_max_pipe_depth_deep_then_it_lowers_and_runs_on_a_2_mib_thread()
+ {
+    for probe in every_probe() {
+        lower_and_run_on_a_2_mib_thread(probe, MAX_PIPE_DEPTH);
+    }
+}

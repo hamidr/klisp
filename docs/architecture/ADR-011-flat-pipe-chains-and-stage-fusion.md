@@ -58,7 +58,9 @@ snapshot today.
 5. **The cap counts what still recurses.** `MAX_PIPE_DEPTH` bounds the
    lazyflow operator chain after fusion: unfused stages plus combinator
    nesting. A fused run counts as one. Its value is set from G3's
-   measurement, not chosen.
+   measurement, not chosen: a `zip` or `merge` nesting of depth 707
+   overflows a 2 MiB thread in a debug build, the shallowest of every
+   probed stage kind and head, so `MAX_PIPE_DEPTH` is 176.
 
 ### Rejected alternatives
 
@@ -95,6 +97,17 @@ snapshot today.
   levels still abort the host on a 2 MiB thread. Decision 5's guarantee
   covers built and decoded pipes only; a separate ADR on run-time nesting
   limits owns the rest.
+- G3 measured, in a debug build on a 2 MiB thread, the operator depth at
+  which lowering plus a run first overflows: 707 for nested `zip` or
+  `merge`, which overflow while the bridge lowers them (its head and
+  chain compilers recurse once per combinator), against 917 for
+  `flat_map`, the worst linear stage, and 2,510 for `take`. Depth counts
+  `depth()`, so 707 is 706 combinators over a `once` head. The probed heads
+  (`from_list`, `once`, a host source) do not move the figure; `iterate`,
+  `unfold` and `empty` were not probed. Measured on aarch64-darwin against
+  lazyflow 0.14.3.
+  `MAX_PIPE_DEPTH` is 176, a quarter of 707; the 256 that f6fb557 chose
+  was over a third.
 
 ## Measurement plan
 
@@ -108,6 +121,8 @@ snapshot today.
 - **G3 Cap measured.** A test prints the unfused-stage count at which
   lowering plus a run overflows a 2 MiB thread in a debug build;
   `MAX_PIPE_DEPTH` is at most a quarter of it, recorded in this ADR.
+  `cargo test --manifest-path klisp-lazyflow/Cargo.toml --test
+  pipe_depth_cap -- --ignored measure` runs it and asserts the quarter.
 - **G4 Resume.** `cargo test --features pipe
   given_a_300_stage_pipe_when_snapshotted` encodes a 300-stage pipe into a
   journal and `IoCache` snapshot and resumes from both.
@@ -124,7 +139,7 @@ snapshot today.
 - [x] T4 Lower a pipe in the bridge by iterating over the stage list, one operator per stage (`klisp-lazyflow/src/lib.rs`) (after: T1)
 - [x] T5 Fuse each maximal run of `map`, `filter` and `filter_map` stages into one lazyflow operator applying them in a loop per element (`klisp-lazyflow/src/lib.rs`) (after: T4)
 - [x] T6 Make the depth count follow the post-fusion operator chain: unfused stages plus combinator nesting, a fused run counted as one (`src/value.rs`, `src/builtins.rs`, `tests/runtime_chains.rs`) (after: T2, T5)
-- [ ] T7 Add the cap measurement test, set `MAX_PIPE_DEPTH` to at most a quarter of the measured overflow count, and record the figure in this ADR (`src/value.rs`, `tests/`, this ADR) (after: T6)
+- [x] T7 Add the cap measurement test, set `MAX_PIPE_DEPTH` to at most a quarter of the measured overflow count, and record the figure in this ADR (`src/value.rs`, `tests/`, this ADR) (after: T6)
 - [x] G1 Run `cargo test --features pipe given_a_10000_stage_map_pipe` and verify the 10,000-stage chain builds, steps, encodes, decodes and drops on a 2 MiB thread (after: T3, T6)
 - [x] G2 Run `cargo test --manifest-path klisp-lazyflow/Cargo.toml fused_run` and verify a 10,000-stage `map`/`filter` pipe runs on a 2 MiB thread with one operator for the run (after: T5, T6)
 - [ ] G3 Run the cap measurement test and verify `MAX_PIPE_DEPTH` is at most a quarter of the printed overflow count and the figure is recorded in this ADR (after: T7)

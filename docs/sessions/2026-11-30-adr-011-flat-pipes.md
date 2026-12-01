@@ -15,8 +15,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: attempt 2: worker commit c77e7ed (rebased on 5d2b2ea); each fused run lowers to one try_filter_map; G2 test counts emitted lazyflow operators (red 2, green 1); lower_stage total; Consequences gained error-order note; merged after S27 PASS
 - [x] S6 done p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
   result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; merged after S28 PASS
-- [ ] S7 running p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S30, S31)
-  result: worker commit 35c768c on worktree-agent-a7ad9790439cf67f3; worst case nested zip/merge overflows at 707 (bridge lowering recursion, compile_pipe_head), linear worst flat_map 917; MAX_PIPE_DEPTH 256 -> 176; all checks pass; awaiting review S36
+- [x] S7 done p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S30, S31)
+  result: worker commit 35c768c on worktree-agent-a7ad9790439cf67f3; worst case nested zip/merge overflows at 707 (bridge lowering recursion, compile_pipe_head), linear worst flat_map 917; MAX_PIPE_DEPTH 256 -> 176; all checks pass; merged after S36 PASS; at merge: [ADR-011 T7] subject, depth wording (706 combinators over once) and probed-heads scope fixed, platform and lazyflow version recorded
 - [x] S8 done p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6, S32)
   result: cargo test --features pipe given_a_10000_stage_map_pipe: 1 passed
 - [x] S9 done p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
@@ -72,4 +72,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S34 pending p3 work optional S33 Bridge proptest (add proptest as a klisp-lazyflow dev-dependency): over random sequences of all 16 stage kinds on a linear head, depth() == 1 + plan_ops().len(), so klisp's and the bridge's run grouping cannot drift
 - [x] S35 done p1 review required S31 Review S31 branch worktree-agent-a76e3ba001ae8b900 at 2316ccb
   result: PASS; every PipeVal is built via new/append so head_depth always matches; no overflow possible; timing guard 0.01 s vs 2 s bound, 16.6 s on parent; minor: compare head_depth before head in PartialEq
-- [ ] S36 running p1 review required S7 Review S7 branch worktree-agent-a7ad9790439cf67f3 at 35c768c
+- [x] S36 done p1 review required S7 Review S7 branch worktree-agent-a7ad9790439cf67f3 at 35c768c
+  result: PASS; reran measurement (707 zip over once, merge 707, flat_map 917, take 2510); lldb confirms zip/merge overflow in compile_pipe_head; mixed shapes and deep stage recursion stay above 707; low: subject prefix, depth wording, probed-heads overstatement (fixed at merge); low: only the ignored test checks the quarter margin; info: probe counts a zero-test child as a run; follow-ups: exhaustive probe list, nested merge snapshots may hit the decode nesting limit (S37, S38)
+- [ ] S37 pending p2 work optional S36 Bridge depth-cap probes: derive the probe list from exhaustive matches over PipeStage and PipeHead (add iterate, unfold, empty), require "1 passed" from each child, and add an always-on check that MAX_PIPE_DEPTH * 4 <= the recorded overflow figure
+- [ ] S38 pending p2 debug optional S36 Reproduce: a snapshot of a pipe with about 50-100 nested merge/zip combinators (under MAX_PIPE_DEPTH) may fail to decode on the SourceLimits nesting limit of 100 (src/syntax.rs:11; src/artifact.rs:735-745)

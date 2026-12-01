@@ -353,9 +353,13 @@ impl fmt::Debug for StageChain {
 /// maximal run of fusable stages (see [`PipeStage::is_fusable`]), and one per
 /// `merge` or `zip` over its deepest input. A host runs a pipe by recursing
 /// once per operator on this chain, so a stage that would make it longer is a
-/// body error, and a stored pipe that is longer fails to decode.
+/// body error, and a stored pipe that is longer fails to decode. The value is
+/// a quarter of the measured worst case (ADR-011 G3): a `zip` or `merge`
+/// nesting of depth 707 overflows a 2 MiB thread while the bridge lowers it
+/// in a debug build, the shallowest overflow of every probed stage kind and
+/// head.
 #[cfg(feature = "pipe")]
-pub const MAX_PIPE_DEPTH: usize = 256;
+pub const MAX_PIPE_DEPTH: usize = 176;
 
 #[cfg(feature = "pipe")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
