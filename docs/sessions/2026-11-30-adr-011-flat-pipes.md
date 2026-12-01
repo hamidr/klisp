@@ -73,7 +73,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: merged 2669984 (test only; reviewed inline by main, no review subagent); red on 41d9bd1 (cap refused 10,000 stages), green on main
 - [x] S33 done p1 review required S30 Review S30 branch worktree-agent-ae97ff97ced8da370 at 5844813
   result: PASS; both drift directions proven in scratch (new variant -> E0004 in bridge; removed variant -> counts still agree); low: guard only fires when the bridge builds, flake has no checks; run grouping rule still written twice (spawned optional S34)
-- [ ] S34 pending p1 work optional S33 Bridge proptest (add proptest as a klisp-lazyflow dev-dependency): over random sequences of all 16 stage kinds on a linear head, depth() == 1 + plan_ops().len(), so klisp's and the bridge's run grouping cannot drift; cover prefix plans and segmented fused runs (T10, T13); run after S69's review (after: S69)
+- [ ] S34 running p1 work optional S33 Bridge proptest (add proptest as a klisp-lazyflow dev-dependency): over random sequences of all 16 stage kinds on a linear head, depth() == 1 + plan_ops().len(), so klisp's and the bridge's run grouping cannot drift; cover prefix plans and segmented fused runs (T10, T13); run after S69's review (after: S69)
 - [x] S35 done p1 review required S31 Review S31 branch worktree-agent-a76e3ba001ae8b900 at 2316ccb
   result: PASS; every PipeVal is built via new/append so head_depth always matches; no overflow possible; timing guard 0.01 s vs 2 s bound, 16.6 s on parent; minor: compare head_depth before head in PartialEq
 - [x] S36 done p1 review required S7 Review S7 branch worktree-agent-a7ad9790439cf67f3 at 35c768c
@@ -160,7 +160,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS in main: every probe at the cap runs on 512 KiB (1.42 s), G2 shape on 512 KiB, at-cap eval_map and for_each on 2 MiB; measure: overflow at 895 (zip over once), flat_map kinds refused at 176, 1 passed in 72.50 s
 - [x] S75 done p1 gate required ADR-013 G4 Full suite, bridge tests, strict clippy (after: S69, S70, S71, S72, S73, S74, S78, S79, S83, S86)
   result: PASS in main at 09fd8e2: fmt clean (root, bridge); cargo test --all-features 251 passed; bridge 38 passed, 10 ignored; clippy -D warnings clean (root, bridge)
-- [ ] S76 pending p2 status required ADR-013 Ask the user whether to set ADR-013 implemented (after: S75)
+- [x] S76 done p2 status required ADR-013 Ask the user whether to set ADR-013 implemented (after: S75)
+  result: user chose implemented after G4 PASS (9/9)
 - [x] S77 done p1 review required S69 Review S69 branch worktree-agent-ade16aaf82eed7a7e at 0b859ed
   result: FAIL: medium: the ADR-011 G3 measurement now fails (flat_map probes hit the cap error before overflowing: 'flat_map over from_list at depth 256 failed without a stack overflow'); high, pre-existing scope gap: eval_map closures and for_each actions that run pipe terminals compile from base 0, aborting a 2 MiB thread at about 180 levels (user chose to amend ADR-013: Decision 3, T4, G5); low: G1 wording; flat_map charge itself sound, margin plausible (at-cap nested shape runs on 256 KiB)
 - [x] S78 done p1 work required ADR-013 T4 Charge pipe terminals run inside eval_map closures and for_each actions with the calling stage's base via the stream's shared state; G5 test first (after: S69)
