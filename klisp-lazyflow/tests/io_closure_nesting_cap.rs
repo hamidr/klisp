@@ -9,7 +9,9 @@
 //! action runs the next level. Uncapped, 1,000 such levels overflow a 2 MiB
 //! debug thread, which aborts the process, so those cases run in a child
 //! process: the test re-invokes this binary on an ignored test and reads its
-//! exit status.
+//! exit status. The cases at the cap run in a child too: their margin on a
+//! 2 MiB debug thread is thin (about 3 KiB for `for_each_levels`), and an
+//! overflow there must fail that test, not abort the whole binary.
 
 mod common;
 
@@ -155,12 +157,20 @@ fn given_io_closures_that_nest_pipe_terminals_1000_deep_when_a_for_each_action_r
 }
 
 #[test]
-fn given_eval_map_closures_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on_a_2_mib_thread_then_they_run_to_completion()
- {
+#[ignore = "child process of given_eval_map_closures_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on_a_2_mib_thread_then_they_run_to_completion"]
+fn child_runs_eval_map_closures_nesting_pipe_terminals_to_the_cap_on_a_2_mib_thread() {
     let levels = levels_at_the_cap(EVAL_MAP_LEVEL_DEPTH);
     let (out, journal) = drive_on_a_2_mib_thread("eval_map_levels", vec![Value::Int(levels)]);
     assert_eq!(out, Ok(Value::Int(0)));
     assert_eq!(journal.entries()[0].error, None);
+}
+
+#[test]
+fn given_eval_map_closures_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on_a_2_mib_thread_then_they_run_to_completion()
+ {
+    assert_child_passes(
+        "child_runs_eval_map_closures_nesting_pipe_terminals_to_the_cap_on_a_2_mib_thread",
+    );
 }
 
 #[test]
@@ -172,12 +182,20 @@ fn given_eval_map_closures_nesting_pipe_terminals_one_level_past_the_cap_when_ru
 }
 
 #[test]
-fn given_for_each_actions_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on_a_2_mib_thread_then_they_run_to_completion()
- {
+#[ignore = "child process of given_for_each_actions_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on_a_2_mib_thread_then_they_run_to_completion"]
+fn child_runs_for_each_actions_nesting_pipe_terminals_to_the_cap_on_a_2_mib_thread() {
     let levels = levels_at_the_cap(FOR_EACH_LEVEL_DEPTH);
     let (out, journal) = drive_on_a_2_mib_thread("for_each_levels", vec![Value::Int(levels)]);
     assert_eq!(out, Ok(Value::Int(1)));
     assert_eq!(journal.entries()[0].error, None);
+}
+
+#[test]
+fn given_for_each_actions_nesting_pipe_terminals_that_sum_to_the_cap_when_run_on_a_2_mib_thread_then_they_run_to_completion()
+ {
+    assert_child_passes(
+        "child_runs_for_each_actions_nesting_pipe_terminals_to_the_cap_on_a_2_mib_thread",
+    );
 }
 
 #[test]

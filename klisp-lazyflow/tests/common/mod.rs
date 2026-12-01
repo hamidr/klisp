@@ -44,9 +44,15 @@ pub fn run_ignored_test(test: &str, envs: &[(&str, &str)]) -> ChildRun {
 }
 
 /// Runs the ignored test `child_test` in a child process and fails unless it
-/// ran and passed.
+/// ran and passed, naming a stack overflow when the child aborted on one.
 pub fn assert_child_passes(child_test: &str) {
     let run = run_ignored_test(child_test, &[]);
+    assert!(
+        !run.overflowed_its_stack(),
+        "{child_test} overflowed its stack ({}):\n{}",
+        run.status,
+        run.stderr
+    );
     assert!(
         run.passed(),
         "child ended with {}:\n{}",
