@@ -158,7 +158,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: PASS in main: given_flat_map_nesting_that_sums_to_the_cap: 2 passed (at the cap runs to completion; one level more fails on the cap)
 - [x] S74 done p1 gate required ADR-013 G3 deepest allowed run-time nesting runs on at most 512 KiB; ADR-011 measurement passes (after: S70)
   result: PASS in main: every probe at the cap runs on 512 KiB (1.42 s), G2 shape on 512 KiB, at-cap eval_map and for_each on 2 MiB; measure: overflow at 895 (zip over once), flat_map kinds refused at 176, 1 passed in 72.50 s
-- [ ] S75 running p1 gate required ADR-013 G4 Full suite, bridge tests, strict clippy (after: S69, S70, S71, S72, S73, S74, S78, S79, S83, S86)
+- [x] S75 done p1 gate required ADR-013 G4 Full suite, bridge tests, strict clippy (after: S69, S70, S71, S72, S73, S74, S78, S79, S83, S86)
+  result: PASS in main at 09fd8e2: fmt clean (root, bridge); cargo test --all-features 251 passed; bridge 38 passed, 10 ignored; clippy -D warnings clean (root, bridge)
 - [ ] S76 pending p2 status required ADR-013 Ask the user whether to set ADR-013 implemented (after: S75)
 - [x] S77 done p1 review required S69 Review S69 branch worktree-agent-ade16aaf82eed7a7e at 0b859ed
   result: FAIL: medium: the ADR-011 G3 measurement now fails (flat_map probes hit the cap error before overflowing: 'flat_map over from_list at depth 256 failed without a stack overflow'); high, pre-existing scope gap: eval_map closures and for_each actions that run pipe terminals compile from base 0, aborting a 2 MiB thread at about 180 levels (user chose to amend ADR-013: Decision 3, T4, G5); low: G1 wording; flat_map charge itself sound, margin plausible (at-cap nested shape runs on 256 KiB)
