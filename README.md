@@ -12,14 +12,14 @@ Add `klisp` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-klisp = "0.1"
+klisp = "0.2"
 ```
 
 Or enable optional language features as needed:
 
 ```toml
 [dependencies]
-klisp = { version = "0.1", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
+klisp = { version = "0.2", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
 ```
 
 ## Quick start
