@@ -337,21 +337,19 @@ Optional language capabilities are selected through Cargo features:
   `PipeTerminal::to_journal_command` carries the same table as tuples;
   snapshot and artifact decoding rebuilds each node once, so inputs that
   name one node share an `Arc` and extensions of one node share its
-  stages, refuses an input or extend index that is not an earlier node, also accepts the older tree forms (nested
-  one-form-per-stage, or nested `chain` forms) within `SourceLimits`, and
-  refuses any decoded pipe deeper than `MAX_PIPE_DEPTH`, the same cap the
-  stage builtins enforce; a journal recorded before the node table that
-  holds a pipe no longer replays; `PipeVal::depth` counts the operator chain
-  a host lowers after fusion: the head, each unfused stage, one per maximal
-  run of stages for which `PipeStage::fusable` returns `Some` (`map`,
-  `filter`, `filter_map`), and one per `merge`/`zip` over its deepest input,
-  so a long run of fusable stages costs one; `PipeVal::expanded_operators`
+  stages, refuses an input or extend index that is not an earlier node, and
+  also accepts the older tree forms (nested one-form-per-stage, or nested
+  `chain` forms) within `SourceLimits`; a journal recorded before the node
+  table that holds a pipe no longer replays; `PipeVal::expanded_operators`
   counts the operators a host builds when the pipe starts, every input once
   per use, so a `merge` of one input with itself nested n deep counts about
-  2^(n+1); the stage builtins, `pipe/merge`, `pipe/zip` and decoding refuse
-  a pipe past `MAX_PIPE_OPERATORS` (16,384), which a debug build starts in
-  at most 33 ms of CPU, and `klisp-lazyflow` lowers each shared input once
-  per compile unless it reads a host source (`PipeVal::reads_host_source`),
+  2^(n+1); the stage builtins, `pipe/merge`, `pipe/zip`, snapshot/artifact
+  decoding, and bridge lowering refuse a pipe past `max_pipe_operators`
+  (default `DEFAULT_MAX_PIPE_OPERATORS`, 16,384, configurable via
+  `Limits::max_pipe_operators`, `SourceLimits::max_pipe_operators`, and
+  `PipeLimits::max_pipe_operators`), which a debug build starts in at most
+  33 ms of CPU, and `klisp-lazyflow` lowers each shared input once per
+  compile unless it reads a host source (`PipeVal::reads_host_source`),
   whose factory runs once per use; closure work inside a fused run is
   bounded only by `PipeLimits::max_total_fuel` (default 16,000,000, about
   4 s of debug-build CPU per stream with trivial closures), not by the
@@ -360,12 +358,12 @@ Optional language capabilities are selected through Cargo features:
   `StagePrefixId` naming the shared prefix that ends at it, so a host can
   do per-prefix work once however many pipes extend that prefix, and
   `klisp-lazyflow` plans each shared prefix once per compile,
-  source-headed or not; the depth cap also covers nesting built while the
-  pipe runs (`pipe/flat_map`, and pipe terminals run inside `pipe/eval_map`
-  closures and `pipe/for_each` actions), ending the stream with an error
-  past it; at-cap `pipe/for_each` nesting needs nearly 2 MiB of stack in a
-  debug build (about 310 KiB in release), so a host running untrusted
-  scripts in a debug build should give pipe threads more than 2 MiB),
+  source-headed or not; pipe construction, iterative `PipeVal::drop`,
+  iterative bridge lowering, `lazyflow 0.14.4`'s trampolined pull
+  execution, and `tokio::spawn`-isolated nested pipe terminals inside
+  `pipe/eval_map` closures and `pipe/for_each` actions all run in O(1) OS
+  stack depth without a nesting-depth cap, with runaway recursion bounded
+  by `PipeLimits::max_total_fuel`),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,
   operators, and `(io R)` terminals, `StepResult::Pipe`,
   `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded

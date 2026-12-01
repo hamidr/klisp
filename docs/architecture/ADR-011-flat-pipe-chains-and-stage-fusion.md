@@ -78,7 +78,11 @@ snapshot today.
    measurement, not chosen: a `zip` nesting of depth 895 overflows a
    2 MiB thread in a debug build, the shallowest of every probed stage
    kind and head that the cap does not refuse first, so `MAX_PIPE_DEPTH`
-   is 176, under a quarter of it.
+   is 176, under a quarter of it. (Later superseded by ADR-014: once
+   `lazyflow 0.14.4` and iterative bridge lowering/spawned nested terminals
+   eliminated OS-stack recursion, `MAX_PIPE_DEPTH` was removed and
+   `MAX_PIPE_OPERATORS` was replaced with `DEFAULT_MAX_PIPE_OPERATORS` and
+   made configurable via `Limits`, `SourceLimits`, and `PipeLimits`.)
 6. **A second cap bounds the expanded size.** Starting a pipe builds one
    operator chain per use of an input, so a `merge` of one input with
    itself, nested n deep, costs 2^n even at a small depth. The bridge
@@ -162,6 +166,12 @@ snapshot today.
   and pipe terminals run inside `eval_map` closures and `for_each` actions,
   are charged against `MAX_PIPE_DEPTH`, and past it the stream fails with a
   cap error instead of aborting the host.
+- ADR-014 subsequently removed `MAX_PIPE_DEPTH` (and superseded ADR-013)
+  after pinning `lazyflow 0.14.4`, making `PipeVal::drop` and bridge
+  lowering iterative, and isolating nested terminals via `tokio::spawn`,
+  and replaced hardcoded `MAX_PIPE_OPERATORS` with
+  `DEFAULT_MAX_PIPE_OPERATORS` configurable via `Limits`, `SourceLimits`,
+  and `PipeLimits`.
 - G3 measured, in a debug build on a 2 MiB thread, the operator depth at
   which lowering plus a run first overflows: 895 for nested `zip` and
   1,390 for nested `merge`, which overflow while the bridge lowers them

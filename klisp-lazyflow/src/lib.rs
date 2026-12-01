@@ -312,11 +312,11 @@ fn eval_pure_func(
     limits: &PipeLimits,
     state: &StreamBudgetState,
 ) -> Result<Value, PipeError> {
-    state.check_cancel(limits)?;
     if state.total_fuel() > limits.max_total_fuel {
         limits.cancel.cancel();
         return Err(PipeError::from("pipe budget exceeded: max_total_fuel"));
     }
+    state.check_cancel(limits)?;
     let cancel_token = limits.cancel.clone();
     let cancel_fn = move || cancel_token.is_cancelled();
     let unlimited = Unlimited;
@@ -352,11 +352,11 @@ fn eval_io_func<'a>(
         let mut sub_journal = Journal::new();
         let mut elem_fuel_spent = 0u64;
         loop {
-            state.check_cancel(&limits)?;
             if state.total_fuel() > limits.max_total_fuel {
                 limits.cancel.cancel();
                 return Err(PipeError::from("pipe budget exceeded: max_total_fuel"));
             }
+            state.check_cancel(&limits)?;
             let step_outcome = {
                 let cancel_token = limits.cancel.clone();
                 let cancel_fn = move || cancel_token.is_cancelled();
