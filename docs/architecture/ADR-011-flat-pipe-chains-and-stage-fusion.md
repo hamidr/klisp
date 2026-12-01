@@ -45,11 +45,19 @@ snapshot today.
 2. **Every klisp pass over a pipe is a loop.** Drop, memory accounting,
    journal encoding, the artifact and snapshot codec and the depth count
    iterate over the stage list; none recurses per stage.
-3. **Flat encoding.** Journals, snapshots and artifacts encode a linear run
-   as one `("chain" head [stage ...])` form, so encoded nesting tracks
-   combinators, not stages. Decoding still accepts ADR-009's nested form
-   within the existing nesting cap. Nothing has been released, and no
-   stored corpus holds a pipe, so no other compatibility path is needed.
+3. **Flat encoding.** Journals, snapshots and artifacts encode a pipe as
+   one node table, `("pipes" [node ...] root)`. Each node is one linear
+   run, `("chain" head [stage ...])` or a bare head, and a `merge` or `zip`
+   head names its inputs by the index of an earlier node. Encoded nesting
+   is therefore constant at any pipe depth, so every pipe the builtins
+   accept fits the text nesting cap (`SourceLimits`, 100). The writers walk
+   the pipe iteratively and give an input shared by identity (one `Arc`)
+   one node, so sharing never multiplies the text. The decoder builds
+   nodes in order, refuses a reference to a missing or later node, and
+   checks the root with `check_depth`. It still accepts the tree forms
+   (ADR-009's nested form and a tree of `chain` forms) within the nesting
+   cap. Nothing has been released, and no stored corpus holds a pipe, so
+   no other compatibility path is needed.
 4. **The bridge fuses stateless runs.** `klisp-lazyflow` lowers each
    maximal run of consecutive `map`, `filter` and `filter_map` stages into
    one lazyflow operator that applies them in a loop per element. Every
@@ -73,6 +81,15 @@ snapshot today.
   in a crate klisp does not control.
 - **Keep nested encoding**: a pipe deeper than the decode nesting cap can
   never be resumed.
+- **A tree of `chain` forms** (this ADR's first encoding): merge and zip
+  still nest 1 to 2 levels each, so 48 nested merges (depth 49, far under
+  the cap) failed to decode with `TooDeep`.
+- **A pipe-scoped nesting allowance in the decoders**: the whole text
+  passes a deeper pre-scan, the parser must recurse about 460 levels, and
+  journals hold pipes as plain tuples, so non-pipe data is easy to leave
+  uncapped.
+- **Lowering `MAX_PIPE_DEPTH` to fit the tree encoding**: the encoding, not
+  the stack, would set the limit, cutting G3's budget about 3x.
 - **A flat `Arc<Vec<Stage>>` copied on append**: the previous pipe is
   usually still referenced from the VM stack, so a loop building n stages
   copies O(n^2) elements, uncharged to fuel.
@@ -89,6 +106,10 @@ snapshot today.
 - Within a fused run, stages run element by element per chunk, so when two
   elements fail in different stages of one chunk the surfaced error can
   differ from per-stage lowering.
+- Journal command arguments carry the node table, so a host reading
+  `to_journal_command` sees indices instead of nested inputs. The encoding
+  of a pipe depends on which of its inputs share an `Arc`; a deterministic
+  replay rebuilds the same sharing, so replay comparison is unaffected.
 - `pipe/flat_map`, `pipe/take_while` and the timed stages stay unfused,
   and each still costs one level of run-time recursion.
 - `MAX_PIPE_DEPTH` bounds only the nesting a pipe has when it is built or
@@ -128,6 +149,13 @@ snapshot today.
   journal and `IoCache` snapshot and resumes from both.
 - **G5 Nested decode.** A test decodes ADR-009's nested encoding of a
   10-stage pipe into the flat form.
+- **G7 Resume at the cap.** `cargo test --features pipe
+  given_a_pipe_of_nested_merges_at_the_cap` and `..._nested_zips_at_the_cap`
+  snapshot a pipe of `MAX_PIPE_DEPTH` depth mid-run and resume it from the
+  journal and the `IoCache` snapshot.
+- **G8 Shared inputs.** `cargo test --features pipe
+  given_a_merge_of_one_shared_input_nested_40_deep` encodes the pipe in
+  text linear in its node count, decodes it, and finds the input shared.
 - **G6 Suite.** `cargo test --all-features`, the bridge's tests and
   strict clippy over all features and targets (warnings denied) pass.
 
@@ -145,4 +173,7 @@ snapshot today.
 - [x] G3 Run the cap measurement test and verify `MAX_PIPE_DEPTH` is at most a quarter of the printed overflow count and the figure is recorded in this ADR (after: T7)
 - [x] G4 Run `cargo test --features pipe given_a_300_stage_pipe_when_snapshotted` and verify resume from the journal and the `IoCache` snapshot (after: T3)
 - [x] G5 Run the nested-decode test and verify ADR-009's nested encoding of a 10-stage pipe decodes into the flat form (after: T3)
-- [x] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, G1, G2, G3, G4, G5)
+- [ ] T8 Encode a pipe as one node table `("pipes" [node ...] root)` with merge/zip inputs as earlier-node indices, written iteratively with shared inputs (same `Arc`) as one node, in journals, snapshots and artifacts; decode it bottom-up with index checks and `check_depth`, keep decoding the tree forms; bump `ARTIFACT_VERSION` only if no ADR-011 change bumped it since v0.1.0 (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T3, T7)
+- [ ] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
+- [ ] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
+- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, G1, G2, G3, G4, G5, G7, G8)

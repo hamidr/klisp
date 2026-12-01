@@ -27,8 +27,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: cargo test --features pipe given_a_300_stage_pipe_when_snapshotted: 2 passed (linear 300-stage and zip of two 150-stage runs)
 - [x] S12 done p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
   result: cargo test --features pipe given_adr009_nested_encoding_when_decoded_then_flat: 1 passed
-- [x] S13 done p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12)
-  result: PASS in main at 9b2ccd5: root 174+22+3+15+4 passed, bridge 10 + pipe_depth_cap 1 passed (2 ignored), clippy -D warnings clean for root and bridge
+- [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41)
+  result: reopened by the ADR-011 T8 amendment; earlier PASS in main at 9b2ccd5: root 174+22+3+15+4 passed, bridge 10 + pipe_depth_cap 1 passed (2 ignored), clippy -D warnings clean for root and bridge
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)
 - [x] S15 done p2 adr-request optional S14 StageArg abstraction for stage encode/decode
@@ -77,5 +77,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S36 done p1 review required S7 Review S7 branch worktree-agent-a7ad9790439cf67f3 at 35c768c
   result: PASS; reran measurement (707 zip over once, merge 707, flat_map 917, take 2510); lldb confirms zip/merge overflow in compile_pipe_head; mixed shapes and deep stage recursion stay above 707; low: subject prefix, depth wording, probed-heads overstatement (fixed at merge); low: only the ignored test checks the quarter margin; info: probe counts a zero-test child as a run; follow-ups: exhaustive probe list, nested merge snapshots may hit the decode nesting limit (S37, S38)
 - [ ] S37 pending p2 work optional S36 Bridge depth-cap probes: derive the probe list from exhaustive matches over PipeStage and PipeHead (add iterate, unfold, empty), require "1 passed" from each child, and add an always-on check that MAX_PIPE_DEPTH * 4 <= the recorded overflow figure
-- [ ] S38 waiting p1 debug required S36 Reproduce: a snapshot of a pipe with about 50-100 nested merge/zip combinators (under MAX_PIPE_DEPTH) may fail to decode on the SourceLimits nesting limit of 100 (src/syntax.rs:11; src/artifact.rs:735-745)
-  result: reproduced on worktree-agent-a12e855d7228aa6af at 866214b (two ignored failing tests): 48 nested merges (depth 49) or 48 fst-projected zips (depth 97) fail IoCache::from_text and Journal::from_text with TooDeep; cause: check_text_limits pre-scan at DEFAULT_MAX_NESTING 100 vs tree-shaped pipe encoding (merge 2, zip 1, chain 1 per level); waiting on the user: flat pipe node table (format change), pipe-scoped nesting allowance, or lower MAX_PIPE_DEPTH
+- [x] S38 done p1 debug required S36 Reproduce: a snapshot of a pipe with about 50-100 nested merge/zip combinators (under MAX_PIPE_DEPTH) may fail to decode on the SourceLimits nesting limit of 100 (src/syntax.rs:11; src/artifact.rs:735-745)
+  result: reproduced on worktree-agent-a12e855d7228aa6af at 866214b (two ignored failing tests): 48 nested merges (depth 49) or 48 fst-projected zips (depth 97) fail IoCache::from_text and Journal::from_text with TooDeep; cause: check_text_limits pre-scan at DEFAULT_MAX_NESTING 100 vs tree-shaped pipe encoding (merge 2, zip 1, chain 1 per level); user chose the flat pipe node table: ADR-011 amended (Decision 3, T8, G7, G8, G6 reopened); fix is S39
+- [ ] S39 pending p1 work required ADR-011 T8 Node-table pipe encoding ("pipes" [node ...] root) in journals, snapshots and artifacts; iterative writers dedup shared inputs; bottom-up decode with index checks and check_depth; builds on S38's failing tests at 866214b (after: S38)
+- [ ] S40 pending p1 gate required ADR-011 G7 At-cap nested merge and zip pipes resume from journal and snapshot (after: S39)
+- [ ] S41 pending p1 gate required ADR-011 G8 Shared-input pipe encodes linear in node count and decodes shared (after: S39)
