@@ -315,21 +315,30 @@ Optional language capabilities are selected through Cargo features:
   source or a `merge`/`zip` over other pipes, read with `head()`, plus an
   ordered, shared, append-only stage list read with `stages()`; each stage
   builtin appends one `PipeStage` in `O(1)`, leaving the pipe it extends
-  unchanged; journals, `IoCache` snapshots and artifacts encode a pipe with
-  stages as one flat `["chain" head [stage ...]]` form, so encoded nesting
-  grows only with `merge`/`zip`; snapshot and artifact decoding also accepts
-  the older nested one-form-per-stage encoding within `SourceLimits`, and
+  unchanged; journals, `IoCache` snapshots and artifacts encode a pipe as one
+  node table `["pipes" [node ...] root]`, where each node is one linear run,
+  `["chain" head [stage ...]]` or a bare head, a `merge` or `zip` head names
+  its inputs by the index of an earlier node, and structurally equal nodes
+  are written once, so encoded nesting stays constant at any pipe depth,
+  sharing never multiplies the text, and encoded sharing follows structure,
+  not which inputs happen to share an `Arc` (a pipe rebuilt from a restored
+  snapshot encodes the same as the original);
+  `PipeTerminal::to_journal_command` carries the same table as tuples;
+  snapshot and artifact decoding rebuilds each node once, so inputs that
+  name one node share an `Arc`, refuses an input index that is not an
+  earlier node, also accepts the older tree forms (nested
+  one-form-per-stage, or nested `chain` forms) within `SourceLimits`, and
   refuses any decoded pipe deeper than `MAX_PIPE_DEPTH`, the same cap the
-  stage builtins enforce; a journal recorded before the flat form that holds
-  a pipe no longer replays; `PipeVal::depth` counts the operator chain a host
-  lowers after fusion: the head, each unfused stage, one per maximal run of
-  stages for which `PipeStage::fusable` returns `Some` (`map`, `filter`,
-  `filter_map`), and one per `merge`/`zip` over its deepest input, so a long
-  run of fusable stages costs one; the cap does not see `pipe/flat_map`
-  nesting that a closure builds while the pipe runs, so a host running
-  untrusted code should not rely on it to bound that nesting), host stream sources via
-  `Dialect::pipe_source`, `pipe/*`
-  sources, operators, and `(io R)` terminals, `StepResult::Pipe`,
+  stage builtins enforce; a journal recorded before the node table that
+  holds a pipe no longer replays; `PipeVal::depth` counts the operator chain
+  a host lowers after fusion: the head, each unfused stage, one per maximal
+  run of stages for which `PipeStage::fusable` returns `Some` (`map`,
+  `filter`, `filter_map`), and one per `merge`/`zip` over its deepest input,
+  so a long run of fusable stages costs one; the cap does not see
+  `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
+  host running untrusted code should not rely on it to bound that nesting),
+  host stream sources via `Dialect::pipe_source`, `pipe/*` sources,
+  operators, and `(io R)` terminals, `StepResult::Pipe`,
   `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded
   closure invocation via `CompiledFn::apply_func` and `CompiledFn::step_func`.
 - `macros`: hygienic pattern macros (`defsyntax`, `?x`, `...`), host preludes

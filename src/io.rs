@@ -5,7 +5,7 @@ use crate::journal::JournalError;
 use crate::signature::BoundaryType;
 use crate::types::Type;
 #[cfg(feature = "pipe")]
-use crate::value::{Callable, PipeHead, PipeStage, PipeTerminal, PipeVal};
+use crate::value::{Callable, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal};
 use crate::value::{Func, IoVal, Key, Value};
 use crate::CallError;
 use std::sync::Arc;
@@ -1372,7 +1372,21 @@ fn encode_journal_io(io: &IoVal) -> Value {
 
 #[cfg(feature = "pipe")]
 fn encode_journal_pipe(p: &PipeVal) -> Value {
-    let head = encode_journal_pipe_head(p.head());
+    let nodes = crate::artifact::pipe_node_table(p);
+    let root = journal_node_index(nodes.len() - 1);
+    let nodes = nodes.iter().map(encode_journal_pipe_node).collect();
+    Value::tuple(vec![Value::text("pipes"), Value::list(nodes), root])
+}
+
+#[cfg(feature = "pipe")]
+fn journal_node_index(index: usize) -> Value {
+    Value::Int(i64::try_from(index).unwrap_or(i64::MAX))
+}
+
+#[cfg(feature = "pipe")]
+fn encode_journal_pipe_node(node: &PipeNode<'_>) -> Value {
+    let p = node.pipe;
+    let head = encode_journal_pipe_head(p.head(), &node.inputs);
     if p.stage_count() == 0 {
         return head;
     }
@@ -1388,7 +1402,8 @@ fn encode_journal_pipe(p: &PipeVal) -> Value {
 }
 
 #[cfg(feature = "pipe")]
-fn encode_journal_pipe_head(head: &PipeHead) -> Value {
+fn encode_journal_pipe_head(head: &PipeHead, inputs: &[usize]) -> Value {
+    let input = |index: &usize| journal_node_index(*index);
     match head {
         PipeHead::FromList(l) => Value::tuple(vec![
             Value::text("from_list"),
@@ -1411,15 +1426,15 @@ fn encode_journal_pipe_head(head: &PipeHead) -> Value {
             Value::Text(name.clone()),
             Value::list(args.iter().map(encode_journal_value).collect()),
         ]),
-        PipeHead::Merge(pipes) => Value::tuple(vec![
+        PipeHead::Merge(_) => Value::tuple(vec![
             Value::text("merge"),
-            Value::list(pipes.iter().map(|p| encode_journal_pipe(p)).collect()),
+            Value::list(inputs.iter().map(input).collect()),
         ]),
-        PipeHead::Zip(a, b) => Value::tuple(vec![
-            Value::text("zip"),
-            encode_journal_pipe(a),
-            encode_journal_pipe(b),
-        ]),
+        PipeHead::Zip(..) => {
+            let mut items = vec![Value::text("zip")];
+            items.extend(inputs.iter().map(input));
+            Value::tuple(items)
+        }
     }
 }
 

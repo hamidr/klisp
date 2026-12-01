@@ -441,6 +441,71 @@ impl PipeVal {
         }
         Ok(())
     }
+
+    pub(crate) fn node_table(
+        &self,
+        mut encode: impl FnMut(&PipeVal, &[usize]) -> String,
+    ) -> Vec<PipeNode<'_>> {
+        let address = |pipe: &PipeVal| std::ptr::from_ref(pipe);
+        let mut visited = std::collections::HashMap::new();
+        let mut by_form = std::collections::HashMap::new();
+        let mut nodes = Vec::new();
+        let mut pending = vec![self];
+        while let Some(&pipe) = pending.last() {
+            if visited.contains_key(&address(pipe)) {
+                pending.pop();
+                continue;
+            }
+            let waiting = pending.len();
+            pending.extend(
+                pipe.head
+                    .inputs()
+                    .rev()
+                    .map(|input| &**input)
+                    .filter(|input| !visited.contains_key(&address(input))),
+            );
+            if pending.len() > waiting {
+                continue;
+            }
+            pending.pop();
+            let inputs: Vec<usize> = pipe
+                .head
+                .inputs()
+                .map(|input| visited[&address(input)])
+                .collect();
+            let form = encode(pipe, &inputs);
+            let index = *by_form.entry(form.clone()).or_insert_with(|| {
+                nodes.push(PipeNode { pipe, inputs, form });
+                nodes.len() - 1
+            });
+            visited.insert(address(pipe), index);
+        }
+        nodes
+    }
+}
+
+#[cfg(feature = "pipe")]
+pub(crate) struct PipeNode<'a> {
+    pub(crate) pipe: &'a PipeVal,
+    pub(crate) inputs: Vec<usize>,
+    pub(crate) form: String,
+}
+
+#[cfg(feature = "pipe")]
+impl PipeHead {
+    fn inputs(&self) -> impl DoubleEndedIterator<Item = &Arc<PipeVal>> {
+        let (many, a, b): (&[Arc<PipeVal>], _, _) = match self {
+            PipeHead::Merge(inputs) => (inputs, None, None),
+            PipeHead::Zip(a, b) => (&[], Some(a), Some(b)),
+            PipeHead::FromList(_)
+            | PipeHead::Empty
+            | PipeHead::Once(_)
+            | PipeHead::Iterate { .. }
+            | PipeHead::Unfold { .. }
+            | PipeHead::Source { .. } => (&[], None, None),
+        };
+        many.iter().chain(a).chain(b)
+    }
 }
 
 /// Stream terminal operation returning `(io R)` and yielded via [`crate::StepResult::Pipe`].

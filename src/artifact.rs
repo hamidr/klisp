@@ -16,7 +16,7 @@ use crate::syntax::SourceLimits;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func, IoVal, Value};
 #[cfg(feature = "pipe")]
-use crate::value::{Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal};
+use crate::value::{Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal};
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
 #[cfg(feature = "io")]
@@ -667,12 +667,36 @@ fn write_func(out: &mut String, func: &Func) {
 
 #[cfg(feature = "pipe")]
 fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
+    let nodes = pipe_node_table(pipe);
+    out.push_str("[\"pipes\" [");
+    for (i, node) in nodes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&node.form);
+    }
+    out.push_str("] ");
+    out.push_str(&(nodes.len() - 1).to_string());
+    out.push(']');
+}
+
+#[cfg(feature = "pipe")]
+pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
+    pipe.node_table(|node, inputs| {
+        let mut form = String::new();
+        write_pipe_node(&mut form, node, inputs);
+        form
+    })
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_node(out: &mut String, pipe: &PipeVal, inputs: &[usize]) {
     if pipe.stage_count() == 0 {
-        write_pipe_head(out, pipe.head());
+        write_pipe_head(out, pipe.head(), inputs);
         return;
     }
     out.push_str("[\"chain\" ");
-    write_pipe_head(out, pipe.head());
+    write_pipe_head(out, pipe.head(), inputs);
     out.push_str(" [");
     for (i, stage) in pipe.stages().enumerate() {
         if i > 0 {
@@ -688,7 +712,17 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
 }
 
 #[cfg(feature = "pipe")]
-fn write_pipe_head(out: &mut String, head: &PipeHead) {
+fn write_node_indices(out: &mut String, indices: &[usize]) {
+    for (i, index) in indices.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&index.to_string());
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_head(out: &mut String, head: &PipeHead, inputs: &[usize]) {
     match head {
         PipeHead::FromList(l) => {
             out.push_str("[\"from_list\" [");
@@ -732,21 +766,14 @@ fn write_pipe_head(out: &mut String, head: &PipeHead) {
             }
             out.push_str("]]");
         }
-        PipeHead::Merge(pipes) => {
+        PipeHead::Merge(_) => {
             out.push_str("[\"merge\" [");
-            for (i, p) in pipes.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_pipe_val(out, p);
-            }
+            write_node_indices(out, inputs);
             out.push_str("]]");
         }
-        PipeHead::Zip(a, b) => {
+        PipeHead::Zip(..) => {
             out.push_str("[\"zip\" ");
-            write_pipe_val(out, a);
-            out.push(' ');
-            write_pipe_val(out, b);
+            write_node_indices(out, inputs);
             out.push(']');
         }
     }
@@ -2113,21 +2140,100 @@ fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
 #[cfg(feature = "pipe")]
 fn decode_top_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
     let pipe = decode_pipe_val(node)?;
-    pipe.check_depth()
-        .map_err(|e| ArtifactError::InvalidFormat(format!("stored pipe too deep: {e}")))?;
+    pipe.check_depth().map_err(pipe_too_deep)?;
     Ok(pipe)
 }
 
 #[cfg(feature = "pipe")]
+type ResolveInput<'r> = dyn FnMut(&Node<'_>) -> Result<Arc<PipeVal>, ArtifactError> + 'r;
+
+#[cfg(feature = "pipe")]
+fn pipe_too_deep(e: crate::value::PipeTooDeep) -> ArtifactError {
+    ArtifactError::InvalidFormat(format!("stored pipe too deep: {e}"))
+}
+
+#[cfg(feature = "pipe")]
 fn decode_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
+    match tagged_pipe_form(node)? {
+        ("pipes", items) => decode_pipe_table(items),
+        _ => decode_pipe_tree(node),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_table(items: &[Node]) -> Result<PipeVal, ArtifactError> {
+    let [_, Node {
+        kind: NodeKind::Vector(node_forms, _),
+        ..
+    }, Node {
+        kind: NodeKind::Int(root),
+        ..
+    }] = items
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "invalid pipe node table".to_string(),
+        ));
+    };
+    let mut built: Vec<Arc<PipeVal>> = Vec::with_capacity(node_forms.len());
+    for form in node_forms {
+        let pipe = decode_pipe_node(form, &mut |input| earlier_pipe_node(&built, input))?;
+        pipe.check_depth().map_err(pipe_too_deep)?;
+        built.push(Arc::new(pipe));
+    }
+    let root = usize::try_from(*root)
+        .ok()
+        .filter(|&i| i < built.len())
+        .ok_or_else(|| {
+            ArtifactError::InvalidFormat(format!("pipe table root {root} is not a node"))
+        })?;
+    Ok(Arc::unwrap_or_clone(built.swap_remove(root)))
+}
+
+#[cfg(feature = "pipe")]
+fn earlier_pipe_node(built: &[Arc<PipeVal>], input: &Node) -> Result<Arc<PipeVal>, ArtifactError> {
+    let NodeKind::Int(index) = input.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "a pipe node input must be a node index".to_string(),
+        ));
+    };
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| built.get(i))
+        .cloned()
+        .ok_or_else(|| {
+            ArtifactError::InvalidFormat(format!("pipe node input {index} is not an earlier node"))
+        })
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_node(node: &Node, resolve: &mut ResolveInput<'_>) -> Result<PipeVal, ArtifactError> {
+    let (tag, items) = tagged_pipe_form(node)?;
+    if tag == "chain" {
+        return decode_pipe_chain(items, resolve);
+    }
+    let Some(head) = decode_pipe_head(tag, items, resolve)? else {
+        return Err(ArtifactError::InvalidFormat(
+            "a pipe node must be a chain or a head".to_string(),
+        ));
+    };
+    Ok(PipeVal::new(head))
+}
+
+#[cfg(feature = "pipe")]
+fn decode_tree_input(input: &Node) -> Result<Arc<PipeVal>, ArtifactError> {
+    decode_pipe_val(input).map(Arc::new)
+}
+
+#[cfg(feature = "pipe")]
+fn decode_pipe_tree(node: &Node) -> Result<PipeVal, ArtifactError> {
     let mut nested_stages = Vec::new();
     let mut current = node;
     let base = loop {
         let (tag, items) = tagged_pipe_form(current)?;
         if tag == "chain" {
-            break decode_pipe_chain(items)?;
+            break decode_pipe_chain(items, &mut decode_tree_input)?;
         }
-        if let Some(head) = decode_pipe_head(tag, items)? {
+        if let Some(head) = decode_pipe_head(tag, items, &mut decode_tree_input)? {
             break PipeVal::new(head);
         }
         let [_, up, args @ ..] = items else {
@@ -2166,7 +2272,10 @@ fn tagged_pipe_form<'n, 'e>(
 }
 
 #[cfg(feature = "pipe")]
-fn decode_pipe_chain(items: &[Node]) -> Result<PipeVal, ArtifactError> {
+fn decode_pipe_chain(
+    items: &[Node],
+    resolve: &mut ResolveInput<'_>,
+) -> Result<PipeVal, ArtifactError> {
     let [_, head_node, Node {
         kind: NodeKind::Vector(stage_nodes, _),
         ..
@@ -2177,7 +2286,7 @@ fn decode_pipe_chain(items: &[Node]) -> Result<PipeVal, ArtifactError> {
         ));
     };
     let (tag, head_items) = tagged_pipe_form(head_node)?;
-    let Some(head) = decode_pipe_head(tag, head_items)? else {
+    let Some(head) = decode_pipe_head(tag, head_items, resolve)? else {
         return Err(ArtifactError::InvalidFormat(
             "pipe chain head must be a source, merge or zip".to_string(),
         ));
@@ -2191,7 +2300,11 @@ fn decode_pipe_chain(items: &[Node]) -> Result<PipeVal, ArtifactError> {
 }
 
 #[cfg(feature = "pipe")]
-fn decode_pipe_head(tag: &str, items: &[Node]) -> Result<Option<PipeHead>, ArtifactError> {
+fn decode_pipe_head(
+    tag: &str,
+    items: &[Node],
+    resolve: &mut ResolveInput<'_>,
+) -> Result<Option<PipeHead>, ArtifactError> {
     let head = match (tag, items) {
         (
             "from_list",
@@ -2244,13 +2357,11 @@ fn decode_pipe_head(tag: &str, items: &[Node]) -> Result<Option<PipeHead>, Artif
         ) => {
             let mut pipes = Vec::with_capacity(pnodes.len());
             for pn in pnodes {
-                pipes.push(Arc::new(decode_pipe_val(pn)?));
+                pipes.push(resolve(pn)?);
             }
             PipeHead::Merge(pipes)
         }
-        ("zip", [_, a, b]) => {
-            PipeHead::Zip(Arc::new(decode_pipe_val(a)?), Arc::new(decode_pipe_val(b)?))
-        }
+        ("zip", [_, a, b]) => PipeHead::Zip(resolve(a)?, resolve(b)?),
         _ => return Ok(None),
     };
     Ok(Some(head))

@@ -1822,9 +1822,8 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
     ));
     // Snapshot contains `p` (a `Value::Pipe` whose `PipeVal` is a `Source` head plus one `Map` stage) in VM frame locals!
     let lp_cache_text = lp_cache.to_text();
-    assert!(
-        lp_cache_text.contains("(pipe [\"chain\" [\"source\" \"stream_ids\" [\"ev\"]] [[\"map\"")
-    );
+    assert!(lp_cache_text
+        .contains("(pipe [\"pipes\" [[\"chain\" [\"source\" \"stream_ids\" [\"ev\"]] [[\"map\""));
     let mut lp_cache =
         IoCache::from_text(&lp_cache_text).expect("round-trip Value::Pipe in locals");
     lp_journal.push("fetch_score", vec![Value::Int(10)], Value::Int(2));
@@ -2091,7 +2090,10 @@ fn take_stages_snapshot(stages: i64) -> (IoCache, crate::PipeTerminal, String, S
     let head = "[\"from_list\" [1 2 3]]".to_string();
     let nested = (0..stages).fold(head.clone(), |inner, n| format!("[\"take\" {inner} {n}]"));
     let flat_stages: Vec<String> = (0..stages).map(|n| format!("[\"take\" {n}]")).collect();
-    let flat = format!("[\"chain\" {head} [{}]]", flat_stages.join(" "));
+    let flat = format!(
+        "[\"pipes\" [[\"chain\" {head} [{}]]] 0]",
+        flat_stages.join(" ")
+    );
     (cache, terminal, nested, flat)
 }
 
@@ -2213,7 +2215,8 @@ fn given_a_snapshot_pending_maps_split_by_takes_past_the_cap_when_decoded_then_i
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_only_combinators_nest() {
+fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_each_run_is_one_node_naming_earlier_inputs(
+) {
     use crate::{PipeHead, PipeStage, PipeVal};
     let left = from_list_123()
         .append(PipeStage::Take(1))
@@ -2228,22 +2231,31 @@ fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_only_comb
         .append(PipeStage::Filter(reverse_func()));
     let (f, cache, terminal) = suspended_counting(pipe);
     let text = cache.to_text();
-    let left_run = "[\"chain\" [\"zip\" [\"chain\" [\"merge\" [[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 1] [\"map\" ";
-    assert!(text.contains(left_run), "expected {left_run} in {text}");
     for run in [
-        "[\"chain\" [\"once\" 2] [[\"drop\" 0]]]",
-        "[[\"chunks\" 2] [\"enumerate\"]]",
-        "[\"chain\" [\"empty\"] [[\"throttle\" 5]]]",
-        "[[\"take\" 5] [\"filter\" ",
+        "[\"pipes\" [[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 1] [\"map\" ",
+        "[\"chain\" [\"once\" 2] [[\"drop\" 0]]] [\"chain\" [\"merge\" [0 1]] [[\"chunks\" 2] [\"enumerate\"]]] [\"chain\" [\"empty\"] [[\"throttle\" 5]]] [\"chain\" [\"zip\" 2 3] [[\"take\" 5] [\"filter\" ",
+        "]]]] 4]",
     ] {
         assert!(text.contains(run), "expected {run} in {text}");
     }
     let journal_pipe = terminal.to_journal_command().args[0].clone();
-    let Value::Tuple(items) = &journal_pipe else {
+    let Value::Tuple(table) = &journal_pipe else {
         panic!("expected a tuple, got {journal_pipe:?}");
     };
-    assert_eq!(items[0], Value::text("chain"));
-    assert!(matches!(&items[2], Value::List(l) if l.as_slice().len() == 2));
+    assert_eq!(table[0], Value::text("pipes"));
+    assert_eq!(table[2], Value::Int(4));
+    let Value::List(nodes) = &table[1] else {
+        panic!("expected a node list, got {:?}", table[1]);
+    };
+    let Some(Value::Tuple(root)) = nodes.as_slice().get(4) else {
+        panic!("expected five nodes, got {nodes:?}");
+    };
+    assert_eq!(root[0], Value::text("chain"));
+    assert_eq!(
+        root[1],
+        Value::tuple(vec![Value::text("zip"), Value::Int(2), Value::Int(3)])
+    );
+    assert!(matches!(&root[2], Value::List(l) if l.as_slice().len() == 2));
     let (from_cache, _) =
         resumed_from_saved_journal_and_cache(&f, &COUNT_ARGS, &cache, &terminal, Value::Int(3));
     assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(3))));
@@ -2325,8 +2337,16 @@ fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_o
             assert_eq!(&decoded, pipe);
             assert_eq!(decoded.depth(), 2);
             let cmd = terminal.to_journal_command();
-            let Value::Tuple(chain) = &cmd.args[0] else {
-                panic!("expected a flat chain tuple, got {:?}", cmd.args[0]);
+            let Value::Tuple(table) = &cmd.args[0] else {
+                panic!("expected a pipe node table, got {:?}", cmd.args[0]);
+            };
+            assert_eq!(table[0], Value::text("pipes"));
+            assert_eq!(table[2], Value::Int(0));
+            let Value::List(nodes) = &table[1] else {
+                panic!("expected a node list, got {:?}", table[1]);
+            };
+            let [Value::Tuple(chain)] = nodes.as_slice() else {
+                panic!("expected one chain node, got {nodes:?}");
             };
             assert_eq!(chain[0], Value::text("chain"));
             assert!(matches!(&chain[2], Value::List(l) if l.as_slice().len() == 10_000));
@@ -2341,4 +2361,321 @@ fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_o
         .expect("spawns")
         .join()
         .expect("no refusal or stack overflow on a 2 MiB thread");
+}
+
+#[cfg(feature = "pipe")]
+fn suspended_on_combinators_nested_by_fold(
+    init: &str,
+    combinator: &str,
+    levels: usize,
+) -> (crate::CompiledFn, [Value; 1], IoCache, crate::PipeTerminal) {
+    let f = declare_with(
+        &Dialect::new(),
+        "nested",
+        &format!(
+            "(fn ^(io _) [s] (! (pipe/count (fold (fn [c q] {combinator}) {init} (chars s)))))"
+        ),
+    )
+    .expect("declares");
+    let args = [Value::text(&"a".repeat(levels))];
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        &args,
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let Ok(StepResult::Pipe { terminal, .. }) = step.result else {
+        panic!("the builtins refuse {levels} levels: {:?}", step.result);
+    };
+    (f, args, cache, terminal)
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_of_nested_merges_at_the_cap_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
+) {
+    let (f, args, cache, terminal) = suspended_on_combinators_nested_by_fold(
+        "(pipe/from_list '(0 1))",
+        "(pipe/merge (cons q '()))",
+        crate::MAX_PIPE_DEPTH - 1,
+    );
+    let crate::PipeTerminal::Count(pipe) = &terminal else {
+        panic!("expected pipe/count");
+    };
+    assert_eq!(pipe.depth(), crate::MAX_PIPE_DEPTH);
+    let (from_cache, from_journal) =
+        resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(2));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(2))));
+    assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(2))));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_of_nested_zips_at_the_cap_projected_by_fst_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
+) {
+    let (f, args, cache, terminal) = suspended_on_combinators_nested_by_fold(
+        "(pipe/take (pipe/from_list '(0 1)) 2)",
+        "(pipe/map (pipe/zip q (pipe/once 0)) fst)",
+        (crate::MAX_PIPE_DEPTH - 2) / 2,
+    );
+    let crate::PipeTerminal::Count(pipe) = &terminal else {
+        panic!("expected pipe/count");
+    };
+    assert_eq!(pipe.depth(), crate::MAX_PIPE_DEPTH);
+    let (from_cache, from_journal) =
+        resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(1));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(1))));
+    assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(1))));
+}
+
+#[cfg(feature = "pipe")]
+fn merge_of_one_shared_input_nested(levels: usize) -> crate::PipeVal {
+    (0..levels).fold(from_list_123(), |input, _| {
+        let shared = Arc::new(input);
+        crate::PipeVal::new(crate::PipeHead::Merge(vec![Arc::clone(&shared), shared]))
+    })
+}
+
+#[cfg(feature = "pipe")]
+fn snapshot_and_journal_text(pipe: crate::PipeVal) -> (String, String) {
+    let (_, cache, terminal) = suspended_counting(pipe);
+    let cmd = terminal.to_journal_command();
+    let mut journal = Journal::new();
+    journal.push(cmd.name, cmd.args, Value::Int(3));
+    (cache.to_text(), journal.to_text())
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_is_linear_in_node_count_and_decodes_shared(
+) {
+    const BYTES_PER_NODE: usize = 32;
+    const SNAPSHOT_ENCODINGS: usize = 2;
+    let (snapshot_base, journal_base) = snapshot_and_journal_text(from_list_123());
+    for levels in [4, 8, 16, 40] {
+        let (snapshot, journal) =
+            snapshot_and_journal_text(merge_of_one_shared_input_nested(levels));
+        for (what, text, base, encodings) in [
+            ("snapshot", &snapshot, &snapshot_base, SNAPSHOT_ENCODINGS),
+            ("journal", &journal, &journal_base, 1),
+        ] {
+            let bound = base.len() + encodings * levels * BYTES_PER_NODE;
+            assert!(
+                text.len() <= bound,
+                "{what} text of {levels} levels is {} bytes, over the linear bound {bound}",
+                text.len()
+            );
+        }
+    }
+    let pipe = merge_of_one_shared_input_nested(40);
+    assert_eq!(pipe.depth(), 41);
+    let restored = IoCache::from_text(&snapshot_text_pending(pipe)).expect("decodes");
+    let Some(crate::PipeTerminal::Count(decoded)) = restored.snapshot.and_then(|s| s.pending_pipe)
+    else {
+        panic!("expected a pending pipe/count");
+    };
+    assert_eq!(decoded.depth(), 41);
+    assert_merges_of_one_shared_input(&decoded, 40);
+}
+
+#[cfg(feature = "pipe")]
+fn assert_merges_of_one_shared_input(pipe: &crate::PipeVal, levels: usize) {
+    let mut current = pipe;
+    for level in 0..levels {
+        let crate::PipeHead::Merge(inputs) = current.head() else {
+            panic!("expected a merge at level {level}");
+        };
+        let [a, b] = inputs.as_slice() else {
+            panic!("expected two inputs at level {level}");
+        };
+        assert!(Arc::ptr_eq(a, b), "inputs at level {level} are not shared");
+        current = a;
+    }
+    assert_eq!(current, &from_list_123());
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_holding_shared_merges_in_a_list_and_a_closure_env_when_round_tripped_then_each_decodes_shared(
+) {
+    use crate::value::{Callable, Func};
+    let pipe = || Value::Pipe(crate::Pipe(Arc::new(merge_of_one_shared_input_nested(3))));
+    let closure = Value::Func(Func(Callable::Closure {
+        chunk_id: 0,
+        captures: Arc::new(vec![Value::Int(7), pipe()]),
+    }));
+    let args = vec![Value::list(vec![Value::Int(1), pipe()]), closure];
+    let (_, mut cache, _) = suspended_counting(from_list_123());
+    cache.snapshot.as_mut().expect("suspended").args = args;
+    let restored = IoCache::from_text(&cache.to_text()).expect("decodes");
+    let restored_args = restored.snapshot.expect("suspended").args;
+    let [Value::List(list), Value::Func(Func(Callable::Closure {
+        chunk_id: 0,
+        captures,
+    }))] = restored_args.as_slice()
+    else {
+        panic!("expected a list and a closure, got {restored_args:?}");
+    };
+    let ([Value::Int(1), in_list], [Value::Int(7), in_env]) =
+        (list.as_slice(), captures.as_slice())
+    else {
+        panic!("expected the list and the env to keep their shape");
+    };
+    for held in [in_list, in_env] {
+        let Value::Pipe(crate::Pipe(decoded)) = held else {
+            panic!("expected a pipe, got {held:?}");
+        };
+        assert_merges_of_one_shared_input(decoded, 3);
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_tree_of_chain_forms_when_decoded_then_it_restores_the_pipe() {
+    use crate::{PipeHead, PipeStage, PipeVal};
+    let left = from_list_123().append(PipeStage::Take(1));
+    let right = PipeVal::new(PipeHead::Once(Value::Int(2)));
+    let pipe = PipeVal::new(PipeHead::Merge(vec![Arc::new(left), Arc::new(right)]))
+        .append(PipeStage::Drop(0));
+    let text = snapshot_text_pending(pipe.clone());
+    let table = "[\"pipes\" [[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 1]]] [\"once\" 2] [\"chain\" [\"merge\" [0 1]] [[\"drop\" 0]]]] 2]";
+    let tree = "[\"chain\" [\"merge\" [[\"chain\" [\"from_list\" [1 2 3]] [[\"take\" 1]]] [\"once\" 2]]] [[\"drop\" 0]]]";
+    assert!(text.contains(table), "expected {table} in {text}");
+    let restored = IoCache::from_text(&text.replace(table, tree)).expect("the tree form decodes");
+    let pending = restored.snapshot.and_then(|s| s.pending_pipe);
+    assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
+}
+
+#[cfg(feature = "pipe")]
+fn decode_with_pipe_table(table: &str) -> Result<IoCache, crate::ArtifactError> {
+    let (cache, _, _, flat) = take_stages_snapshot(1);
+    let text = cache.to_text();
+    assert!(text.contains(&flat), "expected {flat} in {text}");
+    IoCache::from_text(&text.replace(&flat, table))
+}
+
+#[cfg(feature = "pipe")]
+fn assert_invalid_format_naming(decoded: Result<IoCache, crate::ArtifactError>, needle: &str) {
+    let err = decoded.expect_err("decoding refuses the table");
+    assert!(
+        matches!(&err, crate::ArtifactError::InvalidFormat(msg) if msg.contains(needle)),
+        "expected an error naming {needle:?}, got {err:?}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_table_whose_input_is_missing_later_or_itself_when_decoded_then_it_is_refused() {
+    for table in [
+        "[\"pipes\" [[\"merge\" [1]] [\"from_list\" [1 2 3]]] 0]",
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"zip\" 0 1]] 1]",
+        "[\"pipes\" [[\"merge\" [5]]] 0]",
+        "[\"pipes\" [[\"from_list\" [1 2 3]] [\"merge\" [-1]]] 1]",
+    ] {
+        assert_invalid_format_naming(decode_with_pipe_table(table), "is not an earlier node");
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_table_whose_root_is_not_a_node_when_decoded_then_it_is_refused() {
+    for table in [
+        "[\"pipes\" [[\"from_list\" [1 2 3]]] 1]",
+        "[\"pipes\" [] 0]",
+        "[\"pipes\" [[\"from_list\" [1 2 3]]] -1]",
+    ] {
+        assert_invalid_format_naming(decode_with_pipe_table(table), "is not a node");
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_table_node_with_a_nested_input_when_decoded_then_it_is_refused() {
+    let table = "[\"pipes\" [[\"merge\" [[\"from_list\" [1 2 3]]]]] 0]";
+    assert_invalid_format_naming(decode_with_pipe_table(table), "must be a node index");
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_merge_of_one_pipe_bound_twice_across_a_restored_snapshot_when_replayed_from_the_journal_then_the_recorded_pipe_matches(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch_score",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "shared_across_await",
+        "(fn ^(io _) [n] (let [p (pipe/from_list '(1 2 3)) q p score (! (fetch_score n)) c (! (pipe/count (pipe/merge (cons p (cons q '())))))] (+ score c)))",
+    )
+    .expect("declares");
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let args = [Value::Int(1)];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let awaiting = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert!(matches!(
+        awaiting.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+    let mut restored = IoCache::from_text(&cache.to_text()).expect("snapshot restores");
+    journal.push("fetch_score", vec![Value::Int(1)], Value::Int(10));
+    let pending = f.step_cached(&args, &journal, &mut restored, &limits);
+    let Ok(StepResult::Pipe { terminal, .. }) = pending.result else {
+        panic!("expected a pending pipe, got {:?}", pending.result);
+    };
+    let cmd = terminal.to_journal_command();
+    journal.push(cmd.name, cmd.args, Value::Int(6));
+    let journal = Journal::from_text(&journal.to_text()).expect("journal restores");
+    let replayed = f.step(&args, &journal, &limits);
+    assert_eq!(replayed.result, Ok(StepResult::Done(Value::Int(16))));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_equal_inputs_in_separate_arcs_when_encoded_then_snapshot_and_journal_match_one_shared_input(
+) {
+    use crate::{PipeHead, PipeStage, PipeVal};
+    let input = || from_list_123().append(PipeStage::Take(2));
+    let separate = PipeVal::new(PipeHead::Merge(vec![Arc::new(input()), Arc::new(input())]));
+    let shared_input = Arc::new(input());
+    let shared = PipeVal::new(PipeHead::Merge(vec![
+        Arc::clone(&shared_input),
+        shared_input,
+    ]));
+    let (separate_snapshot, separate_journal) = snapshot_and_journal_text(separate);
+    let (shared_snapshot, shared_journal) = snapshot_and_journal_text(shared);
+    assert_eq!(separate_snapshot, shared_snapshot);
+    assert_eq!(separate_journal, shared_journal);
+    assert!(
+        shared_snapshot.contains("[\"merge\" [0 0]]"),
+        "expected one input node in {shared_snapshot}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_then_it_is_refused_at_the_cap_without_overflow(
+) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let merges: Vec<String> = (0..5_000).map(|i| format!("[\"merge\" [{i}]]")).collect();
+            let table = format!(
+                "[\"pipes\" [[\"from_list\" [1 2 3]] {}] 5000]",
+                merges.join(" ")
+            );
+            let (cache, _, _, flat) = take_stages_snapshot(1);
+            let text = cache.to_text().replace(&flat, &table);
+            let limits = crate::SourceLimits {
+                max_bytes: text.len(),
+                ..crate::SourceLimits::default()
+            };
+            assert_refused_past_the_pipe_cap(IoCache::from_text_with(&text, limits));
+        })
+        .expect("spawns")
+        .join()
+        .expect("no stack overflow on a 2 MiB thread");
 }
