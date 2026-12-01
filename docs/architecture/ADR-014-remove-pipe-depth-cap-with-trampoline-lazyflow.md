@@ -142,7 +142,7 @@ Only three OS-stack recursion sites remain across `klisp` and `klisp-lazyflow`:
 
 ## Tasks
 
-- [ ] T1 Pin `lazyflow 0.14.4` in `klisp-lazyflow/Cargo.toml` and `Cargo.lock`; add iterative `Drop for PipeVal` (plus `Value::Pipe` in `detach_owned_children`); make `Lowering::pipe`/`head` iterative with a post-order `Vec` worklist; isolate nested `StepResult::Pipe` terminals in `eval_io_func` via `tokio::spawn`
+- [x] T1 Pin `lazyflow 0.14.4` in `klisp-lazyflow/Cargo.toml` and `Cargo.lock`; add iterative `Drop for PipeVal` (plus `Value::Pipe` in `detach_owned_children`); make `Lowering::pipe`/`head` iterative with a post-order `Vec` worklist; isolate nested `StepResult::Pipe` terminals in `eval_io_func` via `tokio::spawn`
 - [ ] T2 Remove `MAX_PIPE_DEPTH`, `PipeVal` depth-cap enforcement, and bridge `inner_base`/`charge_nesting`; replace `MAX_PIPE_OPERATORS` with `DEFAULT_MAX_PIPE_OPERATORS = 16_384` and configurable `max_pipe_operators` on `Limits`, `SourceLimits`, and `PipeLimits` (after: T1)
 - [ ] T3 Replace `pipe_depth_cap.rs`, `flat_map_nesting_cap.rs`, `io_closure_nesting_cap.rs`, and `tests/common/mod.rs` with portable 256 KiB stack-safety tests (G1 1,000-deep `merge`/`zip` + snapshot round-trip, G2 500+ nested `flat_map`/`eval_map`/`for_each` + fuel-bounded infinite recursion); update `README.md` and `ADR-011` notes (after: T2)
 - [ ] G1 `cargo test --manifest-path klisp-lazyflow/Cargo.toml deep_merge_and_zip_1000_on_256k_stack` passes on a 256 KiB debug thread (after: T3)

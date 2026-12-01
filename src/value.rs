@@ -86,13 +86,98 @@ impl Drop for Func {
     }
 }
 
+fn detach_func_captures(func: &mut Func, out: &mut Vec<Value>) {
+    if let Callable::Closure { captures, .. } = &mut func.0 {
+        if let Some(items) = Arc::get_mut(captures) {
+            out.append(items);
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn push_if_nested(val: &mut Value, out: &mut Vec<Value>) {
+    if matches!(
+        val,
+        Value::Func(_)
+            | Value::List(_)
+            | Value::Tuple(_)
+            | Value::Map(_)
+            | Value::Option(Some(_))
+            | Value::Pipe(_)
+    ) {
+        out.push(std::mem::replace(val, Value::Bool(false)));
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn detach_pipe_stage_children(stage: &mut PipeStage, out: &mut Vec<Value>) {
+    match stage {
+        PipeStage::Map(func)
+        | PipeStage::Filter(func)
+        | PipeStage::FilterMap(func)
+        | PipeStage::FlatMap(func)
+        | PipeStage::TakeWhile(func)
+        | PipeStage::EvalMap(func) => detach_func_captures(func, out),
+        PipeStage::Scan { init, step } => {
+            push_if_nested(init, out);
+            detach_func_captures(step, out);
+        }
+        PipeStage::Take(_)
+        | PipeStage::Drop(_)
+        | PipeStage::Chunks(_)
+        | PipeStage::Enumerate
+        | PipeStage::ChunksTimeout { .. }
+        | PipeStage::Throttle { .. }
+        | PipeStage::Debounce { .. }
+        | PipeStage::Timeout { .. }
+        | PipeStage::DelayBy { .. } => {}
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn detach_pipe_val_children(pipe_val: &mut PipeVal, out: &mut Vec<Value>) {
+    if let Some(pipe_head) = Arc::get_mut(&mut pipe_val.head) {
+        match pipe_head {
+            PipeHead::Merge(inputs) => {
+                for input in std::mem::take(inputs) {
+                    out.push(Value::Pipe(Pipe(input)));
+                }
+            }
+            PipeHead::Zip(..) => {
+                if let PipeHead::Zip(a, b) = std::mem::replace(pipe_head, PipeHead::Empty) {
+                    out.push(Value::Pipe(Pipe(a)));
+                    out.push(Value::Pipe(Pipe(b)));
+                }
+            }
+            PipeHead::Once(val) => push_if_nested(val, out),
+            PipeHead::FromList(list) => {
+                if let Some(items) = Arc::get_mut(&mut list.buf) {
+                    out.append(items);
+                }
+            }
+            PipeHead::Iterate { init, step } | PipeHead::Unfold { seed: init, step } => {
+                push_if_nested(init, out);
+                detach_func_captures(step, out);
+            }
+            PipeHead::Source { args, .. } => {
+                out.append(args);
+            }
+            PipeHead::Empty => {}
+        }
+    }
+    let mut next = pipe_val.chain.0.take();
+    while let Some(link) = next {
+        let Some(mut owned) = Arc::into_inner(link) else {
+            break;
+        };
+        detach_pipe_stage_children(&mut owned.stage, out);
+        next = owned.prev.0.take();
+    }
+}
+
 fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
     match value {
-        Value::Func(Func(Callable::Closure { captures, .. })) => {
-            if let Some(items) = Arc::get_mut(captures) {
-                out.append(items);
-            }
-        }
+        Value::Func(func) => detach_func_captures(func, out),
         Value::List(list) => {
             if let Some(items) = Arc::get_mut(&mut list.buf) {
                 out.append(items);
@@ -111,6 +196,12 @@ fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
         Value::Option(Some(inner)) => {
             if let Some(inner) = Arc::get_mut(inner) {
                 out.push(std::mem::replace(inner, Value::Bool(false)));
+            }
+        }
+        #[cfg(feature = "pipe")]
+        Value::Pipe(pipe) => {
+            if let Some(pipe_val) = Arc::get_mut(&mut pipe.0) {
+                detach_pipe_val_children(pipe_val, out);
             }
         }
         _ => {}
@@ -347,6 +438,17 @@ impl Drop for StageChain {
         let mut next = self.0.take();
         while let Some(link) = next {
             next = Arc::into_inner(link).and_then(|mut owned| owned.prev.0.take());
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl Drop for PipeVal {
+    fn drop(&mut self) {
+        let mut pending = Vec::new();
+        detach_pipe_val_children(self, &mut pending);
+        while let Some(mut value) = pending.pop() {
+            detach_owned_children(&mut value, &mut pending);
         }
     }
 }
@@ -1225,5 +1327,74 @@ impl fmt::Display for Value {
             #[cfg(feature = "pipe")]
             Value::Pipe(_) => f.write_str("#<pipe>"),
         }
+    }
+}
+
+#[cfg(all(test, feature = "pipe"))]
+mod pipe_drop_tests {
+    use super::*;
+
+    const SMALL_STACK_BYTES: usize = 256 * 1024;
+    const DEEP_CHAIN: usize = 2000;
+
+    fn run_on_small_stack(name: &str, f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(SMALL_STACK_BYTES)
+            .spawn(f)
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
+    }
+
+    #[test]
+    fn given_2000_deep_merge_pipe_val_when_dropped_on_256k_stack_then_it_does_not_overflow() {
+        run_on_small_stack("drop-deep-merge", || {
+            let mut pipe = PipeVal::new(PipeHead::Once(Value::Int(0)));
+            for i in 1..=DEEP_CHAIN {
+                let leaf = Arc::new(PipeVal::new(PipeHead::Once(Value::Int(i as i64))));
+                pipe = PipeVal::new(PipeHead::Merge(vec![Arc::new(pipe), leaf]));
+            }
+            drop(pipe);
+        });
+    }
+
+    #[test]
+    fn given_2000_deep_zip_pipe_val_when_dropped_on_256k_stack_then_it_does_not_overflow() {
+        run_on_small_stack("drop-deep-zip", || {
+            let mut pipe = PipeVal::new(PipeHead::Once(Value::Int(0)));
+            for i in 1..=DEEP_CHAIN {
+                let leaf = Arc::new(PipeVal::new(PipeHead::Once(Value::Int(i as i64))));
+                pipe = PipeVal::new(PipeHead::Zip(Arc::new(pipe), leaf));
+            }
+            drop(pipe);
+        });
+    }
+
+    #[test]
+    fn given_2000_deep_once_pipe_val_when_dropped_on_256k_stack_then_it_does_not_overflow() {
+        run_on_small_stack("drop-deep-once-pipe", || {
+            let mut pipe = PipeVal::new(PipeHead::Once(Value::Int(0)));
+            for _ in 0..DEEP_CHAIN {
+                pipe = PipeVal::new(PipeHead::Once(Value::Pipe(Pipe(Arc::new(pipe)))));
+            }
+            drop(pipe);
+        });
+    }
+
+    #[test]
+    fn given_2000_deep_closure_pipe_chain_when_dropped_on_256k_stack_then_it_does_not_overflow() {
+        run_on_small_stack("drop-deep-closure-pipe", || {
+            let mut value = Value::Int(0);
+            for _ in 0..DEEP_CHAIN {
+                let pipe = Pipe(Arc::new(PipeVal::new(PipeHead::Once(value))));
+                let closure = Func(Callable::Closure {
+                    chunk_id: 0,
+                    captures: Arc::new(vec![Value::Pipe(pipe)]),
+                });
+                value = Value::Func(closure);
+            }
+            drop(value);
+        });
     }
 }

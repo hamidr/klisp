@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "lazyflow"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "futures-core",
  "lazyflow-macros",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "lazyflow-macros"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "proc-macro2",
  "quote",

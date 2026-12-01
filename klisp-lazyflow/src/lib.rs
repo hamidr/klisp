@@ -387,15 +387,26 @@ fn eval_io_func<'a>(
                     let jcmd = terminal.to_journal_command();
                     let outcome = match charge_nesting(base, terminal_pipe(&terminal)) {
                         Ok(()) => {
-                            run_terminal_with_state(
-                                Arc::clone(&compiled),
-                                &terminal,
-                                Arc::clone(&registry),
-                                &limits,
-                                Arc::clone(&state),
-                                base,
-                            )
-                            .await
+                            let mut join_set = tokio::task::JoinSet::new();
+                            let compiled = Arc::clone(&compiled);
+                            let registry = Arc::clone(&registry);
+                            let limits = limits.clone();
+                            let state = Arc::clone(&state);
+                            join_set.spawn(async move {
+                                run_terminal_with_state(
+                                    compiled, &terminal, registry, &limits, state, base,
+                                )
+                                .await
+                            });
+                            match join_set.join_next().await {
+                                Some(Ok(res)) => res,
+                                Some(Err(join_err)) => Err(PipeError::from(format!(
+                                    "nested pipe terminal task failed: {join_err}"
+                                ))),
+                                None => Err(PipeError::from(
+                                    "nested pipe terminal task ended without a result",
+                                )),
+                            }
                         }
                         Err(err) => Err(err),
                     };
@@ -616,7 +627,13 @@ impl<'a> Lowering<'a> {
     }
 
     fn pipe(&mut self, pipe_val: &'a PipeVal) -> Result<Pipe<Value>, PipeError> {
-        let mut pipe = self.head(pipe_val.head())?;
+        self.run_work(vec![LowerTask::Enter {
+            pipe_val,
+            memoize: false,
+        }])
+    }
+
+    fn apply_stages(&mut self, mut pipe: Pipe<Value>, pipe_val: &'a PipeVal) -> Pipe<Value> {
         for op in self.plans.plan(pipe_val).iter() {
             pipe = match op {
                 LoweredOp::Fused(run) => lower_fused_run(
@@ -637,21 +654,129 @@ impl<'a> Lowering<'a> {
                 ),
             };
         }
-        Ok(pipe)
+        pipe
     }
 
-    fn input(&mut self, input: &'a Arc<PipeVal>) -> Result<Pipe<Value>, PipeError> {
-        if input.reads_host_source() {
-            return self.pipe(input);
+    fn finish_node(
+        &mut self,
+        head_pipe: Pipe<Value>,
+        pipe_val: Option<&'a PipeVal>,
+        memoize: bool,
+    ) -> Pipe<Value> {
+        let Some(pipe_val) = pipe_val else {
+            return head_pipe;
+        };
+        let lowered = self.apply_stages(head_pipe, pipe_val);
+        if memoize {
+            self.lowered_inputs
+                .insert(pipe_val as *const PipeVal, lowered.clone());
         }
-        let key = Arc::as_ptr(input);
-        if let Some(lowered) = self.lowered_inputs.get(&key) {
-            return Ok(lowered.clone());
-        }
-        let lowered = self.pipe(input)?;
-        self.lowered_inputs.insert(key, lowered.clone());
-        Ok(lowered)
+        lowered
     }
+
+    fn push_head(
+        &mut self,
+        head: &'a PipeHead,
+        pipe_val: Option<&'a PipeVal>,
+        memoize: bool,
+        work: &mut Vec<LowerTask<'a>>,
+        results: &mut Vec<Pipe<Value>>,
+    ) -> Result<(), PipeError> {
+        match head {
+            PipeHead::Merge(pipes) => {
+                work.push(LowerTask::FinishMerge {
+                    pipe_val,
+                    count: pipes.len(),
+                    memoize,
+                });
+                for p in pipes.iter().rev() {
+                    work.push(LowerTask::Enter {
+                        pipe_val: p,
+                        memoize: !p.reads_host_source(),
+                    });
+                }
+            }
+            PipeHead::Zip(a, b) => {
+                work.push(LowerTask::FinishZip { pipe_val, memoize });
+                work.push(LowerTask::Enter {
+                    pipe_val: b,
+                    memoize: !b.reads_host_source(),
+                });
+                work.push(LowerTask::Enter {
+                    pipe_val: a,
+                    memoize: !a.reads_host_source(),
+                });
+            }
+            leaf => {
+                let head_pipe = self.leaf_head(leaf)?;
+                results.push(self.finish_node(head_pipe, pipe_val, memoize));
+            }
+        }
+        Ok(())
+    }
+
+    fn run_work(&mut self, mut work: Vec<LowerTask<'a>>) -> Result<Pipe<Value>, PipeError> {
+        let mut results: Vec<Pipe<Value>> = Vec::new();
+        while let Some(task) = work.pop() {
+            match task {
+                LowerTask::Enter { pipe_val, memoize } => {
+                    if memoize {
+                        let key = pipe_val as *const PipeVal;
+                        if let Some(lowered) = self.lowered_inputs.get(&key) {
+                            results.push(lowered.clone());
+                            continue;
+                        }
+                    }
+                    self.push_head(
+                        pipe_val.head(),
+                        Some(pipe_val),
+                        memoize,
+                        &mut work,
+                        &mut results,
+                    )?;
+                }
+                #[cfg(test)]
+                LowerTask::EnterHead(head) => {
+                    self.push_head(head, None, false, &mut work, &mut results)?;
+                }
+                LowerTask::FinishMerge {
+                    pipe_val,
+                    count,
+                    memoize,
+                } => {
+                    let start = results.len() - count;
+                    let compiled_pipes: Vec<Pipe<Value>> = results.drain(start..).collect();
+                    let head_pipe = Pipe::merge(compiled_pipes);
+                    results.push(self.finish_node(head_pipe, pipe_val, memoize));
+                }
+                LowerTask::FinishZip { pipe_val, memoize } => {
+                    let right = results.pop().expect("zip right input");
+                    let left = results.pop().expect("zip left input");
+                    let head_pipe = left.zip(right).map(|(x, y)| Value::tuple(vec![x, y]));
+                    results.push(self.finish_node(head_pipe, pipe_val, memoize));
+                }
+            }
+        }
+        Ok(results.pop().expect("lowered pipe result"))
+    }
+}
+
+enum LowerTask<'a> {
+    Enter {
+        pipe_val: &'a PipeVal,
+        memoize: bool,
+    },
+    #[cfg(test)]
+    EnterHead(&'a PipeHead),
+    FinishMerge {
+        pipe_val: Option<&'a PipeVal>,
+        count: usize,
+        memoize: bool,
+    },
+    FinishZip {
+        pipe_val: Option<&'a PipeVal>,
+        memoize: bool,
+    },
 }
 
 enum FusedStep {
@@ -963,22 +1088,9 @@ fn counted_fused_operator<B: Send + 'static>(pipe: Pipe<B>) -> Pipe<B> {
 }
 
 impl<'a> Lowering<'a> {
+    #[cfg(test)]
     fn head(&mut self, head: &'a PipeHead) -> Result<Pipe<Value>, PipeError> {
-        match head {
-            PipeHead::Merge(pipes) => {
-                let mut compiled_pipes = Vec::with_capacity(pipes.len());
-                for p in pipes {
-                    compiled_pipes.push(self.input(p)?);
-                }
-                Ok(Pipe::merge(compiled_pipes))
-            }
-            PipeHead::Zip(a, b) => {
-                let left = self.input(a)?;
-                let right = self.input(b)?;
-                Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
-            }
-            leaf => self.leaf_head(leaf),
-        }
+        self.run_work(vec![LowerTask::EnterHead(head)])
     }
 
     fn leaf_head(&self, head: &PipeHead) -> Result<Pipe<Value>, PipeError> {
@@ -2382,5 +2494,151 @@ mod tests {
         }) {
             panic!("{failure}");
         }
+    }
+
+    fn dummy_compiled_fn() -> Arc<CompiledFn> {
+        let (compiled, _) =
+            collected_pipe("(fn ^(io _) [] (fold + 0 (! (pipe/collect (pipe/once 0)))))");
+        compiled
+    }
+
+    #[test]
+    fn given_1000_deep_merge_pipe_when_lowered_and_collected_on_256k_stack_then_it_completes_without_overflow()
+     {
+        let compiled = dummy_compiled_fn();
+        std::thread::Builder::new()
+            .name("lower-deep-merge".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut pipe = PipeVal::new(PipeHead::Once(Value::Int(0)));
+                for i in 1..=1000 {
+                    let leaf = Arc::new(PipeVal::new(PipeHead::Once(Value::Int(i))));
+                    pipe = PipeVal::new(PipeHead::Merge(vec![Arc::new(pipe), leaf]));
+                }
+                let lowered = compile_pipe(
+                    compiled,
+                    &pipe,
+                    Arc::new(PipeRegistry::new()),
+                    &PipeLimits::default(),
+                )
+                .expect("lower deep merge");
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let items = rt.block_on(lowered.collect()).expect("collect deep merge");
+                assert_eq!(items.len(), 1001);
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
+    }
+
+    #[test]
+    fn given_1000_deep_zip_pipe_when_lowered_and_collected_on_256k_stack_then_it_completes_without_overflow()
+     {
+        let (compiled, sample) = collected_pipe(
+            "(fn ^(io _) [] (fold + 0 (! (pipe/collect (pipe/map (pipe/once 1) (fn [x] 0))))))",
+        );
+        let Some(PipeStage::Map(project)) = sample.stages().next().cloned() else {
+            panic!("expected map stage");
+        };
+        std::thread::Builder::new()
+            .name("lower-deep-zip".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut pipe = PipeVal::new(PipeHead::Once(Value::Int(0)));
+                for i in 1..=1000 {
+                    let leaf = Arc::new(PipeVal::new(PipeHead::Once(Value::Int(i))));
+                    let zipped = PipeVal::new(PipeHead::Zip(Arc::new(pipe), leaf));
+                    pipe = zipped.append(PipeStage::Map(project.clone()));
+                }
+                let lowered = compile_pipe(
+                    compiled,
+                    &pipe,
+                    Arc::new(PipeRegistry::new()),
+                    &PipeLimits::default(),
+                )
+                .expect("lower deep zip");
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                let items = rt.block_on(lowered.collect()).expect("collect deep zip");
+                assert_eq!(items, vec![Value::Int(0)]);
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
+    }
+
+    #[tokio::test]
+    async fn given_an_outer_eval_map_running_a_nested_pipe_terminal_when_dropped_mid_await_then_the_nested_task_is_aborted()
+     {
+        struct SignalOnDrop(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let dialect = Dialect::new().command(CommandSig::new(
+            "wait_forever",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+        let f = declare_with(
+            &dialect,
+            "nested_wait",
+            r#"(fn ^(io _) []
+                 (fold + 0 (! (pipe/collect
+                   (pipe/eval_map (pipe/once 1)
+                     (fn ^(io _) [x]
+                       (fold + 0 (! (pipe/collect
+                         (pipe/eval_map (pipe/once x)
+                           (fn ^(io _) [y] (! (wait_forever y)))))))))))))"#,
+        )
+        .expect("valid nested_wait");
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let started_slot = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let dropped_slot = Arc::new(std::sync::Mutex::new(Some(dropped_tx)));
+        let registry = Arc::new(PipeRegistry::new().with_command("wait_forever", move |_| {
+            let started_slot = Arc::clone(&started_slot);
+            let dropped_slot = Arc::clone(&dropped_slot);
+            async move {
+                let _guard = SignalOnDrop(dropped_slot.lock().unwrap().take());
+                if let Some(tx) = started_slot.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<Result<Value, String>>().await
+            }
+        }));
+
+        let mut journal = Journal::new();
+        let chain_limits = ChainLimits::unbounded(DEFAULT_FUEL);
+        let pipe_limits = PipeLimits::default();
+        let mut outer = Box::pin(drive_fn(
+            Arc::new(f),
+            &[],
+            &mut journal,
+            registry,
+            &chain_limits,
+            &pipe_limits,
+        ));
+
+        tokio::select! {
+            _ = &mut outer => panic!("outer future should stay pending"),
+            res = started_rx => res.expect("nested command started"),
+        }
+        drop(outer);
+
+        tokio::time::timeout(Duration::from_millis(200), dropped_rx)
+            .await
+            .expect("dropping outer future must abort the spawned nested terminal")
+            .expect("drop guard fired");
     }
 }
