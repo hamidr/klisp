@@ -957,6 +957,24 @@ fn counted_fused_operator<B: Send + 'static>(pipe: Pipe<B>) -> Pipe<B> {
 
 impl<'a> Lowering<'a> {
     fn head(&mut self, head: &'a PipeHead) -> Result<Pipe<Value>, PipeError> {
+        match head {
+            PipeHead::Merge(pipes) => {
+                let mut compiled_pipes = Vec::with_capacity(pipes.len());
+                for p in pipes {
+                    compiled_pipes.push(self.input(p)?);
+                }
+                Ok(Pipe::merge(compiled_pipes))
+            }
+            PipeHead::Zip(a, b) => {
+                let left = self.input(a)?;
+                let right = self.input(b)?;
+                Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
+            }
+            leaf => self.leaf_head(leaf),
+        }
+    }
+
+    fn leaf_head(&self, head: &PipeHead) -> Result<Pipe<Value>, PipeError> {
         let compiled = Arc::clone(&self.compiled);
         let registry = Arc::clone(&self.registry);
         let limits = self.limits;
@@ -1026,17 +1044,8 @@ impl<'a> Lowering<'a> {
                 let pipe = (factory)(args)?;
                 Ok(attach_element_budget(pipe, limits, &state))
             }
-            PipeHead::Merge(pipes) => {
-                let mut compiled_pipes = Vec::with_capacity(pipes.len());
-                for p in pipes {
-                    compiled_pipes.push(self.input(p)?);
-                }
-                Ok(Pipe::merge(compiled_pipes))
-            }
-            PipeHead::Zip(a, b) => {
-                let left = self.input(a)?;
-                let right = self.input(b)?;
-                Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
+            PipeHead::Merge(_) | PipeHead::Zip(..) => {
+                unreachable!("Lowering::head lowers merge and zip heads")
             }
         }
     }
