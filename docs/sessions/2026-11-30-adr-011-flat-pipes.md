@@ -16,6 +16,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S6 done p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
   result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; merged after S28 PASS
 - [ ] S7 running p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S30, S31)
+  result: worker commit 35c768c on worktree-agent-a7ad9790439cf67f3; worst case nested zip/merge overflows at 707 (bridge lowering recursion, compile_pipe_head), linear worst flat_map 917; MAX_PIPE_DEPTH 256 -> 176; all checks pass; awaiting review S36
 - [x] S8 done p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6, S32)
   result: cargo test --features pipe given_a_10000_stage_map_pipe: 1 passed
 - [x] S9 done p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
@@ -71,3 +72,4 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S34 pending p3 work optional S33 Bridge proptest (add proptest as a klisp-lazyflow dev-dependency): over random sequences of all 16 stage kinds on a linear head, depth() == 1 + plan_ops().len(), so klisp's and the bridge's run grouping cannot drift
 - [x] S35 done p1 review required S31 Review S31 branch worktree-agent-a76e3ba001ae8b900 at 2316ccb
   result: PASS; every PipeVal is built via new/append so head_depth always matches; no overflow possible; timing guard 0.01 s vs 2 s bound, 16.6 s on parent; minor: compare head_depth before head in PartialEq
+- [ ] S36 running p1 review required S7 Review S7 branch worktree-agent-a7ad9790439cf67f3 at 35c768c
