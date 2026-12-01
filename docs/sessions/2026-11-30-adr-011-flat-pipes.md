@@ -15,7 +15,7 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: attempt 2: worker commit c77e7ed (rebased on 5d2b2ea); each fused run lowers to one try_filter_map; G2 test counts emitted lazyflow operators (red 2, green 1); lower_stage total; Consequences gained error-order note; merged after S27 PASS
 - [x] S6 done p1 work required ADR-011 T6 Depth count follows post-fusion operator chain (after: S2, S5, S18)
   result: worker commit 23a70fa on worktree-agent-ab0da581e3f0b607b; all checks pass; PipeStage::is_fusable shared with bridge FusedStep::of; StageLink stores post-fusion operator count; 10,000-map script chain accepted at depth 2; merged after S28 PASS
-- [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S29, S30, S31)
+- [ ] S7 pending p1 work required ADR-011 T7 Measure overflow point, set MAX_PIPE_DEPTH, record in ADR (after: S6, S30, S31)
 - [x] S8 done p1 gate required ADR-011 G1 10000-stage map pipe on 2 MiB thread (after: S3, S6, S32)
   result: cargo test --features pipe given_a_10000_stage_map_pipe: 1 passed
 - [x] S9 done p1 gate required ADR-011 G2 Bridge fused_run test (after: S5, S6)
@@ -59,8 +59,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: worker commit 5844813 on worktree-agent-ae97ff97ced8da370; all checks pass; FusableStage + exhaustive PipeStage::fusable, bridge From<FusableStage> for FusedStep with no wildcard, lower_stage builds one-step runs per variant; merged after S33 PASS; README cap paragraph rewrapped and the misplaced journal clause moved at merge
 - [x] S31 done p1 work required S28 Cache the head depth on PipeVal so depth() is O(1) and appends stop walking the merge/zip graph (after: S30)
   result: worker commit 2316ccb on worktree-agent-a76e3ba001ae8b900; head_depth cached in PipeVal::new, depth() = head_depth + chain.operators(); K=n=4000 guard 15.4 s red -> 0.01 s green; memo walk removed; merged after S35 PASS
-- [ ] S29 waiting p1 work required S28 Guard nested flat_map at run time in the bridge: count inner-pipe nesting and fail the stream past the cap, so a closure-built flat_map chain cannot abort the host (after: S31)
-  result: waiting on the user: run-time flat_map nesting guard in the bridge, or a separate ADR for run-time nesting limits
+- [ ] S29 waiting p1 adr-request required S28 Run-time nesting limits: bound flat_map nesting that closures build while a pipe runs, so it cannot abort the host
+  result: waiting on the user: needs /brainstorm and a new ADR; user chose a separate ADR plus documenting the limit now (ADR-011 Consequences, README); S7 no longer waits on it
 - [x] S32 done p1 work required S28 Add the G1 test given_a_10000_stage_map_pipe_*: build, step, encode, decode and drop a 10,000-stage pipe/map chain on a 2 MiB thread (after: S6)
   result: merged 2669984 (test only; reviewed inline by main, no review subagent); red on 41d9bd1 (cap refused 10,000 stages), green on main
 - [x] S33 done p1 review required S30 Review S30 branch worktree-agent-ae97ff97ced8da370 at 5844813

@@ -89,6 +89,12 @@ snapshot today.
   differ from per-stage lowering.
 - `pipe/flat_map`, `pipe/take_while` and the timed stages stay unfused,
   and each still costs one level of run-time recursion.
+- `MAX_PIPE_DEPTH` bounds only the nesting a pipe has when it is built or
+  decoded. A `pipe/flat_map` closure that returns pipes which themselves
+  `flat_map` nests at run time, unseen by the count, and about 800 such
+  levels still abort the host on a 2 MiB thread. Decision 5's guarantee
+  covers built and decoded pipes only; a separate ADR on run-time nesting
+  limits owns the rest.
 
 ## Measurement plan
 

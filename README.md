@@ -325,7 +325,9 @@ Optional language capabilities are selected through Cargo features:
   lowers after fusion: the head, each unfused stage, one per maximal run of
   stages for which `PipeStage::fusable` returns `Some` (`map`, `filter`,
   `filter_map`), and one per `merge`/`zip` over its deepest input, so a long
-  run of fusable stages costs one), host stream sources via
+  run of fusable stages costs one; the cap does not see `pipe/flat_map`
+  nesting that a closure builds while the pipe runs, so a host running
+  untrusted code should not rely on it to bound that nesting), host stream sources via
   `Dialect::pipe_source`, `pipe/*`
   sources, operators, and `(io R)` terminals, `StepResult::Pipe`,
   `BatchStepResult::Pipes`, `PipeTerminal::to_journal_command`, and bounded
