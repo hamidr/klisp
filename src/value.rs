@@ -276,11 +276,13 @@ pub struct PipeVal {
     chain: StageChain,
 }
 
-/// Identity of one shared stage prefix, yielded by
-/// [`PipeVal::stage_prefixes`]: the stages up to and including one appended
-/// stage, as one allocation. Two ids are equal when the prefixes are the same
-/// allocation. An id names its prefix only while a pipe holding the prefix is
-/// alive; once the prefix is freed, a new one may reuse the id.
+/// Identity of one stage prefix, yielded by [`PipeVal::stage_prefixes`]: the
+/// stages from the first up to and including one appended stage, held as one
+/// allocation. Ids compare by allocation, not by content: a pipe, its clones
+/// and the pipes appended to it yield equal ids for the stages they share,
+/// while a pipe built apart with equal stages yields different ids. An id
+/// names its prefix only while a pipe holding the prefix is alive; once the
+/// prefix is freed, a new one may reuse the id. Its `Debug` output is opaque.
 #[cfg(feature = "pipe")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StagePrefixId(usize);
@@ -479,11 +481,13 @@ impl PipeVal {
         self.chain.in_order()
     }
 
-    /// The stages last-appended first, each paired with the
-    /// [`StagePrefixId`] of the shared prefix that ends at it. Pipes built by
-    /// appending to one pipe yield the same ids for the stages they share,
-    /// so a host can cache work per prefix and do it once however many pipes
-    /// extend that prefix.
+    /// The stages last-appended first, one item per stage
+    /// ([`PipeVal::stage_count`] in all), each paired with the
+    /// [`StagePrefixId`] of the prefix that ends at it. Pipes built by
+    /// appending to one pipe yield the same ids for the stages they share and
+    /// different ids from the first stage where they differ, so a host can
+    /// cache work per prefix and do it once however many pipes extend that
+    /// prefix. A pipe built apart with equal stages shares no ids.
     pub fn stage_prefixes(&self) -> impl Iterator<Item = (StagePrefixId, &PipeStage)> {
         self.chain.links().map(|link| {
             (

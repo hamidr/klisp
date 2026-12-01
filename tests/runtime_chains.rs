@@ -553,3 +553,45 @@ fn given_a_stage_prefix_id_when_debug_formatted_then_it_names_no_address() {
     assert_eq!(format!("{id:?}"), "StagePrefixId(..)");
     assert_eq!(format!("{id:#?}"), "StagePrefixId(..)");
 }
+
+#[cfg(feature = "pipe")]
+fn prefix_ids(pipe: &klisp::PipeVal) -> Vec<klisp::StagePrefixId> {
+    pipe.stage_prefixes().map(|(id, _)| id).collect()
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_two_pipes_extending_one_prefix_when_stage_prefixes_are_read_then_shared_stages_share_ids_and_the_branches_diverge(
+) {
+    use klisp::PipeStage;
+    let prefix = from_list_pipe()
+        .append(PipeStage::Take(1))
+        .append(PipeStage::Take(2));
+    let left = prefix.append(PipeStage::Drop(3));
+    let right = prefix.append(PipeStage::Chunks(4));
+    let (shared, left_ids, right_ids) =
+        (prefix_ids(&prefix), prefix_ids(&left), prefix_ids(&right));
+    assert_eq!(left_ids.len(), left.stage_count());
+    assert_eq!(shared.len(), prefix.stage_count());
+    assert_eq!(left_ids[1..], shared[..]);
+    assert_eq!(right_ids[1..], shared[..]);
+    assert_ne!(left_ids[0], right_ids[0]);
+    assert_eq!(prefix_ids(&prefix.clone()), shared);
+    let stages: Vec<_> = left.stage_prefixes().map(|(_, stage)| stage).collect();
+    assert_eq!(stages, left.stages().rev().collect::<Vec<_>>());
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_built_apart_with_equal_stages_when_stage_prefixes_are_read_then_no_id_is_shared() {
+    use klisp::PipeStage;
+    let build = || {
+        from_list_pipe()
+            .append(PipeStage::Take(1))
+            .append(PipeStage::Take(2))
+    };
+    let (one, other) = (build(), build());
+    assert_eq!(one, other);
+    let other_ids = prefix_ids(&other);
+    assert!(prefix_ids(&one).iter().all(|id| !other_ids.contains(id)));
+}
