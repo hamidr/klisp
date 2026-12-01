@@ -334,7 +334,13 @@ Optional language capabilities are selected through Cargo features:
   a host lowers after fusion: the head, each unfused stage, one per maximal
   run of stages for which `PipeStage::fusable` returns `Some` (`map`,
   `filter`, `filter_map`), and one per `merge`/`zip` over its deepest input,
-  so a long run of fusable stages costs one; the cap does not see
+  so a long run of fusable stages costs one; `PipeVal::expanded_operators`
+  counts the operators a host builds when the pipe starts, every input once
+  per use, so a `merge` of one input with itself nested n deep counts about
+  2^(n+1); the stage builtins, `pipe/merge`, `pipe/zip` and decoding refuse
+  a pipe past `MAX_PIPE_OPERATORS` (16,384), which a debug build starts in
+  about 31 ms, and `klisp-lazyflow` lowers each shared input once per
+  compile; the depth cap does not see
   `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
   host running untrusted code should not rely on it to bound that nesting),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,

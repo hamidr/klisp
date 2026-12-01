@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "pipe")]
 fn pipe_stage(stage: crate::value::PipeVal, pos: Pos) -> Result<Value, Stop> {
-    if let Err(too_deep) = stage.check_depth() {
-        return body_error(too_deep.to_string(), pos);
+    if let Err(refusal) = stage.check_limits() {
+        return body_error(refusal.to_string(), pos);
     }
     Ok(Value::Pipe(crate::value::Pipe(Arc::new(stage))))
 }

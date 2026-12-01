@@ -72,6 +72,7 @@ pub use syntax::{
 #[cfg(feature = "pipe")]
 pub use value::{
     Func, FusableStage, Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal, MAX_PIPE_DEPTH,
+    MAX_PIPE_OPERATORS,
 };
 pub use value::{Key, ListVal, Value};
 

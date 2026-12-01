@@ -673,7 +673,7 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str(&node.form);
+        write_pipe_node(out, node.pipe, &node.inputs);
     }
     out.push_str("] ");
     out.push_str(&(nodes.len() - 1).to_string());
@@ -682,11 +682,18 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
 
 #[cfg(feature = "pipe")]
 pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
-    pipe.node_table(|node, inputs| {
-        let mut form = String::new();
-        write_pipe_node(&mut form, node, inputs);
-        form
-    })
+    pipe.node_table(
+        |head, inputs| {
+            let mut form = String::new();
+            write_pipe_head(&mut form, head, inputs);
+            form
+        },
+        |stage| {
+            let mut form = String::new();
+            write_pipe_stage(&mut form, stage);
+            form
+        },
+    )
 }
 
 #[cfg(feature = "pipe")]
@@ -702,13 +709,18 @@ fn write_pipe_node(out: &mut String, pipe: &PipeVal, inputs: &[usize]) {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str("[\"");
-        out.push_str(stage.tag());
-        out.push('"');
-        write_pipe_stage_args(out, stage);
-        out.push(']');
+        write_pipe_stage(out, stage);
     }
     out.push_str("]]");
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_stage(out: &mut String, stage: &PipeStage) {
+    out.push_str("[\"");
+    out.push_str(stage.tag());
+    out.push('"');
+    write_pipe_stage_args(out, stage);
+    out.push(']');
 }
 
 #[cfg(feature = "pipe")]
@@ -2140,7 +2152,7 @@ fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
 #[cfg(feature = "pipe")]
 fn decode_top_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
     let pipe = decode_pipe_val(node)?;
-    pipe.check_depth().map_err(pipe_too_deep)?;
+    pipe.check_limits().map_err(pipe_refused)?;
     Ok(pipe)
 }
 
@@ -2148,8 +2160,8 @@ fn decode_top_pipe_val(node: &Node) -> Result<PipeVal, ArtifactError> {
 type ResolveInput<'r> = dyn FnMut(&Node<'_>) -> Result<Arc<PipeVal>, ArtifactError> + 'r;
 
 #[cfg(feature = "pipe")]
-fn pipe_too_deep(e: crate::value::PipeTooDeep) -> ArtifactError {
-    ArtifactError::InvalidFormat(format!("stored pipe too deep: {e}"))
+fn pipe_refused(e: crate::value::PipeRefusal) -> ArtifactError {
+    ArtifactError::InvalidFormat(format!("stored pipe refused: {e}"))
 }
 
 #[cfg(feature = "pipe")]
@@ -2177,7 +2189,7 @@ fn decode_pipe_table(items: &[Node]) -> Result<PipeVal, ArtifactError> {
     let mut built: Vec<Arc<PipeVal>> = Vec::with_capacity(node_forms.len());
     for form in node_forms {
         let pipe = decode_pipe_node(form, &mut |input| earlier_pipe_node(&built, input))?;
-        pipe.check_depth().map_err(pipe_too_deep)?;
+        pipe.check_limits().map_err(pipe_refused)?;
         built.push(Arc::new(pipe));
     }
     let root = usize::try_from(*root)

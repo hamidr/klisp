@@ -1,6 +1,8 @@
 use crate::builtins::Builtin;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "pipe")]
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -264,10 +266,12 @@ impl PipeStage {
 /// [`Pipe`]. Stages live on a shared, append-only chain, so appending is
 /// `O(1)` and pipes built from a common prefix share it.
 #[cfg(feature = "pipe")]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub struct PipeVal {
     head: Arc<PipeHead>,
     head_depth: usize,
+    head_operators: usize,
+    head_bytes: usize,
     chain: StageChain,
 }
 
@@ -281,12 +285,17 @@ struct StageLink {
     stage: PipeStage,
     len: usize,
     operators: usize,
+    bytes: usize,
 }
 
 #[cfg(feature = "pipe")]
 impl StageChain {
     fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |link| link.len)
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |link| link.bytes)
     }
 
     fn operators(&self) -> usize {
@@ -361,37 +370,61 @@ impl fmt::Debug for StageChain {
 #[cfg(feature = "pipe")]
 pub const MAX_PIPE_DEPTH: usize = 176;
 
+/// Most operators a pipe may build when it starts, as counted by
+/// [`PipeVal::expanded_operators`]: each use of a shared input counts its
+/// operators again, so a `merge` of one input with itself, nested n deep,
+/// counts about 2^(n+1) at depth n+1. A host lowers each distinct input once,
+/// but starting the pipe builds one operator per use, so a stage, `merge` or
+/// `zip` that would pass this count is a body error, and a stored pipe that
+/// passes it fails to decode. The value is under half of the measured
+/// figure (ADR-011 G9): in a debug build a self-merge, the slowest probed
+/// shape, takes 1.9 to 2.7 us per operator to reach its first element, so
+/// 36,764 or more operators start in 100 ms; a self-merge at this cap starts
+/// in about 31 ms.
 #[cfg(feature = "pipe")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PipeTooDeep;
+pub const MAX_PIPE_OPERATORS: usize = 16_384;
 
 #[cfg(feature = "pipe")]
-impl fmt::Display for PipeTooDeep {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeRefusal {
+    TooDeep,
+    TooManyOperators,
+}
+
+#[cfg(feature = "pipe")]
+impl fmt::Display for PipeRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "a pipe may chain at most {MAX_PIPE_DEPTH} stages, counting each run of map, filter and filter_map as one"
-        )
+        match self {
+            PipeRefusal::TooDeep => write!(
+                f,
+                "a pipe may chain at most {MAX_PIPE_DEPTH} stages, counting each run of map, filter and filter_map as one"
+            ),
+            PipeRefusal::TooManyOperators => write!(
+                f,
+                "a pipe may start at most {MAX_PIPE_OPERATORS} operators, counting each use of a shared input"
+            ),
+        }
     }
+}
+
+#[cfg(feature = "pipe")]
+const WORD: usize = std::mem::size_of::<Value>();
+
+fn saturating_sum(parts: impl IntoIterator<Item = usize>) -> usize {
+    parts.into_iter().fold(0, usize::saturating_add)
 }
 
 #[cfg(feature = "pipe")]
 impl PipeVal {
     /// A pipe with no stages reading from `head`.
     pub fn new(head: PipeHead) -> PipeVal {
-        let deepest_input = match &head {
-            PipeHead::FromList(_)
-            | PipeHead::Empty
-            | PipeHead::Once(_)
-            | PipeHead::Iterate { .. }
-            | PipeHead::Unfold { .. }
-            | PipeHead::Source { .. } => 0,
-            PipeHead::Merge(inputs) => inputs.iter().map(|p| p.depth()).max().unwrap_or(0),
-            PipeHead::Zip(a, b) => a.depth().max(b.depth()),
-        };
+        let deepest_input = head.inputs().map(|p| p.depth()).max().unwrap_or(0);
+        let input_operators = saturating_sum(head.inputs().map(|p| p.expanded_operators()));
         PipeVal {
-            head: Arc::new(head),
             head_depth: deepest_input + 1,
+            head_operators: input_operators.saturating_add(1),
+            head_bytes: head_heap_bytes(&head),
+            head: Arc::new(head),
             chain: StageChain::default(),
         }
     }
@@ -406,9 +439,12 @@ impl PipeVal {
         PipeVal {
             head: Arc::clone(&self.head),
             head_depth: self.head_depth,
+            head_operators: self.head_operators,
+            head_bytes: self.head_bytes,
             chain: StageChain(Some(Arc::new(StageLink {
                 len: self.chain.len() + 1,
                 operators: self.chain.operators_after(&stage),
+                bytes: self.chain.bytes().saturating_add(stage_heap_bytes(&stage)),
                 prev: self.chain.clone(),
                 stage,
             }))),
@@ -435,20 +471,38 @@ impl PipeVal {
         self.head_depth + self.chain.operators()
     }
 
-    pub(crate) fn check_depth(&self) -> Result<(), PipeTooDeep> {
+    /// Number of operators a host builds when this pipe starts: the operators
+    /// [`PipeVal::depth`] counts on this pipe's own chain plus every input's
+    /// count, once per use, so an input shared by two uses counts twice. The
+    /// sum saturates at `usize::MAX` and is fixed when the pipe is built, so
+    /// this is `O(1)` however the inputs are shared.
+    pub fn expanded_operators(&self) -> usize {
+        self.head_operators.saturating_add(self.chain.operators())
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.head_bytes.saturating_add(self.chain.bytes())
+    }
+
+    pub(crate) fn check_limits(&self) -> Result<(), PipeRefusal> {
         if self.depth() > MAX_PIPE_DEPTH {
-            return Err(PipeTooDeep);
+            return Err(PipeRefusal::TooDeep);
+        }
+        if self.expanded_operators() > MAX_PIPE_OPERATORS {
+            return Err(PipeRefusal::TooManyOperators);
         }
         Ok(())
     }
 
     pub(crate) fn node_table(
         &self,
-        mut encode: impl FnMut(&PipeVal, &[usize]) -> String,
+        mut head_form: impl FnMut(&PipeHead, &[usize]) -> String,
+        mut stage_form: impl FnMut(&PipeStage) -> String,
     ) -> Vec<PipeNode<'_>> {
         let address = |pipe: &PipeVal| std::ptr::from_ref(pipe);
-        let mut visited = std::collections::HashMap::new();
-        let mut by_form = std::collections::HashMap::new();
+        let mut keys = NodeKeys::default();
+        let mut visited = HashMap::new();
+        let mut by_key = HashMap::new();
         let mut nodes = Vec::new();
         let mut pending = vec![self];
         while let Some(&pipe) = pending.last() {
@@ -473,9 +527,12 @@ impl PipeVal {
                 .inputs()
                 .map(|input| visited[&address(input)])
                 .collect();
-            let form = encode(pipe, &inputs);
-            let index = *by_form.entry(form.clone()).or_insert_with(|| {
-                nodes.push(PipeNode { pipe, inputs, form });
+            let key = (
+                keys.head(&pipe.head, &inputs, &mut head_form),
+                keys.chain(&pipe.chain, &mut stage_form),
+            );
+            let index = *by_key.entry(key).or_insert_with(|| {
+                nodes.push(PipeNode { pipe, inputs });
                 nodes.len() - 1
             });
             visited.insert(address(pipe), index);
@@ -484,11 +541,131 @@ impl PipeVal {
     }
 }
 
+/// Structural ids for the parts of a node, assigned while one node table is
+/// written. A head's form depends only on the head and its inputs' node
+/// indices, so it is rendered once per head allocation. A chain's id is its
+/// last link's, interned from the previous link's id and the stage's form, so
+/// each link is rendered once and equal stage sequences share an id however
+/// they were allocated.
+#[cfg(feature = "pipe")]
+#[derive(Default)]
+struct NodeKeys {
+    head_by_address: HashMap<*const PipeHead, usize>,
+    head_by_form: HashMap<String, usize>,
+    link_by_address: HashMap<*const StageLink, usize>,
+    link_by_form: HashMap<(usize, String), usize>,
+}
+
+#[cfg(feature = "pipe")]
+impl NodeKeys {
+    const EMPTY_CHAIN: usize = 0;
+
+    fn head(
+        &mut self,
+        head: &Arc<PipeHead>,
+        inputs: &[usize],
+        render: &mut impl FnMut(&PipeHead, &[usize]) -> String,
+    ) -> usize {
+        let address = Arc::as_ptr(head);
+        if let Some(&id) = self.head_by_address.get(&address) {
+            return id;
+        }
+        let next = self.head_by_form.len();
+        let id = *self
+            .head_by_form
+            .entry(render(head, inputs))
+            .or_insert(next);
+        self.head_by_address.insert(address, id);
+        id
+    }
+
+    fn chain(
+        &mut self,
+        chain: &StageChain,
+        render: &mut impl FnMut(&PipeStage) -> String,
+    ) -> usize {
+        let mut unseen = Vec::new();
+        let mut id = Self::EMPTY_CHAIN;
+        for link in chain.links() {
+            if let Some(&known) = self.link_by_address.get(&std::ptr::from_ref(link)) {
+                id = known;
+                break;
+            }
+            unseen.push(link);
+        }
+        for link in unseen.into_iter().rev() {
+            let next = self.link_by_form.len() + 1;
+            id = *self
+                .link_by_form
+                .entry((id, render(&link.stage)))
+                .or_insert(next);
+            self.link_by_address.insert(std::ptr::from_ref(link), id);
+        }
+        id
+    }
+}
+
+/// Structural equality that compares each pair of inputs once: a `merge` of
+/// one input with itself, nested n deep, compares in `O(n)` rather than
+/// `O(2^n)`, and nothing recurses per level.
+#[cfg(feature = "pipe")]
+impl PartialEq for PipeVal {
+    fn eq(&self, other: &PipeVal) -> bool {
+        let mut compared = HashSet::new();
+        let mut pending = vec![(self, other)];
+        while let Some((a, b)) = pending.pop() {
+            if std::ptr::eq(a, b) {
+                continue;
+            }
+            if (a.head_depth, a.head_operators, a.head_bytes)
+                != (b.head_depth, b.head_operators, b.head_bytes)
+                || a.chain != b.chain
+            {
+                return false;
+            }
+            if Arc::ptr_eq(&a.head, &b.head) {
+                continue;
+            }
+            match (&*a.head, &*b.head) {
+                (PipeHead::Merge(x), PipeHead::Merge(y)) if x.len() == y.len() => {}
+                (PipeHead::Zip(..), PipeHead::Zip(..)) => {}
+                (x, y) if x == y => continue,
+                _ => return false,
+            }
+            for (x, y) in a.head.inputs().zip(b.head.inputs()) {
+                if compared.insert((Arc::as_ptr(x), Arc::as_ptr(y))) {
+                    pending.push((x, y));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Shows the head without its inputs, so a pipe over shared inputs prints in
+/// size linear in its own stages, never in its expanded size.
+#[cfg(feature = "pipe")]
+impl fmt::Debug for PipeVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("PipeVal");
+        match &*self.head {
+            PipeHead::Merge(inputs) => {
+                out.field("head", &format_args!("Merge({} inputs)", inputs.len()))
+            }
+            PipeHead::Zip(..) => out.field("head", &format_args!("Zip(2 inputs)")),
+            head => out.field("head", head),
+        };
+        out.field("stages", &self.chain)
+            .field("depth", &self.depth())
+            .field("expanded_operators", &self.expanded_operators())
+            .finish()
+    }
+}
+
 #[cfg(feature = "pipe")]
 pub(crate) struct PipeNode<'a> {
     pub(crate) pipe: &'a PipeVal,
     pub(crate) inputs: Vec<usize>,
-    pub(crate) form: String,
 }
 
 #[cfg(feature = "pipe")]
@@ -638,59 +815,46 @@ impl Value {
 
     pub fn heap_bytes(&self) -> usize {
         let word = std::mem::size_of::<Value>();
+        let each = |extra: usize, v: &Value| extra.saturating_add(v.heap_bytes());
         match self {
             Value::Text(s) => s.len(),
-            Value::List(l) => l.as_slice().iter().map(|v| word + v.heap_bytes()).sum(),
-            Value::Tuple(items) => items.iter().map(|v| word + v.heap_bytes()).sum(),
-            Value::Map(m) => m.values().map(|v| word * 2 + v.heap_bytes()).sum(),
-            Value::Set(s) => s.len() * word,
-            Value::Option(Some(v)) => word + v.heap_bytes(),
+            Value::List(l) => saturating_sum(l.as_slice().iter().map(|v| each(word, v))),
+            Value::Tuple(items) => saturating_sum(items.iter().map(|v| each(word, v))),
+            Value::Map(m) => saturating_sum(m.values().map(|v| each(word * 2, v))),
+            Value::Set(s) => s.len().saturating_mul(word),
+            Value::Option(Some(v)) => each(word, v),
             #[cfg(feature = "io")]
             Value::Io(io) => io_heap_bytes(&io.0, word),
             #[cfg(feature = "pipe")]
-            Value::Pipe(pipe) => pipe_heap_bytes(&pipe.0, word),
+            Value::Pipe(pipe) => pipe.0.heap_bytes(),
             _ => 0,
         }
     }
 }
 
 #[cfg(feature = "pipe")]
-fn pipe_heap_bytes(pipe: &PipeVal, word: usize) -> usize {
-    let head = match pipe.head() {
-        PipeHead::FromList(l) => {
-            word + l
-                .as_slice()
-                .iter()
-                .map(|v| word + v.heap_bytes())
-                .sum::<usize>()
-        }
-        PipeHead::Empty => word,
-        PipeHead::Once(v) => word + v.heap_bytes(),
-        PipeHead::Iterate { init, .. } => word * 2 + init.heap_bytes(),
-        PipeHead::Unfold { seed, .. } => word * 2 + seed.heap_bytes(),
-        PipeHead::Source { name, args } => {
-            word + name.len() + args.iter().map(|v| word + v.heap_bytes()).sum::<usize>()
-        }
-        PipeHead::Merge(items) => {
-            word + items
-                .iter()
-                .map(|p| word + pipe_heap_bytes(p, word))
-                .sum::<usize>()
-        }
-        PipeHead::Zip(a, b) => word * 2 + pipe_heap_bytes(a, word) + pipe_heap_bytes(b, word),
-    };
-    head + pipe
-        .chain
-        .links()
-        .map(|link| stage_heap_bytes(&link.stage, word))
-        .sum::<usize>()
+fn head_heap_bytes(head: &PipeHead) -> usize {
+    let values =
+        |items: &[Value]| saturating_sum(items.iter().map(|v| WORD.saturating_add(v.heap_bytes())));
+    match head {
+        PipeHead::FromList(l) => WORD.saturating_add(values(l.as_slice())),
+        PipeHead::Empty => WORD,
+        PipeHead::Once(v) => WORD.saturating_add(v.heap_bytes()),
+        PipeHead::Iterate { init, .. } => (WORD * 2).saturating_add(init.heap_bytes()),
+        PipeHead::Unfold { seed, .. } => (WORD * 2).saturating_add(seed.heap_bytes()),
+        PipeHead::Source { name, args } => (WORD + name.len()).saturating_add(values(args)),
+        PipeHead::Merge(items) => WORD.saturating_add(saturating_sum(
+            items.iter().map(|p| WORD.saturating_add(p.heap_bytes())),
+        )),
+        PipeHead::Zip(a, b) => saturating_sum([WORD * 2, a.heap_bytes(), b.heap_bytes()]),
+    }
 }
 
 #[cfg(feature = "pipe")]
-fn stage_heap_bytes(stage: &PipeStage, word: usize) -> usize {
+fn stage_heap_bytes(stage: &PipeStage) -> usize {
     match stage {
-        PipeStage::Scan { init, .. } => word * 3 + init.heap_bytes(),
-        PipeStage::ChunksTimeout { .. } => word * 3,
+        PipeStage::Scan { init, .. } => (WORD * 3).saturating_add(init.heap_bytes()),
+        PipeStage::ChunksTimeout { .. } => WORD * 3,
         PipeStage::Map(_)
         | PipeStage::Filter(_)
         | PipeStage::FilterMap(_)
@@ -704,7 +868,7 @@ fn stage_heap_bytes(stage: &PipeStage, word: usize) -> usize {
         | PipeStage::Throttle { .. }
         | PipeStage::Debounce { .. }
         | PipeStage::Timeout { .. }
-        | PipeStage::DelayBy { .. } => word * 2,
+        | PipeStage::DelayBy { .. } => WORD * 2,
     }
 }
 
@@ -712,32 +876,31 @@ fn stage_heap_bytes(stage: &PipeStage, word: usize) -> usize {
 fn pipe_terminal_heap_bytes(term: &PipeTerminal, word: usize) -> usize {
     match term {
         PipeTerminal::Fold { pipe, init, .. } => {
-            word * 3 + init.heap_bytes() + pipe_heap_bytes(pipe, word)
+            saturating_sum([word * 3, init.heap_bytes(), pipe.heap_bytes()])
         }
         PipeTerminal::Collect(p) | PipeTerminal::First(p) | PipeTerminal::Count(p) => {
-            word + pipe_heap_bytes(p, word)
+            word.saturating_add(p.heap_bytes())
         }
-        PipeTerminal::ForEach { pipe, .. } => word * 2 + pipe_heap_bytes(pipe, word),
+        PipeTerminal::ForEach { pipe, .. } => (word * 2).saturating_add(pipe.heap_bytes()),
     }
 }
 
 #[cfg(feature = "io")]
 fn io_heap_bytes(io: &IoVal, word: usize) -> usize {
     match io {
-        IoVal::Done(v) => word + v.heap_bytes(),
+        IoVal::Done(v) => word.saturating_add(v.heap_bytes()),
         IoVal::Fail(s) => word + s.len(),
-        IoVal::Command { name, args } => {
-            word + name.len() + args.iter().map(|v| word + v.heap_bytes()).sum::<usize>()
-        }
+        IoVal::Command { name, args } => (word + name.len()).saturating_add(saturating_sum(
+            args.iter().map(|v| word.saturating_add(v.heap_bytes())),
+        )),
         IoVal::Then(inner, _) | IoVal::Map(inner, _) | IoVal::Catch(inner, _) => {
-            word * 2 + io_heap_bytes(inner, word)
+            (word * 2).saturating_add(io_heap_bytes(inner, word))
         }
-        IoVal::All(items) => {
-            word + items
+        IoVal::All(items) => word.saturating_add(saturating_sum(
+            items
                 .iter()
-                .map(|item| word + io_heap_bytes(item, word))
-                .sum::<usize>()
-        }
+                .map(|item| word.saturating_add(io_heap_bytes(item, word))),
+        )),
         #[cfg(feature = "pipe")]
         IoVal::Pipe(term) => pipe_terminal_heap_bytes(term, word),
     }

@@ -346,9 +346,7 @@ fn reference_depth(pipe: &klisp::PipeVal) -> usize {
 }
 
 #[cfg(feature = "pipe")]
-#[test]
-fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_counted_then_depth_matches_the_graph_walk(
-) {
+fn every_head_kind_and_nested_merge_and_zip_with_shared_prefixes() -> [klisp::PipeVal; 10] {
     use klisp::{PipeHead, PipeStage, PipeVal};
     use std::sync::Arc;
     let map = script_stage(MAP_STAGE);
@@ -377,7 +375,7 @@ fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_coun
         )]))),
     ))
     .append(map);
-    let pipes = [
+    [
         from_list_pipe(),
         PipeVal::new(PipeHead::Empty),
         PipeVal::new(PipeHead::Once(Value::Int(1))),
@@ -388,7 +386,15 @@ fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_coun
         merged,
         zipped,
         nested,
-    ];
+    ]
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_counted_then_depth_matches_the_graph_walk(
+) {
+    use klisp::PipeVal;
+    let pipes = every_head_kind_and_nested_merge_and_zip_with_shared_prefixes();
     for pipe in &pipes {
         assert_eq!(pipe.depth(), reference_depth(pipe), "depth of {pipe:?}");
     }
@@ -396,4 +402,68 @@ fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_coun
         pipes.iter().map(PipeVal::depth).collect::<Vec<_>>(),
         [1, 1, 1, 1, 3, 4, 5, 9, 12, 15]
     );
+}
+
+#[cfg(feature = "pipe")]
+fn reference_operators(pipe: &klisp::PipeVal) -> usize {
+    use klisp::PipeHead;
+    let inputs: usize = match pipe.head() {
+        PipeHead::Merge(inputs) => inputs.iter().map(|p| reference_operators(p)).sum(),
+        PipeHead::Zip(a, b) => reference_operators(a) + reference_operators(b),
+        _ => 0,
+    };
+    let mut operators = 0;
+    let mut previous_fuses = false;
+    for stage in pipe.stages() {
+        if !(stage.is_fusable() && previous_fuses) {
+            operators += 1;
+        }
+        previous_fuses = stage.is_fusable();
+    }
+    inputs + 1 + operators
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_counted_then_expanded_operators_match_the_tree_walk(
+) {
+    let pipes = every_head_kind_and_nested_merge_and_zip_with_shared_prefixes();
+    for pipe in &pipes {
+        assert_eq!(
+            pipe.expanded_operators(),
+            reference_operators(pipe),
+            "expanded operators of {pipe:?}"
+        );
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_heap_bytes_is_read_then_each_use_of_an_input_counts(
+) {
+    for pipe in every_head_kind_and_nested_merge_and_zip_with_shared_prefixes() {
+        let expected = reference_heap_bytes(&pipe);
+        let pipe = Value::Pipe(klisp::Pipe(std::sync::Arc::new(pipe)));
+        assert_eq!(pipe.heap_bytes(), expected, "heap bytes of {pipe:?}");
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn reference_heap_bytes(pipe: &klisp::PipeVal) -> usize {
+    use klisp::PipeHead;
+    let word = std::mem::size_of::<Value>();
+    let head = match pipe.head() {
+        PipeHead::FromList(list) => word + std::mem::size_of_val(list.as_slice()),
+        PipeHead::Empty => word,
+        PipeHead::Once(_) => word,
+        PipeHead::Merge(inputs) => {
+            word + inputs
+                .iter()
+                .map(|p| word + reference_heap_bytes(p))
+                .sum::<usize>()
+        }
+        PipeHead::Zip(a, b) => word * 2 + reference_heap_bytes(a) + reference_heap_bytes(b),
+        other => panic!("no reference for {other:?}"),
+    };
+    head + pipe.stage_count() * word * 2
 }

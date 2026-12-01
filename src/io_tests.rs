@@ -2448,7 +2448,7 @@ fn snapshot_and_journal_text(pipe: crate::PipeVal) -> (String, String) {
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_is_linear_in_node_count_and_decodes_shared(
+fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_is_linear_in_node_count_and_at_8_levels_decodes_shared(
 ) {
     const BYTES_PER_NODE: usize = 32;
     const SNAPSHOT_ENCODINGS: usize = 2;
@@ -2468,15 +2468,158 @@ fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_i
             );
         }
     }
-    let pipe = merge_of_one_shared_input_nested(40);
-    assert_eq!(pipe.depth(), 41);
+    let pipe = merge_of_one_shared_input_nested(8);
+    assert_eq!(pipe.depth(), 9);
     let restored = IoCache::from_text(&snapshot_text_pending(pipe)).expect("decodes");
     let Some(crate::PipeTerminal::Count(decoded)) = restored.snapshot.and_then(|s| s.pending_pipe)
     else {
         panic!("expected a pending pipe/count");
     };
-    assert_eq!(decoded.depth(), 41);
-    assert_merges_of_one_shared_input(&decoded, 40);
+    assert_eq!(decoded.depth(), 9);
+    assert_merges_of_one_shared_input(&decoded, 8);
+}
+
+#[cfg(feature = "pipe")]
+fn self_merges_nested_by_fold(levels: usize) -> Result<crate::PipeTerminal, crate::CallError> {
+    let f = declare_with(
+        &Dialect::new(),
+        "self_merge",
+        "(fn ^(io _) [s] (! (pipe/count (fold (fn [c q] (pipe/merge (cons q (cons q '())))) (pipe/from_list '(1 2 3)) (chars s)))))",
+    )
+    .expect("declares");
+    let step = f.step(
+        &[Value::text(&"a".repeat(levels))],
+        &Journal::new(),
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    match step.result? {
+        StepResult::Pipe { terminal, .. } => Ok(terminal),
+        other => panic!("expected a pipe terminal, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn operator_cap_message() -> String {
+    format!("at most {} operators", crate::MAX_PIPE_OPERATORS)
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_self_merge_nested_past_the_operator_cap_when_built_by_a_fold_then_the_builtin_refuses_it(
+) {
+    assert!(
+        self_merges_nested_by_fold(8).is_ok(),
+        "8 levels are under the cap"
+    );
+    let err = self_merges_nested_by_fold(40).expect_err("40 levels pass the operator cap");
+    assert!(
+        format!("{err:?}").contains(&operator_cap_message()),
+        "expected the operator cap, got {err:?}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_self_merge_nested_past_the_operator_cap_when_its_table_is_decoded_then_it_is_refused() {
+    let text = snapshot_text_pending(merge_of_one_shared_input_nested(40));
+    let err = IoCache::from_text(&text).expect_err("decoding refuses the pipe");
+    assert!(
+        matches!(&err, crate::ArtifactError::InvalidFormat(msg) if msg.contains(&operator_cap_message())),
+        "expected the operator cap, got {err:?}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+const INSTANT: std::time::Duration = std::time::Duration::from_millis(10);
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_self_merge_nested_past_the_operator_cap_when_heap_bytes_is_read_then_it_returns_at_once()
+{
+    let pipe = Value::Pipe(crate::Pipe(Arc::new(merge_of_one_shared_input_nested(40))));
+    let start = std::time::Instant::now();
+    let bytes = pipe.heap_bytes();
+    let took = start.elapsed();
+    assert!(took < INSTANT, "heap_bytes took {took:?}");
+    assert!(bytes > 0);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_self_merges_built_apart_when_compared_then_equality_is_structural_and_at_once() {
+    let leaf_124 = || {
+        crate::PipeVal::new(crate::PipeHead::FromList(crate::ListVal::new(vec![
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(4),
+        ])))
+    };
+    for levels in [20, 40] {
+        let (a, b) = (
+            merge_of_one_shared_input_nested(levels),
+            merge_of_one_shared_input_nested(levels),
+        );
+        let other = (0..levels).fold(leaf_124(), |input, _| {
+            let shared = Arc::new(input);
+            crate::PipeVal::new(crate::PipeHead::Merge(vec![Arc::clone(&shared), shared]))
+        });
+        let start = std::time::Instant::now();
+        let (same, differs) = (a == b, a == other);
+        let took = start.elapsed();
+        assert!(took < INSTANT, "{levels} levels compared in {took:?}");
+        assert!(same, "{levels} levels built apart are equal");
+        assert!(!differs, "{levels} levels over a different leaf differ");
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_1000_pipes_built_apart_that_each_extend_one_10000_stage_prefix_by_one_stage_when_encoded_then_the_work_follows_the_output(
+) {
+    use crate::value::{Callable, Func};
+    let map = crate::PipeStage::Map(Func(Callable::Builtin(crate::builtins::Builtin::Reverse)));
+    let prefix = (0..10_000).fold(from_list_123(), |p, _| p.append(map.clone()));
+    let alone = snapshot_text_pending(prefix.append(crate::PipeStage::Enumerate));
+    let merged = crate::PipeVal::new(crate::PipeHead::Merge(
+        (0..1_000)
+            .map(|_| Arc::new(prefix.append(crate::PipeStage::Enumerate)))
+            .collect(),
+    ));
+    let start = std::time::Instant::now();
+    let text = snapshot_text_pending(merged);
+    let took = start.elapsed();
+    assert!(
+        took < std::time::Duration::from_millis(500),
+        "encoding took {took:?}"
+    );
+    assert!(
+        text.len() < alone.len() + 16 * 1_000,
+        "{} bytes against {} for one pipe",
+        text.len(),
+        alone.len()
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_self_merge_when_debug_formatted_then_the_output_does_not_expand_shared_inputs() {
+    let text = format!("{:?}", merge_of_one_shared_input_nested(12));
+    assert!(text.len() < 1_000, "debug output is {} bytes", text.len());
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_self_merge_nested_70_deep_when_counted_then_operators_and_heap_bytes_saturate() {
+    let pipe = merge_of_one_shared_input_nested(70);
+    assert_eq!(pipe.expanded_operators(), usize::MAX);
+    assert_eq!(
+        Value::Pipe(crate::Pipe(Arc::new(pipe))).heap_bytes(),
+        usize::MAX
+    );
+    assert_eq!(
+        merge_of_one_shared_input_nested(8).expanded_operators(),
+        (1 << 9) - 1
+    );
 }
 
 #[cfg(feature = "pipe")]
