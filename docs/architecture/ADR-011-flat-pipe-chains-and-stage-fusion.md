@@ -137,6 +137,13 @@ snapshot today.
 - Within a fused run, stages run element by element per chunk, so when two
   elements fail in different stages of one chunk the surfaced error can
   differ from per-stage lowering.
+- Closure work inside a fused run is metered per call, at 2 fuel for an
+  identity closure, so the per-call limit never bounds a long run; only
+  the stream's `max_total_fuel` does. With the default (16,000,000), a
+  merge at the operator cap of long `map` pipes runs about 4 s of
+  debug-build CPU before the stream fails (review S53: `Collect` stopped at
+  16,000,002 fuel after 4.06 s). Hosts that need a tighter bound lower
+  `max_total_fuel`; a per-step fuel floor was not adopted.
 - Journal command arguments carry the node table, so a host reading
   `to_journal_command` sees indices instead of nested inputs. Because nodes
   are keyed by structure, a pipe rebuilt from values restored out of a

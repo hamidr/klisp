@@ -341,7 +341,11 @@ Optional language capabilities are selected through Cargo features:
   a pipe past `MAX_PIPE_OPERATORS` (16,384), which a debug build starts in
   at most 33 ms of CPU, and `klisp-lazyflow` lowers each shared input once
   per compile unless it reads a host source (`PipeVal::reads_host_source`),
-  whose factory runs once per use; the depth cap does not see
+  whose factory runs once per use; closure work inside a fused run is
+  bounded only by `PipeLimits::max_total_fuel` (default 16,000,000, about
+  4 s of debug-build CPU per stream with trivial closures), not by the
+  per-call fuel limit, so a host that needs a tighter bound lowers it;
+  the depth cap does not see
   `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
   host running untrusted code should not rely on it to bound that nesting),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,
