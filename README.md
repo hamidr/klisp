@@ -351,8 +351,9 @@ Optional language capabilities are selected through Cargo features:
   per-call fuel limit, so a host that needs a tighter bound lowers it;
   `PipeVal::stage_prefixes` yields each stage, last first, with a
   `StagePrefixId` naming the shared prefix that ends at it, so a host can
-  do per-prefix work once however many pipes extend that prefix; the
-  depth cap does not see
+  do per-prefix work once however many pipes extend that prefix, and
+  `klisp-lazyflow` plans each shared prefix once per compile,
+  source-headed or not; the depth cap does not see
   `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
   host running untrusted code should not rely on it to bound that nesting),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,

@@ -11,7 +11,7 @@ use std::time::Duration;
 use klisp::{
     BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn, DEFAULT_FUEL,
     DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, FusableStage, Journal, Limits, PipeHead, PipeStage,
-    PipeTerminal, PipeVal, StepResult, Unlimited, Value,
+    PipeTerminal, PipeVal, StagePrefixId, StepResult, Unlimited, Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
 use lazyflow::pull::ChunkFut;
@@ -561,7 +561,7 @@ struct Lowering<'a> {
     limits: &'a PipeLimits,
     state: Arc<StreamBudgetState>,
     lowered_inputs: HashMap<*const PipeVal, Pipe<Value>>,
-    plans: HashMap<*const PipeVal, Arc<[LoweredOp<'a>]>>,
+    plans: PrefixPlans<'a>,
 }
 
 impl<'a> Lowering<'a> {
@@ -577,13 +577,13 @@ impl<'a> Lowering<'a> {
             limits,
             state,
             lowered_inputs: HashMap::new(),
-            plans: HashMap::new(),
+            plans: PrefixPlans::default(),
         }
     }
 
     fn pipe(&mut self, pipe_val: &'a PipeVal) -> Result<Pipe<Value>, PipeError> {
         let mut pipe = self.head(pipe_val.head())?;
-        for op in self.plan(pipe_val).iter() {
+        for op in self.plans.plan(pipe_val).iter() {
             pipe = match op {
                 LoweredOp::Fused(run) => lower_fused_run(
                     pipe,
@@ -603,14 +603,6 @@ impl<'a> Lowering<'a> {
             };
         }
         Ok(pipe)
-    }
-
-    fn plan(&mut self, pipe_val: &'a PipeVal) -> Arc<[LoweredOp<'a>]> {
-        let plan = self
-            .plans
-            .entry(std::ptr::from_ref(pipe_val))
-            .or_insert_with(|| plan_ops(pipe_val.stages()).into());
-        Arc::clone(plan)
     }
 
     fn input(&mut self, input: &'a Arc<PipeVal>) -> Result<Pipe<Value>, PipeError> {
@@ -675,42 +667,187 @@ impl FusedStep {
     }
 }
 
+/// The first `len` steps of a shared array of fused steps. A fused run is a
+/// list of segments, so a pipe that extends a prefix ending in a fused run
+/// reuses the prefix's steps instead of copying them.
+#[derive(Clone)]
+struct FusedSegment {
+    steps: Arc<[FusedStep]>,
+    len: usize,
+}
+
+impl FusedSegment {
+    fn steps(&self) -> &[FusedStep] {
+        &self.steps[..self.len]
+    }
+}
+
+#[derive(Clone)]
 enum LoweredOp<'a> {
-    Fused(Arc<[FusedStep]>),
+    Fused(Arc<[FusedSegment]>),
     Single(&'a PipeStage),
 }
 
-fn plan_ops<'a>(stages: impl Iterator<Item = &'a PipeStage>) -> Vec<LoweredOp<'a>> {
-    let mut ops = Vec::new();
-    let mut run = Vec::new();
-    for stage in stages {
+type Plan<'a> = Arc<[LoweredOp<'a>]>;
+
+/// Lowering plans per shared stage prefix ([`klisp::StagePrefixId`]), kept
+/// for one compile. Planning a pipe walks back only to the nearest prefix
+/// already planned and plans the stages after it, so a prefix shared by many
+/// pipes, Arc-shared or each with its own last stages, is planned once.
+#[derive(Default)]
+struct PrefixPlans<'a> {
+    planned: HashMap<StagePrefixId, Plan<'a>>,
+    marks: HashMap<StagePrefixId, PlanMark>,
+    passes: Vec<Plan<'a>>,
+}
+
+impl<'a> PrefixPlans<'a> {
+    fn plan(&mut self, pipe_val: &'a PipeVal) -> Plan<'a> {
+        let mut unplanned = Vec::new();
+        let mut base = None;
+        for (id, stage) in pipe_val.stage_prefixes() {
+            base = self.planned_at(id);
+            if base.is_some() {
+                break;
+            }
+            unplanned.push((id, stage));
+        }
+        let base = base.unwrap_or_else(|| Arc::from(Vec::new()));
+        if unplanned.is_empty() {
+            return base;
+        }
+        let pass = self.passes.len();
+        self.marks.reserve(unplanned.len());
+        let (plan, marks) = extend_plan(&base, unplanned.into_iter().rev());
+        for (id, op, steps) in marks {
+            self.marks.insert(id, PlanMark { pass, op, steps });
+        }
+        self.passes.push(Arc::clone(&plan));
+        plan
+    }
+
+    fn planned_at(&mut self, id: StagePrefixId) -> Option<Plan<'a>> {
+        if let Some(plan) = self.planned.get(&id) {
+            return Some(Arc::clone(plan));
+        }
+        let mark = self.marks.get(&id)?;
+        let plan = mark.prefix_plan(&self.passes[mark.pass]);
+        self.planned.insert(id, Arc::clone(&plan));
+        Some(plan)
+    }
+}
+
+/// Where a planned stage sits in the plan of the pass that planned it: the
+/// op that applies it and, for a fused op, how many steps of the op's last
+/// segment run up to and including it.
+#[derive(Clone, Copy)]
+struct PlanMark {
+    pass: usize,
+    op: usize,
+    steps: usize,
+}
+
+impl PlanMark {
+    fn prefix_plan<'a>(&self, plan: &Plan<'a>) -> Plan<'a> {
+        let cut = match &plan[self.op] {
+            LoweredOp::Fused(segments) => match segments.split_last() {
+                Some((last, _)) if last.len == self.steps => None,
+                Some((last, before)) => Some(LoweredOp::Fused(
+                    before
+                        .iter()
+                        .cloned()
+                        .chain([FusedSegment {
+                            steps: Arc::clone(&last.steps),
+                            len: self.steps,
+                        }])
+                        .collect(),
+                )),
+                None => None,
+            },
+            LoweredOp::Single(_) => None,
+        };
+        if cut.is_none() && self.op + 1 == plan.len() {
+            return Arc::clone(plan);
+        }
+        let last = cut.unwrap_or_else(|| plan[self.op].clone());
+        plan[..self.op].iter().cloned().chain([last]).collect()
+    }
+}
+
+/// `base` followed by `stages`, each maximal run of fusable stages one fused
+/// op; a run that continues `base`'s last fused op keeps its segments. Also
+/// returns each stage's place in the new plan.
+fn extend_plan<'a>(
+    base: &[LoweredOp<'a>],
+    stages: impl Iterator<Item = (StagePrefixId, &'a PipeStage)>,
+) -> (Plan<'a>, Vec<(StagePrefixId, usize, usize)>) {
+    let mut ops = base.to_vec();
+    let mut run = OpenRun::default();
+    let mut marks = Vec::new();
+    for (id, stage) in stages {
         match stage.fusable() {
-            Some(step) => run.push(FusedStep::from(step)),
+            Some(step) => {
+                if run.steps.is_empty() {
+                    run.continue_from(&mut ops);
+                }
+                run.steps.push(FusedStep::from(step));
+                marks.push((id, ops.len(), run.steps.len()));
+            }
             None => {
-                close_fused_run(&mut ops, &mut run);
+                run.close_into(&mut ops);
                 ops.push(LoweredOp::Single(stage));
+                marks.push((id, ops.len() - 1, 0));
             }
         }
     }
-    close_fused_run(&mut ops, &mut run);
-    ops
+    run.close_into(&mut ops);
+    (ops.into(), marks)
 }
 
-fn close_fused_run(ops: &mut Vec<LoweredOp<'_>>, run: &mut Vec<FusedStep>) {
-    if !run.is_empty() {
-        ops.push(LoweredOp::Fused(std::mem::take(run).into()));
+#[derive(Default)]
+struct OpenRun {
+    inherited: Vec<FusedSegment>,
+    steps: Vec<FusedStep>,
+}
+
+impl OpenRun {
+    fn continue_from(&mut self, ops: &mut Vec<LoweredOp<'_>>) {
+        if let Some(LoweredOp::Fused(segments)) = ops.last() {
+            self.inherited = segments.to_vec();
+            ops.pop();
+        }
+    }
+
+    fn close_into(&mut self, ops: &mut Vec<LoweredOp<'_>>) {
+        if self.steps.is_empty() {
+            return;
+        }
+        let steps: Arc<[FusedStep]> = std::mem::take(&mut self.steps).into();
+        let mut segments = std::mem::take(&mut self.inherited);
+        segments.push(FusedSegment {
+            len: steps.len(),
+            steps,
+        });
+        ops.push(LoweredOp::Fused(segments.into()));
     }
 }
 
+fn single_step_run(step: FusedStep) -> Arc<[FusedSegment]> {
+    Arc::new([FusedSegment {
+        steps: Arc::new([step]),
+        len: 1,
+    }])
+}
+
 fn apply_fused_run(
-    run: &[FusedStep],
+    run: &[FusedSegment],
     elem: Value,
     compiled: &CompiledFn,
     limits: &PipeLimits,
     state: &StreamBudgetState,
 ) -> Result<Option<Value>, PipeError> {
     let mut cur = elem;
-    for step in run {
+    for step in run.iter().flat_map(FusedSegment::steps) {
         match step.apply(cur, compiled, limits, state)? {
             Some(next) => cur = next,
             None => return Ok(None),
@@ -721,7 +858,7 @@ fn apply_fused_run(
 
 fn lower_fused_run(
     up: Pipe<Value>,
-    run: Arc<[FusedStep]>,
+    run: Arc<[FusedSegment]>,
     compiled: &Arc<CompiledFn>,
     limits: &PipeLimits,
     state: &Arc<StreamBudgetState>,
@@ -846,15 +983,15 @@ fn lower_stage(
     match stage {
         PipeStage::Map(func) => {
             let step = FusedStep::from(FusableStage::Map(func));
-            lower_fused_run(up, Arc::new([step]), &compiled, &lim, &st)
+            lower_fused_run(up, single_step_run(step), &compiled, &lim, &st)
         }
         PipeStage::Filter(func) => {
             let step = FusedStep::from(FusableStage::Filter(func));
-            lower_fused_run(up, Arc::new([step]), &compiled, &lim, &st)
+            lower_fused_run(up, single_step_run(step), &compiled, &lim, &st)
         }
         PipeStage::FilterMap(func) => {
             let step = FusedStep::from(FusableStage::FilterMap(func));
-            lower_fused_run(up, Arc::new([step]), &compiled, &lim, &st)
+            lower_fused_run(up, single_step_run(step), &compiled, &lim, &st)
         }
         PipeStage::FlatMap(func) => {
             let func = func.clone();
@@ -1500,13 +1637,88 @@ mod tests {
     }
 
     fn plan_shape(pipe: &PipeVal) -> Vec<Option<usize>> {
-        plan_ops(pipe.stages())
+        PrefixPlans::default()
+            .plan(pipe)
             .iter()
             .map(|op| match op {
-                LoweredOp::Fused(run) => Some(run.len()),
+                LoweredOp::Fused(run) => Some(run.iter().map(|segment| segment.len).sum()),
                 LoweredOp::Single(_) => None,
             })
             .collect()
+    }
+
+    fn fused_runs<'p>(plan: &'p [LoweredOp<'_>]) -> Vec<&'p [FusedSegment]> {
+        plan.iter()
+            .filter_map(|op| match op {
+                LoweredOp::Fused(run) => Some(&run[..]),
+                LoweredOp::Single(_) => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn extensions_of_one_fused_prefix_share_its_planned_steps_and_each_yields_its_own_elements()
+     {
+        let (compiled, pipe) = collected_pipe(
+            r#"(fn ^(io _) []
+                 (let [base (pipe/map (pipe/from_list '(1 2 3 4)) (fn [x] (+ x 1)))
+                       evens (pipe/filter base (fn [x] (= (% x 2) 0)))
+                       tens (pipe/take (pipe/map base (fn [x] (* x 10))) 3)
+                       more (pipe/map tens (fn [x] (+ x 1)))]
+                   (fold (fn [t n] (+ n 1)) 0
+                         (! (pipe/collect (pipe/zip evens (pipe/zip tens more)))))))"#,
+        );
+        let PipeHead::Zip(evens, rest) = pipe.head() else {
+            panic!("expected a zip");
+        };
+        let PipeHead::Zip(tens, more) = rest.head() else {
+            panic!("expected a zip");
+        };
+        let mut plans = PrefixPlans::default();
+        let (evens_plan, tens_plan, more_plan) =
+            (plans.plan(evens), plans.plan(tens), plans.plan(more));
+        let (evens_runs, tens_runs, more_runs) = (
+            fused_runs(&evens_plan),
+            fused_runs(&tens_plan),
+            fused_runs(&more_plan),
+        );
+        let ([evens_run], [tens_run], [more_head, more_tail]) = (
+            evens_runs.as_slice(),
+            tens_runs.as_slice(),
+            more_runs.as_slice(),
+        ) else {
+            panic!("expected one, one and two fused runs");
+        };
+        assert_eq!(
+            evens_run.len(),
+            1,
+            "evens plans base and filter as one segment"
+        );
+        assert_eq!(
+            tens_run.len(),
+            2,
+            "tens continues base's run with a segment"
+        );
+        assert!(Arc::ptr_eq(&evens_run[0].steps, &tens_run[0].steps));
+        assert_eq!(tens_run[0].len, 1, "tens reuses only base's step");
+        assert!(Arc::ptr_eq(&tens_run[1].steps, &more_head[1].steps));
+        assert_eq!(more_tail.len(), 1);
+        let out = collect_with(
+            compiled,
+            pipe,
+            &PipeLimits::default(),
+            Arc::new(StreamBudgetState::new()),
+        )
+        .await
+        .expect("the zip collects");
+        let pair = |a: Value, b: Value| Value::tuple(vec![a, b]);
+        assert_eq!(
+            out,
+            Value::list(vec![
+                pair(Value::Int(2), pair(Value::Int(20), Value::Int(21))),
+                pair(Value::Int(4), pair(Value::Int(30), Value::Int(31))),
+            ])
+        );
     }
 
     async fn collect_with(

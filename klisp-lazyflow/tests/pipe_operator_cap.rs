@@ -195,6 +195,99 @@ fn given_8191_uses_of_one_source_headed_10000_stage_map_pipe_when_lowered_then_i
     );
 }
 
+const EXTENSIONS_AT_THE_CAP: usize = 5_461;
+
+fn merge_of_extensions(
+    prefix: &PipeVal,
+    stage: impl Fn(i64) -> PipeStage,
+    count: usize,
+) -> PipeVal {
+    PipeVal::new(PipeHead::Merge(
+        (0..count as i64)
+            .map(|n| Arc::new(prefix.append(stage(n))))
+            .collect(),
+    ))
+}
+
+#[test]
+fn given_pipes_that_extend_one_long_prefix_by_one_distinct_take_when_their_merge_is_lowered_then_it_takes_under_100_ms()
+ {
+    let (compiled, map) = map_template();
+    let prefix = appended(once_pipe(), &map, 10_000);
+    for extensions in [1_000, EXTENSIONS_AT_THE_CAP] {
+        let pipe = merge_of_extensions(&prefix, PipeStage::Take, extensions);
+        assert!(pipe.expanded_operators() <= MAX_PIPE_OPERATORS);
+        let took = lowering_time(&compiled, &pipe, Arc::new(PipeRegistry::new()));
+        assert!(
+            took < BUDGET,
+            "lowering {extensions} extensions of a 10,000-stage prefix took {took:?}"
+        );
+    }
+}
+
+#[test]
+fn given_source_headed_pipes_that_extend_one_long_prefix_at_the_operator_cap_when_lowered_then_each_use_calls_the_factory_within_100_ms()
+ {
+    let (compiled, map) = map_template();
+    let prefix = appended(source_pipe("oneshot"), &map, 10_000);
+    let pipe = merge_of_extensions(&prefix, PipeStage::Take, EXTENSIONS_AT_THE_CAP);
+    assert_eq!(pipe.expanded_operators(), MAX_PIPE_OPERATORS);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let took = lowering_time(&compiled, &pipe, single_use_source_registry(&calls));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        EXTENSIONS_AT_THE_CAP,
+        "each use calls the factory"
+    );
+    assert!(
+        took < BUDGET,
+        "lowering {EXTENSIONS_AT_THE_CAP} source-headed extensions took {took:?}"
+    );
+}
+
+#[test]
+fn given_pipes_that_extend_a_fused_prefix_by_one_more_map_when_their_merge_is_lowered_then_it_takes_under_100_ms()
+ {
+    let (compiled, map) = map_template();
+    let prefix = appended(once_pipe(), &map, 10_000);
+    let pipe = merge_of_extensions(&prefix, |_| map.clone(), 1_000);
+    let took = lowering_time(&compiled, &pipe, Arc::new(PipeRegistry::new()));
+    assert!(
+        took < BUDGET,
+        "lowering 1,000 one-map extensions of a 10,000-map prefix took {took:?}"
+    );
+}
+
+#[test]
+fn given_two_extensions_of_one_single_use_source_prefix_when_collected_then_each_calls_the_factory_and_yields_its_own_run()
+ {
+    let (compiled, map) = map_template();
+    let prefix = source_pipe("oneshot").append(map);
+    let pipe = merge_of_extensions(&prefix, |n| PipeStage::Take(n + 1), 2);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let out = runtime.block_on(run_terminal(
+        compiled,
+        &PipeTerminal::Collect(Arc::new(pipe)),
+        single_use_source_registry(&calls),
+        &PipeLimits::default(),
+    ));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "each use calls the factory"
+    );
+    let Ok(Value::List(merged)) = out else {
+        panic!("the merge collects a list, got {out:?}");
+    };
+    let mut merged = merged.as_slice().to_vec();
+    merged.sort_by(|a, b| a.compare(b).expect("ints compare"));
+    assert_eq!(merged, [1, 1, 2].map(Value::Int));
+}
+
 const MEASURED_OPERATORS: usize = 1 << 15;
 const REPEATS: usize = 4;
 
@@ -368,6 +461,19 @@ fn measure_run_start_time_per_expanded_operator() {
             single_use_source_registry(&Arc::new(AtomicUsize::new(0)))
         )
     );
+    for (head, prefix) in [
+        ("once", appended(once_pipe(), &map, 10_000)),
+        ("source", appended(source_pipe("oneshot"), &map, 10_000)),
+    ] {
+        for extensions in [1_000, EXTENSIONS_AT_THE_CAP] {
+            let pipe = merge_of_extensions(&prefix, PipeStage::Take, extensions);
+            let registry = single_use_source_registry(&Arc::new(AtomicUsize::new(0)));
+            println!(
+                "{extensions} one-take extensions of a {head}-headed 10,000-stage map prefix lower in {:?}",
+                lowering_time(&compiled, &pipe, registry)
+            );
+        }
+    }
     let host = Host::new(compiled);
     let mut worst = Duration::ZERO;
     for shape in SHAPES {

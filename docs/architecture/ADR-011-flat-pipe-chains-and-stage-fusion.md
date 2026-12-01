@@ -195,6 +195,15 @@ snapshot today.
   of one 10,000-stage `map` pipe from 368 ms to 1 to 2 ms. Caching each
   distinct pipe's lowering plan took 8,191 uses of one source-headed
   10,000-stage `map` pipe, lowered per use, from 3.0 s to 6 to 8 ms.
+  Planning per shared stage prefix (T10) took a merge of 1,000 one-take
+  extensions of one 10,000-stage `map` prefix from 323 ms to 4.2 ms, and
+  5,461 of them (at the cap) from 1.72 s to 15 ms; source-headed, from
+  293 ms to 3.6 ms and from 1.62 s to 12.9 ms, one factory call per use.
+  Marking every planned link costs about 2 ms per 10,000-stage pass: 1,000
+  uses of one shared 10,000-stage pipe now lower in 2.5 ms (0.5 ms
+  before), 8,191 source-headed uses in 9.1 ms (7.4 ms before). T10's
+  extend nodes took the snapshot of those 1,000 extensions from
+  720,119,856 bytes to 795,942 (journal 463,935).
   Measured on aarch64-darwin against lazyflow 0.14.3 by the ignored test
   `measure_run_start_time_per_expanded_operator` in
   `klisp-lazyflow/tests/pipe_operator_cap.rs`.
@@ -240,7 +249,9 @@ snapshot today.
   given_a_self_merge_nested_past_the_operator_cap` is refused at the
   builtin and at decode, and `heap_bytes` on it returns in O(1).
 - **G10 Shared prefix.** `cargo test --features pipe
-  given_pipes_that_extend_one_long_prefix` encodes 1,000 pipes, each one
+  given_pipes_that_extend_one_long_prefix` and `cargo test --manifest-path
+  klisp-lazyflow/Cargo.toml --test pipe_operator_cap
+  pipes_that_extend_one_long_prefix` together encode 1,000 pipes, each one
   distinct stage past a shared 10,000-stage prefix, in text linear in
   1,000 + 10,000 stages, decodes them with the prefix shared, and lowers
   their merge in under 100 ms; a merge at the operator cap of such
@@ -270,10 +281,11 @@ snapshot today.
 - [x] T9 Cache an expanded operator count and heap bytes on `PipeVal` at construction (saturating), refuse past `MAX_PIPE_OPERATORS` at the builtins and decode, make `pipe_heap_bytes` and `PipeVal` equality O(1) on shared inputs, and measure the cap (`src/value.rs`, `src/builtins.rs`, `src/artifact.rs`, `klisp-lazyflow/tests/`, `README.md`) (after: T8)
 - [x] G9 Run the operator-cap measurement and refusal tests and verify the cap lowers in under 100 ms and the self-merge is refused at the builtin and at decode (after: T9, T11)
 - [x] T11 Cache each distinct pipe's lowering plan (fused-step runs shared by reference) by pointer, so per-use lowering of a source-reading input costs O(its operators), and add a source-headed shape to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T9)
-- [ ] T10 Add `("extend" i [stage ...])` prefix nodes, written where two or more chains continue past a prefix, keyed by structure, decoded with the prefix shared and each node depth-checked; the bridge plans a shared stage prefix once per compile through a per-link plan cache with fused runs held as lists of shared segments, so source-headed prefixes, which cannot be cloned, also lower once (`src/value.rs`, `src/io.rs`, `src/artifact.rs`, `README.md`) (after: T9)
+- [x] T10 Add `("extend" i [stage ...])` prefix nodes, written where two or more chains continue past a prefix, keyed by structure, decoded with the prefix shared and each node depth-checked; the bridge plans a shared stage prefix once per compile through a per-link plan cache with fused runs held as lists of shared segments, so source-headed prefixes, which cannot be cloned, also lower once (`src/value.rs`, `src/io.rs`, `src/artifact.rs`, `README.md`) (after: T9)
 - [ ] G10 Run the shared-prefix test and verify linear text and a shared decoded prefix (after: T10)
 - [x] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [x] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
+- [ ] T13 Hold fused runs as persistent segment lists so planning a pipe that extends the previous one costs O(1) more, and add chained extensions to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T10)
 - [ ] T12 Write a pending pipe terminal's pipe once in `IoCache` snapshots and rebuild the pending command's arguments from it on restore, after confirming they are always derivable (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T10)
 - [ ] G11 Run the one-copy snapshot test and verify the pipe appears once and resume and replay are unchanged (after: T12)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
+- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, T13, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
