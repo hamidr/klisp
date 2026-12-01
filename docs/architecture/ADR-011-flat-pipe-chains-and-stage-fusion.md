@@ -61,7 +61,7 @@ snapshot today.
    write it once. Where prefixes branch depends only on structure, so the
    output stays canonical. The decoder builds
    nodes in order, refuses a reference to a missing or later node, and
-   checks the root with `check_depth`. It still accepts the tree forms
+   checks every node with `check_limits` (depth and expanded operators). It still accepts the tree forms
    (ADR-009's nested form and a tree of `chain` forms) within the nesting
    cap. Nothing has been released, and no stored corpus holds a pipe, so
    no other compatibility path is needed.
@@ -83,19 +83,23 @@ snapshot today.
    clones the lowered lazyflow `Pipe` for every further use. A subtree
    that contains a host `Source` head is not memoized: it is lowered per
    use, so each use calls the source factory, as ADR-009 defines, and a
-   single-use source pipe is never cloned. Lowering then costs O(distinct
-   stages) for shared inputs, already paid for in fuel or text size; T10
-   extends this to inputs that share only a stage prefix. What stays
+   single-use source pipe is never cloned. Each distinct pipe's lowering
+   plan (its fused-step runs, shared by reference) is cached by pointer
+   too, so lowering a source-reading input again costs O(its operators),
+   not O(its stages) (T11). Lowering then costs O(distinct stages) plus
+   O(expanded operators), already paid for in fuel, text size or the cap;
+   T10 extends the stage term to inputs that share only a stage prefix. What stays
    expanded is the run-start cost, one unit per post-fusion operator. Each `PipeVal` caches, at
    construction and in O(1) like its depth, the operator count lowering
    builds (its own operators plus every input's count, saturating) and its
    heap bytes counted the same way. Builtins and the decoder refuse a pipe
    whose count passes `MAX_PIPE_OPERATORS`, set from G9's measurement:
    a self-merge, the slowest probed shape, reaches its first element in
-   1.9 to 2.7 us per operator in a debug build, so 36,764 or more operators
-   start in 100 ms, and `MAX_PIPE_OPERATORS` is 16,384, under half of that.
-   `pipe_heap_bytes` and `PipeVal` equality read the cached values instead
-   of walking the inputs.
+   1.9 to 2.7 us of start-up CPU per operator in a debug build, so 36,764
+   or more operators start in 100 ms, and `MAX_PIPE_OPERATORS` is 16,384,
+   under half of that.
+   Heap accounting reads the cached bytes, and `PipeVal` equality walks
+   each distinct pair of inputs once, so neither expands shared inputs.
 
 ### Rejected alternatives
 
@@ -160,14 +164,23 @@ snapshot today.
   lazyflow 0.14.3.
   `MAX_PIPE_DEPTH` is 176, a quarter of 707; the 256 that f6fb557 chose
   was over a third.
-- G9 measured, in a debug build after memoized lowering, the time from
-  `run_terminal` to the first element per expanded operator at about
-  32,768 operators: 1.9 to 2.7 us for a self-merge over three runs, 0.7 us
-  for a self-zip, 0.8 to 0.9 us for a merge of `once` heads, and 0.3 to
-  0.45 us for merges of `take`, `map` or `zip` inputs. At the cap of
-  16,384, a self-merge starts in about 31 ms and every other shape in at
-  most 14 ms. Memoizing lowering took a merge of 1,000 uses of one
-  10,000-stage `map` pipe from 368 ms to 1 ms. Measured on aarch64-darwin
+- G9 measured, in a debug build after memoized lowering, the start-up CPU
+  from `run_terminal` to the first element per expanded operator at about
+  32,768 operators, on one reused current-thread runtime with a paused
+  clock so timer waits cost no wall time: 2.1 to 2.3 us for a self-merge
+  (1.9 to 2.7 us on a fresh runtime per run), 0.7 us for a self-zip, 0.9 us
+  for a self-merge over `throttle`, `timeout` and `delay_by(0)`, 0.8 us for
+  a merge of `once` heads, and 0.3 to 0.5 us for merges of `take`, `map`,
+  `zip`, `throttle`, `timeout` or `delay_by` inputs. At the cap of 16,384,
+  over four starts each, a self-merge starts in at most 33 ms and every
+  other shape in at most 14 ms. Tearing a started pipe down costs about as
+  much again (a self-merge at the cap, 54 ms): `merge` spawns one task per
+  input and aborts them on drop, and a current-thread runtime drops the
+  aborted tasks only on its next `block_on`. A host that starts pipes back
+  to back without letting the runtime run in between pays that teardown
+  inside the next start, so four undrained self-merge starts at the cap
+  took 32, 58, 70 and 77 ms. Memoizing lowering took a merge of 1,000 uses
+  of one 10,000-stage `map` pipe from 368 ms to 1 to 2 ms. Measured on aarch64-darwin
   against lazyflow 0.14.3 by the ignored test
   `measure_run_start_time_per_expanded_operator` in
   `klisp-lazyflow/tests/pipe_operator_cap.rs`.
@@ -201,13 +214,15 @@ snapshot today.
   operator cap, it decodes and finds the input shared; at 40 levels G9
   shows decode refuses it.
 - **G9 Expanded size.** A test measures start-up CPU time (lowering plus
-  the first element, timer waits excluded) per post-fusion operator in a
+  the first element, timer waits and closure evaluation excluded, the
+  latter metered by fuel) per post-fusion operator in a
   debug build, over shapes that include timer stages, on a reused tokio
   runtime as hosts run it, and `MAX_PIPE_OPERATORS` is set so a pipe at
   the cap starts in under 100 ms, recorded in this ADR. A merge of 1,000
   uses of one 10,000-stage `map` pipe lowers in under 100 ms (memoized). A
   merge of two uses of one single-use host source calls the factory twice
-  and yields both runs. `cargo test --features pipe
+  and yields both runs, and 8,191 uses of one source-headed
+  10,000-stage `map` pipe lower in under 100 ms. `cargo test --features pipe
   given_a_self_merge_nested_past_the_operator_cap` is refused at the
   builtin and at decode, and `heap_bytes` on it returns in O(1).
 - **G10 Shared prefix.** `cargo test --features pipe
@@ -234,9 +249,10 @@ snapshot today.
 - [x] G5 Run the nested-decode test and verify ADR-009's nested encoding of a 10-stage pipe decodes into the flat form (after: T3)
 - [x] T8 Encode a pipe as one node table `("pipes" [node ...] root)` with merge/zip inputs as earlier-node indices, written iteratively with structurally equal nodes written once, in journals, snapshots and artifacts; decode it bottom-up with index checks and `check_depth`, keep decoding the tree forms; `ARTIFACT_VERSION` stays 1, because the decoder still reads every earlier pipe form and a bump would refuse v0.1.0 artifacts (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T3, T7)
 - [x] T9 Cache an expanded operator count and heap bytes on `PipeVal` at construction (saturating), refuse past `MAX_PIPE_OPERATORS` at the builtins and decode, make `pipe_heap_bytes` and `PipeVal` equality O(1) on shared inputs, and measure the cap (`src/value.rs`, `src/builtins.rs`, `src/artifact.rs`, `klisp-lazyflow/tests/`, `README.md`) (after: T8)
-- [ ] G9 Run the operator-cap measurement and refusal tests and verify the cap lowers in under 100 ms and the self-merge is refused at the builtin and at decode (after: T9)
+- [ ] G9 Run the operator-cap measurement and refusal tests and verify the cap lowers in under 100 ms and the self-merge is refused at the builtin and at decode (after: T9, T11)
+- [ ] T11 Cache each distinct pipe's lowering plan (fused-step runs shared by reference) by pointer, so per-use lowering of a source-reading input costs O(its operators), and add a source-headed shape to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T9)
 - [ ] T10 Add `("extend" i [stage ...])` prefix nodes, written where two or more chains continue past a prefix, keyed by structure, decoded with the prefix shared and each node depth-checked; the bridge lowers a shared stage prefix once per compile and extends clones of it (`src/value.rs`, `src/io.rs`, `src/artifact.rs`, `README.md`) (after: T9)
 - [ ] G10 Run the shared-prefix test and verify linear text and a shared decoded prefix (after: T10)
 - [x] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [x] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, G1, G2, G3, G4, G5, G7, G8, G9, G10)
+- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, G1, G2, G3, G4, G5, G7, G8, G9, G10)

@@ -177,28 +177,37 @@ fn given_a_merge_of_1000_uses_of_one_10000_stage_map_pipe_when_lowered_then_it_t
 }
 
 const MEASURED_OPERATORS: usize = 1 << 15;
+const REPEATS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
     SelfMerge,
     SelfZip,
+    SelfMergeOverTimers,
     MergeOfOnce,
     MergeOfTake,
     MergeOfMap,
     MergeOfZips,
+    MergeOfThrottle,
+    MergeOfTimeout,
+    MergeOfDelayBy,
 }
 
-const SHAPES: [Shape; 6] = [
+const SHAPES: [Shape; 10] = [
     Shape::SelfMerge,
     Shape::SelfZip,
+    Shape::SelfMergeOverTimers,
     Shape::MergeOfOnce,
     Shape::MergeOfTake,
     Shape::MergeOfMap,
     Shape::MergeOfZips,
+    Shape::MergeOfThrottle,
+    Shape::MergeOfTimeout,
+    Shape::MergeOfDelayBy,
 ];
 
-fn self_nested(operators: usize, wrap: fn(Arc<PipeVal>) -> PipeHead) -> PipeVal {
-    let mut pipe = once_pipe();
+fn self_nested(operators: usize, leaf: PipeVal, wrap: fn(Arc<PipeVal>) -> PipeHead) -> PipeVal {
+    let mut pipe = leaf;
     loop {
         let next = PipeVal::new(wrap(Arc::new(pipe.clone())));
         if next.expanded_operators() > operators {
@@ -213,40 +222,99 @@ fn fan_out(operators: usize, input: PipeVal) -> PipeVal {
     merge_of_uses(uses, input)
 }
 
+fn self_merge(p: Arc<PipeVal>) -> PipeHead {
+    PipeHead::Merge(vec![Arc::clone(&p), p])
+}
+
+fn once_then(stages: &[PipeStage]) -> PipeVal {
+    stages
+        .iter()
+        .fold(once_pipe(), |pipe, stage| pipe.append(stage.clone()))
+}
+
+const THROTTLE: PipeStage = PipeStage::Throttle { ms: 0 };
+const TIMEOUT: PipeStage = PipeStage::Timeout { ms: 60_000 };
+const DELAY_BY: PipeStage = PipeStage::DelayBy { ms: 0 };
+
 impl Shape {
     fn build(self, operators: usize, map: &PipeStage) -> PipeVal {
         match self {
-            Shape::SelfMerge => {
-                self_nested(operators, |p| PipeHead::Merge(vec![Arc::clone(&p), p]))
+            Shape::SelfMerge => self_nested(operators, once_pipe(), self_merge),
+            Shape::SelfZip => {
+                self_nested(operators, once_pipe(), |p| PipeHead::Zip(Arc::clone(&p), p))
             }
-            Shape::SelfZip => self_nested(operators, |p| PipeHead::Zip(Arc::clone(&p), p)),
+            Shape::SelfMergeOverTimers => self_nested(
+                operators,
+                once_then(&[THROTTLE, TIMEOUT, DELAY_BY]),
+                self_merge,
+            ),
             Shape::MergeOfOnce => fan_out(operators, once_pipe()),
-            Shape::MergeOfTake => fan_out(operators, once_pipe().append(PipeStage::Take(9))),
-            Shape::MergeOfMap => fan_out(operators, once_pipe().append(map.clone())),
+            Shape::MergeOfTake => fan_out(operators, once_then(&[PipeStage::Take(9)])),
+            Shape::MergeOfMap => fan_out(operators, once_then(std::slice::from_ref(map))),
             Shape::MergeOfZips => fan_out(
                 operators,
                 PipeVal::new(PipeHead::Zip(Arc::new(once_pipe()), Arc::new(once_pipe()))),
             ),
+            Shape::MergeOfThrottle => fan_out(operators, once_then(&[THROTTLE])),
+            Shape::MergeOfTimeout => fan_out(operators, once_then(&[TIMEOUT])),
+            Shape::MergeOfDelayBy => fan_out(operators, once_then(&[DELAY_BY])),
         }
     }
 }
 
-fn run_start_time(compiled: &Arc<CompiledFn>, pipe: PipeVal) -> Duration {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("current-thread runtime");
-    let terminal = PipeTerminal::First(Arc::new(pipe));
-    let start = Instant::now();
-    let first = runtime.block_on(run_terminal(
-        Arc::clone(compiled),
-        &terminal,
-        Arc::new(PipeRegistry::new()),
-        &PipeLimits::default(),
-    ));
-    let took = start.elapsed();
-    first.expect("the pipe yields a first element");
-    took
+/// One reused current-thread runtime, as a host runs pipes. Its clock is
+/// paused, so a timer stage's wait advances the clock instead of the wall
+/// time, and a start measures CPU spent lowering and reaching the first
+/// element, not timer waits.
+struct Host {
+    runtime: tokio::runtime::Runtime,
+    compiled: Arc<CompiledFn>,
+}
+
+struct Start {
+    first: Duration,
+    teardown: Duration,
+}
+
+impl Host {
+    fn new(compiled: Arc<CompiledFn>) -> Host {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("current-thread runtime");
+        Host { runtime, compiled }
+    }
+
+    fn first_element(&self, pipe: PipeVal) -> Duration {
+        let terminal = PipeTerminal::First(Arc::new(pipe));
+        let start = Instant::now();
+        let first = self.runtime.block_on(run_terminal(
+            Arc::clone(&self.compiled),
+            &terminal,
+            Arc::new(PipeRegistry::new()),
+            &PipeLimits::default(),
+        ));
+        let took = start.elapsed();
+        first.expect("the pipe yields a first element");
+        took
+    }
+
+    fn drain(&self) -> Duration {
+        let start = Instant::now();
+        while self.runtime.metrics().num_alive_tasks() > 0 {
+            self.runtime.block_on(tokio::task::yield_now());
+        }
+        start.elapsed()
+    }
+
+    fn start(&self, pipe: PipeVal) -> Start {
+        let first = self.first_element(pipe);
+        Start {
+            first,
+            teardown: self.drain(),
+        }
+    }
 }
 
 #[test]
@@ -258,24 +326,42 @@ fn measure_run_start_time_per_expanded_operator() {
         "1,000 uses of a 10,000-stage map pipe lower in {:?}",
         lowering_time(&compiled, &fan_out)
     );
+    let host = Host::new(compiled);
     let mut worst = Duration::ZERO;
     for shape in SHAPES {
         let pipe = shape.build(MEASURED_OPERATORS, &map);
-        let operators = pipe.expanded_operators();
-        let per_operator = run_start_time(&compiled, pipe) / operators as u32;
-        println!("{shape:?}: {operators} operators, {per_operator:?} per operator");
+        let operators = pipe.expanded_operators() as u32;
+        let start = host.start(pipe);
+        let per_operator = start.first / operators;
+        println!(
+            "{shape:?}: {operators} operators, {per_operator:?} per operator to start, {:?} per operator to tear down",
+            start.teardown / operators
+        );
         worst = worst.max(per_operator);
     }
     println!(
         "worst {worst:?} per operator: {} operators start in {BUDGET:?}",
         BUDGET.as_nanos() / worst.as_nanos()
     );
+    let undrained: Vec<Duration> = (0..REPEATS)
+        .map(|_| host.first_element(Shape::SelfMerge.build(MAX_PIPE_OPERATORS, &map)))
+        .collect();
+    println!(
+        "SelfMerge at the cap, {REPEATS} starts without draining aborted tasks: {undrained:?}, then {:?} to drain",
+        host.drain()
+    );
     for shape in SHAPES {
-        let pipe = shape.build(MAX_PIPE_OPERATORS, &map);
-        let operators = pipe.expanded_operators();
-        assert!(operators <= MAX_PIPE_OPERATORS);
-        let took = run_start_time(&compiled, pipe);
-        println!("{shape:?} at the cap: {operators} operators start in {took:?}");
-        assert!(took < BUDGET, "{shape:?} at the cap starts in {took:?}");
+        let starts: Vec<Start> = (0..REPEATS)
+            .map(|_| host.start(shape.build(MAX_PIPE_OPERATORS, &map)))
+            .collect();
+        let slowest = starts.iter().map(|s| s.first).max().expect("repeats");
+        let teardown = starts.iter().map(|s| s.teardown).max().expect("repeats");
+        println!(
+            "{shape:?} at the cap: slowest of {REPEATS} starts {slowest:?}, slowest teardown {teardown:?}"
+        );
+        assert!(
+            slowest < BUDGET,
+            "{shape:?} at the cap starts in {slowest:?}"
+        );
     }
 }

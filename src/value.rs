@@ -374,14 +374,15 @@ pub const MAX_PIPE_DEPTH: usize = 176;
 /// Most operators a pipe may build when it starts, as counted by
 /// [`PipeVal::expanded_operators`]: each use of a shared input counts its
 /// operators again, so a `merge` of one input with itself, nested n deep,
-/// counts about 2^(n+1) at depth n+1. A host lowers each distinct input once,
+/// counts about 2^(n+1) at depth n+1. A host may lower a shared input once,
 /// but starting the pipe builds one operator per use, so a stage, `merge` or
 /// `zip` that would pass this count is a body error, and a stored pipe that
 /// passes it fails to decode. The value is under half of the measured
 /// figure (ADR-011 G9): in a debug build a self-merge, the slowest probed
-/// shape, takes 1.9 to 2.7 us per operator to reach its first element, so
-/// 36,764 or more operators start in 100 ms; a self-merge at this cap starts
-/// in about 31 ms.
+/// shape, takes 1.9 to 2.7 us of start-up CPU per operator to reach its
+/// first element, so 36,764 or more operators start in 100 ms; a self-merge
+/// at this cap starts in at most 33 ms, and tearing it down costs about
+/// 54 ms more.
 #[cfg(feature = "pipe")]
 pub const MAX_PIPE_OPERATORS: usize = 16_384;
 

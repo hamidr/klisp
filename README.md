@@ -339,8 +339,9 @@ Optional language capabilities are selected through Cargo features:
   per use, so a `merge` of one input with itself nested n deep counts about
   2^(n+1); the stage builtins, `pipe/merge`, `pipe/zip` and decoding refuse
   a pipe past `MAX_PIPE_OPERATORS` (16,384), which a debug build starts in
-  about 31 ms, and `klisp-lazyflow` lowers each shared input once per
-  compile; the depth cap does not see
+  at most 33 ms of CPU, and `klisp-lazyflow` lowers each shared input once
+  per compile unless it reads a host source (`PipeVal::reads_host_source`),
+  whose factory runs once per use; the depth cap does not see
   `pipe/flat_map` nesting that a closure builds while the pipe runs, so a
   host running untrusted code should not rely on it to bound that nesting),
   host stream sources via `Dialect::pipe_source`, `pipe/*` sources,
