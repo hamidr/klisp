@@ -1826,7 +1826,15 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         None => decode_pending_command(spairs)?,
     };
     #[cfg(not(feature = "pipe"))]
-    let (pending_name, pending_args) = decode_pending_command(spairs)?;
+    let (pending_name, pending_args) = match find_field(spairs, "pending_pipe") {
+        Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => {
+            return Err(ArtifactError::InvalidFormat(
+                "snapshot is paused on a pipe terminal; enable the `pipe` feature to restore it"
+                    .to_string(),
+            ));
+        }
+        _ => decode_pending_command(spairs)?,
+    };
     let Some(Node {
         kind: NodeKind::Vector(c_nodes, _),
         ..

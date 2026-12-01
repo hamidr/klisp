@@ -1965,9 +1965,10 @@ fn resumed_from_saved_journal_and_cache(
     let pending = restored
         .snapshot
         .as_ref()
-        .and_then(|s| s.pending_pipe.clone());
-    assert_eq!(pending.as_ref(), Some(terminal));
+        .and_then(|s| s.pending_pipe.as_ref())
+        .map(crate::PipeTerminal::to_journal_command);
     let cmd = terminal.to_journal_command();
+    assert_eq!(pending.as_ref(), Some(&cmd));
     let mut journal = Journal::new();
     journal.push(cmd.name, cmd.args, result);
     let restored_journal = Journal::from_text(&journal.to_text()).expect("journal restores");
@@ -2457,7 +2458,11 @@ fn assert_pending_command_rebuilt(restored: &IoCache, terminal: &crate::PipeTerm
     let cmd = terminal.to_journal_command();
     assert_eq!(&*snapshot.pending_name, cmd.name.as_str());
     assert_eq!(snapshot.pending_args, cmd.args);
-    assert_eq!(snapshot.pending_pipe.as_ref(), Some(terminal));
+    let decoded = snapshot
+        .pending_pipe
+        .as_ref()
+        .map(crate::PipeTerminal::to_journal_command);
+    assert_eq!(decoded, Some(cmd));
 }
 
 #[cfg(feature = "pipe")]
@@ -2491,6 +2496,170 @@ fn given_a_snapshot_pending_on_a_pipe_terminal_that_still_carries_its_command_wh
     );
     let restored = IoCache::from_text(&stale).expect("snapshot restores");
     assert_pending_command_rebuilt(&restored, &terminal);
+}
+
+#[cfg(feature = "pipe")]
+fn suspended_on_derived_command(
+    dialect: &Dialect,
+    source: &str,
+    args: &[Value],
+) -> (crate::CompiledFn, IoCache, crate::PipeTerminal) {
+    let f = declare_with(dialect, "derived", source).expect("declares");
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        args,
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let Ok(StepResult::Pipe { terminal, .. }) = step.result else {
+        panic!("expected a pending pipe, got {:?}", step.result);
+    };
+    (f, cache, terminal)
+}
+
+#[cfg(feature = "pipe")]
+fn assert_derived_command_restores_and_resumes(
+    dialect: &Dialect,
+    source: &str,
+    args: &[Value],
+    result: Value,
+    done: Value,
+) -> String {
+    let (f, cache, terminal) = suspended_on_derived_command(dialect, source, args);
+    let text = cache.to_text();
+    let restored = IoCache::from_text(&text).expect("snapshot restores");
+    assert_pending_command_rebuilt(&restored, &terminal);
+    let (from_cache, from_journal) =
+        resumed_from_saved_journal_and_cache(&f, args, &cache, &terminal, result.clone());
+    assert_eq!(from_cache, from_journal);
+    assert_eq!(from_journal, Ok(StepResult::Done(done)));
+    text
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_paused_on_collect_over_zip_and_flat_map_with_a_closure_capturing_a_pipe_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
+) {
+    let pair = |a, b| Value::tuple(vec![Value::Int(a), Value::Int(b)]);
+    assert_derived_command_restores_and_resumes(
+        &Dialect::new(),
+        "(fn ^(io _) [n] (let [q (pipe/from_list '(7 8 9))] (fold (fn [t acc] (let [[a b] t] (+ acc (* a b)))) 0 (! (pipe/collect (pipe/zip (pipe/from_list '(1 2 3)) (pipe/flat_map (pipe/from_list (cons 1 (cons n '()))) (fn [x] (pipe/take q x)))))))))",
+        &[Value::Int(2)],
+        Value::list(vec![pair(1, 7), pair(2, 7), pair(3, 8)]),
+        Value::Int(45),
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_paused_on_first_over_a_merge_of_take_and_drop_of_one_shared_prefix_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
+) {
+    let text = assert_derived_command_restores_and_resumes(
+        &Dialect::new(),
+        "(fn ^(io _) [n] (let [p (pipe/map (pipe/from_list '(1 2 3)) (fn [x] (+ x n)))] (! (pipe/first (pipe/merge (cons (pipe/take p 1) (cons (pipe/drop p 1) '())))))))",
+        &[Value::Int(10)],
+        Value::some(Value::Int(11)),
+        Value::some(Value::Int(11)),
+    );
+    assert!(
+        text.contains("\"extend\""),
+        "expected the shared prefix extended in {text}"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_paused_on_for_each_over_a_merge_of_a_host_source_and_iterate_with_scan_and_an_action_capturing_an_io_value_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
+) {
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "emit_audit",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Bool),
+        ))
+        .pipe_source(CommandSig::new(
+            "stream_ids",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+    assert_derived_command_restores_and_resumes(
+        &dialect,
+        "(fn ^(io _) [^text topic] (let [audit (emit_audit 0) merged (pipe/merge (cons (stream_ids topic) (cons (pipe/take (pipe/iterate 1 (fn [x] (+ x 1))) 3) '()))) scanned (pipe/scan merged 0 (fn [acc x] (+ acc x)))] (! (pipe/for_each scanned (fn ^(io _) [v] (! audit))))))",
+        &[Value::text("orders")],
+        Value::Int(5),
+        Value::Int(5),
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_paused_on_fold_over_unfold_with_a_captured_negative_zero_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
+) {
+    let text = assert_derived_command_restores_and_resumes(
+        &Dialect::new(),
+        "(fn ^(io _) [n] (let [z -0.0] (! (pipe/fold (pipe/unfold 0 (fn [s] (if (< s n) (some [z (+ s 1)]) nil))) z (fn [acc x] (+ acc x))))))",
+        &[Value::Int(2)],
+        Value::Float(-0.0),
+        Value::Float(-0.0),
+    );
+    let restored = IoCache::from_text(&text).expect("snapshot restores");
+    assert_eq!(restored.to_text(), text);
+}
+
+#[cfg(not(feature = "pipe"))]
+fn snapshot_text_with_pending(pending: &str) -> String {
+    let f = declare_with(
+        &post_dialect(),
+        "notify",
+        r#"(fn ^(io _) [url] (post url "hi"))"#,
+    )
+    .expect("declares");
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        &[Value::text("https://example.test")],
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    assert!(matches!(step.result, Ok(StepResult::Command { .. })));
+    let text = cache.to_text();
+    let start = text.find(" :pending_name ").expect("pending command");
+    let end = text.find(" :conts ").expect("conts");
+    format!("{}{pending}{}", &text[..start], &text[end..])
+}
+
+#[cfg(not(feature = "pipe"))]
+#[test]
+fn given_an_io_only_build_when_a_snapshot_paused_on_a_pipe_terminal_is_decoded_then_the_error_names_the_pipe_feature(
+) {
+    let text = snapshot_text_with_pending(
+        r#" :pending_pipe ["count" ["pipes" [["chain" ["from_list" [1 2 3]] []]] 0]]"#,
+    );
+    let err = IoCache::from_text(&text).expect_err("an io-only build cannot restore a pipe");
+    assert_eq!(
+        err,
+        crate::ArtifactError::InvalidFormat(
+            "snapshot is paused on a pipe terminal; enable the `pipe` feature to restore it"
+                .to_string()
+        )
+    );
+}
+
+#[cfg(not(feature = "pipe"))]
+#[test]
+fn given_an_io_only_build_when_a_snapshot_with_a_nil_pending_pipe_is_decoded_then_its_command_restores(
+) {
+    let text = snapshot_text_with_pending(
+        r#" :pending_name "post" :pending_args ["https://example.test" "hi"] :pending_pipe nil"#,
+    );
+    let restored = IoCache::from_text(&text).expect("snapshot restores");
+    let snapshot = restored.snapshot.expect("suspended");
+    assert_eq!(&*snapshot.pending_name, "post");
+    assert_eq!(
+        snapshot.pending_args,
+        vec![Value::text("https://example.test"), Value::text("hi")]
+    );
 }
 
 #[cfg(feature = "pipe")]
