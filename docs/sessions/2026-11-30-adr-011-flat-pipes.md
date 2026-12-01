@@ -27,7 +27,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
   result: cargo test --features pipe given_a_300_stage_pipe_when_snapshotted: 2 passed (linear 300-stage and zip of two 150-stage runs)
 - [x] S12 done p1 gate required ADR-011 G5 Nested ADR-009 encoding decodes to flat form (after: S3)
   result: cargo test --features pipe given_adr009_nested_encoding_when_decoded_then_flat: 1 passed
-- [ ] S13 pending p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41, S43, S44, S48, S49, S52, S56, S57, S64)
+- [x] S13 done p1 gate required ADR-011 G6 Full suite, bridge tests, strict clippy (after: S7, S8, S9, S10, S11, S12, S39, S40, S41, S43, S44, S48, S49, S52, S56, S57, S64)
+  result: PASS in main at d4ee4d3: fmt clean (root, bridge); cargo test --all-features 247 passed; bridge 23 passed, 3 ignored; clippy -D warnings clean (root, bridge); --no-default-features 137, io 162, pipe 222 passed, 0 failed
   result: reopened by the ADR-011 T8 amendment; earlier PASS in main at 9b2ccd5: root 174+22+3+15+4 passed, bridge 10 + pipe_depth_cap 1 passed (2 ignored), clippy -D warnings clean for root and bridge
 - [x] S14 done p1 review required S1 /adr-review of S1 branch worktree-agent-a516ef36e3bee9a3d
   result: PASS; non-blocking: stale comment io_tests.rs:1823 (fixed at merge), stages() allocates a Vec per call (src/value.rs:249), StageArg design proposal (see S15)

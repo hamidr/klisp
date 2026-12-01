@@ -303,4 +303,4 @@ snapshot today.
 - [x] T13 Hold fused runs as persistent segment lists so planning a pipe that extends the previous one costs O(1) more, and add chained extensions to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T10)
 - [x] T12 Write a pending pipe terminal's pipe once in `IoCache` snapshots and rebuild the pending command's arguments from it on restore, after confirming they are always derivable (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T10)
 - [x] G11 Run the one-copy snapshot test and verify the pipe appears once and resume and replay are unchanged (after: T12)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, T13, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
+- [x] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, T13, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)
