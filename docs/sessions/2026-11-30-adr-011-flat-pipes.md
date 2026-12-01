@@ -127,4 +127,6 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [ ] S62 pending p2 work optional user Run /plan-work ADR-013 (run-time pipe nesting limits) to append its tasks to this session (after: S58)
 - [ ] S63 pending p2 work optional user Run /plan-work ADR-012 (shared pipe stage arguments) to append its tasks to this session (after: S58)
 - [ ] S64 running p1 work required ADR-011 T13 Persistent fused segment lists so a pipe that extends the previous one plans in O(1) more (chained extensions at the cap: 466 ms, 927 MB today); add that shape to the G9 probe (after: S48)
+  result: worker commit a18207b on worktree-agent-ab9ecd663b2735102; FusedRun is an Arc-linked segment list, extension O(1); chained extensions at the cap lower 454 ms -> 25 ms, heap peak 811 MB -> 5.8 MB (red -> green, own allocator test); deviation: operators walk the segment list per element (Vec per element for multi-segment runs) instead of materializing per use; G9: source-headed chained now slowest, 40-43 ms at the cap; all checks green; awaiting review S66
 - [ ] S65 pending p3 work optional S55 Small T10 follow-ups: share a value-carrying head across chains that branch at it, refuse empty extend nodes, opaque Debug for StagePrefixId, direct stage_prefixes test (after: S64)
+- [ ] S66 running p1 review required S64 Review S64 branch worktree-agent-ab9ecd663b2735102 at a18207b
