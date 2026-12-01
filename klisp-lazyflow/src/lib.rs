@@ -2118,4 +2118,269 @@ mod tests {
             .join()
             .expect("fused run completes on a 2 MiB thread");
     }
+
+    const STAGE_NAMES: [&str; 16] = [
+        "map",
+        "filter",
+        "filter_map",
+        "flat_map",
+        "scan",
+        "take",
+        "drop",
+        "take_while",
+        "chunks",
+        "enumerate",
+        "eval_map",
+        "chunks_timeout",
+        "throttle",
+        "debounce",
+        "timeout",
+        "delay_by",
+    ];
+
+    #[derive(Clone, Copy)]
+    struct StageSpec {
+        kind: usize,
+        arg: i64,
+    }
+
+    impl std::fmt::Debug for StageSpec {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(STAGE_NAMES[self.kind])
+        }
+    }
+
+    impl StageSpec {
+        fn stage(self, func: &Func) -> PipeStage {
+            let (f, n) = (func.clone(), self.arg);
+            match self.kind {
+                0 => PipeStage::Map(f),
+                1 => PipeStage::Filter(f),
+                2 => PipeStage::FilterMap(f),
+                3 => PipeStage::FlatMap(f),
+                4 => PipeStage::Scan {
+                    init: Value::Int(n),
+                    step: f,
+                },
+                5 => PipeStage::Take(n),
+                6 => PipeStage::Drop(n),
+                7 => PipeStage::TakeWhile(f),
+                8 => PipeStage::Chunks(n),
+                9 => PipeStage::Enumerate,
+                10 => PipeStage::EvalMap(f),
+                11 => PipeStage::ChunksTimeout {
+                    size: n,
+                    timeout_ms: n,
+                },
+                12 => PipeStage::Throttle { ms: n },
+                13 => PipeStage::Debounce { ms: n },
+                14 => PipeStage::Timeout { ms: n },
+                _ => PipeStage::DelayBy { ms: n },
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct SharedPrefixCase {
+        from_list: bool,
+        prefix: Vec<StageSpec>,
+        left: Vec<StageSpec>,
+        right: Vec<StageSpec>,
+        right_is_left: bool,
+        zip: bool,
+        tail: Vec<StageSpec>,
+        plan_order: Vec<usize>,
+    }
+
+    fn arb_stages(max_len: usize) -> impl proptest::strategy::Strategy<Value = Vec<StageSpec>> {
+        use proptest::prelude::*;
+        let kind = prop_oneof![0..3usize, 3..STAGE_NAMES.len()];
+        prop::collection::vec(
+            (kind, 0..4i64).prop_map(|(kind, arg)| StageSpec { kind, arg }),
+            0..max_len,
+        )
+    }
+
+    fn arb_shared_prefix_case() -> impl proptest::strategy::Strategy<Value = SharedPrefixCase> {
+        use proptest::prelude::*;
+        (
+            any::<bool>(),
+            arb_stages(64),
+            arb_stages(32),
+            arb_stages(32),
+            any::<bool>(),
+            any::<bool>(),
+            arb_stages(16),
+            Just(vec![0usize, 1, 2]).prop_shuffle(),
+        )
+            .prop_map(
+                |(from_list, prefix, left, right, right_is_left, zip, tail, plan_order)| {
+                    SharedPrefixCase {
+                        from_list,
+                        prefix,
+                        left,
+                        right,
+                        right_is_left,
+                        zip,
+                        tail,
+                        plan_order,
+                    }
+                },
+            )
+    }
+
+    fn extended(pipe: &PipeVal, specs: &[StageSpec], func: &Func) -> PipeVal {
+        specs
+            .iter()
+            .fold(pipe.clone(), |pipe, spec| pipe.append(spec.stage(func)))
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum GroupedOp {
+        Fused(Vec<&'static str>),
+        Single(*const PipeStage),
+    }
+
+    fn spec_fused_name(stage: &PipeStage) -> Option<&'static str> {
+        match stage {
+            PipeStage::Map(_) => Some("map"),
+            PipeStage::Filter(_) => Some("filter"),
+            PipeStage::FilterMap(_) => Some("filter_map"),
+            PipeStage::FlatMap(_)
+            | PipeStage::Scan { .. }
+            | PipeStage::Take(_)
+            | PipeStage::Drop(_)
+            | PipeStage::TakeWhile(_)
+            | PipeStage::Chunks(_)
+            | PipeStage::Enumerate
+            | PipeStage::EvalMap(_)
+            | PipeStage::ChunksTimeout { .. }
+            | PipeStage::Throttle { .. }
+            | PipeStage::Debounce { .. }
+            | PipeStage::Timeout { .. }
+            | PipeStage::DelayBy { .. } => None,
+        }
+    }
+
+    fn spec_grouping(pipe: &PipeVal) -> Vec<GroupedOp> {
+        let mut ops = Vec::new();
+        for stage in pipe.stages() {
+            match (spec_fused_name(stage), ops.last_mut()) {
+                (Some(name), Some(GroupedOp::Fused(names))) => names.push(name),
+                (Some(name), _) => ops.push(GroupedOp::Fused(vec![name])),
+                (None, _) => ops.push(GroupedOp::Single(stage)),
+            }
+        }
+        ops
+    }
+
+    fn bridge_grouping(plan: &[LoweredOp<'_>]) -> Vec<GroupedOp> {
+        plan.iter()
+            .map(|op| match op {
+                LoweredOp::Fused(run) => GroupedOp::Fused(
+                    run.segments()
+                        .iter()
+                        .flat_map(|segment| segment.steps())
+                        .map(|step| match step {
+                            FusedStep::Map(_) => "map",
+                            FusedStep::Filter(_) => "filter",
+                            FusedStep::FilterMap(_) => "filter_map",
+                        })
+                        .collect(),
+                ),
+                LoweredOp::Single(stage) => GroupedOp::Single(*stage),
+            })
+            .collect()
+    }
+
+    fn lowered_inputs(head: &PipeHead) -> Vec<&Arc<PipeVal>> {
+        match head {
+            PipeHead::Merge(pipes) => pipes.iter().collect(),
+            PipeHead::Zip(a, b) => vec![a, b],
+            _ => Vec::new(),
+        }
+    }
+
+    fn bridge_depth<'a>(plans: &mut PrefixPlans<'a>, pipe: &'a PipeVal) -> usize {
+        let deepest_input = lowered_inputs(pipe.head())
+            .into_iter()
+            .map(|input| bridge_depth(plans, input))
+            .max()
+            .unwrap_or(0);
+        1 + deepest_input + plans.plan(pipe).len()
+    }
+
+    fn bridge_operators<'a>(plans: &mut PrefixPlans<'a>, pipe: &'a PipeVal) -> usize {
+        let input_operators: usize = lowered_inputs(pipe.head())
+            .into_iter()
+            .map(|input| bridge_operators(plans, input))
+            .sum();
+        1 + input_operators + plans.plan(pipe).len()
+    }
+
+    fn check_shared_prefix_case(
+        case: &SharedPrefixCase,
+        func: &Func,
+    ) -> Result<(), proptest::test_runner::TestCaseError> {
+        use proptest::prop_assert_eq;
+        let head = if case.from_list {
+            PipeHead::FromList(klisp::ListVal::new(vec![Value::Int(1)]))
+        } else {
+            PipeHead::Once(Value::Int(1))
+        };
+        let prefix = extended(&PipeVal::new(head), &case.prefix, func);
+        let left = Arc::new(extended(&prefix, &case.left, func));
+        let right = if case.right_is_left {
+            Arc::clone(&left)
+        } else {
+            Arc::new(extended(&prefix, &case.right, func))
+        };
+        let combinator = if case.zip {
+            PipeHead::Zip(Arc::clone(&left), Arc::clone(&right))
+        } else {
+            PipeHead::Merge(vec![Arc::clone(&left), Arc::clone(&right)])
+        };
+        let combined = extended(&PipeVal::new(combinator), &case.tail, func);
+        let linear: [&PipeVal; 3] = [&prefix, &left, &right];
+        let mut plans = PrefixPlans::default();
+        for &index in &case.plan_order {
+            let pipe = linear[index];
+            let plan = plans.plan(pipe);
+            prop_assert_eq!(pipe.depth(), 1 + plan.len());
+            prop_assert_eq!(pipe.expanded_operators(), 1 + plan.len());
+            prop_assert_eq!(bridge_grouping(&plan), spec_grouping(pipe));
+        }
+        prop_assert_eq!(
+            bridge_grouping(&plans.plan(&combined)),
+            spec_grouping(&combined)
+        );
+        prop_assert_eq!(combined.depth(), bridge_depth(&mut plans, &combined));
+        prop_assert_eq!(
+            combined.expanded_operators(),
+            bridge_operators(&mut plans, &combined)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn depth_and_expanded_operators_count_the_operators_the_bridge_plans_for_any_stage_chain() {
+        use proptest::test_runner::{Config, TestRunner};
+        let (_, sample) = collected_pipe(
+            r#"(fn ^(io _) []
+                 (fold + 0 (! (pipe/collect (pipe/map (pipe/once 1) (fn [x] x))))))"#,
+        );
+        let Some(PipeStage::Map(func)) = sample.stages().next() else {
+            panic!("expected a map stage");
+        };
+        let mut runner = TestRunner::new(Config {
+            cases: 256,
+            failure_persistence: None,
+            ..Config::default()
+        });
+        if let Err(failure) = runner.run(&arb_shared_prefix_case(), |case| {
+            check_shared_prefix_case(&case, func)
+        }) {
+            panic!("{failure}");
+        }
+    }
 }
