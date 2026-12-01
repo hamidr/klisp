@@ -2,9 +2,12 @@
 //! are charged the depth already on the stack, so run-time nesting past
 //! `MAX_PIPE_DEPTH` ends the stream with an error instead of aborting the host.
 //!
-//! An uncapped nesting overflows the stack, which aborts the process, so the
-//! 1,000-level case runs in a child process: the test re-invokes this binary
-//! on an ignored test and reads its exit status.
+//! G1 nests 1,000 levels, each a `map` over a `flat_map`: the `map` below each
+//! `flat_map` stays on the stack while the inner pipe is pulled, so 1,000 such
+//! levels overflow a 2 MiB debug thread when uncapped. An overflow aborts the
+//! process, so that case runs in a child process: the test re-invokes this
+//! binary on an ignored test and reads its exit status. The cap's error is
+//! the terminal's error result, recorded in the journal with `push_error`.
 
 use std::process::Command;
 use std::sync::Arc;
@@ -102,14 +105,14 @@ fn assert_fails_on_the_nesting_cap(out: Result<Value, String>, journal: &Journal
 }
 
 #[test]
-#[ignore = "child process of given_a_closure_that_nests_flat_map_1000_deep_when_collected_on_a_2_mib_thread_then_the_stream_fails_on_the_nesting_cap"]
+#[ignore = "child process of given_a_closure_that_nests_flat_map_1000_deep_each_level_a_map_over_a_flat_map_when_collected_on_a_2_mib_thread_then_the_terminal_returns_the_nesting_cap_error"]
 fn child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread() {
     let (out, journal) = drive_on_a_2_mib_thread("collect_nested", vec![Value::Int(1000)]);
     assert_fails_on_the_nesting_cap(out, &journal);
 }
 
 #[test]
-fn given_a_closure_that_nests_flat_map_1000_deep_when_collected_on_a_2_mib_thread_then_the_stream_fails_on_the_nesting_cap()
+fn given_a_closure_that_nests_flat_map_1000_deep_each_level_a_map_over_a_flat_map_when_collected_on_a_2_mib_thread_then_the_terminal_returns_the_nesting_cap_error()
  {
     let exe = std::env::current_exe().expect("test binary path");
     let output = Command::new(exe)
