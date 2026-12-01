@@ -552,22 +552,62 @@ pub fn compile_pipe_with_state(
     limits: &PipeLimits,
     state: Arc<StreamBudgetState>,
 ) -> Result<Pipe<Value>, PipeError> {
-    let mut pipe = compile_pipe_head(
-        Arc::clone(&compiled),
-        pipe_val.head(),
-        Arc::clone(&registry),
-        limits,
-        Arc::clone(&state),
-    )?;
-    for op in plan_ops(pipe_val.stages()) {
-        pipe = match op {
-            LoweredOp::Fused(run) => lower_fused_run(pipe, run, &compiled, limits, &state),
-            LoweredOp::Single(stage) => {
-                lower_stage(pipe, stage, &compiled, &registry, limits, &state)
-            }
-        };
+    Lowering::new(compiled, registry, limits, state).pipe(pipe_val)
+}
+
+struct Lowering<'a> {
+    compiled: Arc<CompiledFn>,
+    registry: Arc<PipeRegistry>,
+    limits: &'a PipeLimits,
+    state: Arc<StreamBudgetState>,
+    lowered_inputs: HashMap<*const PipeVal, Pipe<Value>>,
+}
+
+impl<'a> Lowering<'a> {
+    fn new(
+        compiled: Arc<CompiledFn>,
+        registry: Arc<PipeRegistry>,
+        limits: &'a PipeLimits,
+        state: Arc<StreamBudgetState>,
+    ) -> Lowering<'a> {
+        Lowering {
+            compiled,
+            registry,
+            limits,
+            state,
+            lowered_inputs: HashMap::new(),
+        }
     }
-    Ok(pipe)
+
+    fn pipe(&mut self, pipe_val: &PipeVal) -> Result<Pipe<Value>, PipeError> {
+        let mut pipe = self.head(pipe_val.head())?;
+        for op in plan_ops(pipe_val.stages()) {
+            pipe = match op {
+                LoweredOp::Fused(run) => {
+                    lower_fused_run(pipe, run, &self.compiled, self.limits, &self.state)
+                }
+                LoweredOp::Single(stage) => lower_stage(
+                    pipe,
+                    stage,
+                    &self.compiled,
+                    &self.registry,
+                    self.limits,
+                    &self.state,
+                ),
+            };
+        }
+        Ok(pipe)
+    }
+
+    fn input(&mut self, input: &Arc<PipeVal>) -> Result<Pipe<Value>, PipeError> {
+        let key = Arc::as_ptr(input);
+        if let Some(lowered) = self.lowered_inputs.get(&key) {
+            return Ok(lowered.clone());
+        }
+        let lowered = self.pipe(input)?;
+        self.lowered_inputs.insert(key, lowered.clone());
+        Ok(lowered)
+    }
 }
 
 enum FusedStep {
@@ -678,101 +718,89 @@ fn counted_fused_operator<B: Send + 'static>(pipe: Pipe<B>) -> Pipe<B> {
     pipe
 }
 
-fn compile_pipe_head(
-    compiled: Arc<CompiledFn>,
-    head: &PipeHead,
-    registry: Arc<PipeRegistry>,
-    limits: &PipeLimits,
-    state: Arc<StreamBudgetState>,
-) -> Result<Pipe<Value>, PipeError> {
-    match head {
-        PipeHead::FromList(list) => {
-            let items = list.as_slice().to_vec();
-            Ok(attach_element_budget(
-                Pipe::from_iter(items),
+impl Lowering<'_> {
+    fn head(&mut self, head: &PipeHead) -> Result<Pipe<Value>, PipeError> {
+        let compiled = Arc::clone(&self.compiled);
+        let registry = Arc::clone(&self.registry);
+        let limits = self.limits;
+        let state = Arc::clone(&self.state);
+        match head {
+            PipeHead::FromList(list) => {
+                let items = list.as_slice().to_vec();
+                Ok(attach_element_budget(
+                    Pipe::from_iter(items),
+                    limits,
+                    &state,
+                ))
+            }
+            PipeHead::Empty => {
+                let lim = limits.clone();
+                let st = Arc::clone(&state);
+                Ok(Pipe::from_pull(move || {
+                    let lim = lim.clone();
+                    let st = Arc::clone(&st);
+                    Box::new(EmptyPull {
+                        limits: lim,
+                        state: st,
+                    })
+                }))
+            }
+            PipeHead::Once(val) => Ok(attach_element_budget(
+                Pipe::once(val.clone()),
                 limits,
                 &state,
-            ))
-        }
-        PipeHead::Empty => {
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(Pipe::from_pull(move || {
-                let lim = lim.clone();
-                let st = Arc::clone(&st);
-                Box::new(EmptyPull {
-                    limits: lim,
-                    state: st,
-                })
-            }))
-        }
-        PipeHead::Once(val) => Ok(attach_element_budget(
-            Pipe::once(val.clone()),
-            limits,
-            &state,
-        )),
-        PipeHead::Iterate { init, step } => {
-            let init = init.clone();
-            let step = step.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(Pipe::from_pull(move || {
-                Box::new(IteratePull {
-                    compiled: Arc::clone(&compiled),
-                    current: Some(init.clone()),
-                    step: step.clone(),
-                    limits: lim.clone(),
-                    state: Arc::clone(&st),
-                })
-            }))
-        }
-        PipeHead::Unfold { seed, step } => {
-            let seed = seed.clone();
-            let step = step.clone();
-            let lim = limits.clone();
-            let st = Arc::clone(&state);
-            Ok(Pipe::from_pull(move || {
-                Box::new(UnfoldPull {
-                    compiled: Arc::clone(&compiled),
-                    seed: Some(seed.clone()),
-                    step: step.clone(),
-                    limits: lim.clone(),
-                    state: Arc::clone(&st),
-                })
-            }))
-        }
-        PipeHead::Source { name, args } => {
-            let Some(factory) = registry.sources.get(name.as_ref()) else {
-                return Err(PipeError::from(format!(
-                    "unregistered pipe source `{name}`"
-                )));
-            };
-            let pipe = (factory)(args)?;
-            Ok(attach_element_budget(pipe, limits, &state))
-        }
-        PipeHead::Merge(pipes) => {
-            let mut compiled_pipes = Vec::with_capacity(pipes.len());
-            for p in pipes {
-                compiled_pipes.push(compile_pipe_with_state(
-                    Arc::clone(&compiled),
-                    p,
-                    Arc::clone(&registry),
-                    limits,
-                    Arc::clone(&state),
-                )?);
+            )),
+            PipeHead::Iterate { init, step } => {
+                let init = init.clone();
+                let step = step.clone();
+                let lim = limits.clone();
+                let st = Arc::clone(&state);
+                Ok(Pipe::from_pull(move || {
+                    Box::new(IteratePull {
+                        compiled: Arc::clone(&compiled),
+                        current: Some(init.clone()),
+                        step: step.clone(),
+                        limits: lim.clone(),
+                        state: Arc::clone(&st),
+                    })
+                }))
             }
-            Ok(Pipe::merge(compiled_pipes))
-        }
-        PipeHead::Zip(a, b) => {
-            let left = compile_pipe_with_state(
-                Arc::clone(&compiled),
-                a,
-                Arc::clone(&registry),
-                limits,
-                Arc::clone(&state),
-            )?;
-            let right = compile_pipe_with_state(compiled, b, registry, limits, state)?;
-            Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
+            PipeHead::Unfold { seed, step } => {
+                let seed = seed.clone();
+                let step = step.clone();
+                let lim = limits.clone();
+                let st = Arc::clone(&state);
+                Ok(Pipe::from_pull(move || {
+                    Box::new(UnfoldPull {
+                        compiled: Arc::clone(&compiled),
+                        seed: Some(seed.clone()),
+                        step: step.clone(),
+                        limits: lim.clone(),
+                        state: Arc::clone(&st),
+                    })
+                }))
+            }
+            PipeHead::Source { name, args } => {
+                let Some(factory) = registry.sources.get(name.as_ref()) else {
+                    return Err(PipeError::from(format!(
+                        "unregistered pipe source `{name}`"
+                    )));
+                };
+                let pipe = (factory)(args)?;
+                Ok(attach_element_budget(pipe, limits, &state))
+            }
+            PipeHead::Merge(pipes) => {
+                let mut compiled_pipes = Vec::with_capacity(pipes.len());
+                for p in pipes {
+                    compiled_pipes.push(self.input(p)?);
+                }
+                Ok(Pipe::merge(compiled_pipes))
+            }
+            PipeHead::Zip(a, b) => {
+                let left = self.input(a)?;
+                let right = self.input(b)?;
+                Ok(left.zip(right).map(|(x, y)| Value::tuple(vec![x, y])))
+            }
         }
     }
 }
@@ -1504,13 +1532,13 @@ mod tests {
         let registry = Arc::new(PipeRegistry::new());
         let limits = PipeLimits::default();
         let state = Arc::new(StreamBudgetState::new());
-        let mut lowered = compile_pipe_head(
+        let mut lowered = Lowering::new(
             Arc::clone(&compiled),
-            pipe.head(),
             Arc::clone(&registry),
             &limits,
             Arc::clone(&state),
-        )?;
+        )
+        .head(pipe.head())?;
         for stage in pipe.stages() {
             lowered = lower_stage(lowered, stage, &compiled, &registry, &limits, &state);
         }
