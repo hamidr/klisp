@@ -421,21 +421,16 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
             }
             out.push_str("] :journal ");
             out.push_str(&snap.journal.to_text());
-            out.push_str(" :pending_name ");
-            write_str(&mut out, &snap.pending_name);
-            out.push_str(" :pending_args [");
-            for (i, a) in snap.pending_args.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_rt_value(&mut out, a);
-            }
-            out.push(']');
             #[cfg(feature = "pipe")]
-            if let Some(term) = &snap.pending_pipe {
-                out.push_str(" :pending_pipe ");
-                write_pipe_terminal(&mut out, term);
+            match &snap.pending_pipe {
+                Some(term) => {
+                    out.push_str(" :pending_pipe ");
+                    write_pipe_terminal(&mut out, term);
+                }
+                None => write_pending_command(&mut out, snap),
             }
+            #[cfg(not(feature = "pipe"))]
+            write_pending_command(&mut out, snap);
             out.push_str(" :conts [");
             for (i, c) in snap.conts.iter().enumerate() {
                 if i > 0 {
@@ -448,6 +443,20 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
     }
     out.push('}');
     out
+}
+
+#[cfg(feature = "io")]
+fn write_pending_command(out: &mut String, snap: &CachedSnapshot) {
+    out.push_str(" :pending_name ");
+    write_str(out, &snap.pending_name);
+    out.push_str(" :pending_args [");
+    for (i, a) in snap.pending_args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_rt_value(out, a);
+    }
+    out.push(']');
 }
 
 #[cfg(feature = "io")]
@@ -1803,25 +1812,21 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     let j_slice = &text[jnode.span.0.ptr..jnode.span.1.ptr];
     let journal = Journal::from_text_with(j_slice, limits)
         .map_err(|e| ArtifactError::InvalidFormat(format!("invalid snapshot journal: {e}")))?;
-    let pending_name = Arc::from(decode_str_field(spairs, "pending_name")?);
-    let Some(Node {
-        kind: NodeKind::Vector(parg_nodes, _),
-        ..
-    }) = find_field(spairs, "pending_args")
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "snapshot missing :pending_args".to_string(),
-        ));
-    };
-    let mut pending_args = Vec::with_capacity(parg_nodes.len());
-    for a in parg_nodes {
-        pending_args.push(decode_rt_value(a)?);
-    }
     #[cfg(feature = "pipe")]
     let pending_pipe = match find_field(spairs, "pending_pipe") {
         Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => Some(decode_pipe_terminal(pnode)?),
         _ => None,
     };
+    #[cfg(feature = "pipe")]
+    let (pending_name, pending_args) = match &pending_pipe {
+        Some(term) => {
+            let cmd = term.to_journal_command();
+            (Arc::from(cmd.name), cmd.args)
+        }
+        None => decode_pending_command(spairs)?,
+    };
+    #[cfg(not(feature = "pipe"))]
+    let (pending_name, pending_args) = decode_pending_command(spairs)?;
     let Some(Node {
         kind: NodeKind::Vector(c_nodes, _),
         ..
@@ -1847,6 +1852,27 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
             pending_pipe,
         }),
     })
+}
+
+#[cfg(feature = "io")]
+fn decode_pending_command(
+    spairs: &[(Node<'_>, Node<'_>)],
+) -> Result<(Arc<str>, Vec<Value>), ArtifactError> {
+    let pending_name = Arc::from(decode_str_field(spairs, "pending_name")?);
+    let Some(Node {
+        kind: NodeKind::Vector(parg_nodes, _),
+        ..
+    }) = find_field(spairs, "pending_args")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "snapshot missing :pending_args".to_string(),
+        ));
+    };
+    let mut pending_args = Vec::with_capacity(parg_nodes.len());
+    for a in parg_nodes {
+        pending_args.push(decode_rt_value(a)?);
+    }
+    Ok((pending_name, pending_args))
 }
 
 #[cfg(feature = "io")]

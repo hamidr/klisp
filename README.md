@@ -326,7 +326,9 @@ Optional language capabilities are selected through Cargo features:
   prefix write it once, sharing never multiplies the text, and encoded
   sharing follows structure,
   not which inputs happen to share an `Arc` (a pipe rebuilt from a restored
-  snapshot encodes the same as the original);
+  snapshot encodes the same as the original); an `IoCache` snapshot paused
+  on a pipe terminal writes the pipe once and rebuilds the pending command
+  from it on restore;
   `PipeTerminal::to_journal_command` carries the same table as tuples;
   snapshot and artifact decoding rebuilds each node once, so inputs that
   name one node share an `Arc` and extensions of one node share its

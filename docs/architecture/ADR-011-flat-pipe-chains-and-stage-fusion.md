@@ -208,7 +208,10 @@ snapshot today.
   uses of one shared 10,000-stage pipe now lower in 2.5 ms (0.5 ms
   before), 8,191 source-headed uses in 9.1 ms (7.4 ms before). T10's
   extend nodes took the snapshot of those 1,000 extensions from
-  720,119,856 bytes to 795,942 (journal 463,935).
+  720,119,856 bytes to 795,942 (journal 463,935). Writing a pending pipe
+  terminal's pipe once (T12) took that snapshot from 795,942 bytes to
+  332,029; the pending command's arguments are rebuilt from the pipe with
+  `to_journal_command` on restore.
   Holding fused runs as persistent segment lists (T13) took a merge of
   8,191 pipes, each one `map` past the previous, from 454 ms and an
   811 MB heap peak to 24 ms and 5.8 MB to lower; source-headed, from
@@ -298,6 +301,6 @@ snapshot today.
 - [x] G7 Run the at-cap nested merge and zip resume tests and verify both resume from the journal and the `IoCache` snapshot (after: T8)
 - [x] G8 Run the shared-input test and verify the encoding is linear in the node count and the decoded input is shared (after: T8)
 - [x] T13 Hold fused runs as persistent segment lists so planning a pipe that extends the previous one costs O(1) more, and add chained extensions to the G9 probe (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T10)
-- [ ] T12 Write a pending pipe terminal's pipe once in `IoCache` snapshots and rebuild the pending command's arguments from it on restore, after confirming they are always derivable (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T10)
+- [x] T12 Write a pending pipe terminal's pipe once in `IoCache` snapshots and rebuild the pending command's arguments from it on restore, after confirming they are always derivable (`src/io.rs`, `src/artifact.rs`, `README.md`) (after: T10)
 - [ ] G11 Run the one-copy snapshot test and verify the pipe appears once and resume and replay are unchanged (after: T12)
 - [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, T8, T9, T10, T11, T12, T13, G11, G1, G2, G3, G4, G5, G7, G8, G9, G10)

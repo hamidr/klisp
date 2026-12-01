@@ -2430,6 +2430,70 @@ fn given_a_pipe_of_nested_zips_at_the_cap_projected_by_fst_when_snapshotted_mid_
 }
 
 #[cfg(feature = "pipe")]
+fn suspended_summing_shifted() -> (crate::CompiledFn, [Value; 1], IoCache, crate::PipeTerminal) {
+    let f = declare_with(
+        &Dialect::new(),
+        "summed",
+        "(fn ^(io _) [n] (! (pipe/fold (pipe/map (pipe/from_list '(1 2 3)) (fn [x] (+ x n))) 0 (fn [acc x] (+ acc x)))))",
+    )
+    .expect("declares");
+    let args = [Value::Int(10)];
+    let mut cache = IoCache::new();
+    let step = f.step_cached(
+        &args,
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    let Ok(StepResult::Pipe { terminal, .. }) = step.result else {
+        panic!("expected a pending pipe, got {:?}", step.result);
+    };
+    (f, args, cache, terminal)
+}
+
+#[cfg(feature = "pipe")]
+fn assert_pending_command_rebuilt(restored: &IoCache, terminal: &crate::PipeTerminal) {
+    let snapshot = restored.snapshot.as_ref().expect("suspended");
+    let cmd = terminal.to_journal_command();
+    assert_eq!(&*snapshot.pending_name, cmd.name.as_str());
+    assert_eq!(snapshot.pending_args, cmd.args);
+    assert_eq!(snapshot.pending_pipe.as_ref(), Some(terminal));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_on_a_pipe_terminal_when_written_then_the_pipe_table_appears_once_and_it_resumes_and_replays_as_before(
+) {
+    let (f, args, cache, terminal) = suspended_summing_shifted();
+    let snapshot = cache.to_text();
+    assert_eq!(
+        snapshot.matches("pipes").count(),
+        1,
+        "expected one pipe table in {snapshot}"
+    );
+    let restored = IoCache::from_text(&snapshot).expect("snapshot restores");
+    assert_pending_command_rebuilt(&restored, &terminal);
+    let (from_cache, from_journal) =
+        resumed_from_saved_journal_and_cache(&f, &args, &cache, &terminal, Value::Int(36));
+    assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(36))));
+    assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(36))));
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_snapshot_pending_on_a_pipe_terminal_that_still_carries_its_command_when_decoded_then_the_command_is_rebuilt_from_the_pipe(
+) {
+    let (_, _, cache, terminal) = suspended_summing_shifted();
+    let stale = cache.to_text().replacen(
+        " :pending_pipe ",
+        " :pending_name \"stale\" :pending_args [] :pending_pipe ",
+        1,
+    );
+    let restored = IoCache::from_text(&stale).expect("snapshot restores");
+    assert_pending_command_rebuilt(&restored, &terminal);
+}
+
+#[cfg(feature = "pipe")]
 fn merge_of_one_shared_input_nested(levels: usize) -> crate::PipeVal {
     (0..levels).fold(from_list_123(), |input, _| {
         let shared = Arc::new(input);
@@ -2451,16 +2515,15 @@ fn snapshot_and_journal_text(pipe: crate::PipeVal) -> (String, String) {
 fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_is_linear_in_node_count_and_at_8_levels_decodes_shared(
 ) {
     const BYTES_PER_NODE: usize = 32;
-    const SNAPSHOT_ENCODINGS: usize = 2;
     let (snapshot_base, journal_base) = snapshot_and_journal_text(from_list_123());
     for levels in [4, 8, 16, 40] {
         let (snapshot, journal) =
             snapshot_and_journal_text(merge_of_one_shared_input_nested(levels));
-        for (what, text, base, encodings) in [
-            ("snapshot", &snapshot, &snapshot_base, SNAPSHOT_ENCODINGS),
-            ("journal", &journal, &journal_base, 1),
+        for (what, text, base) in [
+            ("snapshot", &snapshot, &snapshot_base),
+            ("journal", &journal, &journal_base),
         ] {
-            let bound = base.len() + encodings * levels * BYTES_PER_NODE;
+            let bound = base.len() + levels * BYTES_PER_NODE;
             assert!(
                 text.len() <= bound,
                 "{what} text of {levels} levels is {} bytes, over the linear bound {bound}",
@@ -2863,14 +2926,13 @@ fn given_pipes_that_extend_one_long_prefix_by_one_distinct_stage_when_encoded_th
 ) {
     const EXTENSIONS: i64 = 1_000;
     const BYTES_PER_EXTENSION: usize = 48;
-    const SNAPSHOT_ENCODINGS: usize = 2;
     let prefix = (0..10_000).fold(from_list_123(), |p, _| p.append(reverse_map()));
     let merged = merge_of_take_extensions(&prefix, EXTENSIONS);
     let one = prefix.append(crate::PipeStage::Take(0));
     let extensions = usize::try_from(EXTENSIONS).expect("fits");
     let snapshot = snapshot_text_pending(merged.clone());
-    let snapshot_bound = snapshot_text_pending(one.clone()).len()
-        + SNAPSHOT_ENCODINGS * extensions * BYTES_PER_EXTENSION;
+    let snapshot_bound =
+        snapshot_text_pending(one.clone()).len() + extensions * BYTES_PER_EXTENSION;
     assert!(
         snapshot.len() <= snapshot_bound,
         "snapshot text is {} bytes, over the linear bound {snapshot_bound}",
