@@ -145,4 +145,4 @@ snapshot today.
 - [x] G3 Run the cap measurement test and verify `MAX_PIPE_DEPTH` is at most a quarter of the printed overflow count and the figure is recorded in this ADR (after: T7)
 - [x] G4 Run `cargo test --features pipe given_a_300_stage_pipe_when_snapshotted` and verify resume from the journal and the `IoCache` snapshot (after: T3)
 - [x] G5 Run the nested-decode test and verify ADR-009's nested encoding of a 10-stage pipe decodes into the flat form (after: T3)
-- [ ] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, G1, G2, G3, G4, G5)
+- [x] G6 Run `cargo test --all-features`, the bridge's tests and strict clippy over all features and targets with warnings denied, and verify they pass (after: T7, G1, G2, G3, G4, G5)
