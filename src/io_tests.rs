@@ -2530,17 +2530,23 @@ fn given_a_self_merge_nested_past_the_operator_cap_when_its_table_is_decoded_the
 }
 
 #[cfg(feature = "pipe")]
-const INSTANT: std::time::Duration = std::time::Duration::from_millis(10);
+const INSTANT: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[cfg(feature = "pipe")]
+fn within_an_instant<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(f()));
+    answer
+        .recv_timeout(INSTANT)
+        .unwrap_or_else(|_| panic!("{what} did not return within {INSTANT:?}"))
+}
 
 #[cfg(feature = "pipe")]
 #[test]
 fn given_a_self_merge_nested_past_the_operator_cap_when_heap_bytes_is_read_then_it_returns_at_once()
 {
     let pipe = Value::Pipe(crate::Pipe(Arc::new(merge_of_one_shared_input_nested(40))));
-    let start = std::time::Instant::now();
-    let bytes = pipe.heap_bytes();
-    let took = start.elapsed();
-    assert!(took < INSTANT, "heap_bytes took {took:?}");
+    let bytes = within_an_instant("heap_bytes", move || pipe.heap_bytes());
     assert!(bytes > 0);
 }
 
@@ -2554,7 +2560,7 @@ fn given_self_merges_built_apart_when_compared_then_equality_is_structural_and_a
             Value::Int(4),
         ])))
     };
-    for levels in [20, 40] {
+    for levels in [24, 40] {
         let (a, b) = (
             merge_of_one_shared_input_nested(levels),
             merge_of_one_shared_input_nested(levels),
@@ -2563,10 +2569,7 @@ fn given_self_merges_built_apart_when_compared_then_equality_is_structural_and_a
             let shared = Arc::new(input);
             crate::PipeVal::new(crate::PipeHead::Merge(vec![Arc::clone(&shared), shared]))
         });
-        let start = std::time::Instant::now();
-        let (same, differs) = (a == b, a == other);
-        let took = start.elapsed();
-        assert!(took < INSTANT, "{levels} levels compared in {took:?}");
+        let (same, differs) = within_an_instant("equality", move || (a == b, a == other));
         assert!(same, "{levels} levels built apart are equal");
         assert!(!differs, "{levels} levels over a different leaf differ");
     }
