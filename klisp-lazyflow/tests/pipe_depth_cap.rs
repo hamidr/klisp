@@ -21,6 +21,7 @@ const SEARCH_START: usize = 16;
 const SEARCH_CEILING: usize = 1 << 16;
 const SOURCE_NAME: &str = "ticks";
 const FLAT_MAP_INNER_DEPTH: usize = 1;
+const NESTING_CAP_ERROR: &str = "flat_map nesting exceeds MAX_PIPE_DEPTH";
 
 const FUNC_STAGES_SRC: &str = r#"(fn ^(io _) []
   (let [p (pipe/once 1)
@@ -256,9 +257,20 @@ fn lower_and_run_on_a_2_mib_thread(probe: Probe, depth: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Stop {
+    Overflows,
+    Refused,
+}
+
 enum Outcome {
     Runs,
-    Overflows,
+    Stops(Stop),
+}
+
+enum Search {
+    RunsAtTheCeiling,
+    StopsAt(usize, Stop),
 }
 
 fn probe_in_child(probe: &Probe, depth: usize) -> Outcome {
@@ -272,35 +284,41 @@ fn probe_in_child(probe: &Probe, depth: usize) -> Outcome {
     if output.status.success() {
         return Outcome::Runs;
     }
+    if stderr.contains(NESTING_CAP_ERROR) {
+        return Outcome::Stops(Stop::Refused);
+    }
     assert!(
         stderr.contains("has overflowed its stack"),
-        "{probe} at depth {depth} failed without a stack overflow ({}):\n{stderr}",
+        "{probe} at depth {depth} failed without a stack overflow or the nesting cap ({}):\n{stderr}",
         output.status
     );
-    Outcome::Overflows
+    Outcome::Stops(Stop::Overflows)
 }
 
-fn smallest_overflowing_depth(probe: &Probe) -> Option<usize> {
+fn smallest_stopping_depth(probe: &Probe) -> Search {
     let mut runs = 1;
-    let mut overflows = SEARCH_START;
-    loop {
-        match probe_in_child(probe, overflows) {
-            Outcome::Overflows => break,
-            Outcome::Runs if overflows >= SEARCH_CEILING => return None,
+    let mut stops = SEARCH_START;
+    let mut stop = loop {
+        match probe_in_child(probe, stops) {
+            Outcome::Stops(stop) => break stop,
+            Outcome::Runs if stops >= SEARCH_CEILING => return Search::RunsAtTheCeiling,
             Outcome::Runs => {
-                runs = overflows;
-                overflows *= 2;
+                runs = stops;
+                stops *= 2;
+            }
+        }
+    };
+    while stops - runs > 1 {
+        let mid = runs + (stops - runs) / 2;
+        match probe_in_child(probe, mid) {
+            Outcome::Runs => runs = mid,
+            Outcome::Stops(found) => {
+                stops = mid;
+                stop = found;
             }
         }
     }
-    while overflows - runs > 1 {
-        let mid = runs + (overflows - runs) / 2;
-        match probe_in_child(probe, mid) {
-            Outcome::Runs => runs = mid,
-            Outcome::Overflows => overflows = mid,
-        }
-    }
-    Some(overflows)
+    Search::StopsAt(stops, stop)
 }
 
 #[test]
@@ -315,19 +333,28 @@ fn probe_lowers_and_runs_the_pipe_named_in_the_environment() {
 #[ignore = "spawns about a thousand child processes; run for ADR-011 G3"]
 fn measure_the_operator_depth_that_overflows_a_2_mib_thread() {
     let mut worst: Option<(usize, Probe)> = None;
+    let mut refused = Vec::new();
     for probe in every_probe() {
-        match smallest_overflowing_depth(&probe) {
-            Some(depth) => {
+        match smallest_stopping_depth(&probe) {
+            Search::StopsAt(depth, Stop::Overflows) => {
                 println!("{probe}: overflows at depth {depth}");
                 if worst.as_ref().is_none_or(|(least, _)| depth < *least) {
                     worst = Some((depth, probe));
                 }
             }
-            None => println!("{probe}: runs at depth {SEARCH_CEILING}"),
+            Search::StopsAt(depth, Stop::Refused) => {
+                println!("{probe}: refused at depth {depth} by the cap");
+                refused.push(format!("{probe} at {depth}"));
+            }
+            Search::RunsAtTheCeiling => println!("{probe}: runs at depth {SEARCH_CEILING}"),
         }
     }
     let (depth, probe) = worst.expect("some probe overflows");
     println!("overflow at {depth} unfused operators (kind {probe})");
+    println!(
+        "refused by the cap before overflowing: {}",
+        refused.join(", ")
+    );
     assert!(
         MAX_PIPE_DEPTH * 4 <= depth,
         "MAX_PIPE_DEPTH {MAX_PIPE_DEPTH} exceeds a quarter of {depth}"
@@ -353,8 +380,7 @@ fn given_a_flat_map_pipe_max_pipe_depth_deep_when_its_inner_pipe_is_charged_the_
         let err = collect_on_a_2_mib_thread(&probe, MAX_PIPE_DEPTH)
             .expect_err("the inner pipe passes the cap");
         assert!(
-            err.to_string()
-                .contains("flat_map nesting exceeds MAX_PIPE_DEPTH"),
+            err.to_string().contains(NESTING_CAP_ERROR),
             "{probe}: unexpected error {err}"
         );
     }
