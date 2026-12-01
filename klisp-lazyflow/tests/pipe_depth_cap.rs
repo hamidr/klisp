@@ -12,7 +12,7 @@ use klisp::{
     ChainLimits, CompiledFn, DEFAULT_FUEL, Journal, MAX_PIPE_DEPTH, PipeHead, PipeStage,
     PipeTerminal, PipeVal, StepResult, Value, declare,
 };
-use klisp_lazyflow::{Pipe, PipeLimits, PipeRegistry, run_terminal};
+use klisp_lazyflow::{Pipe, PipeError, PipeLimits, PipeRegistry, run_terminal};
 
 const STACK_BYTES: usize = 2 * 1024 * 1024;
 const PROBE_ENV: &str = "KLISP_PIPE_DEPTH_PROBE";
@@ -20,6 +20,7 @@ const PROBE_TEST: &str = "probe_lowers_and_runs_the_pipe_named_in_the_environmen
 const SEARCH_START: usize = 16;
 const SEARCH_CEILING: usize = 1 << 16;
 const SOURCE_NAME: &str = "ticks";
+const FLAT_MAP_INNER_DEPTH: usize = 1;
 
 const FUNC_STAGES_SRC: &str = r#"(fn ^(io _) []
   (let [p (pipe/once 1)
@@ -174,6 +175,12 @@ struct Probe {
     head: &'static str,
 }
 
+impl Probe {
+    fn flat_maps(&self) -> bool {
+        self.kind.ends_with("flat_map")
+    }
+}
+
 impl std::fmt::Display for Probe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} over {}", self.kind, self.head)
@@ -219,7 +226,8 @@ fn decode(spec: &str) -> (Probe, usize) {
     (probe, depth.parse().expect("probe depth"))
 }
 
-fn lower_and_run_on_a_2_mib_thread(probe: Probe, depth: usize) {
+fn collect_on_a_2_mib_thread(probe: &Probe, depth: usize) -> Result<Value, PipeError> {
+    let probe = probe.clone();
     std::thread::Builder::new()
         .stack_size(STACK_BYTES)
         .spawn(move || {
@@ -229,20 +237,23 @@ fn lower_and_run_on_a_2_mib_thread(probe: Probe, depth: usize) {
                 .enable_all()
                 .build()
                 .expect("current-thread runtime");
-            let out = runtime.block_on(run_terminal(
+            runtime.block_on(run_terminal(
                 Arc::clone(&templates.compiled),
                 &PipeTerminal::Collect(Arc::new(pipe)),
                 registry(),
                 &PipeLimits::default(),
-            ));
-            match out {
-                Ok(Value::List(items)) => assert!(!items.is_empty(), "{probe} yields elements"),
-                other => panic!("{probe} at depth {depth} collected {other:?}"),
-            }
+            ))
         })
         .expect("spawn 2 MiB thread")
         .join()
-        .expect("probe runs to completion");
+        .expect("probe runs without a panic")
+}
+
+fn lower_and_run_on_a_2_mib_thread(probe: Probe, depth: usize) {
+    match collect_on_a_2_mib_thread(&probe, depth) {
+        Ok(Value::List(items)) => assert!(!items.is_empty(), "{probe} yields elements"),
+        other => panic!("{probe} at depth {depth} collected {other:?}"),
+    }
 }
 
 enum Outcome {
@@ -327,6 +338,24 @@ fn measure_the_operator_depth_that_overflows_a_2_mib_thread() {
 fn given_every_operator_kind_and_head_when_a_pipe_is_max_pipe_depth_deep_then_it_lowers_and_runs_on_a_2_mib_thread()
  {
     for probe in every_probe() {
-        lower_and_run_on_a_2_mib_thread(probe, MAX_PIPE_DEPTH);
+        let depth = match probe.flat_maps() {
+            true => MAX_PIPE_DEPTH - FLAT_MAP_INNER_DEPTH,
+            false => MAX_PIPE_DEPTH,
+        };
+        lower_and_run_on_a_2_mib_thread(probe, depth);
+    }
+}
+
+#[test]
+fn given_a_flat_map_pipe_max_pipe_depth_deep_when_its_inner_pipe_is_charged_the_whole_root_depth_then_the_stream_fails_on_the_nesting_cap()
+ {
+    for probe in every_probe().into_iter().filter(Probe::flat_maps) {
+        let err = collect_on_a_2_mib_thread(&probe, MAX_PIPE_DEPTH)
+            .expect_err("the inner pipe passes the cap");
+        assert!(
+            err.to_string()
+                .contains("flat_map nesting exceeds MAX_PIPE_DEPTH"),
+            "{probe}: unexpected error {err}"
+        );
     }
 }

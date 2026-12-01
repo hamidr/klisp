@@ -134,7 +134,7 @@ as the owner of this gap.
 
 ## Tasks
 
-- [ ] T1 Add a base-depth field to the bridge's `Lowering`, started at 0 by `compile_pipe` and `compile_pipe_with_state`; `flat_map` lowering compiles each inner pipe with `base + root depth` and fails the stream with a `PipeError` naming the nesting cap past `MAX_PIPE_DEPTH`; G1's test written first (it aborts before the change) and G2's test (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`)
+- [x] T1 Add a base-depth field to the bridge's `Lowering`, started at 0 by `compile_pipe` and `compile_pipe_with_state`; `flat_map` lowering compiles each inner pipe with `base + root depth` and fails the stream with a `PipeError` naming the nesting cap past `MAX_PIPE_DEPTH`; G1's test written first (it aborts before the change) and G2's test (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`)
 - [ ] T2 Measure the run-time margin by stack size (the deepest nesting the cap allows runs on at most 512 KiB) and record it (`klisp-lazyflow/tests/pipe_depth_cap.rs`, this ADR) (after: T1, T4)
 - [ ] T3 Update ADR-011's Consequences line on run-time nesting to say ADR-013 closes it, and the README pipe paragraph to say the cap also covers run-time `flat_map` nesting (`docs/architecture/ADR-011-flat-pipe-chains-and-stage-fusion.md`, `README.md`) (after: T1)
 - [ ] T4 Charge pipe terminals run inside `eval_map` closures and `for_each` actions with the calling stage's base, carried through the stream's shared state, refusing past `MAX_PIPE_DEPTH`; G5's test written first (`klisp-lazyflow/src/lib.rs`, `klisp-lazyflow/tests/`) (after: T1)

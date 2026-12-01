@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use klisp::{
     BatchStepResult, Budget, BudgetExceeded, CallError, ChainLimits, CompiledFn, DEFAULT_FUEL,
-    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, FusableStage, Journal, Limits, PipeHead, PipeStage,
-    PipeTerminal, PipeVal, StagePrefixId, StepResult, Unlimited, Value,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_STEPS, Func, FusableStage, Journal, Limits, MAX_PIPE_DEPTH,
+    PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId, StepResult, Unlimited, Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
 use lazyflow::pull::ChunkFut;
@@ -552,7 +552,31 @@ pub fn compile_pipe_with_state(
     limits: &PipeLimits,
     state: Arc<StreamBudgetState>,
 ) -> Result<Pipe<Value>, PipeError> {
-    Lowering::new(compiled, registry, limits, state).pipe(pipe_val)
+    compile_nested(compiled, pipe_val, registry, limits, state, 0)
+}
+
+fn compile_nested(
+    compiled: Arc<CompiledFn>,
+    pipe_val: &PipeVal,
+    registry: Arc<PipeRegistry>,
+    limits: &PipeLimits,
+    state: Arc<StreamBudgetState>,
+    base: usize,
+) -> Result<Pipe<Value>, PipeError> {
+    let inner_base = base.saturating_add(pipe_val.depth());
+    Lowering::new(compiled, registry, limits, state, inner_base).pipe(pipe_val)
+}
+
+fn charge_flat_map_nesting(base: usize, inner: &PipeVal) -> Result<(), PipeError> {
+    let depth = base.saturating_add(inner.depth());
+    if depth > MAX_PIPE_DEPTH {
+        return Err(PipeError::from(format!(
+            "flat_map nesting exceeds MAX_PIPE_DEPTH ({MAX_PIPE_DEPTH}): an inner pipe of depth {} \
+             would run under {base} enclosing operators",
+            inner.depth()
+        )));
+    }
+    Ok(())
 }
 
 struct Lowering<'a> {
@@ -560,6 +584,7 @@ struct Lowering<'a> {
     registry: Arc<PipeRegistry>,
     limits: &'a PipeLimits,
     state: Arc<StreamBudgetState>,
+    inner_base: usize,
     lowered_inputs: HashMap<*const PipeVal, Pipe<Value>>,
     plans: PrefixPlans<'a>,
 }
@@ -570,12 +595,14 @@ impl<'a> Lowering<'a> {
         registry: Arc<PipeRegistry>,
         limits: &'a PipeLimits,
         state: Arc<StreamBudgetState>,
+        inner_base: usize,
     ) -> Lowering<'a> {
         Lowering {
             compiled,
             registry,
             limits,
             state,
+            inner_base,
             lowered_inputs: HashMap::new(),
             plans: PrefixPlans::default(),
         }
@@ -599,6 +626,7 @@ impl<'a> Lowering<'a> {
                     &self.registry,
                     self.limits,
                     &self.state,
+                    self.inner_base,
                 ),
             };
         }
@@ -1021,6 +1049,7 @@ fn lower_stage(
     registry: &Arc<PipeRegistry>,
     limits: &PipeLimits,
     state: &Arc<StreamBudgetState>,
+    inner_base: usize,
 ) -> Pipe<Value> {
     let compiled = Arc::clone(compiled);
     let lim = limits.clone();
@@ -1048,12 +1077,14 @@ fn lower_stage(
                         "pipe/flat_map closure must return (pipe T)",
                     ));
                 };
-                compile_pipe_with_state(
+                charge_flat_map_nesting(inner_base, &inner_pipe.0)?;
+                compile_nested(
                     Arc::clone(&compiled),
                     &inner_pipe.0,
                     Arc::clone(&registry),
                     &lim,
                     Arc::clone(&st),
+                    inner_base,
                 )
             })
             .flatten()
@@ -1869,10 +1900,19 @@ mod tests {
             Arc::clone(&registry),
             &limits,
             Arc::clone(&state),
+            pipe.depth(),
         )
         .head(pipe.head())?;
         for stage in pipe.stages() {
-            lowered = lower_stage(lowered, stage, &compiled, &registry, &limits, &state);
+            lowered = lower_stage(
+                lowered,
+                stage,
+                &compiled,
+                &registry,
+                &limits,
+                &state,
+                pipe.depth(),
+            );
         }
         Ok(Value::list(lowered.collect().await?))
     }

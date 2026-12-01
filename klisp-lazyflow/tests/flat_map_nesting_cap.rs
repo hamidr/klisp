@@ -1,0 +1,169 @@
+//! ADR-013 G1 and G2: pipes that `pipe/flat_map` compiles while a stream runs
+//! are charged the depth already on the stack, so run-time nesting past
+//! `MAX_PIPE_DEPTH` ends the stream with an error instead of aborting the host.
+//!
+//! An uncapped nesting overflows the stack, which aborts the process, so the
+//! 1,000-level case runs in a child process: the test re-invokes this binary
+//! on an ignored test and reads its exit status.
+
+use std::process::Command;
+use std::sync::Arc;
+
+use klisp::{
+    CallError, ChainLimits, CompiledFn, DEFAULT_FUEL, Dialect, Journal, MAX_PIPE_DEPTH, Value,
+    declare_module,
+};
+use klisp_lazyflow::{DriveError, PipeLimits, PipeRegistry, drive_fn};
+
+const STACK_BYTES: usize = 2 * 1024 * 1024;
+const NESTING_CAP_ERROR: &str = "flat_map nesting exceeds MAX_PIPE_DEPTH";
+const CHILD_TEST: &str = "child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread";
+
+const NESTING_SRC: &str = r#"
+(def leaf
+  (fn [n] (pipe/map (pipe/once n) (fn [x] x))))
+
+(def nest
+  (fn [n]
+    (if (= n 0)
+      (leaf 0)
+      (pipe/map (pipe/flat_map (pipe/once n) (fn [x] (nest (- n 1)))) (fn [x] x)))))
+
+(def takes
+  (fn [p n]
+    (if (= n 0) p (takes (pipe/take p 1000) (- n 1)))))
+
+(def collect_nested
+  (fn ^(io _) [levels]
+    (fold + 0 (! (pipe/collect (nest levels))))))
+
+(def collect_merged
+  (fn ^(io _) [inner_levels padding]
+    (let [nested (pipe/flat_map (pipe/once 0) (fn [x] (nest inner_levels)))
+          padded (takes (pipe/once 0) padding)]
+      (fold + 0 (! (pipe/collect (pipe/merge (cons nested (cons padded '())))))))))
+"#;
+
+const LEAF_DEPTH: usize = 2;
+const LEVEL_DEPTH: usize = 3;
+
+fn function(name: &str) -> Arc<CompiledFn> {
+    let module = declare_module(&Dialect::new(), "nesting", NESTING_SRC).expect("valid module");
+    let mut functions = module.into_functions();
+    Arc::new(functions.remove(name).expect("declared function"))
+}
+
+fn drive_on_a_2_mib_thread(
+    name: &'static str,
+    args: Vec<Value>,
+) -> (Result<Value, String>, Journal) {
+    std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime");
+            let mut journal = Journal::new();
+            let out = runtime.block_on(drive_fn(
+                function(name),
+                &args,
+                &mut journal,
+                Arc::new(PipeRegistry::new()),
+                &ChainLimits::unbounded(DEFAULT_FUEL),
+                &PipeLimits::default(),
+            ));
+            let out = out.map_err(|err| match err {
+                DriveError::Call(CallError::IoError(msg)) => msg,
+                other => panic!("expected the terminal's error result, got {other}"),
+            });
+            (out, journal)
+        })
+        .expect("spawn 2 MiB thread")
+        .join()
+        .expect("drive runs without a panic")
+}
+
+fn assert_fails_on_the_nesting_cap(out: Result<Value, String>, journal: &Journal) {
+    let msg = out.expect_err("the stream fails past the cap");
+    assert!(msg.contains(NESTING_CAP_ERROR), "unexpected error: {msg}");
+    let [entry] = journal.entries() else {
+        panic!("one terminal recorded, got {:?}", journal.entries());
+    };
+    assert_eq!(entry.command, "pipe/collect");
+    let recorded = entry
+        .error
+        .as_deref()
+        .expect("the terminal recorded an error");
+    assert!(
+        recorded.contains(NESTING_CAP_ERROR),
+        "unexpected recorded error: {recorded}"
+    );
+}
+
+#[test]
+#[ignore = "child process of given_a_closure_that_nests_flat_map_1000_deep_when_collected_on_a_2_mib_thread_then_the_stream_fails_on_the_nesting_cap"]
+fn child_collects_a_closure_nesting_flat_map_1000_deep_on_a_2_mib_thread() {
+    let (out, journal) = drive_on_a_2_mib_thread("collect_nested", vec![Value::Int(1000)]);
+    assert_fails_on_the_nesting_cap(out, &journal);
+}
+
+#[test]
+fn given_a_closure_that_nests_flat_map_1000_deep_when_collected_on_a_2_mib_thread_then_the_stream_fails_on_the_nesting_cap()
+ {
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = Command::new(exe)
+        .args([CHILD_TEST, "--exact", "--ignored", "--nocapture"])
+        .output()
+        .expect("run child test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child ended with {}:\n{stderr}",
+        output.status
+    );
+}
+
+#[test]
+fn given_flat_map_nesting_that_sums_to_the_cap_when_collected_on_a_2_mib_thread_then_it_runs_to_completion()
+ {
+    let levels = (MAX_PIPE_DEPTH - LEAF_DEPTH) / LEVEL_DEPTH;
+    assert_eq!(levels * LEVEL_DEPTH + LEAF_DEPTH, MAX_PIPE_DEPTH);
+    let (out, journal) = drive_on_a_2_mib_thread("collect_nested", vec![Value::Int(levels as i64)]);
+    assert_eq!(out, Ok(Value::Int(0)));
+    assert_eq!(journal.entries()[0].error, None);
+}
+
+#[test]
+fn given_flat_map_nesting_that_sums_to_the_cap_and_one_level_more_when_collected_then_the_stream_fails_on_the_nesting_cap()
+ {
+    let levels = (MAX_PIPE_DEPTH - LEAF_DEPTH) / LEVEL_DEPTH + 1;
+    let (out, journal) = drive_on_a_2_mib_thread("collect_nested", vec![Value::Int(levels as i64)]);
+    assert_fails_on_the_nesting_cap(out, &journal);
+}
+
+fn merged_padding_at_the_cap() -> usize {
+    let merge_depth = |padding: usize| 1 + (1 + padding);
+    let padding = MAX_PIPE_DEPTH - LEAF_DEPTH - 2;
+    assert_eq!(merge_depth(padding) + LEAF_DEPTH, MAX_PIPE_DEPTH);
+    padding
+}
+
+#[test]
+fn given_a_flat_map_in_a_merge_input_whose_inner_pipe_sums_with_the_root_depth_to_the_cap_when_collected_then_it_runs_to_completion()
+ {
+    let padding = merged_padding_at_the_cap() as i64;
+    let (out, _) =
+        drive_on_a_2_mib_thread("collect_merged", vec![Value::Int(0), Value::Int(padding)]);
+    assert_eq!(out, Ok(Value::Int(0)));
+}
+
+#[test]
+fn given_a_flat_map_in_a_merge_input_when_the_root_depth_plus_its_inner_pipe_passes_the_cap_then_the_stream_fails_on_the_nesting_cap()
+ {
+    let padding = merged_padding_at_the_cap() as i64 + 1;
+    let (out, journal) =
+        drive_on_a_2_mib_thread("collect_merged", vec![Value::Int(0), Value::Int(padding)]);
+    assert_fails_on_the_nesting_cap(out, &journal);
+}
