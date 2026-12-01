@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-01
 status_date: 2026-12-01
 summary: PipeStage owns its argument list and its decoding, so journal and artifact codecs match three argument kinds
-depends_on: [ADR-009, ADR-011]
+depends_on: [ADR-006, ADR-009, ADR-011]
 supersedes: []
 superseded_by: []
 ---
@@ -27,9 +27,12 @@ Each of the 16 `PipeStage` variants is spelled out in four places:
 The compiler guards the first three, which are exhaustive matches. The
 decoder is a string match with a `_ =>` fallback, so a stage missing there
 fails only at run time, with "invalid pipe_val". Journal pipes are never
-decoded: replay compares the encoded arguments. The two writers already
-disagree on one stage: the journal writes `["enumerate" nil]` and artifacts
-write `["enumerate"]`.
+decoded into a `PipeVal`: `Journal::from_text` reads them as plain tuples
+(src/journal.rs:252), and replay compares the encoded arguments. The two
+writers differ on one stage: the journal writes `("enumerate" nil)` and
+artifacts write `["enumerate"]`. The `nil` is padding, not a quirk: a journal
+tuple needs at least two elements (src/edn_codec.rs:67), and `empty` is
+padded the same way.
 
 ADR-011 already breaks journals that hold a pipe, and that break is not
 released yet: v0.1.0 predates every ADR-011 commit. Nothing outside the code
@@ -39,21 +42,29 @@ maintainer chose to build it.
 ## Decision
 
 1. **Encoding reads one argument list.** `PipeStage::args(&self)` returns
-   an iterator of `StageArg<'_>`, either `Func(&Func)`, `Value(&Value)` or
-   `Int(i64)`, in encoding order. Both writers write `tag()` and then loop
-   over `args()`, matching three argument kinds instead of 16 stages.
-   `tag()` is unchanged.
-2. **Decoding pulls typed arguments.** `PipeStage::decode(tag, &mut impl
-   StageArgReader) -> Result<Option<PipeStage>, E>` holds the only
-   tag-to-stage match. It returns `None` for an unknown tag. The reader
-   exposes `next_func`, `next_value` and `next_int`, and fails on a missing,
-   mistyped or extra argument. The artifact decoder implements the reader
-   over its argument nodes.
-3. **One enumerate form.** The journal writes `["enumerate"]` without the
-   `nil`, the same as artifacts. This rides ADR-011's unreleased journal
-   break.
+   the stage's `StageArg<'_>` values, each `Func(&Func)`, `Value(&Value)` or
+   `Int(i64)`, in encoding order. No stage takes more than two, so the
+   list is a fixed-size inline value and building it allocates nothing,
+   where the journal writer allocates a `Vec` per stage today. Both writers
+   write `tag()` and then loop over `args()`, matching three argument
+   kinds instead of 16 stages. `tag()` is unchanged.
+2. **Decoding pulls typed arguments.** `PipeStage::decode<R:
+   StageArgReader>(tag, &mut R) -> Result<Option<PipeStage>, R::Error>`
+   holds the only tag-to-stage match. It returns `Ok(None)` for an unknown
+   tag without pulling. The reader exposes `next_func`, `next_value`,
+   `next_int` and `finish`, with an associated `Error` type. Each `next_*`
+   fails on a missing or mistyped argument, and `decode` calls `finish`
+   after building the stage, which fails when arguments are left. The check
+   lives in `decode`, so no reader can skip it. The artifact decoder
+   implements the reader over its argument nodes, with `ArtifactError`.
+   Dispatch is static, so the reader costs no virtual calls.
+3. **Journal padding by arity.** The journal writer appends one `nil` when
+   a stage's `args()` is empty, so journal bytes stay identical and the
+   writer names no stage.
 4. **Crate-private.** `StageArg` and `StageArgReader` are `pub(crate)`. The
-   klisp-lazyflow bridge lowers stages but never encodes them.
+   klisp-lazyflow bridge reaches the journal writer only through
+   `PipeTerminal::to_journal_command` (klisp-lazyflow/src/lib.rs:386) and
+   never matches stage arguments itself.
 5. **A guard test first.** One test builds every `PipeStage` variant,
    encodes it with the artifact writer, decodes it back to an equal stage,
    and checks that the journal form carries the same tag and argument count.
@@ -68,8 +79,22 @@ body of `decode_pipe_stage`, with no fallback kept.
   tag matches and an owned argument enum instead of one match.
 - **Merging `tag()` into `args()`**: saves one match, but every caller then
   destructures a pair.
-- **A journal-only special case for the enumerate `nil`**: keeps a quirk that
-  costs nothing to remove before release.
+- **Dropping the enumerate `nil`**: `Journal::from_text` rejects a
+  one-element tuple, so a journal holding `enumerate` could not be loaded.
+- **Journal stages as lists**: changes every stage's journal form, which
+  hosts see through the public `to_journal_command`.
+- **Relaxing the two-element tuple rule**: changes the klisp data rule that
+  lowering, journals and artifacts share, for one stage.
+- **Fixing the reader's error to `ArtifactError`**: makes value.rs depend
+  on the artifact module for a type only one implementer uses.
+- **The caller checks for leftover arguments**: every reader would have to
+  remember the check, so `decode` calls `finish` instead.
+- **An `args()` that returns a `Vec` or a boxed iterator**: allocates per
+  stage on a path that encodes 10,000-stage pipes.
+- **Covering `PipeHead` too**: `Merge` and `Zip` carry nested pipes, so a
+  generic reader would recurse and spread ADR-011's decode depth check
+  (`decode_top_pipe_val`) across the reader. Heads keep their own writers
+  and decoder, which own that recursion.
 - **Public `StageArg`**: no host needs it, and making it public would freeze
   the shape.
 - **The round-trip test only**: guards the decoder but keeps the four-way
@@ -80,11 +105,9 @@ body of `decode_pipe_stage`, with no fallback kept.
 ## Consequences
 
 - Adding a stage means editing value.rs (the variant, `tag`, `args` and
-  `decode`) and the bridge. The codecs change only for a new argument kind.
-- A journal that holds an `enumerate` stage and was recorded before this
-  change no longer replays. ADR-011's journal break already covers every
-  journal that holds a pipe, so no released journal is affected.
-- Artifact and snapshot bytes are unchanged.
+  `decode`), its builtin in src/builtins.rs, and the bridge. The codecs
+  change only for a new argument kind.
+- Journal, artifact and snapshot bytes are unchanged.
 - The decoder's error messages now come from the reader, so a malformed
   stage may report its first bad argument instead of "invalid pipe_val".
 
@@ -94,20 +117,12 @@ body of `decode_pipe_stage`, with no fallback kept.
   given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage`
   passes. It covers all 16 variants and checks that the journal form's tag
   and argument count match.
-- **G2 No stage matches in the codecs.** `rg -n 'PipeStage::' src/io.rs
-  src/artifact.rs` returns no line outside test modules.
-- **G3 Artifact bytes unchanged.** The G1 test also compares each variant's
-  artifact text with a literal captured from the current writer before the
-  refactor. Every literal still matches after it.
+- **G2 No stage matches in the codecs.** `rg -n 'PipeStage::[A-Z]' src/io.rs
+  src/artifact.rs` returns no line. Tests live in separate `*_tests.rs`
+  modules, and the remaining `PipeStage::decode` call does not match.
+- **G3 Bytes unchanged.** The G1 test also compares each variant's
+  artifact text and journal text with literals captured from the current
+  writers before the refactor. Every literal still matches after it.
 - **G4 Suite.** `cargo test --all-features`,
   `cargo test --manifest-path klisp-lazyflow/Cargo.toml` and strict clippy
   over all features and targets (warnings denied) pass.
-
-## Open questions
-
-- `PipeHead` has the same four-way spread over its eight variants, across
-  both writers and the decoder. Should it follow this pattern here, or wait
-  for its own case?
-- `StageArgReader`'s error type: should the reader be generic over `E`, or
-  fixed to `ArtifactError`, given that the artifact decoder is its only
-  implementer?
