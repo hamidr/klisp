@@ -129,6 +129,11 @@ assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
 # fn main() {}
 ```
 
+`Journal::to_text` and `IoCache::to_text` produce plain, highly repetitive
+text. Hosts that store them should compress them (for example with gzip or
+zstd) at the storage layer; klisp keeps the text format uncompressed so it
+stays inspectable and diffable.
+
 ## Pattern macros (`macros` feature)
 
 With the `macros` Cargo feature enabled, klisp supports hygienic pattern macros

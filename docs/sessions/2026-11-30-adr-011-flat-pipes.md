@@ -127,7 +127,8 @@ Plan: ADR-011 (Flat pipe chains and stage fusion)
 - [x] S58 done p2 status required ADR-011 Report the gate results and ask the user whether to set ADR-011 implemented (after: S13)
   result: user chose implemented after G6 PASS (24/24)
 - [ ] S59 pending p2 adr-request optional user Snapshot-wide shared-value table: write every shared Arc value (closure captures, lists, maps, pipes) once per snapshot, generalizing the pipe node table, with bounded decode; run /brainstorm (after: S58)
-- [ ] S60 pending p3 work optional user README: recommend host-side compression (gzip or zstd) for stored snapshots and journals, which are highly repetitive text (after: S56)
+- [x] S60 done p3 work optional user README: recommend host-side compression (gzip or zstd) for stored snapshots and journals, which are highly repetitive text (after: S56)
+  result: done in main without a worker (docs only): README paragraph after the snapshot example
 - [ ] S61 deferred p3 work optional user Journal references: let repeated pipe terminal entries refer to an earlier entry's pipe table instead of repeating it; skipped for now because replay compares arguments and it pays only for many terminals over big pipes
 - [ ] S62 pending p2 work optional user Run /plan-work ADR-013 (run-time pipe nesting limits) to append its tasks to this session (after: S58)
 - [ ] S63 pending p2 work optional user Run /plan-work ADR-012 (shared pipe stage arguments) to append its tasks to this session (after: S58)
