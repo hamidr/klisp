@@ -263,6 +263,11 @@ struct CollectState {
 }
 
 /// Declares and type-checks a multi-function module source against `dialect`.
+///
+/// When the `macros` feature is enabled, top-level macros (such as `defn` from
+/// `STANDARD_PRELUDE`, supporting plain `[params]`, scalar return hints `^ret`,
+/// and `^(io _)`) are expanded to `(def ...)` forms before module headers are
+/// parsed.
 #[cfg(feature = "modules")]
 pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Module, Diagnostic> {
     let mut state = CollectState {

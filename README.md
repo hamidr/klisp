@@ -140,7 +140,19 @@ at the storage layer.
 ## Hygienic pattern macros (`macros` feature)
 
 Define domain-specific syntax with `defsyntax` (`?x` pattern variables and `...`
-repetition) or opt into `STANDARD_PRELUDE` (`pred`, `action`, `io/do`).
+repetition) or opt into `STANDARD_PRELUDE`:
+
+- **Function and IO sugar**: `pred`, `action`, `io/do`.
+- **Threading**: `->`, `->>`, `as->` (accepting both `(f args ...)` and
+  bare-symbol `f` steps).
+- **Option threading and binding**: `some->`, `some->>` (short-circuiting on
+  `nil` without double-wrapping `option`), `if_let`
+  (`(if_let [x opt] then else)`), and `when_let` (`(when_let [x opt] body)`
+  returning `(option R)`).
+- **Module sugar**: `defn` for top-level definitions in `declare_module`,
+  supporting plain `(defn name [params] body)`, scalar return hints
+  `(defn name ^ret [params] body)`, and `(defn name ^(io _) [params] body)`.
+
 Expansion depth and node count are bounded by `ExpansionLimits`, and
 `CompiledFn::expanded()` exports macro-free source that compiles with an empty
 `Dialect`:
@@ -167,6 +179,20 @@ assert_eq!(
     adult.signature(),
 );
 
+let bonus = declare_with(
+    &dialect,
+    "bonus",
+    r#"(fn [k]
+         (let [scores (-> {"a" 10} (assoc "b" 20) (update "b" (fn [v] (+ v 5))))
+               double_opt (fn [n] (some (* n 2)))]
+           (if_let [v (some-> (get scores k) double_opt)]
+             v
+             0)))"#,
+)
+.expect("valid prelude macro call");
+let bonus_out = bonus.call(&[Value::text("b")], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(bonus_out.result.unwrap(), Value::Int(50));
+
 let sum3 = declare_with(&dialect, "sum3", "(fn [a b c] (add a b c))")
     .expect("valid macro call");
 let out = sum3.call(
@@ -184,7 +210,10 @@ assert_eq!(out.result.unwrap(), Value::Int(6));
 Compile multi-function sources with mutual recursion via `declare_module` and
 share definitions across files through a custom loader (`Dialect::with_loader`)
 or a root-confined file loader (`Dialect::with_fs_loader`). Functions with
-boundary signatures are exported on `Module`; internal helpers stay private:
+boundary signatures are exported on `Module`; internal helpers stay private.
+When `macros` is enabled, top-level macros such as `STANDARD_PRELUDE`'s `defn`
+(plain, scalar return hint `^ret`, and `^(io _)`) expand before module
+definitions are lowered:
 
 ```rust
 # #[cfg(all(feature = "modules", feature = "include"))]
@@ -212,6 +241,80 @@ assert_eq!(out.result.unwrap(), Value::Int(12));
 # }
 # #[cfg(not(all(feature = "modules", feature = "include")))]
 # fn main() {}
+```
+
+With `macros` and `io` enabled alongside `modules`, `defn` writes all three
+top-level function forms directly:
+
+```rust
+# #[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
+# fn main() {
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new().with_standard_prelude();
+let module = declare_module(
+    &dialect,
+    "defs",
+    r#"(defn inc [x] (+ x 1))
+       (defn add_one ^int [x] (inc x))
+       (defn echo ^(io _) [x] (io/done (add_one x)))"#,
+)
+.expect("valid defn module");
+
+let out = module
+    .get("add_one")
+    .unwrap()
+    .call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(5));
+assert_eq!(
+    module.get("echo").unwrap().signature().to_string(),
+    "(int) -> (io int)",
+);
+# }
+# #[cfg(not(all(feature = "modules", feature = "macros", feature = "io")))]
+# fn main() {}
+```
+
+## Maps and sets
+
+Immutable maps (`{k v}`, backed by `BTreeMap`) and sets (`#{k ...}`, backed by
+`BTreeSet`) are built into the zero-feature core with deterministic key order
+and bounded memory accounting:
+
+- **Maps**: `get`, `get_or`, `assoc`, `dissoc`, `update`, `update_or`, `merge`,
+  `keys`, `vals`, `entries`, `from_entries`, `has_key`, `map_len`.
+  - Direct calls to `assoc` (`1 + 2n` args, `n >= 1`, left-to-right), `dissoc`
+    (`1 + n` args, `n >= 1`), and `merge` (`>= 2` maps, right-biased
+    left-to-right) are variadic while retaining fixed arity as first-class
+    function values.
+  - `keys`, `vals`, and `entries` return lists in deterministic key order;
+    `from_entries` keeps the last value on duplicate keys; `map_len` is O(1).
+  - `update` (no-op if the key is absent) and `update_or` (always runs the
+    callback on `(get_or m k default)`) support `!` / `io/await` callbacks
+    inside `^(io _)` functions, including `IoCache` snapshot and resume.
+- **Sets**: `contains`, `set/conj`, `set/disj`, `set/union`,
+  `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`,
+  `set/len`.
+  - `set/to_list` returns elements in deterministic key order; `set/len` is
+    O(1).
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let summary = declare(
+    "summary",
+    r#"(fn [k]
+         (let [m (merge (assoc {"a" 1} "b" 2 "c" 3) {"b" 20})
+               m2 (update_or (dissoc m "c") k 0 (fn [v] (+ v 1)))
+               s (set/union (set/from_list (keys m2)) #{"z"})]
+           (+ (* (map_len m2) 100)
+              (+ (* (set/len s) 10)
+                 (get_or m2 k 0)))))"#,
+)
+.expect("valid map/set function");
+
+let out = summary.call(&[Value::text("b")], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(230 + 21));
 ```
 
 ## Language at a glance

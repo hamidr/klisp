@@ -76,7 +76,12 @@ pub use value::{
 };
 pub use value::{Key, ListVal, Value};
 
-/// Opt-in standard prelude defining `pred`, `action`, and `io/do`.
+/// Opt-in standard prelude defining function, IO, threading, option, and module macros:
+///
+/// - Function and IO sugar: `pred`, `action`, `io/do`
+/// - Threading: `->`, `->>`, `as->`
+/// - Option threading and binding: `some->`, `some->>`, `if_let`, `when_let`
+/// - Module sugar: `defn` (plain `[params]`, scalar return hint `^ret`, and `^(io _)`)
 ///
 /// This prelude is never loaded by default. Register it on a [`Dialect`] with
 /// [`Dialect::with_standard_prelude`] or [`Dialect::prelude`].
@@ -179,10 +184,12 @@ impl Dialect {
         self
     }
 
-    /// Registers the opt-in [`STANDARD_PRELUDE`] (`pred`, `action`, `io/do`).
+    /// Registers the opt-in [`STANDARD_PRELUDE`] (`pred`, `action`, `io/do`,
+    /// `->`, `->>`, `as->`, `some->`, `some->>`, `if_let`, `when_let`, `defn`).
     ///
     /// The standard prelude is never loaded by default; hosts call this method
-    /// when they want the standard function-kind and IO macros in scope.
+    /// when they want the standard function-kind, IO, threading, option, and
+    /// `defn` macros in scope.
     #[cfg(feature = "macros")]
     pub fn with_standard_prelude(self) -> Self {
         self.prelude(STANDARD_PRELUDE)
