@@ -34,14 +34,14 @@ without giving up static safety, determinism, or resource control.
 
 ```toml
 [dependencies]
-klisp = "0.2"
+klisp = "0.3"
 ```
 
 Or enable optional language features:
 
 ```toml
 [dependencies]
-klisp = { version = "0.2", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
+klisp = { version = "0.3", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
 ```
 
 ## Quick start
