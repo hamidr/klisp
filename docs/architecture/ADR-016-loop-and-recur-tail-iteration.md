@@ -135,7 +135,7 @@ artifact format version bumps.
 
 ## Tasks
 
-- [ ] T1 Implement `loop` and `recur` across `src/ast.rs`, `src/lower.rs`, `src/typer.rs`, and `src/bytecode.rs` (irrefutable patterns, `loop`/`fn` targets, tail-position/arity/type/exit-path checking, `StoreLocal`/`TryMatch` + `Jump`, `collect_lambda_captures`) with lowering, typing, execution, closure-capture, fuel, and artifact round-trip tests
+- [x] T1 Implement `loop` and `recur` across `src/ast.rs`, `src/lower.rs`, `src/typer.rs`, and `src/bytecode.rs` (irrefutable patterns, `loop`/`fn` targets, tail-position/arity/type/exit-path checking, `StoreLocal`/`TryMatch` + `Jump`, `collect_lambda_captures`) with lowering, typing, execution, closure-capture, fuel, and artifact round-trip tests
 - [ ] T2 Add `hygiene_loop` in `src/macros.rs` (`macros` feature) so `defsyntax` macros emitting `loop` rename template bindings hygienically, with macro hygiene and `CompiledFn::expanded()` tests in `src/macro_tests.rs` (after: T1)
 - [ ] T3 Add `!`/`io/await` and `IoCache` snapshot/resume mid-loop tests for `loop` and `fn`-targeted `recur` in `src/io_tests.rs` (verifying `Op::WrapIoDone` is not double-applied on `^(io _)` `fn`-recur) (after: T1)
 - [ ] T4 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for `loop` and `recur` (after: T1, T2)

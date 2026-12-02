@@ -62,6 +62,7 @@ pub(crate) fn check_lambda(
         #[cfg(feature = "modules")]
         defs: std::collections::BTreeMap::new(),
         constraints: Vec::new(),
+        recur_targets: Vec::new(),
     };
     c.self_ty = c.infer.fresh();
     let ty = c.lambda(lambda)?;
@@ -97,6 +98,7 @@ pub(crate) fn check_module_defs(
         in_io_scope: false,
         defs: std::collections::BTreeMap::new(),
         constraints: Vec::new(),
+        recur_targets: Vec::new(),
     };
     for group in sccs {
         let mut group_tys = Vec::with_capacity(group.len());
@@ -236,7 +238,7 @@ fn collect_free_refs(
             }
             collect_free_refs(default, bound, targets, out);
         }
-        Kind::Let(binds, body) => {
+        Kind::Let(binds, body) | Kind::Loop(binds, body) => {
             let mut added = Vec::new();
             for (pat, val) in binds {
                 collect_free_refs(val, bound, targets, out);
@@ -270,7 +272,11 @@ fn collect_free_refs(
                 }
             }
         }
-        Kind::Call(items) | Kind::List(items) | Kind::Set(items) | Kind::Tuple(items) => {
+        Kind::Call(items)
+        | Kind::List(items)
+        | Kind::Set(items)
+        | Kind::Tuple(items)
+        | Kind::Recur(items) => {
             for item in items {
                 collect_free_refs(item, bound, targets, out);
             }
@@ -315,6 +321,12 @@ fn collect_pat_bound(pat: &Pat, out: &mut Vec<Arc<str>>) {
     }
 }
 
+struct RecurTarget {
+    param_types: Vec<Type>,
+    is_fn: bool,
+    used: bool,
+}
+
 struct Checker<'a> {
     infer: Infer,
     vars: Vec<(Arc<str>, Type)>,
@@ -329,6 +341,7 @@ struct Checker<'a> {
     #[cfg(feature = "modules")]
     defs: std::collections::BTreeMap<Arc<str>, Type>,
     constraints: Vec<Constraint>,
+    recur_targets: Vec<RecurTarget>,
 }
 
 #[allow(unused_variables)]
@@ -431,27 +444,34 @@ impl Checker<'_> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<Type, TypeError> {
+        let (ty, _) = self.expr_in(e, false)?;
+        Ok(ty)
+    }
+
+    fn expr_in(&mut self, e: &Expr, in_tail: bool) -> Result<(Type, bool), TypeError> {
         match &e.kind {
-            Kind::Int(_) => Ok(Type::Int),
-            Kind::Float(_) => Ok(Type::Float),
-            Kind::Bool(_) => Ok(Type::Bool),
-            Kind::Text(_) => Ok(Type::Text),
-            Kind::Char(_) => Ok(Type::Char),
-            Kind::Nil => Ok(Type::Option(Box::new(self.infer.fresh()))),
-            Kind::Var(name) => self.var(name, e.pos),
-            Kind::If(c, t, f) => self.if_expr(c, t, f),
-            Kind::Cond(clauses, default) => self.cond_expr(clauses, default),
-            Kind::Let(binds, body) => self.let_expr(binds, body),
-            Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos),
-            Kind::Call(items) => self.call(items, e.pos),
+            Kind::Int(_) => Ok((Type::Int, true)),
+            Kind::Float(_) => Ok((Type::Float, true)),
+            Kind::Bool(_) => Ok((Type::Bool, true)),
+            Kind::Text(_) => Ok((Type::Text, true)),
+            Kind::Char(_) => Ok((Type::Char, true)),
+            Kind::Nil => Ok((Type::Option(Box::new(self.infer.fresh())), true)),
+            Kind::Var(name) => Ok((self.var(name, e.pos)?, true)),
+            Kind::If(c, t, f) => self.if_expr(c, t, f, in_tail),
+            Kind::Cond(clauses, default) => self.cond_expr(clauses, default, in_tail),
+            Kind::Let(binds, body) => self.let_expr(binds, body, in_tail),
+            Kind::Loop(binds, body) => self.loop_expr(binds, body, e.pos),
+            Kind::Recur(args) => self.recur_expr(args, in_tail, e.pos),
+            Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos, in_tail),
+            Kind::Call(items) => Ok((self.call(items, e.pos)?, true)),
             Kind::List(items) => {
                 let elem = self.elements(items)?;
-                Ok(Type::List(Box::new(elem)))
+                Ok((Type::List(Box::new(elem)), true))
             }
             Kind::Set(items) => {
                 let elem = self.elements(items)?;
                 self.require(&elem, e.pos, Want::Key("set members"));
-                Ok(Type::Set(Box::new(elem)))
+                Ok((Type::Set(Box::new(elem)), true))
             }
             Kind::Map(pairs) => {
                 let (k, v) = (self.infer.fresh(), self.infer.fresh());
@@ -462,16 +482,16 @@ impl Checker<'_> {
                     self.expect(&v, &vt, value.pos)?;
                 }
                 self.require(&k, e.pos, Want::Key("map keys"));
-                Ok(Type::Map(Box::new(k), Box::new(v)))
+                Ok((Type::Map(Box::new(k), Box::new(v)), true))
             }
             Kind::Tuple(items) => {
                 let mut tys = Vec::with_capacity(items.len());
                 for item in items {
                     tys.push(self.expr(item)?);
                 }
-                Ok(Type::Tuple(tys))
+                Ok((Type::Tuple(tys), true))
             }
-            Kind::Lambda(def) => self.lambda(def),
+            Kind::Lambda(def) => Ok((self.lambda(def)?, true)),
         }
     }
 
@@ -994,40 +1014,130 @@ impl Checker<'_> {
         }
     }
 
-    fn if_expr(&mut self, c: &E, t: &E, f: &E) -> Result<Type, TypeError> {
+    fn if_expr(&mut self, c: &E, t: &E, f: &E, in_tail: bool) -> Result<(Type, bool), TypeError> {
         let ct = self.expr(c)?;
         self.expect(&Type::Bool, &ct, c.pos)?;
-        let tt = self.expr(t)?;
-        let ft = self.expr(f)?;
-        self.join(&tt, &ft, f.pos)
+        let (tt, t_exit) = self.expr_in(t, in_tail)?;
+        let (ft, f_exit) = self.expr_in(f, in_tail)?;
+        let ty = self.join(&tt, &ft, f.pos)?;
+        Ok((ty, t_exit || f_exit))
     }
 
-    fn cond_expr(&mut self, clauses: &[(E, E)], default: &E) -> Result<Type, TypeError> {
+    fn cond_expr(
+        &mut self,
+        clauses: &[(E, E)],
+        default: &E,
+        in_tail: bool,
+    ) -> Result<(Type, bool), TypeError> {
         let mut results = Vec::with_capacity(clauses.len());
+        let mut any_exit = false;
         for (test, result) in clauses {
             let ct = self.expr(test)?;
             self.expect(&Type::Bool, &ct, test.pos)?;
-            results.push(self.expr(result)?);
+            let (rt, r_exit) = self.expr_in(result, in_tail)?;
+            any_exit |= r_exit;
+            results.push(rt);
         }
-        let mut joined = self.expr(default)?;
+        let (mut joined, d_exit) = self.expr_in(default, in_tail)?;
+        any_exit |= d_exit;
         let mut rest_pos = default.pos;
         for ((test, _), ty) in clauses.iter().zip(&results).rev() {
             joined = self.join(ty, &joined, rest_pos)?;
             rest_pos = test.pos;
         }
-        Ok(joined)
+        Ok((joined, any_exit))
     }
 
-    fn let_expr(&mut self, binds: &[(Pat, E)], body: &E) -> Result<Type, TypeError> {
+    fn let_expr(
+        &mut self,
+        binds: &[(Pat, E)],
+        body: &E,
+        in_tail: bool,
+    ) -> Result<(Type, bool), TypeError> {
         let mark = self.vars.len();
         for (pat, value) in binds {
             let vt = self.expr(value)?;
             let pt = self.pat(pat)?;
             self.expect(&pt, &vt, value.pos)?;
         }
-        let ty = self.expr(body)?;
+        let res = self.expr_in(body, in_tail);
         self.vars.truncate(mark);
-        Ok(ty)
+        res
+    }
+
+    fn loop_expr(
+        &mut self,
+        binds: &[(Pat, E)],
+        body: &E,
+        pos: Pos,
+    ) -> Result<(Type, bool), TypeError> {
+        let mark = self.vars.len();
+        let mut bind_types = Vec::with_capacity(binds.len());
+        for (pat, value) in binds {
+            let vt = self.expr(value)?;
+            let pt = self.pat(pat)?;
+            self.expect(&pt, &vt, value.pos)?;
+            bind_types.push(pt);
+        }
+        self.recur_targets.push(RecurTarget {
+            param_types: bind_types,
+            is_fn: false,
+            used: false,
+        });
+        let body_res = self.expr_in(body, true);
+        self.recur_targets.pop();
+        self.vars.truncate(mark);
+        let (ty, can_exit) = body_res?;
+        if !can_exit {
+            return Err(TypeError {
+                msg: "loop has no exit path: every branch ends in `recur`".to_string(),
+                pos,
+            });
+        }
+        Ok((ty, true))
+    }
+
+    fn recur_expr(
+        &mut self,
+        args: &[E],
+        in_tail: bool,
+        pos: Pos,
+    ) -> Result<(Type, bool), TypeError> {
+        if !in_tail {
+            return Err(TypeError {
+                msg: "`recur` is only valid in tail position".to_string(),
+                pos,
+            });
+        }
+        let Some(target) = self.recur_targets.last_mut() else {
+            return Err(TypeError {
+                msg: "`recur` has no enclosing `loop` or `fn`".to_string(),
+                pos,
+            });
+        };
+        target.used = true;
+        let expected_types = target.param_types.clone();
+        let is_fn = target.is_fn;
+        if args.len() != expected_types.len() {
+            let what = if is_fn {
+                "fn parameters"
+            } else {
+                "loop bindings"
+            };
+            return Err(TypeError {
+                msg: format!(
+                    "`recur` expects {} arguments to match {what}, found {}",
+                    expected_types.len(),
+                    args.len()
+                ),
+                pos,
+            });
+        }
+        for (arg, expected) in args.iter().zip(&expected_types) {
+            let at = self.expr(arg)?;
+            self.expect(expected, &at, arg.pos)?;
+        }
+        Ok((self.infer.fresh(), false))
     }
 
     fn match_expr(
@@ -1035,19 +1145,23 @@ impl Checker<'_> {
         scrutinee: &E,
         arms: &[(Pat, E)],
         pos: Pos,
-    ) -> Result<Type, TypeError> {
+        in_tail: bool,
+    ) -> Result<(Type, bool), TypeError> {
         let st = self.expr(scrutinee)?;
         let mut result: Option<Type> = None;
+        let mut any_exit = false;
         for (pat, body) in arms {
             let mark = self.vars.len();
             let pt = self.pat(pat)?;
             self.expect(&st, &pt, pat.pos)?;
-            let bt = self.expr(body)?;
+            let body_res = self.expr_in(body, in_tail);
+            self.vars.truncate(mark);
+            let (bt, b_exit) = body_res?;
+            any_exit |= b_exit;
             result = Some(match result {
                 None => bt,
                 Some(prev) => self.join(&prev, &bt, body.pos)?,
             });
-            self.vars.truncate(mark);
         }
         if !exhaustive(arms) {
             return Err(TypeError {
@@ -1055,7 +1169,7 @@ impl Checker<'_> {
                 pos,
             });
         }
-        Ok(result.unwrap_or_else(|| self.infer.fresh()))
+        Ok((result.unwrap_or_else(|| self.infer.fresh()), any_exit))
     }
 
     fn pat(&mut self, p: &Pat) -> Result<Type, TypeError> {
@@ -1266,20 +1380,32 @@ impl Checker<'_> {
             self.vars.push((p.name.clone(), t.clone()));
             params.push(t);
         }
+        self.recur_targets.push(RecurTarget {
+            param_types: params.clone(),
+            is_fn: true,
+            used: false,
+        });
         #[cfg(feature = "io")]
         let prev_io = self.in_io_scope;
         #[cfg(feature = "io")]
         if def.ret_hint == Some(Hint::Io) {
             self.in_io_scope = true;
         }
-        let body_res = self.expr(&def.body);
+        let body_res = self.expr_in(&def.body, true);
         #[cfg(feature = "io")]
         {
             self.in_io_scope = prev_io;
         }
-        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-        let mut ret = body_res?;
+        let target = self.recur_targets.pop().expect("fn recur target");
         self.vars.truncate(mark);
+        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
+        let (mut ret, can_exit) = body_res?;
+        if target.used && !can_exit {
+            return Err(TypeError {
+                msg: "fn has no exit path: every branch ends in `recur`".to_string(),
+                pos: def.pos,
+            });
+        }
         for (p, t) in def.params.iter().zip(&params) {
             if let Some(h) = p.hint {
                 let (ht, name) = hint_type(&mut self.infer, h);

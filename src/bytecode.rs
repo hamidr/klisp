@@ -114,6 +114,18 @@ pub(crate) fn compile_functions(
     chunks
 }
 
+#[derive(Clone)]
+enum RecurBind {
+    Slot(u16),
+    Rule(PatRule),
+}
+
+#[derive(Clone)]
+struct RecurTarget {
+    target_ip: u32,
+    binds: Vec<RecurBind>,
+}
+
 struct Compiler<'a> {
     globals: &'a BTreeMap<Arc<str>, u32>,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
@@ -126,6 +138,7 @@ struct Compiler<'a> {
     max_slot: u16,
     code: Vec<Op>,
     positions: Vec<Pos>,
+    recur_targets: Vec<RecurTarget>,
 }
 
 fn compile_lambda(
@@ -146,21 +159,29 @@ fn compile_lambda(
         max_slot: 0,
         code: Vec::new(),
         positions: Vec::new(),
+        recur_targets: Vec::new(),
     };
     for cap in captures {
         let slot = c.alloc_slot();
         c.locals.push((Arc::clone(cap), slot));
     }
+    let mut param_binds = Vec::with_capacity(lambda.params.len());
     for p in &lambda.params {
         let slot = c.alloc_slot();
         c.locals.push((Arc::clone(&p.name), slot));
+        param_binds.push(RecurBind::Slot(slot));
     }
+    c.recur_targets.push(RecurTarget {
+        target_ip: 0,
+        binds: param_binds,
+    });
     let params_count = u16::try_from(lambda.params.len()).unwrap_or(u16::MAX);
     #[cfg(feature = "io")]
     let wrap_io = lambda.ret_hint == Some(Hint::Io);
     #[cfg(not(feature = "io"))]
     let wrap_io = false;
     c.emit_expr(&lambda.body, !wrap_io);
+    c.recur_targets.pop();
     #[cfg(feature = "io")]
     if wrap_io {
         c.emit(Op::WrapIoDone, lambda.body.pos);
@@ -314,37 +335,47 @@ impl Compiler<'_> {
                 let mark_slot = self.next_slot;
                 for (pat, val) in binds {
                     self.emit_expr(val, false);
-                    match &pat.kind {
-                        PatKind::Wild => {
-                            let s = self.alloc_slot();
-                            self.emit(Op::StoreLocal(s), pat.pos);
-                        }
-                        PatKind::Var(name) => {
-                            let s = self.alloc_slot();
-                            self.emit(Op::StoreLocal(s), pat.pos);
-                            self.locals.push((Arc::clone(name), s));
-                        }
-                        _ => {
-                            let rule = self.compile_pat_rule(pat);
-                            let fail = self.emit(
-                                Op::TryMatch {
-                                    rule,
-                                    fail_target: 0,
-                                },
-                                pat.pos,
-                            );
-                            let ok_jump = self.emit(Op::Jump(0), pat.pos);
-                            let fail_pc = self.current_pc();
-                            self.patch_jump(fail, fail_pc);
-                            self.emit(Op::NoMatch, pat.pos);
-                            let ok_pc = self.current_pc();
-                            self.patch_jump(ok_jump, ok_pc);
-                        }
-                    }
+                    self.emit_irrefutable_bind(pat);
                 }
                 self.emit_expr(body, is_tail);
                 self.locals.truncate(mark_locals);
                 self.next_slot = mark_slot;
+            }
+            Kind::Loop(binds, body) => {
+                let mark_locals = self.locals.len();
+                let mark_slot = self.next_slot;
+                let mut target_binds = Vec::with_capacity(binds.len());
+                for (pat, val) in binds {
+                    self.emit_expr(val, false);
+                    target_binds.push(self.emit_irrefutable_bind(pat));
+                }
+                let target_ip = self.current_pc();
+                self.recur_targets.push(RecurTarget {
+                    target_ip,
+                    binds: target_binds,
+                });
+                self.emit_expr(body, is_tail);
+                self.recur_targets.pop();
+                self.locals.truncate(mark_locals);
+                self.next_slot = mark_slot;
+            }
+            Kind::Recur(args) => {
+                for arg in args {
+                    self.emit_expr(arg, false);
+                }
+                if let Some(target) = self.recur_targets.last().cloned() {
+                    for bind in target.binds.iter().rev() {
+                        match bind {
+                            RecurBind::Slot(slot) => {
+                                self.emit(Op::StoreLocal(*slot), pos);
+                            }
+                            RecurBind::Rule(rule) => {
+                                self.emit_pat_rebind(rule, pos);
+                            }
+                        }
+                    }
+                    self.emit(Op::Jump(target.target_ip), pos);
+                }
             }
             Kind::Match(scrutinee, arms) => {
                 self.emit_expr(scrutinee, false);
@@ -419,6 +450,43 @@ impl Compiler<'_> {
         }
     }
 
+    fn emit_irrefutable_bind(&mut self, pat: &Pat) -> RecurBind {
+        match &pat.kind {
+            PatKind::Wild => {
+                let s = self.alloc_slot();
+                self.emit(Op::StoreLocal(s), pat.pos);
+                RecurBind::Slot(s)
+            }
+            PatKind::Var(name) => {
+                let s = self.alloc_slot();
+                self.emit(Op::StoreLocal(s), pat.pos);
+                self.locals.push((Arc::clone(name), s));
+                RecurBind::Slot(s)
+            }
+            _ => {
+                let rule = self.compile_pat_rule(pat);
+                self.emit_pat_rebind(&rule, pat.pos);
+                RecurBind::Rule(rule)
+            }
+        }
+    }
+
+    fn emit_pat_rebind(&mut self, rule: &PatRule, pos: Pos) {
+        let fail = self.emit(
+            Op::TryMatch {
+                rule: rule.clone(),
+                fail_target: 0,
+            },
+            pos,
+        );
+        let ok_jump = self.emit(Op::Jump(0), pos);
+        let fail_pc = self.current_pc();
+        self.patch_jump(fail, fail_pc);
+        self.emit(Op::NoMatch, pos);
+        let ok_pc = self.current_pc();
+        self.patch_jump(ok_jump, ok_pc);
+    }
+
     fn compile_pat_rule(&mut self, pat: &Pat) -> PatRule {
         match &pat.kind {
             PatKind::Wild => PatRule::Wild,
@@ -476,7 +544,7 @@ fn collect_lambda_captures(
             }
             collect_lambda_captures(default, bound, outer_locals, out);
         }
-        Kind::Let(binds, body) => {
+        Kind::Let(binds, body) | Kind::Loop(binds, body) => {
             let mut added = Vec::new();
             for (pat, val) in binds {
                 collect_lambda_captures(val, bound, outer_locals, out);
@@ -510,7 +578,11 @@ fn collect_lambda_captures(
                 }
             }
         }
-        Kind::Call(items) | Kind::List(items) | Kind::Set(items) | Kind::Tuple(items) => {
+        Kind::Call(items)
+        | Kind::List(items)
+        | Kind::Set(items)
+        | Kind::Tuple(items)
+        | Kind::Recur(items) => {
             for item in items {
                 collect_lambda_captures(item, bound, outer_locals, out);
             }

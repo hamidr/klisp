@@ -466,3 +466,209 @@ fn artifact_version_fallback() {
         assert_eq!(restored.to_text(), text);
     }
 }
+
+#[test]
+fn given_loop_with_scalar_bindings_when_called_then_it_iterates_in_constant_stack() {
+    let c = compiled(
+        "sum_to",
+        "(fn [n]
+           (loop [i n acc 0]
+             (if (= i 0)
+               acc
+               (recur (- i 1) (+ acc i)))))",
+    );
+    assert_eq!(call(&c, vec![Value::Int(0)]), Value::Int(0));
+    assert_eq!(call(&c, vec![Value::Int(10)]), Value::Int(55));
+    assert_eq!(call(&c, vec![Value::Int(10_000)]), Value::Int(50_005_000));
+}
+
+#[test]
+fn given_loop_with_tuple_and_wildcard_bindings_when_called_then_it_destructures_each_iteration() {
+    let c = compiled(
+        "fib_and_drop",
+        "(fn [n]
+           (loop [[a b] [0 1] _ 0 i n]
+             (if (= i 0)
+               a
+               (recur [b (+ a b)] (+ i 10) (- i 1)))))",
+    );
+    assert_eq!(call(&c, vec![Value::Int(0)]), Value::Int(0));
+    assert_eq!(call(&c, vec![Value::Int(1)]), Value::Int(1));
+    assert_eq!(call(&c, vec![Value::Int(10)]), Value::Int(55));
+}
+
+#[test]
+fn given_zero_binding_loop_with_exit_path_when_called_then_it_returns_the_exit_value() {
+    let c = compiled(
+        "zero_bind",
+        "(fn [x]
+           (loop []
+             (if (= x 0)
+               42
+               (recur))))",
+    );
+    assert_eq!(call(&c, vec![Value::Int(0)]), Value::Int(42));
+}
+
+#[test]
+fn given_nested_loops_when_called_then_inner_recur_targets_inner_loop_and_outer_shadows_cleanly() {
+    let c = compiled(
+        "grid_sum",
+        "(fn [rows cols]
+           (loop [r 0 total 0]
+             (if (= r rows)
+               total
+               (let [row_sum (loop [r 0 acc 0]
+                               (if (= r cols)
+                                 acc
+                                 (recur (+ r 1) (+ acc r))))]
+                 (recur (+ r 1) (+ total row_sum))))))",
+    );
+    assert_eq!(call(&c, vec![Value::Int(4), Value::Int(5)]), Value::Int(40));
+}
+
+#[test]
+fn given_fn_targeted_recur_top_level_and_anonymous_closure_when_called_then_captures_stay_intact() {
+    let top = compiled(
+        "countdown",
+        "(fn [n acc]
+           (if (= n 0)
+             acc
+             (recur (- n 1) (+ acc n))))",
+    );
+    assert_eq!(
+        call(&top, vec![Value::Int(10), Value::Int(0)]),
+        Value::Int(55)
+    );
+
+    let closure = compiled(
+        "scale_sum",
+        "(fn [factor n]
+           (let [offset 1
+                 step (fn [i acc]
+                        (if (= i 0)
+                          acc
+                          (recur (- i 1) (+ acc (* factor (+ i offset))))))]
+             (step n 0)))",
+    );
+    assert_eq!(
+        call(&closure, vec![Value::Int(3), Value::Int(4)]),
+        Value::Int(42)
+    );
+}
+
+#[test]
+fn given_loop_creating_closures_when_iterated_then_each_closure_captures_its_iteration_value() {
+    let c = compiled(
+        "capture_loop",
+        "(fn [n]
+           (let [fns (loop [i 0 acc '()]
+                       (if (= i n)
+                         acc
+                         (recur (+ i 1) (cons (fn [x] (+ x i)) acc))))]
+             (fold (fn [f sum] (+ sum (f 10))) 0 fns)))",
+    );
+    assert_eq!(call(&c, vec![Value::Int(4)]), Value::Int(46));
+
+    let recur_capture = compiled(
+        "recur_capture",
+        "(fn [step limit]
+           (let [run (fn [start]
+                       (loop [i start acc 0]
+                         (if (>= i limit)
+                           acc
+                           (recur (+ i step) (+ acc i)))))]
+             (run 0)))",
+    );
+    assert_eq!(
+        call(&recur_capture, vec![Value::Int(2), Value::Int(10)]),
+        Value::Int(20)
+    );
+}
+
+#[test]
+fn given_loop_in_non_tail_position_when_called_then_it_computes_and_returns_to_enclosing_expr() {
+    let c = compiled(
+        "add_loop",
+        "(fn [n]
+           (+ 100
+              (loop [i 1 acc 0]
+                (if (> i n)
+                  acc
+                  (recur (+ i 1) (+ acc i))))))",
+    );
+    assert_eq!(call(&c, vec![Value::Int(5)]), Value::Int(115));
+}
+
+#[test]
+fn given_malformed_loop_forms_when_lowered_then_refused_with_clear_diagnostics() {
+    let err = refused("f", "(fn [] (loop [x 1]))");
+    assert!(
+        err.contains("loop takes a binding vector and exactly one body form"),
+        "{err}"
+    );
+
+    let err = refused("f", "(fn [] (loop 1 2))");
+    assert!(err.contains("loop needs a binding vector"), "{err}");
+
+    let err = refused("f", "(fn [] (loop [x 1 y] x))");
+    assert!(err.contains("loop bindings come in"), "{err}");
+
+    let err = refused("f", "(fn [] (loop [0 0] 1))");
+    assert!(err.contains("irrefutable"), "{err}");
+
+    let err = refused("f", "(fn [xs] (loop [(cons h t) xs] h))");
+    assert!(err.contains("irrefutable"), "{err}");
+
+    let err = refused("f", "(fn [opt] (loop [(some x) opt] x))");
+    assert!(err.contains("irrefutable"), "{err}");
+}
+
+#[test]
+fn given_loop_and_fn_recur_when_serialized_to_artifact_then_round_trip_verifies_and_matches() {
+    use crate::{declare, CompiledFn, Limits, Value, DEFAULT_FUEL};
+
+    let sources = [
+        (
+            "sum_loop",
+            "(fn [n]
+               (loop [[i acc] [n 0]]
+                 (if (= i 0)
+                   acc
+                   (recur [(- i 1) (+ acc i)]))))",
+            vec![Value::Int(20)],
+            Value::Int(210),
+        ),
+        (
+            "fn_recur",
+            "(fn [n]
+               (let [go (fn [k acc]
+                          (if (= k 0)
+                            acc
+                            (recur (- k 1) (+ acc k))))]
+                 (go n 0)))",
+            vec![Value::Int(20)],
+            Value::Int(210),
+        ),
+        (
+            "recur_then_branch",
+            "(fn [n]
+               (loop [i n acc 0]
+                 (if (> i 0)
+                   (recur (- i 1) (+ acc i))
+                   acc)))",
+            vec![Value::Int(20)],
+            Value::Int(210),
+        ),
+    ];
+
+    let lim = Limits::unbounded(DEFAULT_FUEL);
+    for (name, src, args, expected) in sources {
+        let orig = declare(name, src).expect("declare");
+        let text = orig.to_artifact_text();
+        let restored = CompiledFn::from_artifact_text(&text).expect("from_artifact_text");
+        assert_eq!(restored.signature(), orig.signature());
+        assert_eq!(restored.call(&args, &lim).result.unwrap(), expected);
+        assert_eq!(orig.call(&args, &lim).result.unwrap(), expected);
+    }
+}

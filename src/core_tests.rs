@@ -192,3 +192,34 @@ fn given_text_chars_and_str_when_composed_then_text_round_trips() {
     let out = eval(&p, vec![Value::text("abc")]);
     assert!(matches!(out, Ok(Value::Text(t)) if &*t == "cba"));
 }
+
+#[test]
+fn given_a_long_loop_recur_when_run_with_small_fuel_then_it_stops_on_fuel() {
+    let c = crate::compile_core(
+        "spin_loop",
+        "(fn [n]
+           (loop [i n]
+             (if (= i 0)
+               0
+               (recur (- i 1)))))",
+    )
+    .expect("compile_core");
+    let (result, used) = run(&c.program, vec![Value::Int(100_000)], 500);
+    assert!(matches!(result, Err(Stop::Fuel)));
+    assert_eq!(used, 500);
+}
+
+#[test]
+fn given_a_loop_recur_when_run_100000_times_then_it_does_not_grow_the_stack() {
+    let c = crate::compile_core(
+        "big_loop",
+        "(fn [n]
+           (loop [i n acc 0]
+             (if (= i 0)
+               acc
+               (recur (- i 1) (+ acc i)))))",
+    )
+    .expect("compile_core");
+    let (result, _) = run(&c.program, vec![Value::Int(100_000)], 10_000_000);
+    assert_eq!(as_int(result), 5_000_050_000);
+}

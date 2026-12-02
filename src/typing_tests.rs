@@ -1111,3 +1111,108 @@ fn given_invalid_arity_or_types_for_set_builtins_when_inferred_then_refused() {
     let err = refused("f", r##"(fn [] (set/len #{1} #{2}))"##);
     assert!(err.contains("expected 1 arguments, found 2"), "{err}");
 }
+
+#[test]
+fn given_loop_and_recur_in_valid_tail_positions_when_inferred_then_signatures_match() {
+    assert_eq!(
+        sig(
+            "sum_if",
+            "(fn [n] (loop [i n acc 0] (if (= i 0) acc (recur (- i 1) (+ acc i)))))"
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "sum_cond",
+            "(fn [n] (loop [i n acc 0] (cond (<= i 0) acc :else (recur (- i 1) (+ acc i)))))"
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "walk_match",
+            "(fn [s] (loop [xs (chars s) n 0] (match xs '() n (cons _ t) (recur t (+ n 1)))))"
+        ),
+        "(text) -> int"
+    );
+    assert_eq!(
+        sig(
+            "tuple_loop",
+            "(fn [n] (loop [[a b] [n 0]] (let [next (- a 1)] (if (= a 0) b (recur [next (+ b a)])))))"
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "fn_recur_opt",
+            "(fn [n] (if (= n 0) nil (if (= n 1) 42 (recur (- n 1)))))"
+        ),
+        "(int) -> int?"
+    );
+}
+
+#[test]
+fn given_recur_outside_tail_position_when_inferred_then_refused() {
+    let cases = [
+        "(fn [n] (loop [i n] (+ 1 (recur (- i 1)))))",
+        "(fn [n] (loop [i n] (let [x (recur (- i 1))] x)))",
+        "(fn [n] (loop [i n] (if (recur (- i 1)) 0 1)))",
+        "(fn [n] (loop [i n] (cond (recur (- i 1)) 0 :else 1)))",
+        "(fn [n] (loop [i n] (match (recur (- i 1)) _ 0)))",
+        "(fn [n] (loop [i n] (if (= i 0) 0 (recur (recur (- i 1))))))",
+        "(fn [n] (loop [i n] (loop [j (recur (- i 1))] j)))",
+    ];
+    for src in cases {
+        let err = refused("f", src);
+        assert!(err.contains("tail position"), "{src} -> {err}");
+    }
+}
+
+#[test]
+fn given_recur_with_wrong_arity_or_type_mismatch_when_inferred_then_refused() {
+    let err = refused(
+        "f",
+        "(fn [n] (loop [i n acc 0] (if (= i 0) acc (recur (- i 1)))))",
+    );
+    assert!(err.contains("expects 2 arguments"), "{err}");
+
+    let err = refused("f", "(fn [n] (if (= n 0) 0 (recur (- n 1) 0)))");
+    assert!(err.contains("expects 1 arguments"), "{err}");
+
+    let err = refused(
+        "f",
+        r#"(fn [n] (loop [i n] (if (= i 0) i (recur "nope"))))"#,
+    );
+    assert!(err.contains("expected int, found text"), "{err}");
+
+    let err = refused(
+        "f",
+        r#"(fn [n] (loop [[a b] [n 0]] (if (= a 0) b (recur ["bad" b]))))"#,
+    );
+    assert!(
+        err.contains("expected (tuple int int), found (tuple text int)"),
+        "{err}"
+    );
+
+    let err = refused(
+        "f",
+        "(fn [n] (loop [i n] ((fn [] (if (= i 0) 0 (recur (- i 1)))))))",
+    );
+    assert!(err.contains("expects 0 arguments"), "{err}");
+}
+
+#[test]
+fn given_exitless_loop_or_fn_when_inferred_then_refused() {
+    let cases = [
+        "(fn [n] (loop [i n] (recur (+ i 1))))",
+        "(fn [n] (loop [i n] (if (= i 0) (recur 1) (recur 2))))",
+        "(fn [n] (loop [i n] (cond (= i 0) (recur 1) :else (recur 2))))",
+        "(fn [n] (loop [i n] (match i 0 (recur 1) _ (recur 2))))",
+        "(fn [n] (recur (+ n 1)))",
+        "(fn [n] (if (= n 0) (recur 1) (recur 2)))",
+    ];
+    for src in cases {
+        let err = refused("f", src);
+        assert!(err.contains("no exit path"), "{src} -> {err}");
+    }
+}

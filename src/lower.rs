@@ -283,6 +283,8 @@ fn list_form(children: &[Syntax], pos: Pos) -> Res<E> {
         match head.as_ref() {
             "fn" => return Ok(node_expr(Kind::Lambda(lambda(pos, rest)?), pos)),
             "let" => return let_form(rest, pos),
+            "loop" => return loop_form(rest, pos),
+            "recur" => return recur_form(rest, pos),
             "if" => return if_form(rest, pos),
             "cond" => return cond_form(rest, pos),
             "match" => return match_form(rest, pos),
@@ -439,6 +441,55 @@ fn let_form(rest: &[Item], pos: Pos) -> Res<E> {
         binds.push((name, expr(&pair[1])?));
     }
     Ok(node_expr(Kind::Let(binds, expr(body)?), pos))
+}
+
+fn loop_form(rest: &[Item], pos: Pos) -> Res<E> {
+    let [bindings, body] = rest else {
+        return Err(Diagnostic::new(
+            "loop takes a binding vector and exactly one body form",
+            pos,
+        ));
+    };
+    forbid_hint(bindings)?;
+    if bindings.quoted {
+        return Err(Diagnostic::new(
+            "the loop binding vector cannot be quoted",
+            bindings.node.pos,
+        ));
+    }
+    let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
+        return Err(Diagnostic::new(
+            "loop needs a binding vector like [i 0]",
+            bindings.node.pos,
+        ));
+    };
+    let pairs = items(nodes)?;
+    if !pairs.len().is_multiple_of(2) {
+        return Err(Diagnostic::new(
+            "loop bindings come in pattern and value pairs",
+            bindings.node.pos,
+        ));
+    }
+    let mut binds = Vec::with_capacity(pairs.len() / 2);
+    for pair in pairs.chunks(2) {
+        let pat = pattern(&pair[0])?;
+        if !pat.is_irrefutable() {
+            return Err(Diagnostic::new(
+                "loop binding must be an irrefutable pattern (_, a name, or a tuple)",
+                pat.pos,
+            ));
+        }
+        binds.push((pat, expr(&pair[1])?));
+    }
+    Ok(node_expr(Kind::Loop(binds, expr(body)?), pos))
+}
+
+fn recur_form(rest: &[Item], pos: Pos) -> Res<E> {
+    let mut args = Vec::with_capacity(rest.len());
+    for item in rest {
+        args.push(expr(item)?);
+    }
+    Ok(node_expr(Kind::Recur(args), pos))
 }
 
 fn if_form(rest: &[Item], pos: Pos) -> Res<E> {

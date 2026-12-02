@@ -49,6 +49,8 @@ pub enum Kind {
     /// `cond`, `and` or `or` never nests deeper than its source.
     Cond(Vec<(E, E)>, E),
     Let(Vec<(Pat, E)>, E),
+    Loop(Vec<(Pat, E)>, E),
+    Recur(Vec<E>),
     Match(E, Vec<(Pat, E)>),
     Call(Vec<E>),
     List(Vec<E>),
