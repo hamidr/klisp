@@ -1011,9 +1011,9 @@ impl Machine<'_, '_> {
         let Some(Value::Map(mut m)) = iter.next() else {
             unreachable!();
         };
-        if Arc::strong_count(&m) == 1 {
+        let unique = Arc::strong_count(&m) == 1;
+        if unique {
             self.spend(pairs as u64)?;
-            self.alloc_values(pairs.saturating_mul(2))?;
         } else {
             let max_len = m.len().saturating_add(pairs);
             self.spend(max_len as u64)?;
@@ -1024,6 +1024,9 @@ impl Machine<'_, '_> {
             let Some(key) = k.key() else {
                 return body_error("map key is not a scalar", pos);
             };
+            if unique && !out.contains_key(&key) {
+                self.alloc_values(2)?;
+            }
             out.insert(key, v);
         }
         Ok(Value::Map(m))

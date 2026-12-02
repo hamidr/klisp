@@ -1066,3 +1066,27 @@ fn given_unique_list_in_loop_and_fold_when_cons_runs_then_cost_is_linear_and_sha
                 (match (car b) nil 0 (some x) x)))))"#;
     assert_eq!(ok(shared_src, vec![]), Value::Int(219));
 }
+
+#[test]
+fn given_unique_map_in_loop_when_assoc_overwrites_existing_key_then_zero_allocation_is_charged() {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 500i64;
+    let src = r#"(fn [n]
+        (get_or
+          (loop [m {0 0} i 0]
+            (if (>= i n)
+              m
+              (recur (assoc m 0 (+ i 1)) (+ i 1))))
+          0 0))"#;
+    let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+    let constant_cap = std::mem::size_of::<Value>() * 16;
+    let budget = TestCapBudget::new(constant_cap);
+    let limits = Limits::unbounded(20_000).with_budget(&budget);
+    let (res, _) = run_with(&c.program, vec![Value::Int(n)], &limits);
+    match res {
+        Ok(v) => assert_eq!(v, Value::Int(n)),
+        Err(err) => panic!("overwrite loop should run within constant memory budget, got {err:?}"),
+    }
+}
