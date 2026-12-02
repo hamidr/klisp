@@ -636,6 +636,33 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             out.push_str(&pos.col.to_string());
             out.push_str("]]");
         }
+        CallFrame::UpdateMap {
+            map,
+            key,
+            pending,
+            pos,
+        } => {
+            out.push_str("[\"update_map\" ");
+            write_rt_value(out, &Value::Map(Arc::clone(map)));
+            out.push(' ');
+            write_key(out, key);
+            out.push(' ');
+            match pending {
+                None => out.push_str("[\"none\"]"),
+                Some((func, arg)) => {
+                    out.push_str("[\"some\" ");
+                    write_rt_value(out, func);
+                    out.push(' ');
+                    write_rt_value(out, arg);
+                    out.push(']');
+                }
+            }
+            out.push_str(" [");
+            out.push_str(&pos.line.to_string());
+            out.push(' ');
+            out.push_str(&pos.col.to_string());
+            out.push_str("]]");
+        }
     }
 }
 
@@ -2102,6 +2129,46 @@ impl SnapshotDecoder {
                     func,
                     items,
                     index,
+                    pos,
+                })
+            }
+            ("update_map", [_, map_node, key_node, pending_node, pos_node]) => {
+                let Value::Map(map) = self.decode_rt_value(map_node)? else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "update_map map must be a map".to_string(),
+                    ));
+                };
+                let key = self.decode_rt_value(key_node)?.key().ok_or_else(|| {
+                    ArtifactError::InvalidFormat("invalid update_map key".to_string())
+                })?;
+                let NodeKind::Vector(pitems, _) = &pending_node.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "update_map pending must be vector".to_string(),
+                    ));
+                };
+                let pending = match pitems.as_slice() {
+                    [Node {
+                        kind: NodeKind::Str("none"),
+                        ..
+                    }] => None,
+                    [Node {
+                        kind: NodeKind::Str("some"),
+                        ..
+                    }, func_node, arg_node] => Some((
+                        self.decode_rt_value(func_node)?,
+                        self.decode_rt_value(arg_node)?,
+                    )),
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "invalid update_map pending".to_string(),
+                        ));
+                    }
+                };
+                let pos = decode_pos(pos_node)?;
+                Ok(CallFrame::UpdateMap {
+                    map,
+                    key,
+                    pending,
                     pos,
                 })
             }

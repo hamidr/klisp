@@ -635,6 +635,18 @@ impl Checker<'_> {
                 let m = Type::Map(Box::new(k.clone()), Box::new(v));
                 func(vec![m.clone(), k], m)
             }
+            Builtin::Update => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
+                func(vec![m.clone(), k, func(vec![v.clone()], v)], m)
+            }
+            Builtin::UpdateOr => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
+                func(vec![m.clone(), k, v.clone(), func(vec![v.clone()], v)], m)
+            }
             Builtin::Merge => {
                 let (k, v) = (self.infer.fresh(), self.infer.fresh());
                 self.require(&k, pos, Want::Key("map keys"));

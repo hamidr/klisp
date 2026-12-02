@@ -390,3 +390,132 @@ fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stop
         );
     }
 }
+
+#[test]
+fn given_update_when_key_present_then_updates_immutably_and_when_absent_then_skips_callback() {
+    let present = r#"(fn []
+        (let [m {"a" 10 "b" 20}
+              m2 (update m "a" (fn [v] (+ v 5)))]
+          (+ (* (get_or m "a" 0) 100)
+             (+ (get_or m2 "a" 0) (get_or m2 "b" 0)))))"#;
+    assert_eq!(ok(present, vec![]), Value::Int(1035));
+
+    let absent_skips_cb = r#"(fn []
+        (let [m {"a" 10}
+              m2 (update m "missing" (fn [v] (/ v 0)))]
+          (+ (map_len m2) (get_or m2 "a" 0))))"#;
+    assert_eq!(ok(absent_skips_cb, vec![]), Value::Int(11));
+
+    let tail_and_builtin_cb = r#"(fn [k] (get (update {"a" true "b" false} k not) "a"))"#;
+    assert_eq!(
+        ok(tail_and_builtin_cb, vec![Value::text("a")]),
+        Value::some(Value::Bool(false))
+    );
+    assert_eq!(
+        ok(tail_and_builtin_cb, vec![Value::text("z")]),
+        Value::some(Value::Bool(true))
+    );
+
+    let first_class = r#"(fn []
+        (let [u update
+              m (u {"a" 3} "a" (fn [v] (* v 4)))]
+          (get_or m "a" 0)))"#;
+    assert_eq!(ok(first_class, vec![]), Value::Int(12));
+}
+
+#[test]
+fn given_update_or_when_called_then_applies_callback_to_existing_or_default_value() {
+    let present = r#"(fn []
+        (let [m {"a" 10}
+              m2 (update_or m "a" 100 (fn [v] (+ v 1)))]
+          (+ (* (get_or m "a" 0) 100) (get_or m2 "a" 0))))"#;
+    assert_eq!(ok(present, vec![]), Value::Int(1011));
+
+    let absent = r#"(fn []
+        (let [m {"a" 10}
+              m2 (update_or m "b" 5 (fn [v] (* v 3)))]
+          (+ (* (map_len m2) 100) (get_or m2 "b" 0))))"#;
+    assert_eq!(ok(absent, vec![]), Value::Int(215));
+
+    let empty = r#"(fn [] (get_or (update_or {} "k" 7 (fn [v] (+ v 2))) "k" 0))"#;
+    assert_eq!(ok(empty, vec![]), Value::Int(9));
+
+    let nested_and_first_class = r#"(fn []
+        (let [u update_or
+              m (fold (fn [k acc] (u acc k 0 (fn [n] (+ n 1))))
+                      {}
+                      '("a" "b" "a" "c" "a"))]
+          (+ (* (get_or m "a" 0) 100)
+             (+ (* (get_or m "b" 0) 10)
+                (get_or m "c" 0)))))"#;
+    assert_eq!(ok(nested_and_first_class, vec![]), Value::Int(311));
+}
+
+#[test]
+fn given_tight_budget_when_update_and_update_or_allocate_then_budget_exceeded_stops_evaluation() {
+    use crate::eval::run_with;
+    use crate::{Budget, BudgetExceeded, Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CapBudget {
+        used: AtomicUsize,
+        cap: usize,
+    }
+
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if next > self.cap {
+                Err(BudgetExceeded)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    let cap = std::mem::size_of::<Value>() * 4;
+
+    let absent_noop = compile("f", r#"(fn [] (map_len (update {"a" 1} "z" (fn [v] v))))"#).unwrap();
+    let noop_budget = CapBudget {
+        used: AtomicUsize::new(0),
+        cap,
+    };
+    let noop_limits = Limits::unbounded(1_000_000).with_budget(&noop_budget);
+    assert!(matches!(
+        run_with(&absent_noop.program, vec![], &noop_limits).0,
+        Ok(Value::Int(1))
+    ));
+
+    let cases = [
+        (
+            "update",
+            r#"(fn [] (map_len (update {"a" 1 "b" 2} "a" (fn [v] (+ v 1)))))"#,
+        ),
+        (
+            "update_or_present",
+            r#"(fn [] (map_len (update_or {"a" 1 "b" 2} "a" 0 (fn [v] (+ v 1)))))"#,
+        ),
+        (
+            "update_or_absent",
+            r#"(fn [] (map_len (update_or {"a" 1 "b" 2} "c" 0 (fn [v] (+ v 1)))))"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = CapBudget {
+            used: AtomicUsize::new(0),
+            cap,
+        };
+        let limits = Limits::unbounded(1_000_000).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![], &limits);
+        assert!(
+            matches!(res, Err(Stop::Memory)),
+            "expected Stop::Memory for {name}, got {res:?}"
+        );
+    }
+}

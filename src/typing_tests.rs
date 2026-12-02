@@ -928,3 +928,85 @@ fn given_invalid_arity_or_types_for_map_builtins_when_inferred_then_refused() {
         "() -> int"
     );
 }
+
+#[test]
+fn given_update_and_update_or_when_inferred_then_signatures_match_adr_015() {
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [k] (get (update {"a" 1} k (fn [v] (+ v 1))) "a"))"#
+        ),
+        "(text) -> int?"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [k d] (get (update_or {"a" 1} k d (fn [v] (+ v 1))) k))"#
+        ),
+        "(text, int) -> int?"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [] (let [u update] (get (u {"a" true} "a" not) "a")))"#
+        ),
+        "() -> bool?"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [] (let [u update_or] (get (u {} "a" false not) "a")))"#
+        ),
+        "() -> bool?"
+    );
+    #[cfg(feature = "io")]
+    {
+        assert_eq!(
+            io_sig(
+                "f",
+                r#"(fn ^(io _) [k] (get (update {"a" 1} k (fn [v] (+ v (! (get_balance v))))) "a"))"#
+            ),
+            "(text) -> (io int?)"
+        );
+        assert_eq!(
+            io_sig(
+                "f",
+                r#"(fn ^(io _) [k] (get (update_or {"a" 1} k 0 (fn [v] (+ v (! (get_balance v))))) k))"#
+            ),
+            "(text) -> (io int?)"
+        );
+    }
+}
+
+#[test]
+fn given_invalid_update_or_update_or_calls_when_inferred_then_refused() {
+    let err = refused("f", r#"(fn [] (map_len (update {"a" 1} "a")))"#);
+    assert!(err.contains("expected 3 arguments, found 2"), "{err}");
+
+    let err = refused("f", r#"(fn [] (map_len (update_or {"a" 1} "a" 0)))"#);
+    assert!(err.contains("expected 4 arguments, found 3"), "{err}");
+
+    let err = refused(
+        "f",
+        r#"(fn [] (map_len (update {"a" 1} "a" (fn [v] "str"))))"#,
+    );
+    assert!(
+        err.contains("expected (fn (int) int), found (fn (int) text)"),
+        "{err}"
+    );
+
+    let err = refused(
+        "f",
+        r#"(fn [] (map_len (update_or {"a" 1} "a" "zero" (fn [v] (+ v 1)))))"#,
+    );
+    assert!(err.contains("expected int, found text"), "{err}");
+
+    let err = refused(
+        "f",
+        r#"(fn [] (map_len (update_or {} 1.5 0 (fn [v] (+ v 1)))))"#,
+    );
+    assert!(
+        err.contains("map keys must be int, text, bool or char, found float"),
+        "{err}"
+    );
+}

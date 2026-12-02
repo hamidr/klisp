@@ -1462,6 +1462,76 @@ fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_
     assert_eq!(c_done.result.unwrap(), StepResult::Done(Value::Int(302)));
 }
 
+#[test]
+fn given_update_and_update_or_with_io_await_callbacks_when_suspended_then_iocache_round_trips_and_resumes(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "get_bal",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let f = declare_with(
+        &dialect,
+        "update_snap",
+        r#"(fn ^(io _) [seed]
+             (let [burn (fold (fn [x acc] (+ acc x))
+                              0
+                              '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))
+                   m0 {"a" (+ seed burn) "b" 10}
+                   m1 (update m0 "missing" (fn [v] (+ v (! (get_bal 999)))))
+                   m2 (update m1 "a" (fn [v] (+ v (! (get_bal 10)))))
+                   m3 (update_or m2 "c" 5 (fn [v] (+ v (! (get_bal 20)))))
+                   m4 (update_or m3 "b" 99 (fn [v] (+ v (io/await (get_bal 30)))))]
+               (+ (get_or m4 "a" 0)
+                  (+ (get_or m4 "b" 0)
+                     (get_or m4 "c" 0)))))"#,
+    )
+    .unwrap();
+
+    let args = [Value::Int(5)];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    for (idx, (uid, bal)) in [(10, 100), (20, 200), (30, 300)].into_iter().enumerate() {
+        let step_out = f.step_cached(&args, &journal, &mut cache, &limits);
+        assert_eq!(
+            step_out.result.unwrap(),
+            StepResult::Command {
+                index: idx,
+                command: Command {
+                    name: "get_bal".to_string(),
+                    args: vec![Value::Int(uid)],
+                },
+            }
+        );
+        let saved_cache = cache.to_text();
+        assert!(
+            saved_cache.contains("\"update_map\""),
+            "expected update_map frame in IoCache snapshot: {saved_cache}"
+        );
+        cache = IoCache::from_text(&saved_cache).expect("valid mid-update IoCache snapshot");
+        journal.push("get_bal", vec![Value::Int(uid)], Value::Int(bal));
+    }
+
+    let expected = Value::Int((5 + 210 + 100) + (10 + 300) + (5 + 200));
+    let resumed_done = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        resumed_done.result.unwrap(),
+        StepResult::Done(expected.clone())
+    );
+
+    let cold_replay = f.step(&args, &journal, &limits);
+    assert_eq!(cold_replay.result.unwrap(), StepResult::Done(expected));
+    assert!(
+        resumed_done.fuel_used * 3 < cold_replay.fuel_used,
+        "expected O(1) cached resume fuel ({}) to be < 1/3 of cold replay fuel ({})",
+        resumed_done.fuel_used,
+        cold_replay.fuel_used
+    );
+}
+
 #[cfg(feature = "pipe")]
 #[test]
 fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_and_cache_snapshots(

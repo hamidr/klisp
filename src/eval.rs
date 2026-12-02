@@ -2,7 +2,7 @@ use crate::ast::{Lambda, Pos};
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
 use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule};
-use crate::value::{Callable, Func, Value};
+use crate::value::{Callable, Func, Key, Value};
 #[cfg(feature = "io")]
 use crate::value::{Io, IoVal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -114,6 +114,12 @@ pub(crate) enum CallFrame {
         index: usize,
         pos: Pos,
     },
+    UpdateMap {
+        map: Arc<BTreeMap<Key, Value>>,
+        key: Key,
+        pending: Option<(Value, Value)>,
+        pos: Pos,
+    },
 }
 
 #[cfg(feature = "io")]
@@ -124,6 +130,7 @@ impl CallFrame {
             CallFrame::MapLoop { items, .. } => items.len(),
             CallFrame::FilterLoop { out, .. } => out.len(),
             CallFrame::FoldLoop { .. } => 0,
+            CallFrame::UpdateMap { .. } => 0,
         }
     }
 }
@@ -516,6 +523,66 @@ impl<'p, 'l> Machine<'p, 'l> {
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
+                Builtin::Update => {
+                    let [Value::Map(m), key, f] = args.as_slice() else {
+                        return body_error("arguments are not a map, a key and a function", pos);
+                    };
+                    let Some(key) = key.key() else {
+                        return body_error("map key is not a scalar", pos);
+                    };
+                    let Some(current) = m.get(&key) else {
+                        let res = Value::Map(Arc::clone(m));
+                        if is_tail {
+                            if let Some(popped) = frames.pop() {
+                                self.release_frame(&popped);
+                            }
+                            self.depth = base_depth + frames.len();
+                            if frames.is_empty() {
+                                return Ok(Some(res));
+                            }
+                        }
+                        stack.push(res);
+                        return Ok(None);
+                    };
+                    if is_tail {
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                    }
+                    frames.push(CallFrame::UpdateMap {
+                        map: Arc::clone(m),
+                        key,
+                        pending: Some((f.clone(), current.clone())),
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
+                Builtin::UpdateOr => {
+                    let [Value::Map(m), key, default, f] = args.as_slice() else {
+                        return body_error(
+                            "arguments are not a map, a key, a default and a function",
+                            pos,
+                        );
+                    };
+                    let Some(key) = key.key() else {
+                        return body_error("map key is not a scalar", pos);
+                    };
+                    let current = m.get(&key).cloned().unwrap_or_else(|| default.clone());
+                    if is_tail {
+                        if let Some(popped) = frames.pop() {
+                            self.release_frame(&popped);
+                        }
+                    }
+                    frames.push(CallFrame::UpdateMap {
+                        map: Arc::clone(m),
+                        key,
+                        pending: Some((f.clone(), current)),
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
                 _ => {
                     #[cfg(feature = "io")]
                     if b == Builtin::IoAwait && can_await {
@@ -872,6 +939,51 @@ impl<'p, 'l> Machine<'p, 'l> {
                 let finished = stack.pop().expect("final fold accumulator on stack");
                 frames.pop();
                 self.depth = base_depth + frames.len();
+                if frames.is_empty() {
+                    return Ok(Some(VmStep::Done(finished)));
+                }
+                stack.push(finished);
+                Ok(None)
+            }
+            CallFrame::UpdateMap { pending, pos, .. } => {
+                if let Some((callee, arg)) = pending.take() {
+                    let call_pos = *pos;
+                    self.spend(1)?;
+                    #[cfg(feature = "io")]
+                    if can_await {
+                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                            return self.invoke_builtin_in_vm(
+                                *b,
+                                vec![arg],
+                                call_pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(res) = self.push_call(
+                        callee,
+                        vec![arg],
+                        call_pos,
+                        frames,
+                        stack,
+                        base_depth,
+                        false,
+                        #[cfg(feature = "io")]
+                        can_await,
+                    )? {
+                        return Ok(Some(VmStep::Done(res)));
+                    }
+                    return Ok(None);
+                }
+                let updated_val = stack.pop().expect("update callback result on stack");
+                let Some(CallFrame::UpdateMap { map, key, .. }) = frames.pop() else {
+                    unreachable!("UpdateMap at top of frames");
+                };
+                self.depth = base_depth + frames.len();
+                let finished = self.insert_updated_map(&map, key, updated_val)?;
                 if frames.is_empty() {
                     return Ok(Some(VmStep::Done(finished)));
                 }

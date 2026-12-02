@@ -34,6 +34,8 @@ pub(crate) enum Builtin {
     Get,
     Assoc,
     Dissoc,
+    Update,
+    UpdateOr,
     Merge,
     Keys,
     Vals,
@@ -129,6 +131,8 @@ const TABLE: &[(&str, Builtin)] = &[
     ("get", Builtin::Get),
     ("assoc", Builtin::Assoc),
     ("dissoc", Builtin::Dissoc),
+    ("update", Builtin::Update),
+    ("update_or", Builtin::UpdateOr),
     ("merge", Builtin::Merge),
     ("keys", Builtin::Keys),
     ("vals", Builtin::Vals),
@@ -450,6 +454,8 @@ impl Machine<'_, '_> {
             },
             Builtin::Assoc => self.assoc_map(&args, pos),
             Builtin::Dissoc => self.dissoc_map(&args, pos),
+            Builtin::Update => self.update_map(&args, pos),
+            Builtin::UpdateOr => self.update_or_map(&args, pos),
             Builtin::Merge => self.merge_maps(&args, pos),
             Builtin::Keys => match args.as_slice() {
                 [Value::Map(m)] => {
@@ -985,6 +991,55 @@ impl Machine<'_, '_> {
             out.remove(&key);
         }
         Ok(Value::Map(Arc::new(out)))
+    }
+
+    pub(crate) fn insert_updated_map(
+        &mut self,
+        map: &Arc<BTreeMap<Key, Value>>,
+        key: Key,
+        val: Value,
+    ) -> Result<Value, Stop> {
+        let new_len = if map.contains_key(&key) {
+            map.len()
+        } else {
+            map.len().saturating_add(1)
+        };
+        self.spend(new_len as u64)?;
+        self.alloc_values(new_len.saturating_mul(2))?;
+        let mut out = (**map).clone();
+        out.insert(key, val);
+        Ok(Value::Map(Arc::new(out)))
+    }
+
+    fn update_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Map(m), key, f] = args else {
+            return body_error("arguments are not a map, a key and a function", pos);
+        };
+        let Some(key) = key.key() else {
+            return body_error("map key is not a scalar", pos);
+        };
+        let Some(current) = m.get(&key) else {
+            return Ok(Value::Map(Arc::clone(m)));
+        };
+        self.spend(1)?;
+        let next = self.apply(f, vec![current.clone()], pos)?;
+        self.insert_updated_map(m, key, next)
+    }
+
+    fn update_or_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Map(m), key, default, f] = args else {
+            return body_error(
+                "arguments are not a map, a key, a default and a function",
+                pos,
+            );
+        };
+        let Some(key) = key.key() else {
+            return body_error("map key is not a scalar", pos);
+        };
+        let current = m.get(&key).cloned().unwrap_or_else(|| default.clone());
+        self.spend(1)?;
+        let next = self.apply(f, vec![current], pos)?;
+        self.insert_updated_map(m, key, next)
     }
 
     fn merge_maps(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {

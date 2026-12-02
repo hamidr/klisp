@@ -178,7 +178,7 @@ follow-up ADRs.
 ## Tasks
 
 - [x] T1 Add 10 non-callback map builtins (`get`, `assoc`, `dissoc`, `merge`, `keys`, `vals`, `entries`, `from_entries`, `has_key`, `map_len`) in `src/builtins.rs` and `src/typer.rs` with variadic direct-call `assoc`/`dissoc`/`merge`, deterministic `BTreeMap` ordering, `Budget` accounting, and unit tests
-- [ ] T2 Add `update` and `update_or` map builtins with `CallFrame::UpdateMap` in `src/eval.rs`, additive `IoCache` codec entry in `src/artifact.rs`, `Budget` accounting, and tests including `!`/`io/await` snapshot/resume inside `^(io _)` callbacks (after: T1)
+- [x] T2 Add `update` and `update_or` map builtins with `CallFrame::UpdateMap` in `src/eval.rs`, additive `IoCache` codec entry in `src/artifact.rs`, `Budget` accounting, and tests including `!`/`io/await` snapshot/resume inside `^(io _)` callbacks (after: T1)
 - [ ] T3 Add 8 set builtins (`set/conj`, `set/disj`, `set/union`, `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`, `set/len`) in `src/builtins.rs` and `src/typer.rs` with deterministic `BTreeSet` ordering, `Budget` accounting, and unit tests
 - [ ] T4 Switch `declare_module` in `src/module.rs` to two-pass top-level macro collection and expansion before `lower::parse_def_header`, with unit tests
 - [ ] T5 Add 8 macros (`->`, `->>`, `as->`, `some->`, `some->>`, `if_let`, `when_let`, `defn`) to `prelude/standard.klisp` with expansion, execution, top-level `defn`, and `CompiledFn::expanded()` round-trip tests (after: T4)
