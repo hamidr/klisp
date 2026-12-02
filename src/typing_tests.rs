@@ -1532,3 +1532,132 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
     .expect("module def named partial should shadow core partial");
     assert!(shadowed.partial_arities.is_empty());
 }
+
+#[test]
+fn given_let_bound_lambdas_when_called_at_multiple_types_then_hm_generalization_instantiates_freshly(
+) {
+    let c = crate::compile_core("f", r#"(fn [] (let [id (fn [x] x)] [(id 1) (id "a")]))"#)
+        .expect("polymorphic let-bound id");
+    assert_eq!(c.inferred.ret.to_string(), "(tuple int text)");
+
+    let c_num = crate::compile_core(
+        "f",
+        "(fn [] (let [dbl (fn [x] (+ x x))] [(dbl 2) (dbl 1.5)]))",
+    )
+    .expect("polymorphic Num-constrained let-bound fn");
+    assert_eq!(c_num.inferred.ret.to_string(), "(tuple int float)");
+
+    let bad_num = refused("f", r#"(fn [] (let [dbl (fn [x] (+ x x))] (dbl "a")))"#);
+    assert!(
+        bad_num.contains("expected int or float, found text"),
+        "{bad_num}"
+    );
+
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [n] (let [lt (fn [a b] (< a b))] (if (lt n 10) (lt "a" "b") false)))"#
+        ),
+        "(int) -> bool"
+    );
+    let bad_ord = refused(
+        "f",
+        "(fn [] (let [lt (fn [a b] (< a b))] (lt [1 2] [3 4])))",
+    );
+    assert!(
+        bad_ord.contains("expected int, float, text, char or bool, found (tuple int int)"),
+        "{bad_ord}"
+    );
+
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [n] (let [same (fn [a b] (= a b))] (if (same n 1) (same "a" "b") false)))"#
+        ),
+        "(int) -> bool"
+    );
+    let bad_eq = refused(
+        "f",
+        "(fn [] (let [same (fn [a b] (= a b))] (same (fn [x] (+ x 1)) (fn [y] y))))",
+    );
+    assert!(
+        bad_eq.contains("cannot be compared with `=` or `!=`"),
+        "{bad_eq}"
+    );
+
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [n] (let [has (fn [s x] (contains s x))] (if (has #{1 2} n) (has #{"a"} "a") false)))"#
+        ),
+        "(int) -> bool"
+    );
+    let bad_key = refused(
+        "f",
+        "(fn [] (let [mk (fn [x] (set/from_list (cons x '())))] (mk [1 2])))",
+    );
+    assert!(
+        bad_key.contains("set members must be int, text, bool or char, found (tuple int int)"),
+        "{bad_key}"
+    );
+
+    let value_restr = refused(
+        "f",
+        r#"(fn [b] (let [x (car '())] [(if b x (some 1)) (if b x (some "a"))]))"#,
+    );
+    assert!(
+        value_restr.contains("expected (option int), found (option text)"),
+        "{value_restr}"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_defs_when_scc_completes_then_polymorphic_defs_instantiate_per_call_site() {
+    let src = r#"
+(def id (fn [x] x))
+(def dbl (fn [x] (+ x x)))
+(def same (fn [a b] (= a b)))
+(def use_id (fn [n s] (if (same (id n) 1) (id s) "no")))
+(def use_dbl_int (fn [x] (dbl x)))
+(def use_dbl_float (fn [x] (+ (dbl x) 0.5)))
+"#;
+    let m = crate::declare_module(&crate::Dialect::new(), "poly_hm", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("poly_hm", src)));
+    assert!(m.get("id").is_none());
+    assert!(m.get("same").is_none());
+    assert_eq!(
+        m.get("dbl").unwrap().signature().to_string(),
+        "(int) -> int"
+    );
+    assert_eq!(
+        m.get("use_id").unwrap().signature().to_string(),
+        "(int, text) -> text"
+    );
+    assert_eq!(
+        m.get("use_dbl_int").unwrap().signature().to_string(),
+        "(int) -> int"
+    );
+    assert_eq!(
+        m.get("use_dbl_float").unwrap().signature().to_string(),
+        "(float) -> float"
+    );
+
+    let uncalled_bad_src = r#"
+(def bad (fn [x] (+ "a" x)))
+(def main (fn [n] (+ n 1)))
+"#;
+    let err = crate::declare_module(&crate::Dialect::new(), "poly_bad", uncalled_bad_src)
+        .unwrap_err()
+        .render("poly_bad", uncalled_bad_src);
+    assert!(err.contains("expected int or float, found text"), "{err}");
+
+    let bad_call_src = r#"
+(def dbl (fn [x] (+ x x)))
+(def bad (fn [] (dbl "a")))
+"#;
+    let err2 = crate::declare_module(&crate::Dialect::new(), "poly_bad2", bad_call_src)
+        .unwrap_err()
+        .render("poly_bad2", bad_call_src);
+    assert!(err2.contains("expected int or float, found text"), "{err2}");
+}

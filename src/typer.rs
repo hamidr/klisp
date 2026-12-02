@@ -1,7 +1,7 @@
 use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
-use crate::types::{Infer, Type};
-use std::collections::BTreeMap;
+use crate::types::{free_vars, substitute_vars, Infer, Type, UnifyError};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) type PartialArities = BTreeMap<usize, u16>;
@@ -26,11 +26,35 @@ pub(crate) struct ModuleInferred {
     pub(crate) partial_arities: PartialArities,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Want {
     Num,
     Ord,
     Eq,
     Key(&'static str),
+}
+
+#[derive(Clone, Debug)]
+struct SchemeConstraint {
+    ty: Type,
+    want: Want,
+}
+
+#[derive(Clone, Debug)]
+struct Scheme {
+    quantified: BTreeSet<u32>,
+    constraints: Vec<SchemeConstraint>,
+    ty: Type,
+}
+
+impl Scheme {
+    fn mono(ty: Type) -> Self {
+        Scheme {
+            quantified: BTreeSet::new(),
+            constraints: Vec::new(),
+            ty,
+        }
+    }
 }
 
 fn is_equatable(t: &Type) -> bool {
@@ -39,6 +63,23 @@ fn is_equatable(t: &Type) -> bool {
         Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable(e),
         Type::Map(k, v) => is_equatable(k) && is_equatable(v),
         Type::Tuple(ts) => ts.iter().all(is_equatable),
+        Type::Record(fields, None) => fields.values().all(is_equatable),
+        Type::Record(_, Some(_)) => false,
+        Type::Fn(..) => false,
+        #[cfg(feature = "io")]
+        Type::Io(_) => false,
+        #[cfg(feature = "pipe")]
+        Type::Pipe(_) => false,
+    }
+}
+
+fn is_equatable_open(t: &Type) -> bool {
+    match t {
+        Type::Var(_) | Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => true,
+        Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable_open(e),
+        Type::Map(k, v) => is_equatable_open(k) && is_equatable_open(v),
+        Type::Tuple(ts) => ts.iter().all(is_equatable_open),
+        Type::Record(fields, _) => fields.values().all(is_equatable_open),
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
@@ -133,11 +174,12 @@ pub(crate) fn check_module_defs(
         partial_arities: PartialArities::new(),
     };
     for group in sccs {
+        let c_mark = c.constraints.len();
         let mut group_tys = Vec::with_capacity(group.len());
         for &idx in &group {
             let (name, _) = &defs[idx];
             let tv = c.infer.fresh();
-            c.defs.insert(Arc::clone(name), tv.clone());
+            c.defs.insert(Arc::clone(name), Scheme::mono(tv.clone()));
             group_tys.push((idx, tv));
         }
         for (idx, tv) in &group_tys {
@@ -149,16 +191,12 @@ pub(crate) fn check_module_defs(
             let ty = c.lambda(lambda)?;
             c.expect(tv, &ty, lambda.pos)?;
         }
-        c.settle()?;
-        for (idx, tv) in group_tys {
-            let (name, _) = &defs[idx];
-            let resolved = c.infer.resolve(&tv);
-            c.defs.insert(Arc::clone(name), resolved);
-        }
+        c.generalize_scc(defs, &group_tys, c_mark)?;
     }
     let mut out = BTreeMap::new();
     for (name, lambda) in defs {
-        let ty = c.infer.resolve(c.defs.get(name).expect("def typed"));
+        let scheme = c.defs.get(name).expect("def typed").clone();
+        let ty = c.instantiate_for_export(&scheme);
         match ty {
             Type::Fn(params, ret) => {
                 out.insert(
@@ -371,7 +409,7 @@ struct RecurTarget {
 
 struct Checker<'a> {
     infer: Infer,
-    vars: Vec<(Arc<str>, Type)>,
+    vars: Vec<(Arc<str>, Scheme)>,
     self_name: &'a str,
     self_ty: Type,
     #[cfg(feature = "io")]
@@ -381,7 +419,7 @@ struct Checker<'a> {
     #[cfg(feature = "io")]
     in_io_scope: bool,
     #[cfg(feature = "modules")]
-    defs: BTreeMap<Arc<str>, Type>,
+    defs: BTreeMap<Arc<str>, Scheme>,
     constraints: Vec<Constraint>,
     recur_targets: Vec<RecurTarget>,
     partial_arities: PartialArities,
@@ -428,17 +466,29 @@ fn clojure_hint(name: &str) -> Option<String> {
 
 impl Checker<'_> {
     fn expect(&mut self, expected: &Type, found: &Type, pos: Pos) -> Result<(), TypeError> {
-        if self.infer.unify(expected, found) {
-            return Ok(());
+        match self.infer.unify(expected, found) {
+            Ok(()) => Ok(()),
+            Err(UnifyError::MissingField { field, record }) => Err(TypeError {
+                msg: format!("record {record} is missing field `:{field}`"),
+                pos,
+            }),
+            Err(UnifyError::CyclicRow) => Err(TypeError {
+                msg: format!(
+                    "cyclic record row type between {} and {}",
+                    self.infer.resolve(expected),
+                    self.infer.resolve(found)
+                ),
+                pos,
+            }),
+            Err(UnifyError::Mismatch) => Err(TypeError {
+                msg: format!(
+                    "expected {}, found {}",
+                    self.infer.resolve(expected),
+                    self.infer.resolve(found)
+                ),
+                pos,
+            }),
         }
-        Err(TypeError {
-            msg: format!(
-                "expected {}, found {}",
-                self.infer.resolve(expected),
-                self.infer.resolve(found)
-            ),
-            pos,
-        })
     }
 
     fn require(&mut self, ty: &Type, pos: Pos, want: Want) {
@@ -447,6 +497,235 @@ impl Checker<'_> {
             pos,
             want,
         }));
+    }
+
+    fn scheme_free_vars(&self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
+        let mut vars = BTreeSet::new();
+        free_vars(&self.infer.resolve(&scheme.ty), &mut vars);
+        for sc in &scheme.constraints {
+            free_vars(&self.infer.resolve(&sc.ty), &mut vars);
+        }
+        for v in vars {
+            if !scheme.quantified.contains(&v) {
+                out.insert(v);
+            }
+        }
+    }
+
+    fn env_free_vars(&self) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for (_, scheme) in &self.vars {
+            self.scheme_free_vars(scheme, &mut out);
+        }
+        free_vars(&self.infer.resolve(&self.self_ty), &mut out);
+        for target in &self.recur_targets {
+            for t in &target.param_types {
+                free_vars(&self.infer.resolve(t), &mut out);
+            }
+        }
+        #[cfg(feature = "modules")]
+        for scheme in self.defs.values() {
+            self.scheme_free_vars(scheme, &mut out);
+        }
+        for c in &self.constraints {
+            if let Constraint::Partial(p) = c {
+                free_vars(&self.infer.resolve(&p.target_ty), &mut out);
+                for bt in &p.bound_tys {
+                    free_vars(&self.infer.resolve(bt), &mut out);
+                }
+                free_vars(&self.infer.resolve(&p.result_ty), &mut out);
+            }
+        }
+        out
+    }
+
+    fn check_open_class(&self, t: &Type, want: Want, pos: Pos) -> Result<(), TypeError> {
+        let (ok, msg) = match (want, t) {
+            (Want::Num, Type::Var(_) | Type::Int | Type::Float) => (true, String::new()),
+            (Want::Num, _) => (false, format!("expected int or float, found {t}")),
+            (
+                Want::Ord,
+                Type::Var(_) | Type::Int | Type::Float | Type::Text | Type::Char | Type::Bool,
+            ) => (true, String::new()),
+            (Want::Ord, _) => (
+                false,
+                format!("expected int, float, text, char or bool, found {t}"),
+            ),
+            (Want::Eq, _) if is_equatable_open(t) => (true, String::new()),
+            (Want::Eq, _) => (
+                false,
+                format!("values of type {t} cannot be compared with `=` or `!=`"),
+            ),
+            (Want::Key(_), Type::Var(_) | Type::Int | Type::Text | Type::Bool | Type::Char) => {
+                (true, String::new())
+            }
+            (Want::Key(what), _) => (
+                false,
+                format!("{what} must be int, text, bool or char, found {t}"),
+            ),
+        };
+        if !ok {
+            return Err(TypeError { msg, pos });
+        }
+        Ok(())
+    }
+
+    fn instantiate(&mut self, scheme: &Scheme, pos: Pos) -> Type {
+        if scheme.quantified.is_empty() && scheme.constraints.is_empty() {
+            return scheme.ty.clone();
+        }
+        let mut fresh_map = BTreeMap::new();
+        for &q in &scheme.quantified {
+            fresh_map.insert(q, self.infer.fresh_var());
+        }
+        let inst_ty = substitute_vars(&scheme.ty, &fresh_map);
+        for sc in &scheme.constraints {
+            let inst_c_ty = substitute_vars(&sc.ty, &fresh_map);
+            self.require(&inst_c_ty, pos, sc.want);
+        }
+        inst_ty
+    }
+
+    fn generalize_let(&mut self, ty: &Type, c_mark: usize) -> Result<Scheme, TypeError> {
+        let resolved = self.infer.resolve(ty);
+        let env_vars = self.env_free_vars();
+        let mut ty_vars = BTreeSet::new();
+        free_vars(&resolved, &mut ty_vars);
+        let mut quantified: BTreeSet<u32> = ty_vars.difference(&env_vars).copied().collect();
+
+        let tail = self.constraints.split_off(c_mark);
+        let mut pending = Vec::new();
+        for c in tail {
+            match c {
+                Constraint::Partial(p) => self.constraints.push(Constraint::Partial(p)),
+                Constraint::Class(cl) => {
+                    let rt = self.infer.resolve(&cl.ty);
+                    let mut c_vars = BTreeSet::new();
+                    free_vars(&rt, &mut c_vars);
+                    pending.push((cl, rt, c_vars));
+                }
+            }
+        }
+        let mut captured = Vec::new();
+        loop {
+            let mut rest = Vec::new();
+            let mut grew = false;
+            for (cl, rt, c_vars) in pending {
+                if c_vars.iter().any(|v| quantified.contains(v)) {
+                    self.check_open_class(&rt, cl.want, cl.pos)?;
+                    for v in c_vars {
+                        if !env_vars.contains(&v) && quantified.insert(v) {
+                            grew = true;
+                        }
+                    }
+                    captured.push(SchemeConstraint {
+                        ty: rt,
+                        want: cl.want,
+                    });
+                } else {
+                    rest.push((cl, rt, c_vars));
+                }
+            }
+            pending = rest;
+            if !grew {
+                break;
+            }
+        }
+        for (cl, _, _) in pending {
+            self.constraints.push(Constraint::Class(cl));
+        }
+        Ok(Scheme {
+            quantified,
+            constraints: captured,
+            ty: resolved,
+        })
+    }
+
+    #[cfg(feature = "modules")]
+    fn generalize_scc(
+        &mut self,
+        defs: &[(Arc<str>, Arc<Lambda>)],
+        group_tys: &[(usize, Type)],
+        c_mark: usize,
+    ) -> Result<(), TypeError> {
+        let tail = self.constraints.split_off(c_mark);
+        let mut partials = Vec::new();
+        let mut classes = Vec::new();
+        for c in tail {
+            match c {
+                Constraint::Partial(p) => partials.push(p),
+                Constraint::Class(cl) => classes.push(cl),
+            }
+        }
+        self.settle_partials(partials)?;
+
+        let mut scc_vars = BTreeSet::new();
+        let mut resolved_tys = Vec::with_capacity(group_tys.len());
+        for (idx, tv) in group_tys {
+            let rt = self.infer.resolve(tv);
+            free_vars(&rt, &mut scc_vars);
+            resolved_tys.push((*idx, rt));
+        }
+
+        let mut open_classes: Vec<(Type, Want, BTreeSet<u32>)> = Vec::new();
+        let mut closed_classes = Vec::new();
+        for cl in classes {
+            let rt = self.infer.resolve(&cl.ty);
+            let mut c_vars = BTreeSet::new();
+            free_vars(&rt, &mut c_vars);
+            if c_vars.iter().any(|v| scc_vars.contains(v)) {
+                self.check_open_class(&rt, cl.want, cl.pos)?;
+                open_classes.push((rt, cl.want, c_vars));
+            } else {
+                closed_classes.push(cl);
+            }
+        }
+        for cl in closed_classes {
+            self.settle_class(cl)?;
+        }
+
+        for (idx, rt) in resolved_tys {
+            let (name, _) = &defs[idx];
+            let mut q = BTreeSet::new();
+            free_vars(&rt, &mut q);
+            let mut my_constraints = Vec::new();
+            for (cty, want, c_vars) in &open_classes {
+                if c_vars.iter().any(|v| q.contains(v)) {
+                    q.extend(c_vars.iter().copied());
+                    my_constraints.push(SchemeConstraint {
+                        ty: cty.clone(),
+                        want: *want,
+                    });
+                }
+            }
+            self.defs.insert(
+                Arc::clone(name),
+                Scheme {
+                    quantified: q,
+                    constraints: my_constraints,
+                    ty: rt,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "modules")]
+    fn instantiate_for_export(&mut self, scheme: &Scheme) -> Type {
+        let mut fresh_map = BTreeMap::new();
+        for &q in &scheme.quantified {
+            fresh_map.insert(q, self.infer.fresh_var());
+        }
+        let inst_ty = substitute_vars(&scheme.ty, &fresh_map);
+        for sc in &scheme.constraints {
+            if matches!(sc.want, Want::Num | Want::Ord) {
+                let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                if matches!(ct, Type::Var(_)) {
+                    let _ = self.infer.unify(&ct, &Type::Int);
+                }
+            }
+        }
+        self.infer.resolve(&inst_ty)
     }
 
     fn settle(&mut self) -> Result<(), TypeError> {
@@ -543,7 +822,7 @@ impl Checker<'_> {
         let t = self.infer.resolve(&c.ty);
         let (ok, msg) = match (&c.want, &t) {
             (Want::Num | Want::Ord, Type::Var(_)) => {
-                self.infer.unify(&t, &Type::Int);
+                let _ = self.infer.unify(&t, &Type::Int);
                 (true, String::new())
             }
             (Want::Num, Type::Int | Type::Float) => (true, String::new()),
@@ -636,15 +915,17 @@ impl Checker<'_> {
     }
 
     fn var(&mut self, name: &Arc<str>, pos: Pos) -> Result<Type, TypeError> {
-        if let Some((_, t)) = self.vars.iter().rev().find(|(n, _)| n == name) {
-            return Ok(t.clone());
+        if let Some((_, scheme)) = self.vars.iter().rev().find(|(n, _)| n == name) {
+            let scheme = scheme.clone();
+            return Ok(self.instantiate(&scheme, pos));
         }
         if **name == *self.self_name {
             return Ok(self.self_ty.clone());
         }
         #[cfg(feature = "modules")]
-        if let Some(t) = self.defs.get(name) {
-            return Ok(t.clone());
+        if let Some(scheme) = self.defs.get(name) {
+            let scheme = scheme.clone();
+            return Ok(self.instantiate(&scheme, pos));
         }
         if name.as_ref() == "partial" {
             return Err(TypeError {
@@ -1193,6 +1474,15 @@ impl Checker<'_> {
     ) -> Result<(Type, bool), TypeError> {
         let mark = self.vars.len();
         for (pat, value) in binds {
+            if matches!(value.kind, Kind::Lambda(_)) {
+                if let PatKind::Var(name) = &pat.kind {
+                    let c_mark = self.constraints.len();
+                    let vt = self.expr(value)?;
+                    let scheme = self.generalize_let(&vt, c_mark)?;
+                    self.vars.push((name.clone(), scheme));
+                    continue;
+                }
+            }
             let vt = self.expr(value)?;
             let pt = self.pat(pat)?;
             self.expect(&pt, &vt, value.pos)?;
@@ -1314,7 +1604,7 @@ impl Checker<'_> {
             PatKind::Wild => Ok(self.infer.fresh()),
             PatKind::Var(name) => {
                 let t = self.infer.fresh();
-                self.vars.push((name.clone(), t.clone()));
+                self.vars.push((name.clone(), Scheme::mono(t.clone())));
                 Ok(t)
             }
             PatKind::Int(_) => Ok(Type::Int),
@@ -1599,7 +1889,7 @@ impl Checker<'_> {
         let mut params = Vec::with_capacity(def.params.len());
         for p in &def.params {
             let t = self.infer.fresh();
-            self.vars.push((p.name.clone(), t.clone()));
+            self.vars.push((p.name.clone(), Scheme::mono(t.clone())));
             params.push(t);
         }
         self.recur_targets.push(RecurTarget {
@@ -1631,7 +1921,7 @@ impl Checker<'_> {
         for (p, t) in def.params.iter().zip(&params) {
             if let Some(h) = p.hint {
                 let (ht, name) = hint_type(&mut self.infer, h);
-                if !self.infer.unify(t, &ht) {
+                if self.infer.unify(t, &ht).is_err() {
                     return Err(TypeError {
                         msg: format!(
                             "`{}` is hinted ^{name} but is used as {}",
@@ -1649,7 +1939,7 @@ impl Checker<'_> {
                 ret = Type::Io(Box::new(ret));
             }
             let (ht, name) = hint_type(&mut self.infer, h);
-            if !self.infer.unify(&ret, &ht) {
+            if self.infer.unify(&ret, &ht).is_err() {
                 return Err(TypeError {
                     msg: format!(
                         "the result is hinted ^{name} but the body returns {}",
@@ -1707,4 +1997,243 @@ fn exhaustive_pats(pats: &[&Pat]) -> bool {
             .collect();
         exhaustive_pats(&focused)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_checker() -> Checker<'static> {
+        Checker {
+            infer: Infer::default(),
+            vars: Vec::new(),
+            self_name: "",
+            self_ty: Type::Int,
+            #[cfg(feature = "io")]
+            commands: &[],
+            #[cfg(feature = "pipe")]
+            pipe_sources: &[],
+            #[cfg(feature = "io")]
+            in_io_scope: false,
+            #[cfg(feature = "modules")]
+            defs: BTreeMap::new(),
+            constraints: Vec::new(),
+            recur_targets: Vec::new(),
+            partial_arities: PartialArities::new(),
+        }
+    }
+
+    fn rec(pairs: &[(&str, Type)], tail: Option<u32>) -> Type {
+        let mut fields = BTreeMap::new();
+        for (k, v) in pairs {
+            fields.insert(Arc::from(*k), v.clone());
+        }
+        Type::Record(fields, tail)
+    }
+
+    #[test]
+    fn record_equatability_accepts_closed_equatable_and_rejects_open_or_non_equatable_fields() {
+        let closed_eq = rec(&[("age", Type::Int), ("name", Type::Text)], None);
+        assert!(is_equatable(&closed_eq));
+
+        let nested_eq = rec(&[("user", closed_eq.clone()), ("ok", Type::Bool)], None);
+        assert!(is_equatable(&nested_eq));
+
+        let closed_fn = rec(
+            &[
+                ("age", Type::Int),
+                ("f", Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+            ],
+            None,
+        );
+        assert!(!is_equatable(&closed_fn));
+
+        let open_rec = rec(&[("age", Type::Int)], Some(0));
+        assert!(!is_equatable(&open_rec));
+    }
+
+    #[test]
+    fn record_class_constraints_reject_key_num_ord_and_open_eq() {
+        let mut c = test_checker();
+        let closed = rec(&[("age", Type::Int)], None);
+        let r = c.infer.fresh_var();
+        let open = rec(&[("age", Type::Int)], Some(r));
+
+        assert!(c
+            .settle_class(ClassConstraint {
+                ty: closed.clone(),
+                pos: Pos::default(),
+                want: Want::Eq,
+            })
+            .is_ok());
+
+        let open_eq_err = c
+            .settle_class(ClassConstraint {
+                ty: open,
+                pos: Pos::default(),
+                want: Want::Eq,
+            })
+            .unwrap_err();
+        assert!(
+            open_eq_err
+                .msg
+                .contains("values of type {:age int | _} cannot be compared with `=` or `!=`"),
+            "{}",
+            open_eq_err.msg
+        );
+
+        let key_err = c
+            .settle_class(ClassConstraint {
+                ty: closed.clone(),
+                pos: Pos::default(),
+                want: Want::Key("map keys"),
+            })
+            .unwrap_err();
+        assert!(
+            key_err
+                .msg
+                .contains("map keys must be int, text, bool or char, found {:age int}"),
+            "{}",
+            key_err.msg
+        );
+
+        let num_err = c
+            .settle_class(ClassConstraint {
+                ty: closed.clone(),
+                pos: Pos::default(),
+                want: Want::Num,
+            })
+            .unwrap_err();
+        assert!(
+            num_err
+                .msg
+                .contains("expected int or float, found {:age int}"),
+            "{}",
+            num_err.msg
+        );
+
+        let ord_err = c
+            .settle_class(ClassConstraint {
+                ty: closed,
+                pos: Pos::default(),
+                want: Want::Ord,
+            })
+            .unwrap_err();
+        assert!(
+            ord_err
+                .msg
+                .contains("expected int, float, text, char or bool, found {:age int}"),
+            "{}",
+            ord_err.msg
+        );
+    }
+
+    #[test]
+    fn record_expect_formats_missing_field_and_cyclic_row_diagnostics() {
+        let mut c = test_checker();
+        let r = c.infer.fresh_var();
+        let need_age = rec(&[("age", Type::Int)], Some(r));
+        let only_name = rec(&[("name", Type::Text)], None);
+        let err = c.expect(&need_age, &only_name, Pos::default()).unwrap_err();
+        assert!(
+            err.msg
+                .contains("record {:name text} is missing field `:age`"),
+            "{}",
+            err.msg
+        );
+
+        let r2 = c.infer.fresh_var();
+        let lhs = rec(&[("age", Type::Int)], Some(r2));
+        let rhs = rec(&[("age", Type::Int), ("name", Type::Text)], Some(r2));
+        let cyc = c.expect(&lhs, &rhs, Pos::default()).unwrap_err();
+        assert!(cyc.msg.contains("cyclic record row type"), "{}", cyc.msg);
+    }
+
+    #[test]
+    fn record_row_polymorphic_scheme_instantiates_fresh_row_vars_and_carries_eq_constraints() {
+        let mut c = test_checker();
+        let row = c.infer.fresh_var();
+        let open_rec = rec(&[("age", Type::Int)], Some(row));
+        let fn_ty = Type::Fn(
+            vec![open_rec.clone(), open_rec.clone()],
+            Box::new(Type::Bool),
+        );
+        let c_mark = c.constraints.len();
+        c.require(&open_rec, Pos::default(), Want::Eq);
+        let scheme = c
+            .generalize_let(&fn_ty, c_mark)
+            .expect("generalize row-poly eq");
+        assert!(scheme.quantified.contains(&row));
+        assert_eq!(scheme.constraints.len(), 1);
+
+        let inst1 = c.instantiate(&scheme, Pos::default());
+        let user_rec = rec(&[("age", Type::Int), ("name", Type::Text)], None);
+        c.expect(
+            &inst1,
+            &Type::Fn(vec![user_rec.clone(), user_rec], Box::new(Type::Bool)),
+            Pos::default(),
+        )
+        .expect("call site 1 with {:age int :name text}");
+
+        let inst2 = c.instantiate(&scheme, Pos::default());
+        let flag_rec = rec(&[("age", Type::Int), ("active", Type::Bool)], None);
+        c.expect(
+            &inst2,
+            &Type::Fn(vec![flag_rec.clone(), flag_rec], Box::new(Type::Bool)),
+            Pos::default(),
+        )
+        .expect("call site 2 with {:age int :active bool}");
+
+        c.settle().expect("both closed equatable call sites settle");
+
+        let inst3 = c.instantiate(&scheme, Pos::default());
+        let bad_rec = rec(
+            &[
+                ("age", Type::Int),
+                ("cb", Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+            ],
+            None,
+        );
+        c.expect(
+            &inst3,
+            &Type::Fn(vec![bad_rec.clone(), bad_rec], Box::new(Type::Bool)),
+            Pos::default(),
+        )
+        .expect("unification succeeds before Eq settle");
+        let eq_err = c.settle().unwrap_err();
+        assert!(
+            eq_err.msg.contains("cannot be compared with `=` or `!=`"),
+            "{}",
+            eq_err.msg
+        );
+    }
+
+    #[test]
+    fn signature_rejects_record_types_as_non_boundary() {
+        let lambda = Lambda {
+            params: vec![crate::ast::Param {
+                name: Arc::from("u"),
+                hint: None,
+                pos: Pos::default(),
+            }],
+            ret_hint: None,
+            body: Arc::new(Expr {
+                kind: Kind::Int(0),
+                pos: Pos::default(),
+            }),
+            pos: Pos::default(),
+        };
+        let inf = Inferred {
+            params: vec![rec(&[("age", Type::Int)], None)],
+            ret: Type::Int,
+            partial_arities: PartialArities::new(),
+        };
+        let err = crate::signature::from_inferred(&inf, &lambda).unwrap_err();
+        assert!(
+            err.message
+                .contains("parameter `u` has type {:age int}, which is not a boundary type"),
+            "{}",
+            err.message
+        );
+    }
 }

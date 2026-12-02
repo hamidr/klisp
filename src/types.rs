@@ -1,4 +1,6 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Type {
@@ -12,12 +14,20 @@ pub(crate) enum Type {
     Map(Box<Type>, Box<Type>),
     Set(Box<Type>),
     Tuple(Vec<Type>),
+    Record(BTreeMap<Arc<str>, Type>, Option<u32>),
     Option(Box<Type>),
     #[cfg(feature = "io")]
     Io(Box<Type>),
     #[cfg(feature = "pipe")]
     Pipe(Box<Type>),
     Fn(Vec<Type>, Box<Type>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UnifyError {
+    Mismatch,
+    MissingField { field: Arc<str>, record: Type },
+    CyclicRow,
 }
 
 impl fmt::Display for Type {
@@ -39,6 +49,22 @@ impl fmt::Display for Type {
                 }
                 f.write_str(")")
             }
+            Type::Record(fields, tail) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, ":{k} {v}")?;
+                }
+                if tail.is_some() {
+                    if !fields.is_empty() {
+                        f.write_str(" ")?;
+                    }
+                    f.write_str("| _")?;
+                }
+                f.write_str("}")
+            }
             Type::Option(t) => write!(f, "(option {t})"),
             #[cfg(feature = "io")]
             Type::Io(t) => write!(f, "(io {t})"),
@@ -58,15 +84,86 @@ impl fmt::Display for Type {
     }
 }
 
+pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
+    match t {
+        Type::Var(id) => {
+            out.insert(*id);
+        }
+        Type::List(e) | Type::Set(e) | Type::Option(e) => free_vars(e, out),
+        #[cfg(feature = "io")]
+        Type::Io(e) => free_vars(e, out),
+        #[cfg(feature = "pipe")]
+        Type::Pipe(e) => free_vars(e, out),
+        Type::Map(k, v) => {
+            free_vars(k, out);
+            free_vars(v, out);
+        }
+        Type::Tuple(ts) => {
+            for e in ts {
+                free_vars(e, out);
+            }
+        }
+        Type::Record(fields, tail) => {
+            for v in fields.values() {
+                free_vars(v, out);
+            }
+            if let Some(id) = tail {
+                out.insert(*id);
+            }
+        }
+        Type::Fn(args, ret) => {
+            for a in args {
+                free_vars(a, out);
+            }
+            free_vars(ret, out);
+        }
+        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => {}
+    }
+}
+
+pub(crate) fn substitute_vars(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
+    match t {
+        Type::Var(id) => Type::Var(*map.get(id).unwrap_or(id)),
+        Type::List(e) => Type::List(Box::new(substitute_vars(e, map))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(substitute_vars(k, map)),
+            Box::new(substitute_vars(v, map)),
+        ),
+        Type::Set(e) => Type::Set(Box::new(substitute_vars(e, map))),
+        Type::Tuple(ts) => Type::Tuple(ts.iter().map(|e| substitute_vars(e, map)).collect()),
+        Type::Record(fields, tail) => Type::Record(
+            fields
+                .iter()
+                .map(|(k, v)| (Arc::clone(k), substitute_vars(v, map)))
+                .collect(),
+            tail.map(|id| *map.get(&id).unwrap_or(&id)),
+        ),
+        Type::Option(e) => Type::Option(Box::new(substitute_vars(e, map))),
+        #[cfg(feature = "io")]
+        Type::Io(e) => Type::Io(Box::new(substitute_vars(e, map))),
+        #[cfg(feature = "pipe")]
+        Type::Pipe(e) => Type::Pipe(Box::new(substitute_vars(e, map))),
+        Type::Fn(args, ret) => Type::Fn(
+            args.iter().map(|a| substitute_vars(a, map)).collect(),
+            Box::new(substitute_vars(ret, map)),
+        ),
+        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => t.clone(),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Infer {
     subst: Vec<Option<Type>>,
 }
 
 impl Infer {
-    pub(crate) fn fresh(&mut self) -> Type {
+    pub(crate) fn fresh_var(&mut self) -> u32 {
         self.subst.push(None);
-        Type::Var(u32::try_from(self.subst.len() - 1).unwrap_or(u32::MAX))
+        u32::try_from(self.subst.len() - 1).unwrap_or(u32::MAX)
+    }
+
+    pub(crate) fn fresh(&mut self) -> Type {
+        Type::Var(self.fresh_var())
     }
 
     pub(crate) fn shallow(&self, t: &Type) -> Type {
@@ -80,12 +177,43 @@ impl Infer {
         cur
     }
 
+    pub(crate) fn flatten_record(
+        &self,
+        fields: &BTreeMap<Arc<str>, Type>,
+        tail: Option<u32>,
+    ) -> (BTreeMap<Arc<str>, Type>, Option<u32>) {
+        let mut out = fields.clone();
+        let mut cur_tail = tail;
+        while let Some(var) = cur_tail {
+            match self.subst.get(var as usize).and_then(Option::as_ref) {
+                None => break,
+                Some(Type::Var(next)) => cur_tail = Some(*next),
+                Some(Type::Record(more, next_tail)) => {
+                    for (k, v) in more {
+                        out.entry(Arc::clone(k)).or_insert_with(|| v.clone());
+                    }
+                    cur_tail = *next_tail;
+                }
+                Some(_) => break,
+            }
+        }
+        (out, cur_tail)
+    }
+
     pub(crate) fn resolve(&self, t: &Type) -> Type {
         match self.shallow(t) {
             Type::List(e) => Type::List(Box::new(self.resolve(&e))),
             Type::Map(k, v) => Type::Map(Box::new(self.resolve(&k)), Box::new(self.resolve(&v))),
             Type::Set(e) => Type::Set(Box::new(self.resolve(&e))),
             Type::Tuple(ts) => Type::Tuple(ts.iter().map(|e| self.resolve(e)).collect()),
+            Type::Record(fields, tail) => {
+                let (flat_fields, flat_tail) = self.flatten_record(&fields, tail);
+                let resolved = flat_fields
+                    .into_iter()
+                    .map(|(k, v)| (k, self.resolve(&v)))
+                    .collect();
+                Type::Record(resolved, flat_tail)
+            }
             Type::Option(e) => Type::Option(Box::new(self.resolve(&e))),
             #[cfg(feature = "io")]
             Type::Io(e) => Type::Io(Box::new(self.resolve(&e))),
@@ -109,28 +237,36 @@ impl Infer {
             Type::Pipe(e) => self.occurs(id, &e),
             Type::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
             Type::Tuple(ts) => ts.iter().any(|e| self.occurs(id, e)),
+            Type::Record(fields, tail) => {
+                let (flat_fields, flat_tail) = self.flatten_record(&fields, tail);
+                flat_tail == Some(id) || flat_fields.values().any(|v| self.occurs(id, v))
+            }
             Type::Fn(args, ret) => args.iter().any(|a| self.occurs(id, a)) || self.occurs(id, &ret),
             _ => false,
         }
     }
 
-    pub(crate) fn unify(&mut self, a: &Type, b: &Type) -> bool {
+    pub(crate) fn unify(&mut self, a: &Type, b: &Type) -> Result<(), UnifyError> {
         let a = self.shallow(a);
         let b = self.shallow(b);
         match (&a, &b) {
-            (Type::Var(x), Type::Var(y)) if x == y => true,
+            (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
             (Type::Var(x), other) | (other, Type::Var(x)) => {
                 if self.occurs(*x, other) {
-                    return false;
+                    return Err(if matches!(other, Type::Record(..)) {
+                        UnifyError::CyclicRow
+                    } else {
+                        UnifyError::Mismatch
+                    });
                 }
                 self.subst[*x as usize] = Some(other.clone());
-                true
+                Ok(())
             }
             (Type::Int, Type::Int)
             | (Type::Float, Type::Float)
             | (Type::Bool, Type::Bool)
             | (Type::Text, Type::Text)
-            | (Type::Char, Type::Char) => true,
+            | (Type::Char, Type::Char) => Ok(()),
             (Type::List(x), Type::List(y))
             | (Type::Set(x), Type::Set(y))
             | (Type::Option(x), Type::Option(y)) => self.unify(x, y),
@@ -138,16 +274,312 @@ impl Infer {
             (Type::Io(x), Type::Io(y)) => self.unify(x, y),
             #[cfg(feature = "pipe")]
             (Type::Pipe(x), Type::Pipe(y)) => self.unify(x, y),
-            (Type::Map(k1, v1), Type::Map(k2, v2)) => self.unify(k1, k2) && self.unify(v1, v2),
+            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
+                self.unify(k1, k2)?;
+                self.unify(v1, v2)
+            }
             (Type::Tuple(xs), Type::Tuple(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify(x, y))
+                if xs.len() != ys.len() {
+                    return Err(UnifyError::Mismatch);
+                }
+                for (x, y) in xs.iter().zip(ys) {
+                    self.unify(x, y)?;
+                }
+                Ok(())
             }
+            (Type::Record(f1, t1), Type::Record(f2, t2)) => self.unify_rows(f1, *t1, f2, *t2),
             (Type::Fn(a1, r1), Type::Fn(a2, r2)) => {
-                a1.len() == a2.len()
-                    && a1.iter().zip(a2).all(|(x, y)| self.unify(x, y))
-                    && self.unify(r1, r2)
+                if a1.len() != a2.len() {
+                    return Err(UnifyError::Mismatch);
+                }
+                for (x, y) in a1.iter().zip(a2) {
+                    self.unify(x, y)?;
+                }
+                self.unify(r1, r2)
             }
-            _ => false,
+            _ => Err(UnifyError::Mismatch),
         }
+    }
+
+    pub(crate) fn unify_rows(
+        &mut self,
+        f1: &BTreeMap<Arc<str>, Type>,
+        t1: Option<u32>,
+        f2: &BTreeMap<Arc<str>, Type>,
+        t2: Option<u32>,
+    ) -> Result<(), UnifyError> {
+        let (a_fields, a_tail) = self.flatten_record(f1, t1);
+        let (b_fields, b_tail) = self.flatten_record(f2, t2);
+        let mut common = Vec::new();
+        let mut only_a = BTreeMap::new();
+        let mut only_b = BTreeMap::new();
+        for (k, va) in &a_fields {
+            if let Some(vb) = b_fields.get(k) {
+                common.push((va.clone(), vb.clone()));
+            } else {
+                only_a.insert(Arc::clone(k), va.clone());
+            }
+        }
+        for (k, vb) in &b_fields {
+            if !a_fields.contains_key(k) {
+                only_b.insert(Arc::clone(k), vb.clone());
+            }
+        }
+        for (va, vb) in common {
+            self.unify(&va, &vb)?;
+        }
+        let a_bound = a_tail.is_some_and(|r| self.subst[r as usize].is_some());
+        let b_bound = b_tail.is_some_and(|r| self.subst[r as usize].is_some());
+        if a_bound || b_bound {
+            return self.unify_rows(&only_a, a_tail, &only_b, b_tail);
+        }
+        self.bind_row_tails(&a_fields, a_tail, only_a, &b_fields, b_tail, only_b)
+    }
+
+    fn bind_row_tails(
+        &mut self,
+        a_fields: &BTreeMap<Arc<str>, Type>,
+        a_tail: Option<u32>,
+        only_a: BTreeMap<Arc<str>, Type>,
+        b_fields: &BTreeMap<Arc<str>, Type>,
+        b_tail: Option<u32>,
+        only_b: BTreeMap<Arc<str>, Type>,
+    ) -> Result<(), UnifyError> {
+        match (a_tail, b_tail) {
+            (None, None) => {
+                if let Some(field) = only_a.keys().next() {
+                    return Err(UnifyError::MissingField {
+                        field: Arc::clone(field),
+                        record: self.resolve(&Type::Record(b_fields.clone(), None)),
+                    });
+                }
+                if let Some(field) = only_b.keys().next() {
+                    return Err(UnifyError::MissingField {
+                        field: Arc::clone(field),
+                        record: self.resolve(&Type::Record(a_fields.clone(), None)),
+                    });
+                }
+                Ok(())
+            }
+            (Some(ra), None) => {
+                if let Some(field) = only_a.keys().next() {
+                    return Err(UnifyError::MissingField {
+                        field: Arc::clone(field),
+                        record: self.resolve(&Type::Record(b_fields.clone(), None)),
+                    });
+                }
+                if only_b.values().any(|v| self.occurs(ra, v)) {
+                    return Err(UnifyError::CyclicRow);
+                }
+                self.subst[ra as usize] = Some(Type::Record(only_b, None));
+                Ok(())
+            }
+            (None, Some(rb)) => {
+                if let Some(field) = only_b.keys().next() {
+                    return Err(UnifyError::MissingField {
+                        field: Arc::clone(field),
+                        record: self.resolve(&Type::Record(a_fields.clone(), None)),
+                    });
+                }
+                if only_a.values().any(|v| self.occurs(rb, v)) {
+                    return Err(UnifyError::CyclicRow);
+                }
+                self.subst[rb as usize] = Some(Type::Record(only_a, None));
+                Ok(())
+            }
+            (Some(ra), Some(rb)) if ra == rb => {
+                if only_a.is_empty() && only_b.is_empty() {
+                    Ok(())
+                } else {
+                    Err(UnifyError::CyclicRow)
+                }
+            }
+            (Some(ra), Some(rb)) => {
+                if only_b.values().any(|v| self.occurs(ra, v))
+                    || only_a.values().any(|v| self.occurs(rb, v))
+                {
+                    return Err(UnifyError::CyclicRow);
+                }
+                if only_a.is_empty() && only_b.is_empty() {
+                    self.subst[ra as usize] = Some(Type::Var(rb));
+                } else if only_a.is_empty() {
+                    self.subst[ra as usize] = Some(Type::Record(only_b, Some(rb)));
+                } else if only_b.is_empty() {
+                    self.subst[rb as usize] = Some(Type::Record(only_a, Some(ra)));
+                } else {
+                    let rest = self.fresh_var();
+                    self.subst[ra as usize] = Some(Type::Record(only_b, Some(rest)));
+                    self.subst[rb as usize] = Some(Type::Record(only_a, Some(rest)));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(pairs: &[(&str, Type)], tail: Option<u32>) -> Type {
+        let mut fields = BTreeMap::new();
+        for (k, v) in pairs {
+            fields.insert(Arc::from(*k), v.clone());
+        }
+        Type::Record(fields, tail)
+    }
+
+    #[test]
+    fn record_display_formats_closed_and_open_records_in_sorted_key_order() {
+        let closed = rec(&[("name", Type::Text), ("age", Type::Int)], None);
+        assert_eq!(closed.to_string(), "{:age int :name text}");
+
+        let open = rec(&[("age", Type::Int)], Some(0));
+        assert_eq!(open.to_string(), "{:age int | _}");
+
+        let empty_closed = rec(&[], None);
+        assert_eq!(empty_closed.to_string(), "{}");
+
+        let empty_open = rec(&[], Some(0));
+        assert_eq!(empty_open.to_string(), "{| _}");
+    }
+
+    #[test]
+    fn unify_rows_closed_records_match_or_report_missing_field_and_type_mismatch() {
+        let mut inf = Infer::default();
+        let a = rec(&[("age", Type::Int), ("name", Type::Text)], None);
+        let b = rec(&[("name", Type::Text), ("age", Type::Int)], None);
+        assert_eq!(inf.unify(&a, &b), Ok(()));
+
+        let wrong_ty = rec(&[("age", Type::Text), ("name", Type::Text)], None);
+        assert_eq!(inf.unify(&a, &wrong_ty), Err(UnifyError::Mismatch));
+
+        let missing = rec(&[("name", Type::Text)], None);
+        assert_eq!(
+            inf.unify(&a, &missing),
+            Err(UnifyError::MissingField {
+                field: Arc::from("age"),
+                record: missing.clone(),
+            })
+        );
+        assert_eq!(
+            inf.unify(&missing, &a),
+            Err(UnifyError::MissingField {
+                field: Arc::from("age"),
+                record: missing,
+            })
+        );
+    }
+
+    #[test]
+    fn unify_rows_open_and_closed_records_bind_tail_and_reject_missing_field() {
+        let mut inf = Infer::default();
+        let r = inf.fresh_var();
+        let open = rec(&[("age", Type::Int)], Some(r));
+        let closed = rec(&[("age", Type::Int), ("name", Type::Text)], None);
+        assert_eq!(inf.unify(&open, &closed), Ok(()));
+        assert_eq!(inf.resolve(&open), closed);
+
+        let mut inf2 = Infer::default();
+        let r2 = inf2.fresh_var();
+        let open2 = rec(&[("age", Type::Int)], Some(r2));
+        let lacking = rec(&[("name", Type::Text)], None);
+        assert_eq!(
+            inf2.unify(&open2, &lacking),
+            Err(UnifyError::MissingField {
+                field: Arc::from("age"),
+                record: lacking.clone(),
+            })
+        );
+        assert_eq!(
+            inf2.unify(&lacking, &open2),
+            Err(UnifyError::MissingField {
+                field: Arc::from("age"),
+                record: lacking,
+            })
+        );
+    }
+
+    #[test]
+    fn unify_rows_two_open_records_merge_fields_and_share_fresh_tail() {
+        let mut inf = Infer::default();
+        let r1 = inf.fresh_var();
+        let r2 = inf.fresh_var();
+        let a = rec(&[("age", Type::Int)], Some(r1));
+        let b = rec(&[("name", Type::Text)], Some(r2));
+        assert_eq!(inf.unify(&a, &b), Ok(()));
+
+        let ra = inf.resolve(&a);
+        let rb = inf.resolve(&b);
+        assert_eq!(ra, rb);
+        assert_eq!(ra.to_string(), "{:age int :name text | _}");
+
+        let full = rec(
+            &[
+                ("age", Type::Int),
+                ("name", Type::Text),
+                ("active", Type::Bool),
+            ],
+            None,
+        );
+        assert_eq!(inf.unify(&a, &full), Ok(()));
+        assert_eq!(inf.resolve(&a), full);
+        assert_eq!(inf.resolve(&b), full);
+    }
+
+    #[test]
+    fn unify_rows_rejects_cyclic_rows_on_same_tail_and_occurs_check() {
+        let mut inf = Infer::default();
+        let r = inf.fresh_var();
+        let a = rec(&[("age", Type::Int)], Some(r));
+        let same_fields_same_tail = rec(&[("age", Type::Int)], Some(r));
+        assert_eq!(inf.unify(&a, &same_fields_same_tail), Ok(()));
+
+        let extra_same_tail = rec(&[("age", Type::Int), ("name", Type::Text)], Some(r));
+        assert_eq!(inf.unify(&a, &extra_same_tail), Err(UnifyError::CyclicRow));
+
+        let mut inf2 = Infer::default();
+        let r1 = inf2.fresh_var();
+        let r2 = inf2.fresh_var();
+        let lhs = rec(&[("a", Type::Int)], Some(r1));
+        let rhs = rec(&[("b", rec(&[("c", Type::Int)], Some(r1)))], Some(r2));
+        assert_eq!(inf2.unify(&lhs, &rhs), Err(UnifyError::CyclicRow));
+
+        let mut inf3 = Infer::default();
+        let r3 = inf3.fresh_var();
+        let open = rec(&[("a", Type::Int)], Some(r3));
+        let nested_closed = rec(
+            &[
+                ("a", Type::Int),
+                ("self", rec(&[("x", Type::Int)], Some(r3))),
+            ],
+            None,
+        );
+        assert_eq!(
+            inf3.unify(&open, &nested_closed),
+            Err(UnifyError::CyclicRow)
+        );
+
+        let mut inf4 = Infer::default();
+        let v = inf4.fresh_var();
+        assert_eq!(
+            inf4.unify(&Type::Var(v), &rec(&[("a", Type::Int)], Some(v))),
+            Err(UnifyError::CyclicRow)
+        );
+    }
+
+    #[test]
+    fn free_vars_and_substitute_vars_handle_record_fields_and_row_tails() {
+        let r = rec(&[("age", Type::Var(1)), ("name", Type::Text)], Some(2));
+        let mut fvs = BTreeSet::new();
+        free_vars(&r, &mut fvs);
+        assert_eq!(fvs, BTreeSet::from([1, 2]));
+
+        let map = BTreeMap::from([(1, 10), (2, 20)]);
+        let sub = substitute_vars(&r, &map);
+        assert_eq!(
+            sub,
+            rec(&[("age", Type::Var(10)), ("name", Type::Text)], Some(20))
+        );
     }
 }
