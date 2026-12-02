@@ -8,6 +8,7 @@ use crate::types::Type;
 use crate::value::{Callable, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::value::{Func, IoVal, Key, Value};
 use crate::CallError;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Default cap on the number of IO commands a single chain may issue.
@@ -48,6 +49,8 @@ pub enum CommandType {
     List(Box<CommandType>),
     Map(KeyType, Box<CommandType>),
     Tuple(Vec<CommandType>),
+    /// Closed structural record with named fields and typed values.
+    Record(BTreeMap<String, CommandType>),
 }
 
 impl CommandType {
@@ -63,6 +66,11 @@ impl CommandType {
         CommandType::Tuple(items)
     }
 
+    /// Builds a closed structural record command type from field names and types.
+    pub fn record(fields: BTreeMap<String, CommandType>) -> Self {
+        CommandType::Record(fields)
+    }
+
     pub(crate) fn to_type(&self) -> Type {
         match self {
             CommandType::Scalar(b) => boundary_to_type(*b),
@@ -70,6 +78,13 @@ impl CommandType {
             CommandType::List(e) => Type::List(Box::new(e.to_type())),
             CommandType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
             CommandType::Tuple(ts) => Type::Tuple(ts.iter().map(CommandType::to_type).collect()),
+            CommandType::Record(fields) => Type::Record(
+                fields
+                    .iter()
+                    .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_type()))
+                    .collect(),
+                None,
+            ),
         }
     }
 
@@ -91,6 +106,13 @@ impl CommandType {
                         .iter()
                         .zip(vals.iter())
                         .all(|(t, val)| t.matches_value(val))
+            }
+            (CommandType::Record(field_tys), Value::Record(rec)) => {
+                !field_tys.is_empty()
+                    && field_tys.len() == rec.len()
+                    && field_tys
+                        .iter()
+                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
             }
             _ => false,
         }

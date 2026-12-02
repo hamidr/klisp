@@ -174,6 +174,20 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
             }
             out.push_str("]]");
         }
+        CommandType::Record(fields) => {
+            out.push_str("[\"record\" [");
+            for (i, (k, v)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('[');
+                write_str(out, k);
+                out.push(' ');
+                write_cmd_type(out, v);
+                out.push(']');
+            }
+            out.push_str("]]");
+        }
     }
 }
 
@@ -1419,6 +1433,48 @@ fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
                 tys.push(decode_cmd_type(tn)?);
             }
             Ok(CommandType::tuple(tys))
+        }
+        "record" if items.len() == 2 => {
+            let NodeKind::Vector(fnodes, _) = &items[1].kind else {
+                return Err(ArtifactError::InvalidFormat(
+                    "expected record field vector".into(),
+                ));
+            };
+            if fnodes.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "record command type requires at least 1 field".into(),
+                ));
+            }
+            let mut fields = BTreeMap::new();
+            for fnode in fnodes {
+                let NodeKind::Vector(pair, _) = &fnode.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "expected record field [name type] pair".into(),
+                    ));
+                };
+                if pair.len() != 2 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "expected record field [name type] pair".into(),
+                    ));
+                }
+                let NodeKind::Str(raw_k) = &pair[0].kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "expected record field name".into(),
+                    ));
+                };
+                let k = decode_esc(raw_k)?;
+                if k.is_empty() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "record field name cannot be empty".into(),
+                    ));
+                }
+                if fields.insert(k, decode_cmd_type(&pair[1])?).is_some() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "duplicate field in record command type".into(),
+                    ));
+                }
+            }
+            Ok(CommandType::Record(fields))
         }
         _ => Err(ArtifactError::InvalidFormat(
             "invalid command type".to_string(),

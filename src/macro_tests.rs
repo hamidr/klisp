@@ -1625,3 +1625,62 @@ fn record_destructured_bindings_shadow_macros_in_let_fn_loop_and_match() {
         Value::Int(45)
     );
 }
+
+#[cfg(feature = "io")]
+#[test]
+fn defsyntax_hygiene_with_record_patterns_and_command_type_record_io() {
+    use crate::{BoundaryType, ChainLimits, Command, CommandSig, CommandType, Journal, StepResult};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let user_ty = CommandType::record(BTreeMap::from([
+        ("age".to_string(), CommandType::Scalar(BoundaryType::Int)),
+        ("bonus".to_string(), CommandType::Scalar(BoundaryType::Int)),
+    ]));
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .command(CommandSig::new(
+            "fetch_user",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            user_ty,
+        ));
+
+    let src = r#"
+(defsyntax with_user_age
+  ([?cmd ?extra]
+   (let [{:keys [age] :bonus bonus_val} (! ?cmd)]
+     (+ (+ age bonus_val) ?extra))))
+
+(fn ^(io _) [^int id ^int age]
+  (with_user_age (fetch_user id) age))
+"#;
+    let f = declared(&dialect, "macro_rec_io", src);
+    assert_eq!(f.signature().to_string(), "(int, int) -> (io int)");
+
+    let args = [Value::Int(1), Value::Int(5)];
+    let limits = ChainLimits::unbounded(10_000);
+    let mut journal = Journal::new();
+
+    assert_eq!(
+        f.step(&args, &journal, &limits).result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch_user".to_string(),
+                args: vec![Value::Int(1)],
+            },
+        }
+    );
+    journal.push(
+        "fetch_user",
+        vec![Value::Int(1)],
+        Value::record(BTreeMap::from([
+            (Arc::from("age"), Value::Int(30)),
+            (Arc::from("bonus"), Value::Int(7)),
+        ])),
+    );
+    assert_eq!(
+        f.step(&args, &journal, &limits).result.unwrap(),
+        StepResult::Done(Value::Int(42))
+    );
+}

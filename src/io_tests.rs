@@ -4383,3 +4383,425 @@ fn given_partial_in_pipe_map_filter_eval_map_when_inspected_then_callbacks_work(
     );
     assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
 }
+
+#[test]
+fn record_command_type_io_round_trips_journal_cache_and_rejects_mismatches() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let req_ty = CommandType::record(BTreeMap::from([
+        ("id".to_string(), CommandType::Scalar(BoundaryType::Int)),
+        ("name".to_string(), CommandType::Scalar(BoundaryType::Text)),
+    ]));
+    let item_ty = CommandType::record(BTreeMap::from([
+        ("qty".to_string(), CommandType::Scalar(BoundaryType::Int)),
+        ("tag".to_string(), CommandType::Scalar(BoundaryType::Text)),
+    ]));
+    let resp_ty = CommandType::record(BTreeMap::from([
+        ("ok".to_string(), CommandType::Scalar(BoundaryType::Bool)),
+        ("items".to_string(), CommandType::list(item_ty)),
+        ("bonus".to_string(), CommandType::Option(BoundaryType::Int)),
+    ]));
+
+    let dialect = Dialect::new()
+        .command(CommandSig::new("submit_order", vec![req_ty], resp_ty))
+        .command(CommandSig::new(
+            "audit_tag",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    let f = declare_with(
+        &dialect,
+        "record_order_flow",
+        r#"(fn ^(io _) [id name]
+             (let [{:keys [ok items bonus]} (! (submit_order {:id id :name name}))]
+               (if ok
+                 (match items
+                   '() 0
+                   (cons {:keys [qty tag]} _)
+                     (+ qty (+ (! (audit_tag tag))
+                               (match bonus nil 0 (some b) b))))
+                 -1)))"#,
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(int, text) -> (io int)");
+
+    let art_text = f.to_artifact_text();
+    let f = crate::CompiledFn::from_artifact_text(&art_text)
+        .expect("record command sig artifact round-trips");
+
+    let args = [Value::Int(7), Value::text("ada")];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let expected_req = Value::record(BTreeMap::from([
+        (Arc::from("id"), Value::Int(7)),
+        (Arc::from("name"), Value::text("ada")),
+    ]));
+
+    let s0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "submit_order".to_string(),
+                args: vec![expected_req.clone()],
+            },
+        }
+    );
+
+    let cache0_text = cache.to_text();
+    let mut cache = IoCache::from_text(&cache0_text).expect("cache round-trip with record arg");
+
+    let mut bad_field_ty_journal = Journal::new();
+    bad_field_ty_journal.push(
+        "submit_order",
+        vec![expected_req.clone()],
+        Value::record(BTreeMap::from([
+            (Arc::from("ok"), Value::text("not-a-bool")),
+            (Arc::from("items"), Value::list(vec![])),
+            (Arc::from("bonus"), Value::nil()),
+        ])),
+    );
+    assert_eq!(
+        f.step(&args, &bad_field_ty_journal, &limits).result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "submit_order".to_string(),
+        })
+    );
+
+    let mut missing_field_journal = Journal::new();
+    missing_field_journal.push(
+        "submit_order",
+        vec![expected_req.clone()],
+        Value::record(BTreeMap::from([
+            (Arc::from("ok"), Value::Bool(true)),
+            (Arc::from("items"), Value::list(vec![])),
+        ])),
+    );
+    assert_eq!(
+        f.step(&args, &missing_field_journal, &limits).result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "submit_order".to_string(),
+        })
+    );
+
+    let mut extra_field_journal = Journal::new();
+    extra_field_journal.push(
+        "submit_order",
+        vec![expected_req.clone()],
+        Value::record(BTreeMap::from([
+            (Arc::from("ok"), Value::Bool(true)),
+            (Arc::from("items"), Value::list(vec![])),
+            (Arc::from("bonus"), Value::nil()),
+            (Arc::from("unexpected"), Value::Int(1)),
+        ])),
+    );
+    assert_eq!(
+        f.step(&args, &extra_field_journal, &limits).result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "submit_order".to_string(),
+        })
+    );
+
+    let mut map_instead_of_record_journal = Journal::new();
+    map_instead_of_record_journal.push(
+        "submit_order",
+        vec![expected_req.clone()],
+        Value::Map(Arc::new(BTreeMap::new())),
+    );
+    assert_eq!(
+        f.step(&args, &map_instead_of_record_journal, &limits)
+            .result,
+        Err(CallError::ResultType {
+            index: 0,
+            command: "submit_order".to_string(),
+        })
+    );
+
+    let valid_resp = Value::record(BTreeMap::from([
+        (Arc::from("ok"), Value::Bool(true)),
+        (
+            Arc::from("items"),
+            Value::list(vec![Value::record(BTreeMap::from([
+                (Arc::from("qty"), Value::Int(4)),
+                (Arc::from("tag"), Value::text("priority")),
+            ]))]),
+        ),
+        (Arc::from("bonus"), Value::some(Value::Int(6))),
+    ]));
+    journal.push("submit_order", vec![expected_req], valid_resp);
+
+    let s1 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s1.result.unwrap(),
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "audit_tag".to_string(),
+                args: vec![Value::text("priority")],
+            },
+        }
+    );
+
+    journal.push("audit_tag", vec![Value::text("priority")], Value::Int(10));
+
+    let journal_text = journal.to_text();
+    let replayed_journal =
+        Journal::from_text(&journal_text).expect("journal with Value::Record round-trips");
+    assert_eq!(replayed_journal, journal);
+
+    let done_cached = f.step_cached(&args, &replayed_journal, &mut cache, &limits);
+    assert_eq!(
+        done_cached.result.unwrap(),
+        StepResult::Done(Value::Int(20))
+    );
+    let done_replay = f.step(&args, &replayed_journal, &limits);
+    assert_eq!(
+        done_replay.result.unwrap(),
+        StepResult::Done(Value::Int(20))
+    );
+}
+
+#[test]
+fn update_record_with_io_await_round_trips_io_cache_and_journal() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch_bonus",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+
+    let f = declare_with(
+        &dialect,
+        "update_record_io",
+        r#"(fn ^(io _) [^int base ^text who]
+             (let [user {:name who :score base}
+                   updated (update user :score (fn [s] (+ s (! (fetch_bonus s)))))]
+               (if (= (:name updated) who) (:score updated) -1)))"#,
+    )
+    .unwrap();
+    assert_eq!(f.signature().to_string(), "(int, text) -> (io int)");
+
+    let args = [Value::Int(10), Value::text("ada")];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let s0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch_bonus".to_string(),
+                args: vec![Value::Int(10)],
+            },
+        }
+    );
+
+    let cache_text = cache.to_text();
+    assert!(
+        cache_text.contains("update_record"),
+        "expected update_record frame in IoCache snapshot, got: {cache_text}"
+    );
+    let mut restored_cache =
+        IoCache::from_text(&cache_text).expect("IoCache with UpdateRecord frame round-trips");
+
+    journal.push("fetch_bonus", vec![Value::Int(10)], Value::Int(5));
+    let journal_text = journal.to_text();
+    let replayed_journal = Journal::from_text(&journal_text).expect("journal round-trips");
+
+    let done_cached = f.step_cached(&args, &replayed_journal, &mut restored_cache, &limits);
+    assert_eq!(
+        done_cached.result.unwrap(),
+        StepResult::Done(Value::Int(15))
+    );
+    let done_replay = f.step(&args, &replayed_journal, &limits);
+    assert_eq!(
+        done_replay.result.unwrap(),
+        StepResult::Done(Value::Int(15))
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn pipe_records_with_command_type_record_source_accessors_destructuring_and_sink() {
+    use crate::{CompiledFn, Limits, PipeHead, PipeStage, PipeTerminal};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let event_ty = CommandType::record(BTreeMap::from([
+        ("amount".to_string(), CommandType::Scalar(BoundaryType::Int)),
+        ("ok".to_string(), CommandType::Scalar(BoundaryType::Bool)),
+        ("tag".to_string(), CommandType::Scalar(BoundaryType::Text)),
+    ]));
+    let summary_ty = CommandType::record(BTreeMap::from([
+        ("label".to_string(), CommandType::Scalar(BoundaryType::Text)),
+        ("total".to_string(), CommandType::Scalar(BoundaryType::Int)),
+    ]));
+
+    let dialect = Dialect::new()
+        .pipe_source(CommandSig::new(
+            "stream_events",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            event_ty,
+        ))
+        .command(CommandSig::new(
+            "record_sink",
+            vec![summary_ty],
+            CommandType::Scalar(BoundaryType::Bool),
+        ));
+
+    let f = declare_with(
+        &dialect,
+        "pipe_record_blueprint",
+        r#"(fn ^(io _) [^text topic ^int scale]
+             (let [src (stream_events topic)
+                   valid (pipe/filter src :ok)
+                   summarized (pipe/map valid (fn [{:keys [amount tag]}]
+                                                {:label tag :total (* amount scale)}))
+                   sent (! (pipe/for_each summarized (fn ^(io _) [s] (! (record_sink s)))))
+                   totals (! (pipe/fold (pipe/map summarized :total) 0 (fn [acc x] (+ acc x))))]
+               (+ sent totals)))"#,
+    )
+    .expect("declare pipe_record_blueprint");
+    assert_eq!(f.signature().to_string(), "(text, int) -> (io int)");
+
+    let artifact_text = f.to_artifact_text();
+    let f =
+        CompiledFn::from_artifact_text(&artifact_text).expect("pipe record artifact round-trips");
+
+    let args = [Value::text("orders"), Value::Int(3)];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let step0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    let StepResult::Pipe {
+        index: 0,
+        terminal: term0,
+    } = step0.result.expect("step0 ok")
+    else {
+        panic!("expected StepResult::Pipe at index 0");
+    };
+
+    let PipeTerminal::ForEach { pipe, action } = &term0 else {
+        panic!("expected PipeTerminal::ForEach");
+    };
+    let PipeHead::Source { name, args: sargs } = pipe.head() else {
+        panic!("expected PipeHead::Source");
+    };
+    assert_eq!(name.as_ref(), "stream_events");
+    assert_eq!(sargs.as_slice(), &[Value::text("orders")]);
+
+    let stages: Vec<&PipeStage> = pipe.stages().collect();
+    let [PipeStage::Filter(filter_fn), PipeStage::Map(map_fn)] = stages.as_slice() else {
+        panic!("expected [Filter, Map], got {stages:?}");
+    };
+
+    let ev_ok = Value::record(BTreeMap::from([
+        (Arc::from("amount"), Value::Int(4)),
+        (Arc::from("ok"), Value::Bool(true)),
+        (Arc::from("tag"), Value::text("rush")),
+    ]));
+    let ev_bad = Value::record(BTreeMap::from([
+        (Arc::from("amount"), Value::Int(9)),
+        (Arc::from("ok"), Value::Bool(false)),
+        (Arc::from("tag"), Value::text("drop")),
+    ]));
+    let eval_limits = Limits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        f.apply_func(filter_fn, std::slice::from_ref(&ev_ok), &eval_limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        f.apply_func(filter_fn, &[ev_bad], &eval_limits)
+            .result
+            .unwrap(),
+        Value::Bool(false)
+    );
+
+    let mapped = f.apply_func(map_fn, &[ev_ok], &eval_limits).result.unwrap();
+    let expected_summary = Value::record(BTreeMap::from([
+        (Arc::from("label"), Value::text("rush")),
+        (Arc::from("total"), Value::Int(12)),
+    ]));
+    assert_eq!(mapped, expected_summary);
+
+    let mut sink_journal = Journal::new();
+    assert_eq!(
+        f.step_func(
+            action,
+            std::slice::from_ref(&mapped),
+            &sink_journal,
+            &limits
+        )
+        .result
+        .unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "record_sink".to_string(),
+                args: vec![expected_summary.clone()],
+            },
+        }
+    );
+    sink_journal.push(
+        "record_sink",
+        vec![expected_summary.clone()],
+        Value::Bool(true),
+    );
+    assert_eq!(
+        f.step_func(action, &[mapped], &sink_journal, &limits)
+            .result
+            .unwrap(),
+        StepResult::Done(Value::Bool(true))
+    );
+
+    let cmd0 = term0.to_journal_command();
+    journal.push(cmd0.name, cmd0.args, Value::Int(1));
+
+    let step1 = f.step_cached(&args, &journal, &mut cache, &limits);
+    let StepResult::Pipe {
+        index: 1,
+        terminal: term1,
+    } = step1.result.expect("step1 ok")
+    else {
+        panic!("expected StepResult::Pipe at index 1");
+    };
+    let PipeTerminal::Fold {
+        pipe: fold_pipe, ..
+    } = &term1
+    else {
+        panic!("expected PipeTerminal::Fold");
+    };
+    let fold_stages: Vec<&PipeStage> = fold_pipe.stages().collect();
+    let [PipeStage::Filter(_), PipeStage::Map(_), PipeStage::Map(total_accessor)] =
+        fold_stages.as_slice()
+    else {
+        panic!("expected [Filter, Map, Map(:total)], got {fold_stages:?}");
+    };
+    assert_eq!(
+        f.apply_func(total_accessor, &[expected_summary], &eval_limits)
+            .result
+            .unwrap(),
+        Value::Int(12)
+    );
+
+    let cmd1 = term1.to_journal_command();
+    journal.push(cmd1.name, cmd1.args, Value::Int(12));
+    assert_eq!(
+        f.step_cached(&args, &journal, &mut cache, &limits)
+            .result
+            .unwrap(),
+        StepResult::Done(Value::Int(13))
+    );
+}

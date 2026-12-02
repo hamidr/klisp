@@ -421,3 +421,39 @@ fn given_module_defs_with_partial_when_declared_then_calls_work_and_polymorphic_
         "expected SCC rejection for standalone arity-polymorphic helper, got:\n{err}"
     );
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn row_polymorphic_module_defs_instantiate_across_distinct_record_shapes() {
+    let source = r#"
+(def adult? (fn [{:keys [age]}] (>= age 18)))
+(def bump_age (fn [r] (update r :age (fn [a] (+ a 1)))))
+(def check_two (fn [^int a ^int b]
+  (let [u1 (bump_age {:name "ada" :age a})
+        u2 (bump_age {:age b :active true :role "guest"})]
+    (+ (if (adult? u1) 10 0)
+       (if (adult? u2) 1 0)))))
+"#;
+    let m = declare_module(&Dialect::new(), "row_poly_mod", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("row_poly_mod", source)));
+
+    assert!(m.get("adult?").is_none());
+    assert!(m.get("bump_age").is_none());
+    let check = m.get("check_two").expect("scalar boundary def is public");
+    assert_eq!(check.signature().to_string(), "(int, int) -> int");
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        check
+            .call(&[Value::Int(17), Value::Int(16)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(10)
+    );
+    assert_eq!(
+        check
+            .call(&[Value::Int(10), Value::Int(20)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(1)
+    );
+}
