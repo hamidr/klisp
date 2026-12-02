@@ -55,22 +55,31 @@ artifact format version bumps.
      corresponding target binding type.
    - `recur` returns a fresh polymorphic type variable so `(if done acc (recur
      ...))` unifies cleanly with `acc`.
-   - Every `loop` must have at least one statically reachable non-`recur` exit
-     path; a degenerate `loop` whose every branch unconditionally ends in
+   - Every `loop`, and every `fn` body that contains a `recur` targeting that
+     `fn`, must have at least one statically reachable non-`recur` exit path;
+     a degenerate loop or `fn` whose every branch unconditionally ends in
      `recur` is rejected at compile time.
 
 3. **Bytecode compilation (`src/bytecode.rs`).**
-   - For `loop`: compile each `(pat, init)` binding like `let`, record
-     `loop_start = current_ip()`, and compile `body` with the loop target on
-     the compiler's target stack.
-   - For `fn`: push the function's parameter slots with `target_ip = 0` onto
-     the compiler's target stack before compiling the body (jumping to `ip = 0`
-     precedes `Op::WrapIoDone` on `^(io _)` functions, so IO results are never
-     double-wrapped).
+   - For `loop`: compile each `(pat, init)` binding like `let` (recording each
+     binding's allocated slot or `PatRule` with its already-allocated target
+     slots), record `loop_start = current_ip()`, and compile `body` with the
+     loop target on the compiler's target stack.
+   - For `fn`: push the function's allocated parameter slots (which start at
+     slot `captures.len()` after closure captures per `src/bytecode.rs:150-157`,
+     so captured slots are never overwritten) with `target_ip = 0` onto the
+     compiler's target stack before compiling the body. `recur` tail-position
+     checking is independent of `Op::TailCall`'s `!wrap_io` guard
+     (`src/bytecode.rs:163`), and jumping to `ip = 0` precedes `Op::WrapIoDone`
+     on `^(io _)` functions so IO results are never double-wrapped.
    - For `recur`: evaluate all argument expressions onto the operand stack
      (preserving old locals during evaluation), then pop in reverse order and
-     bind each into its target pattern/slot via `Op::StoreLocal` (and tuple
-     destructuring ops for tuple patterns), followed by `Op::Jump(target_ip)`.
+     rebind each into its target slot via `Op::StoreLocal` or its saved
+     `PatRule` via `Op::TryMatch` + `Op::Jump` + `Op::NoMatch` (matching
+     `Kind::Let` in `src/bytecode.rs:328-342`), followed by `Op::Jump(target_ip)`.
+   - Extend `collect_lambda_captures` (`src/bytecode.rs:394`) to walk
+     `Kind::Loop` (adding loop-bound pattern variables to `bound`) and
+     `Kind::Recur` argument expressions.
 
 4. **Macro hygiene (`src/macros.rs`, `macros` feature).**
    Add `hygiene_loop` alongside `hygiene_let`, `hygiene_fn`, and
