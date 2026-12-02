@@ -386,6 +386,17 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: Vec<Value>,
         pos: Pos,
     ) -> Result<CallFrame, Stop> {
+        self.make_frame_reusing(chunk_id, captures, args, pos, Vec::new())
+    }
+
+    fn make_frame_reusing(
+        &mut self,
+        chunk_id: u32,
+        captures: &[Value],
+        args: Vec<Value>,
+        pos: Pos,
+        mut locals: Vec<Value>,
+    ) -> Result<CallFrame, Stop> {
         let Some(chunk) = self.program.chunks.get(chunk_id as usize) else {
             return body_error("invalid bytecode chunk id", pos);
         };
@@ -401,7 +412,10 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
         let total = usize::from(chunk.locals_count).max(captures.len() + args.len());
         self.alloc_values(total)?;
-        let mut locals = Vec::with_capacity(total);
+        locals.clear();
+        if locals.capacity() < total {
+            locals.reserve(total - locals.capacity());
+        }
         locals.extend_from_slice(captures);
         locals.extend(args);
         locals.resize(total, Value::nil());
@@ -709,13 +723,19 @@ impl<'p, 'l> Machine<'p, 'l> {
                 ref captures,
             })) => {
                 if is_tail {
-                    let new_frame = self.make_frame(chunk_id, captures, args, pos)?;
-                    if let Some(last) = frames.last_mut() {
-                        let old = std::mem::replace(last, new_frame);
-                        self.release_frame(&old);
-                    } else {
-                        frames.push(new_frame);
-                    }
+                    let reused = match frames.pop() {
+                        Some(old) => {
+                            self.release_frame(&old);
+                            match old {
+                                CallFrame::Bytecode { locals, .. } => locals,
+                                _ => Vec::new(),
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    let new_frame =
+                        self.make_frame_reusing(chunk_id, captures, args, pos, reused)?;
+                    frames.push(new_frame);
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 } else {
