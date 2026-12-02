@@ -196,4 +196,4 @@ and algebraic user-defined types (`defrecord`, sum types).
 - [x] G1 `cargo test` passes covering record literals, row-polymorphic inference, `:k` accessors, `{:keys [...]}`/`{:k pat}` destructuring, `^{...}` hints, `assoc`/`update`, compile-time errors, `BudgetExceeded`, and artifact round-trip (after: T4)
 - [x] G2 `cargo test --all-features` passes covering `CommandType::Record` IO commands, `!`/`io/await` in `(update rec :k f)` with `IoCache` resume, `Journal` replay, threaded `(pipe {:k T})` blueprints, and `defsyntax` macro hygiene (after: T5)
 - [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T6)
-- [ ] G4 Existing stored-journal and artifact corpus tests under `tests/` and `klisp-lazyflow` bridge tests (`cargo test --manifest-path klisp-lazyflow/Cargo.toml`) pass unchanged (after: T5)
+- [x] G4 Existing stored-journal and artifact corpus tests under `tests/` and `klisp-lazyflow` bridge tests (`cargo test --manifest-path klisp-lazyflow/Cargo.toml`) pass unchanged (after: T5)
