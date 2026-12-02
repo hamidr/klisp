@@ -4,7 +4,7 @@ title: Clojure prelude macros and immutable map and set builtins
 status: proposed
 date: 2026-12-02
 status_date: 2026-12-02
-summary: Add threading/option/defn macros to STANDARD_PRELUDE and 15 pure map and set builtins without VM or codec changes
+summary: Add 8 macros to STANDARD_PRELUDE and 20 pure map/set builtins (with variadic assoc/dissoc/merge)
 depends_on: [ADR-002, ADR-004, ADR-006]
 supersedes: []
 superseded_by: []
@@ -22,9 +22,9 @@ superseded_by: []
 In practice, writing everyday functions feels cramped because the standard
 library exposes only read-only lookup (`get_or` for maps, `contains` for sets)
 and lacks idiomatic Clojure composition macros. Authors cannot functionally
-transform maps or sets, thread values through `pipe/*` or list pipelines
-without deep nesting, bind optional results concisely, or define module
-functions with `defn`.
+transform maps or sets, round-trip them with lists, thread values through
+`pipe/*` or option-returning lookups without deep nesting, bind optional
+results concisely, or define module functions with `defn`.
 
 Larger ergonomic additions discussed alongside this work (`loop`/`recur` and
 typed records with `:keyword` values and `{:keys [...]}` destructuring) require
@@ -34,42 +34,62 @@ follow-up ADRs.
 ## Decision
 
 1. **Expand `STANDARD_PRELUDE` (`prelude/standard.klisp`, `macros` feature).**
-   Add six hygienic `defsyntax` macros using Clojure kebab-case naming, leaving
-   the zero-feature core and macro-free `CompiledFn::expanded()` untouched:
+   Add eight hygienic `defsyntax` macros using `snake_case` for multi-word
+   names (matching existing `get_or`, `is_nil`, `to_float`, `pipe/*`) and
+   Clojure arrow symbols for threading, leaving the zero-feature core and
+   macro-free `CompiledFn::expanded()` untouched:
    - Threading: `->`, `->>`, and `as->` (matching both `(?f ?args ...)` list
      steps and bare-symbol `?f` steps via existing `PatElem::List(SeqPattern)`
      support in `src/macros.rs`).
-   - Option binding: `if-let` (`(if-let [x opt] then else)` expanding to
-     `(match opt nil else (some x) then)`) and `when-let`
-     (`(when-let [x opt] body)` returning `(option R)`, expanding to
-     `(match opt nil nil (some x) (some body))`).
+   - Option threading: `some->` and `some->>`, starting from an `(option T)`
+     value and threading through steps that each return `(option U)`,
+     short-circuiting to `nil` on `nil` without double-wrapping `option`.
+   - Option binding: `if_let` (`(if_let [x opt] then else)` expanding to
+     `(match opt nil else (some x) then)`) and `when_let`
+     (`(when_let [x opt] body)` returning `(option R)`, expanding to
+     `(match opt nil nil (some x) (some body))`; authors whose `body` already
+     returns `(option R)` use `some->` / `some->>`).
    - Module sugar: `defn` supporting both `(defn name [params] body)` and
      `(defn name ^ret [params] body)` expanding to `(def name (fn ...))`.
 
-2. **Add 15 pure map and set builtins (`src/builtins.rs`, `src/typer.rs`).**
+2. **Add 20 pure map and set builtins (`src/builtins.rs`, `src/typer.rs`).**
    Use flat Clojure names for maps (the primary collection) and `set/*` for
    sets so names never collide across collection types in klisp's non-overloaded
    Hindley-Milner typer. Every builtin that allocates a new map, set, or list
    charges the call's `Budget`, and list-producing builtins emit elements in
-   deterministic `BTreeMap`/`BTreeSet` key order:
-   - **Maps (9)**:
+   deterministic `BTreeMap`/`BTreeSet` key order. Following the existing
+   variadic-call pattern used by `str` in `src/typer.rs`, direct calls to
+   `assoc`, `dissoc`, and `merge` accept multiple keys/maps in one allocation
+   while retaining their canonical fixed arity when passed as first-class
+   function values:
+   - **Maps (12)**:
      - `get`: `(map K V), K -> (option V)`
-     - `assoc`: `(map K V), K, V -> (map K V)`
-     - `dissoc`: `(map K V), K -> (map K V)`
+     - `assoc`: `(map K V), K, V -> (map K V)`; direct calls accept `1 + 2n`
+       args (`n >= 1`), inserting pairs left-to-right
+     - `dissoc`: `(map K V), K -> (map K V)`; direct calls accept `1 + n` args
+       (`n >= 1`)
      - `update`: `(map K V), K, (V -> V) -> (map K V)` (no-op if key is absent)
-     - `update_or`: `(map K V), K, V, (V -> V) -> (map K V)` (uses default `V`
-       when key is absent, then applies callback or inserts transformed value)
-     - `merge`: `(map K V), (map K V) -> (map K V)` (right-biased on conflict)
+     - `update_or`: `(map K V), K, V, (V -> V) -> (map K V)` (always runs `f`
+       on `(get_or m k default)` and stores the result at `k`, matching
+       Clojure's `(update m k (fnil f default))`)
+     - `merge`: `(map K V), (map K V) -> (map K V)` (right-biased on conflict;
+       direct calls accept `>= 2` maps left-to-right)
      - `keys`: `(map K V) -> (list K)`
      - `vals`: `(map K V) -> (list V)`
+     - `entries`: `(map K V) -> (list (tuple K V))`
+     - `from_entries`: `(list (tuple K V)) -> (map K V)` (last duplicate key
+       wins, matching `merge`)
      - `has_key`: `(map K V), K -> bool`
-   - **Sets (6)**:
+     - `map_len`: `(map K V) -> int` (O(1))
+   - **Sets (8)**:
      - `set/conj`: `(set K), K -> (set K)`
      - `set/disj`: `(set K), K -> (set K)`
      - `set/union`: `(set K), (set K) -> (set K)`
      - `set/intersection`: `(set K), (set K) -> (set K)`
      - `set/difference`: `(set K), (set K) -> (set K)`
      - `set/to_list`: `(set K) -> (list K)`
+     - `set/from_list`: `(list K) -> (set K)`
+     - `set/len`: `(set K) -> int` (O(1))
 
 3. **Exclude mutable atoms.** Shared mutable state breaks deterministic replay
    (`PRD-001`) and belongs in host-registered IO commands (`Dialect::command` +
@@ -85,9 +105,12 @@ follow-up ADRs.
   improvements behind the largest type-system and codec change; klisp has no
   collection-polymorphic overloading, so homogeneous map builtins do not couple
   to record field access.
-- **Promote `->`, `->>`, `defn`, `if-let`, `when-let` to core syntax:**
-  bloats the zero-feature core and duplicates `defsyntax` expansion already
-  owned by `STANDARD_PRELUDE`.
+- **Promote threading/option/defn macros to core syntax:** bloats the
+  zero-feature core and duplicates `defsyntax` expansion already owned by
+  `STANDARD_PRELUDE`.
+- **Kebab-case `if-let` / `when-let` alongside `snake_case` builtins:** forces
+  authors to remember which multi-word names use `-` vs `_`; `snake_case`
+  stays uniform with `get_or`, `is_nil`, `to_float`, and `pipe/*`.
 - **Namespaced `map/*` for maps, or flat `conj`/`union` for sets:** `map/*`
   adds friction to the most common collection, while flat `conj`/`union`
   creates ambiguity with lists and general names without ad-hoc overloading.
@@ -100,28 +123,31 @@ follow-up ADRs.
 ## Consequences
 
 - Hosts enabling `STANDARD_PRELUDE` gain idiomatic Clojure threading, option
-  binding, and `defn` syntax with no bytecode format or codec changes.
+  threading/binding, and `defn` syntax with no bytecode format or codec changes.
 - All hosts (including default zero-feature builds) gain functional map and set
-  transformations with deterministic ordering and bounded memory accounting.
+  transformations, list round-trips, O(1) sizes, and variadic `assoc`/`dissoc`/
+  `merge` with deterministic ordering and bounded memory accounting.
 - `CompiledFn` artifacts, `Journal` logs, and `IoCache` snapshots remain
   backward-compatible: new builtins are referenced by name in bytecode
   constants, and macros expand away before lowering.
 - `update` and `update_or` invoke a klisp closure from a builtin (like `map`,
-  `filter`, and `fold`), so they must work cleanly inside `^(io _)` functions
-  with `!` / `io/await` if callbacks perform IO, or follow the same callback
-  lowering path used by `map`/`filter`/`fold`.
+  `filter`, and `fold`), so they must follow the same callback lowering path
+  used by `map`/`filter`/`fold` to work cleanly with `!` / `io/await` inside
+  `^(io _)` functions.
 - `loop`/`recur` (Phase 2) and typed records with `:keyword` values and
   `{:keys [...]}` destructuring (Phase 3) remain follow-up ADRs.
 
 ## Measurement plan
 
 - `cargo test` passes with unit tests covering typing, evaluation, edge cases
-  (missing keys, key overwrite, empty maps/sets, deterministic `keys`/`vals`/
-  `set/to_list` order), and `BudgetExceeded` enforcement for all 15 builtins.
+  (missing keys, key overwrite, variadic `assoc`/`dissoc`/`merge`, duplicate
+  keys in `from_entries`, empty maps/sets, deterministic `keys`/`vals`/
+  `entries`/`set/to_list` order, O(1) `map_len`/`set/len`), and
+  `BudgetExceeded` enforcement for all 20 builtins.
 - `cargo test --all-features` passes with macro expansion and execution tests
-  for `->`, `->>`, `as->`, `if-let`, `when-let`, and `defn` (including
-  `CompiledFn::expanded()` round-trip and `io/await` interaction with `update`
-  / `update_or` callbacks).
+  for `->`, `->>`, `as->`, `some->`, `some->>`, `if_let`, `when_let`, and
+  `defn` (including `CompiledFn::expanded()` round-trip and `io/await`
+  interaction with `update` / `update_or` callbacks).
 - `cargo test --doc --all-features` and
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with
   updated documentation.
