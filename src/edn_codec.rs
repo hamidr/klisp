@@ -48,6 +48,20 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
 }
 
 #[cfg(feature = "io")]
+pub(crate) fn write_record_key(out: &mut String, key: &str) {
+    out.push(':');
+    out.push_str(key);
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn decode_record_key<'e>(node: &Node<'e>) -> Option<&'e str> {
+    match node.kind {
+        NodeKind::Key(k) => Some(k.strip_prefix(':').unwrap_or(k)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "io")]
 pub(crate) fn write_tuple<T, F>(out: &mut String, items: &[T], mut write_item: F)
 where
     F: FnMut(&mut String, &T),

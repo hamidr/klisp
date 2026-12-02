@@ -113,6 +113,7 @@ fn push_if_nested(val: &mut Value, out: &mut Vec<Value>) {
             | Value::List(_)
             | Value::Tuple(_)
             | Value::Map(_)
+            | Value::Record(_)
             | Value::Option(Some(_))
             | Value::Pipe(_)
     ) {
@@ -202,6 +203,11 @@ fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
         Value::Map(map) => {
             if let Some(map) = Arc::get_mut(map) {
                 out.extend(std::mem::take(map).into_values());
+            }
+        }
+        Value::Record(rec) => {
+            if let Some(rec) = Arc::get_mut(rec) {
+                out.extend(std::mem::take(rec).into_values());
             }
         }
         Value::Option(Some(inner)) => {
@@ -1087,6 +1093,7 @@ pub enum Value {
     List(ListVal),
     Tuple(Arc<Vec<Value>>),
     Map(Arc<BTreeMap<Key, Value>>),
+    Record(Arc<BTreeMap<Arc<str>, Value>>),
     Set(Arc<BTreeSet<Key>>),
     Option(Option<Arc<Value>>),
     Func(Func),
@@ -1109,6 +1116,10 @@ impl Value {
         Value::Tuple(Arc::new(items))
     }
 
+    pub fn record(fields: BTreeMap<Arc<str>, Value>) -> Value {
+        Value::Record(Arc::new(fields))
+    }
+
     pub fn some(v: Value) -> Value {
         Value::Option(Some(Arc::new(v)))
     }
@@ -1127,6 +1138,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
             Value::Map(_) => "map",
+            Value::Record(_) => "record",
             Value::Set(_) => "set",
             Value::Option(_) => "option",
             Value::Func(_) => "function",
@@ -1166,6 +1178,7 @@ impl Value {
             Value::List(l) => saturating_sum(l.as_slice().iter().map(|v| each(word, v))),
             Value::Tuple(items) => saturating_sum(items.iter().map(|v| each(word, v))),
             Value::Map(m) => saturating_sum(m.values().map(|v| each(word * 2, v))),
+            Value::Record(r) => saturating_sum(r.iter().map(|(k, v)| each(word * 2 + k.len(), v))),
             Value::Set(s) => s.len().saturating_mul(word),
             Value::Option(Some(v)) => each(word, v),
             #[cfg(feature = "io")]
@@ -1262,6 +1275,7 @@ impl PartialEq for Value {
             (Value::List(a), Value::List(b)) => a.as_slice() == b.as_slice(),
             (Value::Tuple(a), Value::Tuple(b)) => a == b,
             (Value::Map(a), Value::Map(b)) => a == b,
+            (Value::Record(a), Value::Record(b)) => a == b,
             (Value::Set(a), Value::Set(b)) => a == b,
             (Value::Option(a), Value::Option(b)) => a == b,
             _ => false,
@@ -1357,6 +1371,16 @@ impl fmt::Display for Value {
                 }
                 f.write_str("}")
             }
+            Value::Record(r) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in r.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, ":{k} {v}")?;
+                }
+                f.write_str("}")
+            }
             Value::Set(s) => {
                 f.write_str("#{")?;
                 for (i, k) in s.iter().enumerate() {
@@ -1444,5 +1468,65 @@ mod pipe_drop_tests {
             }
             drop(value);
         });
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+
+    fn make_rec(pairs: &[(&str, Value)]) -> Value {
+        let mut fields = BTreeMap::new();
+        for (k, v) in pairs {
+            fields.insert(Arc::from(*k), v.clone());
+        }
+        Value::record(fields)
+    }
+
+    #[test]
+    fn given_record_with_unsorted_inserts_when_displayed_and_compared_then_keys_are_sorted_and_structural_eq_holds(
+    ) {
+        let r1 = make_rec(&[("name", Value::text("ada")), ("age", Value::Int(30))]);
+        let r2 = make_rec(&[("age", Value::Int(30)), ("name", Value::text("ada"))]);
+        let r3 = make_rec(&[("age", Value::Int(31)), ("name", Value::text("ada"))]);
+
+        assert_eq!(r1, r2);
+        assert_ne!(r1, r3);
+        assert_eq!(r1.type_name(), "record");
+        assert_eq!(format!("{r1}"), "{:age 30, :name \"ada\"}");
+    }
+
+    #[test]
+    fn given_record_value_when_heap_bytes_checked_then_it_accounts_for_keys_and_nested_values() {
+        let inner = make_rec(&[("city", Value::text("paris"))]);
+        let outer = make_rec(&[("addr", inner.clone()), ("id", Value::Int(7))]);
+        let word = std::mem::size_of::<Value>();
+        let expected_inner = word * 2 + "city".len() + "paris".len();
+        let expected_outer = (word * 2 + "addr".len() + expected_inner) + (word * 2 + "id".len());
+
+        assert_eq!(inner.heap_bytes(), expected_inner);
+        assert_eq!(outer.heap_bytes(), expected_outer);
+    }
+
+    #[test]
+    fn given_2000_deep_closure_record_chain_when_dropped_on_256k_stack_then_it_does_not_overflow() {
+        std::thread::Builder::new()
+            .name("drop-deep-closure-record".into())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut value = Value::Int(0);
+                for _ in 0..2000 {
+                    let rec = make_rec(&[("next", value)]);
+                    let closure = Func(Callable::Closure {
+                        chunk_id: 0,
+                        captures: Arc::new(vec![rec]),
+                    });
+                    value = Value::Func(closure);
+                }
+                drop(value);
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
     }
 }

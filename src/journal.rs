@@ -1,6 +1,6 @@
 use crate::edn_codec::{
-    check_text_limits, decode_tuple_items, find_field, is_eof_blank, unescape_str, write_char,
-    write_float, write_key, write_str, write_tuple,
+    check_text_limits, decode_record_key, decode_tuple_items, find_field, is_eof_blank,
+    unescape_str, write_char, write_float, write_key, write_record_key, write_str, write_tuple,
 };
 use crate::io::Journal;
 use crate::syntax::SourceLimits;
@@ -97,6 +97,18 @@ fn write_value(out: &mut String, v: &Value) {
                     out.push(' ');
                 }
                 write_key(out, k);
+                out.push(' ');
+                write_value(out, val);
+            }
+            out.push('}');
+        }
+        Value::Record(r) => {
+            out.push('{');
+            for (i, (k, val)) in r.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_record_key(out, k);
                 out.push(' ');
                 write_value(out, val);
             }
@@ -270,8 +282,33 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
             Ok(Value::list(vals))
         }
         NodeKind::Map(pairs, _) => {
+            if pairs.is_empty() {
+                return Ok(Value::Map(Arc::new(BTreeMap::new())));
+            }
+            let first_is_record_key = decode_record_key(&pairs[0].0).is_some();
+            if first_is_record_key {
+                let mut rec = BTreeMap::new();
+                for (k, v) in pairs {
+                    let Some(field) = decode_record_key(k) else {
+                        return Err(JournalError::InvalidFormat(
+                            "mixed record and map keys".to_string(),
+                        ));
+                    };
+                    if rec.insert(Arc::from(field), decode_value(v)?).is_some() {
+                        return Err(JournalError::InvalidFormat(format!(
+                            "duplicate record key :{field}"
+                        )));
+                    }
+                }
+                return Ok(Value::Record(Arc::new(rec)));
+            }
             let mut map = BTreeMap::new();
             for (k, v) in pairs {
+                if decode_record_key(k).is_some() {
+                    return Err(JournalError::InvalidFormat(
+                        "mixed record and map keys".to_string(),
+                    ));
+                }
                 let key = decode_value(k)?
                     .key()
                     .ok_or_else(|| JournalError::InvalidFormat("invalid map key".to_string()))?;
@@ -282,5 +319,47 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
         _ => Err(JournalError::InvalidFormat(
             "unsupported value in journal".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod record_journal_tests {
+    use super::*;
+
+    #[test]
+    fn given_journal_with_record_and_empty_map_when_round_tripped_then_record_and_empty_map_stay_distinct(
+    ) {
+        let mut fields = BTreeMap::new();
+        fields.insert(Arc::from("age"), Value::Int(30));
+        fields.insert(Arc::from("name"), Value::text("ada"));
+        let rec = Value::record(fields);
+        let empty_map = Value::Map(Arc::new(BTreeMap::new()));
+
+        let mut journal = Journal::new();
+        journal.push("save", vec![rec.clone(), empty_map.clone()], rec.clone());
+
+        let text = to_text(&journal);
+        assert!(text.contains("{:age 30 :name \"ada\"}"));
+        assert!(text.contains("{}"));
+
+        let decoded = from_text(&text).expect("decode journal");
+        assert_eq!(decoded.entries().len(), 1);
+        assert_eq!(decoded.entries()[0].args, vec![rec.clone(), empty_map]);
+        assert_eq!(decoded.entries()[0].result, rec);
+    }
+
+    #[test]
+    fn given_journal_with_mixed_record_and_map_keys_or_duplicate_keys_when_decoded_then_rejected() {
+        let mixed = r#"{:version 1 :entries [{:command "c" :args [] :result {:a 1 "b" 2}}]}"#;
+        assert!(matches!(
+            from_text(mixed),
+            Err(JournalError::InvalidFormat(_))
+        ));
+
+        let dup = r#"{:version 1 :entries [{:command "c" :args [] :result {:a 1 :a 2}}]}"#;
+        assert!(matches!(
+            from_text(dup),
+            Err(JournalError::InvalidFormat(_))
+        ));
     }
 }

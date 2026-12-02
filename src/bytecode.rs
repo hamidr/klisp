@@ -19,6 +19,7 @@ pub(crate) enum PatRule {
     Nil,
     Some(Box<PatRule>),
     Tuple(Vec<PatRule>),
+    Record(Vec<(Arc<str>, PatRule)>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +46,10 @@ pub(crate) enum Op {
     MakeTuple(u16),
     MakeSet(u16),
     MakeMap(u16),
+    MakeRecord(Vec<Arc<str>>),
+    GetField(Arc<str>),
+    SetFields(Vec<Arc<str>>),
+    UpdateField(Arc<str>),
     JumpIfFalse(u32),
     Jump(u32),
     TryMatch {

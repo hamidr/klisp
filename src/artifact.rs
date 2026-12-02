@@ -5,7 +5,9 @@ use crate::edn_codec::{
     check_text_limits, find_field, is_eof_blank, unescape_str, write_char, write_float, write_str,
 };
 #[cfg(feature = "io")]
-use crate::edn_codec::{decode_tuple_items, write_key, write_tuple};
+use crate::edn_codec::{
+    decode_record_key, decode_tuple_items, write_key, write_record_key, write_tuple,
+};
 #[cfg(feature = "io")]
 use crate::eval::CallFrame;
 use crate::eval::Program;
@@ -316,6 +318,36 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
+        Op::MakeRecord(keys) => {
+            out.push_str("[\"record\" [");
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_str(out, k);
+            }
+            out.push_str("]]");
+        }
+        Op::GetField(field) => {
+            out.push_str("[\"get_field\" ");
+            write_str(out, field);
+            out.push(']');
+        }
+        Op::SetFields(keys) => {
+            out.push_str("[\"set_fields\" [");
+            for (i, k) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_str(out, k);
+            }
+            out.push_str("]]");
+        }
+        Op::UpdateField(field) => {
+            out.push_str("[\"update_field\" ");
+            write_str(out, field);
+            out.push(']');
+        }
         Op::JumpIfFalse(t) => {
             out.push_str("[\"jfalse\" ");
             out.push_str(&t.to_string());
@@ -399,6 +431,20 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
                     out.push(' ');
                 }
                 write_pat_rule(out, r);
+            }
+            out.push_str("]]");
+        }
+        PatRule::Record(fields) => {
+            out.push_str("[\"record\" [");
+            for (i, (k, r)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('[');
+                write_str(out, k);
+                out.push(' ');
+                write_pat_rule(out, r);
+                out.push(']');
             }
             out.push_str("]]");
         }
@@ -648,6 +694,33 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             write_rt_value(out, &Value::Map(Arc::clone(map)));
             out.push(' ');
             write_key(out, key);
+            out.push(' ');
+            match pending {
+                None => out.push_str("[\"none\"]"),
+                Some((func, arg)) => {
+                    out.push_str("[\"some\" ");
+                    write_rt_value(out, func);
+                    out.push(' ');
+                    write_rt_value(out, arg);
+                    out.push(']');
+                }
+            }
+            out.push_str(" [");
+            out.push_str(&pos.line.to_string());
+            out.push(' ');
+            out.push_str(&pos.col.to_string());
+            out.push_str("]]");
+        }
+        CallFrame::UpdateRecord {
+            record,
+            field,
+            pending,
+            pos,
+        } => {
+            out.push_str("[\"update_record\" ");
+            write_rt_value(out, &Value::Record(Arc::clone(record)));
+            out.push(' ');
+            write_str(out, field);
             out.push(' ');
             match pending {
                 None => out.push_str("[\"none\"]"),
@@ -988,6 +1061,18 @@ fn write_rt_value(out: &mut String, v: &Value) {
                     out.push(' ');
                 }
                 write_key(out, k);
+                out.push(' ');
+                write_rt_value(out, val);
+            }
+            out.push('}');
+        }
+        Value::Record(r) => {
+            out.push('{');
+            for (i, (k, val)) in r.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_record_key(out, k);
                 out.push(' ');
                 write_rt_value(out, val);
             }
@@ -1513,6 +1598,66 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
         ("tuple", [_, n]) => Ok(Op::MakeTuple(decode_u16(n)?)),
         ("set", [_, n]) => Ok(Op::MakeSet(decode_u16(n)?)),
         ("map", [_, n]) => Ok(Op::MakeMap(decode_u16(n)?)),
+        (
+            "record",
+            [_, Node {
+                kind: NodeKind::Vector(knodes, _),
+                ..
+            }],
+        ) => {
+            if knodes.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "record op requires at least one key".to_string(),
+                ));
+            }
+            let mut keys = Vec::with_capacity(knodes.len());
+            for kn in knodes {
+                let NodeKind::Str(s) = &kn.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "record key must be string".to_string(),
+                    ));
+                };
+                keys.push(Arc::from(decode_esc(s)?));
+            }
+            Ok(Op::MakeRecord(keys))
+        }
+        (
+            "get_field",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Op::GetField(Arc::from(decode_esc(s)?))),
+        (
+            "set_fields",
+            [_, Node {
+                kind: NodeKind::Vector(knodes, _),
+                ..
+            }],
+        ) => {
+            if knodes.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "set_fields op requires at least one key".to_string(),
+                ));
+            }
+            let mut keys = Vec::with_capacity(knodes.len());
+            for kn in knodes {
+                let NodeKind::Str(s) = &kn.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "set_fields key must be string".to_string(),
+                    ));
+                };
+                keys.push(Arc::from(decode_esc(s)?));
+            }
+            Ok(Op::SetFields(keys))
+        }
+        (
+            "update_field",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Op::UpdateField(Arc::from(decode_esc(s)?))),
         ("jfalse", [_, t]) => Ok(Op::JumpIfFalse(decode_u32(t)?)),
         ("jump", [_, t]) => Ok(Op::Jump(decode_u32(t)?)),
         ("match", [_, t, r]) => Ok(Op::TryMatch {
@@ -1595,6 +1740,33 @@ fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
             }
             Ok(PatRule::Tuple(rules))
         }
+        (
+            "record",
+            [_, Node {
+                kind: NodeKind::Vector(fnodes, _),
+                ..
+            }],
+        ) => {
+            let mut fields = Vec::with_capacity(fnodes.len());
+            for fnode in fnodes {
+                let NodeKind::Vector(pair, _) = &fnode.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "record pat entry must be [key rule]".to_string(),
+                    ));
+                };
+                let [Node {
+                    kind: NodeKind::Str(k),
+                    ..
+                }, rnode] = pair.as_slice()
+                else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "record pat entry must be [key rule]".to_string(),
+                    ));
+                };
+                fields.push((Arc::from(decode_esc(k)?), decode_pat_rule(rnode)?));
+            }
+            Ok(PatRule::Record(fields))
+        }
         _ => Err(ArtifactError::InvalidFormat(format!(
             "invalid pat rule `{tag}`"
         ))),
@@ -1655,6 +1827,16 @@ fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError
                     }
                     verify_pat_rule(rule, chunk.locals_count)?;
                 }
+                Op::MakeRecord(keys) if keys.is_empty() => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "record op requires at least one key".to_string(),
+                    ));
+                }
+                Op::SetFields(keys) if keys.is_empty() => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "set_fields op requires at least one key".to_string(),
+                    ));
+                }
                 _ => {}
             }
         }
@@ -1713,6 +1895,39 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height = height - count + 1;
             }
+            Op::MakeRecord(keys) => {
+                let count = keys.len();
+                if height < count {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height = height - count + 1;
+            }
+            Op::GetField(_) => {
+                if height < 1 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+            }
+            Op::SetFields(keys) => {
+                let need = keys.len() + 1;
+                if height < need {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height = height - need + 1;
+            }
+            Op::UpdateField(_) => {
+                if height < 2 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height -= 1;
+            }
             Op::Call(argc) | Op::TailCall(argc) => {
                 let need = usize::from(*argc) + 1;
                 if height < need {
@@ -1755,6 +1970,12 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
         PatRule::Some(inner) => verify_pat_rule(inner, locals_count),
         PatRule::Tuple(rules) => {
             for r in rules {
+                verify_pat_rule(r, locals_count)?;
+            }
+            Ok(())
+        }
+        PatRule::Record(fields) => {
+            for (_, r) in fields {
                 verify_pat_rule(r, locals_count)?;
             }
             Ok(())
@@ -2139,6 +2360,50 @@ impl SnapshotDecoder {
                 Ok(CallFrame::UpdateMap {
                     map,
                     key,
+                    pending,
+                    pos,
+                })
+            }
+            (
+                "update_record",
+                [_, rec_node, Node {
+                    kind: NodeKind::Str(field_str),
+                    ..
+                }, pending_node, pos_node],
+            ) => {
+                let Value::Record(record) = self.decode_rt_value(rec_node)? else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "update_record record must be a record".to_string(),
+                    ));
+                };
+                let field = Arc::from(decode_esc(field_str)?);
+                let NodeKind::Vector(pitems, _) = &pending_node.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "update_record pending must be vector".to_string(),
+                    ));
+                };
+                let pending = match pitems.as_slice() {
+                    [Node {
+                        kind: NodeKind::Str("none"),
+                        ..
+                    }] => None,
+                    [Node {
+                        kind: NodeKind::Str("some"),
+                        ..
+                    }, func_node, arg_node] => Some((
+                        self.decode_rt_value(func_node)?,
+                        self.decode_rt_value(arg_node)?,
+                    )),
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "invalid update_record pending".to_string(),
+                        ));
+                    }
+                };
+                let pos = decode_pos(pos_node)?;
+                Ok(CallFrame::UpdateRecord {
+                    record,
+                    field,
                     pending,
                     pos,
                 })
@@ -2731,8 +2996,36 @@ impl SnapshotDecoder {
                 Ok(Value::list(vals))
             }
             NodeKind::Map(pairs, _) => {
+                if pairs.is_empty() {
+                    return Ok(Value::Map(Arc::new(BTreeMap::new())));
+                }
+                let first_is_record_key = decode_record_key(&pairs[0].0).is_some();
+                if first_is_record_key {
+                    let mut rec = BTreeMap::new();
+                    for (k, v) in pairs {
+                        let Some(field) = decode_record_key(k) else {
+                            return Err(ArtifactError::InvalidFormat(
+                                "mixed record and map keys".to_string(),
+                            ));
+                        };
+                        if rec
+                            .insert(Arc::from(field), self.decode_rt_value(v)?)
+                            .is_some()
+                        {
+                            return Err(ArtifactError::InvalidFormat(format!(
+                                "duplicate record key :{field}"
+                            )));
+                        }
+                    }
+                    return Ok(Value::Record(Arc::new(rec)));
+                }
                 let mut map = BTreeMap::new();
                 for (k, v) in pairs {
+                    if decode_record_key(k).is_some() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "mixed record and map keys".to_string(),
+                        ));
+                    }
                     let key = self.decode_rt_value(k)?.key().ok_or_else(|| {
                         ArtifactError::InvalidFormat("invalid map key".to_string())
                     })?;
@@ -2754,5 +3047,183 @@ impl SnapshotDecoder {
                 "unsupported value in artifact".to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod record_artifact_tests {
+    use super::*;
+
+    fn chunk_with(params_count: u16, locals_count: u16, code: Vec<Op>) -> Chunk {
+        Chunk {
+            params_count,
+            locals_count,
+            positions: vec![Pos::default(); code.len()],
+            code,
+        }
+    }
+
+    #[test]
+    fn given_chunk_with_record_ops_and_pat_rule_when_round_tripped_through_artifact_text_then_chunks_match(
+    ) {
+        let chunk = chunk_with(
+            0,
+            1,
+            vec![
+                Op::LoadText(Arc::from("ada")),
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::LoadInt(31),
+                Op::SetFields(vec![Arc::from("age")]),
+                Op::LoadGlobal(1),
+                Op::UpdateField(Arc::from("age")),
+                Op::TryMatch {
+                    rule: PatRule::Record(vec![
+                        (Arc::from("age"), PatRule::Var(0)),
+                        (Arc::from("name"), PatRule::Text(Arc::from("ada"))),
+                    ]),
+                    fail_target: 10,
+                },
+                Op::LoadLocal(0),
+                Op::Return,
+                Op::NoMatch,
+            ],
+        );
+        let helper = chunk_with(
+            1,
+            1,
+            vec![Op::LoadLocal(0), Op::GetField(Arc::from("age")), Op::Return],
+        );
+        let program = Program::from_bytecode(
+            Arc::from("rec_test"),
+            Arc::new(vec![chunk.clone(), helper.clone()]),
+            0,
+            #[cfg(feature = "io")]
+            Vec::new(),
+            #[cfg(feature = "pipe")]
+            Vec::new(),
+        );
+        let compiled = CompiledFn {
+            program,
+            signature: Signature {
+                params: vec![],
+                ret: BoundaryType::Int,
+                ret_optional: false,
+                #[cfg(feature = "io")]
+                ret_io: false,
+            },
+            expanded: "(fn [] 0)".to_string(),
+        };
+
+        let text = fn_to_text(&compiled);
+        let decoded = fn_from_text(&text, SourceLimits::default()).expect("decode artifact");
+        assert_eq!(decoded.program.chunks.as_ref(), &[chunk, helper]);
+    }
+
+    #[test]
+    fn given_chunk_with_underflowing_record_ops_when_verified_then_rejected() {
+        let bad_make = chunk_with(
+            0,
+            0,
+            vec![
+                Op::LoadInt(1),
+                Op::MakeRecord(vec![Arc::from("a"), Arc::from("b")]),
+                Op::Return,
+            ],
+        );
+        assert!(verify_chunk_stack(&bad_make).is_err());
+
+        let bad_get = chunk_with(0, 0, vec![Op::GetField(Arc::from("a")), Op::Return]);
+        assert!(verify_chunk_stack(&bad_get).is_err());
+
+        let bad_set = chunk_with(
+            0,
+            0,
+            vec![
+                Op::LoadInt(1),
+                Op::SetFields(vec![Arc::from("a")]),
+                Op::Return,
+            ],
+        );
+        assert!(verify_chunk_stack(&bad_set).is_err());
+
+        let bad_update = chunk_with(
+            0,
+            0,
+            vec![Op::LoadInt(1), Op::UpdateField(Arc::from("a")), Op::Return],
+        );
+        assert!(verify_chunk_stack(&bad_update).is_err());
+    }
+
+    #[test]
+    fn given_chunk_with_out_of_bounds_record_pat_slot_when_verified_then_rejected() {
+        let bad_pat = chunk_with(
+            0,
+            1,
+            vec![
+                Op::LoadInt(1),
+                Op::MakeRecord(vec![Arc::from("a")]),
+                Op::TryMatch {
+                    rule: PatRule::Record(vec![(Arc::from("a"), PatRule::Var(1))]),
+                    fail_target: 3,
+                },
+                Op::NoMatch,
+            ],
+        );
+        assert!(verify_chunks(&[bad_pat], 0).is_err());
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn given_io_cache_with_update_record_frame_and_record_values_when_round_tripped_then_preserved_and_empty_braces_stay_map(
+    ) {
+        let mut fields = BTreeMap::new();
+        fields.insert(Arc::from("age"), Value::Int(30));
+        fields.insert(Arc::from("name"), Value::text("ada"));
+        let rec = Arc::new(fields);
+        let empty_map = Value::Map(Arc::new(BTreeMap::new()));
+
+        let cache = IoCache {
+            snapshot: Some(CachedSnapshot {
+                chunks_digest: 42,
+                args: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
+                journal: Journal::new(),
+                conts: vec![ContFrame::ResumeVm {
+                    frames: vec![CallFrame::UpdateRecord {
+                        record: Arc::clone(&rec),
+                        field: Arc::from("age"),
+                        pending: Some((
+                            Value::Func(Func(Callable::Builtin(Builtin::Add))),
+                            Value::Int(30),
+                        )),
+                        pos: Pos { line: 3, col: 5 },
+                    }],
+                    stack: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
+                    wrap_done: false,
+                }],
+                pending_name: Arc::from("bump"),
+                pending_args: vec![Value::Record(Arc::clone(&rec))],
+                #[cfg(feature = "pipe")]
+                pending_pipe: None,
+            }),
+        };
+
+        let text = cache_to_text(&cache);
+        let decoded = cache_from_text(&text, SourceLimits::default()).expect("decode IoCache");
+        let snap = decoded.snapshot.expect("snapshot present");
+        assert_eq!(
+            snap.args,
+            vec![Value::Record(Arc::clone(&rec)), empty_map.clone()]
+        );
+        assert_eq!(snap.pending_args, vec![Value::Record(Arc::clone(&rec))]);
+        assert!(matches!(
+            &snap.conts[0],
+            ContFrame::ResumeVm { frames, stack, wrap_done: false }
+            if matches!(
+                &frames[0],
+                CallFrame::UpdateRecord { record, field, pending: Some((_, Value::Int(30))), pos }
+                if record == &rec && field.as_ref() == "age" && *pos == Pos { line: 3, col: 5 }
+            ) && stack == &[Value::Record(Arc::clone(&rec)), empty_map]
+        ));
     }
 }

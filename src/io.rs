@@ -1308,6 +1308,13 @@ fn encode_journal_value(v: &Value) -> Value {
             }
             Value::Map(Arc::new(out))
         }
+        Value::Record(r) => {
+            let mut out = std::collections::BTreeMap::new();
+            for (k, val) in r.iter() {
+                out.insert(Arc::clone(k), encode_journal_value(val));
+            }
+            Value::Record(Arc::new(out))
+        }
         Value::Option(None) => Value::nil(),
         Value::Option(Some(inner)) => Value::some(encode_journal_value(inner)),
         Value::Func(f) => encode_journal_func(f),
@@ -1478,6 +1485,7 @@ fn is_pure_data_value(v: &Value) -> bool {
         Value::List(l) => l.as_slice().iter().all(is_pure_data_value),
         Value::Tuple(items) => items.len() >= 2 && items.iter().all(is_pure_data_value),
         Value::Map(m) => m.values().all(is_pure_data_value),
+        Value::Record(r) => !r.is_empty() && r.values().all(is_pure_data_value),
         Value::Func(_) | Value::Io(_) | Value::Pipe(_) => false,
     }
 }
@@ -1502,6 +1510,12 @@ fn matches_init_shape(init: &Value, v: &Value) -> bool {
                 && a.iter()
                     .zip(b.iter())
                     .all(|(ia, ib)| matches_init_shape(ia, ib))
+        }
+        (Value::Record(a), Value::Record(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .all(|((ka, va), (kb, vb))| ka == kb && matches_init_shape(va, vb))
         }
         _ => false,
     }

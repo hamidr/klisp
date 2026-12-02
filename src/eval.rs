@@ -123,6 +123,12 @@ pub(crate) enum CallFrame {
         pending: Option<(Value, Value)>,
         pos: Pos,
     },
+    UpdateRecord {
+        record: Arc<BTreeMap<Arc<str>, Value>>,
+        field: Arc<str>,
+        pending: Option<(Value, Value)>,
+        pos: Pos,
+    },
 }
 
 #[cfg(feature = "io")]
@@ -133,7 +139,7 @@ impl CallFrame {
             CallFrame::MapLoop { items, .. } => items.len(),
             CallFrame::FilterLoop { out, .. } => out.len(),
             CallFrame::FoldLoop { .. } => 0,
-            CallFrame::UpdateMap { .. } => 0,
+            CallFrame::UpdateMap { .. } | CallFrame::UpdateRecord { .. } => 0,
         }
     }
 }
@@ -315,6 +321,28 @@ impl<'p, 'l> Machine<'p, 'l> {
 
     pub(crate) fn alloc_values(&mut self, count: usize) -> Result<(), Stop> {
         self.alloc(count.saturating_mul(std::mem::size_of::<Value>()))
+    }
+
+    fn alloc_record(&mut self, fields_len: usize, key_bytes: usize) -> Result<(), Stop> {
+        let bytes = fields_len
+            .saturating_mul(2)
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(key_bytes);
+        self.alloc(bytes)
+    }
+
+    fn insert_updated_record(
+        &mut self,
+        record: &Arc<BTreeMap<Arc<str>, Value>>,
+        field: Arc<str>,
+        val: Value,
+    ) -> Result<Value, Stop> {
+        let key_bytes: usize = record.keys().map(|k| k.len()).sum();
+        self.spend(record.len() as u64)?;
+        self.alloc_record(record.len(), key_bytes)?;
+        let mut out = (**record).clone();
+        out.insert(field, val);
+        Ok(Value::Record(Arc::new(out)))
     }
 
     pub(crate) fn apply(&mut self, f: &Value, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
@@ -993,6 +1021,51 @@ impl<'p, 'l> Machine<'p, 'l> {
                 stack.push(finished);
                 Ok(None)
             }
+            CallFrame::UpdateRecord { pending, pos, .. } => {
+                if let Some((callee, arg)) = pending.take() {
+                    let call_pos = *pos;
+                    self.spend(1)?;
+                    #[cfg(feature = "io")]
+                    if can_await {
+                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                            return self.invoke_builtin_in_vm(
+                                *b,
+                                vec![arg],
+                                call_pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                false,
+                            );
+                        }
+                    }
+                    if let Some(res) = self.push_call(
+                        callee,
+                        vec![arg],
+                        call_pos,
+                        frames,
+                        stack,
+                        base_depth,
+                        false,
+                        #[cfg(feature = "io")]
+                        can_await,
+                    )? {
+                        return Ok(Some(VmStep::Done(res)));
+                    }
+                    return Ok(None);
+                }
+                let updated_val = stack.pop().expect("update callback result on stack");
+                let Some(CallFrame::UpdateRecord { record, field, .. }) = frames.pop() else {
+                    unreachable!("UpdateRecord at top of frames");
+                };
+                self.depth = base_depth + frames.len();
+                let finished = self.insert_updated_record(&record, field, updated_val)?;
+                if frames.is_empty() {
+                    return Ok(Some(VmStep::Done(finished)));
+                }
+                stack.push(finished);
+                Ok(None)
+            }
             CallFrame::Bytecode { .. } => {
                 self.spend(1)?;
                 let CallFrame::Bytecode {
@@ -1095,6 +1168,67 @@ impl<'p, 'l> Machine<'p, 'l> {
                             map.insert(key, pair[1].clone());
                         }
                         stack.push(Value::Map(Arc::new(map)));
+                    }
+                    Op::MakeRecord(keys) => {
+                        let count = keys.len();
+                        let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
+                        self.alloc_record(count, key_bytes)?;
+                        let split = stack.len() - count;
+                        let vals = stack.split_off(split);
+                        let mut rec = BTreeMap::new();
+                        for (k, v) in keys.iter().zip(vals) {
+                            rec.insert(Arc::clone(k), v);
+                        }
+                        stack.push(Value::Record(Arc::new(rec)));
+                    }
+                    Op::GetField(field) => {
+                        let rec_val = stack.pop().expect("record on stack");
+                        let Value::Record(rec) = rec_val else {
+                            return body_error("value is not a record", pos);
+                        };
+                        let Some(val) = rec.get(field) else {
+                            return body_error(format!("record has no field :{field}"), pos);
+                        };
+                        stack.push(val.clone());
+                    }
+                    Op::SetFields(keys) => {
+                        let count = keys.len();
+                        let split = stack.len() - count;
+                        let vals = stack.split_off(split);
+                        let rec_val = stack.pop().expect("record on stack");
+                        let Value::Record(rec) = rec_val else {
+                            return body_error("value is not a record", pos);
+                        };
+                        for k in keys {
+                            if !rec.contains_key(k) {
+                                return body_error(format!("record has no field :{k}"), pos);
+                            }
+                        }
+                        let key_bytes: usize = rec.keys().map(|k| k.len()).sum();
+                        self.spend(rec.len() as u64)?;
+                        self.alloc_record(rec.len(), key_bytes)?;
+                        let mut out = (*rec).clone();
+                        for (k, v) in keys.iter().zip(vals) {
+                            out.insert(Arc::clone(k), v);
+                        }
+                        stack.push(Value::Record(Arc::new(out)));
+                    }
+                    Op::UpdateField(field) => {
+                        let callee = stack.pop().expect("update function on stack");
+                        let rec_val = stack.pop().expect("record on stack");
+                        let Value::Record(rec) = rec_val else {
+                            return body_error("value is not a record", pos);
+                        };
+                        let Some(current) = rec.get(field) else {
+                            return body_error(format!("record has no field :{field}"), pos);
+                        };
+                        frames.push(CallFrame::UpdateRecord {
+                            record: Arc::clone(&rec),
+                            field: Arc::clone(field),
+                            pending: Some((callee, current.clone())),
+                            pos,
+                        });
+                        self.depth = base_depth + frames.len();
                     }
                     Op::JumpIfFalse(target) => {
                         let cond = stack.pop().expect("condition on stack");
@@ -1234,6 +1368,252 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
                     .zip(items.iter())
                     .all(|(r, item)| match_rule(r, item, locals))
         }
+        (PatRule::Record(fields), Value::Record(rec)) => fields
+            .iter()
+            .all(|(k, r)| rec.get(k).is_some_and(|val| match_rule(r, val, locals))),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod record_vm_tests {
+    use super::*;
+    use crate::budget::{Budget, BudgetExceeded};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CapBudget {
+        limit: usize,
+        used: AtomicUsize,
+    }
+
+    impl CapBudget {
+        fn new(limit: usize) -> Self {
+            Self {
+                limit,
+                used: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+            if prev.saturating_add(bytes) > self.limit {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+                return Err(BudgetExceeded);
+            }
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+    }
+
+    fn make_chunk(params_count: u16, locals_count: u16, code: Vec<Op>) -> Chunk {
+        let positions = vec![Pos::default(); code.len()];
+        Chunk {
+            params_count,
+            locals_count,
+            code,
+            positions,
+        }
+    }
+
+    fn make_program(chunks: Vec<Chunk>) -> Program {
+        Program::from_bytecode(
+            Arc::from("test"),
+            Arc::new(chunks),
+            0,
+            #[cfg(feature = "io")]
+            Vec::new(),
+            #[cfg(feature = "pipe")]
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn given_make_record_and_get_field_ops_when_run_then_returns_field_value() {
+        let prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadText(Arc::from("ada")),
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::GetField(Arc::from("age")),
+                Op::Return,
+            ],
+        )]);
+        let (res, _) = run(&prog, vec![], 1000);
+        assert_eq!(res.unwrap(), Value::Int(30));
+    }
+
+    #[test]
+    fn given_set_fields_op_when_run_then_returns_updated_record_preserving_other_fields() {
+        let prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadText(Arc::from("ada")),
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::LoadInt(31),
+                Op::SetFields(vec![Arc::from("age")]),
+                Op::Return,
+            ],
+        )]);
+        let (res, _) = run(&prog, vec![], 1000);
+        let mut expected = BTreeMap::new();
+        expected.insert(Arc::from("age"), Value::Int(31));
+        expected.insert(Arc::from("name"), Value::text("ada"));
+        assert_eq!(res.unwrap(), Value::record(expected));
+    }
+
+    #[test]
+    fn given_set_fields_op_with_unknown_field_when_run_then_returns_body_error() {
+        let prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("age")]),
+                Op::LoadInt(31),
+                Op::SetFields(vec![Arc::from("nmae")]),
+                Op::Return,
+            ],
+        )]);
+        let (res, _) = run(&prog, vec![], 1000);
+        assert!(matches!(res, Err(Stop::Body(msg, _)) if msg.contains("nmae")));
+    }
+
+    #[test]
+    fn given_update_field_op_when_run_then_calls_fn_via_update_record_frame_and_updates_field() {
+        let inc_chunk = make_chunk(
+            1,
+            1,
+            vec![
+                Op::LoadBuiltin(Builtin::Add),
+                Op::LoadLocal(0),
+                Op::LoadInt(1),
+                Op::Call(2),
+                Op::Return,
+            ],
+        );
+        let entry_chunk = make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadText(Arc::from("ada")),
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::LoadGlobal(1),
+                Op::UpdateField(Arc::from("age")),
+                Op::Return,
+            ],
+        );
+        let prog = make_program(vec![entry_chunk, inc_chunk]);
+        let (res, _) = run(&prog, vec![], 1000);
+        let mut expected = BTreeMap::new();
+        expected.insert(Arc::from("age"), Value::Int(31));
+        expected.insert(Arc::from("name"), Value::text("ada"));
+        assert_eq!(res.unwrap(), Value::record(expected));
+    }
+
+    #[test]
+    fn given_pat_rule_record_when_matched_against_superset_record_then_binds_and_matches() {
+        let prog = make_program(vec![make_chunk(
+            0,
+            1,
+            vec![
+                Op::LoadText(Arc::from("ada")),
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::TryMatch {
+                    rule: PatRule::Record(vec![(Arc::from("age"), PatRule::Var(0))]),
+                    fail_target: 6,
+                },
+                Op::LoadLocal(0),
+                Op::Return,
+                Op::NoMatch,
+            ],
+        )]);
+        let (res, _) = run(&prog, vec![], 1000);
+        assert_eq!(res.unwrap(), Value::Int(30));
+    }
+
+    #[test]
+    fn given_record_ops_under_tight_budget_when_run_then_budget_exceeded_stops_execution() {
+        let prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadInt(1),
+                Op::LoadInt(2),
+                Op::MakeRecord(vec![Arc::from("a"), Arc::from("b")]),
+                Op::Return,
+            ],
+        )]);
+        let budget = CapBudget::new(1);
+        let limits = Limits::unbounded(1000).with_budget(&budget);
+        let (res, _) = run_with(&prog, vec![], &limits);
+        assert!(matches!(res, Err(Stop::Memory)));
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn given_update_field_with_io_await_callback_when_stepped_and_resumed_then_suspends_update_record_frame_and_completes(
+    ) {
+        let cb_chunk = make_chunk(
+            1,
+            1,
+            vec![
+                Op::LoadBuiltin(Builtin::IoAwait),
+                Op::LoadCommand(Arc::from("bump")),
+                Op::LoadLocal(0),
+                Op::Call(1),
+                Op::Call(1),
+                Op::Return,
+            ],
+        );
+        let entry_chunk = make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadText(Arc::from("ada")),
+                Op::LoadInt(30),
+                Op::MakeRecord(vec![Arc::from("name"), Arc::from("age")]),
+                Op::LoadGlobal(1),
+                Op::UpdateField(Arc::from("age")),
+                Op::Return,
+            ],
+        );
+        let prog = make_program(vec![entry_chunk, cb_chunk]);
+        let limits = Limits::unbounded(1000);
+        let mut m = Machine::with_used(&prog, &limits, 0);
+        let step = m.call_top_step(vec![]).unwrap();
+        let VmStep::Await {
+            io, frames, stack, ..
+        } = step
+        else {
+            panic!("expected VmStep::Await");
+        };
+        assert!(matches!(
+            &*io,
+            IoVal::Command { name, args } if name.as_ref() == "bump" && args == &[Value::Int(30)]
+        ));
+        assert!(frames
+            .iter()
+            .any(|f| matches!(f, CallFrame::UpdateRecord { field, pending: None, .. } if field.as_ref() == "age")));
+
+        let resumed = m.resume_frames_step(frames, stack, Value::Int(31)).unwrap();
+        m.release_all();
+        let VmStep::Done(val) = resumed else {
+            panic!("expected VmStep::Done");
+        };
+        let mut expected = BTreeMap::new();
+        expected.insert(Arc::from("age"), Value::Int(31));
+        expected.insert(Arc::from("name"), Value::text("ada"));
+        assert_eq!(val, Value::record(expected));
     }
 }
