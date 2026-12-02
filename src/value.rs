@@ -1093,6 +1093,7 @@ pub enum Value {
     List(ListVal),
     Tuple(Arc<Vec<Value>>),
     Map(Arc<BTreeMap<Key, Value>>),
+    /// Structural typed record with deterministic sorted field names.
     Record(Arc<BTreeMap<Arc<str>, Value>>),
     Set(Arc<BTreeSet<Key>>),
     Option(Option<Arc<Value>>),
@@ -1116,6 +1117,7 @@ impl Value {
         Value::Tuple(Arc::new(items))
     }
 
+    /// Builds a structural record value from sorted field names and values.
     pub fn record(fields: BTreeMap<Arc<str>, Value>) -> Value {
         Value::Record(Arc::new(fields))
     }

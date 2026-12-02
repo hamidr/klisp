@@ -151,7 +151,9 @@ repetition) or opt into `STANDARD_PRELUDE`:
   returning `(option R)`).
 - **Module sugar**: `defn` for top-level definitions in `declare_module`,
   supporting plain `(defn name [params] body)`, scalar return hints
-  `(defn name ^ret [params] body)`, and `(defn name ^(io _) [params] body)`.
+  `(defn name ^ret [params] body)`, closed record return hints
+  `(defn name ^{:age int :name text} [params] body)`, and
+  `(defn name ^(io _) [params] body)`.
 
 Expansion depth and node count are bounded by `ExpansionLimits`, and
 `CompiledFn::expanded()` exports macro-free source that compiles with an empty
@@ -212,8 +214,8 @@ share definitions across files through a custom loader (`Dialect::with_loader`)
 or a root-confined file loader (`Dialect::with_fs_loader`). Functions with
 boundary signatures are exported on `Module`; internal helpers stay private.
 When `macros` is enabled, top-level macros such as `STANDARD_PRELUDE`'s `defn`
-(plain, scalar return hint `^ret`, and `^(io _)`) expand before module
-definitions are lowered:
+(plain, scalar return hint `^ret`, closed record hint `^{:k T}`, and `^(io _)`)
+expand before module definitions are lowered:
 
 ```rust
 # #[cfg(all(feature = "modules", feature = "include"))]
@@ -272,6 +274,125 @@ assert_eq!(
 );
 # }
 # #[cfg(not(all(feature = "modules", feature = "macros", feature = "io")))]
+# fn main() {}
+```
+
+## Structural records
+
+Statically typed structural records with row polymorphism are built into the
+zero-feature core, backed by deterministic sorted keys (`BTreeMap`) and bounded
+memory accounting:
+
+- **Record literals vs maps**: A non-empty `{:name "ada" :age 30}` whose keys
+  are all `:keyword` literals lowers to a closed structural record. Non-keyword
+  keys lower to a homogeneous map `{k v}`, and empty `{}` remains an empty map.
+  Duplicate keys or mixing `:keyword` and non-keyword keys in one `{...}`
+  literal is a compile-time error.
+- **Row-polymorphic field access**: `(:age u)` reads field `:age` with inferred
+  type `{:age T | r} -> T`. A bare `:name` in expression position is a
+  first-class accessor function (for example `(map :name users)` or
+  `(pipe/map p :amount)`). `let`-bound functions and module `def`s generalize
+  row variables so helpers work across different record shapes carrying the
+  required fields.
+- **Destructuring and pattern matching**: Both Clojure `{:keys [name age]}`
+  shorthand and explicit `{:name n :age a}` (including nested patterns) work in
+  `let`, `fn`/`defn` parameters, `loop` bindings, and `match` arms (with
+  refutable nested sub-patterns in `match`).
+- **Closed record type hints**: Annotate `fn` parameters or returns (and `defn`
+  returns) with closed record hints such as `^{:age int :name text}`.
+- **Same-type updates**: `(assoc u :age 31)` (with one or more `:k v` pairs)
+  and `(update u :age f)` require every updated field to exist in the record's
+  type and preserve its type, catching field-name typos at compile time. With
+  `io`, `!` / `io/await` works inside `(update u :age f)` with full `IoCache`
+  snapshot and resume support.
+- **Host IO and stream boundary (`io`, `pipe`)**: Use `CommandType::Record`
+  (`CommandType::record`) and `Value::Record` (`Value::record`) to pass and
+  receive closed typed records across IO commands and `pipe` sources/sinks.
+  Top-level `BoundaryType` (`CompiledFn::call` signatures) remains scalar-only.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let describe = declare(
+    "describe",
+    r#"(fn [name age]
+         (let [adult? (fn [{:keys [age]}] (>= age 18))
+               make_user (fn ^{:age int :name text} [n a] {:name n :age a})
+               u1 (make_user name age)
+               u2 (update (assoc u1 :age (+ (:age u1) 1)) :age (fn [a] (+ a 1)))
+               tagged {:name "lin" :age 25 :role "admin"}
+               names (map :name (cons u2 (cons {:name "bob" :age 12} '())))]
+           (let [{:name first_name :age new_age} u2]
+             (if (and (adult? u2) (adult? tagged) (= new_age 32))
+               (fold (fn [s acc] (if (= acc "") s (str acc "," s))) "" names)
+               first_name))))"#,
+)
+.expect("valid record function");
+
+let out = describe.call(
+    &[Value::text("ada"), Value::Int(30)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::text("ada,bob"));
+```
+
+With `io` enabled, host commands (and `pipe` sources/sinks) can accept and
+return closed typed records via `CommandType::Record` and `Value::Record`:
+
+```rust
+# #[cfg(feature = "io")]
+# fn main() {
+use klisp::{
+    declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, Journal,
+    StepResult, Value, DEFAULT_FUEL,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+let user_ty = CommandType::record(BTreeMap::from([
+    ("name".to_string(), CommandType::Scalar(BoundaryType::Text)),
+    ("age".to_string(), CommandType::Scalar(BoundaryType::Int)),
+]));
+let dialect = Dialect::new().command(CommandSig::new(
+    "fetch_user",
+    vec![CommandType::Scalar(BoundaryType::Int)],
+    user_ty,
+));
+
+let greet = declare_with(
+    &dialect,
+    "greet",
+    r#"(fn ^(io _) [id]
+         (let [{:keys [name age]} (! (fetch_user id))]
+           (if (>= age 18)
+             (str "adult:" name)
+             (str "minor:" name))))"#,
+)
+.expect("valid record IO function");
+
+let args = [Value::Int(7)];
+let mut journal = Journal::new();
+let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+let step0 = greet.step(&args, &journal, &limits);
+let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    panic!("expected fetch_user command");
+};
+assert_eq!(command.name, "fetch_user");
+
+let user_val = Value::record(BTreeMap::from([
+    (Arc::from("name"), Value::text("ada")),
+    (Arc::from("age"), Value::Int(30)),
+]));
+journal.push(command.name, command.args, user_val);
+
+let step1 = greet.step(&args, &journal, &limits);
+assert_eq!(
+    step1.result.unwrap(),
+    StepResult::Done(Value::text("adult:ada"))
+);
+# }
+# #[cfg(not(feature = "io"))]
 # fn main() {}
 ```
 
@@ -439,13 +560,16 @@ assert_eq!(out.result.unwrap(), Value::Int(42));
 - **Boundary types**: `int` (`i64`), `float` (`f64`, finite only), `bool`, and
   `text`, plus optional returns (`T?` via `nil` / `some`) and `(io T)` actions.
 - **Internal types**: `char`, homogeneous lists `'(...)`, fixed-arity
-  heterogeneous tuples `[e1 e2 ...]` (arity >= 2), maps `{k v}`, sets
-  `#{k ...}`, first-class functions, and lazy stream blueprints `(pipe T)`.
-- **Core forms**: `fn`, `let` (with tuple destructuring), `loop` (with
-  irrefutable pattern bindings), `recur` (tail-position `loop`/`fn` rebinding),
-  `partial` (compile-time leading-argument partial application), `if`, `cond`,
-  `match` (literals, `nil`, `(some p)`, `'()`, `(cons h t)`, tuples), `and`,
-  `or`, plus feature-gated `defsyntax`, `def`, and `include`.
+  heterogeneous tuples `[e1 e2 ...]` (arity >= 2), row-polymorphic structural
+  records `{:k v}`, maps `{k v}`, sets `#{k ...}`, first-class functions, and
+  lazy stream blueprints `(pipe T)`.
+- **Core forms**: `fn` (with tuple and record destructuring and closed record
+  type hints `^{:k T}`), `let` (with tuple and record destructuring), `loop`
+  (with irrefutable pattern bindings), `recur` (tail-position `loop`/`fn`
+  rebinding), `partial` (compile-time leading-argument partial application),
+  keyword field access `(:k rec)` and bare `:k` accessors, `if`, `cond`,
+  `match` (literals, `nil`, `(some p)`, `'()`, `(cons h t)`, tuples, records),
+  `and`, `or`, plus feature-gated `defsyntax`, `def`, and `include`.
 - **Intentional departures from Clojure**:
   - Static Hindley-Milner type inference with homogeneous collections and no
     dynamic `Any` type.

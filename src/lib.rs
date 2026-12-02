@@ -81,7 +81,8 @@ pub use value::{Key, ListVal, Value};
 /// - Function and IO sugar: `pred`, `action`, `io/do`
 /// - Threading: `->`, `->>`, `as->`
 /// - Option threading and binding: `some->`, `some->>`, `if_let`, `when_let`
-/// - Module sugar: `defn` (plain `[params]`, scalar return hint `^ret`, and `^(io _)`)
+/// - Module sugar: `defn` (plain `[params]`, scalar return hint `^ret`, closed
+///   record hint `^{:k T}`, and `^(io _)`)
 ///
 /// This prelude is never loaded by default. Register it on a [`Dialect`] with
 /// [`Dialect::with_standard_prelude`] or [`Dialect::prelude`].
