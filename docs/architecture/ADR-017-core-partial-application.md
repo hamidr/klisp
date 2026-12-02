@@ -32,47 +32,64 @@ serialization (`src/artifact.rs`).
 
 ## Decision
 
-1. **Direct-call core builtin (`partial`).**
+1. **Direct-call core form (`partial`).**
    Add `(partial f arg1 ...)` in the default zero-feature core (no Cargo
-   feature flag). Like `str`, `assoc`, `dissoc`, and `merge`
-   (`Checker::direct_builtin` in `src/typer.rs`), `partial` is locally
-   shadowable by parameters or `let` bindings (for example `(fn [partial]
-   (partial 1))` calls the parameter). Referencing `partial` bare as a
-   first-class value without call arguments is rejected with a compile-time
-   diagnostic because its type depends on the target function's arity.
-   Because `partial` is a core form rather than a macro,
+   feature flag). Using the same shadowing check as `Checker::direct_builtin`
+   (`src/typer.rs:1209`, checking `self_name`, `vars`, and module `defs`),
+   `partial` is locally shadowable by parameters, `let` bindings, or module
+   `def`s (for example `(fn [partial] (partial 1))` calls the parameter).
+   Because `partial` desugars at compile time and never exists as a runtime
+   `Callable::Builtin`, it is **not** added to `enum Builtin`; `typer::call`
+   matches unshadowed `Kind::Var("partial")` directly, and `typer::var`
+   rejects bare unshadowed `partial` outside call head position with a
+   compile-time diagnostic because its type depends on the target function's
+   arity. Because `partial` is a core form rather than a macro,
    `CompiledFn::expanded()` preserves `(partial ...)` verbatim so expanded
    source remains readable and compiles with an empty `Dialect`.
 
 2. **Strict arity and typing rules (`src/typer.rs`).**
    - For `(partial f a1 ... ak)` targeting an `n`-argument function `f` of type
      `(fn (T1 ... Tk Tk+1 ... Tn) R)`, require `1 <= k < n`. Supplying zero
-     bound arguments `(partial f)` or all `n` arguments `(partial f a1 ... an)`
-     or more than `n` arguments is a compile-time type error.
+     bound arguments `(partial f)`, all `n` arguments `(partial f a1 ... an)`,
+     more than `n` arguments, or targeting a 0-arg or 1-arg function is a
+     compile-time type error.
    - Unify `a1 ... ak` with `T1 ... Tk` and type the expression as
      `(fn (Tk+1 ... Tn) R)`.
    - **Deferred arity inference:** When `f`'s type is still an unconstrained
      type variable at the `partial` site (for example
      `(fn [f x xs] (map (partial f x) xs))`), record a deferred constraint in
-     `Checker::constraints` and resolve it in `settle()` once either `f` or the
-     expected result type unifies with a concrete `Type::Fn`. If neither fixes
-     the arity by the end of `settle()`, report a clear compile-time diagnostic
-     naming the `partial` site.
+     `Checker::constraints`. Run a fixpoint loop in `settle()` so resolving one
+     `partial` constraint (from either `f` or the expected result type) can
+     unblock nested deferred partials such as
+     `(fn [f a b xs] (map (partial (partial f a) b) xs))`. If neither side
+     fixes the arity by the end of `settle()` (including at the end of a module
+     SCC in `check_module_defs`, `src/typer.rs:120`, which rejects standalone
+     arity-polymorphic helpers like `(def fix1 (fn [f x] (partial f x)))`),
+     report a clear compile-time diagnostic naming the `partial` site.
    - **Variadic builtins:** When `partial` targets a variadic direct-call
-     builtin (`assoc`, `dissoc`, `merge`, `str`), use its canonical fixed
-     first-class signature (`assoc` 3 args, `dissoc` 2 args, `merge` 2 args,
-     `str` 1 arg).
+     builtin, use its canonical fixed first-class signature (`assoc` 3 args,
+     `dissoc` 2 args, `merge` 2 args, `str` 1 arg per `src/typer.rs:581`).
+     Under `1 <= k < n`, `assoc`, `dissoc`, and `merge` can be partially
+     applied (`(partial assoc m)`, `(partial assoc m k)`, `(partial dissoc m)`,
+     `(partial merge m)`), while 1-arg `str` is rejected.
 
 3. **Compile-time desugaring to `Callable::Closure` (`src/bytecode.rs`).**
    The typer records the resolved remaining arity `m = n - k` for each
-   `partial` call site and passes that map to `bytecode::compile_functions`.
-   At each `partial` call site, the compiler:
+   unshadowed `partial` call site keyed by AST node pointer identity
+   (`*const Expr` as `usize`, never `Pos`, so multiple `partial` forms expanded
+   from one macro at the same call-site `Pos` never collide) and passes that
+   map to `bytecode::compile_functions`. At each `partial` call site, the
+   compiler:
    - Evaluates `f` and `a1 ... ak` eagerly left-to-right once at creation time
      (matching strict klisp and Clojure semantics, including `!` / `io/await`
-     expressions in `^(io _)` functions).
-   - Emits a synthetic wrapper `Chunk` taking `m` parameters that loads the
-     captured `[f, a1, ..., ak]` followed by parameters `0 .. m-1` and
-     executes `Op::TailCall(n)`.
+     expressions in `^(io _)` functions) and stores them into `k + 1` fresh
+     temporary local slots via `Op::StoreLocal` (since `Op::MakeClosure` in
+     `src/bytecode.rs:39` captures local slots, not operand stack values).
+   - Emits a synthetic wrapper `Chunk` (`params_count = m`,
+     `locals_count = n + 1`) matching `make_frame`'s `[captures..., args...]`
+     layout (`src/eval.rs:370-372`): `LoadLocal(0)` through `LoadLocal(n)`,
+     `Op::TailCall(n)`, and `Op::Return` (passing `verify_chunk_stack` in
+     `src/artifact.rs:1716-1724`).
    - Materializes the result with `Op::MakeClosure`, reusing existing closure
      `Budget` accounting, `Func::drop` iterative capture unlinking, `IoCache`
      serialization, and `CompiledFn` artifact text with zero new VM opcodes,
@@ -127,12 +144,13 @@ serialization (`src/artifact.rs`).
 - `cargo test` passes with unit tests covering:
   - Typing and evaluation of `(partial f a1 ...)` on builtins, closures,
     recursive functions, nested partials, and variadic builtins (`assoc`,
-    `dissoc`, `merge`, `str` at canonical arity).
+    `dissoc`, `merge` at canonical arity; 1-arg `str` rejected).
   - Deferred arity inference where `f` is an unconstrained parameter whose
-    arity is fixed by `map`, `filter`, `fold`, or another caller, plus clear
+    arity is fixed by `map`, `filter`, `fold`, or another caller, including
+    nested deferred partials `(map (partial (partial f a) b) xs)`, plus clear
     compile-time errors when neither `f` nor context fixes the arity.
-  - Compile-time rejection of `k = 0`, `k = n`, `k > n`, non-function targets,
-    and bare uncalled `partial`.
+  - Compile-time rejection of `k = 0`, `k = n`, `k > n`, 0-arg/1-arg targets,
+    non-function targets, and bare uncalled `partial`.
   - Local shadowing `(fn [partial] (partial 1))`.
   - Eager once-at-creation evaluation of `f` and bound arguments, `Op::TailCall`
     dispatch, and `BudgetExceeded` enforcement on closure captures.
@@ -142,10 +160,13 @@ serialization (`src/artifact.rs`).
   - `(partial ...)` inside `pipe/map`, `pipe/filter`, `pipe/eval_map`, and
     `update` callbacks, plus purity rejection of `!` inside pure pipe callback
     partial arguments.
-  - `CompiledFn::expanded()` preserving `(partial ...)` and round-tripping
+  - Multiple `partial` calls with different remaining arities expanded from one
+    `defsyntax` macro (verifying AST-pointer keying without `Pos` collisions),
+    `CompiledFn::expanded()` preserving `(partial ...)` and round-tripping
     through `declare` with an empty `Dialect`, and `CompiledFn` artifact
     serialization round-trip.
-  - `declare_module` partial application of module `def`s.
+  - `declare_module` partial application of module `def`s and SCC rejection of
+    standalone arity-polymorphic helpers.
 - `cargo test --doc --all-features` and
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with
   updated documentation.
