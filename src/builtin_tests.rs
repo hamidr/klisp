@@ -1150,3 +1150,45 @@ fn given_constant_map_and_set_literals_when_used_in_loop_then_zero_allocation_is
         ),
     }
 }
+
+#[test]
+fn given_unique_set_when_intersected_in_loop_then_zero_allocation_is_charged_and_shared_sets_stay_pure(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let set_a: BTreeSet<crate::value::Key> = (0..100i64).map(crate::value::Key::Int).collect();
+    let set_b: BTreeSet<crate::value::Key> = (50..150i64).map(crate::value::Key::Int).collect();
+    let src = r#"(fn [a b n]
+        (let [_ (contains b 0)]
+          (set/len
+            (loop [s a i 0]
+              (if (>= i n)
+                s
+                (recur (set/intersection s b) (+ i 1)))))))"#;
+    let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+    let budget = TestCapBudget::new(std::mem::size_of::<Value>() * 32);
+    let limits = Limits::unbounded(50_000).with_budget(&budget);
+    let (res, _) = run_with(
+        &c.program,
+        vec![
+            Value::Set(Arc::new(set_a)),
+            Value::Set(Arc::new(set_b)),
+            Value::Int(50),
+        ],
+        &limits,
+    );
+    match res {
+        Ok(v) => assert_eq!(v, Value::Int(50)),
+        Err(err) => panic!("unique set/intersection loop should not allocate, got {err:?}"),
+    }
+
+    let shared_src = r##"(fn []
+        (let [a #{1 2 3}
+              b #{2 3 4}
+              c (set/intersection a b)]
+          (+ (* (set/len a) 100) (+ (* (set/len b) 10) (set/len c)))))"##;
+    assert_eq!(ok(shared_src, vec![]), Value::Int(332));
+}

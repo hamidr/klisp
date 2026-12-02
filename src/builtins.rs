@@ -578,15 +578,7 @@ impl Machine<'_, '_> {
             Builtin::SetConj => self.set_conj(args, pos),
             Builtin::SetDisj => self.set_disj(args, pos),
             Builtin::SetUnion => self.set_union(args, pos),
-            Builtin::SetIntersection => match args.as_slice() {
-                [Value::Set(a), Value::Set(b)] => {
-                    self.spend(a.len().saturating_add(b.len()) as u64)?;
-                    self.alloc_values(a.len().min(b.len()))?;
-                    let out: BTreeSet<Key> = a.intersection(b).cloned().collect();
-                    Ok(Value::Set(Arc::new(out)))
-                }
-                _ => body_error("arguments are not two sets", pos),
-            },
+            Builtin::SetIntersection => self.set_intersection(args, pos),
             Builtin::SetDifference => self.set_difference(args, pos),
             Builtin::SetToList => match args.as_slice() {
                 [Value::Set(s)] => {
@@ -1302,6 +1294,30 @@ impl Machine<'_, '_> {
             self.spend(total as u64)?;
             self.alloc_values(total)?;
             let out: BTreeSet<Key> = a.union(&b).cloned().collect();
+            Ok(Value::Set(Arc::new(out)))
+        }
+    }
+
+    fn set_intersection(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Set(_), Value::Set(_)]) {
+            return body_error("arguments are not two sets", pos);
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Set(mut a)), Some(Value::Set(mut b))) = (iter.next(), iter.next()) else {
+            unreachable!();
+        };
+        if Arc::strong_count(&a) == 1 {
+            self.spend(a.len().max(1) as u64)?;
+            Arc::make_mut(&mut a).retain(|k| b.contains(k));
+            Ok(Value::Set(a))
+        } else if Arc::strong_count(&b) == 1 {
+            self.spend(b.len().max(1) as u64)?;
+            Arc::make_mut(&mut b).retain(|k| a.contains(k));
+            Ok(Value::Set(b))
+        } else {
+            self.spend(a.len().saturating_add(b.len()) as u64)?;
+            self.alloc_values(a.len().min(b.len()))?;
+            let out: BTreeSet<Key> = a.intersection(&b).cloned().collect();
             Ok(Value::Set(Arc::new(out)))
         }
     }
