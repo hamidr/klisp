@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add 8 macros to STANDARD_PRELUDE and 20 pure map/set builtins (with variadic assoc/dissoc/merge)
-depends_on: [ADR-002, ADR-004, ADR-006]
+depends_on: [ADR-002, ADR-003, ADR-004, ADR-006, ADR-007, ADR-008]
 supersedes: []
 superseded_by: []
 ---
@@ -49,8 +49,15 @@ follow-up ADRs.
      (`(when_let [x opt] body)` returning `(option R)`, expanding to
      `(match opt nil nil (some x) (some body))`; authors whose `body` already
      returns `(option R)` use `some->` / `some->>`).
-   - Module sugar: `defn` supporting both `(defn name [params] body)` and
-     `(defn name ^ret [params] body)` expanding to `(def name (fn ...))`.
+   - Module sugar: `defn` supporting `(defn name [params] body)`, scalar
+     return hints `(defn name ^ret [params] body)` (1-token `^type` symbol),
+     and `(defn name ^(io _) [params] body)` (2-token `^` + `(io _)` list,
+     matching `src/syntax.rs:663` and `src/lower.rs:144-157`), expanding to
+     `(def name (fn ...))`. To make top-level `defn` (and other top-level
+     macros) work in `declare_module`, `src/module.rs` switches to two-pass
+     collection: collect `include`, `defsyntax`, and raw top-level forms
+     first, then expand non-`def` top-level forms through the macro expander
+     before `lower::parse_def_header`.
 
 2. **Add 20 pure map and set builtins (`src/builtins.rs`, `src/typer.rs`).**
    Use flat Clojure names for maps (the primary collection) and `set/*` for
@@ -71,7 +78,11 @@ follow-up ADRs.
      - `update`: `(map K V), K, (V -> V) -> (map K V)` (no-op if key is absent)
      - `update_or`: `(map K V), K, V, (V -> V) -> (map K V)` (always runs `f`
        on `(get_or m k default)` and stores the result at `k`, matching
-       Clojure's `(update m k (fnil f default))`)
+       Clojure's `(update m k (fnil f default))`). Both `update` and
+       `update_or` execute their callback through a dedicated
+       `CallFrame::UpdateMap` in `src/eval.rs` with an additive `IoCache`
+       codec entry in `src/artifact.rs`, matching `map`/`filter`/`fold` so
+       `!` / `io/await` works uniformly inside `^(io _)` functions.
      - `merge`: `(map K V), (map K V) -> (map K V)` (right-biased on conflict;
        direct calls accept `>= 2` maps left-to-right)
      - `keys`: `(map K V) -> (list K)`
@@ -105,6 +116,11 @@ follow-up ADRs.
   improvements behind the largest type-system and codec change; klisp has no
   collection-polymorphic overloading, so homogeneous map builtins do not couple
   to record field access.
+- **Built-in `defn` module form in `src/module.rs` / `src/lower.rs`:** splits
+  `defn` out of `STANDARD_PRELUDE` and still prevents other top-level
+  `defsyntax` macros from expanding to `(def ...)`.
+- **Drop `defn` from ADR-015:** leaves module authors writing verbose
+  `(def f (fn [x] ...))` declarations despite having `STANDARD_PRELUDE`.
 - **Promote threading/option/defn macros to core syntax:** bloats the
   zero-feature core and duplicates `defsyntax` expansion already owned by
   `STANDARD_PRELUDE`.
@@ -117,6 +133,9 @@ follow-up ADRs.
 - **Single `update` taking `((option V) -> V)`:** forces a `match` inside every
   callback even for simple present-key updates; `update` plus `update_or` keeps
   both cases concise.
+- **Pure-callback-only `update` / `update_or` (no `CallFrame::UpdateMap`):**
+  avoids an additive `IoCache` frame tag, but makes `update`/`update_or`
+  inconsistent with `map`, `filter`, and `fold` inside `^(io _)` functions.
 - **Function-local mutable atoms:** would require serializing an aliased
   mutable heap inside `IoCache` continuation snapshots and weakens purity.
 
@@ -130,10 +149,11 @@ follow-up ADRs.
 - `CompiledFn` artifacts, `Journal` logs, and `IoCache` snapshots remain
   backward-compatible: new builtins are referenced by name in bytecode
   constants, and macros expand away before lowering.
-- `update` and `update_or` invoke a klisp closure from a builtin (like `map`,
-  `filter`, and `fold`), so they must follow the same callback lowering path
-  used by `map`/`filter`/`fold` to work cleanly with `!` / `io/await` inside
-  `^(io _)` functions.
+- `update` and `update_or` support `!` / `io/await` callbacks inside `^(io _)`
+  functions via `CallFrame::UpdateMap` in `src/eval.rs` and an additive
+  `IoCache` frame tag in `src/artifact.rs`. Existing `IoCache` snapshots
+  decode unchanged; snapshots paused specifically inside an `update` callback
+  require a runtime that knows `CallFrame::UpdateMap`.
 - `loop`/`recur` (Phase 2) and typed records with `:keyword` values and
   `{:keys [...]}` destructuring (Phase 3) remain follow-up ADRs.
 
@@ -146,8 +166,9 @@ follow-up ADRs.
   `BudgetExceeded` enforcement for all 20 builtins.
 - `cargo test --all-features` passes with macro expansion and execution tests
   for `->`, `->>`, `as->`, `some->`, `some->>`, `if_let`, `when_let`, and
-  `defn` (including `CompiledFn::expanded()` round-trip and `io/await`
-  interaction with `update` / `update_or` callbacks).
+  `defn` (including two-pass top-level `declare_module` expansion,
+  `CompiledFn::expanded()` round-trip, and `IoCache` snapshot/resume for
+  `!`/`io/await` inside `update` / `update_or` callbacks).
 - `cargo test --doc --all-features` and
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with
   updated documentation.
