@@ -1117,7 +1117,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Ok(None)
             }
             CallFrame::Bytecode { .. } => {
-                self.spend(1)?;
                 let CallFrame::Bytecode {
                     chunk_id,
                     pc: frame_pc,
@@ -1127,269 +1126,272 @@ impl<'p, 'l> Machine<'p, 'l> {
                     unreachable!();
                 };
                 let chunk = &chunks[*chunk_id as usize];
-                let pc = *frame_pc;
-                let op = &chunk.code[pc];
-                let pos = chunk.positions[pc];
-                *frame_pc += 1;
+                loop {
+                    self.spend(1)?;
+                    let pc = *frame_pc;
+                    let op = &chunk.code[pc];
+                    let pos = chunk.positions[pc];
+                    *frame_pc += 1;
 
-                match op {
-                    Op::LoadInt(n) => stack.push(Value::Int(*n)),
-                    Op::LoadFloat(x) => stack.push(Value::Float(*x)),
-                    Op::LoadBool(b) => stack.push(Value::Bool(*b)),
-                    Op::LoadChar(c) => stack.push(Value::Char(*c)),
-                    Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
-                    Op::LoadNil => stack.push(Value::nil()),
-                    Op::LoadLocal(slot) => {
-                        stack.push(locals[usize::from(*slot)].clone());
-                    }
-                    Op::MoveLocal(slot) => {
-                        let v = std::mem::replace(&mut locals[usize::from(*slot)], Value::nil());
-                        stack.push(v);
-                    }
-                    Op::StoreLocal(slot) => {
-                        let v = stack.pop().expect("operand on stack");
-                        locals[usize::from(*slot)] = v;
-                    }
-                    Op::LoadGlobal(gid) => {
-                        stack.push(Value::Func(Func(Callable::Closure {
-                            chunk_id: *gid,
-                            captures: Arc::new(Vec::new()),
-                        })));
-                    }
-                    Op::LoadBuiltin(b) => {
-                        stack.push(Value::Func(Func(Callable::Builtin(*b))));
-                    }
-                    #[cfg(feature = "io")]
-                    Op::LoadCommand(name) => {
-                        stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
-                    }
-                    #[cfg(feature = "pipe")]
-                    Op::LoadPipeSource(name) => {
-                        stack.push(Value::Func(Func(Callable::PipeSource(Arc::clone(name)))));
-                    }
-                    Op::MakeClosure {
-                        chunk_id: cid,
-                        capture_slots,
-                        move_captures,
-                    } => {
-                        self.alloc_values(capture_slots.len())?;
-                        let mut caps = Vec::with_capacity(capture_slots.len());
-                        for (idx, &s) in capture_slots.iter().enumerate() {
-                            let val = if move_captures.get(idx).copied().unwrap_or(false) {
-                                std::mem::replace(&mut locals[usize::from(s)], Value::nil())
+                    match op {
+                        Op::LoadInt(n) => stack.push(Value::Int(*n)),
+                        Op::LoadFloat(x) => stack.push(Value::Float(*x)),
+                        Op::LoadBool(b) => stack.push(Value::Bool(*b)),
+                        Op::LoadChar(c) => stack.push(Value::Char(*c)),
+                        Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
+                        Op::LoadNil => stack.push(Value::nil()),
+                        Op::LoadLocal(slot) => {
+                            stack.push(locals[usize::from(*slot)].clone());
+                        }
+                        Op::MoveLocal(slot) => {
+                            let v =
+                                std::mem::replace(&mut locals[usize::from(*slot)], Value::nil());
+                            stack.push(v);
+                        }
+                        Op::StoreLocal(slot) => {
+                            let v = stack.pop().expect("operand on stack");
+                            locals[usize::from(*slot)] = v;
+                        }
+                        Op::LoadGlobal(gid) => {
+                            stack.push(Value::Func(Func(Callable::Closure {
+                                chunk_id: *gid,
+                                captures: Arc::new(Vec::new()),
+                            })));
+                        }
+                        Op::LoadBuiltin(b) => {
+                            stack.push(Value::Func(Func(Callable::Builtin(*b))));
+                        }
+                        #[cfg(feature = "io")]
+                        Op::LoadCommand(name) => {
+                            stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
+                        }
+                        #[cfg(feature = "pipe")]
+                        Op::LoadPipeSource(name) => {
+                            stack.push(Value::Func(Func(Callable::PipeSource(Arc::clone(name)))));
+                        }
+                        Op::MakeClosure {
+                            chunk_id: cid,
+                            capture_slots,
+                            move_captures,
+                        } => {
+                            self.alloc_values(capture_slots.len())?;
+                            let mut caps = Vec::with_capacity(capture_slots.len());
+                            for (idx, &s) in capture_slots.iter().enumerate() {
+                                let val = if move_captures.get(idx).copied().unwrap_or(false) {
+                                    std::mem::replace(&mut locals[usize::from(s)], Value::nil())
+                                } else {
+                                    locals[usize::from(s)].clone()
+                                };
+                                caps.push(val);
+                            }
+                            stack.push(Value::Func(Func(Callable::Closure {
+                                chunk_id: *cid,
+                                captures: Arc::new(caps),
+                            })));
+                        }
+                        Op::MakeList(n) => {
+                            let count = usize::from(*n);
+                            self.alloc_values(count)?;
+                            let split = stack.len() - count;
+                            let vals = stack.split_off(split);
+                            stack.push(Value::list(vals));
+                        }
+                        Op::MakeTuple(n) => {
+                            let count = usize::from(*n);
+                            self.alloc_values(count)?;
+                            let split = stack.len() - count;
+                            let vals = stack.split_off(split);
+                            stack.push(Value::tuple(vals));
+                        }
+                        Op::MakeSet(n) => {
+                            let count = usize::from(*n);
+                            self.alloc_values(count)?;
+                            let split = stack.len() - count;
+                            let vals = stack.split_off(split);
+                            let mut set = BTreeSet::new();
+                            for item in vals {
+                                let Some(key) = item.key() else {
+                                    return body_error("set member is not a scalar", pos);
+                                };
+                                set.insert(key);
+                            }
+                            stack.push(Value::Set(Arc::new(set)));
+                        }
+                        Op::MakeMap(n) => {
+                            let count = usize::from(*n);
+                            self.alloc_values(count * 2)?;
+                            let split = stack.len() - count * 2;
+                            let items = stack.split_off(split);
+                            let mut map = BTreeMap::new();
+                            for pair in items.chunks(2) {
+                                let Some(key) = pair[0].key() else {
+                                    return body_error("map key is not a scalar", pos);
+                                };
+                                map.insert(key, pair[1].clone());
+                            }
+                            stack.push(Value::Map(Arc::new(map)));
+                        }
+                        Op::MakeRecord(keys) => {
+                            let count = keys.len();
+                            let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
+                            self.alloc_record(count, key_bytes)?;
+                            let split = stack.len() - count;
+                            let vals = stack.split_off(split);
+                            let mut rec = BTreeMap::new();
+                            for (k, v) in keys.iter().zip(vals) {
+                                rec.insert(Arc::clone(k), v);
+                            }
+                            stack.push(Value::Record(Arc::new(rec)));
+                        }
+                        Op::GetField(field) => {
+                            let rec_val = stack.pop().expect("record on stack");
+                            let Value::Record(rec) = rec_val else {
+                                return body_error("value is not a record", pos);
+                            };
+                            let Some(val) = rec.get(field) else {
+                                return body_error(format!("record has no field :{field}"), pos);
+                            };
+                            stack.push(val.clone());
+                        }
+                        Op::SetFields(keys) => {
+                            let count = keys.len();
+                            let split = stack.len() - count;
+                            let vals = stack.split_off(split);
+                            let rec_val = stack.pop().expect("record on stack");
+                            let Value::Record(mut rec) = rec_val else {
+                                return body_error("value is not a record", pos);
+                            };
+                            for k in keys {
+                                if !rec.contains_key(k) {
+                                    return body_error(format!("record has no field :{k}"), pos);
+                                }
+                            }
+                            if Arc::strong_count(&rec) == 1 {
+                                self.spend(keys.len() as u64)?;
                             } else {
-                                locals[usize::from(s)].clone()
+                                let key_bytes: usize = rec.keys().map(|k| k.len()).sum();
+                                self.spend(rec.len() as u64)?;
+                                self.alloc_record(rec.len(), key_bytes)?;
+                            }
+                            let out = Arc::make_mut(&mut rec);
+                            for (k, v) in keys.iter().zip(vals) {
+                                out.insert(Arc::clone(k), v);
+                            }
+                            stack.push(Value::Record(rec));
+                        }
+                        Op::UpdateField(field) => {
+                            let callee = stack.pop().expect("update function on stack");
+                            let rec_val = stack.pop().expect("record on stack");
+                            let Value::Record(rec) = rec_val else {
+                                return body_error("value is not a record", pos);
                             };
-                            caps.push(val);
-                        }
-                        stack.push(Value::Func(Func(Callable::Closure {
-                            chunk_id: *cid,
-                            captures: Arc::new(caps),
-                        })));
-                    }
-                    Op::MakeList(n) => {
-                        let count = usize::from(*n);
-                        self.alloc_values(count)?;
-                        let split = stack.len() - count;
-                        let vals = stack.split_off(split);
-                        stack.push(Value::list(vals));
-                    }
-                    Op::MakeTuple(n) => {
-                        let count = usize::from(*n);
-                        self.alloc_values(count)?;
-                        let split = stack.len() - count;
-                        let vals = stack.split_off(split);
-                        stack.push(Value::tuple(vals));
-                    }
-                    Op::MakeSet(n) => {
-                        let count = usize::from(*n);
-                        self.alloc_values(count)?;
-                        let split = stack.len() - count;
-                        let vals = stack.split_off(split);
-                        let mut set = BTreeSet::new();
-                        for item in vals {
-                            let Some(key) = item.key() else {
-                                return body_error("set member is not a scalar", pos);
+                            let Some(current) = rec.get(field).cloned() else {
+                                return body_error(format!("record has no field :{field}"), pos);
                             };
-                            set.insert(key);
+                            frames.push(CallFrame::UpdateRecord {
+                                record: rec,
+                                field: Arc::clone(field),
+                                pending: Some((callee, current)),
+                                pos,
+                            });
+                            self.depth = base_depth + frames.len();
+                            return Ok(None);
                         }
-                        stack.push(Value::Set(Arc::new(set)));
-                    }
-                    Op::MakeMap(n) => {
-                        let count = usize::from(*n);
-                        self.alloc_values(count * 2)?;
-                        let split = stack.len() - count * 2;
-                        let items = stack.split_off(split);
-                        let mut map = BTreeMap::new();
-                        for pair in items.chunks(2) {
-                            let Some(key) = pair[0].key() else {
-                                return body_error("map key is not a scalar", pos);
+                        Op::JumpIfFalse(target) => {
+                            let cond = stack.pop().expect("condition on stack");
+                            let Value::Bool(b) = cond else {
+                                return body_error("condition is not a bool", pos);
                             };
-                            map.insert(key, pair[1].clone());
-                        }
-                        stack.push(Value::Map(Arc::new(map)));
-                    }
-                    Op::MakeRecord(keys) => {
-                        let count = keys.len();
-                        let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
-                        self.alloc_record(count, key_bytes)?;
-                        let split = stack.len() - count;
-                        let vals = stack.split_off(split);
-                        let mut rec = BTreeMap::new();
-                        for (k, v) in keys.iter().zip(vals) {
-                            rec.insert(Arc::clone(k), v);
-                        }
-                        stack.push(Value::Record(Arc::new(rec)));
-                    }
-                    Op::GetField(field) => {
-                        let rec_val = stack.pop().expect("record on stack");
-                        let Value::Record(rec) = rec_val else {
-                            return body_error("value is not a record", pos);
-                        };
-                        let Some(val) = rec.get(field) else {
-                            return body_error(format!("record has no field :{field}"), pos);
-                        };
-                        stack.push(val.clone());
-                    }
-                    Op::SetFields(keys) => {
-                        let count = keys.len();
-                        let split = stack.len() - count;
-                        let vals = stack.split_off(split);
-                        let rec_val = stack.pop().expect("record on stack");
-                        let Value::Record(mut rec) = rec_val else {
-                            return body_error("value is not a record", pos);
-                        };
-                        for k in keys {
-                            if !rec.contains_key(k) {
-                                return body_error(format!("record has no field :{k}"), pos);
+                            if !b {
+                                *frame_pc = *target as usize;
                             }
                         }
-                        if Arc::strong_count(&rec) == 1 {
-                            self.spend(keys.len() as u64)?;
-                        } else {
-                            let key_bytes: usize = rec.keys().map(|k| k.len()).sum();
-                            self.spend(rec.len() as u64)?;
-                            self.alloc_record(rec.len(), key_bytes)?;
-                        }
-                        let out = Arc::make_mut(&mut rec);
-                        for (k, v) in keys.iter().zip(vals) {
-                            out.insert(Arc::clone(k), v);
-                        }
-                        stack.push(Value::Record(rec));
-                    }
-                    Op::UpdateField(field) => {
-                        let callee = stack.pop().expect("update function on stack");
-                        let rec_val = stack.pop().expect("record on stack");
-                        let Value::Record(rec) = rec_val else {
-                            return body_error("value is not a record", pos);
-                        };
-                        let Some(current) = rec.get(field).cloned() else {
-                            return body_error(format!("record has no field :{field}"), pos);
-                        };
-                        frames.push(CallFrame::UpdateRecord {
-                            record: rec,
-                            field: Arc::clone(field),
-                            pending: Some((callee, current)),
-                            pos,
-                        });
-                        self.depth = base_depth + frames.len();
-                    }
-                    Op::JumpIfFalse(target) => {
-                        let cond = stack.pop().expect("condition on stack");
-                        let Value::Bool(b) = cond else {
-                            return body_error("condition is not a bool", pos);
-                        };
-                        if !b {
-                            let CallFrame::Bytecode { pc: frame_pc, .. } =
-                                frames.last_mut().expect("active bytecode frame")
-                            else {
-                                unreachable!();
-                            };
+                        Op::Jump(target) => {
                             *frame_pc = *target as usize;
                         }
-                    }
-                    Op::Jump(target) => {
-                        *frame_pc = *target as usize;
-                    }
-                    Op::TryMatch { rule, fail_target } => {
-                        let scrut = stack.pop().expect("scrutinee on stack");
-                        if !match_rule(rule, &scrut, locals) {
-                            *frame_pc = *fail_target as usize;
+                        Op::TryMatch { rule, fail_target } => {
+                            let scrut = stack.pop().expect("scrutinee on stack");
+                            if !match_rule(rule, &scrut, locals) {
+                                *frame_pc = *fail_target as usize;
+                            }
                         }
-                    }
-                    Op::NoMatch => {
-                        return body_error("no match arm applies", pos);
-                    }
-                    Op::Call(argc) | Op::TailCall(argc) => {
-                        let is_tail = matches!(op, Op::TailCall(_));
-                        let count = usize::from(*argc);
-                        let split = stack.len() - count;
-                        if let Value::Func(Func(Callable::Builtin(b))) = &stack[split - 1] {
-                            let b = *b;
-                            if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
-                                let res = res?;
-                                stack.truncate(split - 1);
-                                if is_tail {
-                                    if let Some(popped) = frames.pop() {
-                                        self.release_frame(&popped);
+                        Op::NoMatch => {
+                            return body_error("no match arm applies", pos);
+                        }
+                        Op::Call(argc) | Op::TailCall(argc) => {
+                            let is_tail = matches!(op, Op::TailCall(_));
+                            let count = usize::from(*argc);
+                            let split = stack.len() - count;
+                            if let Value::Func(Func(Callable::Builtin(b))) = &stack[split - 1] {
+                                let b = *b;
+                                if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
+                                    let res = res?;
+                                    stack.truncate(split - 1);
+                                    if is_tail {
+                                        if let Some(popped) = frames.pop() {
+                                            self.release_frame(&popped);
+                                        }
+                                        self.depth = base_depth + frames.len();
+                                        if frames.is_empty() {
+                                            return Ok(Some(VmStep::Done(res)));
+                                        }
+                                        stack.push(res);
+                                        return Ok(None);
                                     }
-                                    self.depth = base_depth + frames.len();
-                                    if frames.is_empty() {
-                                        return Ok(Some(VmStep::Done(res)));
-                                    }
+                                    stack.push(res);
+                                    continue;
                                 }
-                                stack.push(res);
-                                return Ok(None);
                             }
-                        }
-                        let args = stack.split_off(split);
-                        let callee = stack.pop().expect("callee on stack");
-                        #[cfg(feature = "io")]
-                        if can_await {
-                            if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                                return self.invoke_builtin_in_vm(
-                                    *b, args, pos, frames, stack, base_depth, is_tail,
-                                );
-                            }
-                        }
-                        if let Some(res) = self.push_call(
-                            callee,
-                            args,
-                            pos,
-                            frames,
-                            stack,
-                            base_depth,
-                            is_tail,
+                            let args = stack.split_off(split);
+                            let callee = stack.pop().expect("callee on stack");
                             #[cfg(feature = "io")]
-                            can_await,
-                        )? {
-                            return Ok(Some(VmStep::Done(res)));
+                            if can_await {
+                                if let Value::Func(Func(Callable::Builtin(b))) = &callee {
+                                    return self.invoke_builtin_in_vm(
+                                        *b, args, pos, frames, stack, base_depth, is_tail,
+                                    );
+                                }
+                            }
+                            if let Some(res) = self.push_call(
+                                callee,
+                                args,
+                                pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                is_tail,
+                                #[cfg(feature = "io")]
+                                can_await,
+                            )? {
+                                return Ok(Some(VmStep::Done(res)));
+                            }
+                            return Ok(None);
                         }
-                    }
-                    #[cfg(feature = "io")]
-                    Op::WrapIoDone => {
-                        let top = stack.pop().expect("return value on stack");
-                        match top {
-                            v @ Value::Io(_) => stack.push(v),
-                            v => {
-                                self.alloc_values(1)?;
-                                stack.push(Value::Io(Io(Arc::new(IoVal::Done(v)))));
+                        #[cfg(feature = "io")]
+                        Op::WrapIoDone => {
+                            let top = stack.pop().expect("return value on stack");
+                            match top {
+                                v @ Value::Io(_) => stack.push(v),
+                                v => {
+                                    self.alloc_values(1)?;
+                                    stack.push(Value::Io(Io(Arc::new(IoVal::Done(v)))));
+                                }
                             }
                         }
-                    }
-                    Op::Return => {
-                        let res = stack.pop().expect("return value on stack");
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
+                        Op::Return => {
+                            let res = stack.pop().expect("return value on stack");
+                            if let Some(popped) = frames.pop() {
+                                self.release_frame(&popped);
+                            }
+                            self.depth = base_depth + frames.len();
+                            if frames.is_empty() {
+                                return Ok(Some(VmStep::Done(res)));
+                            }
+                            stack.push(res);
+                            return Ok(None);
                         }
-                        self.depth = base_depth + frames.len();
-                        if frames.is_empty() {
-                            return Ok(Some(VmStep::Done(res)));
-                        }
-                        stack.push(res);
                     }
                 }
-                Ok(None)
             }
         }
     }
