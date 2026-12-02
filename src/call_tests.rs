@@ -357,6 +357,31 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
         Value::Int(21)
     );
 
+    let const_col_fn = function(
+        "h",
+        r##"(fn [k] (if (contains #{"a" "b"} k) (get_or {"a" 10 "b" 20} k 0) (:x {:x 99})))"##,
+    );
+    let const_col_art = const_col_fn.to_artifact_text();
+    assert!(
+        const_col_art.contains(r#"["const""#),
+        "expected hoisted const op in artifact, got: {const_col_art}"
+    );
+    let const_col_dec = CompiledFn::from_artifact_text(&const_col_art).unwrap();
+    assert_eq!(
+        const_col_dec
+            .call(&[Value::text("b")], &limits)
+            .result
+            .unwrap(),
+        Value::Int(20)
+    );
+    assert_eq!(
+        const_col_dec
+            .call(&[Value::text("z")], &limits)
+            .result
+            .unwrap(),
+        Value::Int(99)
+    );
+
     let bad_jump = base.replace(r#"["jfalse" "#, r#"["jfalse" 999"#);
     assert!(matches!(
         CompiledFn::from_artifact_text(&bad_jump),

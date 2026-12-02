@@ -15,17 +15,16 @@ use crate::eval::Program;
 use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal};
 use crate::signature::{BoundaryType, KeyType, Signature};
 use crate::syntax::SourceLimits;
+use crate::value::Value;
 #[cfg(feature = "io")]
-use crate::value::{Callable, Func, IoVal, Value};
+use crate::value::{Callable, Func, IoVal};
 #[cfg(feature = "pipe")]
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
 };
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
-use std::collections::BTreeMap;
-#[cfg(feature = "io")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -327,6 +326,11 @@ fn write_op(out: &mut String, op: &Op) {
             out.push(']');
         }
         Op::LoadNil => out.push_str("[\"nil\"]"),
+        Op::LoadConst(v) => {
+            out.push_str("[\"const\" ");
+            write_const_value(out, v);
+            out.push(']');
+        }
         Op::LoadLocal(s) => {
             out.push_str("[\"load_local\" ");
             out.push_str(&s.to_string());
@@ -1736,6 +1740,239 @@ fn decode_u32(node: &Node) -> Result<u32, ArtifactError> {
     u32::try_from(n).map_err(|_| ArtifactError::InvalidFormat("u32 out of range".to_string()))
 }
 
+fn write_const_value(out: &mut String, v: &Value) {
+    match v {
+        Value::Int(n) => {
+            out.push_str("[\"int\" ");
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Value::Float(x) => {
+            out.push_str("[\"float\" ");
+            write_float(out, *x);
+            out.push(']');
+        }
+        Value::Bool(b) => {
+            out.push_str("[\"bool\" ");
+            out.push_str(if *b { "true" } else { "false" });
+            out.push(']');
+        }
+        Value::Char(c) => {
+            out.push_str("[\"char\" ");
+            write_char(out, *c);
+            out.push(']');
+        }
+        Value::Text(s) => {
+            out.push_str("[\"text\" ");
+            write_str(out, s);
+            out.push(']');
+        }
+        Value::Option(None) => out.push_str("[\"nil\"]"),
+        Value::List(l) => {
+            out.push_str("[\"list\" [");
+            for (i, item) in l.as_slice().iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_const_value(out, item);
+            }
+            out.push_str("]]");
+        }
+        Value::Tuple(items) => {
+            out.push_str("[\"tuple\" [");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_const_value(out, item);
+            }
+            out.push_str("]]");
+        }
+        Value::Set(s) => {
+            out.push_str("[\"set\" [");
+            for (i, key) in s.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_const_value(out, &key.to_value());
+            }
+            out.push_str("]]");
+        }
+        Value::Map(m) => {
+            out.push_str("[\"map\" [");
+            for (i, (k, val)) in m.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_const_value(out, &k.to_value());
+                out.push(' ');
+                write_const_value(out, val);
+            }
+            out.push_str("]]");
+        }
+        Value::Record(r) => {
+            out.push_str("[\"record\" [");
+            for (i, (k, val)) in r.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_str(out, k);
+                out.push(' ');
+                write_const_value(out, val);
+            }
+            out.push_str("]]");
+        }
+        _ => unreachable!("non-ground value in LoadConst"),
+    }
+}
+
+fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "const value must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "const value missing tag".to_string(),
+        ));
+    };
+    match (*tag, items.as_slice()) {
+        (
+            "int",
+            [_, Node {
+                kind: NodeKind::Int(n),
+                ..
+            }],
+        ) => Ok(Value::Int(*n)),
+        (
+            "float",
+            [_, Node {
+                kind: NodeKind::Double(x),
+                ..
+            }],
+        ) => Ok(Value::Float(x.0)),
+        (
+            "bool",
+            [_, Node {
+                kind: NodeKind::Bool(b),
+                ..
+            }],
+        ) => Ok(Value::Bool(*b)),
+        (
+            "char",
+            [_, Node {
+                kind: NodeKind::Char(c),
+                ..
+            }],
+        ) => Ok(Value::Char(*c)),
+        (
+            "text",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
+        ("nil", [_]) => Ok(Value::nil()),
+        (
+            "list",
+            [_, Node {
+                kind: NodeKind::Vector(elems, _),
+                ..
+            }],
+        ) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                out.push(decode_const_value(elem)?);
+            }
+            Ok(Value::list(out))
+        }
+        (
+            "tuple",
+            [_, Node {
+                kind: NodeKind::Vector(elems, _),
+                ..
+            }],
+        ) => {
+            let mut out = Vec::with_capacity(elems.len());
+            for elem in elems {
+                out.push(decode_const_value(elem)?);
+            }
+            Ok(Value::tuple(out))
+        }
+        (
+            "set",
+            [_, Node {
+                kind: NodeKind::Vector(elems, _),
+                ..
+            }],
+        ) => {
+            let mut out = BTreeSet::new();
+            for elem in elems {
+                let key = decode_const_value(elem)?.key().ok_or_else(|| {
+                    ArtifactError::InvalidFormat("const set member is not a scalar".to_string())
+                })?;
+                out.insert(key);
+            }
+            Ok(Value::Set(Arc::new(out)))
+        }
+        (
+            "map",
+            [_, Node {
+                kind: NodeKind::Vector(elems, _),
+                ..
+            }],
+        ) => {
+            if !elems.len().is_multiple_of(2) {
+                return Err(ArtifactError::InvalidFormat(
+                    "const map entries must be even".to_string(),
+                ));
+            }
+            let mut out = BTreeMap::new();
+            for [k_node, v_node] in elems.as_chunks::<2>().0 {
+                let key = decode_const_value(k_node)?.key().ok_or_else(|| {
+                    ArtifactError::InvalidFormat("const map key is not a scalar".to_string())
+                })?;
+                let val = decode_const_value(v_node)?;
+                out.insert(key, val);
+            }
+            Ok(Value::Map(Arc::new(out)))
+        }
+        (
+            "record",
+            [_, Node {
+                kind: NodeKind::Vector(elems, _),
+                ..
+            }],
+        ) => {
+            if !elems.len().is_multiple_of(2) {
+                return Err(ArtifactError::InvalidFormat(
+                    "const record entries must be even".to_string(),
+                ));
+            }
+            let mut out = BTreeMap::new();
+            for [k_node, v_node] in elems.as_chunks::<2>().0 {
+                let NodeKind::Str(k) = &k_node.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "const record key must be string".to_string(),
+                    ));
+                };
+                let key = Arc::from(decode_esc(k)?);
+                let val = decode_const_value(v_node)?;
+                out.insert(key, val);
+            }
+            Ok(Value::Record(Arc::new(out)))
+        }
+        _ => Err(ArtifactError::InvalidFormat(format!(
+            "unknown const value tag `{tag}`"
+        ))),
+    }
+}
+
 fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
     let NodeKind::Vector(items, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -1786,6 +2023,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             }],
         ) => Ok(Op::LoadText(Arc::from(decode_esc(s)?))),
         ("nil", [_]) => Ok(Op::LoadNil),
+        ("const", [_, v]) => Ok(Op::LoadConst(decode_const_value(v)?)),
         ("load_local", [_, s]) => Ok(Op::LoadLocal(decode_u16(s)?)),
         ("move_local", [_, s]) => Ok(Op::MoveLocal(decode_u16(s)?)),
         ("store_local", [_, s]) => Ok(Op::StoreLocal(decode_u16(s)?)),
@@ -2146,6 +2384,7 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::LoadChar(_)
             | Op::LoadText(_)
             | Op::LoadNil
+            | Op::LoadConst(_)
             | Op::LoadLocal(_)
             | Op::MoveLocal(_)
             | Op::LoadGlobal(_)

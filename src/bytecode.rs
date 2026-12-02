@@ -30,6 +30,7 @@ pub(crate) enum Op {
     LoadChar(char),
     LoadText(Arc<str>),
     LoadNil,
+    LoadConst(crate::value::Value),
     LoadLocal(u16),
     MoveLocal(u16),
     StoreLocal(u16),
@@ -125,6 +126,57 @@ pub(crate) fn compile_functions(
         optimize_last_use_moves(chunk);
     }
     chunks
+}
+
+fn try_eval_const(e: &Expr) -> Option<crate::value::Value> {
+    use crate::value::Value;
+    match &e.kind {
+        Kind::Int(n) => Some(Value::Int(*n)),
+        Kind::Float(x) => Some(Value::Float(*x)),
+        Kind::Bool(b) => Some(Value::Bool(*b)),
+        Kind::Char(c) => Some(Value::Char(*c)),
+        Kind::Text(s) => Some(Value::Text(Arc::clone(s))),
+        Kind::Nil => Some(Value::nil()),
+        Kind::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(try_eval_const(item)?);
+            }
+            Some(Value::list(out))
+        }
+        Kind::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(try_eval_const(item)?);
+            }
+            Some(Value::tuple(out))
+        }
+        Kind::Set(items) => {
+            let mut out = BTreeSet::new();
+            for item in items {
+                let key = try_eval_const(item)?.key()?;
+                out.insert(key);
+            }
+            Some(Value::Set(Arc::new(out)))
+        }
+        Kind::Map(pairs) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in pairs {
+                let key = try_eval_const(k)?.key()?;
+                let val = try_eval_const(v)?;
+                out.insert(key, val);
+            }
+            Some(Value::Map(Arc::new(out)))
+        }
+        Kind::Record(fields) => {
+            let mut out = BTreeMap::new();
+            for (name, v) in fields {
+                out.insert(Arc::clone(name), try_eval_const(v)?);
+            }
+            Some(Value::Record(Arc::new(out)))
+        }
+        _ => None,
+    }
 }
 
 fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
@@ -451,6 +503,10 @@ impl Compiler<'_> {
                 }
             }
             Kind::List(items) => {
+                if let Some(val) = try_eval_const(e) {
+                    self.emit(Op::LoadConst(val), pos);
+                    return;
+                }
                 for item in items {
                     self.emit_expr(item, false);
                 }
@@ -458,6 +514,10 @@ impl Compiler<'_> {
                 self.emit(Op::MakeList(n), pos);
             }
             Kind::Set(items) => {
+                if let Some(val) = try_eval_const(e) {
+                    self.emit(Op::LoadConst(val), pos);
+                    return;
+                }
                 for item in items {
                     self.emit_expr(item, false);
                 }
@@ -465,6 +525,10 @@ impl Compiler<'_> {
                 self.emit(Op::MakeSet(n), pos);
             }
             Kind::Map(pairs) => {
+                if let Some(val) = try_eval_const(e) {
+                    self.emit(Op::LoadConst(val), pos);
+                    return;
+                }
                 for (k, v) in pairs {
                     self.emit_expr(k, false);
                     self.emit_expr(v, false);
@@ -473,6 +537,10 @@ impl Compiler<'_> {
                 self.emit(Op::MakeMap(n), pos);
             }
             Kind::Record(fields) => {
+                if let Some(val) = try_eval_const(e) {
+                    self.emit(Op::LoadConst(val), pos);
+                    return;
+                }
                 let mut keys = Vec::with_capacity(fields.len());
                 for (name, val) in fields {
                     self.emit_expr(val, false);
@@ -499,6 +567,10 @@ impl Compiler<'_> {
                 self.emit(Op::UpdateField(Arc::clone(field)), pos);
             }
             Kind::Tuple(items) => {
+                if let Some(val) = try_eval_const(e) {
+                    self.emit(Op::LoadConst(val), pos);
+                    return;
+                }
                 for item in items {
                     self.emit_expr(item, false);
                 }

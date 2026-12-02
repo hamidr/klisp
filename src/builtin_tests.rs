@@ -351,7 +351,7 @@ fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stop
     }
 
     let baseline = compile("f", r#"(fn [] (map_len {"a" 1}))"#).unwrap();
-    let cap = std::mem::size_of::<Value>() * 2;
+    let cap = 0;
     let base_budget = CapBudget {
         used: AtomicUsize::new(0),
         cap,
@@ -483,7 +483,7 @@ fn given_tight_budget_when_update_and_update_or_allocate_then_budget_exceeded_st
         }
     }
 
-    let cap = std::mem::size_of::<Value>() * 4;
+    let cap = 0;
 
     let absent_noop = compile("f", r#"(fn [] (map_len (update {"a" 1} "z" (fn [v] v))))"#).unwrap();
     let noop_budget = CapBudget {
@@ -667,7 +667,7 @@ fn given_tight_budget_when_allocating_set_builtins_run_then_budget_exceeded_stop
     }
 
     let baseline = compile("f", r##"(fn [] (set/len #{1 2}))"##).unwrap();
-    let cap = std::mem::size_of::<Value>() * 2;
+    let cap = 0;
     let base_budget = CapBudget {
         used: AtomicUsize::new(0),
         cap,
@@ -1125,4 +1125,28 @@ fn given_unique_list_when_reversed_in_loop_then_zero_allocation_is_charged_and_s
           (+ (* (match (car xs) nil 0 (some x) x) 10)
              (match (car rev) nil 0 (some x) x))))"#;
     assert_eq!(ok(shared_src, vec![]), Value::Int(13));
+}
+
+#[test]
+fn given_constant_map_and_set_literals_when_used_in_loop_then_zero_allocation_is_charged() {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let src = r#"(fn [n]
+        (loop [acc 0 i 0]
+          (if (>= i n)
+            acc
+            (let [v (get_or {0 1 1 2 2 3 3 4} (% i 4) 0)
+                  hit (contains #{1 3} v)]
+              (recur (+ acc (if hit v 0)) (+ i 1))))))"#;
+    let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+    let budget = TestCapBudget::new(std::mem::size_of::<Value>() * 16);
+    let limits = Limits::unbounded(50_000).with_budget(&budget);
+    let (res, _) = run_with(&c.program, vec![Value::Int(100)], &limits);
+    match res {
+        Ok(v) => assert_eq!(v, Value::Int(100)),
+        Err(err) => panic!(
+            "constant collection literals in loop should not allocate per iteration, got {err:?}"
+        ),
+    }
 }

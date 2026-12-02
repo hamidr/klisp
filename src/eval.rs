@@ -1140,6 +1140,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::LoadChar(c) => stack.push(Value::Char(*c)),
                         Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
                         Op::LoadNil => stack.push(Value::nil()),
+                        Op::LoadConst(v) => stack.push(v.clone()),
                         Op::LoadLocal(slot) => {
                             stack.push(locals[usize::from(*slot)].clone());
                         }
