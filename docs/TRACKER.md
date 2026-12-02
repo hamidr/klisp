@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 002
 
-**Next ADR number:** 015
+**Next ADR number:** 016
 
 ## PRDs
 
@@ -32,3 +32,4 @@ document, then regenerate.
 | [ADR-012](architecture/ADR-012-shared-pipe-stage-arguments.md) | Shared pipe stage arguments for the stage codecs | accepted | 0/7 | ADR-006, ADR-009, ADR-011 | PipeStage owns its argument list and its decoding, so journal and artifact codecs match three argument kinds |  |
 | [ADR-013](architecture/ADR-013-run-time-pipe-nesting-limits.md) | Run-time pipe nesting limits | superseded | 9/9 | ADR-011 | The bridge charges pipes compiled by flat_map at run time against MAX_PIPE_DEPTH, failing the stream past it |  |
 | [ADR-014](architecture/ADR-014-remove-pipe-depth-cap-with-trampoline-lazyflow.md) | Remove MAX_PIPE_DEPTH via trampoline lazyflow and iterative bridge | implemented | 7/7 | ADR-011, ADR-013 | Pin lazyflow 0.14.4, make bridge lowering and nested terminals stack-safe, remove MAX_PIPE_DEPTH, supersede ADR-013 |  |
+| [ADR-015](architecture/ADR-015-clojure-prelude-macros-and-map-set-builtins.md) | Clojure prelude macros and immutable map and set builtins | proposed | -- | ADR-002, ADR-004, ADR-006 | Add threading/option/defn macros to STANDARD_PRELUDE and 15 pure map and set builtins without VM or codec changes |  |
