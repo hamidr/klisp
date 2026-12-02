@@ -2355,10 +2355,17 @@ mod tests {
             ret: Type::Int,
             partial_arities: PartialArities::new(),
         };
-        let err = crate::signature::from_inferred(&inf, &lambda).unwrap_err();
+        let sig = crate::signature::from_inferred(&inf, &lambda).unwrap();
+        assert_eq!(sig.to_string(), "({:age int}) -> int");
+
+        let open_inf = Inferred {
+            params: vec![rec(&[("age", Type::Int)], Some(0))],
+            ret: Type::Int,
+            partial_arities: PartialArities::new(),
+        };
+        let err = crate::signature::from_inferred(&open_inf, &lambda).unwrap_err();
         assert!(
-            err.message
-                .contains("parameter `u` has type {:age int}, which is not a boundary type"),
+            err.message.contains("parameter `u` has an open type"),
             "{}",
             err.message
         );

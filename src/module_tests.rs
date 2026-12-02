@@ -40,13 +40,16 @@ fn module_defs_supports_cross_calls_and_mutual_recursion() {
 fn module_visibility_exposes_boundary_defs_and_hides_non_boundary_helpers() {
     let source = r#"
 (def sum_list (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs)))
+(def apply_twice (fn [f x] (f (f x))))
 (def first_char (fn [s] \a))
 (def sum_pair (fn [a b] (sum_list (cons a (cons b '())))))
 "#;
     let m = declare_module(&Dialect::new(), "vis", source)
         .unwrap_or_else(|d| panic!("{}", d.render("vis", source)));
 
-    assert!(m.get("sum_list").is_none());
+    let sum_list = m.get("sum_list").expect("list-typed def is public");
+    assert_eq!(sum_list.signature().to_string(), "((list int)) -> int");
+    assert!(m.get("apply_twice").is_none());
     assert!(m.get("first_char").is_none());
     let pub_fn = m.get("sum_pair").expect("boundary-typed def is public");
     assert_eq!(pub_fn.signature().to_string(), "(int, int) -> int");

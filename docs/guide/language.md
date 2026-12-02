@@ -14,12 +14,13 @@ boundary types:
 - `float`: finite 64-bit floating point (`f64`, NaN and infinity rejected)
 - `bool`: boolean (`true` / `false`)
 - `text`: UTF-8 string
-- Optional returns (`T?` via `nil` and `(some x)`)
+- Homogeneous lists (`(list T)`), fixed-arity tuples (`(tuple T1 T2 ...)`),
+  typed maps (`(map K V)`), typed sets (`(set K)`), and non-empty closed
+  structural records (`{:k1 T1 :k2 T2}`)
+- Optional values (`(option T)` and top-level optional returns `T?` via `nil`
+  and `(some x)`)
 - `(io T)` actions (with the `io` feature)
-
-With `io` or `pipe` enabled, host commands and stream sources/sinks can also
-pass and return non-empty closed structural records via `CommandType::Record`
-and `Value::Record`.
+- `(pipe T)` stream blueprints (with the `pipe` feature)
 
 ### Internal types
 

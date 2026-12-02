@@ -1122,6 +1122,22 @@ impl Value {
         Value::Record(Arc::new(fields))
     }
 
+    /// Builds a map value from typed scalar keys and values.
+    pub fn map(entries: BTreeMap<Key, Value>) -> Value {
+        Value::Map(Arc::new(entries))
+    }
+
+    /// Builds a set value from typed scalar keys.
+    pub fn set(items: BTreeSet<Key>) -> Value {
+        Value::Set(Arc::new(items))
+    }
+
+    /// Builds an inert stream pipeline value from a [`PipeVal`].
+    #[cfg(feature = "pipe")]
+    pub fn pipe(pipe: PipeVal) -> Value {
+        Value::Pipe(Pipe(Arc::new(pipe)))
+    }
+
     pub fn some(v: Value) -> Value {
         Value::Option(Some(Arc::new(v)))
     }

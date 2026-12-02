@@ -53,8 +53,11 @@ limits. Builder methods:
 
 - `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Nil`, `Some`,
   `List`, `Tuple`, `Record`, `Map`, `Set`, `Func`, `Pipe`, etc.).
-- `BoundaryType`: scalar boundary types (`Int`, `Float`, `Bool`, `Text`) for
-  `Signature`.
+- `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
+  `Text`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`, and
+  feature-gated `Pipe`).
+- `KeyType`: scalar key types (`Int`, `Bool`, `Text`) for `BoundaryType::Map`,
+  `BoundaryType::Set`, and `CommandType::Map`.
 - `CommandType` (`io`): command parameter and return types (`Scalar`, `Record`,
   lists, maps, sets, options, tuples).
 

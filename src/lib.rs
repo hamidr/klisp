@@ -54,8 +54,7 @@ pub use io::IndexedPipe;
 #[cfg(feature = "io")]
 pub use io::{
     BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandType,
-    IndexedCommand, IoCache, Journal, JournalEntry, KeyType, StepOutcome, StepResult,
-    DEFAULT_MAX_STEPS,
+    IndexedCommand, IoCache, Journal, JournalEntry, StepOutcome, StepResult, DEFAULT_MAX_STEPS,
 };
 #[cfg(feature = "io")]
 pub use journal::JournalError;
@@ -65,7 +64,7 @@ pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPAN
 pub use module::read_confined_file;
 #[cfg(feature = "modules")]
 pub use module::{declare_module, Module};
-pub use signature::{BoundaryType, Signature};
+pub use signature::{BoundaryType, KeyType, Signature};
 pub use syntax::{
     inspect_form, scan_balanced_form, FormInfo, SourceLimits, DEFAULT_MAX_NESTING,
     DEFAULT_MAX_SOURCE_BYTES,
@@ -470,16 +469,6 @@ pub fn declare_with(dialect: &Dialect, name: &str, source: &str) -> Result<Compi
     })
 }
 
-fn accepts(expected: BoundaryType, v: &Value) -> bool {
-    matches!(
-        (expected, v),
-        (BoundaryType::Int, Value::Int(_))
-            | (BoundaryType::Float, Value::Float(_))
-            | (BoundaryType::Bool, Value::Bool(_))
-            | (BoundaryType::Text, Value::Text(_))
-    )
-}
-
 impl CompiledFn {
     /// Returns the declared name of the function.
     pub fn name(&self) -> &str {
@@ -530,10 +519,10 @@ impl CompiledFn {
             });
         }
         for (index, (arg, expected)) in args.iter().zip(&self.signature.params).enumerate() {
-            if !accepts(*expected, arg) {
+            if !expected.matches_value(arg) {
                 return Err(CallError::ArgType {
                     index,
-                    expected: *expected,
+                    expected: expected.clone(),
                     found: arg.type_name(),
                 });
             }

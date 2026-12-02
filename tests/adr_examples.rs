@@ -212,7 +212,11 @@ fn given_a_bool_hinted_fn_that_returns_int_when_declared_then_it_is_refused() {
 
 #[test]
 fn given_results_without_a_boundary_type_when_declared_then_each_is_refused() {
-    for source in ["(fn [s] (chars s))", "(fn [] #{1 2})", "(fn [] {1 2})"] {
+    for source in [
+        "(fn [s] (chars s))",
+        r"(fn [] #{\a})",
+        "(fn [x] (fn [y] (+ x y)))",
+    ] {
         let text = refused("r", source);
         assert!(text.contains("not a boundary type"), "{source}: {text}");
     }

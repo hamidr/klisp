@@ -135,16 +135,16 @@ fn given_a_list_result_when_declared_then_it_is_not_a_boundary_type() {
 }
 
 #[test]
-fn given_a_map_or_set_result_when_declared_then_it_is_not_a_boundary_type() {
+fn given_a_map_or_set_result_when_declared_then_concrete_boundary_types_succeed_and_open_or_char_fail(
+) {
     let map = refused("f", "(fn [x] {1 x})");
+    assert!(map.contains("open type"), "{map}");
+    assert_eq!(sig("f", "(fn [] {1 2})"), "() -> (map int int)");
+    assert_eq!(sig("f", "(fn [] #{1 2})"), "() -> (set int)");
+    let char_set = refused("f", r"(fn [] #{\a})");
     assert!(
-        map.contains("which is not a boundary type") || map.contains("open type"),
-        "{map}"
-    );
-    let set = refused("f", "(fn [] #{1 2})");
-    assert!(
-        set.contains("the result has type (set int), which is not a boundary type"),
-        "{set}"
+        char_set.contains("the result has type (set char), which is not a boundary type"),
+        "{char_set}"
     );
 }
 
@@ -249,12 +249,13 @@ fn given_equality_on_functions_when_declared_then_it_is_refused() {
 }
 
 #[test]
-fn tuple_typing_inferred_type_and_boundary_rejection() {
+fn tuple_typing_inferred_type_and_boundary_acceptance() {
     let c = crate::compile_core("f", r#"(fn [] [1 "a"])"#).unwrap();
     assert_eq!(c.inferred.ret.to_string(), "(tuple int text)");
-    let text = refused("f", r#"(fn [] [1 "a"])"#);
+    assert_eq!(sig("f", r#"(fn [] [1 "a"])"#), "() -> (tuple int text)");
+    let text = refused("f", r"(fn [] [1 \a])");
     assert!(
-        text.contains("the result has type (tuple int text), which is not a boundary type"),
+        text.contains("the result has type (tuple int char), which is not a boundary type"),
         "{text}"
     );
 }
@@ -710,7 +711,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
 
 #[cfg(feature = "pipe")]
 #[test]
-fn pipe_type_rules_equatability_and_boundary_refusal() {
+fn pipe_type_rules_equatability_and_boundary_support() {
     let eq_err = pipe_refused("f", "(fn [] (= (pipe/once 1) (pipe/once 1)))");
     assert!(
         eq_err.contains("values of type (pipe int) cannot be compared with `=` or `!=`"),
@@ -721,11 +722,10 @@ fn pipe_type_rules_equatability_and_boundary_refusal() {
         ne_err.contains("cannot be compared with `=` or `!=`"),
         "{ne_err}"
     );
-    let boundary_err = pipe_refused("f", "(fn [x] (pipe/once (+ x 1)))");
-    assert!(
-        boundary_err.contains("the result has type (pipe int), which is not a boundary type"),
-        "{boundary_err}"
-    );
+    let pipe_fn =
+        crate::declare_with(&pipe_dialect(), "f", "(fn [x] (pipe/once (+ x 1)))").unwrap();
+    assert_eq!(pipe_fn.signature().to_string(), "(int) -> (pipe int)");
+    assert!(pipe_fn.signature().has_pipe());
     #[cfg(feature = "modules")]
     {
         let mod_src = r#"
@@ -738,7 +738,8 @@ fn pipe_type_rules_equatability_and_boundary_refusal() {
     (! (pipe/fold (build_stream start) 0 (fn [acc x] (+ acc x))))))
 "#;
         let module = crate::declare_module(&pipe_dialect(), "m", mod_src).unwrap();
-        assert!(module.get("build_stream").is_none());
+        let build = module.get("build_stream").unwrap();
+        assert_eq!(build.signature().to_string(), "(int) -> (pipe int)");
         let run = module.get("run_stream").unwrap();
         assert_eq!(run.signature().to_string(), "(int) -> (io int)");
     }

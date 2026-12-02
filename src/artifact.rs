@@ -12,8 +12,8 @@ use crate::edn_codec::{
 use crate::eval::CallFrame;
 use crate::eval::Program;
 #[cfg(feature = "io")]
-use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal, KeyType};
-use crate::signature::{BoundaryType, Signature};
+use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal};
+use crate::signature::{BoundaryType, KeyType, Signature};
 use crate::syntax::SourceLimits;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func, IoVal, Value};
@@ -23,8 +23,9 @@ use crate::value::{
 };
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
+use std::collections::BTreeMap;
 #[cfg(feature = "io")]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -67,10 +68,10 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
         if i > 0 {
             out.push(' ');
         }
-        write_str(&mut out, p.name());
+        write_boundary_type(&mut out, p);
     }
     out.push_str("] :ret ");
-    write_str(&mut out, f.signature.ret.name());
+    write_boundary_type(&mut out, &f.signature.ret);
     out.push_str(" :ret_optional ");
     out.push_str(if f.signature.ret_optional {
         "true"
@@ -118,6 +119,67 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     out
 }
 
+fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
+    match ty {
+        BoundaryType::Int => write_str(out, "int"),
+        BoundaryType::Float => write_str(out, "float"),
+        BoundaryType::Bool => write_str(out, "bool"),
+        BoundaryType::Text => write_str(out, "text"),
+        BoundaryType::Option(inner) => {
+            out.push_str("[\"option\" ");
+            write_boundary_type(out, inner);
+            out.push(']');
+        }
+        BoundaryType::List(elem) => {
+            out.push_str("[\"list\" ");
+            write_boundary_type(out, elem);
+            out.push(']');
+        }
+        BoundaryType::Tuple(items) => {
+            out.push_str("[\"tuple\" [");
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_boundary_type(out, item);
+            }
+            out.push_str("]]");
+        }
+        BoundaryType::Map(k, v) => {
+            out.push_str("[\"map\" ");
+            write_str(out, k.name());
+            out.push(' ');
+            write_boundary_type(out, v);
+            out.push(']');
+        }
+        BoundaryType::Set(k) => {
+            out.push_str("[\"set\" ");
+            write_str(out, k.name());
+            out.push(']');
+        }
+        BoundaryType::Record(fields) => {
+            out.push_str("[\"record\" [");
+            for (i, (k, v)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('[');
+                write_str(out, k);
+                out.push(' ');
+                write_boundary_type(out, v);
+                out.push(']');
+            }
+            out.push_str("]]");
+        }
+        #[cfg(feature = "pipe")]
+        BoundaryType::Pipe(elem) => {
+            out.push_str("[\"pipe\" ");
+            write_boundary_type(out, elem);
+            out.push(']');
+        }
+    }
+}
+
 #[cfg(feature = "io")]
 fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
     out.push_str("{:name ");
@@ -139,12 +201,12 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
     match ty {
         CommandType::Scalar(b) => {
             out.push_str("[\"scalar\" ");
-            write_str(out, b.name());
+            write_boundary_type(out, b);
             out.push(']');
         }
         CommandType::Option(b) => {
             out.push_str("[\"option\" ");
-            write_str(out, b.name());
+            write_boundary_type(out, b);
             out.push(']');
         }
         CommandType::List(elem) => {
@@ -1182,6 +1244,20 @@ fn decode_bool_field(pairs: &[(Node, Node)], name: &str) -> Result<bool, Artifac
     Ok(*b)
 }
 
+fn decode_key_type(node: &Node) -> Result<KeyType, ArtifactError> {
+    let NodeKind::Str(raw) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat("expected key type".into()));
+    };
+    match decode_esc(raw)?.as_str() {
+        "int" => Ok(KeyType::Int),
+        "bool" => Ok(KeyType::Bool),
+        "text" => Ok(KeyType::Text),
+        other => Err(ArtifactError::InvalidFormat(format!(
+            "invalid key type `{other}`"
+        ))),
+    }
+}
+
 fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
     match name {
         "int" => Ok(BoundaryType::Int),
@@ -1192,6 +1268,107 @@ fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
             "unknown boundary type `{other}`"
         ))),
     }
+}
+
+fn decode_boundary_node(node: &Node) -> Result<BoundaryType, ArtifactError> {
+    match &node.kind {
+        NodeKind::Str(s) => decode_boundary(&decode_esc(s)?),
+        NodeKind::Vector(items, _) => {
+            let Some(Node {
+                kind: NodeKind::Str(tag),
+                ..
+            }) = items.first()
+            else {
+                return Err(ArtifactError::InvalidFormat(
+                    "boundary type missing tag".to_string(),
+                ));
+            };
+            match *tag {
+                "option" if items.len() == 2 => {
+                    Ok(BoundaryType::option(decode_boundary_node(&items[1])?))
+                }
+                "list" if items.len() == 2 => {
+                    Ok(BoundaryType::list(decode_boundary_node(&items[1])?))
+                }
+                "tuple" if items.len() == 2 => {
+                    let NodeKind::Vector(tnodes, _) = &items[1].kind else {
+                        return Err(ArtifactError::InvalidFormat(
+                            "expected tuple element vector".into(),
+                        ));
+                    };
+                    if tnodes.len() < 2 {
+                        return Err(ArtifactError::InvalidFormat(
+                            "tuple boundary type requires at least 2 elements".into(),
+                        ));
+                    }
+                    let mut tys = Vec::with_capacity(tnodes.len());
+                    for tn in tnodes {
+                        tys.push(decode_boundary_node(tn)?);
+                    }
+                    Ok(BoundaryType::tuple(tys))
+                }
+                "map" if items.len() == 3 => Ok(BoundaryType::map(
+                    decode_key_type(&items[1])?,
+                    decode_boundary_node(&items[2])?,
+                )),
+                "set" if items.len() == 2 => Ok(BoundaryType::set(decode_key_type(&items[1])?)),
+                "record" if items.len() == 2 => decode_boundary_record(&items[1]),
+                #[cfg(feature = "pipe")]
+                "pipe" if items.len() == 2 => {
+                    Ok(BoundaryType::pipe(decode_boundary_node(&items[1])?))
+                }
+                _ => Err(ArtifactError::InvalidFormat(
+                    "invalid boundary type".to_string(),
+                )),
+            }
+        }
+        _ => Err(ArtifactError::InvalidFormat(
+            "boundary type must be string or vector".to_string(),
+        )),
+    }
+}
+
+fn decode_boundary_record(node: &Node) -> Result<BoundaryType, ArtifactError> {
+    let NodeKind::Vector(fnodes, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "expected record field vector".into(),
+        ));
+    };
+    if fnodes.is_empty() {
+        return Err(ArtifactError::InvalidFormat(
+            "record boundary type requires at least 1 field".into(),
+        ));
+    }
+    let mut fields = BTreeMap::new();
+    for fnode in fnodes {
+        let NodeKind::Vector(pair, _) = &fnode.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "expected record field [name type] pair".into(),
+            ));
+        };
+        if pair.len() != 2 {
+            return Err(ArtifactError::InvalidFormat(
+                "expected record field [name type] pair".into(),
+            ));
+        }
+        let NodeKind::Str(raw_k) = &pair[0].kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "expected record field name".into(),
+            ));
+        };
+        let k = decode_esc(raw_k)?;
+        if k.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                "record field name cannot be empty".into(),
+            ));
+        }
+        if fields.insert(k, decode_boundary_node(&pair[1])?).is_some() {
+            return Err(ArtifactError::InvalidFormat(
+                "duplicate field in record boundary type".into(),
+            ));
+        }
+    }
+    Ok(BoundaryType::record(fields))
 }
 
 /// Extracts the macro-free `:expanded` klisp source from a serialized
@@ -1254,14 +1431,14 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     };
     let mut params = Vec::with_capacity(param_nodes.len());
     for pn in param_nodes {
-        let NodeKind::Str(s) = &pn.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "signature param must be string".to_string(),
-            ));
-        };
-        params.push(decode_boundary(&decode_esc(s)?)?);
+        params.push(decode_boundary_node(pn)?);
     }
-    let ret = decode_boundary(&decode_str_field(sig_pairs, "ret")?)?;
+    let Some(ret_node) = find_field(sig_pairs, "ret") else {
+        return Err(ArtifactError::InvalidFormat(
+            "missing :ret in signature".to_string(),
+        ));
+    };
+    let ret = decode_boundary_node(ret_node)?;
     let ret_optional = decode_bool_field(sig_pairs, "ret_optional")?;
     #[cfg(feature = "io")]
     let ret_io = find_field(sig_pairs, "ret_io")
@@ -1388,18 +1565,8 @@ fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
         ));
     };
     match *tag {
-        "scalar" if items.len() == 2 => {
-            let NodeKind::Str(b) = &items[1].kind else {
-                return Err(ArtifactError::InvalidFormat("expected scalar name".into()));
-            };
-            Ok(CommandType::Scalar(decode_boundary(&decode_esc(b)?)?))
-        }
-        "option" if items.len() == 2 => {
-            let NodeKind::Str(b) = &items[1].kind else {
-                return Err(ArtifactError::InvalidFormat("expected option name".into()));
-            };
-            Ok(CommandType::Option(decode_boundary(&decode_esc(b)?)?))
-        }
+        "scalar" if items.len() == 2 => Ok(CommandType::Scalar(decode_boundary_node(&items[1])?)),
+        "option" if items.len() == 2 => Ok(CommandType::Option(decode_boundary_node(&items[1])?)),
         "list" if items.len() == 2 => Ok(CommandType::list(decode_cmd_type(&items[1])?)),
         "map" if items.len() == 3 => {
             let NodeKind::Str(k) = &items[1].kind else {

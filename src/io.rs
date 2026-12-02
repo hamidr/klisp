@@ -2,44 +2,17 @@ use crate::ast::Pos;
 use crate::budget::Limits;
 use crate::eval::{CallFrame, Machine, Program, Stop, VmStep};
 use crate::journal::JournalError;
-use crate::signature::BoundaryType;
+use crate::signature::{BoundaryType, KeyType};
 use crate::types::Type;
 #[cfg(feature = "pipe")]
 use crate::value::{Callable, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
-use crate::value::{Func, IoVal, Key, Value};
+use crate::value::{Func, IoVal, Value};
 use crate::CallError;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Default cap on the number of IO commands a single chain may issue.
 pub const DEFAULT_MAX_STEPS: usize = 16;
-
-/// Boundary scalar types allowed as map keys in command signatures.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyType {
-    Int,
-    Bool,
-    Text,
-}
-
-impl KeyType {
-    pub(crate) fn to_type(self) -> Type {
-        match self {
-            KeyType::Int => Type::Int,
-            KeyType::Bool => Type::Bool,
-            KeyType::Text => Type::Text,
-        }
-    }
-
-    pub(crate) fn matches_key(self, key: &Key) -> bool {
-        matches!(
-            (self, key),
-            (KeyType::Int, Key::Int(_))
-                | (KeyType::Bool, Key::Bool(_))
-                | (KeyType::Text, Key::Text(_))
-        )
-    }
-}
 
 /// Types permitted across the host IO command boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,8 +46,8 @@ impl CommandType {
 
     pub(crate) fn to_type(&self) -> Type {
         match self {
-            CommandType::Scalar(b) => boundary_to_type(*b),
-            CommandType::Option(b) => Type::Option(Box::new(boundary_to_type(*b))),
+            CommandType::Scalar(b) => b.to_type(),
+            CommandType::Option(b) => Type::Option(Box::new(b.to_type())),
             CommandType::List(e) => Type::List(Box::new(e.to_type())),
             CommandType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
             CommandType::Tuple(ts) => Type::Tuple(ts.iter().map(CommandType::to_type).collect()),
@@ -90,9 +63,9 @@ impl CommandType {
 
     pub fn matches_value(&self, v: &Value) -> bool {
         match (self, v) {
-            (CommandType::Scalar(b), val) => matches_scalar(*b, val),
+            (CommandType::Scalar(b), val) => b.matches_value(val),
             (CommandType::Option(_), Value::Option(None)) => true,
-            (CommandType::Option(b), Value::Option(Some(inner))) => matches_scalar(*b, inner),
+            (CommandType::Option(b), Value::Option(Some(inner))) => b.matches_value(inner),
             (CommandType::List(elem), Value::List(l)) => {
                 l.as_slice().iter().all(|item| elem.matches_value(item))
             }
@@ -117,25 +90,6 @@ impl CommandType {
             _ => false,
         }
     }
-}
-
-fn boundary_to_type(b: BoundaryType) -> Type {
-    match b {
-        BoundaryType::Int => Type::Int,
-        BoundaryType::Float => Type::Float,
-        BoundaryType::Bool => Type::Bool,
-        BoundaryType::Text => Type::Text,
-    }
-}
-
-fn matches_scalar(b: BoundaryType, v: &Value) -> bool {
-    matches!(
-        (b, v),
-        (BoundaryType::Int, Value::Int(_))
-            | (BoundaryType::Float, Value::Float(_))
-            | (BoundaryType::Bool, Value::Bool(_))
-            | (BoundaryType::Text, Value::Text(_))
-    )
 }
 
 /// Typed signature of a host-registered IO command.
