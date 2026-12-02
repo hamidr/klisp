@@ -400,6 +400,24 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
         Value::Int(0)
     );
 
+    let folded_fn = function("fold_c", "(fn [x] (+ x (if true (* 6 7) (/ 1 0))))");
+    let folded_art = folded_fn.to_artifact_text();
+    assert!(
+        folded_art.contains(r#"["int" 42]"#),
+        "expected constant-folded 42 in artifact, got: {folded_art}"
+    );
+    assert!(
+        !folded_art.contains("jfalse") && !folded_art.contains(r#""*""#),
+        "expected dead branch and constant op eliminated, got: {folded_art}"
+    );
+    assert_eq!(
+        folded_fn.call(&[Value::Int(8)], &limits).result.unwrap(),
+        Value::Int(50)
+    );
+
+    let div_zero = function("dz", "(fn [] (/ 1 0))");
+    assert!(div_zero.call(&[], &limits).result.is_err());
+
     let bad_jump = base.replace(r#"["jfalse" "#, r#"["jfalse" 999"#);
     assert!(matches!(
         CompiledFn::from_artifact_text(&bad_jump),

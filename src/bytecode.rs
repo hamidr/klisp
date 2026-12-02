@@ -130,53 +130,43 @@ pub(crate) fn compile_functions(
     chunks
 }
 
-fn try_eval_const(e: &Expr) -> Option<crate::value::Value> {
+fn fold_const_builtin(op: Builtin, args: &[crate::value::Value]) -> Option<crate::value::Value> {
     use crate::value::Value;
-    match &e.kind {
-        Kind::Int(n) => Some(Value::Int(*n)),
-        Kind::Float(x) => Some(Value::Float(*x)),
-        Kind::Bool(b) => Some(Value::Bool(*b)),
-        Kind::Char(c) => Some(Value::Char(*c)),
-        Kind::Text(s) => Some(Value::Text(Arc::clone(s))),
-        Kind::Nil => Some(Value::nil()),
-        Kind::List(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(try_eval_const(item)?);
-            }
-            Some(Value::list(out))
+    match (op, args) {
+        (Builtin::Add, [Value::Int(a), Value::Int(b)]) => a.checked_add(*b).map(Value::Int),
+        (Builtin::Sub, [Value::Int(a), Value::Int(b)]) => a.checked_sub(*b).map(Value::Int),
+        (Builtin::Mul, [Value::Int(a), Value::Int(b)]) => a.checked_mul(*b).map(Value::Int),
+        (Builtin::Div, [Value::Int(a), Value::Int(b)]) => a.checked_div(*b).map(Value::Int),
+        (Builtin::Rem, [Value::Int(a), Value::Int(b)]) => a.checked_rem(*b).map(Value::Int),
+        (Builtin::Add, [Value::Float(a), Value::Float(b)]) => {
+            let r = a + b;
+            r.is_finite().then_some(Value::Float(r))
         }
-        Kind::Tuple(items) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                out.push(try_eval_const(item)?);
-            }
-            Some(Value::tuple(out))
+        (Builtin::Sub, [Value::Float(a), Value::Float(b)]) => {
+            let r = a - b;
+            r.is_finite().then_some(Value::Float(r))
         }
-        Kind::Set(items) => {
-            let mut out = BTreeSet::new();
-            for item in items {
-                let key = try_eval_const(item)?.key()?;
-                out.insert(key);
-            }
-            Some(Value::Set(Arc::new(out)))
+        (Builtin::Mul, [Value::Float(a), Value::Float(b)]) => {
+            let r = a * b;
+            r.is_finite().then_some(Value::Float(r))
         }
-        Kind::Map(pairs) => {
-            let mut out = BTreeMap::new();
-            for (k, v) in pairs {
-                let key = try_eval_const(k)?.key()?;
-                let val = try_eval_const(v)?;
-                out.insert(key, val);
-            }
-            Some(Value::Map(Arc::new(out)))
+        (Builtin::Div, [Value::Float(a), Value::Float(b)]) if *b != 0.0 => {
+            let r = a / b;
+            r.is_finite().then_some(Value::Float(r))
         }
-        Kind::Record(fields) => {
-            let mut out = BTreeMap::new();
-            for (name, v) in fields {
-                out.insert(Arc::clone(name), try_eval_const(v)?);
-            }
-            Some(Value::Record(Arc::new(out)))
+        (Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge, [a, b]) => {
+            let ord = a.compare(b)?;
+            Some(Value::Bool(match op {
+                Builtin::Lt => ord.is_lt(),
+                Builtin::Gt => ord.is_gt(),
+                Builtin::Le => ord.is_le(),
+                _ => ord.is_ge(),
+            }))
         }
+        (Builtin::Eq, [a, b]) => Some(Value::Bool(a == b)),
+        (Builtin::Ne, [a, b]) => Some(Value::Bool(a != b)),
+        (Builtin::Not, [Value::Bool(x)]) => Some(Value::Bool(!x)),
+        (Builtin::ToFloat, [Value::Int(n)]) => Some(Value::Float(*n as f64)),
         _ => None,
     }
 }
@@ -443,6 +433,112 @@ impl Compiler<'_> {
             .map(|(_, s)| *s)
     }
 
+    fn resolve_direct_builtin(&self, e: &Expr) -> Option<Builtin> {
+        match &e.kind {
+            Kind::Var(name)
+                if self.lookup_local(name).is_none() && !self.globals.contains_key(name) =>
+            {
+                Builtin::from_name(name)
+            }
+            _ => None,
+        }
+    }
+
+    fn try_eval_const(&self, e: &Expr) -> Option<crate::value::Value> {
+        use crate::value::Value;
+        match &e.kind {
+            Kind::Int(n) => Some(Value::Int(*n)),
+            Kind::Float(x) => Some(Value::Float(*x)),
+            Kind::Bool(b) => Some(Value::Bool(*b)),
+            Kind::Char(c) => Some(Value::Char(*c)),
+            Kind::Text(s) => Some(Value::Text(Arc::clone(s))),
+            Kind::Nil => Some(Value::nil()),
+            Kind::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.try_eval_const(item)?);
+                }
+                Some(Value::list(out))
+            }
+            Kind::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(self.try_eval_const(item)?);
+                }
+                Some(Value::tuple(out))
+            }
+            Kind::Set(items) => {
+                let mut out = BTreeSet::new();
+                for item in items {
+                    let key = self.try_eval_const(item)?.key()?;
+                    out.insert(key);
+                }
+                Some(Value::Set(Arc::new(out)))
+            }
+            Kind::Map(pairs) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in pairs {
+                    let key = self.try_eval_const(k)?.key()?;
+                    let val = self.try_eval_const(v)?;
+                    out.insert(key, val);
+                }
+                Some(Value::Map(Arc::new(out)))
+            }
+            Kind::Record(fields) => {
+                let mut out = BTreeMap::new();
+                for (name, v) in fields {
+                    out.insert(Arc::clone(name), self.try_eval_const(v)?);
+                }
+                Some(Value::Record(Arc::new(out)))
+            }
+            Kind::If(c, t, f) => match self.try_eval_const(c)? {
+                Value::Bool(true) => self.try_eval_const(t),
+                Value::Bool(false) => self.try_eval_const(f),
+                _ => None,
+            },
+            Kind::Call(items)
+                if !self
+                    .partial_arities
+                    .contains_key(&(std::ptr::from_ref(e) as usize)) =>
+            {
+                let b = self.resolve_direct_builtin(items.first()?)?;
+                let mut args = Vec::with_capacity(items.len().saturating_sub(1));
+                for arg in &items[1..] {
+                    args.push(self.try_eval_const(arg)?);
+                }
+                fold_const_builtin(b, &args)
+            }
+            _ => None,
+        }
+    }
+
+    fn emit_const_value(&mut self, val: crate::value::Value, pos: Pos) {
+        use crate::value::Value;
+        match val {
+            Value::Int(n) => {
+                self.emit(Op::LoadInt(n), pos);
+            }
+            Value::Float(x) => {
+                self.emit(Op::LoadFloat(x), pos);
+            }
+            Value::Bool(b) => {
+                self.emit(Op::LoadBool(b), pos);
+            }
+            Value::Char(c) => {
+                self.emit(Op::LoadChar(c), pos);
+            }
+            Value::Text(s) => {
+                self.emit(Op::LoadText(s), pos);
+            }
+            Value::Option(None) => {
+                self.emit(Op::LoadNil, pos);
+            }
+            other => {
+                self.emit(Op::LoadConst(other), pos);
+            }
+        }
+    }
+
     fn emit(&mut self, op: Op, pos: Pos) -> usize {
         let idx = self.code.len();
         self.code.push(op);
@@ -505,7 +601,7 @@ impl Compiler<'_> {
                 }
             }
             Kind::List(items) => {
-                if let Some(val) = try_eval_const(e) {
+                if let Some(val) = self.try_eval_const(e) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
@@ -516,7 +612,7 @@ impl Compiler<'_> {
                 self.emit(Op::MakeList(n), pos);
             }
             Kind::Set(items) => {
-                if let Some(val) = try_eval_const(e) {
+                if let Some(val) = self.try_eval_const(e) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
@@ -527,7 +623,7 @@ impl Compiler<'_> {
                 self.emit(Op::MakeSet(n), pos);
             }
             Kind::Map(pairs) => {
-                if let Some(val) = try_eval_const(e) {
+                if let Some(val) = self.try_eval_const(e) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
@@ -539,7 +635,7 @@ impl Compiler<'_> {
                 self.emit(Op::MakeMap(n), pos);
             }
             Kind::Record(fields) => {
-                if let Some(val) = try_eval_const(e) {
+                if let Some(val) = self.try_eval_const(e) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
@@ -569,7 +665,7 @@ impl Compiler<'_> {
                 self.emit(Op::UpdateField(Arc::clone(field)), pos);
             }
             Kind::Tuple(items) => {
-                if let Some(val) = try_eval_const(e) {
+                if let Some(val) = self.try_eval_const(e) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
@@ -580,6 +676,10 @@ impl Compiler<'_> {
                 self.emit(Op::MakeTuple(n), pos);
             }
             Kind::If(c, t, f) => {
+                if let Some(crate::value::Value::Bool(b)) = self.try_eval_const(c) {
+                    self.emit_expr(if b { t } else { f }, is_tail);
+                    return;
+                }
                 self.emit_expr(c, false);
                 let j_false = self.emit(Op::JumpIfFalse(0), c.pos);
                 self.emit_expr(t, is_tail);
@@ -688,15 +788,12 @@ impl Compiler<'_> {
                     self.partial_arities.get(&(std::ptr::from_ref(e) as usize))
                 {
                     self.emit_partial(items, remaining, pos);
-                } else if let Some(b) = items.first().and_then(|head| match &head.kind {
-                    Kind::Var(name)
-                        if self.lookup_local(name).is_none()
-                            && !self.globals.contains_key(name) =>
-                    {
-                        Builtin::from_name(name)
-                    }
-                    _ => None,
-                }) {
+                } else if let Some(val) = self.try_eval_const(e) {
+                    self.emit_const_value(val, pos);
+                } else if let Some(b) = items
+                    .first()
+                    .and_then(|head| self.resolve_direct_builtin(head))
+                {
                     for arg in &items[1..] {
                         self.emit_expr(arg, false);
                     }
