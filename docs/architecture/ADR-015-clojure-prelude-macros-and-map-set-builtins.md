@@ -185,5 +185,5 @@ follow-up ADRs.
 - [x] T6 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for the 8 prelude macros and 20 map/set builtins (after: T1, T2, T3, T5)
 - [x] G1 `cargo test` passes covering all 20 map/set builtins, edge cases, deterministic ordering, and `BudgetExceeded` enforcement (after: T1, T2, T3)
 - [x] G2 `cargo test --all-features` passes covering all 8 prelude macros, two-pass `declare_module`, `CompiledFn::expanded()` round-trip, and `IoCache` snapshot/resume in `update`/`update_or` (after: T2, T4, T5)
-- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T6)
+- [x] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T6)
 - [x] G4 Existing stored-journal and artifact corpus tests under `tests/` pass unchanged (after: T1, T2, T3, T4, T5)
