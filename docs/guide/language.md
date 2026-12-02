@@ -30,8 +30,8 @@ Inside functions and across internal helpers, klisp supports:
 - Homogeneous lists: `'(1 2 3)`, `'()`, `(cons h t)`
 - Fixed-arity heterogeneous tuples: `[e1 e2 ...]` (arity >= 2)
 - Row-polymorphic structural records: `{:name "ada" :age 30}`
-- Immutable maps: `{k v}` (deterministic `BTreeMap` order)
-- Immutable sets: `#{k ...}` (deterministic `BTreeSet` order)
+- Immutable maps: `{k v}` (persistent `imbl::OrdMap`, deterministic sorted order)
+- Immutable sets: `#{k ...}` (persistent `imbl::OrdSet`, deterministic sorted order)
 - First-class functions and closures
 - Lazy stream blueprints: `(pipe T)` (with the `pipe` feature)
 
@@ -108,9 +108,9 @@ assert_eq!(out.result.unwrap(), Value::text("ada,bob"));
 
 ## Maps and sets
 
-Immutable maps (`{k v}`, backed by `BTreeMap`) and sets (`#{k ...}`, backed by
-`BTreeSet`) are built into the zero-feature core with deterministic key order
-and bounded memory accounting:
+Immutable maps (`{k v}`, backed by persistent `imbl::OrdMap`) and sets
+(`#{k ...}`, backed by persistent `imbl::OrdSet`) are built into the
+zero-feature core with deterministic key order and bounded memory accounting:
 
 - **Maps**: `get`, `get_or`, `assoc`, `dissoc`, `update`, `update_or`, `merge`,
   `keys`, `vals`, `entries`, `from_entries`, `has_key`, `map_len`.

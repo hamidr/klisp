@@ -56,10 +56,10 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
 
 ## Crate and Workspace Structure
 
-- **`klisp`** (root crate): standalone MIT library with one runtime dependency
-  (`clojure-reader`). All optional capabilities (`io`, `pipe`, `macros`,
-  `include`, `fs-loader`, `modules`) are gated by Cargo features so hosts pay
-  only for what they enable (ADR-004).
+- **`klisp`** (root crate): standalone MIT library with two runtime dependencies
+  (`clojure-reader` and `imbl`). All optional capabilities (`io`, `pipe`,
+  `macros`, `include`, `fs-loader`, `modules`) are gated by Cargo features so
+  hosts pay only for what they enable (ADR-004).
 - **`klisp-lazyflow/`**: separate companion crate (excluded from the published
   `klisp` crate) that lowers `(pipe T)` `PipeVal` and `PipeTerminal` blueprints
   onto `lazyflow` `Pipe<Value>` streams on Tokio (ADR-009, ADR-011, ADR-014).
@@ -91,8 +91,9 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
 - Scripts cannot perform ambient IO, read clocks, generate randomness, or
   mutate shared state.
 - Collections (`Record`, `Map`, `Set`) use deterministic ordered structures
-  (`BTreeMap` / `BTreeSet`), so iteration (`keys`, `vals`, `entries`,
-  `set/to_list`) and serialization produce identical output on every host.
+  (`BTreeMap` for records, persistent `imbl::OrdMap` / `imbl::OrdSet` for maps
+  and sets), so iteration (`keys`, `vals`, `entries`, `set/to_list`) and
+  serialization produce identical output on every host.
 - Floating-point operations reject NaN and infinity at value boundaries.
 
 ## Resource Budgets
