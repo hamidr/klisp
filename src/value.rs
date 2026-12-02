@@ -105,6 +105,18 @@ impl ListVal {
         out.extend_from_slice(self.as_slice());
         ListVal::new(out)
     }
+
+    pub(crate) fn is_unique(&self) -> bool {
+        Arc::strong_count(&self.buf) == 1
+    }
+
+    pub(crate) fn reverse(mut self) -> ListVal {
+        if self.is_unique() {
+            Arc::make_mut(&mut self.buf)[self.off..].reverse();
+            return self;
+        }
+        ListVal::new(self.as_slice().iter().rev().cloned().collect())
+    }
 }
 
 impl PartialEq for ListVal {

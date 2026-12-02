@@ -1090,3 +1090,39 @@ fn given_unique_map_in_loop_when_assoc_overwrites_existing_key_then_zero_allocat
         Err(err) => panic!("overwrite loop should run within constant memory budget, got {err:?}"),
     }
 }
+
+#[test]
+fn given_unique_list_when_reversed_in_loop_then_zero_allocation_is_charged_and_shared_lists_stay_pure(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 50i64;
+    let xs = Value::list((0..100i64).map(Value::Int).collect());
+    let src = r#"(fn [xs n]
+        (match (car
+          (loop [l xs i 0]
+            (if (>= i n)
+              l
+              (recur (reverse l) (+ i 1)))))
+          nil -1
+          (some x) (+ x 0)))"#;
+    let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+    let constant_cap = std::mem::size_of::<Value>() * 32;
+    let budget = TestCapBudget::new(constant_cap);
+    let limits = Limits::unbounded(20_000).with_budget(&budget);
+    let (res, _) = run_with(&c.program, vec![xs, Value::Int(n)], &limits);
+    match res {
+        Ok(v) => assert_eq!(v, Value::Int(0)),
+        Err(err) => {
+            panic!("unique reverse loop should run within constant memory budget, got {err:?}")
+        }
+    }
+
+    let shared_src = r#"(fn []
+        (let [xs '(1 2 3)
+              rev (reverse xs)]
+          (+ (* (match (car xs) nil 0 (some x) x) 10)
+             (match (car rev) nil 0 (some x) x))))"#;
+    assert_eq!(ok(shared_src, vec![]), Value::Int(13));
+}

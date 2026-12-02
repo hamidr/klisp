@@ -505,14 +505,19 @@ impl Machine<'_, '_> {
                 }
                 Ok(acc)
             }
-            Builtin::Reverse => match args.as_slice() {
-                [Value::List(l)] => {
-                    self.spend(l.len() as u64)?;
-                    self.alloc_values(l.len())?;
-                    Ok(Value::list(l.as_slice().iter().rev().cloned().collect()))
+            Builtin::Reverse => {
+                if !matches!(args.as_slice(), [Value::List(_)]) {
+                    return body_error("argument is not a list", pos);
                 }
-                _ => body_error("argument is not a list", pos),
-            },
+                let Some(Value::List(l)) = args.into_iter().next() else {
+                    unreachable!();
+                };
+                self.spend(l.len() as u64)?;
+                if !l.is_unique() {
+                    self.alloc_values(l.len())?;
+                }
+                Ok(Value::List(l.reverse()))
+            }
             Builtin::Cdr => match args.as_slice() {
                 [Value::List(l)] => Ok(Value::List(l.tail())),
                 _ => body_error("argument is not a list", pos),
