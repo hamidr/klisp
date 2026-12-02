@@ -246,10 +246,9 @@ impl Module {
 }
 
 #[cfg(feature = "modules")]
-struct RawDef {
-    name: Arc<str>,
+struct RawForm {
     source_name: String,
-    body: Syntax,
+    form: Syntax,
 }
 
 #[cfg(feature = "modules")]
@@ -260,7 +259,7 @@ struct CollectState {
     active_stack: Vec<String>,
     total_bytes: usize,
     macro_defs: Vec<(String, Syntax)>,
-    fn_defs: Vec<RawDef>,
+    raw_forms: Vec<RawForm>,
 }
 
 /// Declares and type-checks a multi-function module source against `dialect`.
@@ -273,7 +272,7 @@ pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Mod
         active_stack: vec![name.to_string()],
         total_bytes: 0,
         macro_defs: Vec::new(),
-        fn_defs: Vec::new(),
+        raw_forms: Vec::new(),
     };
     collect_source(dialect, name, source, &mut state)?;
     compile_collected(dialect, name, state)
@@ -320,20 +319,18 @@ fn collect_source(
                 ));
             }
         }
-        let (def_name, body) = lower::parse_def_header(&form)?;
         #[cfg(feature = "macros")]
         if dialect.forbid_user_macros {
-            if let Some(pos) = body.contains_defsyntax() {
+            if let Some(pos) = form.contains_defsyntax() {
                 return Err(Diagnostic::new(
                     "defsyntax is not allowed in declarations",
                     pos,
                 ));
             }
         }
-        state.fn_defs.push(RawDef {
-            name: def_name,
+        state.raw_forms.push(RawForm {
             source_name: source_name.to_string(),
-            body,
+            form,
         });
     }
     Ok(())
@@ -382,6 +379,52 @@ fn handle_include(
     ))
 }
 
+#[cfg(all(feature = "modules", feature = "macros"))]
+fn is_def_form(node: &Syntax) -> bool {
+    matches!(
+        &node.kind,
+        syntax::SyntaxKind::List(items)
+            if matches!(
+                items.first().map(|n| &n.kind),
+                Some(syntax::SyntaxKind::Symbol(head)) if head.as_ref() == "def"
+            )
+    )
+}
+
+#[cfg(feature = "modules")]
+fn expand_top_level_def(
+    dialect: &Dialect,
+    #[cfg(feature = "macros")] local_macros: &[Syntax],
+    form: Syntax,
+) -> Result<(Arc<str>, Syntax), Diagnostic> {
+    #[cfg(feature = "macros")]
+    {
+        if is_def_form(&form) {
+            let (def_name, body) = lower::parse_def_header(&form)?;
+            let expanded_body = crate::macros::expand_declaration(
+                &dialect.preludes,
+                local_macros,
+                body,
+                dialect.expansion_limits,
+            )?;
+            Ok((def_name, expanded_body))
+        } else {
+            let expanded_form = crate::macros::expand_declaration(
+                &dialect.preludes,
+                local_macros,
+                form,
+                dialect.expansion_limits,
+            )?;
+            lower::parse_def_header(&expanded_form)
+        }
+    }
+    #[cfg(not(feature = "macros"))]
+    {
+        let _ = dialect;
+        lower::parse_def_header(&form)
+    }
+}
+
 #[cfg(feature = "modules")]
 #[allow(unused_variables)]
 fn compile_collected(
@@ -392,7 +435,7 @@ fn compile_collected(
     #[allow(unused_variables)]
     let CollectState {
         macro_defs,
-        fn_defs,
+        raw_forms,
         ..
     } = state;
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
@@ -417,32 +460,29 @@ fn compile_collected(
         out
     };
 
-    let mut lowered_defs = Vec::with_capacity(fn_defs.len());
+    let mut lowered_defs = Vec::with_capacity(raw_forms.len());
     let mut expanded_texts = BTreeMap::new();
-    for raw in fn_defs {
+    for raw in raw_forms {
+        let (def_name, expanded_body) = expand_top_level_def(
+            dialect,
+            #[cfg(feature = "macros")]
+            &local_macros,
+            raw.form,
+        )?;
         if let Some(prev_src) =
-            defined_owners.insert(Arc::clone(&raw.name), raw.source_name.clone())
+            defined_owners.insert(Arc::clone(&def_name), raw.source_name.clone())
         {
             return Err(Diagnostic::new(
                 format!(
-                    "`{}` is defined in both `{prev_src}` and `{}`",
-                    raw.name, raw.source_name
+                    "`{def_name}` is defined in both `{prev_src}` and `{}`",
+                    raw.source_name
                 ),
-                raw.body.pos,
+                expanded_body.pos,
             ));
         }
-        #[cfg(feature = "macros")]
-        let expanded_body = crate::macros::expand_declaration(
-            &dialect.preludes,
-            &local_macros,
-            raw.body,
-            dialect.expansion_limits,
-        )?;
-        #[cfg(not(feature = "macros"))]
-        let expanded_body = raw.body;
         let lambda = lower::lower_form(&expanded_body)?;
-        expanded_texts.insert(Arc::clone(&raw.name), syntax::format_syntax(&expanded_body));
-        lowered_defs.push((raw.name, lambda));
+        expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
+        lowered_defs.push((def_name, lambda));
     }
 
     let inferred_map = typer::check_module_defs(

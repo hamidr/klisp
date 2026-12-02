@@ -207,3 +207,165 @@ fn fs_loader_confined_shares_macros_in_single_fn_mode() {
     assert!(esc_err.contains("escapes"), "{esc_err}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn top_level_defsyntax_expands_to_def_before_and_after_definition() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let source = r#"
+(my_defn add1 [x] (+ x 1))
+
+(defsyntax my_defn
+  ([?name ?params ?body]
+   (def ?name (fn ?params ?body))))
+
+(defsyntax defpred
+  ([?name ?params ?body]
+   (def ?name (pred ?params ?body))))
+
+(my_defn add2 [x] (add1 (add1 x)))
+(defpred is_pos [x] (> x 0))
+"#;
+    let m = declare_module(&dialect, "top_macros", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("top_macros", source)));
+
+    let add2 = m.get("add2").expect("add2 is public");
+    assert_eq!(
+        add2.call(&[Value::Int(40)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(42)
+    );
+    assert_eq!(add2.expanded(), "(fn [x] (add1 (add1 x)))");
+
+    let is_pos = m.get("is_pos").expect("is_pos is public");
+    assert_eq!(is_pos.signature().to_string(), "(int) -> bool");
+    assert_eq!(
+        is_pos
+            .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(is_pos.expanded(), "(fn ^bool [x] (> x 0))");
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn top_level_prelude_macro_expands_to_def_with_forbid_user_macros() {
+    let dialect = Dialect::new()
+        .prelude("(defsyntax my_defn ([?name ?params ?body] (def ?name (fn ?params ?body))))")
+        .forbid_user_macros(true);
+
+    let ok_src = r#"
+(my_defn double [x] (* x 2))
+(def quad (fn [x] (double (double x))))
+"#;
+    let m = declare_module(&dialect, "prelude_mod", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("prelude_mod", ok_src)));
+    let quad = m.get("quad").expect("quad is public");
+    assert_eq!(
+        quad.call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(20)
+    );
+
+    let forbidden_src = r#"
+(defsyntax local_m ([?x] ?x))
+(my_defn id [x] (local_m x))
+"#;
+    let err = declare_module(&dialect, "prelude_mod", forbidden_src)
+        .unwrap_err()
+        .render("prelude_mod", forbidden_src);
+    assert!(err.contains("defsyntax is not allowed"), "{err}");
+
+    let nested_forbidden_src = r#"
+(my_defn bad [x] (defsyntax local_m ([?y] ?y)))
+"#;
+    let nested_err = declare_module(&dialect, "prelude_mod", nested_forbidden_src)
+        .unwrap_err()
+        .render("prelude_mod", nested_forbidden_src);
+    assert!(
+        nested_err.contains("defsyntax is not allowed"),
+        "{nested_err}"
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[test]
+fn included_module_exports_top_level_def_macro() {
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "defs" => Ok(r#"
+(defsyntax my_defn ([?name ?params ?body] (def ?name (fn ?params ?body))))
+(my_defn helper [x] (+ x 10))
+"#
+        .to_string()),
+        "dup" => Ok(r#"
+(include "defs")
+(my_defn clash [x] (+ x 1))
+"#
+        .to_string()),
+        other => Err(format!("not found: {other}")),
+    });
+
+    let src = r#"
+(include "defs")
+(my_defn main [x] (helper (* x 2)))
+"#;
+    let m =
+        declare_module(&dialect, "app", src).unwrap_or_else(|d| panic!("{}", d.render("app", src)));
+    let main_fn = m.get("main").expect("main is public");
+    assert_eq!(
+        main_fn
+            .call(&[Value::Int(6)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(22)
+    );
+
+    let dup_src = r#"
+(include "dup")
+(my_defn clash [x] (* x 2))
+"#;
+    let dup_err = declare_module(&dialect, "app", dup_src)
+        .unwrap_err()
+        .render("app", dup_src);
+    assert!(
+        dup_err.contains("dup") && dup_err.contains("app"),
+        "{dup_err}"
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn non_def_top_level_form_and_non_def_macro_expansion_fail() {
+    let dialect = Dialect::new();
+
+    let unknown_src = "(bogus foo bar)";
+    let unknown_err = declare_module(&dialect, "bad", unknown_src)
+        .unwrap_err()
+        .render("bad", unknown_src);
+    assert!(
+        unknown_err.contains("unknown module form `bogus`"),
+        "{unknown_err}"
+    );
+
+    let non_def_macro_src = r#"
+(defsyntax plus1 ([?x] (+ ?x 1)))
+(plus1 5)
+"#;
+    let macro_err = declare_module(&dialect, "bad", non_def_macro_src)
+        .unwrap_err()
+        .render("bad", non_def_macro_src);
+    assert!(macro_err.contains("unknown module form `+`"), "{macro_err}");
+
+    let literal_src = "42";
+    let literal_err = declare_module(&dialect, "bad", literal_src)
+        .unwrap_err()
+        .render("bad", literal_src);
+    assert!(
+        literal_err.contains("expected a `(def name (fn [params] body))` form"),
+        "{literal_err}"
+    );
+}
