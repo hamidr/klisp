@@ -332,6 +332,11 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&s.to_string());
             out.push(']');
         }
+        Op::MoveLocal(s) => {
+            out.push_str("[\"move_local\" ");
+            out.push_str(&s.to_string());
+            out.push(']');
+        }
         Op::StoreLocal(s) => {
             out.push_str("[\"store_local\" ");
             out.push_str(&s.to_string());
@@ -1767,6 +1772,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
         ) => Ok(Op::LoadText(Arc::from(decode_esc(s)?))),
         ("nil", [_]) => Ok(Op::LoadNil),
         ("load_local", [_, s]) => Ok(Op::LoadLocal(decode_u16(s)?)),
+        ("move_local", [_, s]) => Ok(Op::MoveLocal(decode_u16(s)?)),
         ("store_local", [_, s]) => Ok(Op::StoreLocal(decode_u16(s)?)),
         ("load_global", [_, g]) => Ok(Op::LoadGlobal(decode_u32(g)?)),
         (
@@ -2010,7 +2016,9 @@ fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError
         }
         for op in &chunk.code {
             match op {
-                Op::LoadLocal(s) | Op::StoreLocal(s) if *s >= chunk.locals_count => {
+                Op::LoadLocal(s) | Op::MoveLocal(s) | Op::StoreLocal(s)
+                    if *s >= chunk.locals_count =>
+                {
                     return Err(ArtifactError::InvalidFormat(
                         "local slot out of bounds".to_string(),
                     ));
@@ -2079,6 +2087,7 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::LoadText(_)
             | Op::LoadNil
             | Op::LoadLocal(_)
+            | Op::MoveLocal(_)
             | Op::LoadGlobal(_)
             | Op::LoadBuiltin(_)
             | Op::MakeClosure { .. } => {

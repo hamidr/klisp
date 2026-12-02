@@ -468,11 +468,11 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a map and a key", pos),
             },
-            Builtin::Assoc => self.assoc_map(&args, pos),
-            Builtin::Dissoc => self.dissoc_map(&args, pos),
-            Builtin::Update => self.update_map(&args, pos),
-            Builtin::UpdateOr => self.update_or_map(&args, pos),
-            Builtin::Merge => self.merge_maps(&args, pos),
+            Builtin::Assoc => self.assoc_map(args, pos),
+            Builtin::Dissoc => self.dissoc_map(args, pos),
+            Builtin::Update => self.update_map(args, pos),
+            Builtin::UpdateOr => self.update_or_map(args, pos),
+            Builtin::Merge => self.merge_maps(args, pos),
             Builtin::Keys => match args.as_slice() {
                 [Value::Map(m)] => {
                     self.spend(m.len() as u64)?;
@@ -1041,121 +1041,174 @@ impl Machine<'_, '_> {
         Ok(Value::Text(Arc::from(out)))
     }
 
-    fn assoc_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
-        let Some((Value::Map(m), rest)) = args.split_first() else {
+    fn assoc_map(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        let Some((Value::Map(_), rest)) = args.split_first() else {
             return body_error("arguments are not a map followed by key/value pairs", pos);
         };
         if rest.is_empty() || !rest.len().is_multiple_of(2) {
             return body_error("arguments are not a map followed by key/value pairs", pos);
         }
         let pairs = rest.len() / 2;
-        let max_len = m.len().saturating_add(pairs);
-        self.spend(max_len as u64)?;
-        self.alloc_values(max_len.saturating_mul(2))?;
-        let mut out = (**m).clone();
-        for [k, v] in rest.as_chunks::<2>().0 {
+        let mut iter = args.into_iter();
+        let Some(Value::Map(mut m)) = iter.next() else {
+            unreachable!();
+        };
+        if Arc::strong_count(&m) == 1 {
+            self.spend(pairs as u64)?;
+            self.alloc_values(pairs.saturating_mul(2))?;
+        } else {
+            let max_len = m.len().saturating_add(pairs);
+            self.spend(max_len as u64)?;
+            self.alloc_values(max_len.saturating_mul(2))?;
+        }
+        let out = Arc::make_mut(&mut m);
+        while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
             let Some(key) = k.key() else {
                 return body_error("map key is not a scalar", pos);
             };
-            out.insert(key, v.clone());
+            out.insert(key, v);
         }
-        Ok(Value::Map(Arc::new(out)))
+        Ok(Value::Map(m))
     }
 
-    fn dissoc_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
-        let Some((Value::Map(m), keys)) = args.split_first() else {
+    fn dissoc_map(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        let Some((Value::Map(_), keys)) = args.split_first() else {
             return body_error("arguments are not a map followed by one or more keys", pos);
         };
         if keys.is_empty() {
             return body_error("arguments are not a map followed by one or more keys", pos);
         }
-        self.spend(m.len().saturating_add(keys.len()) as u64)?;
-        self.alloc_values(m.len().saturating_mul(2))?;
-        let mut out = (**m).clone();
-        for k in keys {
+        let keys_len = keys.len();
+        let mut iter = args.into_iter();
+        let Some(Value::Map(mut m)) = iter.next() else {
+            unreachable!();
+        };
+        if Arc::strong_count(&m) == 1 {
+            self.spend(keys_len as u64)?;
+        } else {
+            self.spend(m.len().saturating_add(keys_len) as u64)?;
+            self.alloc_values(m.len().saturating_mul(2))?;
+        }
+        let out = Arc::make_mut(&mut m);
+        for k in iter {
             let Some(key) = k.key() else {
                 return body_error("map key is not a scalar", pos);
             };
             out.remove(&key);
         }
-        Ok(Value::Map(Arc::new(out)))
+        Ok(Value::Map(m))
     }
 
     pub(crate) fn insert_updated_map(
         &mut self,
-        map: &Arc<BTreeMap<Key, Value>>,
+        mut map: Arc<BTreeMap<Key, Value>>,
         key: Key,
         val: Value,
     ) -> Result<Value, Stop> {
-        let new_len = if map.contains_key(&key) {
-            map.len()
+        let present = map.contains_key(&key);
+        if Arc::strong_count(&map) == 1 {
+            self.spend(1)?;
+            if !present {
+                self.alloc_values(2)?;
+            }
         } else {
-            map.len().saturating_add(1)
-        };
-        self.spend(new_len as u64)?;
-        self.alloc_values(new_len.saturating_mul(2))?;
-        let mut out = (**map).clone();
-        out.insert(key, val);
-        Ok(Value::Map(Arc::new(out)))
+            let new_len = if present {
+                map.len()
+            } else {
+                map.len().saturating_add(1)
+            };
+            self.spend(new_len as u64)?;
+            self.alloc_values(new_len.saturating_mul(2))?;
+        }
+        Arc::make_mut(&mut map).insert(key, val);
+        Ok(Value::Map(map))
     }
 
-    fn update_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
-        let [Value::Map(m), key, f] = args else {
+    fn update_map(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Map(_), _, _]) {
             return body_error("arguments are not a map, a key and a function", pos);
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Map(m)), Some(key_val), Some(f)) = (iter.next(), iter.next(), iter.next())
+        else {
+            unreachable!();
         };
-        let Some(key) = key.key() else {
+        let Some(key) = key_val.key() else {
             return body_error("map key is not a scalar", pos);
         };
-        let Some(current) = m.get(&key) else {
-            return Ok(Value::Map(Arc::clone(m)));
+        let Some(current) = m.get(&key).cloned() else {
+            return Ok(Value::Map(m));
         };
         self.spend(1)?;
-        let next = self.apply(f, vec![current.clone()], pos)?;
+        let next = self.apply(&f, vec![current], pos)?;
         self.insert_updated_map(m, key, next)
     }
 
-    fn update_or_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
-        let [Value::Map(m), key, default, f] = args else {
+    fn update_or_map(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Map(_), _, _, _]) {
             return body_error(
                 "arguments are not a map, a key, a default and a function",
                 pos,
             );
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Map(m)), Some(key_val), Some(default), Some(f)) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            unreachable!();
         };
-        let Some(key) = key.key() else {
+        let Some(key) = key_val.key() else {
             return body_error("map key is not a scalar", pos);
         };
-        let current = m.get(&key).cloned().unwrap_or_else(|| default.clone());
+        let current = m.get(&key).cloned().unwrap_or(default);
         self.spend(1)?;
-        let next = self.apply(f, vec![current], pos)?;
+        let next = self.apply(&f, vec![current], pos)?;
         self.insert_updated_map(m, key, next)
     }
 
-    fn merge_maps(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+    fn merge_maps(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
         if args.len() < 2 {
             return body_error("arguments are not two or more maps", pos);
         }
-        let mut total = 0usize;
-        for arg in args {
+        let mut first_len = 0usize;
+        let mut rest_total = 0usize;
+        for (idx, arg) in args.iter().enumerate() {
             let Value::Map(m) = arg else {
                 return body_error("arguments are not two or more maps", pos);
             };
-            total = total.saturating_add(m.len());
+            if idx == 0 {
+                first_len = m.len();
+            } else {
+                rest_total = rest_total.saturating_add(m.len());
+            }
         }
-        self.spend(total as u64)?;
-        self.alloc_values(total.saturating_mul(2))?;
-        let Value::Map(first) = &args[0] else {
+        let mut iter = args.into_iter();
+        let Some(Value::Map(mut first)) = iter.next() else {
             unreachable!();
         };
-        let mut out = (**first).clone();
-        for arg in &args[1..] {
+        if Arc::strong_count(&first) == 1 {
+            self.spend(rest_total.max(1) as u64)?;
+            self.alloc_values(rest_total.saturating_mul(2))?;
+        } else {
+            let total = first_len.saturating_add(rest_total);
+            self.spend(total as u64)?;
+            self.alloc_values(total.saturating_mul(2))?;
+        }
+        let out = Arc::make_mut(&mut first);
+        for arg in iter {
             let Value::Map(m) = arg else {
                 unreachable!();
             };
-            for (k, v) in m.iter() {
-                out.insert(k.clone(), v.clone());
+            match Arc::try_unwrap(m) {
+                Ok(owned) => out.extend(owned),
+                Err(shared) => {
+                    for (k, v) in shared.iter() {
+                        out.insert(k.clone(), v.clone());
+                    }
+                }
             }
         }
-        Ok(Value::Map(Arc::new(out)))
+        Ok(Value::Map(first))
     }
 
     fn map_from_entries(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {

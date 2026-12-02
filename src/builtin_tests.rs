@@ -365,8 +365,14 @@ fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stop
     let cases = [
         ("get", r#"(fn [] (get {"a" 1} "a"))"#),
         ("assoc", r#"(fn [] (map_len (assoc {"a" 1} "b" 2)))"#),
-        ("dissoc", r#"(fn [] (map_len (dissoc {"a" 1} "a")))"#),
-        ("merge", r#"(fn [] (map_len (merge {"a" 1} {})))"#),
+        (
+            "dissoc_shared",
+            r#"(fn [] (let [m {"a" 1}] (+ (map_len (dissoc m "a")) (map_len m))))"#,
+        ),
+        (
+            "merge_shared",
+            r#"(fn [] (let [m {"a" 1}] (+ (map_len (merge m {})) (map_len m))))"#,
+        ),
         ("keys", r#"(fn [] (car (keys {"a" 1})))"#),
         ("vals", r#"(fn [] (car (vals {"a" 1})))"#),
         ("entries", r#"(fn [] (is_nil (car (entries {"a" 1}))))"#),
@@ -704,4 +710,190 @@ fn given_tight_budget_when_allocating_set_builtins_run_then_budget_exceeded_stop
             "expected Stop::Memory for {name}, got {res:?}"
         );
     }
+}
+
+struct TestCapBudget {
+    used: std::sync::atomic::AtomicUsize,
+    cap: usize,
+}
+
+impl TestCapBudget {
+    fn new(cap: usize) -> Self {
+        Self {
+            used: std::sync::atomic::AtomicUsize::new(0),
+            cap,
+        }
+    }
+}
+
+impl crate::budget::Budget for TestCapBudget {
+    fn charge(&self, bytes: usize) -> Result<(), crate::budget::BudgetExceeded> {
+        use std::sync::atomic::Ordering;
+        let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if next > self.cap {
+            Err(crate::budget::BudgetExceeded)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        use std::sync::atomic::Ordering;
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn given_unique_map_in_fold_when_assoc_dissoc_merge_run_then_cost_is_linear_and_shared_maps_stay_pure(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 200i64;
+    let xs = Value::list((0..n).map(Value::Int).collect());
+    let linear_cap = std::mem::size_of::<Value>() * (n as usize) * 16;
+    let linear_fuel = 10_000;
+
+    let cases = [
+        (
+            "assoc_fold",
+            "(fn [xs] (map_len (fold (fn [^int x m] (assoc m x x)) {} xs)))",
+            Value::Int(n),
+        ),
+        (
+            "dissoc_fold",
+            "(fn [xs] (let [m (fold (fn [^int x acc] (assoc acc x x)) {} xs)] (map_len (fold (fn [^int x acc] (dissoc acc x)) m xs))))",
+            Value::Int(0),
+        ),
+        (
+            "merge_fold",
+            "(fn [xs] (map_len (fold (fn [^int x m] (merge m {x x})) {} xs)))",
+            Value::Int(n),
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(linear_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![xs.clone()], &limits);
+        match res {
+            Ok(v) => assert_eq!(v, expected, "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within linear fuel and memory budget, got {err:?}")
+            }
+        }
+    }
+
+    let shared_src = r#"(fn []
+        (let [m {"a" 1 "b" 2}
+              m_assoc (assoc m "a" 99)
+              m_dissoc (dissoc m "a")
+              m_merge (merge m {"a" 50 "c" 3})]
+          (+ (* (get_or m "a" 0) 1000)
+             (+ (* (get_or m_assoc "a" 0) 10)
+                (+ (map_len m_dissoc) (get_or m_merge "c" 0))))))"#;
+    assert_eq!(ok(shared_src, vec![]), Value::Int(1994));
+}
+
+#[test]
+fn given_unique_map_in_fold_when_update_and_update_or_run_then_cost_is_linear_and_shared_maps_stay_pure(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 200i64;
+    let xs = Value::list((0..n).map(Value::Int).collect());
+    let linear_cap = std::mem::size_of::<Value>() * (n as usize) * 20;
+    let linear_fuel = 15_000;
+
+    let cases = [
+        (
+            "update_or_fold",
+            "(fn [xs] (map_len (fold (fn [^int x m] (update_or m x 0 (fn [v] (+ v 1)))) {} xs)))",
+            Value::Int(n),
+        ),
+        (
+            "update_fold",
+            "(fn [xs] (get_or (fold (fn [^int x m] (update m x (fn [v] (+ v 1)))) (fold (fn [^int x m] (assoc m x 10)) {} xs) xs) 0 0))",
+            Value::Int(11),
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(linear_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![xs.clone()], &limits);
+        match res {
+            Ok(v) => assert_eq!(v, expected, "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within linear fuel and memory budget, got {err:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn given_unique_map_in_loop_recur_when_updated_then_move_local_keeps_cost_linear_and_branches_stay_sound(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 200i64;
+    let linear_cap = std::mem::size_of::<Value>() * (n as usize) * 16;
+    let linear_fuel = 10_000;
+
+    let loop_assoc = r#"(fn [n]
+        (map_len
+          (loop [m {} i 0]
+            (if (>= i n)
+              m
+              (recur (assoc m i i) (+ i 1))))))"#;
+
+    let loop_update_or = r#"(fn [n]
+        (map_len
+          (loop [m {} i 0]
+            (if (>= i n)
+              m
+              (recur (update_or m i 0 (fn [v] (+ v 1))) (+ i 1))))))"#;
+
+    for (name, src) in [
+        ("loop_assoc", loop_assoc),
+        ("loop_update_or", loop_update_or),
+    ] {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(linear_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![Value::Int(n)], &limits);
+        match res {
+            Ok(v) => assert_eq!(v, Value::Int(n), "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within linear fuel and memory budget, got {err:?}")
+            }
+        }
+    }
+
+    let read_twice_in_recur = r#"(fn [n]
+        (get_or
+          (loop [m {0 1} i 1]
+            (if (>= i n)
+              m
+              (recur (assoc m i (+ (get_or m (- i 1) 0) 1)) (+ i 1))))
+          5 0))"#;
+    assert_eq!(ok(read_twice_in_recur, vec![Value::Int(10)]), Value::Int(6));
+
+    let match_fallthrough = r#"(fn [x]
+        (match x
+          0 100
+          1 200
+          n (+ n 1)))"#;
+    assert_eq!(ok(match_fallthrough, vec![Value::Int(5)]), Value::Int(6));
+
+    let captured_in_loop = r#"(fn [n]
+        (loop [f (fn [x] x) i 0]
+          (if (>= i n)
+            (f 10)
+            (recur (let [prev f] (fn [x] (+ (prev x) 1))) (+ i 1)))))"#;
+    assert_eq!(ok(captured_in_loop, vec![Value::Int(4)]), Value::Int(14));
 }

@@ -619,15 +619,15 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if b == Builtin::IoAwait && can_await {
                         unreachable!("handled by invoke_builtin_in_vm");
                     }
-                    let res = self.builtin(b, args, pos)?;
                     if is_tail {
                         if let Some(popped) = frames.pop() {
                             self.release_frame(&popped);
                         }
                         self.depth = base_depth + frames.len();
-                        if frames.is_empty() {
-                            return Ok(Some(res));
-                        }
+                    }
+                    let res = self.builtin(b, args, pos)?;
+                    if is_tail && frames.is_empty() {
+                        return Ok(Some(res));
                     }
                     stack.push(res);
                     Ok(None)
@@ -1014,7 +1014,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     unreachable!("UpdateMap at top of frames");
                 };
                 self.depth = base_depth + frames.len();
-                let finished = self.insert_updated_map(&map, key, updated_val)?;
+                let finished = self.insert_updated_map(map, key, updated_val)?;
                 if frames.is_empty() {
                     return Ok(Some(VmStep::Done(finished)));
                 }
@@ -1091,6 +1091,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Op::LoadNil => stack.push(Value::nil()),
                     Op::LoadLocal(slot) => {
                         stack.push(locals[usize::from(*slot)].clone());
+                    }
+                    Op::MoveLocal(slot) => {
+                        let v = std::mem::replace(&mut locals[usize::from(*slot)], Value::nil());
+                        stack.push(v);
                     }
                     Op::StoreLocal(slot) => {
                         let v = stack.pop().expect("operand on stack");

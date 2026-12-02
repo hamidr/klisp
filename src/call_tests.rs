@@ -331,6 +331,13 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
         Err(ArtifactError::InvalidFormat(msg)) if msg.contains("local slot out of bounds")
     ));
 
+    let bad_move_slot = base.replace(r#"["move_local" 0]"#, r#"["move_local" 99]"#);
+    assert_ne!(bad_move_slot, base, "expected move_local in artifact");
+    assert!(matches!(
+        CompiledFn::from_artifact_text(&bad_move_slot),
+        Err(ArtifactError::InvalidFormat(msg)) if msg.contains("local slot out of bounds")
+    ));
+
     let bad_jump = base.replace(r#"["jfalse" "#, r#"["jfalse" 999"#);
     assert!(matches!(
         CompiledFn::from_artifact_text(&bad_jump),

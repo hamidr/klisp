@@ -31,6 +31,7 @@ pub(crate) enum Op {
     LoadText(Arc<str>),
     LoadNil,
     LoadLocal(u16),
+    MoveLocal(u16),
     StoreLocal(u16),
     LoadGlobal(u32),
     LoadBuiltin(Builtin),
@@ -119,7 +120,156 @@ pub(crate) fn compile_functions(
         );
         chunks[idx] = chunk;
     }
+    for chunk in &mut chunks {
+        optimize_last_use_moves(chunk);
+    }
     chunks
+}
+
+fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
+    match rule {
+        PatRule::Var(s) => out.push(*s),
+        PatRule::Cons(h, t) => {
+            pat_rule_slots(h, out);
+            pat_rule_slots(t, out);
+        }
+        PatRule::Some(inner) => pat_rule_slots(inner, out),
+        PatRule::Tuple(elems) => {
+            for elem in elems {
+                pat_rule_slots(elem, out);
+            }
+        }
+        PatRule::Record(fields) => {
+            for (_, sub) in fields {
+                pat_rule_slots(sub, out);
+            }
+        }
+        PatRule::Wild
+        | PatRule::Int(_)
+        | PatRule::Bool(_)
+        | PatRule::Text(_)
+        | PatRule::Char(_)
+        | PatRule::EmptyList
+        | PatRule::Nil => {}
+    }
+}
+
+fn bit_set(bits: &mut [u64], slot: u16) {
+    let idx = usize::from(slot);
+    if let Some(word) = bits.get_mut(idx / 64) {
+        *word |= 1u64 << (idx % 64);
+    }
+}
+
+fn bit_clear(bits: &mut [u64], slot: u16) {
+    let idx = usize::from(slot);
+    if let Some(word) = bits.get_mut(idx / 64) {
+        *word &= !(1u64 << (idx % 64));
+    }
+}
+
+fn bit_contains(bits: &[u64], slot: u16) -> bool {
+    let idx = usize::from(slot);
+    bits.get(idx / 64)
+        .is_some_and(|word| (*word & (1u64 << (idx % 64))) != 0)
+}
+
+fn bit_or(dst: &mut [u64], src: &[u64]) {
+    for (d, s) in dst.iter_mut().zip(src.iter()) {
+        *d |= *s;
+    }
+}
+
+fn compute_op_live_out(
+    op: &Op,
+    pc: usize,
+    live_in: &[Vec<u64>],
+    out: &mut [u64],
+    bound: &mut Vec<u16>,
+) {
+    out.fill(0);
+    match op {
+        Op::Jump(target) => {
+            if let Some(t) = live_in.get(*target as usize) {
+                bit_or(out, t);
+            }
+        }
+        Op::JumpIfFalse(target) => {
+            if let Some(next) = live_in.get(pc + 1) {
+                bit_or(out, next);
+            }
+            if let Some(t) = live_in.get(*target as usize) {
+                bit_or(out, t);
+            }
+        }
+        Op::TryMatch { rule, fail_target } => {
+            if let Some(next) = live_in.get(pc + 1) {
+                bit_or(out, next);
+                bound.clear();
+                pat_rule_slots(rule, bound);
+                for &s in bound.iter() {
+                    bit_clear(out, s);
+                }
+            }
+            if let Some(t) = live_in.get(*fail_target as usize) {
+                bit_or(out, t);
+            }
+        }
+        Op::Return | Op::NoMatch | Op::TailCall(_) => {}
+        _ => {
+            if let Some(next) = live_in.get(pc + 1) {
+                bit_or(out, next);
+            }
+        }
+    }
+}
+
+fn optimize_last_use_moves(chunk: &mut Chunk) {
+    let n = chunk.code.len();
+    let words = usize::from(chunk.locals_count).div_ceil(64);
+    if n == 0 || words == 0 {
+        return;
+    }
+    let mut live_in = vec![vec![0u64; words]; n];
+    let mut live_out = vec![vec![0u64; words]; n];
+    let mut scratch_out = vec![0u64; words];
+    let mut scratch_in = vec![0u64; words];
+    let mut bound = Vec::new();
+
+    loop {
+        let mut changed = false;
+        for pc in (0..n).rev() {
+            let op = &chunk.code[pc];
+            compute_op_live_out(op, pc, &live_in, &mut scratch_out, &mut bound);
+            live_out[pc].copy_from_slice(&scratch_out);
+            scratch_in.copy_from_slice(&scratch_out);
+            match op {
+                Op::StoreLocal(s) => bit_clear(&mut scratch_in, *s),
+                Op::LoadLocal(s) | Op::MoveLocal(s) => bit_set(&mut scratch_in, *s),
+                Op::MakeClosure { capture_slots, .. } => {
+                    for &s in capture_slots {
+                        bit_set(&mut scratch_in, s);
+                    }
+                }
+                _ => {}
+            }
+            if scratch_in != live_in[pc] {
+                live_in[pc].copy_from_slice(&scratch_in);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (pc, op) in chunk.code.iter_mut().enumerate() {
+        if let Op::LoadLocal(s) = *op {
+            if !bit_contains(&live_out[pc], s) {
+                *op = Op::MoveLocal(s);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
