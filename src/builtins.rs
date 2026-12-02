@@ -1,7 +1,7 @@
 use crate::ast::Pos;
 use crate::eval::{body_error, Machine, Stop};
 use crate::value::{Key, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +44,14 @@ pub(crate) enum Builtin {
     HasKey,
     MapLen,
     Contains,
+    SetConj,
+    SetDisj,
+    SetUnion,
+    SetIntersection,
+    SetDifference,
+    SetToList,
+    SetFromList,
+    SetLen,
     Fst,
     Snd,
     #[cfg(feature = "io")]
@@ -141,6 +149,14 @@ const TABLE: &[(&str, Builtin)] = &[
     ("has_key", Builtin::HasKey),
     ("map_len", Builtin::MapLen),
     ("contains", Builtin::Contains),
+    ("set/conj", Builtin::SetConj),
+    ("set/disj", Builtin::SetDisj),
+    ("set/union", Builtin::SetUnion),
+    ("set/intersection", Builtin::SetIntersection),
+    ("set/difference", Builtin::SetDifference),
+    ("set/to_list", Builtin::SetToList),
+    ("set/from_list", Builtin::SetFromList),
+    ("set/len", Builtin::SetLen),
     ("fst", Builtin::Fst),
     ("snd", Builtin::Snd),
     #[cfg(feature = "io")]
@@ -507,6 +523,78 @@ impl Machine<'_, '_> {
                     Ok(Value::Bool(s.contains(&key)))
                 }
                 _ => body_error("arguments are not a set and a member", pos),
+            },
+            Builtin::SetConj => match args.as_slice() {
+                [Value::Set(s), member] => {
+                    let Some(key) = member.key() else {
+                        return body_error("set member is not a scalar", pos);
+                    };
+                    let new_len = if s.contains(&key) {
+                        s.len()
+                    } else {
+                        s.len().saturating_add(1)
+                    };
+                    self.spend(new_len as u64)?;
+                    self.alloc_values(new_len)?;
+                    let mut out = (**s).clone();
+                    out.insert(key);
+                    Ok(Value::Set(Arc::new(out)))
+                }
+                _ => body_error("arguments are not a set and a member", pos),
+            },
+            Builtin::SetDisj => match args.as_slice() {
+                [Value::Set(s), member] => {
+                    let Some(key) = member.key() else {
+                        return body_error("set member is not a scalar", pos);
+                    };
+                    self.spend(s.len().saturating_add(1) as u64)?;
+                    self.alloc_values(s.len())?;
+                    let mut out = (**s).clone();
+                    out.remove(&key);
+                    Ok(Value::Set(Arc::new(out)))
+                }
+                _ => body_error("arguments are not a set and a member", pos),
+            },
+            Builtin::SetUnion => match args.as_slice() {
+                [Value::Set(a), Value::Set(b)] => {
+                    let total = a.len().saturating_add(b.len());
+                    self.spend(total as u64)?;
+                    self.alloc_values(total)?;
+                    let out: BTreeSet<Key> = a.union(b).cloned().collect();
+                    Ok(Value::Set(Arc::new(out)))
+                }
+                _ => body_error("arguments are not two sets", pos),
+            },
+            Builtin::SetIntersection => match args.as_slice() {
+                [Value::Set(a), Value::Set(b)] => {
+                    self.spend(a.len().saturating_add(b.len()) as u64)?;
+                    self.alloc_values(a.len().min(b.len()))?;
+                    let out: BTreeSet<Key> = a.intersection(b).cloned().collect();
+                    Ok(Value::Set(Arc::new(out)))
+                }
+                _ => body_error("arguments are not two sets", pos),
+            },
+            Builtin::SetDifference => match args.as_slice() {
+                [Value::Set(a), Value::Set(b)] => {
+                    self.spend(a.len().saturating_add(b.len()) as u64)?;
+                    self.alloc_values(a.len())?;
+                    let out: BTreeSet<Key> = a.difference(b).cloned().collect();
+                    Ok(Value::Set(Arc::new(out)))
+                }
+                _ => body_error("arguments are not two sets", pos),
+            },
+            Builtin::SetToList => match args.as_slice() {
+                [Value::Set(s)] => {
+                    self.spend(s.len() as u64)?;
+                    self.alloc_values(s.len())?;
+                    Ok(Value::list(s.iter().map(Key::to_value).collect()))
+                }
+                _ => body_error("argument is not a set", pos),
+            },
+            Builtin::SetFromList => self.set_from_list(&args, pos),
+            Builtin::SetLen => match args.as_slice() {
+                [Value::Set(s)] => Ok(Value::Int(s.len() as i64)),
+                _ => body_error("argument is not a set", pos),
             },
             Builtin::Fst => match args.as_slice() {
                 [Value::Tuple(items)] if items.len() == 2 => Ok(items[0].clone()),
@@ -1090,5 +1178,21 @@ impl Machine<'_, '_> {
             out.insert(key, pair[1].clone());
         }
         Ok(Value::Map(Arc::new(out)))
+    }
+
+    fn set_from_list(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::List(l)] = args else {
+            return body_error("argument is not a list", pos);
+        };
+        self.spend(l.len() as u64)?;
+        self.alloc_values(l.len())?;
+        let mut out = BTreeSet::new();
+        for item in l.as_slice() {
+            let Some(key) = item.key() else {
+                return body_error("set member is not a scalar", pos);
+            };
+            out.insert(key);
+        }
+        Ok(Value::Set(Arc::new(out)))
     }
 }

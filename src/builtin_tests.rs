@@ -519,3 +519,189 @@ fn given_tight_budget_when_update_and_update_or_allocate_then_budget_exceeded_st
         );
     }
 }
+
+#[test]
+fn given_set_conj_and_disj_when_called_then_sets_update_immutably() {
+    let conj_src = r##"(fn []
+        (let [enc (fn [s] (fold (fn [x acc] (+ (* acc 100) x)) 0 (set/to_list s)))
+              s0 #{}
+              s1 (set/conj s0 10)
+              s2 (set/conj s1 20)
+              s3 (set/conj s2 10)]
+          (+ (* (enc s0) 100000000)
+             (+ (* (enc s1) 1000000)
+                (+ (* (enc s2) 1000)
+                   (enc s3))))))"##;
+    assert_eq!(
+        ok(conj_src, vec![]),
+        Value::Int(10 * 1_000_000 + 1020 * 1000 + 1020)
+    );
+
+    let disj_src = r##"(fn []
+        (let [enc (fn [s] (fold (fn [x acc] (+ (* acc 10) x)) 0 (set/to_list s)))
+              s0 #{1 2 3}
+              s1 (set/disj s0 2)
+              s2 (set/disj s1 99)
+              s3 (set/disj #{} 1)]
+          (+ (* (enc s0) 100000)
+             (+ (* (enc s1) 1000)
+                (+ (* (enc s2) 10)
+                   (enc s3))))))"##;
+    assert_eq!(
+        ok(disj_src, vec![]),
+        Value::Int(123 * 100_000 + 13 * 1000 + 13 * 10)
+    );
+}
+
+#[test]
+fn given_set_union_intersection_difference_when_called_then_algebra_and_edge_cases_hold() {
+    let overlap = r##"(fn []
+        (let [enc (fn [s] (fold (fn [x acc] (+ (* acc 10) x)) 0 (set/to_list s)))
+              a #{1 2 3}
+              b #{2 3 4}]
+          (+ (* (enc (set/union a b)) 10000)
+             (+ (* (enc (set/intersection a b)) 100)
+                (+ (* (enc (set/difference a b)) 10)
+                   (enc (set/difference b a)))))))"##;
+    assert_eq!(
+        ok(overlap, vec![]),
+        Value::Int(1234 * 10_000 + 23 * 100 + 10 + 4)
+    );
+
+    let disjoint = r##"(fn []
+        (let [enc (fn [s] (fold (fn [x acc] (+ (* acc 10) x)) 0 (set/to_list s)))
+              a #{1 2}
+              b #{3 4}]
+          (+ (* (enc (set/union a b)) 1000)
+             (+ (* (enc (set/intersection a b)) 100)
+                (enc (set/difference a b))))))"##;
+    assert_eq!(ok(disjoint, vec![]), Value::Int(1234 * 1000 + 12));
+
+    let empty_cases = r##"(fn []
+        (let [fmt (fn [s] (fold (fn [x acc] (str acc x ",")) "" (set/to_list s)))
+              e #{}
+              s #{"a" "b"}]
+          (str (fmt (set/union e s)) "|"
+               (fmt (set/union s e)) "|"
+               (fmt (set/intersection e s)) "|"
+               (fmt (set/difference e s)) "|"
+               (fmt (set/difference s e)) "|"
+               (fmt (set/difference s s)))))"##;
+    assert_eq!(ok(empty_cases, vec![]), Value::text("a,b,|a,b,|||a,b,|"));
+}
+
+#[test]
+fn given_set_to_list_and_from_list_when_called_then_order_is_deterministic_and_duplicates_deduplicate(
+) {
+    let sorted_ints = r##"(fn []
+        (fold (fn [x acc] (+ (* acc 100) x)) 0 (set/to_list #{30 10 20})))"##;
+    assert_eq!(ok(sorted_ints, vec![]), Value::Int(102030));
+
+    let sorted_texts = r##"(fn []
+        (fold (fn [x acc] (str acc x ",")) "" (set/to_list #{"c" "a" "b"})))"##;
+    assert_eq!(ok(sorted_texts, vec![]), Value::text("a,b,c,"));
+
+    let sorted_bools = r##"(fn []
+        (fold (fn [x acc] (+ (* acc 10) (if x 2 1))) 0 (set/to_list #{true false})))"##;
+    assert_eq!(ok(sorted_bools, vec![]), Value::Int(12));
+
+    let from_list = r##"(fn []
+        (let [s (set/from_list '(3 1 2 1 3 2))
+              e (set/from_list '())
+              enc (fold (fn [x acc] (+ (* acc 10) x)) 0 (set/to_list s))]
+          (+ (* enc 100) (+ (* (set/len s) 10) (set/len e)))))"##;
+    assert_eq!(ok(from_list, vec![]), Value::Int(12330));
+
+    let first_class = r##"(fn []
+        (fold (fn [x acc] (+ (* acc 10) x)) 0
+              (set/to_list (fold (fn [x acc] (set/conj acc x)) #{} '(3 1 2 1)))))"##;
+    assert_eq!(ok(first_class, vec![]), Value::Int(123));
+}
+
+#[test]
+fn given_set_len_when_called_then_it_reports_size() {
+    let sizes = r##"(fn []
+        (let [s0 #{}
+              s1 (set/conj s0 "a")
+              s2 (set/conj s1 "a")
+              s3 (set/disj s2 "missing")
+              s4 (set/disj s3 "a")]
+          (+ (* (set/len s0) 10000)
+             (+ (* (set/len s1) 1000)
+                (+ (* (set/len s2) 100)
+                   (+ (* (set/len s3) 10)
+                      (set/len s4))))))) "##;
+    assert_eq!(ok(sizes, vec![]), Value::Int(1110));
+}
+
+#[test]
+fn given_tight_budget_when_allocating_set_builtins_run_then_budget_exceeded_stops_evaluation() {
+    use crate::eval::run_with;
+    use crate::{Budget, BudgetExceeded, Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CapBudget {
+        used: AtomicUsize,
+        cap: usize,
+    }
+
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if next > self.cap {
+                Err(BudgetExceeded)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    let baseline = compile("f", r##"(fn [] (set/len #{1 2}))"##).unwrap();
+    let cap = std::mem::size_of::<Value>() * 2;
+    let base_budget = CapBudget {
+        used: AtomicUsize::new(0),
+        cap,
+    };
+    let base_limits = Limits::unbounded(1_000_000).with_budget(&base_budget);
+    assert!(matches!(
+        run_with(&baseline.program, vec![], &base_limits).0,
+        Ok(Value::Int(2))
+    ));
+
+    let cases = [
+        ("set/conj", r##"(fn [] (set/len (set/conj #{1 2} 3)))"##),
+        ("set/disj", r##"(fn [] (set/len (set/disj #{1 2} 1)))"##),
+        ("set/union", r##"(fn [] (set/len (set/union #{1} #{2})))"##),
+        (
+            "set/intersection",
+            r##"(fn [] (set/len (set/intersection #{1 2} #{2 3})))"##,
+        ),
+        (
+            "set/difference",
+            r##"(fn [] (set/len (set/difference #{1 2} #{2 3})))"##,
+        ),
+        ("set/to_list", r##"(fn [] (car (set/to_list #{1 2})))"##),
+        (
+            "set/from_list",
+            r##"(fn [] (set/len (set/from_list '(1 2 3))))"##,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = CapBudget {
+            used: AtomicUsize::new(0),
+            cap,
+        };
+        let limits = Limits::unbounded(1_000_000).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![], &limits);
+        assert!(
+            matches!(res, Err(Stop::Memory)),
+            "expected Stop::Memory for {name}, got {res:?}"
+        );
+    }
+}

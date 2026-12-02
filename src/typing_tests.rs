@@ -1010,3 +1010,104 @@ fn given_invalid_update_or_update_or_calls_when_inferred_then_refused() {
         "{err}"
     );
 }
+
+#[test]
+fn given_set_builtins_when_inferred_then_signatures_match_adr_015() {
+    assert_eq!(
+        sig("f", r##"(fn [x] (contains (set/conj #{1 2} x) 3))"##),
+        "(int) -> bool"
+    );
+    assert_eq!(
+        sig("f", r##"(fn [x] (set/len (set/disj #{"a" "b"} x)))"##),
+        "(text) -> int"
+    );
+    assert_eq!(
+        sig("f", r##"(fn [x] (set/len (set/union #{1} #{x})))"##),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r##"(fn [x] (set/len (set/intersection #{1 2} #{x})))"##
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("f", r##"(fn [x] (set/len (set/difference #{1 2} #{x})))"##),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("f", r##"(fn [] (car (set/to_list #{"a" "b"})))"##),
+        "() -> text?"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r##"(fn [x] (contains (set/from_list (cons x '(1 2))) 1))"##
+        ),
+        "(int) -> bool"
+    );
+    assert_eq!(
+        sig("f", r##"(fn [^int x] (set/len #{x}))"##),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r##"(fn [] (let [u set/union] (set/len (fold u #{} '(#{1} #{2})))))"##
+        ),
+        "() -> int"
+    );
+    assert_eq!(
+        sig("f", r##"(fn [] (let [c set/conj] (set/len (c #{1} 2))))"##),
+        "() -> int"
+    );
+}
+
+#[test]
+fn given_invalid_arity_or_types_for_set_builtins_when_inferred_then_refused() {
+    let err = refused("f", r##"(fn [] (set/len (set/from_list '(1.5 2.5))))"##);
+    assert!(
+        err.contains("set members must be int, text, bool or char, found float"),
+        "{err}"
+    );
+
+    let err = refused(
+        "f",
+        r##"(fn [] (set/len (set/from_list (cons '(1 2) '()))))"##,
+    );
+    assert!(
+        err.contains("set members must be int, text, bool or char"),
+        "{err}"
+    );
+
+    let err = refused("f", r##"(fn [] (set/len (set/conj #{} 1.5)))"##);
+    assert!(
+        err.contains("set members must be int, text, bool or char, found float"),
+        "{err}"
+    );
+
+    let err = refused("f", r##"(fn [] (set/len (set/disj #{} 1.5)))"##);
+    assert!(
+        err.contains("set members must be int, text, bool or char, found float"),
+        "{err}"
+    );
+
+    let err = refused("f", r##"(fn [] (set/len (set/union #{1} #{"a"})))"##);
+    assert!(
+        err.contains("expected (set int), found (set text)"),
+        "{err}"
+    );
+
+    let err = refused("f", r##"(fn [] (set/len (set/conj #{1} "a")))"##);
+    assert!(err.contains("expected int, found text"), "{err}");
+
+    let err = refused("f", r##"(fn [] (set/len (set/conj #{1})))"##);
+    assert!(err.contains("expected 2 arguments, found 1"), "{err}");
+
+    let err = refused("f", r##"(fn [] (set/len (set/union #{1})))"##);
+    assert!(err.contains("expected 2 arguments, found 1"), "{err}");
+
+    let err = refused("f", r##"(fn [] (set/len #{1} #{2}))"##);
+    assert!(err.contains("expected 1 arguments, found 2"), "{err}");
+}

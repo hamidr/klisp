@@ -697,6 +697,33 @@ impl Checker<'_> {
                 self.require(&a, pos, Want::Key("set members"));
                 func(vec![Type::Set(Box::new(a.clone())), a], Type::Bool)
             }
+            Builtin::SetConj | Builtin::SetDisj => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Key("set members"));
+                let set_a = Type::Set(Box::new(a.clone()));
+                func(vec![set_a.clone(), a], set_a)
+            }
+            Builtin::SetUnion | Builtin::SetIntersection | Builtin::SetDifference => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Key("set members"));
+                let set_a = Type::Set(Box::new(a));
+                func(vec![set_a.clone(), set_a.clone()], set_a)
+            }
+            Builtin::SetToList => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Key("set members"));
+                func(vec![Type::Set(Box::new(a.clone()))], list(&a))
+            }
+            Builtin::SetFromList => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Key("set members"));
+                func(vec![list(&a)], Type::Set(Box::new(a)))
+            }
+            Builtin::SetLen => {
+                let a = self.infer.fresh();
+                self.require(&a, pos, Want::Key("set members"));
+                func(vec![Type::Set(Box::new(a))], Type::Int)
+            }
             Builtin::Fst => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
                 func(vec![Type::Tuple(vec![a.clone(), b])], a)
