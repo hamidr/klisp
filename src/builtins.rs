@@ -416,6 +416,7 @@ impl Machine<'_, '_> {
                 [Value::Tuple(items)] if items.len() == 2 => Ok(items[1].clone()),
                 _ => body_error("argument is not a 2-tuple", pos),
             },
+            Builtin::Str => self.str_of(args, pos),
             _ => return None,
         };
         Some(res)
@@ -453,7 +454,8 @@ impl Machine<'_, '_> {
             | Builtin::Contains
             | Builtin::SetLen
             | Builtin::Fst
-            | Builtin::Snd => unreachable!("handled by try_builtin_slice"),
+            | Builtin::Snd
+            | Builtin::Str => unreachable!("handled by try_builtin_slice"),
             Builtin::Chars => match args.as_slice() {
                 [Value::Text(s)] => {
                     let count = s.chars().count();
@@ -463,7 +465,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("argument is not text", pos),
             },
-            Builtin::Str => self.str_of(&args, pos),
             Builtin::Map => {
                 let [f, Value::List(l)] = args.as_slice() else {
                     return body_error("arguments are not a function and a list", pos);
@@ -986,6 +987,9 @@ impl Machine<'_, '_> {
     }
 
     fn str_of(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        if let [Value::Text(s)] = args {
+            return Ok(Value::Text(Arc::clone(s)));
+        }
         let mut out = String::new();
         match args {
             [Value::List(l)] => {
