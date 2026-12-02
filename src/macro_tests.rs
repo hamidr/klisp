@@ -847,3 +847,558 @@ fn io_do_lowering_error_in_binding_reports_binding_line() {
         "expected io/do error for odd binding list, got:\n{err_odd}"
     );
 }
+
+#[test]
+fn standard_prelude_thread_first_expands_and_executes() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let zero = declared(&dialect, "t0", "(fn [^int x] (-> x))");
+    assert_eq!(zero.expanded(), "(fn [^int x] x)");
+    assert_eq!(
+        zero.call(&[Value::Int(7)], &limits).result.unwrap(),
+        Value::Int(7)
+    );
+
+    let steps = declared(
+        &dialect,
+        "t_steps",
+        r#"
+(fn [^int x]
+  (let [inc (fn [n] (+ n 1))
+        dbl (fn [n] (* n 2))]
+    (-> x inc (- 3) (dbl) (+ 5))))
+"#,
+    );
+    assert!(
+        !steps.expanded().contains("->"),
+        "got: {}",
+        steps.expanded()
+    );
+    assert_eq!(
+        steps.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(21)
+    );
+
+    let map_pipe = declared(
+        &dialect,
+        "t_map",
+        r#"
+(fn [^text k]
+  (-> {"a" 1}
+      (assoc "b" 2)
+      (assoc "c" 3)
+      (get_or k 0)))
+"#,
+    );
+    assert_eq!(
+        map_pipe.call(&[Value::text("b")], &limits).result.unwrap(),
+        Value::Int(2)
+    );
+}
+
+#[test]
+fn standard_prelude_thread_last_expands_and_executes() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let zero = declared(&dialect, "tl0", "(fn [^int x] (->> x))");
+    assert_eq!(zero.expanded(), "(fn [^int x] x)");
+    assert_eq!(
+        zero.call(&[Value::Int(9)], &limits).result.unwrap(),
+        Value::Int(9)
+    );
+
+    let steps = declared(
+        &dialect,
+        "tl_steps",
+        r#"
+(fn [^int x]
+  (let [inc (fn [n] (+ n 1))
+        neg (fn [n] (- 0 n))]
+    (->> x inc (- 20) (neg))))
+"#,
+    );
+    assert!(
+        !steps.expanded().contains("->>"),
+        "got: {}",
+        steps.expanded()
+    );
+    assert_eq!(
+        steps.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::Int(-14)
+    );
+
+    let list_pipe = declared(
+        &dialect,
+        "tl_list",
+        r#"
+(fn [^int offset]
+  (->> '(1 2 3)
+       (map (fn [n] (+ n offset)))
+       (filter (fn [n] (> n 2)))
+       (fold + 0)))
+"#,
+    );
+    assert_eq!(
+        list_pipe.call(&[Value::Int(1)], &limits).result.unwrap(),
+        Value::Int(7)
+    );
+}
+
+#[test]
+fn standard_prelude_as_thread_expands_and_executes() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let zero = declared(&dialect, "as0", "(fn [^int x] (as-> x v))");
+    assert_eq!(zero.expanded(), "(fn [^int x] x)");
+    assert_eq!(
+        zero.call(&[Value::Int(4)], &limits).result.unwrap(),
+        Value::Int(4)
+    );
+
+    let one = declared(&dialect, "as1", "(fn [x] (as-> x v (+ v 1)))");
+    assert_eq!(one.expanded(), "(fn [x] (let [v x] (+ v 1)))");
+    assert_eq!(
+        one.call(&[Value::Int(4)], &limits).result.unwrap(),
+        Value::Int(5)
+    );
+
+    let multi = declared(
+        &dialect,
+        "as_multi",
+        r#"
+(fn [^int x]
+  (as-> x v
+    (+ v 2)
+    (- 20 v)
+    (* v v)
+    v))
+"#,
+    );
+    assert!(
+        !multi.expanded().contains("as->"),
+        "got: {}",
+        multi.expanded()
+    );
+    assert_eq!(
+        multi.call(&[Value::Int(3)], &limits).result.unwrap(),
+        Value::Int(225)
+    );
+}
+
+#[test]
+fn standard_prelude_some_thread_first_short_circuits_and_is_hygienic() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let zero = declared(&dialect, "s0", "(fn [^int x] (some-> (some x)))");
+    assert_eq!(zero.signature().to_string(), "(int) -> int?");
+    assert_eq!(
+        zero.call(&[Value::Int(3)], &limits).result.unwrap(),
+        Value::some(Value::Int(3))
+    );
+
+    let nested = declared(
+        &dialect,
+        "s_nested",
+        r#"
+(fn [^text k1 ^text k2]
+  (let [m {"a" {"b" 42}}]
+    (some-> (get m k1)
+            (get k2))))
+"#,
+    );
+    assert_eq!(nested.signature().to_string(), "(text, text) -> int?");
+    assert_eq!(
+        nested
+            .call(&[Value::text("a"), Value::text("b")], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(42))
+    );
+    assert_eq!(
+        nested
+            .call(&[Value::text("missing"), Value::text("b")], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        nested
+            .call(&[Value::text("a"), Value::text("missing")], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+
+    let short_and_bare = declared(
+        &dialect,
+        "s_short",
+        r#"
+(fn [^bool flag ^int v]
+  (let [sub_opt (fn [a b] (some (- a b)))
+        safe_div (fn [n] (some (/ n v)))
+        start (if flag (some 20) nil)]
+    (some-> start
+            (sub_opt v)
+            safe_div)))
+"#,
+    );
+    assert_eq!(
+        short_and_bare.signature().to_string(),
+        "(bool, int) -> int?"
+    );
+    assert_eq!(
+        short_and_bare
+            .call(&[Value::Bool(false), Value::Int(0)], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        short_and_bare
+            .call(&[Value::Bool(true), Value::Int(4)], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(4))
+    );
+}
+
+#[test]
+fn standard_prelude_some_thread_last_short_circuits_and_is_hygienic() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let zero = declared(&dialect, "sl0", "(fn [^int x] (some->> (some x)))");
+    assert_eq!(zero.signature().to_string(), "(int) -> int?");
+    assert_eq!(
+        zero.call(&[Value::Int(8)], &limits).result.unwrap(),
+        Value::some(Value::Int(8))
+    );
+
+    let pipe = declared(
+        &dialect,
+        "sl_pipe",
+        r#"
+(fn [^bool flag ^int v]
+  (let [sub_opt (fn [a b] (some (- a b)))
+        div_opt (fn [d] (some (/ 100 d)))
+        start (if flag (some 5) nil)]
+    (some->> start
+             (sub_opt v)
+             div_opt)))
+"#,
+    );
+    assert_eq!(pipe.signature().to_string(), "(bool, int) -> int?");
+    assert_eq!(
+        pipe.call(&[Value::Bool(false), Value::Int(5)], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        pipe.call(&[Value::Bool(true), Value::Int(25)], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(5))
+    );
+}
+
+#[test]
+fn standard_prelude_if_let_and_when_let_bind_short_circuit_and_are_hygienic() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let if_fn = declared(
+        &dialect,
+        "if_let_fn",
+        r#"
+(fn [^int x ^bool flag]
+  (let [opt (if flag (some (+ x 10)) nil)]
+    (if_let [x opt]
+      (* x 2)
+      (+ x 1))))
+"#,
+    );
+    assert_eq!(
+        if_fn
+            .call(&[Value::Int(5), Value::Bool(true)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(30)
+    );
+    assert_eq!(
+        if_fn
+            .call(&[Value::Int(5), Value::Bool(false)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(6)
+    );
+
+    let if_short = declared(
+        &dialect,
+        "if_let_short",
+        r#"
+(fn [^bool flag]
+  (let [opt (if flag (some [3 4]) nil)]
+    (if_let [[a b] opt]
+      (+ a b)
+      0)))
+"#,
+    );
+    assert_eq!(
+        if_short.call(&[Value::Bool(true)], &limits).result.unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        if_short
+            .call(&[Value::Bool(false)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(0)
+    );
+
+    let when_fn = declared(
+        &dialect,
+        "when_let_fn",
+        r#"
+(fn [^int d ^bool flag]
+  (let [opt (if flag (some 20) nil)]
+    (when_let [n opt]
+      (/ n d))))
+"#,
+    );
+    assert_eq!(when_fn.signature().to_string(), "(int, bool) -> int?");
+    assert_eq!(
+        when_fn
+            .call(&[Value::Int(0), Value::Bool(false)], &limits)
+            .result
+            .unwrap(),
+        Value::nil()
+    );
+    assert_eq!(
+        when_fn
+            .call(&[Value::Int(4), Value::Bool(true)], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(5))
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn standard_prelude_defn_supports_plain_scalar_hint_and_io_in_modules() {
+    use crate::declare_module;
+
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(10_000);
+
+    let source = r#"
+(defn zero [] 0)
+
+(defn inc ^int [^int x] (+ x 1))
+
+(defn adult ^bool [age] (>= age 18))
+
+(defn compute [x]
+  (-> x inc (+ 10)))
+
+(defn lookup_plus [k]
+  (if_let [n (some-> (get {"a" {"b" 5}} "a") (get k))]
+    (inc n)
+    (zero)))
+"#;
+    let m = declare_module(&dialect, "defn_mod", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("defn_mod", source)));
+
+    assert_eq!(m.get("zero").unwrap().signature().to_string(), "() -> int");
+    assert_eq!(
+        m.get("inc").unwrap().signature().to_string(),
+        "(int) -> int"
+    );
+    assert_eq!(
+        m.get("adult").unwrap().signature().to_string(),
+        "(int) -> bool"
+    );
+    assert_eq!(
+        m.get("compute")
+            .unwrap()
+            .call(&[Value::Int(5)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(16)
+    );
+    assert_eq!(
+        m.get("lookup_plus")
+            .unwrap()
+            .call(&[Value::text("b")], &limits)
+            .result
+            .unwrap(),
+        Value::Int(6)
+    );
+    assert_eq!(
+        m.get("lookup_plus")
+            .unwrap()
+            .call(&[Value::text("missing")], &limits)
+            .result
+            .unwrap(),
+        Value::Int(0)
+    );
+
+    let bad_hint = "(defn bad ^bool [x] (+ x 1))";
+    let err = declare_module(&dialect, "bad_hint", bad_hint)
+        .unwrap_err()
+        .render("bad_hint", bad_hint);
+    assert!(
+        err.contains("hinted ^bool") && err.contains("returns int"),
+        "{err}"
+    );
+
+    #[cfg(feature = "io")]
+    {
+        use crate::{ChainLimits, Command, Journal, StepResult};
+
+        let io_dialect = io_do_dialect().with_standard_prelude();
+        let io_src = r#"
+(defn load ^(io _) [k]
+  (io/do [id (fetch_id k)]
+    (io/done (+ id 1))))
+"#;
+        let io_mod = declare_module(&io_dialect, "io_defn_mod", io_src)
+            .unwrap_or_else(|d| panic!("{}", d.render("io_defn_mod", io_src)));
+        let load = io_mod.get("load").unwrap();
+        assert_eq!(load.signature().to_string(), "(text) -> (io int)");
+        assert!(
+            !load.expanded().contains("defn"),
+            "got: {}",
+            load.expanded()
+        );
+        assert!(
+            load.expanded().contains("^(io _)"),
+            "got: {}",
+            load.expanded()
+        );
+
+        let chain_limits = ChainLimits::unbounded(10_000);
+        let mut journal = Journal::new();
+        let step0 = load
+            .step(&[Value::text("u1")], &journal, &chain_limits)
+            .result
+            .unwrap();
+        assert_eq!(
+            step0,
+            StepResult::Command {
+                index: 0,
+                command: Command {
+                    name: "fetch_id".to_string(),
+                    args: vec![Value::text("u1")],
+                },
+            }
+        );
+        journal.push("fetch_id", vec![Value::text("u1")], Value::Int(41));
+        assert_eq!(
+            load.step(&[Value::text("u1")], &journal, &chain_limits)
+                .result
+                .unwrap(),
+            StepResult::Done(Value::Int(42))
+        );
+    }
+}
+
+#[test]
+fn standard_prelude_new_macros_expanded_round_trip() {
+    let with_std = Dialect::new().with_standard_prelude();
+    let plain = Dialect::new();
+    let limits = Limits::unbounded(10_000);
+
+    let cases: Vec<(&str, &str, Vec<Vec<Value>>)> = vec![
+        (
+            "rt_thread_first",
+            "(fn [^int x] (let [inc (fn [n] (+ n 1))] (-> x inc (+ 2) (* 3))))",
+            vec![vec![Value::Int(0)], vec![Value::Int(5)]],
+        ),
+        (
+            "rt_thread_last",
+            "(fn [^int x] (let [inc (fn [n] (+ n 1))] (->> x inc (- 10))))",
+            vec![vec![Value::Int(0)], vec![Value::Int(4)]],
+        ),
+        (
+            "rt_as_thread",
+            "(fn [^int x] (as-> x v (+ v 1) (* v 2) (- 100 v)))",
+            vec![vec![Value::Int(3)], vec![Value::Int(10)]],
+        ),
+        (
+            "rt_some_first",
+            "(fn [^text k] (some-> (get {\"a\" {\"b\" 9}} \"a\") (get k)))",
+            vec![vec![Value::text("b")], vec![Value::text("z")]],
+        ),
+        (
+            "rt_some_last",
+            "(fn [^bool ok ^int v] (let [sub (fn [a b] (some (- a b)))] (some->> (if ok (some 3) nil) (sub v))))",
+            vec![
+                vec![Value::Bool(true), Value::Int(10)],
+                vec![Value::Bool(false), Value::Int(10)],
+            ],
+        ),
+        (
+            "rt_if_let",
+            "(fn [^bool ok] (if_let [n (if ok (some 7) nil)] (+ n 1) 0))",
+            vec![vec![Value::Bool(true)], vec![Value::Bool(false)]],
+        ),
+        (
+            "rt_when_let",
+            "(fn [^bool ok] (when_let [n (if ok (some 7) nil)] (* n 2)))",
+            vec![vec![Value::Bool(true)], vec![Value::Bool(false)]],
+        ),
+    ];
+
+    for (name, src, arg_sets) in cases {
+        let orig = declared(&with_std, name, src);
+        let expanded = orig.expanded();
+        for macro_name in [
+            "->", "->>", "as->", "some->", "some->>", "if_let", "when_let", "defn",
+        ] {
+            assert!(
+                !expanded.contains(macro_name),
+                "{name}: expanded still contains `{macro_name}`: {expanded}"
+            );
+        }
+        let redeclared = declared(&plain, name, expanded);
+        assert_eq!(redeclared.signature(), orig.signature());
+        assert_eq!(redeclared.expanded(), expanded);
+        for args in arg_sets {
+            assert_eq!(
+                redeclared.call(&args, &limits).result,
+                orig.call(&args, &limits).result
+            );
+        }
+    }
+
+    #[cfg(feature = "modules")]
+    {
+        use crate::declare_module;
+
+        let mod_src = r#"
+(defn pipeline ^int [^int x]
+  (let [inc_opt (fn [a] (some (+ a 1)))]
+    (if_let [n (when_let [y (some-> (some x) inc_opt)]
+                 (-> y (* 2)))]
+      n
+      0)))
+"#;
+        let m = declare_module(&with_std, "rt_mod", mod_src)
+            .unwrap_or_else(|d| panic!("{}", d.render("rt_mod", mod_src)));
+        let f = m.get("pipeline").unwrap();
+        let expanded = f.expanded();
+        assert!(!expanded.contains("defn"), "got: {expanded}");
+        assert!(!expanded.contains("->"), "got: {expanded}");
+        let redeclared = declared(&plain, "pipeline", expanded);
+        assert_eq!(redeclared.signature(), f.signature());
+        assert_eq!(
+            redeclared.call(&[Value::Int(4)], &limits).result,
+            f.call(&[Value::Int(4)], &limits).result
+        );
+    }
+}
