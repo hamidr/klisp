@@ -729,3 +729,104 @@ fn given_partial_in_update_callback_when_called_then_map_entry_is_updated_and_ar
         Value::Int(19)
     );
 }
+
+#[test]
+fn given_records_accessors_assoc_and_update_when_called_then_values_and_artifact_round_trip() {
+    let f = function(
+        "record_pipeline",
+        r#"(fn [^int base]
+             (let [users '({:name "ada" :age 30 :active true}
+                           {:name "lin" :age 17 :active false}
+                           {:name "grace" :age 40 :active true})
+                   active (filter :active users)
+                   ages (map :age active)
+                   total (fold (fn [x acc] (+ x acc)) 0 ages)
+                   u {:name "ada" :age base :tag "init"}
+                   u2 (assoc u :age (+ base 1) :tag "updated")
+                   u3 (update u2 :age (fn [a] (+ a total)))
+                   bonus (cond
+                           (= (:tag u3) "updated") 5
+                           :else 0)]
+               (+ (:age u3) bonus)))"#,
+    );
+    let limits = Limits::unbounded(50_000);
+    assert_eq!(
+        f.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(86)
+    );
+
+    let artifact_text = f.to_artifact_text();
+    let restored = CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    assert_eq!(restored.signature(), f.signature());
+    assert_eq!(
+        restored.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(86)
+    );
+}
+
+#[test]
+fn given_lambdas_capturing_locals_in_record_ops_when_called_then_captures_are_preserved() {
+    let f = function(
+        "record_captures",
+        r#"(fn [^int x ^int y]
+             (let [mk (fn [z] {:a x :b (+ y z)})
+                   bump (fn [r] (assoc r :a (+ x 1)))
+                   inc_b (fn [r] (update r :b (fn [v] (+ v y))))
+                   get_sum (fn [r] (+ (:a r) (:b r)))]
+               (get_sum (inc_b (bump (mk 3))))))"#,
+    );
+    let out = f.call(&[Value::Int(10), Value::Int(4)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(22));
+}
+
+#[test]
+fn given_shadowed_assoc_and_update_when_called_with_keyword_then_local_binding_wins() {
+    let f = function(
+        "shadow_rec_ops",
+        r#"(fn [^int n]
+             (let [assoc (fn [r f v] (+ (f r) v))
+                   update (fn [r f g] (g (f r)))
+                   r {:age n}]
+               (+ (assoc r :age 5) (update r :age (fn [a] (* a 2))))))"#,
+    );
+    let out = f.call(&[Value::Int(10)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(35));
+}
+
+#[test]
+fn given_record_allocations_and_updates_when_budget_is_small_then_memory_error_is_returned() {
+    let alloc_fn = function(
+        "alloc_records",
+        r#"(fn [^int n]
+             (loop [i n acc '()]
+               (if (= i 0)
+                 (fold (fn [_ n] (+ n 1)) 0 acc)
+                 (recur (- i 1) (cons {:id i :label "item"} acc)))))"#,
+    );
+    let meter = Meter {
+        cap: Some(256),
+        ..Meter::default()
+    };
+    let limits = Limits::unbounded(100_000).with_budget(&meter);
+    let out = alloc_fn.call(&[Value::Int(100)], &limits);
+    assert!(matches!(out.result, Err(CallError::Memory)));
+    assert_eq!(meter.live.load(Ordering::SeqCst), 0);
+
+    let update_fn = function(
+        "update_records",
+        r#"(fn [^int n]
+             (loop [i n r {:a 1 :b 2 :c 3 :d 4} acc '()]
+               (if (= i 0)
+                 (fold (fn [_ n] (+ n 1)) 0 acc)
+                 (let [r2 (assoc r :a i)]
+                   (recur (- i 1) r2 (cons r2 acc))))))"#,
+    );
+    let meter2 = Meter {
+        cap: Some(256),
+        ..Meter::default()
+    };
+    let limits2 = Limits::unbounded(100_000).with_budget(&meter2);
+    let out2 = update_fn.call(&[Value::Int(100)], &limits2);
+    assert!(matches!(out2.result, Err(CallError::Memory)));
+    assert_eq!(meter2.live.load(Ordering::SeqCst), 0);
+}

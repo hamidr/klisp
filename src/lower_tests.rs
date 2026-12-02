@@ -42,7 +42,7 @@ fn given_a_cond_declaration_when_called_then_the_first_true_clause_wins() {
 fn given_type_hints_when_lowered_then_each_attaches_to_the_next_form() {
     let c = compiled("add", "(fn ^int [^int a ^int b] (+ a b))");
     assert_eq!(c.lambda.ret_hint, Some(Hint::Int));
-    let hints: Vec<_> = c.lambda.params.iter().map(|p| p.hint).collect();
+    let hints: Vec<_> = c.lambda.params.iter().map(|p| p.hint.clone()).collect();
     assert_eq!(hints, vec![Some(Hint::Int), Some(Hint::Int)]);
 }
 

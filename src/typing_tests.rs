@@ -1661,3 +1661,189 @@ fn given_module_defs_when_scc_completes_then_polymorphic_defs_instantiate_per_ca
         .render("poly_bad2", bad_call_src);
     assert!(err2.contains("expected int or float, found text"), "{err2}");
 }
+
+#[test]
+fn given_record_literals_and_field_access_when_typed_then_row_polymorphism_and_errors_hold() {
+    assert_eq!(
+        sig(
+            "rec_basic",
+            r#"(fn [^int n] (let [u {:name "ada" :age n}] (:age u)))"#
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("empty_map_stays_map", r#"(fn [^text k] (get_or {} k 0))"#),
+        "(text) -> int"
+    );
+    assert_eq!(
+        sig(
+            "row_poly_let",
+            r#"(fn [n]
+                 (let [get_age (fn [u] (:age u))]
+                   (+ (get_age {:age n :name "ada"})
+                      (get_age {:age 2 :active true}))))"#
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "bare_accessor_in_map_and_filter",
+            r#"(fn []
+                 (let [users '({:name "ada" :active true :age 30}
+                               {:name "lin" :active false :age 25})
+                       active (filter :active users)
+                       names (map :name active)]
+                   (fold (fn [_ acc] (+ acc 1)) 0 names)))"#
+        ),
+        "() -> int"
+    );
+
+    let dup = refused("dup", r#"(fn [] {:a 1 :a 2})"#);
+    assert!(dup.contains("duplicate"), "{dup}");
+
+    let mixed = refused("mixed", r#"(fn [] {:a 1 "b" 2})"#);
+    assert!(mixed.contains("mix"), "{mixed}");
+
+    let missing = refused("missing", r#"(fn [] (:email {:name "ada" :age 30}))"#);
+    assert!(missing.contains("missing field `:email`"), "{missing}");
+
+    let wrong_ty = refused("wrong_ty", r#"(fn [] (+ 1 (:name {:name "ada"})))"#);
+    assert!(wrong_ty.contains("expected int, found text"), "{wrong_ty}");
+}
+
+#[test]
+fn given_record_assoc_and_update_when_typed_then_existing_fields_preserve_types_and_maps_still_work(
+) {
+    assert_eq!(
+        sig(
+            "rec_assoc_and_update",
+            r#"(fn [delta]
+                 (let [u {:name "ada" :age 30 :score 10}
+                       u2 (assoc u :age 31 :score (+ 10 delta))
+                       u3 (update u2 :age (fn [a] (+ a 1)))]
+                   (+ (:age u3) (:score u3))))"#
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "map_assoc_and_update",
+            r#"(fn [k]
+                 (let [m (assoc {"a" 1} k 2)
+                       m2 (update m k (fn [v] (+ v 10)))]
+                   (get_or m2 k 0)))"#
+        ),
+        "(text) -> int"
+    );
+
+    let unknown_assoc = refused(
+        "unknown_assoc",
+        r#"(fn [] (assoc {:name "ada" :age 30} :nmae "lin"))"#,
+    );
+    assert!(
+        unknown_assoc.contains("missing field `:nmae`"),
+        "{unknown_assoc}"
+    );
+
+    let wrong_assoc_val = refused(
+        "wrong_assoc_val",
+        r#"(fn [] (assoc {:name "ada" :age 30} :age "thirty"))"#,
+    );
+    assert!(
+        wrong_assoc_val.contains("expected int, found text"),
+        "{wrong_assoc_val}"
+    );
+
+    let dup_assoc = refused("dup_assoc", r#"(fn [] (assoc {:a 1} :a 2 :a 3))"#);
+    assert!(dup_assoc.contains("duplicate"), "{dup_assoc}");
+
+    let mixed_assoc = refused("mixed_assoc", r#"(fn [] (assoc {:a 1} :a 2 "b" 3))"#);
+    assert!(mixed_assoc.contains("mix"), "{mixed_assoc}");
+
+    let unknown_update = refused(
+        "unknown_update",
+        r#"(fn [] (update {:age 30} :missing (fn [x] x)))"#,
+    );
+    assert!(
+        unknown_update.contains("missing field `:missing`"),
+        "{unknown_update}"
+    );
+
+    let wrong_update_fn = refused(
+        "wrong_update_fn",
+        r#"(fn [] (update {:age 30} :age (fn [x] "nope")))"#,
+    );
+    assert!(
+        wrong_update_fn.contains("expected (fn (int) int), found (fn (int) text)"),
+        "{wrong_update_fn}"
+    );
+}
+
+#[test]
+fn given_closed_record_type_hints_when_typed_then_params_and_returns_are_checked() {
+    assert_eq!(
+        sig(
+            "rec_hints_ok",
+            r#"(fn [n]
+                 (let [mk (fn ^{:age int :name text} [a] {:name "ada" :age a})
+                       read (fn [^{:age int :name text} u] (:age u))]
+                   (read (mk n))))"#
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "nested_rec_hint_ok",
+            r#"(fn [n]
+                 (let [f (fn ^{:user {:age int} :ok bool} [a] {:user {:age a} :ok true})]
+                   (:age (:user (f n)))))"#
+        ),
+        "(int) -> int"
+    );
+
+    let bad_ret = refused(
+        "bad_ret_hint",
+        r#"(fn []
+             (let [mk (fn ^{:age int :name text} [] {:age 1})]
+               (:age (mk))))"#,
+    );
+    assert!(
+        bad_ret.contains("hinted ^{:age int :name text}"),
+        "{bad_ret}"
+    );
+
+    let bad_param = refused(
+        "bad_param_hint",
+        r#"(fn []
+             (let [f (fn [^{:age int} u] (:age u))]
+               (f {:age 1 :extra true})))"#,
+    );
+    assert!(
+        bad_param.contains("missing field") || bad_param.contains("expected {:age int}"),
+        "{bad_param}"
+    );
+
+    let empty_hint = refused("empty_hint", r#"(fn [^{} x] x)"#);
+    assert!(empty_hint.contains("empty"), "{empty_hint}");
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn given_defn_with_record_return_hint_when_declared_in_module_then_it_expands_and_typechecks() {
+    let src = r#"
+(defn make_user ^{:age int :name text} [^int a]
+  {:name "ada" :age a})
+(defn user_age ^int [^int a]
+  (:age (make_user a)))
+"#;
+    let m = crate::declare_module(
+        &crate::Dialect::new().with_standard_prelude(),
+        "rec_defn",
+        src,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.render("rec_defn", src)));
+    assert_eq!(
+        m.get("user_age").unwrap().signature().to_string(),
+        "(int) -> int"
+    );
+}

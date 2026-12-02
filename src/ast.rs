@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// 1-based line and column position in a klisp source.
@@ -55,6 +56,10 @@ pub enum Kind {
     Call(Vec<E>),
     List(Vec<E>),
     Map(Vec<(E, E)>),
+    Record(Vec<(Arc<str>, E)>),
+    GetField(E, Arc<str>),
+    SetFields(E, Vec<(Arc<str>, E)>),
+    UpdateField(E, Arc<str>, E),
     Set(Vec<E>),
     Tuple(Vec<E>),
     Lambda(Arc<Lambda>),
@@ -75,12 +80,13 @@ pub struct Param {
     pub pos: Pos,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Hint {
     Int,
     Float,
     Text,
     Bool,
+    Record(BTreeMap<Arc<str>, Hint>),
     #[cfg(feature = "io")]
     Io,
 }

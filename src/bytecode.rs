@@ -307,6 +307,32 @@ impl Compiler<'_> {
                 let n = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
                 self.emit(Op::MakeMap(n), pos);
             }
+            Kind::Record(fields) => {
+                let mut keys = Vec::with_capacity(fields.len());
+                for (name, val) in fields {
+                    self.emit_expr(val, false);
+                    keys.push(Arc::clone(name));
+                }
+                self.emit(Op::MakeRecord(keys), pos);
+            }
+            Kind::GetField(rec, field) => {
+                self.emit_expr(rec, false);
+                self.emit(Op::GetField(Arc::clone(field)), pos);
+            }
+            Kind::SetFields(rec, updates) => {
+                self.emit_expr(rec, false);
+                let mut keys = Vec::with_capacity(updates.len());
+                for (field, val) in updates {
+                    self.emit_expr(val, false);
+                    keys.push(Arc::clone(field));
+                }
+                self.emit(Op::SetFields(keys), pos);
+            }
+            Kind::UpdateField(rec, field, func) => {
+                self.emit_expr(rec, false);
+                self.emit_expr(func, false);
+                self.emit(Op::UpdateField(Arc::clone(field)), pos);
+            }
             Kind::Tuple(items) => {
                 for item in items {
                     self.emit_expr(item, false);
@@ -646,6 +672,24 @@ fn collect_lambda_captures(
                 collect_lambda_captures(k, bound, outer_locals, out);
                 collect_lambda_captures(v, bound, outer_locals, out);
             }
+        }
+        Kind::Record(fields) => {
+            for (_, v) in fields {
+                collect_lambda_captures(v, bound, outer_locals, out);
+            }
+        }
+        Kind::GetField(rec, _) => {
+            collect_lambda_captures(rec, bound, outer_locals, out);
+        }
+        Kind::SetFields(rec, updates) => {
+            collect_lambda_captures(rec, bound, outer_locals, out);
+            for (_, v) in updates {
+                collect_lambda_captures(v, bound, outer_locals, out);
+            }
+        }
+        Kind::UpdateField(rec, _, func) => {
+            collect_lambda_captures(rec, bound, outer_locals, out);
+            collect_lambda_captures(func, bound, outer_locals, out);
         }
         Kind::Lambda(def) => {
             let mut added = Vec::new();

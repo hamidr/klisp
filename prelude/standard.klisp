@@ -76,5 +76,5 @@
    (def ?name (fn [?params ...] ?body)))
   ([?name ?hint [?params ...] ?body]
    (def ?name (fn ?hint [?params ...] ?body)))
-  ([?name ^(io _) [?params ...] ?body]
-   (def ?name (fn ^(io _) [?params ...] ?body))))
+  ([?name ^ ?hint [?params ...] ?body]
+   (def ?name (fn ^ ?hint [?params ...] ?body))))

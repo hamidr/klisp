@@ -367,6 +367,24 @@ fn collect_free_refs(
                 collect_free_refs(v, bound, targets, out);
             }
         }
+        Kind::Record(fields) => {
+            for (_, v) in fields {
+                collect_free_refs(v, bound, targets, out);
+            }
+        }
+        Kind::GetField(rec, _) => {
+            collect_free_refs(rec, bound, targets, out);
+        }
+        Kind::SetFields(rec, updates) => {
+            collect_free_refs(rec, bound, targets, out);
+            for (_, v) in updates {
+                collect_free_refs(v, bound, targets, out);
+            }
+        }
+        Kind::UpdateField(rec, _, func) => {
+            collect_free_refs(rec, bound, targets, out);
+            collect_free_refs(func, bound, targets, out);
+        }
         Kind::Lambda(def) => {
             let mut added = Vec::new();
             for p in &def.params {
@@ -426,14 +444,24 @@ struct Checker<'a> {
 }
 
 #[allow(unused_variables)]
-fn hint_type(infer: &mut Infer, h: Hint) -> (Type, &'static str) {
+fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
     match h {
-        Hint::Int => (Type::Int, "int"),
-        Hint::Float => (Type::Float, "float"),
-        Hint::Text => (Type::Text, "text"),
-        Hint::Bool => (Type::Bool, "bool"),
+        Hint::Int => (Type::Int, "int".to_string()),
+        Hint::Float => (Type::Float, "float".to_string()),
+        Hint::Text => (Type::Text, "text".to_string()),
+        Hint::Bool => (Type::Bool, "bool".to_string()),
+        Hint::Record(fields) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in fields {
+                let (t, _) = hint_type(infer, v);
+                map.insert(Arc::clone(k), t);
+            }
+            let ty = Type::Record(map, None);
+            let name = ty.to_string();
+            (ty, name)
+        }
         #[cfg(feature = "io")]
-        Hint::Io => (Type::Io(Box::new(infer.fresh())), "(io _)"),
+        Hint::Io => (Type::Io(Box::new(infer.fresh())), "(io _)".to_string()),
     }
 }
 
@@ -893,6 +921,55 @@ impl Checker<'_> {
                 }
                 self.require(&k, e.pos, Want::Key("map keys"));
                 Ok((Type::Map(Box::new(k), Box::new(v)), true))
+            }
+            Kind::Record(fields) => {
+                let mut field_types = BTreeMap::new();
+                for (name, val) in fields {
+                    let vt = self.expr(val)?;
+                    field_types.insert(Arc::clone(name), vt);
+                }
+                Ok((Type::Record(field_types, None), true))
+            }
+            Kind::GetField(rec, field) => {
+                let rec_ty = self.expr(rec)?;
+                let val_ty = self.infer.fresh();
+                let tail = self.infer.fresh_var();
+                let mut req = BTreeMap::new();
+                req.insert(Arc::clone(field), val_ty.clone());
+                let want = Type::Record(req, Some(tail));
+                self.expect(&want, &rec_ty, rec.pos)?;
+                Ok((val_ty, true))
+            }
+            Kind::SetFields(rec, updates) => {
+                let rec_ty = self.expr(rec)?;
+                let mut req = BTreeMap::new();
+                let mut val_tys = Vec::with_capacity(updates.len());
+                for (field, val) in updates {
+                    let vt = self.expr(val)?;
+                    let expected_ty = self.infer.fresh();
+                    req.insert(Arc::clone(field), expected_ty.clone());
+                    val_tys.push((expected_ty, vt, val.pos));
+                }
+                let tail = self.infer.fresh_var();
+                let want = Type::Record(req, Some(tail));
+                self.expect(&want, &rec_ty, rec.pos)?;
+                for (expected_ty, vt, vpos) in val_tys {
+                    self.expect(&expected_ty, &vt, vpos)?;
+                }
+                Ok((rec_ty, true))
+            }
+            Kind::UpdateField(rec, field, func) => {
+                let rec_ty = self.expr(rec)?;
+                let field_ty = self.infer.fresh();
+                let tail = self.infer.fresh_var();
+                let mut req = BTreeMap::new();
+                req.insert(Arc::clone(field), field_ty.clone());
+                let want = Type::Record(req, Some(tail));
+                self.expect(&want, &rec_ty, rec.pos)?;
+                let func_ty = self.expr(func)?;
+                let expected_fn = Type::Fn(vec![field_ty.clone()], Box::new(field_ty));
+                self.expect(&expected_fn, &func_ty, func.pos)?;
+                Ok((rec_ty, true))
             }
             Kind::Tuple(items) => {
                 let mut tys = Vec::with_capacity(items.len());
@@ -1919,7 +1996,7 @@ impl Checker<'_> {
             });
         }
         for (p, t) in def.params.iter().zip(&params) {
-            if let Some(h) = p.hint {
+            if let Some(h) = &p.hint {
                 let (ht, name) = hint_type(&mut self.infer, h);
                 if self.infer.unify(t, &ht).is_err() {
                     return Err(TypeError {
@@ -1933,9 +2010,9 @@ impl Checker<'_> {
                 }
             }
         }
-        if let Some(h) = def.ret_hint {
+        if let Some(h) = &def.ret_hint {
             #[cfg(feature = "io")]
-            if h == Hint::Io && !matches!(self.infer.shallow(&ret), Type::Io(_)) {
+            if matches!(h, Hint::Io) && !matches!(self.infer.shallow(&ret), Type::Io(_)) {
                 ret = Type::Io(Box::new(ret));
             }
             let (ht, name) = hint_type(&mut self.infer, h);

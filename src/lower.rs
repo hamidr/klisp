@@ -1,6 +1,7 @@
 use crate::ast::{Expr, Hint, Kind, Lambda, Param, Pat, PatKind, Pos, E};
 use crate::diag::Diagnostic;
 use crate::syntax::{Syntax, SyntaxKind};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 type Res<T> = Result<T, Diagnostic>;
@@ -38,7 +39,7 @@ pub(crate) fn lower_form(node: &Syntax) -> Res<Arc<Lambda>> {
         return Err(Diagnostic::new(NO_FN, first.node.pos));
     };
     match head.as_ref() {
-        "fn" => lambda(node.pos, &items[1..]),
+        "fn" => Lower::default().lambda(node.pos, &items[1..]),
         "defn" | "defn-" | "def" => Err(Diagnostic::new(
             format!(
                 "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
@@ -98,6 +99,49 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
 
 const NO_FN: &str = "expected a function declaration such as (fn [params] body)";
 
+fn keyword_name(raw: &str, pos: Pos) -> Res<Arc<str>> {
+    let name = raw.strip_prefix(':').unwrap_or(raw);
+    if name.is_empty() {
+        return Err(Diagnostic::new("record field name cannot be empty", pos));
+    }
+    Ok(Arc::from(name))
+}
+
+fn record_hint_val(node: &Syntax) -> Res<Hint> {
+    match &node.kind {
+        SyntaxKind::Symbol(name) => hint_of(name, node.pos),
+        SyntaxKind::Map(entries) => record_hint(entries, node.pos),
+        _ => Err(Diagnostic::new(
+            "record field type hint must be int, float, text, bool or {:field type}",
+            node.pos,
+        )),
+    }
+}
+
+fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<Hint> {
+    if entries.is_empty() {
+        return Err(Diagnostic::new("record type hint cannot be empty", pos));
+    }
+    let mut fields = BTreeMap::new();
+    for (k, v) in entries {
+        let SyntaxKind::Key(raw) = &k.kind else {
+            return Err(Diagnostic::new(
+                "record type hint keys must be `:keyword` labels",
+                k.pos,
+            ));
+        };
+        let field = keyword_name(raw, k.pos)?;
+        if fields.contains_key(&field) {
+            return Err(Diagnostic::new(
+                format!("duplicate field `:{field}` in record type hint"),
+                k.pos,
+            ));
+        }
+        fields.insert(field, record_hint_val(v)?);
+    }
+    Ok(Hint::Record(fields))
+}
+
 fn hint_of(name: &str, pos: Pos) -> Res<Hint> {
     match name {
         "int" => Ok(Hint::Int),
@@ -153,8 +197,16 @@ fn items(nodes: &[Syntax]) -> Res<Vec<Item<'_>>> {
                         hint = Some((Hint::Io, pos));
                         continue;
                     }
+                    if idx < nodes.len() {
+                        if let SyntaxKind::Map(entries) = &nodes[idx].kind {
+                            let map_pos = nodes[idx].pos;
+                            idx += 1;
+                            hint = Some((record_hint(entries, map_pos)?, pos));
+                            continue;
+                        }
+                    }
                     return Err(Diagnostic::new(
-                        "metadata is not supported; use ^int, ^float, ^text or ^bool",
+                        "metadata is not supported; use ^int, ^float, ^text, ^bool or ^{:field type}",
                         pos,
                     ));
                 }
@@ -194,168 +246,563 @@ fn node_expr(kind: Kind, pos: Pos) -> E {
 }
 
 fn forbid_hint(item: &Item) -> Res<()> {
-    match item.hint {
+    match &item.hint {
         Some((_, pos)) => Err(Diagnostic::new(
             "type hints belong on parameters and on the result of fn",
-            pos,
+            *pos,
         )),
         None => Ok(()),
     }
 }
 
-fn expr(item: &Item) -> Res<E> {
-    forbid_hint(item)?;
-    let pos = item.node.pos;
-    if item.quoted {
-        return match &item.node.kind {
-            SyntaxKind::List(children) => {
-                let mut elems = Vec::new();
-                for child in items(children)? {
-                    elems.push(expr(&child)?);
+#[derive(Default)]
+struct Lower {
+    locals: Vec<Arc<str>>,
+}
+
+impl Lower {
+    fn is_bound(&self, name: &str) -> bool {
+        self.locals.iter().any(|n| n.as_ref() == name)
+    }
+
+    fn bind_pat(&mut self, pat: &Pat) {
+        match &pat.kind {
+            PatKind::Var(name) => self.locals.push(Arc::clone(name)),
+            PatKind::Cons(a, b) => {
+                self.bind_pat(a);
+                self.bind_pat(b);
+            }
+            PatKind::Some(inner) => self.bind_pat(inner),
+            PatKind::Tuple(pats) => {
+                for p in pats {
+                    self.bind_pat(p);
                 }
-                Ok(node_expr(Kind::List(elems), pos))
             }
-            _ => Err(Diagnostic::new("only a list can be quoted", pos)),
-        };
-    }
-    match &item.node.kind {
-        SyntaxKind::Int(n) => Ok(node_expr(Kind::Int(*n), pos)),
-        SyntaxKind::Float(x) => Ok(node_expr(Kind::Float(*x), pos)),
-        SyntaxKind::Nil => Ok(node_expr(Kind::Nil, pos)),
-        SyntaxKind::Map(entries) => {
-            let mut pairs = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                pairs.push((plain(k)?, plain(v)?));
-            }
-            Ok(node_expr(Kind::Map(pairs), pos))
-        }
-        SyntaxKind::Set(nodes) => {
-            let mut members = Vec::with_capacity(nodes.len());
-            for member in items(nodes)? {
-                members.push(expr(&member)?);
-            }
-            Ok(node_expr(Kind::Set(members), pos))
-        }
-        SyntaxKind::Bool(b) => Ok(node_expr(Kind::Bool(*b), pos)),
-        SyntaxKind::Char(c) => Ok(node_expr(Kind::Char(*c), pos)),
-        SyntaxKind::Str(s) => Ok(node_expr(Kind::Text(Arc::clone(s)), pos)),
-        SyntaxKind::Symbol(name) => Ok(node_expr(Kind::Var(Arc::clone(name)), pos)),
-        SyntaxKind::Key(_) => Err(Diagnostic::new(
-            "a keyword is only valid as the `:else` of cond",
-            pos,
-        )),
-        SyntaxKind::Vector(nodes) => {
-            let children = items(nodes)?;
-            if children.len() < 2 {
-                return Err(Diagnostic::new("a tuple needs at least 2 elements", pos));
-            }
-            let mut elems = Vec::with_capacity(children.len());
-            for child in children {
-                elems.push(expr(&child)?);
-            }
-            Ok(node_expr(Kind::Tuple(elems), pos))
-        }
-        SyntaxKind::List(children) => list_form(children, pos),
-        SyntaxKind::Quote(inner) => expr(&Item {
-            node: inner,
-            hint: None,
-            quoted: true,
-        }),
-        SyntaxKind::Unsupported => Err(Diagnostic::new("this literal is not supported", pos)),
-    }
-}
-
-fn plain(node: &Syntax) -> Res<E> {
-    expr(&Item {
-        node,
-        hint: None,
-        quoted: false,
-    })
-}
-
-fn list_form(children: &[Syntax], pos: Pos) -> Res<E> {
-    let items = items(children)?;
-    let Some(first) = items.first() else {
-        return Err(Diagnostic::new("an empty form is not a call", pos));
-    };
-    let rest = &items[1..];
-    if let (SyntaxKind::Symbol(head), false, None) = (&first.node.kind, first.quoted, first.hint) {
-        match head.as_ref() {
-            "fn" => return Ok(node_expr(Kind::Lambda(lambda(pos, rest)?), pos)),
-            "let" => return let_form(rest, pos),
-            "loop" => return loop_form(rest, pos),
-            "recur" => return recur_form(rest, pos),
-            "if" => return if_form(rest, pos),
-            "cond" => return cond_form(rest, pos),
-            "match" => return match_form(rest, pos),
-            "defn" | "defn-" | "def" => {
-                return Err(Diagnostic::new(
-                    format!(
-                        "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
-                    ),
-                    first.node.pos,
-                ));
-            }
-            "and" => return logic_form(rest, pos, true),
-            "or" => return logic_form(rest, pos, false),
             _ => {}
         }
     }
-    let mut calls = Vec::with_capacity(items.len());
-    for item in &items {
-        calls.push(expr(item)?);
-    }
-    Ok(node_expr(Kind::Call(calls), pos))
-}
 
-fn lambda(pos: Pos, rest: &[Item]) -> Res<Arc<Lambda>> {
-    let [params_item, body_item] = rest else {
-        return Err(Diagnostic::new(
-            "fn takes a parameter vector and exactly one body form",
-            pos,
-        ));
-    };
-    let SyntaxKind::Vector(param_nodes) = &params_item.node.kind else {
-        return Err(Diagnostic::new(
-            "fn needs a parameter vector like [a b]",
-            params_item.node.pos,
-        ));
-    };
-    if params_item.quoted {
-        return Err(Diagnostic::new(
-            "the parameter vector cannot be quoted",
-            params_item.node.pos,
-        ));
-    }
-    let mut params = Vec::new();
-    for p in items(param_nodes)? {
-        let ppos = p.node.pos;
-        let SyntaxKind::Symbol(name) = &p.node.kind else {
-            return Err(Diagnostic::new("a parameter must be a plain name", ppos));
-        };
-        if p.quoted {
-            return Err(Diagnostic::new("a parameter cannot be quoted", ppos));
+    fn expr(&mut self, item: &Item) -> Res<E> {
+        forbid_hint(item)?;
+        let pos = item.node.pos;
+        if item.quoted {
+            return match &item.node.kind {
+                SyntaxKind::List(children) => {
+                    let mut elems = Vec::new();
+                    for child in items(children)? {
+                        elems.push(self.expr(&child)?);
+                    }
+                    Ok(node_expr(Kind::List(elems), pos))
+                }
+                _ => Err(Diagnostic::new("only a list can be quoted", pos)),
+            };
         }
-        #[cfg(feature = "io")]
-        if let Some((Hint::Io, hpos)) = p.hint {
+        match &item.node.kind {
+            SyntaxKind::Int(n) => Ok(node_expr(Kind::Int(*n), pos)),
+            SyntaxKind::Float(x) => Ok(node_expr(Kind::Float(*x), pos)),
+            SyntaxKind::Nil => Ok(node_expr(Kind::Nil, pos)),
+            SyntaxKind::Map(entries) => self.map_or_record(entries, pos),
+            SyntaxKind::Set(nodes) => {
+                let mut members = Vec::with_capacity(nodes.len());
+                for member in items(nodes)? {
+                    members.push(self.expr(&member)?);
+                }
+                Ok(node_expr(Kind::Set(members), pos))
+            }
+            SyntaxKind::Bool(b) => Ok(node_expr(Kind::Bool(*b), pos)),
+            SyntaxKind::Char(c) => Ok(node_expr(Kind::Char(*c), pos)),
+            SyntaxKind::Str(s) => Ok(node_expr(Kind::Text(Arc::clone(s)), pos)),
+            SyntaxKind::Symbol(name) => Ok(node_expr(Kind::Var(Arc::clone(name)), pos)),
+            SyntaxKind::Key(raw) => {
+                let field = keyword_name(raw, pos)?;
+                let param_name: Arc<str> = Arc::from("$rec");
+                let body = node_expr(
+                    Kind::GetField(node_expr(Kind::Var(Arc::clone(&param_name)), pos), field),
+                    pos,
+                );
+                Ok(node_expr(
+                    Kind::Lambda(Arc::new(Lambda {
+                        params: vec![Param {
+                            name: param_name,
+                            hint: None,
+                            pos,
+                        }],
+                        body,
+                        ret_hint: None,
+                        pos,
+                    })),
+                    pos,
+                ))
+            }
+            SyntaxKind::Vector(nodes) => {
+                let children = items(nodes)?;
+                if children.len() < 2 {
+                    return Err(Diagnostic::new("a tuple needs at least 2 elements", pos));
+                }
+                let mut elems = Vec::with_capacity(children.len());
+                for child in children {
+                    elems.push(self.expr(&child)?);
+                }
+                Ok(node_expr(Kind::Tuple(elems), pos))
+            }
+            SyntaxKind::List(children) => self.list_form(children, pos),
+            SyntaxKind::Quote(inner) => self.expr(&Item {
+                node: inner,
+                hint: None,
+                quoted: true,
+            }),
+            SyntaxKind::Unsupported => Err(Diagnostic::new("this literal is not supported", pos)),
+        }
+    }
+
+    fn plain(&mut self, node: &Syntax) -> Res<E> {
+        self.expr(&Item {
+            node,
+            hint: None,
+            quoted: false,
+        })
+    }
+
+    fn map_or_record(&mut self, entries: &[(Syntax, Syntax)], pos: Pos) -> Res<E> {
+        if entries.is_empty() {
+            return Ok(node_expr(Kind::Map(Vec::new()), pos));
+        }
+        let any_key = entries
+            .iter()
+            .any(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)));
+        let all_keys = entries
+            .iter()
+            .all(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)));
+        if any_key && !all_keys {
             return Err(Diagnostic::new(
-                "parameters cannot be hinted ^(io _); parameters are int, float, text or bool",
-                hpos,
+                "cannot mix `:keyword` and non-keyword keys in a map/record literal",
+                pos,
             ));
         }
-        params.push(Param {
-            name: Arc::clone(name),
-            hint: p.hint.map(|(h, _)| h),
-            pos: ppos,
-        });
+        if all_keys {
+            let mut seen = BTreeSet::new();
+            let mut fields = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let SyntaxKind::Key(raw) = &k.kind else {
+                    unreachable!();
+                };
+                let field = keyword_name(raw, k.pos)?;
+                if !seen.insert(Arc::clone(&field)) {
+                    return Err(Diagnostic::new(
+                        format!("duplicate record field `:{field}`"),
+                        k.pos,
+                    ));
+                }
+                fields.push((field, self.plain(v)?));
+            }
+            return Ok(node_expr(Kind::Record(fields), pos));
+        }
+        let mut pairs = Vec::with_capacity(entries.len());
+        for (k, v) in entries {
+            pairs.push((self.plain(k)?, self.plain(v)?));
+        }
+        Ok(node_expr(Kind::Map(pairs), pos))
     }
-    forbid_hint(body_item)?;
-    Ok(Arc::new(Lambda {
-        params,
-        body: expr(body_item)?,
-        ret_hint: params_item.hint.map(|(h, _)| h),
-        pos,
-    }))
+
+    fn record_assoc_form(&mut self, rest: &[Item], pos: Pos) -> Res<Option<E>> {
+        if rest.len() < 2 {
+            return Ok(None);
+        }
+        let kv = &rest[1..];
+        let any_kw = kv.iter().step_by(2).any(|item| {
+            matches!(&item.node.kind, SyntaxKind::Key(_)) && !item.quoted && item.hint.is_none()
+        });
+        if !any_kw {
+            return Ok(None);
+        }
+        if !kv.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                "assoc expects a record followed by one or more :field value pairs",
+                pos,
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut updates = Vec::with_capacity(kv.len() / 2);
+        for [k, v] in kv.as_chunks::<2>().0 {
+            forbid_hint(k)?;
+            let SyntaxKind::Key(raw) = &k.node.kind else {
+                return Err(Diagnostic::new(
+                    "cannot mix `:keyword` and non-keyword keys in assoc",
+                    k.node.pos,
+                ));
+            };
+            if k.quoted {
+                return Err(Diagnostic::new(
+                    "cannot mix `:keyword` and non-keyword keys in assoc",
+                    k.node.pos,
+                ));
+            }
+            let field = keyword_name(raw, k.node.pos)?;
+            if !seen.insert(Arc::clone(&field)) {
+                return Err(Diagnostic::new(
+                    format!("duplicate field `:{field}` in assoc"),
+                    k.node.pos,
+                ));
+            }
+            updates.push((field, self.expr(v)?));
+        }
+        Ok(Some(node_expr(
+            Kind::SetFields(self.expr(&rest[0])?, updates),
+            pos,
+        )))
+    }
+
+    fn record_update_form(&mut self, rest: &[Item], pos: Pos) -> Res<Option<E>> {
+        if rest.len() < 2 {
+            return Ok(None);
+        }
+        let key_item = &rest[1];
+        let SyntaxKind::Key(raw) = &key_item.node.kind else {
+            return Ok(None);
+        };
+        if key_item.quoted || key_item.hint.is_some() {
+            return Ok(None);
+        }
+        if rest.len() != 3 {
+            return Err(Diagnostic::new(
+                format!(
+                    "update expects 3 arguments (record, :field, fn), found {}",
+                    rest.len()
+                ),
+                pos,
+            ));
+        }
+        let field = keyword_name(raw, key_item.node.pos)?;
+        Ok(Some(node_expr(
+            Kind::UpdateField(self.expr(&rest[0])?, field, self.expr(&rest[2])?),
+            pos,
+        )))
+    }
+
+    fn list_form(&mut self, children: &[Syntax], pos: Pos) -> Res<E> {
+        let items = items(children)?;
+        let Some(first) = items.first() else {
+            return Err(Diagnostic::new("an empty form is not a call", pos));
+        };
+        let rest = &items[1..];
+        if let (SyntaxKind::Key(raw), false, None) = (&first.node.kind, first.quoted, &first.hint) {
+            let field = keyword_name(raw, first.node.pos)?;
+            let [target] = rest else {
+                return Err(Diagnostic::new(
+                    format!(
+                        "field access `:{field}` expects 1 argument, found {}",
+                        rest.len()
+                    ),
+                    pos,
+                ));
+            };
+            return Ok(node_expr(Kind::GetField(self.expr(target)?, field), pos));
+        }
+        if let (SyntaxKind::Symbol(head), false, None) =
+            (&first.node.kind, first.quoted, &first.hint)
+        {
+            match head.as_ref() {
+                "fn" => return Ok(node_expr(Kind::Lambda(self.lambda(pos, rest)?), pos)),
+                "let" => return self.let_form(rest, pos),
+                "loop" => return self.loop_form(rest, pos),
+                "recur" => return self.recur_form(rest, pos),
+                "if" => return self.if_form(rest, pos),
+                "cond" => return self.cond_form(rest, pos),
+                "match" => return self.match_form(rest, pos),
+                "assoc" if !self.is_bound("assoc") => {
+                    if let Some(res) = self.record_assoc_form(rest, pos)? {
+                        return Ok(res);
+                    }
+                }
+                "update" if !self.is_bound("update") => {
+                    if let Some(res) = self.record_update_form(rest, pos)? {
+                        return Ok(res);
+                    }
+                }
+                "defn" | "defn-" | "def" => {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
+                        ),
+                        first.node.pos,
+                    ));
+                }
+                "and" => return self.logic_form(rest, pos, true),
+                "or" => return self.logic_form(rest, pos, false),
+                _ => {}
+            }
+        }
+        let mut calls = Vec::with_capacity(items.len());
+        for item in &items {
+            calls.push(self.expr(item)?);
+        }
+        Ok(node_expr(Kind::Call(calls), pos))
+    }
+
+    fn lambda(&mut self, pos: Pos, rest: &[Item]) -> Res<Arc<Lambda>> {
+        let [params_item, body_item] = rest else {
+            return Err(Diagnostic::new(
+                "fn takes a parameter vector and exactly one body form",
+                pos,
+            ));
+        };
+        let SyntaxKind::Vector(param_nodes) = &params_item.node.kind else {
+            return Err(Diagnostic::new(
+                "fn needs a parameter vector like [a b]",
+                params_item.node.pos,
+            ));
+        };
+        if params_item.quoted {
+            return Err(Diagnostic::new(
+                "the parameter vector cannot be quoted",
+                params_item.node.pos,
+            ));
+        }
+        let mut params = Vec::new();
+        for p in items(param_nodes)? {
+            let ppos = p.node.pos;
+            let SyntaxKind::Symbol(name) = &p.node.kind else {
+                return Err(Diagnostic::new("a parameter must be a plain name", ppos));
+            };
+            if p.quoted {
+                return Err(Diagnostic::new("a parameter cannot be quoted", ppos));
+            }
+            #[cfg(feature = "io")]
+            if let Some((Hint::Io, hpos)) = &p.hint {
+                return Err(Diagnostic::new(
+                    "parameters cannot be hinted ^(io _); parameters are int, float, text, bool or {:field type}",
+                    *hpos,
+                ));
+            }
+            params.push(Param {
+                name: Arc::clone(name),
+                hint: p.hint.map(|(h, _)| h),
+                pos: ppos,
+            });
+        }
+        forbid_hint(body_item)?;
+        let mark = self.locals.len();
+        for p in &params {
+            self.locals.push(Arc::clone(&p.name));
+        }
+        let body = self.expr(body_item);
+        self.locals.truncate(mark);
+        Ok(Arc::new(Lambda {
+            params,
+            body: body?,
+            ret_hint: params_item.hint.as_ref().map(|(h, _)| h.clone()),
+            pos,
+        }))
+    }
+
+    fn let_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let [bindings, body] = rest else {
+            return Err(Diagnostic::new(
+                "let takes a binding vector and exactly one body form",
+                pos,
+            ));
+        };
+        let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
+            return Err(Diagnostic::new(
+                "let needs a binding vector like [a 1]",
+                bindings.node.pos,
+            ));
+        };
+        let pairs = items(nodes)?;
+        if !pairs.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                "let bindings come in name and value pairs",
+                bindings.node.pos,
+            ));
+        }
+        let mark = self.locals.len();
+        let mut binds = Vec::new();
+        for pair in pairs.chunks(2) {
+            let name = match pattern(&pair[0]) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.locals.truncate(mark);
+                    return Err(e);
+                }
+            };
+            if !name.is_irrefutable() {
+                self.locals.truncate(mark);
+                return Err(Diagnostic::new("let binds a plain name", name.pos));
+            }
+            let val = match self.expr(&pair[1]) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.locals.truncate(mark);
+                    return Err(e);
+                }
+            };
+            self.bind_pat(&name);
+            binds.push((name, val));
+        }
+        let body_expr = self.expr(body);
+        self.locals.truncate(mark);
+        Ok(node_expr(Kind::Let(binds, body_expr?), pos))
+    }
+
+    fn loop_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let [bindings, body] = rest else {
+            return Err(Diagnostic::new(
+                "loop takes a binding vector and exactly one body form",
+                pos,
+            ));
+        };
+        forbid_hint(bindings)?;
+        if bindings.quoted {
+            return Err(Diagnostic::new(
+                "the loop binding vector cannot be quoted",
+                bindings.node.pos,
+            ));
+        }
+        let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
+            return Err(Diagnostic::new(
+                "loop needs a binding vector like [i 0]",
+                bindings.node.pos,
+            ));
+        };
+        let pairs = items(nodes)?;
+        if !pairs.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                "loop bindings come in pattern and value pairs",
+                bindings.node.pos,
+            ));
+        }
+        let mark = self.locals.len();
+        let mut binds = Vec::with_capacity(pairs.len() / 2);
+        for pair in pairs.chunks(2) {
+            let pat = match pattern(&pair[0]) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.locals.truncate(mark);
+                    return Err(e);
+                }
+            };
+            if !pat.is_irrefutable() {
+                self.locals.truncate(mark);
+                return Err(Diagnostic::new(
+                    "loop binding must be an irrefutable pattern (_, a name, or a tuple)",
+                    pat.pos,
+                ));
+            }
+            let val = match self.expr(&pair[1]) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.locals.truncate(mark);
+                    return Err(e);
+                }
+            };
+            self.bind_pat(&pat);
+            binds.push((pat, val));
+        }
+        let body_expr = self.expr(body);
+        self.locals.truncate(mark);
+        Ok(node_expr(Kind::Loop(binds, body_expr?), pos))
+    }
+
+    fn recur_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let mut args = Vec::with_capacity(rest.len());
+        for item in rest {
+            args.push(self.expr(item)?);
+        }
+        Ok(node_expr(Kind::Recur(args), pos))
+    }
+
+    fn if_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let [c, t, f] = rest else {
+            return Err(Diagnostic::new(
+                "if takes a test, a then branch and an else branch",
+                pos,
+            ));
+        };
+        Ok(node_expr(
+            Kind::If(self.expr(c)?, self.expr(t)?, self.expr(f)?),
+            pos,
+        ))
+    }
+
+    fn cond_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                "cond takes test and result pairs ending in `:else`",
+                pos,
+            ));
+        }
+        let mut pairs: Vec<&[Item]> = rest.chunks(2).collect();
+        let Some(last) = pairs.pop() else {
+            return Err(Diagnostic::new("cond needs a final `:else` clause", pos));
+        };
+        if !is_else(&last[0]) {
+            return Err(Diagnostic::new(
+                "cond needs a final `:else` clause",
+                last[0].node.pos,
+            ));
+        }
+        let default = self.expr(&last[1])?;
+        if pairs.is_empty() {
+            return Ok(default);
+        }
+        let mut clauses = Vec::with_capacity(pairs.len());
+        for pair in &pairs {
+            clauses.push((self.expr(&pair[0])?, self.expr(&pair[1])?));
+        }
+        let first_test = clauses[0].0.pos;
+        Ok(node_expr(Kind::Cond(clauses, default), first_test))
+    }
+
+    fn match_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let Some((scrutinee, arms)) = rest.split_first() else {
+            return Err(Diagnostic::new("match needs a value to match on", pos));
+        };
+        if arms.is_empty() || !arms.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                "match takes a value, then pattern and result pairs",
+                pos,
+            ));
+        }
+        let scrut_expr = self.expr(scrutinee)?;
+        let mut cases = Vec::new();
+        for pair in arms.chunks(2) {
+            let pat = pattern(&pair[0])?;
+            let mark = self.locals.len();
+            self.bind_pat(&pat);
+            let body = self.expr(&pair[1]);
+            self.locals.truncate(mark);
+            cases.push((pat, body?));
+        }
+        Ok(node_expr(Kind::Match(scrut_expr, cases), pos))
+    }
+
+    fn logic_form(&mut self, rest: &[Item], pos: Pos, is_and: bool) -> Res<E> {
+        let Some((last, init)) = rest.split_last() else {
+            return Err(Diagnostic::new("and and or need at least one operand", pos));
+        };
+        let truth = |b: bool, at: Pos| node_expr(Kind::Bool(b), at);
+        let lpos = last.node.pos;
+        let default = node_expr(
+            Kind::If(self.expr(last)?, truth(true, lpos), truth(false, lpos)),
+            lpos,
+        );
+        if init.is_empty() {
+            return Ok(default);
+        }
+        let mut clauses = Vec::with_capacity(init.len());
+        for item in init {
+            let test = self.expr(item)?;
+            let tpos = test.pos;
+            clauses.push(if is_and {
+                let failed = node_expr(Kind::If(test, truth(false, tpos), truth(true, tpos)), tpos);
+                (failed, truth(false, tpos))
+            } else {
+                (test, truth(true, tpos))
+            });
+        }
+        let first_test = clauses[0].0.pos;
+        Ok(node_expr(Kind::Cond(clauses, default), first_test))
+    }
 }
 
 fn pattern(item: &Item) -> Res<Pat> {
@@ -412,171 +859,7 @@ fn list_pattern(children: &[Syntax], pos: Pos) -> Res<PatKind> {
     }
 }
 
-fn let_form(rest: &[Item], pos: Pos) -> Res<E> {
-    let [bindings, body] = rest else {
-        return Err(Diagnostic::new(
-            "let takes a binding vector and exactly one body form",
-            pos,
-        ));
-    };
-    let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
-        return Err(Diagnostic::new(
-            "let needs a binding vector like [a 1]",
-            bindings.node.pos,
-        ));
-    };
-    let pairs = items(nodes)?;
-    if !pairs.len().is_multiple_of(2) {
-        return Err(Diagnostic::new(
-            "let bindings come in name and value pairs",
-            bindings.node.pos,
-        ));
-    }
-    let mut binds = Vec::new();
-    for pair in pairs.chunks(2) {
-        let name = pattern(&pair[0])?;
-        if !name.is_irrefutable() {
-            return Err(Diagnostic::new("let binds a plain name", name.pos));
-        }
-        binds.push((name, expr(&pair[1])?));
-    }
-    Ok(node_expr(Kind::Let(binds, expr(body)?), pos))
-}
-
-fn loop_form(rest: &[Item], pos: Pos) -> Res<E> {
-    let [bindings, body] = rest else {
-        return Err(Diagnostic::new(
-            "loop takes a binding vector and exactly one body form",
-            pos,
-        ));
-    };
-    forbid_hint(bindings)?;
-    if bindings.quoted {
-        return Err(Diagnostic::new(
-            "the loop binding vector cannot be quoted",
-            bindings.node.pos,
-        ));
-    }
-    let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
-        return Err(Diagnostic::new(
-            "loop needs a binding vector like [i 0]",
-            bindings.node.pos,
-        ));
-    };
-    let pairs = items(nodes)?;
-    if !pairs.len().is_multiple_of(2) {
-        return Err(Diagnostic::new(
-            "loop bindings come in pattern and value pairs",
-            bindings.node.pos,
-        ));
-    }
-    let mut binds = Vec::with_capacity(pairs.len() / 2);
-    for pair in pairs.chunks(2) {
-        let pat = pattern(&pair[0])?;
-        if !pat.is_irrefutable() {
-            return Err(Diagnostic::new(
-                "loop binding must be an irrefutable pattern (_, a name, or a tuple)",
-                pat.pos,
-            ));
-        }
-        binds.push((pat, expr(&pair[1])?));
-    }
-    Ok(node_expr(Kind::Loop(binds, expr(body)?), pos))
-}
-
-fn recur_form(rest: &[Item], pos: Pos) -> Res<E> {
-    let mut args = Vec::with_capacity(rest.len());
-    for item in rest {
-        args.push(expr(item)?);
-    }
-    Ok(node_expr(Kind::Recur(args), pos))
-}
-
-fn if_form(rest: &[Item], pos: Pos) -> Res<E> {
-    let [c, t, f] = rest else {
-        return Err(Diagnostic::new(
-            "if takes a test, a then branch and an else branch",
-            pos,
-        ));
-    };
-    Ok(node_expr(Kind::If(expr(c)?, expr(t)?, expr(f)?), pos))
-}
-
 fn is_else(item: &Item) -> bool {
     matches!(&item.node.kind, SyntaxKind::Key(k) if matches!(k.as_ref(), "else" | ":else"))
         && !item.quoted
-}
-
-fn cond_form(rest: &[Item], pos: Pos) -> Res<E> {
-    if rest.is_empty() || !rest.len().is_multiple_of(2) {
-        return Err(Diagnostic::new(
-            "cond takes test and result pairs ending in `:else`",
-            pos,
-        ));
-    }
-    let mut pairs: Vec<&[Item]> = rest.chunks(2).collect();
-    let Some(last) = pairs.pop() else {
-        return Err(Diagnostic::new("cond needs a final `:else` clause", pos));
-    };
-    if !is_else(&last[0]) {
-        return Err(Diagnostic::new(
-            "cond needs a final `:else` clause",
-            last[0].node.pos,
-        ));
-    }
-    let default = expr(&last[1])?;
-    if pairs.is_empty() {
-        return Ok(default);
-    }
-    let mut clauses = Vec::with_capacity(pairs.len());
-    for pair in &pairs {
-        clauses.push((expr(&pair[0])?, expr(&pair[1])?));
-    }
-    let first_test = clauses[0].0.pos;
-    Ok(node_expr(Kind::Cond(clauses, default), first_test))
-}
-
-fn match_form(rest: &[Item], pos: Pos) -> Res<E> {
-    let Some((scrutinee, arms)) = rest.split_first() else {
-        return Err(Diagnostic::new("match needs a value to match on", pos));
-    };
-    if arms.is_empty() || !arms.len().is_multiple_of(2) {
-        return Err(Diagnostic::new(
-            "match takes a value, then pattern and result pairs",
-            pos,
-        ));
-    }
-    let mut cases = Vec::new();
-    for pair in arms.chunks(2) {
-        cases.push((pattern(&pair[0])?, expr(&pair[1])?));
-    }
-    Ok(node_expr(Kind::Match(expr(scrutinee)?, cases), pos))
-}
-
-fn logic_form(rest: &[Item], pos: Pos, is_and: bool) -> Res<E> {
-    let Some((last, init)) = rest.split_last() else {
-        return Err(Diagnostic::new("and and or need at least one operand", pos));
-    };
-    let truth = |b: bool, at: Pos| node_expr(Kind::Bool(b), at);
-    let lpos = last.node.pos;
-    let default = node_expr(
-        Kind::If(expr(last)?, truth(true, lpos), truth(false, lpos)),
-        lpos,
-    );
-    if init.is_empty() {
-        return Ok(default);
-    }
-    let mut clauses = Vec::with_capacity(init.len());
-    for item in init {
-        let test = expr(item)?;
-        let tpos = test.pos;
-        clauses.push(if is_and {
-            let failed = node_expr(Kind::If(test, truth(false, tpos), truth(true, tpos)), tpos);
-            (failed, truth(false, tpos))
-        } else {
-            (test, truth(true, tpos))
-        });
-    }
-    let first_test = clauses[0].0.pos;
-    Ok(node_expr(Kind::Cond(clauses, default), first_test))
 }
