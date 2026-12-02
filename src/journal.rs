@@ -283,7 +283,7 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
         }
         NodeKind::Map(pairs, _) => {
             if pairs.is_empty() {
-                return Ok(Value::Map(Arc::new(BTreeMap::new())));
+                return Ok(Value::Map(imbl::OrdMap::new()));
             }
             let first_is_record_key = decode_record_key(&pairs[0].0).is_some();
             if first_is_record_key {
@@ -302,7 +302,7 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
                 }
                 return Ok(Value::Record(Arc::new(rec)));
             }
-            let mut map = BTreeMap::new();
+            let mut map = imbl::OrdMap::new();
             for (k, v) in pairs {
                 if decode_record_key(k).is_some() {
                     return Err(JournalError::InvalidFormat(
@@ -314,7 +314,7 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
                     .ok_or_else(|| JournalError::InvalidFormat("invalid map key".to_string()))?;
                 map.insert(key, decode_value(v)?);
             }
-            Ok(Value::Map(Arc::new(map)))
+            Ok(Value::Map(map))
         }
         _ => Err(JournalError::InvalidFormat(
             "unsupported value in journal".to_string(),
@@ -333,7 +333,7 @@ mod record_journal_tests {
         fields.insert(Arc::from("age"), Value::Int(30));
         fields.insert(Arc::from("name"), Value::text("ada"));
         let rec = Value::record(fields);
-        let empty_map = Value::Map(Arc::new(BTreeMap::new()));
+        let empty_map = Value::Map(imbl::OrdMap::new());
 
         let mut journal = Journal::new();
         journal.push("save", vec![rec.clone(), empty_map.clone()], rec.clone());

@@ -1,6 +1,7 @@
 use crate::builtins::Builtin;
+use imbl::{OrdMap, OrdSet};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 #[cfg(feature = "pipe")]
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -255,9 +256,8 @@ fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
             }
         }
         Value::Map(map) => {
-            if let Some(map) = Arc::get_mut(map) {
-                out.extend(std::mem::take(map).into_values());
-            }
+            let owned = std::mem::take(map);
+            out.extend(owned.into_iter().map(|(_, v)| v));
         }
         Value::Record(rec) => {
             if let Some(rec) = Arc::get_mut(rec) {
@@ -1146,10 +1146,10 @@ pub enum Value {
     Char(char),
     List(ListVal),
     Tuple(Arc<Vec<Value>>),
-    Map(Arc<BTreeMap<Key, Value>>),
+    Map(OrdMap<Key, Value>),
     /// Structural typed record with deterministic sorted field names.
     Record(Arc<BTreeMap<Arc<str>, Value>>),
-    Set(Arc<BTreeSet<Key>>),
+    Set(OrdSet<Key>),
     Option(Option<Arc<Value>>),
     Func(Func),
     #[cfg(feature = "io")]
@@ -1177,13 +1177,13 @@ impl Value {
     }
 
     /// Builds a map value from typed scalar keys and values.
-    pub fn map(entries: BTreeMap<Key, Value>) -> Value {
-        Value::Map(Arc::new(entries))
+    pub fn map(entries: impl IntoIterator<Item = (Key, Value)>) -> Value {
+        Value::Map(entries.into_iter().collect())
     }
 
     /// Builds a set value from typed scalar keys.
-    pub fn set(items: BTreeSet<Key>) -> Value {
-        Value::Set(Arc::new(items))
+    pub fn set(items: impl IntoIterator<Item = Key>) -> Value {
+        Value::Set(items.into_iter().collect())
     }
 
     /// Builds an inert stream pipeline value from a [`PipeVal`].

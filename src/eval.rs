@@ -6,7 +6,8 @@ use crate::typer::PartialArities;
 use crate::value::{Callable, Func, Key, Value};
 #[cfg(feature = "io")]
 use crate::value::{Io, IoVal};
-use std::collections::{BTreeMap, BTreeSet};
+use imbl::{OrdMap, OrdSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -118,7 +119,7 @@ pub(crate) enum CallFrame {
         pos: Pos,
     },
     UpdateMap {
-        map: Arc<BTreeMap<Key, Value>>,
+        map: OrdMap<Key, Value>,
         key: Key,
         pending: Option<(Value, Value)>,
         pos: Pos,
@@ -1189,28 +1190,29 @@ impl<'p, 'l> Machine<'p, 'l> {
                             self.alloc_values(count)?;
                             let split = stack.len() - count;
                             let vals = stack.split_off(split);
-                            let mut set = BTreeSet::new();
+                            let mut set = OrdSet::new();
                             for item in vals {
                                 let Some(key) = item.key() else {
                                     return body_error("set member is not a scalar", pos);
                                 };
                                 set.insert(key);
                             }
-                            stack.push(Value::Set(Arc::new(set)));
+                            stack.push(Value::Set(set));
                         }
                         Op::MakeMap(n) => {
                             let count = usize::from(*n);
                             self.alloc_values(count * 2)?;
                             let split = stack.len() - count * 2;
                             let items = stack.split_off(split);
-                            let mut map = BTreeMap::new();
-                            for pair in items.chunks(2) {
-                                let Some(key) = pair[0].key() else {
+                            let mut map = OrdMap::new();
+                            let mut it = items.into_iter();
+                            while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                                let Some(key) = k.key() else {
                                     return body_error("map key is not a scalar", pos);
                                 };
-                                map.insert(key, pair[1].clone());
+                                map.insert(key, v);
                             }
-                            stack.push(Value::Map(Arc::new(map)));
+                            stack.push(Value::Map(map));
                         }
                         Op::MakeRecord(keys) => {
                             let count = keys.len();

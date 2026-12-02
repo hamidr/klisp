@@ -49,6 +49,7 @@ pub use budget::{
     DEFAULT_MAX_PIPE_OPERATORS,
 };
 pub use diag::Diagnostic;
+pub use imbl::{OrdMap, OrdSet};
 #[cfg(feature = "pipe")]
 pub use io::IndexedPipe;
 #[cfg(feature = "io")]

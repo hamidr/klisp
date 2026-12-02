@@ -1278,11 +1278,11 @@ fn encode_journal_value(v: &Value) -> Value {
         Value::List(l) => Value::list(l.as_slice().iter().map(encode_journal_value).collect()),
         Value::Tuple(items) => Value::tuple(items.iter().map(encode_journal_value).collect()),
         Value::Map(m) => {
-            let mut out = std::collections::BTreeMap::new();
+            let mut out = imbl::OrdMap::new();
             for (k, val) in m.iter() {
                 out.insert(k.clone(), encode_journal_value(val));
             }
-            Value::Map(Arc::new(out))
+            Value::Map(out)
         }
         Value::Record(r) => {
             let mut out = std::collections::BTreeMap::new();

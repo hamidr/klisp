@@ -24,7 +24,7 @@ use crate::value::{
 };
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -805,7 +805,7 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             pos,
         } => {
             out.push_str("[\"update_map\" ");
-            write_rt_value(out, &Value::Map(Arc::clone(map)));
+            write_rt_value(out, &Value::Map(map.clone()));
             out.push(' ');
             write_key(out, key);
             out.push(' ');
@@ -1925,14 +1925,14 @@ fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
                 ..
             }],
         ) => {
-            let mut out = BTreeSet::new();
+            let mut out = imbl::OrdSet::new();
             for elem in elems {
                 let key = decode_const_value(elem)?.key().ok_or_else(|| {
                     ArtifactError::InvalidFormat("const set member is not a scalar".to_string())
                 })?;
                 out.insert(key);
             }
-            Ok(Value::Set(Arc::new(out)))
+            Ok(Value::Set(out))
         }
         (
             "map",
@@ -1946,7 +1946,7 @@ fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
                     "const map entries must be even".to_string(),
                 ));
             }
-            let mut out = BTreeMap::new();
+            let mut out = imbl::OrdMap::new();
             for [k_node, v_node] in elems.as_chunks::<2>().0 {
                 let key = decode_const_value(k_node)?.key().ok_or_else(|| {
                     ArtifactError::InvalidFormat("const map key is not a scalar".to_string())
@@ -1954,7 +1954,7 @@ fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
                 let val = decode_const_value(v_node)?;
                 out.insert(key, val);
             }
-            Ok(Value::Map(Arc::new(out)))
+            Ok(Value::Map(out))
         }
         (
             "record",
@@ -3576,7 +3576,7 @@ impl SnapshotDecoder {
             }
             NodeKind::Map(pairs, _) => {
                 if pairs.is_empty() {
-                    return Ok(Value::Map(Arc::new(BTreeMap::new())));
+                    return Ok(Value::Map(imbl::OrdMap::new()));
                 }
                 let first_is_record_key = decode_record_key(&pairs[0].0).is_some();
                 if first_is_record_key {
@@ -3598,7 +3598,7 @@ impl SnapshotDecoder {
                     }
                     return Ok(Value::Record(Arc::new(rec)));
                 }
-                let mut map = BTreeMap::new();
+                let mut map = imbl::OrdMap::new();
                 for (k, v) in pairs {
                     if decode_record_key(k).is_some() {
                         return Err(ArtifactError::InvalidFormat(
@@ -3610,17 +3610,17 @@ impl SnapshotDecoder {
                     })?;
                     map.insert(key, self.decode_rt_value(v)?);
                 }
-                Ok(Value::Map(Arc::new(map)))
+                Ok(Value::Map(map))
             }
             NodeKind::Set(items, _) => {
-                let mut set = BTreeSet::new();
+                let mut set = imbl::OrdSet::new();
                 for item in items {
                     let key = self.decode_rt_value(item)?.key().ok_or_else(|| {
                         ArtifactError::InvalidFormat("invalid set key".to_string())
                     })?;
                     set.insert(key);
                 }
-                Ok(Value::Set(Arc::new(set)))
+                Ok(Value::Set(set))
             }
             _ => Err(ArtifactError::InvalidFormat(
                 "unsupported value in artifact".to_string(),
@@ -3760,7 +3760,7 @@ mod record_artifact_tests {
         fields.insert(Arc::from("age"), Value::Int(30));
         fields.insert(Arc::from("name"), Value::text("ada"));
         let rec = Arc::new(fields);
-        let empty_map = Value::Map(Arc::new(BTreeMap::new()));
+        let empty_map = Value::Map(imbl::OrdMap::new());
 
         let cache = IoCache {
             snapshot: Some(CachedSnapshot {

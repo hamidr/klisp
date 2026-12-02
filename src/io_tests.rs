@@ -822,7 +822,7 @@ fn command_containers_accept_list_and_map_and_refuse_mismatches() {
     let mut bad_map = BTreeMap::new();
     bad_map.insert(Key::Text(Arc::from("total")), Value::text("wrong"));
     let mut bad_map_journal = journal.clone();
-    bad_map_journal.push("batch", vec![ids.clone()], Value::Map(Arc::new(bad_map)));
+    bad_map_journal.push("batch", vec![ids.clone()], Value::map(bad_map));
     assert!(matches!(
         f.step(
             &[Value::text("k")],
@@ -835,7 +835,7 @@ fn command_containers_accept_list_and_map_and_refuse_mismatches() {
 
     let mut good_map = BTreeMap::new();
     good_map.insert(Key::Text(Arc::from("total")), Value::Int(42));
-    journal.push("batch", vec![ids], Value::Map(Arc::new(good_map)));
+    journal.push("batch", vec![ids], Value::map(good_map));
     let s2 = f.step(
         &[Value::text("k")],
         &journal,
@@ -1947,7 +1947,7 @@ fn arb_journal_value() -> impl Strategy<Value = Value> {
                 inner,
                 0..4,
             )
-            .prop_map(|m| Value::Map(Arc::new(m))),
+            .prop_map(Value::map),
         ]
     })
 }
@@ -4514,7 +4514,7 @@ fn record_command_type_io_round_trips_journal_cache_and_rejects_mismatches() {
     map_instead_of_record_journal.push(
         "submit_order",
         vec![expected_req.clone()],
-        Value::Map(Arc::new(BTreeMap::new())),
+        Value::Map(imbl::OrdMap::new()),
     );
     assert_eq!(
         f.step(&args, &map_instead_of_record_journal, &limits)

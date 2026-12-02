@@ -468,21 +468,21 @@ impl Compiler<'_> {
                 Some(Value::tuple(out))
             }
             Kind::Set(items) => {
-                let mut out = BTreeSet::new();
+                let mut out = imbl::OrdSet::new();
                 for item in items {
                     let key = self.try_eval_const(item)?.key()?;
                     out.insert(key);
                 }
-                Some(Value::Set(Arc::new(out)))
+                Some(Value::Set(out))
             }
             Kind::Map(pairs) => {
-                let mut out = BTreeMap::new();
+                let mut out = imbl::OrdMap::new();
                 for (k, v) in pairs {
                     let key = self.try_eval_const(k)?.key()?;
                     let val = self.try_eval_const(v)?;
                     out.insert(key, val);
                 }
-                Some(Value::Map(Arc::new(out)))
+                Some(Value::Map(out))
             }
             Kind::Record(fields) => {
                 let mut out = BTreeMap::new();

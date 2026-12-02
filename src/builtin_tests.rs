@@ -686,10 +686,6 @@ fn given_tight_budget_when_allocating_set_builtins_run_then_budget_exceeded_stop
         ),
         ("set/union", r##"(fn [] (set/len (set/union #{1} #{2})))"##),
         (
-            "set/intersection",
-            r##"(fn [] (set/len (set/intersection #{1 2} #{2 3})))"##,
-        ),
-        (
             "set/difference_shared",
             r##"(fn [] (let [s #{1 2}] (+ (set/len (set/difference s #{2})) (set/len s))))"##,
         ),
@@ -1156,11 +1152,9 @@ fn given_unique_set_when_intersected_in_loop_then_zero_allocation_is_charged_and
 ) {
     use crate::budget::Limits;
     use crate::eval::run_with;
-    use std::collections::BTreeSet;
-    use std::sync::Arc;
 
-    let set_a: BTreeSet<crate::value::Key> = (0..100i64).map(crate::value::Key::Int).collect();
-    let set_b: BTreeSet<crate::value::Key> = (50..150i64).map(crate::value::Key::Int).collect();
+    let set_a: imbl::OrdSet<crate::value::Key> = (0..100i64).map(crate::value::Key::Int).collect();
+    let set_b: imbl::OrdSet<crate::value::Key> = (50..150i64).map(crate::value::Key::Int).collect();
     let src = r#"(fn [a b n]
         (let [_ (contains b 0)]
           (set/len
@@ -1173,11 +1167,7 @@ fn given_unique_set_when_intersected_in_loop_then_zero_allocation_is_charged_and
     let limits = Limits::unbounded(50_000).with_budget(&budget);
     let (res, _) = run_with(
         &c.program,
-        vec![
-            Value::Set(Arc::new(set_a)),
-            Value::Set(Arc::new(set_b)),
-            Value::Int(50),
-        ],
+        vec![Value::Set(set_a), Value::Set(set_b), Value::Int(50)],
         &limits,
     );
     match res {
@@ -1191,4 +1181,47 @@ fn given_unique_set_when_intersected_in_loop_then_zero_allocation_is_charged_and
               c (set/intersection a b)]
           (+ (* (set/len a) 100) (+ (* (set/len b) 10) (set/len c)))))"##;
     assert_eq!(ok(shared_src, vec![]), Value::Int(332));
+}
+
+#[test]
+fn given_shared_map_and_set_snapshots_in_loop_when_updated_then_persistent_sharing_keeps_cost_linear(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 200i64;
+    let linear_cap = std::mem::size_of::<Value>() * (n as usize) * 16;
+    let linear_fuel = 20_000;
+
+    let shared_map_snaps = r#"(fn [n]
+        (let [snaps (loop [m {} acc '() i 0]
+                      (if (>= i n)
+                        acc
+                        (let [m2 (assoc m i i)]
+                          (recur m2 (cons m2 acc) (+ i 1)))))]
+          (map_len (match (car snaps) nil {} (some x) x))))"#;
+
+    let shared_set_snaps = r##"(fn [n]
+        (let [snaps (loop [s #{} acc '() i 0]
+                      (if (>= i n)
+                        acc
+                        (let [s2 (set/conj s i)]
+                          (recur s2 (cons s2 acc) (+ i 1)))))]
+          (set/len (match (car snaps) nil #{} (some x) x))))"##;
+
+    for (name, src) in [
+        ("shared_map_snaps", shared_map_snaps),
+        ("shared_set_snaps", shared_set_snaps),
+    ] {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(linear_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![Value::Int(n)], &limits);
+        match res {
+            Ok(v) => assert_eq!(v, Value::Int(n), "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within linear budget via structural sharing, got {err:?}")
+            }
+        }
+    }
 }

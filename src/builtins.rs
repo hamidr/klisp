@@ -1,7 +1,7 @@
 use crate::ast::Pos;
 use crate::eval::{body_error, Machine, Stop};
 use crate::value::{Key, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use imbl::{OrdMap, OrdSet};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1042,23 +1042,15 @@ impl Machine<'_, '_> {
         let Some(Value::Map(mut m)) = iter.next() else {
             unreachable!();
         };
-        let unique = Arc::strong_count(&m) == 1;
-        if unique {
-            self.spend(pairs as u64)?;
-        } else {
-            let max_len = m.len().saturating_add(pairs);
-            self.spend(max_len as u64)?;
-            self.alloc_values(max_len.saturating_mul(2))?;
-        }
-        let out = Arc::make_mut(&mut m);
+        self.spend(pairs as u64)?;
         while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
             let Some(key) = k.key() else {
                 return body_error("map key is not a scalar", pos);
             };
-            if unique && !out.contains_key(&key) {
+            if !m.contains_key(&key) {
                 self.alloc_values(2)?;
             }
-            out.insert(key, v);
+            m.insert(key, v);
         }
         Ok(Value::Map(m))
     }
@@ -1075,44 +1067,27 @@ impl Machine<'_, '_> {
         let Some(Value::Map(mut m)) = iter.next() else {
             unreachable!();
         };
-        if Arc::strong_count(&m) == 1 {
-            self.spend(keys_len as u64)?;
-        } else {
-            self.spend(m.len().saturating_add(keys_len) as u64)?;
-            self.alloc_values(m.len().saturating_mul(2))?;
-        }
-        let out = Arc::make_mut(&mut m);
+        self.spend(keys_len as u64)?;
         for k in iter {
             let Some(key) = k.key() else {
                 return body_error("map key is not a scalar", pos);
             };
-            out.remove(&key);
+            m.remove(&key);
         }
         Ok(Value::Map(m))
     }
 
     pub(crate) fn insert_updated_map(
         &mut self,
-        mut map: Arc<BTreeMap<Key, Value>>,
+        mut map: OrdMap<Key, Value>,
         key: Key,
         val: Value,
     ) -> Result<Value, Stop> {
-        let present = map.contains_key(&key);
-        if Arc::strong_count(&map) == 1 {
-            self.spend(1)?;
-            if !present {
-                self.alloc_values(2)?;
-            }
-        } else {
-            let new_len = if present {
-                map.len()
-            } else {
-                map.len().saturating_add(1)
-            };
-            self.spend(new_len as u64)?;
-            self.alloc_values(new_len.saturating_mul(2))?;
+        self.spend(1)?;
+        if !map.contains_key(&key) {
+            self.alloc_values(2)?;
         }
-        Arc::make_mut(&mut map).insert(key, val);
+        map.insert(key, val);
         Ok(Value::Map(map))
     }
 
@@ -1162,15 +1137,12 @@ impl Machine<'_, '_> {
         if args.len() < 2 {
             return body_error("arguments are not two or more maps", pos);
         }
-        let mut first_len = 0usize;
         let mut rest_total = 0usize;
         for (idx, arg) in args.iter().enumerate() {
             let Value::Map(m) = arg else {
                 return body_error("arguments are not two or more maps", pos);
             };
-            if idx == 0 {
-                first_len = m.len();
-            } else {
+            if idx > 0 {
                 rest_total = rest_total.saturating_add(m.len());
             }
         }
@@ -1178,26 +1150,14 @@ impl Machine<'_, '_> {
         let Some(Value::Map(mut first)) = iter.next() else {
             unreachable!();
         };
-        if Arc::strong_count(&first) == 1 {
-            self.spend(rest_total.max(1) as u64)?;
-            self.alloc_values(rest_total.saturating_mul(2))?;
-        } else {
-            let total = first_len.saturating_add(rest_total);
-            self.spend(total as u64)?;
-            self.alloc_values(total.saturating_mul(2))?;
-        }
-        let out = Arc::make_mut(&mut first);
+        self.spend(rest_total.max(1) as u64)?;
+        self.alloc_values(rest_total.saturating_mul(2))?;
         for arg in iter {
             let Value::Map(m) = arg else {
                 unreachable!();
             };
-            match Arc::try_unwrap(m) {
-                Ok(owned) => out.extend(owned),
-                Err(shared) => {
-                    for (k, v) in shared.iter() {
-                        out.insert(k.clone(), v.clone());
-                    }
-                }
+            for (k, v) in m {
+                first.insert(k, v);
             }
         }
         Ok(Value::Map(first))
@@ -1209,7 +1169,7 @@ impl Machine<'_, '_> {
         };
         self.spend(l.len() as u64)?;
         self.alloc_values(l.len().saturating_mul(2))?;
-        let mut out = BTreeMap::new();
+        let mut out = OrdMap::new();
         for item in l.as_slice() {
             let Value::Tuple(pair) = item else {
                 return body_error("list element is not a 2-tuple", pos);
@@ -1222,7 +1182,7 @@ impl Machine<'_, '_> {
             };
             out.insert(key, pair[1].clone());
         }
-        Ok(Value::Map(Arc::new(out)))
+        Ok(Value::Map(out))
     }
 
     fn set_conj(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
@@ -1236,22 +1196,11 @@ impl Machine<'_, '_> {
         let Some(key) = member.key() else {
             return body_error("set member is not a scalar", pos);
         };
-        let present = s.contains(&key);
-        if Arc::strong_count(&s) == 1 {
-            self.spend(1)?;
-            if !present {
-                self.alloc_values(1)?;
-            }
-        } else {
-            let new_len = if present {
-                s.len()
-            } else {
-                s.len().saturating_add(1)
-            };
-            self.spend(new_len as u64)?;
-            self.alloc_values(new_len)?;
+        self.spend(1)?;
+        if !s.contains(&key) {
+            self.alloc_values(1)?;
         }
-        Arc::make_mut(&mut s).insert(key);
+        s.insert(key);
         Ok(Value::Set(s))
     }
 
@@ -1266,13 +1215,8 @@ impl Machine<'_, '_> {
         let Some(key) = member.key() else {
             return body_error("set member is not a scalar", pos);
         };
-        if Arc::strong_count(&s) == 1 {
-            self.spend(1)?;
-        } else {
-            self.spend(s.len().saturating_add(1) as u64)?;
-            self.alloc_values(s.len())?;
-        }
-        Arc::make_mut(&mut s).remove(&key);
+        self.spend(1)?;
+        s.remove(&key);
         Ok(Value::Set(s))
     }
 
@@ -1281,25 +1225,12 @@ impl Machine<'_, '_> {
             return body_error("arguments are not two sets", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(mut a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+        let (Some(Value::Set(a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
             unreachable!();
         };
-        if Arc::strong_count(&a) == 1 {
-            self.spend(b.len().max(1) as u64)?;
-            self.alloc_values(b.len())?;
-            let out = Arc::make_mut(&mut a);
-            match Arc::try_unwrap(b) {
-                Ok(owned) => out.extend(owned),
-                Err(shared) => out.extend(shared.iter().cloned()),
-            }
-            Ok(Value::Set(a))
-        } else {
-            let total = a.len().saturating_add(b.len());
-            self.spend(total as u64)?;
-            self.alloc_values(total)?;
-            let out: BTreeSet<Key> = a.union(&b).cloned().collect();
-            Ok(Value::Set(Arc::new(out)))
-        }
+        self.spend(b.len().max(1) as u64)?;
+        self.alloc_values(b.len())?;
+        Ok(Value::Set(a.union(b)))
     }
 
     fn set_intersection(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
@@ -1307,23 +1238,11 @@ impl Machine<'_, '_> {
             return body_error("arguments are not two sets", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(mut a)), Some(Value::Set(mut b))) = (iter.next(), iter.next()) else {
+        let (Some(Value::Set(a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
             unreachable!();
         };
-        if Arc::strong_count(&a) == 1 {
-            self.spend(a.len().max(1) as u64)?;
-            Arc::make_mut(&mut a).retain(|k| b.contains(k));
-            Ok(Value::Set(a))
-        } else if Arc::strong_count(&b) == 1 {
-            self.spend(b.len().max(1) as u64)?;
-            Arc::make_mut(&mut b).retain(|k| a.contains(k));
-            Ok(Value::Set(b))
-        } else {
-            self.spend(a.len().saturating_add(b.len()) as u64)?;
-            self.alloc_values(a.len().min(b.len()))?;
-            let out: BTreeSet<Key> = a.intersection(&b).cloned().collect();
-            Ok(Value::Set(Arc::new(out)))
-        }
+        self.spend(a.len().min(b.len()).max(1) as u64)?;
+        Ok(Value::Set(a.intersection(b)))
     }
 
     fn set_difference(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
@@ -1331,22 +1250,11 @@ impl Machine<'_, '_> {
             return body_error("arguments are not two sets", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(mut a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+        let (Some(Value::Set(a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
             unreachable!();
         };
-        if Arc::strong_count(&a) == 1 {
-            self.spend(b.len().max(1) as u64)?;
-            let out = Arc::make_mut(&mut a);
-            for k in b.iter() {
-                out.remove(k);
-            }
-            Ok(Value::Set(a))
-        } else {
-            self.spend(a.len().saturating_add(b.len()) as u64)?;
-            self.alloc_values(a.len())?;
-            let out: BTreeSet<Key> = a.difference(&b).cloned().collect();
-            Ok(Value::Set(Arc::new(out)))
-        }
+        self.spend(b.len().max(1) as u64)?;
+        Ok(Value::Set(a.relative_complement(b)))
     }
 
     fn set_from_list(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
@@ -1355,13 +1263,13 @@ impl Machine<'_, '_> {
         };
         self.spend(l.len() as u64)?;
         self.alloc_values(l.len())?;
-        let mut out = BTreeSet::new();
+        let mut out = OrdSet::new();
         for item in l.as_slice() {
             let Some(key) = item.key() else {
                 return body_error("set member is not a scalar", pos);
             };
             out.insert(key);
         }
-        Ok(Value::Set(Arc::new(out)))
+        Ok(Value::Set(out))
     }
 }
