@@ -1,0 +1,163 @@
+---
+id: ADR-018
+title: Structural typed records with row polymorphism
+status: proposed
+date: 2026-12-02
+status_date: 2026-12-02
+summary: Add row-polymorphic structural records {:k v}, :k accessors, {:keys [...]} destructuring, and CommandType::Record
+depends_on: [ADR-002, ADR-006, ADR-007, ADR-008, ADR-009, ADR-015, ADR-016]
+supersedes: []
+superseded_by: []
+---
+
+# ADR-018: Structural typed records with row polymorphism
+
+## Context
+
+`klisp` currently offers homogeneous maps `(map K V)` (where all values share
+one type) and fixed-arity positional tuples `(tuple T1 .. Tn)` (`ADR-007`).
+Authors modeling structured entities (orders, users, events, `loop`/`recur`
+state, `pipe` elements) must either pack unrelated fields into positional
+tuples (fragile past 2-3 fields) or coerce heterogeneous fields into strings in
+a map.
+
+The reader already parses `:keyword` tokens into `SyntaxKind::Key`
+(`src/syntax.rs:522`), which lowering currently rejects outside `cond`'s
+`:else` (`src/lower.rs:243,506`). Adding structural records with row
+polymorphism unlocks idiomatic Clojure data modeling (`{:name "ada" :age 30}`,
+`(:age u)`, `{:keys [name age]}`) with static compile-time safety and zero
+declaration ceremony across single-function `declare`, `modules`, `io`, and
+`pipe`. `PRD-001`'s out-of-scope line is narrowed from all records to nominal
+and algebraic user-defined types (`defrecord`, sum types).
+
+## Decision
+
+1. **Structural records with row polymorphism (`src/types.rs`, `src/typer.rs`).**
+   - Add `Type::Record(BTreeMap<Arc<str>, Type>, Option<u32>)` where the
+     optional tail is a row unification variable (`None` = closed record,
+     `Some(var)` = open row-polymorphic record).
+   - Unifying two records matches common fields pairwise and unifies missing
+     fields against the other side's open row tail (with occurs checks on row
+     variables). Unifying a closed record missing a required field against a
+     record requiring that field is a compile-time error naming the missing
+     field.
+   - Diagnostics print closed records as `{:age int :name text}` and open
+     records as `{:age int | _}`.
+   - Closed record type hints `^{:age int :name text}` are accepted in
+     `src/lower.rs` / `src/typer.rs` when an author wants to pin a closed
+     record type explicitly.
+
+2. **Keywords as record field labels and accessors (`src/ast.rs`, `src/lower.rs`).**
+   - `:field` is a record label, not a standalone runtime value type.
+   - `(:field rec)` accesses field `:field` of `rec` (inferring `{:field T | r} -> T`).
+   - A bare `:field` in expression position lowers to a first-class field
+     accessor function `({:field T | r} -> T)` so Clojure idioms like
+     `(map :name users)` and `(pipe/map p :amount)` work directly.
+   - `cond`'s `:else` special case in `src/lower.rs:506` stays unchanged.
+
+3. **Key-driven record literals vs homogeneous maps (`src/lower.rs`).**
+   - A non-empty `{...}` literal whose keys are all `:keyword` literals lowers
+     to a closed record literal (`Kind::Record(Vec<(Arc<str>, E)>)`). Duplicate
+     keys in a record literal are a compile-time error.
+   - A `{...}` literal with non-keyword keys continues to lower to a
+     homogeneous `(map K V)`. Mixing `:keyword` and non-keyword keys in one
+     `{...}` literal is a compile-time error.
+   - Empty `{}` remains an empty homogeneous `(map K V)` for backward
+     compatibility.
+
+4. **Same-type updates of existing fields (`src/lower.rs`, `src/typer.rs`, `src/eval.rs`).**
+   - Updating a record requires every updated `:field` to already exist in the
+     record's type and preserves its type (`{:age int | r} -> {:age int | r}`).
+     Typos like `(assoc u :nmae "lin")` fail at compile time.
+   - `(assoc rec :k1 v1 :k2 v2 ...)` lowers to record field update when all
+     key arguments are `:keyword` literals; non-keyword keys continue calling
+     the map builtin `assoc`.
+   - `(update rec :k f)` lowers to record field update when the key argument is
+     a `:keyword` literal, executing `f` via a dedicated
+     `CallFrame::UpdateRecord` in `src/eval.rs` (with an additive `IoCache`
+     codec entry) so `!` / `io/await` works inside `^(io _)` functions;
+     non-keyword keys continue calling the map builtin `update`.
+   - `update_or` remains map-only because typed record fields are statically
+     guaranteed present.
+
+5. **Destructuring and pattern matching (`src/ast.rs`, `src/lower.rs`, `src/typer.rs`, `src/bytecode.rs`, `src/macros.rs`).**
+   - Add record patterns supporting both Clojure `{:keys [name age]}` shorthand
+     and explicit `{:name n :age a}` (including nested patterns like
+     `{:user {:keys [name]} :ok true}`).
+   - Record patterns with irrefutable sub-patterns are irrefutable and work in
+     `let`, `fn`/`defn` parameters (desugared cleanly in lowering), `loop`
+     bindings, and `match` arms. Refutable nested sub-patterns (literals,
+     `(some x)`) work in `match` arms.
+   - Extend `src/macros.rs` hygiene (`hygiene_pat` / `collect_pat_vars`) and
+     `collect_lambda_captures` (`src/bytecode.rs`) for record patterns and
+     record expressions.
+
+6. **Runtime representation, host boundary, and backward-compatible codecs (`src/value.rs`, `src/bytecode.rs`, `src/io.rs`, `src/artifact.rs`, `src/journal.rs`, `src/edn_codec.rs`).**
+   - Add `Value::Record(Arc<BTreeMap<Arc<str>, Value>>)` with deterministic
+     sorted key order, structural equality, and `Budget` accounting on every
+     allocating operation.
+   - Add `CommandType::Record(BTreeMap<String, CommandType>)` so IO commands
+     and `pipe` sources/sinks can pass and return closed typed records. Keep
+     `BoundaryType` (`CompiledFn::call` top-level `Signature`) scalar-only.
+   - Add additive bytecode opcodes (`Op::MakeRecord`, `Op::GetField`,
+     `Op::SetFields`), additive `CallFrame::UpdateRecord` in `IoCache`, and
+     additive `Value::Record` encoding in artifact, journal, and EDN codecs so
+     `ARTIFACT_VERSION = 1` and all existing stored artifacts, journals, and
+     `IoCache` snapshots decode unchanged.
+
+### Rejected alternatives
+
+- **Closed structural records only (no row polymorphism):** cannot infer simple
+  helpers like `(fn [u] (:age u))` without annotating every other field of `u`.
+- **Nominal `defrecord` / host-registered schemas:** requires declaration
+  ceremony, breaks single-function `declare` ergonomics, and forces schema
+  registries into compiled artifacts and journals.
+- **First-class `:keyword` value type in this ADR:** conflates enum tags with
+  record field accessors (complicating `(map :name users)`); can be added in a
+  separate ADR if needed without breaking record labels.
+- **Row extension / field removal on `assoc` / `dissoc`:** requires negative
+  `lacks :k` constraints in HM unification and hides field-name typos instead
+  of catching them at compile time.
+- **Separate `rec/set` / `rec/update` names instead of `assoc` / `update`:**
+  diverges unnecessarily from Clojure idioms when `:keyword` literals already
+  disambiguate record updates at lowering time.
+- **Compiled positional field-slot layouts:** incompatible with row-polymorphic
+  functions without runtime offset tables or monomorphization.
+- **Expanding `BoundaryType` (`CompiledFn::call` `Signature`) in this ADR:**
+  widens the top-level Rust host API surface before `CommandType::Record` and
+  internal records prove out; can be layered on later without breaking
+  artifacts.
+
+## Consequences
+
+- Authors can write Clojure-idiomatic `{:name "ada" :age 30}`, `(:age u)`,
+  `(map :name users)`, `{:keys [name age]}`, `(assoc u :age 31)`, and
+  `(update u :age f)` with full Hindley-Milner inference across zero-feature
+  `declare`, `modules`, `io`, and `pipe`.
+- Hosts can pass and receive typed records through IO commands and `pipe`
+  streams via `CommandType::Record` and `Value::Record`.
+- Existing `ARTIFACT_VERSION = 1` artifacts, stored journals, and `IoCache`
+  snapshots remain backward-compatible; artifacts using the new record opcodes
+  or `UpdateRecord` frame require a runtime that knows them.
+- `PRD-001` scope is narrowed from excluding all records to excluding nominal
+  and algebraic user-defined types (`defrecord`, sum types).
+
+## Measurement plan
+
+- `cargo test` passes with unit tests covering record literals, row-polymorphic
+  inference (`(:k r)`, bare `:k` accessor in `map`/`filter`, `{:keys [...]}`
+  and `{:k pat}` destructuring in `let`/`fn`/`loop`/`match`), closed `^{...}`
+  hints, `assoc`/`update` on existing fields, compile-time errors (missing
+  field, wrong field type, mixed map/record keys, duplicate keys, unknown
+  update field, row occurs check), `BudgetExceeded` accounting, and compiled
+  artifact round-trip (`to_artifact_text` / `from_artifact_text`).
+- `cargo test --all-features` passes with `CommandType::Record` IO commands,
+  `!` / `io/await` inside `(update rec :k f)` with `IoCache` snapshot/resume,
+  `Journal` round-trip replay, threaded `(pipe {:k T})` blueprints, and
+  `defsyntax` macro hygiene for record patterns (`{:keys [...]}` / `{:k pat}`).
+- `cargo test --doc --all-features` and
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with
+  updated documentation.
+- Existing stored-journal and artifact corpus tests under `tests/` and
+  `klisp-lazyflow` bridge tests (`cargo test --manifest-path
+  klisp-lazyflow/Cargo.toml`) pass unchanged.

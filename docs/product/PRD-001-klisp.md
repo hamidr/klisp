@@ -110,7 +110,7 @@ Out of scope:
 - A command-line tool or installable binary: klisp is a library only.
 - When a host runs IO relative to its own transactions, and what delivery
   guarantee it gives; those are host decisions.
-- Records or user-defined types beyond lists and maps.
+- Nominal or algebraic user-defined types (`defrecord`, sum types).
 - Procedural (code-running) macros, lazy evaluation, and effect types.
 - A compiler or JIT; the evaluator stays an interpreter.
 - A standard library of IO commands (HTTP, files); hosts register their
