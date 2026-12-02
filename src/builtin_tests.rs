@@ -969,3 +969,51 @@ fn given_unique_set_in_loop_and_fold_when_updated_then_cost_is_linear_and_shared
                    (+ (set/len s_union) (set/len s_diff)))))))"##;
     assert_eq!(ok(shared_src, vec![]), Value::Int(2314));
 }
+
+#[test]
+fn given_unique_record_in_loop_when_assoc_and_update_run_then_cost_is_constant_alloc_and_shared_records_stay_pure(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 200i64;
+    let constant_cap = std::mem::size_of::<Value>() * 128;
+    let linear_fuel = 10_000;
+
+    let loop_set_fields = r#"(fn [n]
+        (:a
+          (loop [r {:a 0 :b 1 :c 2 :d 3 :e 4 :f 5 :g 6 :h 7 :i 8 :j 9} k 0]
+            (if (>= k n)
+              r
+              (recur (assoc r :a (+ k 1)) (+ k 1))))))"#;
+
+    let loop_update_field = r#"(fn [n]
+        (:a
+          (loop [r {:a 0 :b 1 :c 2 :d 3 :e 4 :f 5 :g 6 :h 7 :i 8 :j 9} k 0]
+            (if (>= k n)
+              r
+              (recur (update r :a (fn [v] (+ v 1))) (+ k 1))))))"#;
+
+    for (name, src) in [
+        ("loop_set_fields", loop_set_fields),
+        ("loop_update_field", loop_update_field),
+    ] {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(constant_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![Value::Int(n)], &limits);
+        match res {
+            Ok(v) => assert_eq!(v, Value::Int(n), "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within constant memory budget, got {err:?}")
+            }
+        }
+    }
+
+    let shared_src = r#"(fn []
+        (let [r {:a 1 :b 2}
+              r2 (assoc r :a 99)
+              r3 (update r :b (fn [v] (+ v 10)))]
+          (+ (* (:a r) 1000) (+ (* (:a r2) 10) (:b r3)))))"#;
+    assert_eq!(ok(shared_src, vec![]), Value::Int(2002));
+}

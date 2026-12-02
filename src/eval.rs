@@ -333,16 +333,19 @@ impl<'p, 'l> Machine<'p, 'l> {
 
     fn insert_updated_record(
         &mut self,
-        record: &Arc<BTreeMap<Arc<str>, Value>>,
+        mut record: Arc<BTreeMap<Arc<str>, Value>>,
         field: Arc<str>,
         val: Value,
     ) -> Result<Value, Stop> {
-        let key_bytes: usize = record.keys().map(|k| k.len()).sum();
-        self.spend(record.len() as u64)?;
-        self.alloc_record(record.len(), key_bytes)?;
-        let mut out = (**record).clone();
-        out.insert(field, val);
-        Ok(Value::Record(Arc::new(out)))
+        if Arc::strong_count(&record) == 1 {
+            self.spend(1)?;
+        } else {
+            let key_bytes: usize = record.keys().map(|k| k.len()).sum();
+            self.spend(record.len() as u64)?;
+            self.alloc_record(record.len(), key_bytes)?;
+        }
+        Arc::make_mut(&mut record).insert(field, val);
+        Ok(Value::Record(record))
     }
 
     pub(crate) fn apply(&mut self, f: &Value, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
@@ -1059,7 +1062,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     unreachable!("UpdateRecord at top of frames");
                 };
                 self.depth = base_depth + frames.len();
-                let finished = self.insert_updated_record(&record, field, updated_val)?;
+                let finished = self.insert_updated_record(record, field, updated_val)?;
                 if frames.is_empty() {
                     return Ok(Some(VmStep::Done(finished)));
                 }
@@ -1200,7 +1203,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         let split = stack.len() - count;
                         let vals = stack.split_off(split);
                         let rec_val = stack.pop().expect("record on stack");
-                        let Value::Record(rec) = rec_val else {
+                        let Value::Record(mut rec) = rec_val else {
                             return body_error("value is not a record", pos);
                         };
                         for k in keys {
@@ -1208,14 +1211,18 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 return body_error(format!("record has no field :{k}"), pos);
                             }
                         }
-                        let key_bytes: usize = rec.keys().map(|k| k.len()).sum();
-                        self.spend(rec.len() as u64)?;
-                        self.alloc_record(rec.len(), key_bytes)?;
-                        let mut out = (*rec).clone();
+                        if Arc::strong_count(&rec) == 1 {
+                            self.spend(keys.len() as u64)?;
+                        } else {
+                            let key_bytes: usize = rec.keys().map(|k| k.len()).sum();
+                            self.spend(rec.len() as u64)?;
+                            self.alloc_record(rec.len(), key_bytes)?;
+                        }
+                        let out = Arc::make_mut(&mut rec);
                         for (k, v) in keys.iter().zip(vals) {
                             out.insert(Arc::clone(k), v);
                         }
-                        stack.push(Value::Record(Arc::new(out)));
+                        stack.push(Value::Record(rec));
                     }
                     Op::UpdateField(field) => {
                         let callee = stack.pop().expect("update function on stack");
@@ -1223,13 +1230,13 @@ impl<'p, 'l> Machine<'p, 'l> {
                         let Value::Record(rec) = rec_val else {
                             return body_error("value is not a record", pos);
                         };
-                        let Some(current) = rec.get(field) else {
+                        let Some(current) = rec.get(field).cloned() else {
                             return body_error(format!("record has no field :{field}"), pos);
                         };
                         frames.push(CallFrame::UpdateRecord {
-                            record: Arc::clone(&rec),
+                            record: rec,
                             field: Arc::clone(field),
-                            pending: Some((callee, current.clone())),
+                            pending: Some((callee, current)),
                             pos,
                         });
                         self.depth = base_depth + frames.len();
