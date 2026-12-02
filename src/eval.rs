@@ -1170,11 +1170,17 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Op::MakeClosure {
                         chunk_id: cid,
                         capture_slots,
+                        move_captures,
                     } => {
                         self.alloc_values(capture_slots.len())?;
                         let mut caps = Vec::with_capacity(capture_slots.len());
-                        for s in capture_slots {
-                            caps.push(locals[usize::from(*s)].clone());
+                        for (idx, &s) in capture_slots.iter().enumerate() {
+                            let val = if move_captures.get(idx).copied().unwrap_or(false) {
+                                std::mem::replace(&mut locals[usize::from(s)], Value::nil())
+                            } else {
+                                locals[usize::from(s)].clone()
+                            };
+                            caps.push(val);
                         }
                         stack.push(Value::Func(Func(Callable::Closure {
                             chunk_id: *cid,

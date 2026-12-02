@@ -367,8 +367,14 @@ fn write_op(out: &mut String, op: &Op) {
         Op::MakeClosure {
             chunk_id,
             capture_slots,
+            move_captures,
         } => {
-            out.push_str("[\"closure\" ");
+            let has_moves = move_captures.iter().any(|&m| m);
+            if has_moves {
+                out.push_str("[\"closure_move\" ");
+            } else {
+                out.push_str("[\"closure\" ");
+            }
             out.push_str(&chunk_id.to_string());
             out.push_str(" [");
             for (i, s) in capture_slots.iter().enumerate() {
@@ -376,6 +382,15 @@ fn write_op(out: &mut String, op: &Op) {
                     out.push(' ');
                 }
                 out.push_str(&s.to_string());
+            }
+            if has_moves {
+                out.push_str("] [");
+                for (i, &m) in move_captures.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(if m { "true" } else { "false" });
+                }
             }
             out.push_str("]]");
         }
@@ -1818,9 +1833,48 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             for s in slots {
                 capture_slots.push(decode_u16(s)?);
             }
+            let move_captures = vec![false; capture_slots.len()];
             Ok(Op::MakeClosure {
                 chunk_id,
                 capture_slots,
+                move_captures,
+            })
+        }
+        (
+            "closure_move",
+            [_, cid, Node {
+                kind: NodeKind::Vector(slots, _),
+                ..
+            }, Node {
+                kind: NodeKind::Vector(moves, _),
+                ..
+            }],
+        ) => {
+            if slots.len() != moves.len() {
+                return Err(ArtifactError::InvalidFormat(
+                    "closure_move slot and move vector lengths differ".to_string(),
+                ));
+            }
+            let chunk_id = decode_u32(cid)?;
+            let mut capture_slots = Vec::with_capacity(slots.len());
+            for s in slots {
+                capture_slots.push(decode_u16(s)?);
+            }
+            let mut move_captures = Vec::with_capacity(moves.len());
+            for m in moves {
+                match m.kind {
+                    NodeKind::Bool(b) => move_captures.push(b),
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "closure_move flag must be bool".to_string(),
+                        ));
+                    }
+                }
+            }
+            Ok(Op::MakeClosure {
+                chunk_id,
+                capture_slots,
+                move_captures,
             })
         }
         ("list", [_, n]) => Ok(Op::MakeList(decode_u16(n)?)),
@@ -2031,10 +2085,16 @@ fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError
                 Op::MakeClosure {
                     chunk_id,
                     capture_slots,
+                    move_captures,
                 } => {
                     if *chunk_id >= num_chunks {
                         return Err(ArtifactError::InvalidFormat(
                             "closure chunk id out of bounds".to_string(),
+                        ));
+                    }
+                    if capture_slots.len() != move_captures.len() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "closure capture move vector length mismatch".to_string(),
                         ));
                     }
                     if capture_slots.iter().any(|s| *s >= chunk.locals_count) {

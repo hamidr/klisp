@@ -338,6 +338,25 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
         Err(ArtifactError::InvalidFormat(msg)) if msg.contains("local slot out of bounds")
     ));
 
+    let dead_cap_fn = function("f", r#"(fn [x] (let [f (fn [y] (+ x y))] (f 1)))"#);
+    let dead_cap_art = dead_cap_fn.to_artifact_text();
+    assert!(
+        dead_cap_art.contains(r#"["closure_move""#),
+        "expected closure_move for dead captured local, got: {dead_cap_art}"
+    );
+    let decoded = CompiledFn::from_artifact_text(&dead_cap_art).unwrap();
+    let limits = Limits::unbounded(100_000);
+    assert_eq!(
+        decoded.call(&[Value::Int(41)], &limits).result.unwrap(),
+        Value::Int(42)
+    );
+
+    let live_cap_fn = function("g", r#"(fn [x] (let [f (fn [y] (+ x y))] (+ (f 1) x)))"#);
+    assert_eq!(
+        live_cap_fn.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(21)
+    );
+
     let bad_jump = base.replace(r#"["jfalse" "#, r#"["jfalse" 999"#);
     assert!(matches!(
         CompiledFn::from_artifact_text(&bad_jump),

@@ -42,6 +42,7 @@ pub(crate) enum Op {
     MakeClosure {
         chunk_id: u32,
         capture_slots: Vec<u16>,
+        move_captures: Vec<bool>,
     },
     MakeList(u16),
     MakeTuple(u16),
@@ -264,10 +265,24 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
     }
 
     for (pc, op) in chunk.code.iter_mut().enumerate() {
-        if let Op::LoadLocal(s) = *op {
-            if !bit_contains(&live_out[pc], s) {
-                *op = Op::MoveLocal(s);
+        match op {
+            Op::LoadLocal(s) => {
+                if !bit_contains(&live_out[pc], *s) {
+                    *op = Op::MoveLocal(*s);
+                }
             }
+            Op::MakeClosure {
+                capture_slots,
+                move_captures,
+                ..
+            } => {
+                move_captures.resize(capture_slots.len(), false);
+                for (i, &s) in capture_slots.iter().enumerate() {
+                    let later_dup = capture_slots[i + 1..].contains(&s);
+                    move_captures[i] = !later_dup && !bit_contains(&live_out[pc], s);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -636,6 +651,7 @@ impl Compiler<'_> {
                 self.emit(
                     Op::MakeClosure {
                         chunk_id,
+                        move_captures: vec![false; capture_slots.len()],
                         capture_slots,
                     },
                     pos,
@@ -670,10 +686,12 @@ impl Compiler<'_> {
             code,
             positions,
         });
+        let move_captures = vec![false; capture_slots.len()];
         self.emit(
             Op::MakeClosure {
                 chunk_id,
                 capture_slots,
+                move_captures,
             },
             pos,
         );
