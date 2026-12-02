@@ -307,8 +307,9 @@ memory accounting:
   snapshot and resume support.
 - **Host IO and stream boundary (`io`, `pipe`)**: Use `CommandType::Record`
   (`CommandType::record`) and `Value::Record` (`Value::record`) to pass and
-  receive closed typed records across IO commands and `pipe` sources/sinks.
-  Top-level `BoundaryType` (`CompiledFn::call` signatures) remains scalar-only.
+  receive non-empty closed typed records across IO commands and `pipe`
+  sources/sinks. Top-level `BoundaryType` (`CompiledFn::call` signatures)
+  remains scalar-only.
 
 ```rust
 use klisp::{declare, Limits, Value, DEFAULT_FUEL};
@@ -445,7 +446,8 @@ stack space by compiling to existing VM `StoreLocal` and `Jump` opcodes:
 
 - **Bindings**: `(loop [pat init ...] body)` evaluates each `init` expression
   sequentially (like `let`) and binds any irrefutable pattern (`_`, variable
-  names, or tuple destructuring `[a b]`).
+  names, tuple destructuring `[a b]`, or record destructuring `{:keys [...]}` /
+  `{:k pat}`).
 - **Targets**: `(recur expr ...)` evaluates its arguments against the current
   bindings, then simultaneously rebinds and jumps to the nearest enclosing
   `loop`, or if none, the nearest enclosing `fn` (enabling anonymous
