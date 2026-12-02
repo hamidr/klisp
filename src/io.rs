@@ -5,7 +5,7 @@ use crate::journal::JournalError;
 use crate::signature::BoundaryType;
 use crate::types::Type;
 #[cfg(feature = "pipe")]
-use crate::value::{Callable, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal};
+use crate::value::{Callable, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::value::{Func, IoVal, Key, Value};
 use crate::CallError;
 use std::sync::Arc;
@@ -1401,8 +1401,17 @@ fn encode_journal_pipe_node(node: &PipeNode<'_>) -> Value {
     let stages = stages
         .iter()
         .map(|stage| {
-            let mut items = vec![Value::text(stage.tag())];
-            items.extend(encode_journal_stage_args(stage));
+            let args = stage.args();
+            let args = args.as_slice();
+            let mut items = Vec::with_capacity(1 + args.len().max(1));
+            items.push(Value::text(stage.tag()));
+            if args.is_empty() {
+                items.push(Value::nil());
+            } else {
+                for arg in args {
+                    items.push(encode_journal_stage_arg(*arg));
+                }
+            }
             Value::tuple(items)
         })
         .collect();
@@ -1447,26 +1456,11 @@ fn encode_journal_pipe_head(head: &PipeHead, inputs: &[usize]) -> Value {
 }
 
 #[cfg(feature = "pipe")]
-fn encode_journal_stage_args(stage: &PipeStage) -> Vec<Value> {
-    match stage {
-        PipeStage::Map(f)
-        | PipeStage::Filter(f)
-        | PipeStage::FilterMap(f)
-        | PipeStage::FlatMap(f)
-        | PipeStage::TakeWhile(f)
-        | PipeStage::EvalMap(f) => vec![encode_journal_func(f)],
-        PipeStage::Scan { init, step } => {
-            vec![encode_journal_value(init), encode_journal_func(step)]
-        }
-        PipeStage::Take(n) | PipeStage::Drop(n) | PipeStage::Chunks(n) => vec![Value::Int(*n)],
-        PipeStage::Enumerate => vec![Value::nil()],
-        PipeStage::ChunksTimeout { size, timeout_ms } => {
-            vec![Value::Int(*size), Value::Int(*timeout_ms)]
-        }
-        PipeStage::Throttle { ms }
-        | PipeStage::Debounce { ms }
-        | PipeStage::Timeout { ms }
-        | PipeStage::DelayBy { ms } => vec![Value::Int(*ms)],
+fn encode_journal_stage_arg(arg: StageArg<'_>) -> Value {
+    match arg {
+        StageArg::Func(f) => encode_journal_func(f),
+        StageArg::Value(v) => encode_journal_value(v),
+        StageArg::Int(n) => Value::Int(n),
     }
 }
 

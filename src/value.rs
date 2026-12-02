@@ -311,6 +311,33 @@ pub enum FusableStage<'a> {
 }
 
 #[cfg(feature = "pipe")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StageArg<'a> {
+    Func(&'a Func),
+    Value(&'a Value),
+    Int(i64),
+}
+
+#[cfg(feature = "pipe")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StageArgs<'a> {
+    Zero,
+    One(StageArg<'a>),
+    Two([StageArg<'a>; 2]),
+}
+
+#[cfg(feature = "pipe")]
+impl<'a> StageArgs<'a> {
+    pub(crate) fn as_slice(&self) -> &[StageArg<'a>] {
+        match self {
+            StageArgs::Zero => &[],
+            StageArgs::One(arg) => std::slice::from_ref(arg),
+            StageArgs::Two(pair) => pair,
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
 impl PipeStage {
     /// This stage as a [`FusableStage`] when it joins a fused run, else
     /// `None`. A maximal run of consecutive fusable stages lowers to one
@@ -361,6 +388,31 @@ impl PipeStage {
             PipeStage::Debounce { .. } => "debounce",
             PipeStage::Timeout { .. } => "timeout",
             PipeStage::DelayBy { .. } => "delay_by",
+        }
+    }
+
+    pub(crate) fn args(&self) -> StageArgs<'_> {
+        match self {
+            PipeStage::Map(f)
+            | PipeStage::Filter(f)
+            | PipeStage::FilterMap(f)
+            | PipeStage::FlatMap(f)
+            | PipeStage::TakeWhile(f)
+            | PipeStage::EvalMap(f) => StageArgs::One(StageArg::Func(f)),
+            PipeStage::Scan { init, step } => {
+                StageArgs::Two([StageArg::Value(init), StageArg::Func(step)])
+            }
+            PipeStage::Take(n)
+            | PipeStage::Drop(n)
+            | PipeStage::Chunks(n)
+            | PipeStage::Throttle { ms: n }
+            | PipeStage::Debounce { ms: n }
+            | PipeStage::Timeout { ms: n }
+            | PipeStage::DelayBy { ms: n } => StageArgs::One(StageArg::Int(*n)),
+            PipeStage::Enumerate => StageArgs::Zero,
+            PipeStage::ChunksTimeout { size, timeout_ms } => {
+                StageArgs::Two([StageArg::Int(*size), StageArg::Int(*timeout_ms)])
+            }
         }
     }
 }

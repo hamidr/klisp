@@ -16,7 +16,7 @@ use crate::syntax::SourceLimits;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func, IoVal, Value};
 #[cfg(feature = "pipe")]
-use crate::value::{Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal};
+use crate::value::{Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg};
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
 #[cfg(feature = "io")]
@@ -773,7 +773,14 @@ fn write_pipe_stage(out: &mut String, stage: &PipeStage) {
     out.push_str("[\"");
     out.push_str(stage.tag());
     out.push('"');
-    write_pipe_stage_args(out, stage);
+    for arg in stage.args().as_slice() {
+        out.push(' ');
+        match *arg {
+            StageArg::Func(f) => write_func(out, f),
+            StageArg::Value(v) => write_rt_value(out, v),
+            StageArg::Int(n) => out.push_str(&n.to_string()),
+        }
+    }
     out.push(']');
 }
 
@@ -841,44 +848,6 @@ fn write_pipe_head(out: &mut String, head: &PipeHead, inputs: &[usize]) {
             out.push_str("[\"zip\" ");
             write_node_indices(out, inputs);
             out.push(']');
-        }
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn write_pipe_stage_args(out: &mut String, stage: &PipeStage) {
-    match stage {
-        PipeStage::Map(f)
-        | PipeStage::Filter(f)
-        | PipeStage::FilterMap(f)
-        | PipeStage::FlatMap(f)
-        | PipeStage::TakeWhile(f)
-        | PipeStage::EvalMap(f) => {
-            out.push(' ');
-            write_func(out, f);
-        }
-        PipeStage::Scan { init, step } => {
-            out.push(' ');
-            write_rt_value(out, init);
-            out.push(' ');
-            write_func(out, step);
-        }
-        PipeStage::Take(n)
-        | PipeStage::Drop(n)
-        | PipeStage::Chunks(n)
-        | PipeStage::Throttle { ms: n }
-        | PipeStage::Debounce { ms: n }
-        | PipeStage::Timeout { ms: n }
-        | PipeStage::DelayBy { ms: n } => {
-            out.push(' ');
-            out.push_str(&n.to_string());
-        }
-        PipeStage::Enumerate => {}
-        PipeStage::ChunksTimeout { size, timeout_ms } => {
-            out.push(' ');
-            out.push_str(&size.to_string());
-            out.push(' ');
-            out.push_str(&timeout_ms.to_string());
         }
     }
 }

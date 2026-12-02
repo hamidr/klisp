@@ -3556,3 +3556,76 @@ fn given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage() {
     }
     assert!(seen.iter().all(|&covered| covered));
 }
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_pipe_stage_when_reading_args_then_returns_typed_arguments_in_encoding_order() {
+    use crate::value::StageArg;
+    use crate::PipeStage;
+
+    let func = reverse_func();
+    let init = Value::Int(42);
+
+    assert_eq!(PipeStage::Enumerate.args().as_slice(), &[]);
+    assert_eq!(
+        PipeStage::Map(func.clone()).args().as_slice(),
+        &[StageArg::Func(&func)]
+    );
+    assert_eq!(
+        PipeStage::Filter(func.clone()).args().as_slice(),
+        &[StageArg::Func(&func)]
+    );
+    assert_eq!(
+        PipeStage::FilterMap(func.clone()).args().as_slice(),
+        &[StageArg::Func(&func)]
+    );
+    assert_eq!(
+        PipeStage::FlatMap(func.clone()).args().as_slice(),
+        &[StageArg::Func(&func)]
+    );
+    assert_eq!(
+        PipeStage::TakeWhile(func.clone()).args().as_slice(),
+        &[StageArg::Func(&func)]
+    );
+    assert_eq!(
+        PipeStage::EvalMap(func.clone()).args().as_slice(),
+        &[StageArg::Func(&func)]
+    );
+    assert_eq!(
+        PipeStage::Scan {
+            init: init.clone(),
+            step: func.clone(),
+        }
+        .args()
+        .as_slice(),
+        &[StageArg::Value(&init), StageArg::Func(&func)]
+    );
+    assert_eq!(PipeStage::Take(5).args().as_slice(), &[StageArg::Int(5)]);
+    assert_eq!(PipeStage::Drop(2).args().as_slice(), &[StageArg::Int(2)]);
+    assert_eq!(PipeStage::Chunks(3).args().as_slice(), &[StageArg::Int(3)]);
+    assert_eq!(
+        PipeStage::ChunksTimeout {
+            size: 4,
+            timeout_ms: 250,
+        }
+        .args()
+        .as_slice(),
+        &[StageArg::Int(4), StageArg::Int(250)]
+    );
+    assert_eq!(
+        PipeStage::Throttle { ms: 10 }.args().as_slice(),
+        &[StageArg::Int(10)]
+    );
+    assert_eq!(
+        PipeStage::Debounce { ms: 20 }.args().as_slice(),
+        &[StageArg::Int(20)]
+    );
+    assert_eq!(
+        PipeStage::Timeout { ms: 300 }.args().as_slice(),
+        &[StageArg::Int(300)]
+    );
+    assert_eq!(
+        PipeStage::DelayBy { ms: 15 }.args().as_slice(),
+        &[StageArg::Int(15)]
+    );
+}
