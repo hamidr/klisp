@@ -680,3 +680,52 @@ fn given_partial_closures_when_budget_is_small_then_memory_error_is_returned_and
     assert!(matches!(out.result, Err(CallError::Memory)));
     assert_eq!(meter.live.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn given_partial_in_update_callback_when_called_then_map_entry_is_updated_and_artifact_round_trips()
+{
+    let f = function(
+        "bump_entry",
+        r#"(fn [^text k ^int delta]
+             (let [m (update {"a" 10 "b" 20} k (partial + delta))]
+               (get_or m k -1)))"#,
+    );
+    let limits = Limits::unbounded(10_000);
+    assert_eq!(
+        f.call(&[Value::text("a"), Value::Int(5)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(15)
+    );
+    assert_eq!(
+        f.call(&[Value::text("missing"), Value::Int(5)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(-1)
+    );
+
+    let expanded = f.expanded();
+    assert!(expanded.contains("(partial + delta)"), "got: {expanded}");
+    let redeclared = function("bump_entry", expanded);
+    assert_eq!(redeclared.signature(), f.signature());
+    assert_eq!(redeclared.expanded(), expanded);
+    assert_eq!(
+        redeclared
+            .call(&[Value::text("b"), Value::Int(7)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(27)
+    );
+
+    let artifact_text = f.to_artifact_text();
+    let restored = CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    assert_eq!(restored.signature(), f.signature());
+    assert_eq!(restored.expanded(), expanded);
+    assert_eq!(
+        restored
+            .call(&[Value::text("a"), Value::Int(9)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(19)
+    );
+}

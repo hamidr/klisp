@@ -4085,3 +4085,301 @@ fn given_loop_with_await_io_catch_when_command_fails_mid_loop_then_catch_recover
     );
     assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
 }
+
+#[test]
+fn given_partial_on_host_io_command_and_io_fn_when_stepped_then_commands_execute() {
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "charge",
+            vec![
+                CommandType::Scalar(BoundaryType::Text),
+                CommandType::Scalar(BoundaryType::Int),
+            ],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "record",
+            vec![
+                CommandType::Scalar(BoundaryType::Text),
+                CommandType::Scalar(BoundaryType::Int),
+                CommandType::Scalar(BoundaryType::Int),
+            ],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+    let src = r#"(fn ^(io _) [^text acct ^int amount]
+                   (let [charge_acct (partial charge acct)
+                         record_acct (partial record acct 1)
+                         io_add (fn ^(io _) [a b] (+ (! (charge a b)) 10))
+                         io_add_acct (partial io_add acct)
+                         first (! (charge_acct amount))
+                         second (! (record_acct first))]
+                     (! (io_add_acct second))))"#;
+    let compiled = declare_with(&dialect, "io_partial", src).unwrap();
+    assert_eq!(compiled.signature().to_string(), "(text, int) -> (io int)");
+
+    let artifact_text = compiled.to_artifact_text();
+    let f = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    assert_eq!(f.signature(), compiled.signature());
+
+    let args = [Value::text("acct-1"), Value::Int(5)];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+
+    let s0 = f.step(&args, &journal, &limits).result.unwrap();
+    assert_eq!(
+        s0,
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "charge".to_string(),
+                args: vec![Value::text("acct-1"), Value::Int(5)],
+            },
+        }
+    );
+    journal.push(
+        "charge",
+        vec![Value::text("acct-1"), Value::Int(5)],
+        Value::Int(50),
+    );
+
+    let s1 = f.step(&args, &journal, &limits).result.unwrap();
+    assert_eq!(
+        s1,
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "record".to_string(),
+                args: vec![Value::text("acct-1"), Value::Int(1), Value::Int(50)],
+            },
+        }
+    );
+    journal.push(
+        "record",
+        vec![Value::text("acct-1"), Value::Int(1), Value::Int(50)],
+        Value::Int(51),
+    );
+
+    let s2 = f.step(&args, &journal, &limits).result.unwrap();
+    assert_eq!(
+        s2,
+        StepResult::Command {
+            index: 2,
+            command: Command {
+                name: "charge".to_string(),
+                args: vec![Value::text("acct-1"), Value::Int(51)],
+            },
+        }
+    );
+    journal.push(
+        "charge",
+        vec![Value::text("acct-1"), Value::Int(51)],
+        Value::Int(100),
+    );
+
+    let done = f.step(&args, &journal, &limits).result.unwrap();
+    assert_eq!(done, StepResult::Done(Value::Int(110)));
+}
+
+#[test]
+fn given_partial_with_await_in_bound_args_when_cached_and_resumed_then_eager_eval_and_closure_snapshot_work(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let src = r#"(fn ^(io _) [^text k1 ^text k2 ^text k3]
+                   (let [pack3 (fn [a b c] (+ (* a 100) (+ (* b 10) c)))
+                         bound (partial pack3 (! (fetch k1)) (io/await (fetch k2)))
+                         third (! (fetch k3))]
+                     (+ (bound 1) (bound third))))"#;
+    let f = declare_with(&dialect, "partial_await_cache", src).unwrap();
+    assert_eq!(f.signature().to_string(), "(text, text, text) -> (io int)");
+
+    let args = [Value::text("a"), Value::text("b"), Value::text("c")];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    for (idx, (key, reply)) in [("a", 2), ("b", 3), ("c", 4)].into_iter().enumerate() {
+        let step = f.step_cached(&args, &journal, &mut cache, &limits);
+        assert_eq!(
+            step.result.unwrap(),
+            StepResult::Command {
+                index: idx,
+                command: Command {
+                    name: "fetch".to_string(),
+                    args: vec![Value::text(key)],
+                },
+            }
+        );
+        cache = IoCache::from_text(&cache.to_text()).expect("partial IoCache snapshot parses");
+        journal.push("fetch", vec![Value::text(key)], Value::Int(reply));
+    }
+
+    let expected = StepResult::Done(Value::Int(231 + 234));
+    assert_eq!(
+        f.step_cached(&args, &journal, &mut cache, &limits)
+            .result
+            .unwrap(),
+        expected
+    );
+    assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_partial_in_pipe_map_filter_eval_map_when_inspected_then_callbacks_work() {
+    use crate::{Limits, PipeStage, PipeTerminal};
+
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "fetch_score",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "charge_item",
+            vec![
+                CommandType::Scalar(BoundaryType::Text),
+                CommandType::Scalar(BoundaryType::Int),
+            ],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+    let src = r#"(fn ^(io _) [^int floor ^int factor ^text currency]
+                   (let [scaled_fetch (fn ^(io _) [mult x] (* (! (fetch_score x)) mult))
+                         p1 (pipe/filter (pipe/from_list '(1 5 10)) (partial <= floor))
+                         p2 (pipe/map p1 (partial * factor))
+                         p3 (pipe/eval_map p2 (partial scaled_fetch factor))
+                         c1 (! (pipe/count p3))
+                         p4 (pipe/eval_map (pipe/once c1) (partial charge_item currency))]
+                     (! (pipe/count p4))))"#;
+    let f = declare_with(&dialect, "pipe_partial", src).unwrap();
+    assert_eq!(f.signature().to_string(), "(int, int, text) -> (io int)");
+
+    let args = [Value::Int(5), Value::Int(2), Value::text("usd")];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let pure_limits = Limits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let step0 = f
+        .step_cached(&args, &journal, &mut cache, &limits)
+        .result
+        .unwrap();
+    let StepResult::Pipe {
+        index: 0,
+        terminal: term0,
+    } = step0
+    else {
+        panic!("expected StepResult::Pipe at index 0");
+    };
+    let PipeTerminal::Count(pipe0) = &term0 else {
+        panic!("expected PipeTerminal::Count at index 0");
+    };
+
+    let stages0: Vec<&PipeStage> = pipe0.stages().collect();
+    let [PipeStage::Filter(filter_fn), PipeStage::Map(map_fn), PipeStage::EvalMap(eval_fn)] =
+        stages0.as_slice()
+    else {
+        panic!("expected [Filter, Map, EvalMap], got {stages0:?}");
+    };
+    assert_eq!(
+        f.apply_func(filter_fn, &[Value::Int(3)], &pure_limits)
+            .result
+            .unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        f.apply_func(filter_fn, &[Value::Int(7)], &pure_limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        f.apply_func(map_fn, &[Value::Int(7)], &pure_limits)
+            .result
+            .unwrap(),
+        Value::Int(14)
+    );
+
+    let mut eval_journal = Journal::new();
+    assert_eq!(
+        f.step_func(eval_fn, &[Value::Int(7)], &eval_journal, &limits)
+            .result
+            .unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch_score".to_string(),
+                args: vec![Value::Int(7)],
+            },
+        }
+    );
+    eval_journal.push("fetch_score", vec![Value::Int(7)], Value::Int(11));
+    assert_eq!(
+        f.step_func(eval_fn, &[Value::Int(7)], &eval_journal, &limits)
+            .result
+            .unwrap(),
+        StepResult::Done(Value::Int(22))
+    );
+
+    cache = IoCache::from_text(&cache.to_text()).expect("pipe partial IoCache snapshot parses");
+    let cmd0 = term0.to_journal_command();
+    journal.push(cmd0.name, cmd0.args, Value::Int(2));
+
+    let step1 = f
+        .step_cached(&args, &journal, &mut cache, &limits)
+        .result
+        .unwrap();
+    let StepResult::Pipe {
+        index: 1,
+        terminal: term1,
+    } = step1
+    else {
+        panic!("expected StepResult::Pipe at index 1");
+    };
+    let PipeTerminal::Count(pipe1) = &term1 else {
+        panic!("expected PipeTerminal::Count at index 1");
+    };
+    let stages1: Vec<&PipeStage> = pipe1.stages().collect();
+    let [PipeStage::EvalMap(cmd_eval_fn)] = stages1.as_slice() else {
+        panic!("expected [EvalMap], got {stages1:?}");
+    };
+
+    let mut cmd_journal = Journal::new();
+    assert_eq!(
+        f.step_func(cmd_eval_fn, &[Value::Int(2)], &cmd_journal, &limits)
+            .result
+            .unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "charge_item".to_string(),
+                args: vec![Value::text("usd"), Value::Int(2)],
+            },
+        }
+    );
+    cmd_journal.push(
+        "charge_item",
+        vec![Value::text("usd"), Value::Int(2)],
+        Value::Int(200),
+    );
+    assert_eq!(
+        f.step_func(cmd_eval_fn, &[Value::Int(2)], &cmd_journal, &limits)
+            .result
+            .unwrap(),
+        StepResult::Done(Value::Int(200))
+    );
+
+    let cmd1 = term1.to_journal_command();
+    journal.push(cmd1.name, cmd1.args, Value::Int(1));
+    let expected = StepResult::Done(Value::Int(1));
+    assert_eq!(
+        f.step_cached(&args, &journal, &mut cache, &limits)
+            .result
+            .unwrap(),
+        expected
+    );
+    assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
+}

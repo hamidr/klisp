@@ -369,3 +369,55 @@ fn non_def_top_level_form_and_non_def_macro_expansion_fail() {
         "{literal_err}"
     );
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_defs_with_partial_when_declared_then_calls_work_and_polymorphic_scc_is_refused() {
+    let source = r#"
+(def pack3 (fn [a b c] (+ (* a 100) (+ (* b 10) c))))
+(def sum_packed (fn [a b xs] (fold + 0 (map (partial pack3 a b) xs))))
+(def main_flat (fn [x] ((partial pack3 1 2) x)))
+(def main_nested (fn [a b c] ((partial (partial pack3 a) b) c)))
+(def main_mapped (fn [a b] (sum_packed a b '(1 2 3))))
+"#;
+    let m = declare_module(&Dialect::new(), "partial_mod", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("partial_mod", source)));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    assert_eq!(
+        m.get("main_flat")
+            .unwrap()
+            .call(&[Value::Int(3)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(123)
+    );
+    assert_eq!(
+        m.get("main_nested")
+            .unwrap()
+            .call(&[Value::Int(4), Value::Int(5), Value::Int(6)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(456)
+    );
+    assert_eq!(
+        m.get("main_mapped")
+            .unwrap()
+            .call(&[Value::Int(2), Value::Int(3)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(231 + 232 + 233)
+    );
+
+    let poly_src = r#"
+(def fix1 (fn [f x] (partial f x)))
+(def main (fn [x] ((fix1 + 1) x)))
+"#;
+    let err = declare_module(&Dialect::new(), "poly_mod", poly_src)
+        .unwrap_err()
+        .render("poly_mod", poly_src);
+    assert!(
+        err.contains("partial") && err.contains("cannot be inferred"),
+        "expected SCC rejection for standalone arity-polymorphic helper, got:\n{err}"
+    );
+}

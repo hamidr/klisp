@@ -1512,3 +1512,48 @@ fn given_loop_binding_shadowing_macro_when_expanded_then_local_shadows_macro() {
         Value::Int(19)
     );
 }
+
+#[test]
+fn given_defsyntax_emitting_multiple_partials_with_different_arities_when_compiled_then_no_pos_collision_and_round_trips(
+) {
+    let limits = Limits::unbounded(10_000);
+    let source = r#"
+(defsyntax dual_partial
+  ([?f2 ?f3 ?a ?b ?c]
+   (+ ((partial ?f2 ?a) ?b)
+      ((partial ?f3 ?a) ?b ?c))))
+
+(fn [x y z]
+  (let [pack3 (fn [a b c] (+ (* a 100) (+ (* b 10) c)))]
+    (dual_partial - pack3 x y z)))
+"#;
+
+    let f = declared(&Dialect::new(), "dual_partial_fn", source);
+    let args = [Value::Int(7), Value::Int(3), Value::Int(2)];
+    let expected = Value::Int((7 - 3) + (7 * 100 + 3 * 10 + 2));
+    assert_eq!(f.call(&args, &limits).result.unwrap(), expected);
+
+    let expanded = f.expanded();
+    assert!(!expanded.contains("defsyntax"), "got: {expanded}");
+    assert!(!expanded.contains("dual_partial"), "got: {expanded}");
+    assert!(expanded.contains("(partial - x)"), "got: {expanded}");
+    assert!(expanded.contains("(partial pack3 x)"), "got: {expanded}");
+
+    let via_empty_dialect = declared(&Dialect::new(), "dual_partial_fn", expanded);
+    assert_eq!(via_empty_dialect.signature(), f.signature());
+    assert_eq!(via_empty_dialect.expanded(), expanded);
+    assert_eq!(
+        via_empty_dialect.call(&args, &limits).result.unwrap(),
+        expected
+    );
+
+    let via_declare = declare("dual_partial_fn", expanded).unwrap();
+    assert_eq!(via_declare.signature(), f.signature());
+    assert_eq!(via_declare.call(&args, &limits).result.unwrap(), expected);
+
+    let artifact_text = f.to_artifact_text();
+    let restored = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    assert_eq!(restored.signature(), f.signature());
+    assert_eq!(restored.expanded(), expanded);
+    assert_eq!(restored.call(&args, &limits).result.unwrap(), expected);
+}

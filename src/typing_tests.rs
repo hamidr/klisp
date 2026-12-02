@@ -815,6 +815,43 @@ fn pipe_type_rules_callback_purity_enforcement() {
     );
 }
 
+#[cfg(feature = "pipe")]
+#[test]
+fn given_await_inside_pure_pipe_callback_partial_arg_when_inferred_then_purity_rejects_it() {
+    for (op, expr) in [
+        (
+            "pipe/map",
+            "(fn ^(io _) [x] (pipe/count (pipe/map (pipe/once x) (partial + (! (get_balance x))))))",
+        ),
+        (
+            "pipe/filter",
+            "(fn ^(io _) [x] (pipe/count (pipe/filter (pipe/once x) (partial < (io/await (get_balance x))))))",
+        ),
+        (
+            "pipe/fold",
+            "(fn ^(io _) [x] (pipe/fold (pipe/once x) 0 (partial (fn [k acc a] (+ k (+ acc a))) (! (get_balance x)))))",
+        ),
+    ] {
+        let err = pipe_refused("f", expr);
+        assert!(
+            err.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
+            "expected purity error for {op}, got: {err}"
+        );
+    }
+
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn ^(io _) [x]
+               (let [add_fetched (fn ^(io _) [base id] (+ base (! (get_balance id))))
+                     p (pipe/eval_map (pipe/once (+ x 1))
+                                      (partial add_fetched (! (get_balance x))))]
+                 (! (pipe/fold p 0 +))))"
+        ),
+        "(int) -> (io int)"
+    );
+}
+
 #[test]
 fn given_map_builtins_when_inferred_then_signatures_match_adr_015() {
     assert_eq!(sig("f", r#"(fn [k] (get {"a" 1} k))"#), "(text) -> int?");
