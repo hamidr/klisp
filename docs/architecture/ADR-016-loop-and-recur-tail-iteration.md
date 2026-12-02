@@ -137,7 +137,7 @@ artifact format version bumps.
 
 - [x] T1 Implement `loop` and `recur` across `src/ast.rs`, `src/lower.rs`, `src/typer.rs`, and `src/bytecode.rs` (irrefutable patterns, `loop`/`fn` targets, tail-position/arity/type/exit-path checking, `StoreLocal`/`TryMatch` + `Jump`, `collect_lambda_captures`) with lowering, typing, execution, closure-capture, fuel, and artifact round-trip tests
 - [x] T2 Add `hygiene_loop` in `src/macros.rs` (`macros` feature) so `defsyntax` macros emitting `loop` rename template bindings hygienically, with macro hygiene and `CompiledFn::expanded()` tests in `src/macro_tests.rs` (after: T1)
-- [ ] T3 Add `!`/`io/await` and `IoCache` snapshot/resume mid-loop tests for `loop` and `fn`-targeted `recur` in `src/io_tests.rs` (verifying `Op::WrapIoDone` is not double-applied on `^(io _)` `fn`-recur) (after: T1)
+- [x] T3 Add `!`/`io/await` and `IoCache` snapshot/resume mid-loop tests for `loop` and `fn`-targeted `recur` in `src/io_tests.rs` (verifying `Op::WrapIoDone` is not double-applied on `^(io _)` `fn`-recur) (after: T1)
 - [ ] T4 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for `loop` and `recur` (after: T1, T2)
 - [x] G1 `cargo test` passes covering scalar/tuple `loop`/`recur`, nested loops, `fn`-targeted `recur`, closure capture isolation, fuel exhaustion, compile-time rejections, and artifact round-trip verifying `verify_chunk_stack` accepts backward jumps (after: T1)
 - [ ] G2 `cargo test --all-features` passes covering `!`/`io/await` + `IoCache` snapshot/resume inside `loop`/`fn`-`recur` and `hygiene_loop` macro tests (after: T2, T3)

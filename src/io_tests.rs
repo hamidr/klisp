@@ -3805,3 +3805,283 @@ fn given_malformed_artifact_pipe_stage_when_decoding_then_it_is_rejected() {
         );
     }
 }
+
+#[test]
+fn given_loop_with_await_and_tuple_bindings_when_snapshotted_mid_loop_then_resume_and_cold_replay_match(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let src = "(fn ^(io _) [start count]
+                 (loop [[i remaining] [start count]
+                        acc 0]
+                   (if (<= remaining 0)
+                     (+ (* i 10000) acc)
+                     (let [v (if (= (% remaining 2) 0)
+                               (! (fetch i))
+                               (io/await (fetch i)))]
+                       (recur [(+ i 1) (- remaining 1)] (+ acc v))))))";
+    let compiled = declare_with(&dialect, "loop_fetch", src).unwrap();
+    assert_eq!(compiled.signature().to_string(), "(int, int) -> (io int)");
+
+    let artifact_text = compiled.to_artifact_text();
+    let f = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+
+    let args = [Value::Int(10), Value::Int(4)];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let mut saw_fuel_saving = false;
+
+    for (expected_idx, (arg_i, response)) in [(10, 100), (11, 200), (12, 300), (13, 400)]
+        .into_iter()
+        .enumerate()
+    {
+        let cached = f.step_cached(&args, &journal, &mut cache, &limits);
+        let uncached = f.step(&args, &journal, &limits);
+        assert_eq!(cached.result, uncached.result);
+        assert_eq!(
+            cached.result.unwrap(),
+            StepResult::Command {
+                index: expected_idx,
+                command: Command {
+                    name: "fetch".to_string(),
+                    args: vec![Value::Int(arg_i)],
+                },
+            }
+        );
+        if expected_idx >= 2 && cached.fuel_used < uncached.fuel_used {
+            saw_fuel_saving = true;
+        }
+
+        let snap_text = cache.to_text();
+        cache = IoCache::from_text(&snap_text).expect("mid-loop cache snapshot parses");
+        journal.push("fetch", vec![Value::Int(arg_i)], Value::Int(response));
+    }
+
+    assert!(
+        saw_fuel_saving,
+        "resuming mid-loop from IoCache snapshot should consume less fuel than cold replay"
+    );
+
+    let f_resumed = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    let cached_done = f_resumed.step_cached(&args, &journal, &mut cache, &limits);
+    let expected = StepResult::Done(Value::Int(141_000));
+    assert_eq!(cached_done.result.unwrap(), expected);
+
+    let journal_text = journal.to_text();
+    let decoded_journal = Journal::from_text(&journal_text).expect("journal round-trips");
+    let cold_done = f_resumed.step(&args, &decoded_journal, &limits);
+    assert_eq!(cold_done.result.unwrap(), expected);
+    assert!(
+        cached_done.fuel_used < cold_done.fuel_used,
+        "cached final step fuel {} must be less than cold replay fuel {}",
+        cached_done.fuel_used,
+        cold_done.fuel_used
+    );
+}
+
+#[test]
+fn given_io_fn_with_fn_targeted_recur_and_await_when_snapshotted_mid_recursion_then_wrap_io_done_runs_once(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let src = "(fn ^(io _) [n acc]
+                 (if (<= n 0)
+                   acc
+                   (let [v (if (= (% n 2) 0)
+                             (! (fetch n))
+                             (io/await (fetch n)))]
+                     (recur (- n 1) (+ acc v)))))";
+    let compiled = declare_with(&dialect, "recur_fetch", src).unwrap();
+    assert_eq!(compiled.signature().to_string(), "(int, int) -> (io int)");
+
+    let artifact_text = compiled.to_artifact_text();
+    assert_eq!(
+        artifact_text.matches("wrap_io_done").count(),
+        1,
+        "fn-targeted recur chunk should contain exactly one WrapIoDone opcode: {artifact_text}"
+    );
+    let f = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+
+    let args = [Value::Int(4), Value::Int(5)];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let mut saw_fuel_saving = false;
+
+    for (expected_idx, (arg_n, response)) in
+        [(4, 40), (3, 30), (2, 20), (1, 10)].into_iter().enumerate()
+    {
+        let cached = f.step_cached(&args, &journal, &mut cache, &limits);
+        let uncached = f.step(&args, &journal, &limits);
+        assert_eq!(cached.result, uncached.result);
+        assert_eq!(
+            cached.result.unwrap(),
+            StepResult::Command {
+                index: expected_idx,
+                command: Command {
+                    name: "fetch".to_string(),
+                    args: vec![Value::Int(arg_n)],
+                },
+            }
+        );
+        if expected_idx >= 2 && cached.fuel_used < uncached.fuel_used {
+            saw_fuel_saving = true;
+        }
+
+        let snap_text = cache.to_text();
+        cache = IoCache::from_text(&snap_text).expect("mid-recur cache snapshot parses");
+        journal.push("fetch", vec![Value::Int(arg_n)], Value::Int(response));
+    }
+
+    assert!(
+        saw_fuel_saving,
+        "resuming mid-recursion from IoCache snapshot should consume less fuel than cold replay"
+    );
+
+    let f_resumed = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    let cached_done = f_resumed.step_cached(&args, &journal, &mut cache, &limits);
+    let expected = StepResult::Done(Value::Int(105));
+    assert_eq!(cached_done.result.unwrap(), expected);
+
+    let cold_done = f_resumed.step(&args, &journal, &limits);
+    assert_eq!(cold_done.result.unwrap(), expected);
+    assert!(
+        cached_done.fuel_used < cold_done.fuel_used,
+        "cached final step fuel {} must be less than cold replay fuel {}",
+        cached_done.fuel_used,
+        cold_done.fuel_used
+    );
+}
+
+#[test]
+fn given_nested_capturing_io_fn_with_recur_when_awaited_across_snapshots_then_captures_and_wrap_io_done_hold(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let src = "(fn ^(io _) [n base]
+                 (let [worker (fn ^(io _) [k acc]
+                                (if (<= k 0)
+                                  (+ acc base)
+                                  (recur (- k 1) (+ acc (! (fetch k))))))]
+                   (! (worker n 0))))";
+    let compiled = declare_with(&dialect, "nested_recur_fetch", src).unwrap();
+    assert_eq!(compiled.signature().to_string(), "(int, int) -> (io int)");
+
+    let artifact_text = compiled.to_artifact_text();
+    let f = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
+
+    let args = [Value::Int(3), Value::Int(7)];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    for (expected_idx, (arg_k, response)) in [(3, 30), (2, 20), (1, 10)].into_iter().enumerate() {
+        let step = f.step_cached(&args, &journal, &mut cache, &limits);
+        assert_eq!(
+            step.result.unwrap(),
+            StepResult::Command {
+                index: expected_idx,
+                command: Command {
+                    name: "fetch".to_string(),
+                    args: vec![Value::Int(arg_k)],
+                },
+            }
+        );
+        let snap = cache.to_text();
+        cache = IoCache::from_text(&snap).expect("nested recur snapshot parses");
+        journal.push("fetch", vec![Value::Int(arg_k)], Value::Int(response));
+    }
+
+    let expected = StepResult::Done(Value::Int(67));
+    assert_eq!(
+        f.step_cached(&args, &journal, &mut cache, &limits)
+            .result
+            .unwrap(),
+        expected
+    );
+    assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
+}
+
+#[test]
+fn given_loop_with_await_io_catch_when_command_fails_mid_loop_then_catch_recovers_and_continues_after_snapshot(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "fetch",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let src = "(fn ^(io _) [n]
+                 (loop [i n acc 0]
+                   (if (<= i 0)
+                     acc
+                     (let [v (! (io/catch (fetch i) (fn [err] (io/done -1))))]
+                       (recur (- i 1) (+ acc v))))))";
+    let f = declare_with(&dialect, "catch_loop", src).unwrap();
+    assert_eq!(f.signature().to_string(), "(int) -> (io int)");
+
+    let args = [Value::Int(3)];
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let s0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s0.result.unwrap(),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "fetch".to_string(),
+                args: vec![Value::Int(3)],
+            },
+        }
+    );
+    cache = IoCache::from_text(&cache.to_text()).expect("snapshot after step 0 parses");
+    journal.push("fetch", vec![Value::Int(3)], Value::Int(30));
+
+    let s1 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s1.result.unwrap(),
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "fetch".to_string(),
+                args: vec![Value::Int(2)],
+            },
+        }
+    );
+    cache = IoCache::from_text(&cache.to_text()).expect("snapshot after step 1 parses");
+    journal.push_error("fetch", vec![Value::Int(2)], "boom");
+
+    let s2 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert_eq!(
+        s2.result.unwrap(),
+        StepResult::Command {
+            index: 2,
+            command: Command {
+                name: "fetch".to_string(),
+                args: vec![Value::Int(1)],
+            },
+        }
+    );
+    cache = IoCache::from_text(&cache.to_text()).expect("snapshot after step 2 parses");
+    journal.push("fetch", vec![Value::Int(1)], Value::Int(10));
+
+    let expected = StepResult::Done(Value::Int(39));
+    assert_eq!(
+        f.step_cached(&args, &journal, &mut cache, &limits)
+            .result
+            .unwrap(),
+        expected
+    );
+    assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
+}
