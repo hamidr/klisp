@@ -6,20 +6,23 @@ klisp provides hygienic pattern macros via `defsyntax` (`?x` pattern variables
 and `...` repetition) rather than arbitrary compile-time `defmacro` code
 execution. Macro expansion is strictly bounded in depth and output node count.
 
-## Standard prelude
+## Standard and composable preludes
 
-`STANDARD_PRELUDE` is never loaded by default. Opt in on a `Dialect` with
-`Dialect::with_standard_prelude()`:
+Preludes are never loaded by default. Opt in on a `Dialect` with
+`Dialect::with_standard_prelude()` (which loads only the slices matching
+enabled Cargo features) or compose individual slices:
 
-- **Function and IO sugar**: `pred`, `action`, `io/do`.
-- **Threading**: `->`, `->>`, `as->` (accepting both `(f args ...)` and
-  bare-symbol `f` steps).
-- **Option threading and binding**: `some->`, `some->>` (short-circuiting on
-  `nil` without double-wrapping `option`), `if_let`
-  (`(if_let [x opt] then else)`), and `when_let` (`(when_let [x opt] body)`
-  returning `(option R)`).
-- **Module sugar**: `defn` for top-level definitions in `declare_module`,
-  supporting plain `(defn name [params] body)`, scalar return hints
+- **`CORE_PRELUDE` / `with_core_prelude()`** (`macros`): pure body macros
+  `->`, `->>`, `as->` (accepting both `(f args ...)` and bare-symbol `f`
+  steps), `some->`, `some->>` (short-circuiting on `nil` without
+  double-wrapping `option`), `if_let` (`(if_let [x opt] then else)`), and
+  `when_let` (`(when_let [x opt] body)` returning `(option R)`).
+- **`PRED_PRELUDE`** (`macros`): `pred` role sugar (`(fn ^bool [params] body)`).
+- **`IO_PRELUDE` / `with_io_prelude()`** (`macros` + `io`): `action` and
+  `io/do`.
+- **`MODULE_PRELUDE` / `with_module_prelude()`** (`macros` + `modules`): `defn`
+  for top-level definitions in `declare_module`, supporting plain
+  `(defn name [params] body)`, scalar return hints
   `(defn name ^ret [params] body)`, closed record return hints
   `(defn name ^{:age int :name text} [params] body)`, and
   `(defn name ^(io _) [params] body)`.

@@ -616,7 +616,27 @@ fn standard_prelude_is_opt_in_and_loads_without_io() {
     assert!(default_dialect.preludes().is_empty());
 
     let dialect = Dialect::new().with_standard_prelude();
-    assert_eq!(dialect.preludes(), &[crate::STANDARD_PRELUDE.to_string()]);
+    #[allow(unused_mut)]
+    let mut expected = vec![
+        crate::PRED_PRELUDE.to_string(),
+        crate::CORE_PRELUDE.to_string(),
+    ];
+    #[cfg(feature = "io")]
+    expected.push(crate::IO_PRELUDE.to_string());
+    #[cfg(feature = "modules")]
+    expected.push(crate::MODULE_PRELUDE.to_string());
+    assert_eq!(dialect.preludes(), expected.as_slice());
+
+    #[cfg(not(feature = "io"))]
+    {
+        let err = declare_with(&dialect, "no_io", "(fn [x] (io/do [y (+ x 1)] y))").unwrap_err();
+        assert!(err.message.contains("io/do"), "{err:?}");
+    }
+    #[cfg(not(feature = "modules"))]
+    {
+        let err = declare_with(&dialect, "no_mod", "(defn f [x] (+ x 1))").unwrap_err();
+        assert!(err.message.contains("defn"), "{err:?}");
+    }
 
     let f = declared(&dialect, "adult", "(pred [age] (>= age 18))");
     assert_eq!(f.signature().to_string(), "(int) -> bool");
@@ -1683,4 +1703,73 @@ fn defsyntax_hygiene_with_record_patterns_and_command_type_record_io() {
         f.step(&args, &journal, &limits).result.unwrap(),
         StepResult::Done(Value::Int(42))
     );
+}
+
+#[test]
+fn core_prelude_exposes_only_pure_body_macros() {
+    let dialect = Dialect::new().with_core_prelude();
+    assert_eq!(dialect.preludes(), &[crate::CORE_PRELUDE.to_string()]);
+
+    let limits = Limits::unbounded(1_000);
+    let f = declared(
+        &dialect,
+        "pipe_opt",
+        "(fn [x] (if_let [v (some-> (if (> x 0) (some x) nil) ((fn [n] (some (+ n 1)))))] (-> v (* 2)) 0))",
+    );
+    assert_eq!(
+        f.call(&[Value::Int(4)], &limits).result.unwrap(),
+        Value::Int(10)
+    );
+    assert_eq!(
+        f.call(&[Value::Int(0)], &limits).result.unwrap(),
+        Value::Int(0)
+    );
+
+    let no_pred = declare_with(&dialect, "p", "(pred [x] (> x 0))").unwrap_err();
+    assert!(no_pred.message.contains("pred"), "{no_pred:?}");
+    let no_io = declare_with(&dialect, "d", "(fn [x] (io/do [y (+ x 1)] y))").unwrap_err();
+    assert!(no_io.message.contains("io/do"), "{no_io:?}");
+    let no_defn = declare_with(&dialect, "m", "(defn f [x] (+ x 1))").unwrap_err();
+    assert!(no_defn.message.contains("defn"), "{no_defn:?}");
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn io_prelude_works_standalone() {
+    let dialect = io_do_dialect().with_io_prelude();
+    assert_eq!(dialect.preludes(), &[crate::IO_PRELUDE.to_string()]);
+    let f = declared(
+        &dialect,
+        "load",
+        "(action [k] (io/do [id (fetch_id k)] (io/done (+ id 1))))",
+    );
+    assert_eq!(f.signature().to_string(), "(text) -> (io int)");
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn module_prelude_works_standalone() {
+    let dialect = Dialect::new().with_module_prelude();
+    assert_eq!(dialect.preludes(), &[crate::MODULE_PRELUDE.to_string()]);
+    let m = crate::declare_module(&dialect, "m", "(defn inc ^int [^int x] (+ x 1))").unwrap();
+    let f = m.get("inc").unwrap();
+    assert_eq!(
+        f.call(&[Value::Int(4)], &Limits::unbounded(1_000))
+            .result
+            .unwrap(),
+        Value::Int(5)
+    );
+}
+
+#[cfg(all(feature = "io", feature = "modules"))]
+#[test]
+fn standard_prelude_matches_all_slices() {
+    let combined = format!(
+        "{}\n\n{}\n\n{}\n\n{}",
+        crate::PRED_PRELUDE.trim_end(),
+        crate::IO_PRELUDE.trim_end(),
+        crate::CORE_PRELUDE.trim_end(),
+        crate::MODULE_PRELUDE.trim_end(),
+    );
+    assert_eq!(crate::STANDARD_PRELUDE.trim_end(), combined);
 }

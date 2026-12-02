@@ -76,16 +76,40 @@ pub use value::{
 };
 pub use value::{Key, ListVal, Value};
 
-/// Opt-in standard prelude defining function, IO, threading, option, and module macros:
+/// Opt-in predicate role macro (`pred`) expanding to `(fn ^bool [params] body)`.
+#[cfg(feature = "macros")]
+pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");
+
+/// Opt-in pure body macros usable in any dialect with `macros` enabled:
 ///
-/// - Function and IO sugar: `pred`, `action`, `io/do`
 /// - Threading: `->`, `->>`, `as->`
 /// - Option threading and binding: `some->`, `some->>`, `if_let`, `when_let`
-/// - Module sugar: `defn` (plain `[params]`, scalar return hint `^ret`, closed
-///   record hint `^{:k T}`, and `^(io _)`)
 ///
-/// This prelude is never loaded by default. Register it on a [`Dialect`] with
-/// [`Dialect::with_standard_prelude`] or [`Dialect::prelude`].
+/// Register it on a [`Dialect`] with [`Dialect::with_core_prelude`] or
+/// [`Dialect::prelude`].
+#[cfg(feature = "macros")]
+pub const CORE_PRELUDE: &str = include_str!("../prelude/core.klisp");
+
+/// Opt-in IO macros (`action`, `io/do`) requiring the `io` feature.
+///
+/// Register it on a [`Dialect`] with [`Dialect::with_io_prelude`] or
+/// [`Dialect::prelude`].
+#[cfg(all(feature = "macros", feature = "io"))]
+pub const IO_PRELUDE: &str = include_str!("../prelude/io.klisp");
+
+/// Opt-in module definition macro (`defn`) requiring the `modules` feature.
+///
+/// Register it on a [`Dialect`] with [`Dialect::with_module_prelude`] or
+/// [`Dialect::prelude`].
+#[cfg(all(feature = "macros", feature = "modules"))]
+pub const MODULE_PRELUDE: &str = include_str!("../prelude/module.klisp");
+
+/// Full standard prelude source combining `PRED_PRELUDE`, `IO_PRELUDE`,
+/// `CORE_PRELUDE`, and `MODULE_PRELUDE`.
+///
+/// Prefer [`Dialect::with_standard_prelude`] (which registers only the slices
+/// matching enabled Cargo features) or [`Dialect::with_core_prelude`] for pure
+/// body macros without role, IO, or module macros.
 #[cfg(feature = "macros")]
 pub const STANDARD_PRELUDE: &str = include_str!("../prelude/standard.klisp");
 
@@ -185,15 +209,40 @@ impl Dialect {
         self
     }
 
-    /// Registers the opt-in [`STANDARD_PRELUDE`] (`pred`, `action`, `io/do`,
-    /// `->`, `->>`, `as->`, `some->`, `some->>`, `if_let`, `when_let`, `defn`).
+    /// Registers [`CORE_PRELUDE`] (`->`, `->>`, `as->`, `some->`, `some->>`,
+    /// `if_let`, `when_let`) without role, IO, or module macros.
+    #[cfg(feature = "macros")]
+    pub fn with_core_prelude(self) -> Self {
+        self.prelude(CORE_PRELUDE)
+    }
+
+    /// Registers [`IO_PRELUDE`] (`action`, `io/do`).
+    #[cfg(all(feature = "macros", feature = "io"))]
+    pub fn with_io_prelude(self) -> Self {
+        self.prelude(IO_PRELUDE)
+    }
+
+    /// Registers [`MODULE_PRELUDE`] (`defn`).
+    #[cfg(all(feature = "macros", feature = "modules"))]
+    pub fn with_module_prelude(self) -> Self {
+        self.prelude(MODULE_PRELUDE)
+    }
+
+    /// Registers the opt-in standard prelude slices matching the enabled Cargo
+    /// features: [`PRED_PRELUDE`] (`pred`) and [`CORE_PRELUDE`] (`->`, `->>`,
+    /// `as->`, `some->`, `some->>`, `if_let`, `when_let`), plus `IO_PRELUDE`
+    /// (`action`, `io/do`) when `io` is enabled and `MODULE_PRELUDE` (`defn`)
+    /// when `modules` is enabled.
     ///
-    /// The standard prelude is never loaded by default; hosts call this method
-    /// when they want the standard function-kind, IO, threading, option, and
-    /// `defn` macros in scope.
+    /// The standard prelude is never loaded by default.
     #[cfg(feature = "macros")]
     pub fn with_standard_prelude(self) -> Self {
-        self.prelude(STANDARD_PRELUDE)
+        let dialect = self.prelude(PRED_PRELUDE).with_core_prelude();
+        #[cfg(feature = "io")]
+        let dialect = dialect.with_io_prelude();
+        #[cfg(feature = "modules")]
+        let dialect = dialect.with_module_prelude();
+        dialect
     }
 
     /// Returns the registered macro prelude sources in registration order.

@@ -1,0 +1,9 @@
+(defsyntax action
+  ([?params ?body]
+   (fn ^(io _) ?params ?body)))
+
+(defsyntax io/do
+  ([[] ?body]
+   ?body)
+  ([[?x ?m ?rest ...] ?body]
+   (io/then ?m (fn [?x] (io/do [?rest ...] ?body)))))

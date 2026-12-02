@@ -1,0 +1,7 @@
+(defsyntax defn
+  ([?name [?params ...] ?body]
+   (def ?name (fn [?params ...] ?body)))
+  ([?name ?hint [?params ...] ?body]
+   (def ?name (fn ?hint [?params ...] ?body)))
+  ([?name ^ ?hint [?params ...] ?body]
+   (def ?name (fn ^ ?hint [?params ...] ?body))))

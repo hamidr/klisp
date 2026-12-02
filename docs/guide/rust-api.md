@@ -24,8 +24,10 @@ limits. Builder methods:
 - `command(CommandSig)` (`io`): register an IO command callable from `^(io _)`
   functions.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
-- `prelude(source)` / `with_standard_prelude()` (`macros`): register `defsyntax`
-  preludes.
+- `prelude(source)` / `with_core_prelude()` / `with_standard_prelude()`
+  (`macros`), plus `with_io_prelude()` (`io`) and `with_module_prelude()`
+  (`modules`): register `defsyntax` preludes. `with_standard_prelude()`
+  registers only the slices matching enabled Cargo features.
 - `with_expansion_limits(ExpansionLimits)` (`macros`): bound macro expansion
   depth and node count (`DEFAULT_MAX_EXPANSION_DEPTH`,
   `DEFAULT_MAX_EXPANSION_NODES`).

@@ -1,0 +1,58 @@
+(defsyntax ->
+  ([?x]
+   ?x)
+  ([?x (?f ?args ...) ?rest ...]
+   (-> (?f ?x ?args ...) ?rest ...))
+  ([?x ?f ?rest ...]
+   (-> (?f ?x) ?rest ...)))
+
+(defsyntax ->>
+  ([?x]
+   ?x)
+  ([?x (?f ?args ...) ?rest ...]
+   (->> (?f ?args ... ?x) ?rest ...))
+  ([?x ?f ?rest ...]
+   (->> (?f ?x) ?rest ...)))
+
+(defsyntax as->
+  ([?expr ?name]
+   ?expr)
+  ([?expr ?name ?step ?rest ...]
+   (let [?name ?expr]
+     (as-> ?step ?name ?rest ...))))
+
+(defsyntax some->
+  ([?x]
+   ?x)
+  ([?x (?f ?args ...) ?rest ...]
+   (match ?x
+     nil nil
+     (some v) (some-> (?f v ?args ...) ?rest ...)))
+  ([?x ?f ?rest ...]
+   (match ?x
+     nil nil
+     (some v) (some-> (?f v) ?rest ...))))
+
+(defsyntax some->>
+  ([?x]
+   ?x)
+  ([?x (?f ?args ...) ?rest ...]
+   (match ?x
+     nil nil
+     (some v) (some->> (?f ?args ... v) ?rest ...)))
+  ([?x ?f ?rest ...]
+   (match ?x
+     nil nil
+     (some v) (some->> (?f v) ?rest ...))))
+
+(defsyntax if_let
+  ([[?x ?opt] ?then ?else]
+   (match ?opt
+     nil ?else
+     (some ?x) ?then)))
+
+(defsyntax when_let
+  ([[?x ?opt] ?body]
+   (match ?opt
+     nil nil
+     (some ?x) (some ?body))))
