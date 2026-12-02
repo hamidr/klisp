@@ -1402,3 +1402,113 @@ fn standard_prelude_new_macros_expanded_round_trip() {
         );
     }
 }
+
+#[test]
+fn given_defsyntax_emitting_loop_when_caller_has_same_names_then_bindings_are_hygienic() {
+    let limits = Limits::unbounded(10_000);
+
+    let scalar_source = r#"
+(defsyntax repeat_sum
+  ([?n ?expr]
+   (loop [acc 0 i ?n]
+     (if (<= i 0) acc (recur (+ acc ?expr) (- i 1))))))
+
+(fn [acc i]
+  (repeat_sum i (+ acc i)))
+"#;
+    let f = declared(&Dialect::new(), "repeat_sum_fn", scalar_source);
+    assert_eq!(
+        f.call(&[Value::Int(10), Value::Int(4)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(56)
+    );
+
+    let seq_init_source = r#"
+(defsyntax loop_seq
+  ([?x ?body]
+   (loop [a ?x b (+ a 1)]
+     (if (<= b 0) (+ a ?body) (recur (- a 1) (- b 1))))))
+
+(fn [a b]
+  (loop_seq a (+ a b)))
+"#;
+    let g = declared(&Dialect::new(), "loop_seq_fn", seq_init_source);
+    assert_eq!(
+        g.call(&[Value::Int(2), Value::Int(10)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(11)
+    );
+
+    let tuple_source = r#"
+(defsyntax loop_pair
+  ([?pair ?body]
+   (loop [[a b] ?pair]
+     (if (<= b 0) (+ a ?body) (recur [(+ a 1) (- b 1)])))))
+
+(fn [a b]
+  (loop_pair [10 3] (+ a b)))
+"#;
+    let h = declared(&Dialect::new(), "loop_pair_fn", tuple_source);
+    assert_eq!(
+        h.call(&[Value::Int(100), Value::Int(200)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(313)
+    );
+}
+
+#[test]
+fn given_defsyntax_emitting_loop_when_expanded_then_bare_dialect_round_trips() {
+    let limits = Limits::unbounded(10_000);
+    let source = r#"
+(defsyntax repeat_sum
+  ([?n ?expr]
+   (loop [acc 0 i ?n]
+     (if (<= i 0) acc (recur (+ acc ?expr) (- i 1))))))
+
+(fn [acc i]
+  (repeat_sum i (+ acc i)))
+"#;
+    let f = declared(&Dialect::new(), "repeat_sum_rt", source);
+    let expanded = f.expanded();
+    assert!(!expanded.contains("defsyntax"), "got: {expanded}");
+    assert!(!expanded.contains("repeat_sum"), "got: {expanded}");
+    assert!(expanded.contains("(loop "), "got: {expanded}");
+    assert!(expanded.contains("(recur "), "got: {expanded}");
+    assert!(expanded.contains("acc__m"), "got: {expanded}");
+    assert!(expanded.contains("i__m"), "got: {expanded}");
+
+    let redeclared = declared(&Dialect::new(), "repeat_sum_rt", expanded);
+    assert_eq!(redeclared.signature(), f.signature());
+    assert_eq!(redeclared.expanded(), expanded);
+    assert_eq!(
+        redeclared
+            .call(&[Value::Int(10), Value::Int(4)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(56)
+    );
+}
+
+#[test]
+fn given_loop_binding_shadowing_macro_when_expanded_then_local_shadows_macro() {
+    let dialect = Dialect::new()
+        .prelude("(defsyntax add ([?a ?b] (+ ?a ?b)) ([?a ?b ...] (+ ?a (add ?b ...))))");
+    let limits = Limits::unbounded(1_000);
+
+    let via_loop = "(fn [x] (loop [add (fn [a b] (* a b))] (add x 4)))";
+    let f = declared(&dialect, "loop_shadow", via_loop);
+    assert_eq!(
+        f.call(&[Value::Int(3)], &limits).result.unwrap(),
+        Value::Int(12)
+    );
+
+    let sequential = "(fn [x] (loop [y (add x 4) add (fn [a b] (* a b))] (+ y (add x 4))))";
+    let g = declared(&dialect, "loop_shadow_seq", sequential);
+    assert_eq!(
+        g.call(&[Value::Int(3)], &limits).result.unwrap(),
+        Value::Int(19)
+    );
+}

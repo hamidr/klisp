@@ -491,6 +491,7 @@ fn hygiene_list(
         match head.as_ref() {
             "fn" => return hygiene_fn(items, pos, renames, state),
             "let" => return hygiene_let(items, pos, renames, state),
+            "loop" => return hygiene_loop(items, pos, renames, state),
             "match" => return hygiene_match(items, pos, renames, state),
             _ => {}
         }
@@ -609,6 +610,15 @@ fn hygiene_let(
         out.push(hygiene_node(rest, &inner, state));
     }
     Syntax::new(SyntaxKind::List(out), pos)
+}
+
+fn hygiene_loop(
+    items: &[Syntax],
+    pos: Pos,
+    renames: &HashMap<Arc<str>, Arc<str>>,
+    state: &mut Expander,
+) -> Syntax {
+    hygiene_let(items, pos, renames, state)
 }
 
 fn hygiene_match(
@@ -973,7 +983,7 @@ fn expand_list(
         }
         match head.as_ref() {
             "fn" => return expand_fn(items, pos, locals, depth, state),
-            "let" => return expand_let(items, pos, locals, depth, state),
+            "let" | "loop" => return expand_let(items, pos, locals, depth, state),
             "match" => return expand_match(items, pos, locals, depth, state),
             _ => {}
         }
@@ -1089,7 +1099,7 @@ fn expand_let(
 ) -> Result<Syntax, Diagnostic> {
     let mut out = Vec::with_capacity(items.len());
     let mut iter = items.into_iter();
-    out.push(iter.next().expect("let head"));
+    out.push(iter.next().expect("let or loop head"));
     let mut inner = locals.clone();
     if let Some(binds_node) = iter.next() {
         let bpos = binds_node.pos;
