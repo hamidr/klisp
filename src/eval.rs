@@ -752,6 +752,76 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_call_inline<const N: usize>(
+        &mut self,
+        callee: Value,
+        args: [Value; N],
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+        #[cfg(feature = "io")] can_await: bool,
+    ) -> Result<Option<VmStep>, Stop> {
+        match callee {
+            Value::Func(Func(Callable::Builtin(b))) => {
+                if let Some(res) = self.try_builtin_slice(b, &args, pos) {
+                    stack.push(res?);
+                    return Ok(None);
+                }
+                let args = args.into_iter().collect();
+                #[cfg(feature = "io")]
+                if can_await {
+                    return self
+                        .invoke_builtin_in_vm(b, args, pos, frames, stack, base_depth, false);
+                }
+                if let Some(res) = self.push_call(
+                    Value::Func(Func(Callable::Builtin(b))),
+                    args,
+                    pos,
+                    frames,
+                    stack,
+                    base_depth,
+                    false,
+                    #[cfg(feature = "io")]
+                    can_await,
+                )? {
+                    return Ok(Some(VmStep::Done(res)));
+                }
+                Ok(None)
+            }
+            Value::Func(Func(Callable::Closure {
+                chunk_id,
+                ref captures,
+            })) => {
+                if base_depth + frames.len() >= self.limits.max_depth {
+                    return body_error("recursion too deep", pos);
+                }
+                let new_frame =
+                    self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())?;
+                frames.push(new_frame);
+                self.depth = base_depth + frames.len();
+                Ok(None)
+            }
+            other => {
+                if let Some(res) = self.push_call(
+                    other,
+                    args.into_iter().collect(),
+                    pos,
+                    frames,
+                    stack,
+                    base_depth,
+                    false,
+                    #[cfg(feature = "io")]
+                    can_await,
+                )? {
+                    return Ok(Some(VmStep::Done(res)));
+                }
+                Ok(None)
+            }
+        }
+    }
+
     #[cfg(feature = "io")]
     #[allow(clippy::too_many_arguments)]
     fn invoke_builtin_in_vm(
@@ -866,34 +936,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                     let call_pos = *pos;
                     *index += 1;
                     self.spend(1)?;
-                    #[cfg(feature = "io")]
-                    if can_await {
-                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                            return self.invoke_builtin_in_vm(
-                                *b,
-                                vec![item],
-                                call_pos,
-                                frames,
-                                stack,
-                                base_depth,
-                                false,
-                            );
-                        }
-                    }
-                    if let Some(res) = self.push_call(
+                    return self.push_call_inline(
                         callee,
-                        vec![item],
+                        [item],
                         call_pos,
                         frames,
                         stack,
                         base_depth,
-                        false,
                         #[cfg(feature = "io")]
                         can_await,
-                    )? {
-                        return Ok(Some(VmStep::Done(res)));
-                    }
-                    return Ok(None);
+                    );
                 }
                 let finished = Value::list(std::mem::take(out));
                 frames.pop();
@@ -937,34 +989,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                     *pending = Some(item.clone());
                     *index += 1;
                     self.spend(1)?;
-                    #[cfg(feature = "io")]
-                    if can_await {
-                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                            return self.invoke_builtin_in_vm(
-                                *b,
-                                vec![item],
-                                call_pos,
-                                frames,
-                                stack,
-                                base_depth,
-                                false,
-                            );
-                        }
-                    }
-                    if let Some(res) = self.push_call(
+                    return self.push_call_inline(
                         callee,
-                        vec![item],
+                        [item],
                         call_pos,
                         frames,
                         stack,
                         base_depth,
-                        false,
                         #[cfg(feature = "io")]
                         can_await,
-                    )? {
-                        return Ok(Some(VmStep::Done(res)));
-                    }
-                    return Ok(None);
+                    );
                 }
                 let finished = Value::list(std::mem::take(out));
                 frames.pop();
@@ -988,34 +1022,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                     let call_pos = *pos;
                     *index += 1;
                     self.spend(1)?;
-                    #[cfg(feature = "io")]
-                    if can_await {
-                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                            return self.invoke_builtin_in_vm(
-                                *b,
-                                vec![item, acc],
-                                call_pos,
-                                frames,
-                                stack,
-                                base_depth,
-                                false,
-                            );
-                        }
-                    }
-                    if let Some(res) = self.push_call(
+                    return self.push_call_inline(
                         callee,
-                        vec![item, acc],
+                        [item, acc],
                         call_pos,
                         frames,
                         stack,
                         base_depth,
-                        false,
                         #[cfg(feature = "io")]
                         can_await,
-                    )? {
-                        return Ok(Some(VmStep::Done(res)));
-                    }
-                    return Ok(None);
+                    );
                 }
                 let finished = stack.pop().expect("final fold accumulator on stack");
                 frames.pop();
@@ -1030,34 +1046,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if let Some((callee, arg)) = pending.take() {
                     let call_pos = *pos;
                     self.spend(1)?;
-                    #[cfg(feature = "io")]
-                    if can_await {
-                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                            return self.invoke_builtin_in_vm(
-                                *b,
-                                vec![arg],
-                                call_pos,
-                                frames,
-                                stack,
-                                base_depth,
-                                false,
-                            );
-                        }
-                    }
-                    if let Some(res) = self.push_call(
+                    return self.push_call_inline(
                         callee,
-                        vec![arg],
+                        [arg],
                         call_pos,
                         frames,
                         stack,
                         base_depth,
-                        false,
                         #[cfg(feature = "io")]
                         can_await,
-                    )? {
-                        return Ok(Some(VmStep::Done(res)));
-                    }
-                    return Ok(None);
+                    );
                 }
                 let updated_val = stack.pop().expect("update callback result on stack");
                 let Some(CallFrame::UpdateMap { map, key, .. }) = frames.pop() else {
@@ -1075,34 +1073,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if let Some((callee, arg)) = pending.take() {
                     let call_pos = *pos;
                     self.spend(1)?;
-                    #[cfg(feature = "io")]
-                    if can_await {
-                        if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                            return self.invoke_builtin_in_vm(
-                                *b,
-                                vec![arg],
-                                call_pos,
-                                frames,
-                                stack,
-                                base_depth,
-                                false,
-                            );
-                        }
-                    }
-                    if let Some(res) = self.push_call(
+                    return self.push_call_inline(
                         callee,
-                        vec![arg],
+                        [arg],
                         call_pos,
                         frames,
                         stack,
                         base_depth,
-                        false,
                         #[cfg(feature = "io")]
                         can_await,
-                    )? {
-                        return Ok(Some(VmStep::Done(res)));
-                    }
-                    return Ok(None);
+                    );
                 }
                 let updated_val = stack.pop().expect("update callback result on stack");
                 let Some(CallFrame::UpdateRecord { record, field, .. }) = frames.pop() else {
