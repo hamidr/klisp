@@ -544,20 +544,7 @@ fn hygiene_fn(
                     }
                     continue;
                 }
-                if let SyntaxKind::Symbol(name) = &p.kind {
-                    if !is_pat_var(name)
-                        && name.as_ref() != "_"
-                        && name.as_ref() != "'"
-                        && name.as_ref() != "..."
-                    {
-                        let fresh = state.fresh_name(name);
-                        inner.insert(Arc::clone(name), Arc::clone(&fresh));
-                        new_params.push(Syntax::new(SyntaxKind::Symbol(fresh), p.pos));
-                        p_idx += 1;
-                        continue;
-                    }
-                }
-                new_params.push(p.clone());
+                new_params.push(hygiene_match_pat(p, &mut inner, state));
                 p_idx += 1;
             }
             out.push(Syntax::new(SyntaxKind::Vector(new_params), params_node.pos));
@@ -686,8 +673,55 @@ fn hygiene_match_pat(
             }
             Syntax::new(SyntaxKind::List(out), pat.pos)
         }
+        SyntaxKind::Map(entries) => hygiene_record_pat(entries, pat.pos, renames, state),
         _ => pat.clone(),
     }
+}
+
+fn is_keys_keyword(node: &Syntax) -> bool {
+    matches!(&node.kind, SyntaxKind::Key(raw) if raw.strip_prefix(':').unwrap_or(raw) == "keys")
+}
+
+fn is_hygiene_binder(name: &str) -> bool {
+    !is_pat_var(name) && name != "_" && name != "'" && name != "..."
+}
+
+fn hygiene_record_pat(
+    entries: &[(Syntax, Syntax)],
+    pos: Pos,
+    renames: &mut HashMap<Arc<str>, Arc<str>>,
+    state: &mut Expander,
+) -> Syntax {
+    let mut out = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        if is_keys_keyword(k) {
+            if let SyntaxKind::Vector(elems) = &v.kind {
+                let mut kept = Vec::new();
+                let mut rewritten = Vec::new();
+                for elem in elems {
+                    if let SyntaxKind::Symbol(name) = &elem.kind {
+                        if is_hygiene_binder(name) {
+                            let fresh = state.fresh_name(name);
+                            renames.insert(Arc::clone(name), Arc::clone(&fresh));
+                            rewritten.push((
+                                Syntax::new(SyntaxKind::Key(Arc::clone(name)), elem.pos),
+                                Syntax::new(SyntaxKind::Symbol(fresh), elem.pos),
+                            ));
+                            continue;
+                        }
+                    }
+                    kept.push(elem.clone());
+                }
+                if !kept.is_empty() {
+                    out.push((k.clone(), Syntax::new(SyntaxKind::Vector(kept), v.pos)));
+                }
+                out.extend(rewritten);
+                continue;
+            }
+        }
+        out.push((k.clone(), hygiene_match_pat(v, renames, state)));
+    }
+    Syntax::new(SyntaxKind::Map(out), pos)
 }
 
 fn clone_charged(
@@ -1081,11 +1115,7 @@ fn collect_fn_params(params_node: &Syntax, locals: &mut HashSet<Arc<str>>) {
             idx += if needs_next { 2 } else { 1 };
             continue;
         }
-        if let SyntaxKind::Symbol(name) = &elems[idx].kind {
-            if name.as_ref() != "_" && name.as_ref() != "'" {
-                locals.insert(Arc::clone(name));
-            }
-        }
+        collect_match_pat_vars(&elems[idx], locals);
         idx += 1;
     }
 }
@@ -1172,6 +1202,23 @@ fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
         {
             for child in &children[1..] {
                 collect_match_pat_vars(child, locals);
+            }
+        }
+        SyntaxKind::Map(entries) => {
+            for (k, v) in entries {
+                if is_keys_keyword(k) {
+                    if let SyntaxKind::Vector(elems) = &v.kind {
+                        for elem in elems {
+                            if let SyntaxKind::Symbol(name) = &elem.kind {
+                                if name.as_ref() != "_" && name.as_ref() != "'" {
+                                    locals.insert(Arc::clone(name));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+                collect_match_pat_vars(v, locals);
             }
         }
         _ => {}

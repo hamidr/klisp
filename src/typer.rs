@@ -415,6 +415,11 @@ fn collect_pat_bound(pat: &Pat, out: &mut Vec<Arc<str>>) {
                 collect_pat_bound(p, out);
             }
         }
+        PatKind::Record(fields) => {
+            for (_, p) in fields {
+                collect_pat_bound(p, out);
+            }
+        }
         _ => {}
     }
 }
@@ -1707,6 +1712,14 @@ impl Checker<'_> {
                 }
                 Ok(Type::Tuple(tys))
             }
+            PatKind::Record(fields) => {
+                let mut map = BTreeMap::new();
+                for (name, sub) in fields {
+                    let ty = self.pat(sub)?;
+                    map.insert(Arc::clone(name), ty);
+                }
+                Ok(Type::Record(map, Some(self.infer.fresh_var())))
+            }
         }
     }
 
@@ -2044,7 +2057,7 @@ fn exhaustive_pats(pats: &[&Pat]) -> bool {
         && has(&|k| matches!(k, PatKind::Cons(h, t) if h.is_irrefutable() && t.is_irrefutable()));
     let option = has(&|k| matches!(k, PatKind::Nil))
         && has(&|k| matches!(k, PatKind::Some(p) if p.is_irrefutable()));
-    if list || option {
+    if list || option || exhaustive_records(pats) {
         return true;
     }
     // Check if a set of tuple patterns of arity N covers all cases when every
@@ -2073,6 +2086,43 @@ fn exhaustive_pats(pats: &[&Pat]) -> bool {
             .map(|sub| &sub[focus])
             .collect();
         exhaustive_pats(&focused)
+    })
+}
+
+fn exhaustive_records(pats: &[&Pat]) -> bool {
+    let records: Vec<&[(Arc<str>, Pat)]> = pats
+        .iter()
+        .filter_map(|p| match &p.kind {
+            PatKind::Record(fields) => Some(fields.as_slice()),
+            _ => None,
+        })
+        .collect();
+    if records.is_empty() {
+        return false;
+    }
+    let mut keys = BTreeSet::new();
+    for fields in &records {
+        for (k, _) in *fields {
+            keys.insert(k.as_ref());
+        }
+    }
+    keys.into_iter().any(|focus| {
+        let focused: Vec<&Pat> = records
+            .iter()
+            .filter_map(|fields| {
+                let other_irrefutable = fields
+                    .iter()
+                    .all(|(k, p)| k.as_ref() == focus || p.is_irrefutable());
+                if !other_irrefutable {
+                    return None;
+                }
+                fields
+                    .iter()
+                    .find(|(k, _)| k.as_ref() == focus)
+                    .map(|(_, p)| p)
+            })
+            .collect();
+        !focused.is_empty() && exhaustive_pats(&focused)
     })
 }
 

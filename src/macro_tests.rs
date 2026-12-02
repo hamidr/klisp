@@ -1557,3 +1557,71 @@ fn given_defsyntax_emitting_multiple_partials_with_different_arities_when_compil
     assert_eq!(restored.expanded(), expanded);
     assert_eq!(restored.call(&args, &limits).result.unwrap(), expected);
 }
+
+#[test]
+fn defsyntax_hygiene_preserves_record_field_keys_and_avoids_capture() {
+    let src = r#"
+(defsyntax add_age_let
+  ([?rec ?x]
+   (let [{:keys [age]} ?rec]
+     (+ age ?x))))
+
+(defsyntax add_age_fn
+  ([?rec ?x]
+   ((fn [{:keys [age]}] (+ age ?x)) ?rec)))
+
+(defsyntax add_age_match
+  ([?rec ?x]
+   (match ?rec
+     {:user {:keys [age]} :bonus b} (+ (+ age b) ?x))))
+
+(defsyntax with_rec_pat
+  ([?pat ?rec ?body]
+   (let [?pat ?rec] ?body)))
+
+(defsyntax with_keys_ellipsis
+  ([?rec [?ks ...] ?body]
+   (let [{:keys [?ks ...]} ?rec] ?body)))
+
+(fn [^int age ^int b]
+  (+ (+ (add_age_let {:age 10} age)
+        (add_age_fn {:age 20} age))
+     (+ (+ (add_age_match {:user {:age 30} :bonus 4} (+ age b))
+           (with_rec_pat {:keys [age]} {:age 5} age))
+        (with_keys_ellipsis {:x 6 :y 7} [x y] (+ x y)))))
+"#;
+    let f = declared(&Dialect::new(), "rec_hygiene", src);
+    let limits = Limits::unbounded(10_000);
+    assert_eq!(
+        f.call(&[Value::Int(3), Value::Int(2)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(93)
+    );
+}
+
+#[test]
+fn record_destructured_bindings_shadow_macros_in_let_fn_loop_and_match() {
+    let src = r#"
+(defsyntax bump
+  ([?x] (+ ?x 1000)))
+
+(fn [^int n]
+  (let [r {:bump (fn [x] (+ x 1)) :inner {:bump (fn [x] (+ x 2))}}
+        via_let (let [{:keys [bump]} r] (bump n))
+        via_fn ((fn [{:keys [bump]}] (bump n)) r)
+        via_loop (loop [{:keys [bump]} r i 0 acc 0]
+                   (if (= i 1)
+                     acc
+                     (recur r (+ i 1) (bump n))))
+        via_match (match r
+                    {:inner {:bump bump}} (bump n))]
+    (+ (+ via_let via_fn) (+ via_loop via_match))))
+"#;
+    let f = declared(&Dialect::new(), "rec_shadow_macro", src);
+    let limits = Limits::unbounded(10_000);
+    assert_eq!(
+        f.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(45)
+    );
+}

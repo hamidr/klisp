@@ -830,3 +830,69 @@ fn given_record_allocations_and_updates_when_budget_is_small_then_memory_error_i
     assert!(matches!(out2.result, Err(CallError::Memory)));
     assert_eq!(meter2.live.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn given_record_destructuring_across_forms_when_called_then_values_and_artifact_round_trip() {
+    let f = function(
+        "rec_destruct_all",
+        r#"(fn [^int n]
+             (let [u {:name "ada" :age n :meta {:bonus 5 :ok true}}
+                   {:keys [age] :meta {:keys [bonus] :ok flag}} u
+                   adult? (fn [{:keys [age]}] (>= age 18))
+                   sum_to (fn [{:keys [k acc]}]
+                            (if (= k 0)
+                              acc
+                              (recur {:k (- k 1) :acc (+ acc k)})))
+                   loop_sum (loop [{:keys [i total]} {:i 4 :total 0}]
+                              (if (= i 0)
+                                total
+                                (recur {:i (- i 1) :total (+ total i)})))
+                   matched (match {:user u :tag (if (adult? u) (some "adult") nil)}
+                             {:user {:age 0} :tag _} 0
+                             {:user {:name "ada" :age a} :tag (some "adult")} (+ a 100)
+                             {:user {:keys [age]} :tag nil} age
+                             _ -1)]
+               (if flag
+                 (+ (+ matched bonus) (+ (sum_to {:k 3 :acc 0}) loop_sum))
+                 0)))"#,
+    );
+    let limits = Limits::unbounded(50_000);
+    assert_eq!(
+        f.call(&[Value::Int(20)], &limits).result.unwrap(),
+        Value::Int(141)
+    );
+    assert_eq!(
+        f.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(31)
+    );
+    assert_eq!(
+        f.call(&[Value::Int(0)], &limits).result.unwrap(),
+        Value::Int(21)
+    );
+
+    let artifact_text = f.to_artifact_text();
+    let restored = CompiledFn::from_artifact_text(&artifact_text).unwrap();
+    assert_eq!(restored.signature(), f.signature());
+    assert_eq!(
+        restored.call(&[Value::Int(20)], &limits).result.unwrap(),
+        Value::Int(141)
+    );
+    assert_eq!(
+        restored.call(&[Value::Int(10)], &limits).result.unwrap(),
+        Value::Int(31)
+    );
+}
+
+#[test]
+fn given_record_pattern_binding_shadowing_and_captures_when_called_then_scoping_is_accurate() {
+    let f = function(
+        "rec_pat_scope",
+        r#"(fn [^int base]
+             (let [{:keys [assoc offset]} {:assoc (fn [r k v] (+ (k r) v)) :offset base}
+                   add_off (fn [{:keys [x]}] (+ x offset))
+                   r {:x 10}]
+               (+ (assoc r :x 3) (add_off r))))"#,
+    );
+    let out = f.call(&[Value::Int(7)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(30));
+}

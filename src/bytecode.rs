@@ -594,6 +594,13 @@ impl Compiler<'_> {
                 }
                 PatRule::Tuple(rules)
             }
+            PatKind::Record(fields) => {
+                let mut rules = Vec::with_capacity(fields.len());
+                for (name, p) in fields {
+                    rules.push((Arc::clone(name), self.compile_pat_rule(p)));
+                }
+                PatRule::Record(rules)
+            }
         }
     }
 }
@@ -717,6 +724,11 @@ fn collect_pat_names(pat: &Pat, out: &mut Vec<Arc<str>>) {
         PatKind::Some(inner) => collect_pat_names(inner, out),
         PatKind::Tuple(pats) => {
             for p in pats {
+                collect_pat_names(p, out);
+            }
+        }
+        PatKind::Record(fields) => {
+            for (_, p) in fields {
                 collect_pat_names(p, out);
             }
         }

@@ -278,6 +278,11 @@ impl Lower {
                     self.bind_pat(p);
                 }
             }
+            PatKind::Record(fields) => {
+                for (_, p) in fields {
+                    self.bind_pat(p);
+                }
+            }
             _ => {}
         }
     }
@@ -559,11 +564,9 @@ impl Lower {
             ));
         }
         let mut params = Vec::new();
-        for p in items(param_nodes)? {
+        let mut desugared_binds = Vec::new();
+        for (idx, p) in items(param_nodes)?.into_iter().enumerate() {
             let ppos = p.node.pos;
-            let SyntaxKind::Symbol(name) = &p.node.kind else {
-                return Err(Diagnostic::new("a parameter must be a plain name", ppos));
-            };
             if p.quoted {
                 return Err(Diagnostic::new("a parameter cannot be quoted", ppos));
             }
@@ -574,22 +577,61 @@ impl Lower {
                     *hpos,
                 ));
             }
-            params.push(Param {
-                name: Arc::clone(name),
-                hint: p.hint.map(|(h, _)| h),
-                pos: ppos,
-            });
+            match &p.node.kind {
+                SyntaxKind::Symbol(name) => {
+                    params.push(Param {
+                        name: Arc::clone(name),
+                        hint: p.hint.map(|(h, _)| h),
+                        pos: ppos,
+                    });
+                }
+                SyntaxKind::Map(_) | SyntaxKind::Vector(_) => {
+                    let pat = pattern(&Item {
+                        node: p.node,
+                        hint: None,
+                        quoted: false,
+                    })?;
+                    if !pat.is_irrefutable() {
+                        return Err(Diagnostic::new(
+                            "parameter pattern must be irrefutable (_, a name, a tuple, or a record)",
+                            pat.pos,
+                        ));
+                    }
+                    let synth: Arc<str> = Arc::from(format!("$param_{idx}"));
+                    params.push(Param {
+                        name: Arc::clone(&synth),
+                        hint: p.hint.map(|(h, _)| h),
+                        pos: ppos,
+                    });
+                    desugared_binds.push((pat, node_expr(Kind::Var(synth), ppos)));
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        "a parameter must be a plain name or an irrefutable pattern",
+                        ppos,
+                    ));
+                }
+            }
         }
         forbid_hint(body_item)?;
         let mark = self.locals.len();
         for p in &params {
             self.locals.push(Arc::clone(&p.name));
         }
+        for (pat, _) in &desugared_binds {
+            self.bind_pat(pat);
+        }
         let body = self.expr(body_item);
         self.locals.truncate(mark);
+        let body = body?;
+        let body = if desugared_binds.is_empty() {
+            body
+        } else {
+            node_expr(Kind::Let(desugared_binds, body), pos)
+        };
         Ok(Arc::new(Lambda {
             params,
-            body: body?,
+            body,
             ret_hint: params_item.hint.as_ref().map(|(h, _)| h.clone()),
             pos,
         }))
@@ -627,7 +669,10 @@ impl Lower {
             };
             if !name.is_irrefutable() {
                 self.locals.truncate(mark);
-                return Err(Diagnostic::new("let binds a plain name", name.pos));
+                return Err(Diagnostic::new(
+                    "let binding must be an irrefutable pattern (_, a name, a tuple, or a record)",
+                    name.pos,
+                ));
             }
             let val = match self.expr(&pair[1]) {
                 Ok(v) => v,
@@ -684,7 +729,7 @@ impl Lower {
             if !pat.is_irrefutable() {
                 self.locals.truncate(mark);
                 return Err(Diagnostic::new(
-                    "loop binding must be an irrefutable pattern (_, a name, or a tuple)",
+                    "loop binding must be an irrefutable pattern (_, a name, a tuple, or a record)",
                     pat.pos,
                 ));
             }
@@ -837,10 +882,142 @@ fn pattern(item: &Item) -> Res<Pat> {
                 PatKind::Tuple(pats)
             }
             SyntaxKind::List(children) => list_pattern(children, pos)?,
+            SyntaxKind::Map(entries) => record_pattern(entries, pos)?,
             _ => return Err(Diagnostic::new("this is not a pattern", pos)),
         }
     };
     Ok(Pat { kind, pos })
+}
+
+fn plain_item(node: &Syntax) -> Item<'_> {
+    match &node.kind {
+        SyntaxKind::Quote(inner) => Item {
+            node: inner,
+            hint: None,
+            quoted: true,
+        },
+        _ => Item {
+            node,
+            hint: None,
+            quoted: false,
+        },
+    }
+}
+
+fn record_pattern(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<PatKind> {
+    if entries.is_empty() {
+        return Err(Diagnostic::new("a record pattern cannot be empty", pos));
+    }
+    let mut seen_keys = BTreeSet::new();
+    let mut fields = Vec::with_capacity(entries.len());
+    for (k, v) in entries {
+        let SyntaxKind::Key(raw) = &k.kind else {
+            return Err(Diagnostic::new(
+                "record pattern keys must be `:keyword` literals",
+                k.pos,
+            ));
+        };
+        let key = keyword_name(raw, k.pos)?;
+        if key.as_ref() == "keys" {
+            expand_keys_shorthand(v, &mut seen_keys, &mut fields)?;
+        } else {
+            if !seen_keys.insert(Arc::clone(&key)) {
+                return Err(Diagnostic::new(
+                    format!("duplicate field `:{key}` in record pattern"),
+                    k.pos,
+                ));
+            }
+            let sub = pattern(&plain_item(v))?;
+            fields.push((key, sub));
+        }
+    }
+    let mut seen_vars = BTreeSet::new();
+    for (_, sub) in &fields {
+        check_unique_pat_vars(sub, &mut seen_vars)?;
+    }
+    Ok(PatKind::Record(fields))
+}
+
+fn expand_keys_shorthand(
+    node: &Syntax,
+    seen_keys: &mut BTreeSet<Arc<str>>,
+    fields: &mut Vec<(Arc<str>, Pat)>,
+) -> Res<()> {
+    let SyntaxKind::Vector(nodes) = &node.kind else {
+        return Err(Diagnostic::new(
+            "`:keys` expects a vector of field names like `{:keys [name age]}`",
+            node.pos,
+        ));
+    };
+    let key_items = items(nodes)?;
+    if key_items.is_empty() {
+        return Err(Diagnostic::new("`:keys` vector cannot be empty", node.pos));
+    }
+    for ki in key_items {
+        forbid_hint(&ki)?;
+        if ki.quoted {
+            return Err(Diagnostic::new(
+                "`:keys` entries cannot be quoted",
+                ki.node.pos,
+            ));
+        }
+        let SyntaxKind::Symbol(sym) = &ki.node.kind else {
+            return Err(Diagnostic::new(
+                "`:keys` entries must be plain variable names",
+                ki.node.pos,
+            ));
+        };
+        if sym.as_ref() == "_" {
+            return Err(Diagnostic::new(
+                "`:keys` entries must be plain variable names, not `_`",
+                ki.node.pos,
+            ));
+        }
+        if !seen_keys.insert(Arc::clone(sym)) {
+            return Err(Diagnostic::new(
+                format!("duplicate field `:{sym}` in record pattern"),
+                ki.node.pos,
+            ));
+        }
+        fields.push((
+            Arc::clone(sym),
+            Pat {
+                kind: PatKind::Var(Arc::clone(sym)),
+                pos: ki.node.pos,
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn check_unique_pat_vars(pat: &Pat, seen: &mut BTreeSet<Arc<str>>) -> Res<()> {
+    match &pat.kind {
+        PatKind::Var(name) => {
+            if !seen.insert(Arc::clone(name)) {
+                return Err(Diagnostic::new(
+                    format!("duplicate variable `{name}` in pattern"),
+                    pat.pos,
+                ));
+            }
+        }
+        PatKind::Cons(a, b) => {
+            check_unique_pat_vars(a, seen)?;
+            check_unique_pat_vars(b, seen)?;
+        }
+        PatKind::Some(inner) => check_unique_pat_vars(inner, seen)?,
+        PatKind::Tuple(pats) => {
+            for p in pats {
+                check_unique_pat_vars(p, seen)?;
+            }
+        }
+        PatKind::Record(fields) => {
+            for (_, p) in fields {
+                check_unique_pat_vars(p, seen)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn list_pattern(children: &[Syntax], pos: Pos) -> Res<PatKind> {

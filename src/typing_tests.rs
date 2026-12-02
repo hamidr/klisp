@@ -1847,3 +1847,203 @@ fn given_defn_with_record_return_hint_when_declared_in_module_then_it_expands_an
         "(int) -> int"
     );
 }
+
+#[test]
+fn given_record_destructuring_in_let_fn_loop_match_when_typed_then_row_poly_and_exhaustiveness_hold(
+) {
+    assert_eq!(
+        sig(
+            "rec_let_keys_and_explicit",
+            r#"(fn [^int n]
+                 (let [u {:name "ada" :age n :meta {:ok true :score 10}}
+                       {:keys [name age] :meta {:keys [score] :ok flag}} u]
+                   (if (and flag (= name "ada")) (+ age score) 0)))"#
+        ),
+        "(int) -> int"
+    );
+
+    assert_eq!(
+        sig(
+            "rec_fn_row_poly",
+            r#"(fn [^int a ^int b]
+                 (let [adult? (fn [{:keys [age]}] (>= age 18))]
+                   (and (adult? {:age a :name "ada"})
+                        (adult? {:age b :active true :role "admin"}))))"#
+        ),
+        "(int, int) -> bool"
+    );
+
+    assert_eq!(
+        sig(
+            "rec_fn_hinted_param",
+            r#"(fn [^int n]
+                 (let [read (fn [^{:age int :name text} {:keys [age]}] age)]
+                   (read {:age n :name "ada"})))"#
+        ),
+        "(int) -> int"
+    );
+
+    assert_eq!(
+        sig(
+            "rec_loop_state",
+            r#"(fn [^int n]
+                 (loop [{:keys [i acc]} {:i n :acc 0}]
+                   (if (= i 0)
+                     acc
+                     (recur {:i (- i 1) :acc (+ acc i)}))))"#
+        ),
+        "(int) -> int"
+    );
+
+    assert_eq!(
+        sig(
+            "rec_match_irrefutable",
+            r#"(fn [^int n]
+                 (match {:age n :name "ada"}
+                   {:keys [age]} (+ age 1)))"#
+        ),
+        "(int) -> int"
+    );
+
+    assert_eq!(
+        sig(
+            "rec_match_refutable_option_exhaustive",
+            r#"(fn [^bool flag ^int n]
+                 (let [r {:val (if flag (some n) nil) :tag "x"}]
+                   (match r
+                     {:val nil :tag _} 0
+                     {:val (some x) :tag _} x)))"#
+        ),
+        "(bool, int) -> int"
+    );
+
+    assert_eq!(
+        sig(
+            "rec_match_refutable_nested_with_wildcard",
+            r#"(fn [^int n]
+                 (let [xs '(1 2)]
+                   (match {:user {:name "ada" :age n} :ok true :xs xs}
+                     {:user {:keys [age]} :ok false :xs _} age
+                     {:user {:name "ada" :age a} :ok true :xs (cons h _)} (+ a h)
+                     _ 0)))"#
+        ),
+        "(int) -> int"
+    );
+}
+
+#[test]
+fn given_invalid_record_patterns_when_compiled_then_clear_diagnostics_are_returned() {
+    let missing = refused(
+        "rec_pat_missing_field",
+        r#"(fn [] (let [{:keys [email]} {:name "ada" :age 30}] email))"#,
+    );
+    assert!(missing.contains("missing field `:email`"), "{missing}");
+
+    let refutable_let = refused(
+        "rec_pat_refutable_let",
+        r#"(fn [] (let [{:ok true :age a} {:ok true :age 1}] a))"#,
+    );
+    assert!(refutable_let.contains("irrefutable"), "{refutable_let}");
+
+    let refutable_fn = refused(
+        "rec_pat_refutable_fn",
+        r#"(fn [] (let [f (fn [{:val (some x)}] x)] (f {:val (some 1)})))"#,
+    );
+    assert!(refutable_fn.contains("irrefutable"), "{refutable_fn}");
+
+    let refutable_loop = refused(
+        "rec_pat_refutable_loop",
+        r#"(fn [] (loop [{:i 0} {:i 0}] 1))"#,
+    );
+    assert!(refutable_loop.contains("irrefutable"), "{refutable_loop}");
+
+    let empty_pat = refused("rec_pat_empty", r#"(fn [] (let [{} {:a 1}] 1))"#);
+    assert!(empty_pat.contains("empty"), "{empty_pat}");
+
+    let empty_keys = refused(
+        "rec_pat_empty_keys",
+        r#"(fn [] (let [{:keys []} {:a 1}] 1))"#,
+    );
+    assert!(empty_keys.contains("empty"), "{empty_keys}");
+
+    let non_kw = refused("rec_pat_non_kw", r#"(fn [] (let [{"a" x} {:a 1}] x))"#);
+    assert!(non_kw.contains("keyword"), "{non_kw}");
+
+    let dup_key = refused(
+        "rec_pat_dup_key",
+        r#"(fn [] (let [{:a x :a y} {:a 1}] (+ x y)))"#,
+    );
+    assert!(dup_key.contains("duplicate"), "{dup_key}");
+
+    let dup_keys_vec = refused(
+        "rec_pat_dup_keys_vec",
+        r#"(fn [] (let [{:keys [a a]} {:a 1}] a))"#,
+    );
+    assert!(dup_keys_vec.contains("duplicate"), "{dup_keys_vec}");
+
+    let dup_keys_explicit = refused(
+        "rec_pat_dup_keys_explicit",
+        r#"(fn [] (let [{:keys [a] :a b} {:a 1}] (+ a b)))"#,
+    );
+    assert!(
+        dup_keys_explicit.contains("duplicate"),
+        "{dup_keys_explicit}"
+    );
+
+    let dup_var = refused(
+        "rec_pat_dup_var",
+        r#"(fn [] (let [{:a x :b x} {:a 1 :b 2}] x))"#,
+    );
+    assert!(dup_var.contains("duplicate"), "{dup_var}");
+
+    let dup_var_keys = refused(
+        "rec_pat_dup_var_keys",
+        r#"(fn [] (let [{:keys [a] :b a} {:a 1 :b 2}] a))"#,
+    );
+    assert!(dup_var_keys.contains("duplicate"), "{dup_var_keys}");
+
+    let non_exhaustive = refused(
+        "rec_pat_non_exhaustive",
+        r#"(fn [] (match {:ok true :n 1} {:ok true :n x} x))"#,
+    );
+    assert!(non_exhaustive.contains("exhaustive"), "{non_exhaustive}");
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn given_defn_with_record_destructuring_when_called_on_different_shapes_then_row_poly_succeeds() {
+    let src = r#"
+(defn adult? [{:keys [age]}]
+  (>= age 18))
+(defn check_both ^bool [^int a ^int b]
+  (and (adult? {:age a :name "ada"})
+       (adult? {:age b :active true :role "admin"})))
+"#;
+    let m = crate::declare_module(
+        &crate::Dialect::new().with_standard_prelude(),
+        "rec_defn_poly",
+        src,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.render("rec_defn_poly", src)));
+    assert_eq!(
+        m.get("check_both").unwrap().signature().to_string(),
+        "(int, int) -> bool"
+    );
+    let lim = crate::Limits::unbounded(10_000);
+    assert_eq!(
+        m.get("check_both")
+            .unwrap()
+            .call(&[crate::Value::Int(21), crate::Value::Int(18)], &lim)
+            .result
+            .unwrap(),
+        crate::Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("check_both")
+            .unwrap()
+            .call(&[crate::Value::Int(21), crate::Value::Int(12)], &lim)
+            .result
+            .unwrap(),
+        crate::Value::Bool(false)
+    );
+}

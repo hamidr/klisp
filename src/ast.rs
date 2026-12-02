@@ -110,6 +110,7 @@ pub enum PatKind {
     Nil,
     Some(Box<Pat>),
     Tuple(Vec<Pat>),
+    Record(Vec<(Arc<str>, Pat)>),
 }
 
 impl Pat {
@@ -117,6 +118,7 @@ impl Pat {
         match &self.kind {
             PatKind::Wild | PatKind::Var(_) => true,
             PatKind::Tuple(pats) => pats.iter().all(Pat::is_irrefutable),
+            PatKind::Record(fields) => fields.iter().all(|(_, p)| p.is_irrefutable()),
             _ => false,
         }
     }
