@@ -3629,3 +3629,179 @@ fn given_pipe_stage_when_reading_args_then_returns_typed_arguments_in_encoding_o
         &[StageArg::Int(15)]
     );
 }
+
+#[cfg(feature = "pipe")]
+enum TestStageArg {
+    Func(crate::value::Func),
+    Value(Value),
+    Int(i64),
+}
+
+#[cfg(feature = "pipe")]
+#[derive(Debug, PartialEq, Eq)]
+enum TestStageDecodeError {
+    Missing,
+    WrongKind(&'static str),
+    Trailing,
+}
+
+#[cfg(feature = "pipe")]
+struct TestStageArgReader {
+    args: Vec<TestStageArg>,
+    pos: usize,
+    finished: bool,
+}
+
+#[cfg(feature = "pipe")]
+impl TestStageArgReader {
+    fn new(args: Vec<TestStageArg>) -> Self {
+        Self {
+            args,
+            pos: 0,
+            finished: false,
+        }
+    }
+
+    fn next_arg(&mut self) -> Result<&TestStageArg, TestStageDecodeError> {
+        let arg = self
+            .args
+            .get(self.pos)
+            .ok_or(TestStageDecodeError::Missing)?;
+        self.pos += 1;
+        Ok(arg)
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl crate::value::StageArgReader for TestStageArgReader {
+    type Error = TestStageDecodeError;
+
+    fn next_func(&mut self) -> Result<crate::value::Func, Self::Error> {
+        match self.next_arg()? {
+            TestStageArg::Func(f) => Ok(f.clone()),
+            _ => Err(TestStageDecodeError::WrongKind("func")),
+        }
+    }
+
+    fn next_value(&mut self) -> Result<Value, Self::Error> {
+        match self.next_arg()? {
+            TestStageArg::Value(v) => Ok(v.clone()),
+            _ => Err(TestStageDecodeError::WrongKind("value")),
+        }
+    }
+
+    fn next_int(&mut self) -> Result<i64, Self::Error> {
+        match self.next_arg()? {
+            TestStageArg::Int(n) => Ok(*n),
+            _ => Err(TestStageDecodeError::WrongKind("int")),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), Self::Error> {
+        self.finished = true;
+        if self.pos < self.args.len() {
+            return Err(TestStageDecodeError::Trailing);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_unknown_stage_tag_when_decoding_then_returns_none_without_pulling() {
+    let mut reader = TestStageArgReader::new(vec![TestStageArg::Int(1)]);
+    assert_eq!(
+        crate::PipeStage::decode("not_a_stage", &mut reader),
+        Ok(None)
+    );
+    assert_eq!(reader.pos, 0);
+    assert!(!reader.finished);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_missing_stage_argument_when_decoding_then_returns_reader_error() {
+    let mut empty = TestStageArgReader::new(vec![]);
+    assert_eq!(
+        crate::PipeStage::decode("take", &mut empty),
+        Err(TestStageDecodeError::Missing)
+    );
+
+    let mut partial_scan = TestStageArgReader::new(vec![TestStageArg::Value(Value::Int(0))]);
+    assert_eq!(
+        crate::PipeStage::decode("scan", &mut partial_scan),
+        Err(TestStageDecodeError::Missing)
+    );
+
+    let mut partial_chunks_timeout = TestStageArgReader::new(vec![TestStageArg::Int(4)]);
+    assert_eq!(
+        crate::PipeStage::decode("chunks_timeout", &mut partial_chunks_timeout),
+        Err(TestStageDecodeError::Missing)
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_mistyped_stage_argument_when_decoding_then_returns_reader_error() {
+    let mut wrong_take = TestStageArgReader::new(vec![TestStageArg::Func(reverse_func())]);
+    assert_eq!(
+        crate::PipeStage::decode("take", &mut wrong_take),
+        Err(TestStageDecodeError::WrongKind("int"))
+    );
+
+    let mut wrong_map = TestStageArgReader::new(vec![TestStageArg::Int(5)]);
+    assert_eq!(
+        crate::PipeStage::decode("map", &mut wrong_map),
+        Err(TestStageDecodeError::WrongKind("func"))
+    );
+
+    let mut wrong_scan_init = TestStageArgReader::new(vec![
+        TestStageArg::Int(1),
+        TestStageArg::Func(reverse_func()),
+    ]);
+    assert_eq!(
+        crate::PipeStage::decode("scan", &mut wrong_scan_init),
+        Err(TestStageDecodeError::WrongKind("value"))
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_trailing_stage_argument_when_decoding_then_finish_rejects_it() {
+    let mut extra_enum = TestStageArgReader::new(vec![TestStageArg::Int(1)]);
+    assert_eq!(
+        crate::PipeStage::decode("enumerate", &mut extra_enum),
+        Err(TestStageDecodeError::Trailing)
+    );
+    assert!(extra_enum.finished);
+
+    let mut extra_take = TestStageArgReader::new(vec![TestStageArg::Int(5), TestStageArg::Int(6)]);
+    assert_eq!(
+        crate::PipeStage::decode("take", &mut extra_take),
+        Err(TestStageDecodeError::Trailing)
+    );
+    assert!(extra_take.finished);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_malformed_artifact_pipe_stage_when_decoding_then_it_is_rejected() {
+    let base = snapshot_text_pending(
+        crate::PipeVal::new(crate::PipeHead::Empty).append(crate::PipeStage::Enumerate),
+    );
+    for bad_stage in [
+        r#"["not_a_stage"]"#,
+        r#"["take"]"#,
+        r#"["take" "oops"]"#,
+        r#"["enumerate" 1]"#,
+        r#"["take" 5 6]"#,
+    ] {
+        let malformed = base.replace(r#"["enumerate"]"#, bad_stage);
+        assert_ne!(malformed, base);
+        let err = IoCache::from_text(&malformed).unwrap_err();
+        assert!(
+            matches!(err, crate::ArtifactError::InvalidFormat(_)),
+            "expected InvalidFormat for {bad_stage}, got {err:?}"
+        );
+    }
+}

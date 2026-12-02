@@ -16,7 +16,9 @@ use crate::syntax::SourceLimits;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func, IoVal, Value};
 #[cfg(feature = "pipe")]
-use crate::value::{Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg};
+use crate::value::{
+    Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
+};
 use crate::CompiledFn;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
 #[cfg(feature = "io")]
@@ -2259,6 +2261,47 @@ fn pipe_refused(msg: String) -> ArtifactError {
 }
 
 #[cfg(feature = "pipe")]
+struct ArtifactStageArgReader<'a, 'src> {
+    decoder: SnapshotDecoder,
+    args: std::slice::Iter<'a, Node<'src>>,
+}
+
+#[cfg(feature = "pipe")]
+impl<'a, 'src> ArtifactStageArgReader<'a, 'src> {
+    fn next_node(&mut self) -> Result<&'a Node<'src>, ArtifactError> {
+        self.args
+            .next()
+            .ok_or_else(|| ArtifactError::InvalidFormat("missing pipe stage argument".to_string()))
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl StageArgReader for ArtifactStageArgReader<'_, '_> {
+    type Error = ArtifactError;
+
+    fn next_func(&mut self) -> Result<Func, ArtifactError> {
+        self.decoder.decode_func(self.next_node()?)
+    }
+
+    fn next_value(&mut self) -> Result<Value, ArtifactError> {
+        self.decoder.decode_rt_value(self.next_node()?)
+    }
+
+    fn next_int(&mut self) -> Result<i64, ArtifactError> {
+        decode_i64(self.next_node()?)
+    }
+
+    fn finish(&mut self) -> Result<(), ArtifactError> {
+        if self.args.next().is_some() {
+            return Err(ArtifactError::InvalidFormat(
+                "unexpected trailing pipe stage argument".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "pipe")]
 impl SnapshotDecoder {
     fn decode_top_pipe_val(self, node: &Node) -> Result<PipeVal, ArtifactError> {
         let pipe = self.decode_pipe_val(node)?;
@@ -2475,39 +2518,12 @@ impl SnapshotDecoder {
     }
 
     fn decode_pipe_stage(self, tag: &str, args: &[Node]) -> Result<PipeStage, ArtifactError> {
-        match (tag, args) {
-            ("map", [f]) => Ok(PipeStage::Map(self.decode_func(f)?)),
-            ("filter", [f]) => Ok(PipeStage::Filter(self.decode_func(f)?)),
-            ("filter_map", [f]) => Ok(PipeStage::FilterMap(self.decode_func(f)?)),
-            ("flat_map", [f]) => Ok(PipeStage::FlatMap(self.decode_func(f)?)),
-            ("scan", [init, step]) => Ok(PipeStage::Scan {
-                init: self.decode_rt_value(init)?,
-                step: self.decode_func(step)?,
-            }),
-            ("take", [n]) => Ok(PipeStage::Take(decode_i64(n)?)),
-            ("drop", [n]) => Ok(PipeStage::Drop(decode_i64(n)?)),
-            ("take_while", [f]) => Ok(PipeStage::TakeWhile(self.decode_func(f)?)),
-            ("chunks", [n]) => Ok(PipeStage::Chunks(decode_i64(n)?)),
-            ("enumerate", []) => Ok(PipeStage::Enumerate),
-            ("eval_map", [f]) => Ok(PipeStage::EvalMap(self.decode_func(f)?)),
-            ("chunks_timeout", [size, timeout_ms]) => Ok(PipeStage::ChunksTimeout {
-                size: decode_i64(size)?,
-                timeout_ms: decode_i64(timeout_ms)?,
-            }),
-            ("throttle", [ms]) => Ok(PipeStage::Throttle {
-                ms: decode_i64(ms)?,
-            }),
-            ("debounce", [ms]) => Ok(PipeStage::Debounce {
-                ms: decode_i64(ms)?,
-            }),
-            ("timeout", [ms]) => Ok(PipeStage::Timeout {
-                ms: decode_i64(ms)?,
-            }),
-            ("delay_by", [ms]) => Ok(PipeStage::DelayBy {
-                ms: decode_i64(ms)?,
-            }),
-            _ => Err(ArtifactError::InvalidFormat("invalid pipe_val".to_string())),
-        }
+        let mut reader = ArtifactStageArgReader {
+            decoder: self,
+            args: args.iter(),
+        };
+        PipeStage::decode(tag, &mut reader)?
+            .ok_or_else(|| ArtifactError::InvalidFormat("invalid pipe_val".to_string()))
     }
 
     fn decode_pipe_terminal(self, node: &Node) -> Result<PipeTerminal, ArtifactError> {

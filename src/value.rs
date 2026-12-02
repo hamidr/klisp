@@ -338,6 +338,16 @@ impl<'a> StageArgs<'a> {
 }
 
 #[cfg(feature = "pipe")]
+pub(crate) trait StageArgReader {
+    type Error;
+
+    fn next_func(&mut self) -> Result<Func, Self::Error>;
+    fn next_value(&mut self) -> Result<Value, Self::Error>;
+    fn next_int(&mut self) -> Result<i64, Self::Error>;
+    fn finish(&mut self) -> Result<(), Self::Error>;
+}
+
+#[cfg(feature = "pipe")]
 impl PipeStage {
     /// This stage as a [`FusableStage`] when it joins a fused run, else
     /// `None`. A maximal run of consecutive fusable stages lowers to one
@@ -414,6 +424,47 @@ impl PipeStage {
                 StageArgs::Two([StageArg::Int(*size), StageArg::Int(*timeout_ms)])
             }
         }
+    }
+
+    pub(crate) fn decode<R: StageArgReader>(
+        tag: &str,
+        reader: &mut R,
+    ) -> Result<Option<PipeStage>, R::Error> {
+        let stage = match tag {
+            "map" => PipeStage::Map(reader.next_func()?),
+            "filter" => PipeStage::Filter(reader.next_func()?),
+            "filter_map" => PipeStage::FilterMap(reader.next_func()?),
+            "flat_map" => PipeStage::FlatMap(reader.next_func()?),
+            "scan" => PipeStage::Scan {
+                init: reader.next_value()?,
+                step: reader.next_func()?,
+            },
+            "take" => PipeStage::Take(reader.next_int()?),
+            "drop" => PipeStage::Drop(reader.next_int()?),
+            "take_while" => PipeStage::TakeWhile(reader.next_func()?),
+            "chunks" => PipeStage::Chunks(reader.next_int()?),
+            "enumerate" => PipeStage::Enumerate,
+            "eval_map" => PipeStage::EvalMap(reader.next_func()?),
+            "chunks_timeout" => PipeStage::ChunksTimeout {
+                size: reader.next_int()?,
+                timeout_ms: reader.next_int()?,
+            },
+            "throttle" => PipeStage::Throttle {
+                ms: reader.next_int()?,
+            },
+            "debounce" => PipeStage::Debounce {
+                ms: reader.next_int()?,
+            },
+            "timeout" => PipeStage::Timeout {
+                ms: reader.next_int()?,
+            },
+            "delay_by" => PipeStage::DelayBy {
+                ms: reader.next_int()?,
+            },
+            _ => return Ok(None),
+        };
+        reader.finish()?;
+        Ok(Some(stage))
     }
 }
 
