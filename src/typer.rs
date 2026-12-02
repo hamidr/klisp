@@ -615,6 +615,71 @@ impl Checker<'_> {
                     v,
                 )
             }
+            Builtin::Get => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(
+                    vec![Type::Map(Box::new(k.clone()), Box::new(v.clone())), k],
+                    option(&v),
+                )
+            }
+            Builtin::Assoc => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
+                func(vec![m.clone(), k, v], m)
+            }
+            Builtin::Dissoc => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                let m = Type::Map(Box::new(k.clone()), Box::new(v));
+                func(vec![m.clone(), k], m)
+            }
+            Builtin::Merge => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                let m = Type::Map(Box::new(k), Box::new(v));
+                func(vec![m.clone(), m.clone()], m)
+            }
+            Builtin::Keys => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(vec![Type::Map(Box::new(k.clone()), Box::new(v))], list(&k))
+            }
+            Builtin::Vals => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(vec![Type::Map(Box::new(k), Box::new(v.clone()))], list(&v))
+            }
+            Builtin::Entries => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(
+                    vec![Type::Map(Box::new(k.clone()), Box::new(v.clone()))],
+                    list(&Type::Tuple(vec![k, v])),
+                )
+            }
+            Builtin::FromEntries => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(
+                    vec![list(&Type::Tuple(vec![k.clone(), v.clone()]))],
+                    Type::Map(Box::new(k), Box::new(v)),
+                )
+            }
+            Builtin::HasKey => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(
+                    vec![Type::Map(Box::new(k.clone()), Box::new(v)), k],
+                    Type::Bool,
+                )
+            }
+            Builtin::MapLen => {
+                let (k, v) = (self.infer.fresh(), self.infer.fresh());
+                self.require(&k, pos, Want::Key("map keys"));
+                func(vec![Type::Map(Box::new(k), Box::new(v))], Type::Int)
+            }
             Builtin::Contains => {
                 let a = self.infer.fresh();
                 self.require(&a, pos, Want::Key("set members"));
@@ -988,11 +1053,18 @@ impl Checker<'_> {
         }
     }
 
-    fn is_str_builtin(&self, head: &Expr) -> bool {
+    fn direct_builtin(&self, head: &Expr) -> Option<Builtin> {
         let Kind::Var(name) = &head.kind else {
-            return false;
+            return None;
         };
-        &**name == "str" && self.self_name != "str" && !self.vars.iter().any(|(n, _)| &**n == "str")
+        if self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name) {
+            return None;
+        }
+        #[cfg(feature = "modules")]
+        if self.defs.contains_key(name) {
+            return None;
+        }
+        Builtin::from_name(name)
     }
 
     fn str_call(&mut self, args: &[E]) -> Result<Type, TypeError> {
@@ -1010,6 +1082,63 @@ impl Checker<'_> {
             }
         }
         Ok(Type::Text)
+    }
+
+    fn assoc_call(&mut self, args: &[E], pos: Pos) -> Result<Type, TypeError> {
+        if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
+            return Err(TypeError {
+                msg: "assoc expects a map followed by one or more key/value pairs".to_string(),
+                pos,
+            });
+        }
+        let (k, v) = (self.infer.fresh(), self.infer.fresh());
+        self.require(&k, pos, Want::Key("map keys"));
+        let map_ty = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
+        let mt = self.expr(&args[0])?;
+        self.expect(&map_ty, &mt, args[0].pos)?;
+        for [key, val] in args[1..].as_chunks::<2>().0 {
+            let kt = self.expr(key)?;
+            self.expect(&k, &kt, key.pos)?;
+            let vt = self.expr(val)?;
+            self.expect(&v, &vt, val.pos)?;
+        }
+        Ok(map_ty)
+    }
+
+    fn dissoc_call(&mut self, args: &[E], pos: Pos) -> Result<Type, TypeError> {
+        if args.len() < 2 {
+            return Err(TypeError {
+                msg: "dissoc expects a map followed by one or more keys".to_string(),
+                pos,
+            });
+        }
+        let (k, v) = (self.infer.fresh(), self.infer.fresh());
+        self.require(&k, pos, Want::Key("map keys"));
+        let map_ty = Type::Map(Box::new(k.clone()), Box::new(v));
+        let mt = self.expr(&args[0])?;
+        self.expect(&map_ty, &mt, args[0].pos)?;
+        for key in &args[1..] {
+            let kt = self.expr(key)?;
+            self.expect(&k, &kt, key.pos)?;
+        }
+        Ok(map_ty)
+    }
+
+    fn merge_call(&mut self, args: &[E], pos: Pos) -> Result<Type, TypeError> {
+        if args.len() < 2 {
+            return Err(TypeError {
+                msg: "merge expects at least 2 maps".to_string(),
+                pos,
+            });
+        }
+        let (k, v) = (self.infer.fresh(), self.infer.fresh());
+        self.require(&k, pos, Want::Key("map keys"));
+        let map_ty = Type::Map(Box::new(k), Box::new(v));
+        for m in args {
+            let mt = self.expr(m)?;
+            self.expect(&map_ty, &mt, m.pos)?;
+        }
+        Ok(map_ty)
     }
 
     #[cfg(feature = "pipe")]
@@ -1042,8 +1171,12 @@ impl Checker<'_> {
     }
 
     fn call(&mut self, items: &[E], pos: Pos) -> Result<Type, TypeError> {
-        if self.is_str_builtin(&items[0]) {
-            return self.str_call(&items[1..]);
+        match self.direct_builtin(&items[0]) {
+            Some(Builtin::Str) => return self.str_call(&items[1..]),
+            Some(Builtin::Assoc) => return self.assoc_call(&items[1..], pos),
+            Some(Builtin::Dissoc) => return self.dissoc_call(&items[1..], pos),
+            Some(Builtin::Merge) => return self.merge_call(&items[1..], pos),
+            _ => {}
         }
         let callee = self.expr(&items[0])?;
         let mut arg_types = Vec::with_capacity(items.len() - 1);

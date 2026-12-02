@@ -201,3 +201,192 @@ fn given_contains_on_a_miss_and_get_or_on_text_keys_when_called_then_they_are_ex
         Value::Int(2)
     );
 }
+
+#[test]
+fn given_get_when_called_then_returns_some_on_hit_and_nil_on_miss() {
+    let src = r#"(fn [k] (get {"a" 10 "b" 20} k))"#;
+    assert_eq!(ok(src, vec![Value::text("a")]), Value::some(Value::Int(10)));
+    assert_eq!(ok(src, vec![Value::text("z")]), Value::nil());
+    assert_eq!(
+        ok(
+            r#"(fn [^text k] (is_nil (get {} k)))"#,
+            vec![Value::text("a")]
+        ),
+        Value::Bool(true)
+    );
+}
+
+#[test]
+fn given_assoc_when_called_then_inserts_overwrites_and_supports_variadic_left_to_right() {
+    let src = r#"(fn []
+        (let [m {"a" 1}
+              m2 (assoc m "b" 2 "a" 10 "c" 3 "b" 20)]
+          (+ (get_or m "a" 0)
+             (+ (get_or m2 "a" 0)
+                (+ (get_or m2 "b" 0)
+                   (get_or m2 "c" 0))))))"#;
+    assert_eq!(ok(src, vec![]), Value::Int(1 + 10 + 20 + 3));
+
+    let first_class = r#"(fn [] (let [f assoc] (get (f {"a" 1} "b" 2) "b")))"#;
+    assert_eq!(ok(first_class, vec![]), Value::some(Value::Int(2)));
+}
+
+#[test]
+fn given_dissoc_when_called_then_removes_keys_ignores_missing_and_supports_variadic() {
+    let src = r#"(fn []
+        (let [m {"a" 1 "b" 2 "c" 3}
+              m2 (dissoc m "a" "missing" "c")]
+          (+ (map_len m) (+ (map_len m2) (get_or m2 "b" 0)))))"#;
+    assert_eq!(ok(src, vec![]), Value::Int(3 + 1 + 2));
+
+    let empty = r#"(fn [^text k] (map_len (dissoc {} k)))"#;
+    assert_eq!(ok(empty, vec![Value::text("x")]), Value::Int(0));
+
+    let first_class = r#"(fn [] (let [f dissoc] (map_len (f {"a" 1 "b" 2} "a"))))"#;
+    assert_eq!(ok(first_class, vec![]), Value::Int(1));
+}
+
+#[test]
+fn given_merge_when_called_then_merges_right_biased_and_supports_variadic_and_first_class() {
+    let src = r#"(fn []
+        (let [m (merge {"a" 1 "b" 2} {"b" 20 "c" 3} {"c" 30 "d" 4})]
+          (+ (get_or m "a" 0)
+             (+ (get_or m "b" 0)
+                (+ (get_or m "c" 0)
+                   (get_or m "d" 0))))))"#;
+    assert_eq!(ok(src, vec![]), Value::Int(1 + 20 + 30 + 4));
+
+    let fold_merge = r#"(fn []
+        (let [m (fold merge {} '({"a" 1 "b" 2} {"a" 10} {"c" 3}))]
+          (+ (get_or m "a" 0) (+ (get_or m "b" 0) (get_or m "c" 0)))))"#;
+    assert_eq!(ok(fold_merge, vec![]), Value::Int(1 + 2 + 3));
+}
+
+#[test]
+fn given_keys_vals_entries_when_called_then_order_is_deterministic_btreemap_order() {
+    let ks = r#"(fn [] (fold (fn [k acc] (str acc k)) "" (keys {"c" 3 "a" 1 "b" 2})))"#;
+    assert_eq!(ok(ks, vec![]), Value::text("abc"));
+
+    let vs = r#"(fn [] (fold (fn [v acc] (+ (* acc 10) v)) 0 (vals {"c" 3 "a" 1 "b" 2})))"#;
+    assert_eq!(ok(vs, vec![]), Value::Int(123));
+
+    let es = r#"(fn []
+        (fold (fn [p acc] (str acc (fst p)))
+              ""
+              (entries {"c" 3 "a" 1 "b" 2})))"#;
+    assert_eq!(ok(es, vec![]), Value::text("abc"));
+
+    let empty = r#"(fn []
+        (+ (if (is_nil (car (keys {}))) 1 0)
+           (+ (if (is_nil (car (vals {}))) 1 0)
+              (if (is_nil (car (entries {}))) 1 0))))"#;
+    assert_eq!(ok(empty, vec![]), Value::Int(3));
+}
+
+#[test]
+fn given_from_entries_when_called_then_builds_map_with_last_duplicate_winning() {
+    let dup = r#"(fn []
+        (let [m (from_entries '(["a" 1] ["b" 2] ["a" 9]))]
+          (+ (* (map_len m) 100)
+             (+ (get_or m "a" 0) (get_or m "b" 0)))))"#;
+    assert_eq!(ok(dup, vec![]), Value::Int(211));
+
+    let round_trip = r#"(fn []
+        (let [m {"z" 26 "a" 1 "m" 13}]
+          (= m (from_entries (entries m)))))"#;
+    assert_eq!(ok(round_trip, vec![]), Value::Bool(true));
+
+    let empty = r#"(fn [] (map_len (from_entries '())))"#;
+    assert_eq!(ok(empty, vec![]), Value::Int(0));
+}
+
+#[test]
+fn given_has_key_and_map_len_when_called_then_they_report_membership_and_size() {
+    let src = r#"(fn [k] (has_key {"a" 1 "b" 2} k))"#;
+    assert_eq!(ok(src, vec![Value::text("a")]), Value::Bool(true));
+    assert_eq!(ok(src, vec![Value::text("c")]), Value::Bool(false));
+    assert_eq!(
+        ok(r#"(fn [^text k] (has_key {} k))"#, vec![Value::text("a")]),
+        Value::Bool(false)
+    );
+
+    let sizes = r#"(fn []
+        (let [m0 {}
+              m1 (assoc m0 "a" 1)
+              m2 (assoc m1 "a" 2)
+              m3 (dissoc m2 "missing")
+              m4 (dissoc m3 "a")]
+          (+ (* (map_len m0) 10000)
+             (+ (* (map_len m1) 1000)
+                (+ (* (map_len m2) 100)
+                   (+ (* (map_len m3) 10)
+                      (map_len m4)))))))"#;
+    assert_eq!(ok(sizes, vec![]), Value::Int(1110));
+}
+
+#[test]
+fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stops_evaluation() {
+    use crate::eval::run_with;
+    use crate::{Budget, BudgetExceeded, Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CapBudget {
+        used: AtomicUsize,
+        cap: usize,
+    }
+
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let next = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            if next > self.cap {
+                Err(BudgetExceeded)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    let baseline = compile("f", r#"(fn [] (map_len {"a" 1}))"#).unwrap();
+    let cap = std::mem::size_of::<Value>() * 2;
+    let base_budget = CapBudget {
+        used: AtomicUsize::new(0),
+        cap,
+    };
+    let base_limits = Limits::unbounded(1_000_000).with_budget(&base_budget);
+    assert!(matches!(
+        run_with(&baseline.program, vec![], &base_limits).0,
+        Ok(Value::Int(1))
+    ));
+
+    let cases = [
+        ("get", r#"(fn [] (get {"a" 1} "a"))"#),
+        ("assoc", r#"(fn [] (map_len (assoc {"a" 1} "b" 2)))"#),
+        ("dissoc", r#"(fn [] (map_len (dissoc {"a" 1} "a")))"#),
+        ("merge", r#"(fn [] (map_len (merge {"a" 1} {})))"#),
+        ("keys", r#"(fn [] (car (keys {"a" 1})))"#),
+        ("vals", r#"(fn [] (car (vals {"a" 1})))"#),
+        ("entries", r#"(fn [] (is_nil (car (entries {"a" 1}))))"#),
+        (
+            "from_entries",
+            r#"(fn [] (map_len (from_entries '(["a" 1] ["b" 2]))))"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = CapBudget {
+            used: AtomicUsize::new(0),
+            cap,
+        };
+        let limits = Limits::unbounded(1_000_000).with_budget(&budget);
+        let (res, _) = run_with(&c.program, vec![], &limits);
+        assert!(
+            matches!(res, Err(Stop::Memory)),
+            "expected Stop::Memory for {name}, got {res:?}"
+        );
+    }
+}

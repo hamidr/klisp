@@ -1,6 +1,7 @@
 use crate::ast::Pos;
 use crate::eval::{body_error, Machine, Stop};
-use crate::value::Value;
+use crate::value::{Key, Value};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +31,16 @@ pub(crate) enum Builtin {
     IsNil,
     ToFloat,
     GetOr,
+    Get,
+    Assoc,
+    Dissoc,
+    Merge,
+    Keys,
+    Vals,
+    Entries,
+    FromEntries,
+    HasKey,
+    MapLen,
     Contains,
     Fst,
     Snd,
@@ -115,6 +126,16 @@ const TABLE: &[(&str, Builtin)] = &[
     ("is_nil", Builtin::IsNil),
     ("to_float", Builtin::ToFloat),
     ("get_or", Builtin::GetOr),
+    ("get", Builtin::Get),
+    ("assoc", Builtin::Assoc),
+    ("dissoc", Builtin::Dissoc),
+    ("merge", Builtin::Merge),
+    ("keys", Builtin::Keys),
+    ("vals", Builtin::Vals),
+    ("entries", Builtin::Entries),
+    ("from_entries", Builtin::FromEntries),
+    ("has_key", Builtin::HasKey),
+    ("map_len", Builtin::MapLen),
     ("contains", Builtin::Contains),
     ("fst", Builtin::Fst),
     ("snd", Builtin::Snd),
@@ -411,6 +432,66 @@ impl Machine<'_, '_> {
                     Ok(m.get(&key).cloned().unwrap_or_else(|| default.clone()))
                 }
                 _ => body_error("arguments are not a map, a key and a default", pos),
+            },
+            Builtin::Get => match args.as_slice() {
+                [Value::Map(m), key] => {
+                    let Some(key) = key.key() else {
+                        return body_error("map key is not a scalar", pos);
+                    };
+                    match m.get(&key) {
+                        Some(v) => {
+                            self.alloc_values(1)?;
+                            Ok(Value::some(v.clone()))
+                        }
+                        None => Ok(Value::nil()),
+                    }
+                }
+                _ => body_error("arguments are not a map and a key", pos),
+            },
+            Builtin::Assoc => self.assoc_map(&args, pos),
+            Builtin::Dissoc => self.dissoc_map(&args, pos),
+            Builtin::Merge => self.merge_maps(&args, pos),
+            Builtin::Keys => match args.as_slice() {
+                [Value::Map(m)] => {
+                    self.spend(m.len() as u64)?;
+                    self.alloc_values(m.len())?;
+                    Ok(Value::list(m.keys().map(Key::to_value).collect()))
+                }
+                _ => body_error("argument is not a map", pos),
+            },
+            Builtin::Vals => match args.as_slice() {
+                [Value::Map(m)] => {
+                    self.spend(m.len() as u64)?;
+                    self.alloc_values(m.len())?;
+                    Ok(Value::list(m.values().cloned().collect()))
+                }
+                _ => body_error("argument is not a map", pos),
+            },
+            Builtin::Entries => match args.as_slice() {
+                [Value::Map(m)] => {
+                    self.spend(m.len() as u64)?;
+                    self.alloc_values(m.len().saturating_mul(3))?;
+                    let out = m
+                        .iter()
+                        .map(|(k, v)| Value::tuple(vec![k.to_value(), v.clone()]))
+                        .collect();
+                    Ok(Value::list(out))
+                }
+                _ => body_error("argument is not a map", pos),
+            },
+            Builtin::FromEntries => self.map_from_entries(&args, pos),
+            Builtin::HasKey => match args.as_slice() {
+                [Value::Map(m), key] => {
+                    let Some(key) = key.key() else {
+                        return body_error("map key is not a scalar", pos);
+                    };
+                    Ok(Value::Bool(m.contains_key(&key)))
+                }
+                _ => body_error("arguments are not a map and a key", pos),
+            },
+            Builtin::MapLen => match args.as_slice() {
+                [Value::Map(m)] => Ok(Value::Int(m.len() as i64)),
+                _ => body_error("argument is not a map", pos),
             },
             Builtin::Contains => match args.as_slice() {
                 [Value::Set(s), member] => {
@@ -864,5 +945,95 @@ impl Machine<'_, '_> {
             }
         }
         Ok(Value::Text(Arc::from(out)))
+    }
+
+    fn assoc_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let Some((Value::Map(m), rest)) = args.split_first() else {
+            return body_error("arguments are not a map followed by key/value pairs", pos);
+        };
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
+            return body_error("arguments are not a map followed by key/value pairs", pos);
+        }
+        let pairs = rest.len() / 2;
+        let max_len = m.len().saturating_add(pairs);
+        self.spend(max_len as u64)?;
+        self.alloc_values(max_len.saturating_mul(2))?;
+        let mut out = (**m).clone();
+        for [k, v] in rest.as_chunks::<2>().0 {
+            let Some(key) = k.key() else {
+                return body_error("map key is not a scalar", pos);
+            };
+            out.insert(key, v.clone());
+        }
+        Ok(Value::Map(Arc::new(out)))
+    }
+
+    fn dissoc_map(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let Some((Value::Map(m), keys)) = args.split_first() else {
+            return body_error("arguments are not a map followed by one or more keys", pos);
+        };
+        if keys.is_empty() {
+            return body_error("arguments are not a map followed by one or more keys", pos);
+        }
+        self.spend(m.len().saturating_add(keys.len()) as u64)?;
+        self.alloc_values(m.len().saturating_mul(2))?;
+        let mut out = (**m).clone();
+        for k in keys {
+            let Some(key) = k.key() else {
+                return body_error("map key is not a scalar", pos);
+            };
+            out.remove(&key);
+        }
+        Ok(Value::Map(Arc::new(out)))
+    }
+
+    fn merge_maps(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        if args.len() < 2 {
+            return body_error("arguments are not two or more maps", pos);
+        }
+        let mut total = 0usize;
+        for arg in args {
+            let Value::Map(m) = arg else {
+                return body_error("arguments are not two or more maps", pos);
+            };
+            total = total.saturating_add(m.len());
+        }
+        self.spend(total as u64)?;
+        self.alloc_values(total.saturating_mul(2))?;
+        let Value::Map(first) = &args[0] else {
+            unreachable!();
+        };
+        let mut out = (**first).clone();
+        for arg in &args[1..] {
+            let Value::Map(m) = arg else {
+                unreachable!();
+            };
+            for (k, v) in m.iter() {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+        Ok(Value::Map(Arc::new(out)))
+    }
+
+    fn map_from_entries(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::List(l)] = args else {
+            return body_error("argument is not a list", pos);
+        };
+        self.spend(l.len() as u64)?;
+        self.alloc_values(l.len().saturating_mul(2))?;
+        let mut out = BTreeMap::new();
+        for item in l.as_slice() {
+            let Value::Tuple(pair) = item else {
+                return body_error("list element is not a 2-tuple", pos);
+            };
+            if pair.len() != 2 {
+                return body_error("list element is not a 2-tuple", pos);
+            }
+            let Some(key) = pair[0].key() else {
+                return body_error("map key is not a scalar", pos);
+            };
+            out.insert(key, pair[1].clone());
+        }
+        Ok(Value::Map(Arc::new(out)))
     }
 }

@@ -15,6 +15,17 @@ pub enum Key {
     Text(Arc<str>),
 }
 
+impl Key {
+    pub(crate) fn to_value(&self) -> Value {
+        match self {
+            Key::Int(n) => Value::Int(*n),
+            Key::Bool(b) => Value::Bool(*b),
+            Key::Char(c) => Value::Char(*c),
+            Key::Text(s) => Value::Text(s.clone()),
+        }
+    }
+}
+
 /// An immutable, slice-backed list value supporting `O(1)` [`ListVal::tail`].
 #[derive(Clone, Debug)]
 pub struct ListVal {

@@ -814,3 +814,117 @@ fn pipe_type_rules_callback_purity_enforcement() {
         "(int) -> (io int)"
     );
 }
+
+#[test]
+fn given_map_builtins_when_inferred_then_signatures_match_adr_015() {
+    assert_eq!(sig("f", r#"(fn [k] (get {"a" 1} k))"#), "(text) -> int?");
+    assert_eq!(
+        sig("f", r#"(fn [k v] (get (assoc {"a" 1} k v) "a"))"#),
+        "(text, int) -> int?"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [k v] (get (assoc {"a" 1} k v "b" 2) "b"))"#),
+        "(text, int) -> int?"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [k] (map_len (dissoc {"a" 1 "b" 2} k)))"#),
+        "(text) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [k1 k2] (map_len (dissoc {"a" 1 "b" 2 "c" 3} k1 k2 "c")))"#
+        ),
+        "(text, text) -> int"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [k v] (get (merge {"a" 1} {k v} {"c" 3}) k))"#),
+        "(text, int) -> int?"
+    );
+    assert_eq!(sig("f", r#"(fn [] (car (keys {"a" 1})))"#), "() -> text?");
+    assert_eq!(
+        sig("f", r#"(fn [v] (car (vals {"a" (+ v 1)})))"#),
+        "(int) -> int?"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [k v] (get (from_entries (entries {k (+ v 1)})) "a"))"#
+        ),
+        "(text, int) -> int?"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [k] (has_key {"a" 1} k))"#),
+        "(text) -> bool"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [^text k] (map_len {k 1}))"#),
+        "(text) -> int"
+    );
+}
+
+#[test]
+fn given_variadic_map_builtins_as_first_class_values_when_inferred_then_canonical_arity_applies() {
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [] (let [g assoc] (get (g {"a" 1} "b" 2) "b")))"#
+        ),
+        "() -> int?"
+    );
+    assert_eq!(
+        sig("f", r#"(fn [] (let [g dissoc] (map_len (g {"a" 1} "a"))))"#),
+        "() -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [] (let [g merge] (map_len (fold g {} '({"a" 1} {"b" 2})))))"#
+        ),
+        "() -> int"
+    );
+
+    let err = refused(
+        "f",
+        r#"(fn [] (let [g assoc] (map_len (g {} "a" 1 "b" 2))))"#,
+    );
+    assert!(err.contains("expected 3 arguments, found 5"), "{err}");
+
+    let err = refused("f", r#"(fn [] (let [g dissoc] (map_len (g {} "a" "b"))))"#);
+    assert!(err.contains("expected 2 arguments, found 3"), "{err}");
+
+    let err = refused("f", r#"(fn [] (let [g merge] (map_len (g {} {} {}))))"#);
+    assert!(err.contains("expected 2 arguments, found 3"), "{err}");
+}
+
+#[test]
+fn given_invalid_arity_or_types_for_map_builtins_when_inferred_then_refused() {
+    let err = refused("f", r#"(fn [] (map_len (assoc {"a" 1})))"#);
+    assert!(err.contains("assoc"), "{err}");
+
+    let err = refused("f", r#"(fn [] (map_len (assoc {"a" 1} "b")))"#);
+    assert!(err.contains("assoc"), "{err}");
+
+    let err = refused("f", r#"(fn [] (map_len (assoc {"a" 1} "b" 2 "c")))"#);
+    assert!(err.contains("assoc"), "{err}");
+
+    let err = refused("f", r#"(fn [] (map_len (dissoc {"a" 1})))"#);
+    assert!(err.contains("dissoc"), "{err}");
+
+    let err = refused("f", r#"(fn [] (map_len (merge {"a" 1})))"#);
+    assert!(err.contains("merge"), "{err}");
+
+    let err = refused("f", r#"(fn [] (map_len (from_entries '([1.5 "a"]))))"#);
+    assert!(
+        err.contains("map keys must be int, text, bool or char, found float"),
+        "{err}"
+    );
+
+    let err = refused("f", r#"(fn [] (map_len (assoc {"a" 1} "b" "two")))"#);
+    assert!(err.contains("expected int, found text"), "{err}");
+
+    assert_eq!(
+        sig("f", "(fn [] (let [assoc (fn [x] (+ x 1))] (assoc 41)))"),
+        "() -> int"
+    );
+}
