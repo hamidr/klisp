@@ -1,7 +1,7 @@
 ---
 id: ADR-017
 title: Core partial application via compile-time closure desugaring
-status: accepted
+status: implementing
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add Clojure-style partial with deferred arity inference and compile-time desugaring to Callable::Closure
@@ -172,3 +172,14 @@ serialization (`src/artifact.rs`).
   updated documentation.
 - Existing stored-journal and artifact corpus tests under `tests/` pass
   unchanged.
+
+## Tasks
+
+- [ ] T1 Add `partial` typing in `src/typer.rs` (unshadowed `Kind::Var("partial")` dispatch, strict `1 <= k < n` arity check, bare `partial` diagnostic, fixpoint deferred arity constraints in `settle()`, canonical variadic builtin arities, and `*const Expr` remaining-arity side-table) with typing unit tests
+- [ ] T2 Desugar `partial` in `src/bytecode.rs` (`Op::StoreLocal` temporaries, `Op::MakeClosure`, synthetic `Chunk` with `LoadLocal(0..=n)`, `Op::TailCall(n)`, and `Op::Return`), wire `src/lib.rs` and `src/module.rs`, and add core evaluation, shadowing, eager capture, and `BudgetExceeded` tests (after: T1)
+- [ ] T3 Add `io`, `pipe`, `macros`, and `modules` integration tests (`(partial cmd arg)` and `!`/`io/await` `IoCache` resume, `pipe/*`/`update` callbacks and purity, macro same-`Pos` dual `partial`, `expanded()` and artifact round-trips, `declare_module` partial and SCC rejection) (after: T2)
+- [ ] T4 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for `(partial f arg1 ...)` (after: T2)
+- [ ] G1 `cargo test` passes covering `partial` typing, deferred fixpoint inference, boundary/bare/1-arg `str` rejections, shadowing, eager evaluation, `Op::TailCall`, and `BudgetExceeded` (after: T2)
+- [ ] G2 `cargo test --all-features` passes covering `io` commands/`IoCache`, `pipe`/`update` callbacks and purity, macro same-`Pos` expansion, `expanded()` and artifact round-trips, and `declare_module` (after: T3)
+- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T4)
+- [ ] G4 Existing stored-journal and artifact corpus tests under `tests/` pass unchanged (after: T2, T3)
