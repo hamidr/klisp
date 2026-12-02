@@ -141,5 +141,5 @@ artifact format version bumps.
 - [x] T4 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for `loop` and `recur` (after: T1, T2)
 - [x] G1 `cargo test` passes covering scalar/tuple `loop`/`recur`, nested loops, `fn`-targeted `recur`, closure capture isolation, fuel exhaustion, compile-time rejections, and artifact round-trip verifying `verify_chunk_stack` accepts backward jumps (after: T1)
 - [x] G2 `cargo test --all-features` passes covering `!`/`io/await` + `IoCache` snapshot/resume inside `loop`/`fn`-`recur` and `hygiene_loop` macro tests (after: T2, T3)
-- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T4)
+- [x] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T4)
 - [x] G4 Existing stored-journal and artifact corpus tests under `tests/` pass unchanged (after: T1, T2, T3)
