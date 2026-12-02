@@ -1,9 +1,9 @@
 ---
 id: ADR-012
 title: Shared pipe stage arguments for the stage codecs
-status: accepted
+status: implementing
 date: 2026-12-01
-status_date: 2026-12-01
+status_date: 2026-12-02
 summary: PipeStage owns its argument list and its decoding, so journal and artifact codecs match three argument kinds
 depends_on: [ADR-006, ADR-009, ADR-011]
 supersedes: []
