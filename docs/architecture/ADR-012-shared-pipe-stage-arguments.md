@@ -129,7 +129,7 @@ body of `decode_pipe_stage`, with no fallback kept.
 
 ## Tasks
 
-- [ ] T1 Write the guard test `given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage`: all 16 `PipeStage` variants round-trip through the artifact writer and decoder, the journal form carries the same tag and argument count, and each variant's artifact and journal text equals a literal captured from the current writers (`src/*_tests.rs`)
+- [x] T1 Write the guard test `given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage`: all 16 `PipeStage` variants round-trip through the artifact writer and decoder, the journal form carries the same tag and argument count, and each variant's artifact and journal text equals a literal captured from the current writers (`src/*_tests.rs`)
 - [ ] T2 Add `StageArg` and `PipeStage::args()` (fixed-size, allocation-free); the journal and artifact writers write `tag()` then loop over `args()`, the journal padding one `nil` when `args()` is empty; delete `encode_journal_stage_args` and `write_pipe_stage_args` (`src/value.rs`, `src/io.rs`, `src/artifact.rs`) (after: T1)
 - [ ] T3 Add `StageArgReader` and `PipeStage::decode` holding the only tag-to-stage match, calling `finish` after building the stage; the artifact decoder implements the reader over its argument nodes and `decode_pipe_stage` delegates to it (`src/value.rs`, `src/artifact.rs`) (after: T1)
 - [ ] G1 Run `cargo test --features pipe given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage` and verify it passes for all 16 variants (after: T2, T3)

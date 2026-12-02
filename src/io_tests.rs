@@ -3372,3 +3372,187 @@ fn given_a_pipe_table_whose_extend_node_passes_the_operator_cap_when_decoded_the
         "expected operator cap error, got {err:?}"
     );
 }
+
+#[cfg(feature = "pipe")]
+fn pipe_stage_spec(stage: &crate::PipeStage) -> (usize, &'static str, usize) {
+    use crate::PipeStage;
+    match stage {
+        PipeStage::Map(_) => (0, "map", 1),
+        PipeStage::Filter(_) => (1, "filter", 1),
+        PipeStage::FilterMap(_) => (2, "filter_map", 1),
+        PipeStage::FlatMap(_) => (3, "flat_map", 1),
+        PipeStage::Scan { .. } => (4, "scan", 2),
+        PipeStage::Take(_) => (5, "take", 1),
+        PipeStage::Drop(_) => (6, "drop", 1),
+        PipeStage::TakeWhile(_) => (7, "take_while", 1),
+        PipeStage::Chunks(_) => (8, "chunks", 1),
+        PipeStage::Enumerate => (9, "enumerate", 0),
+        PipeStage::EvalMap(_) => (10, "eval_map", 1),
+        PipeStage::ChunksTimeout { .. } => (11, "chunks_timeout", 2),
+        PipeStage::Throttle { .. } => (12, "throttle", 1),
+        PipeStage::Debounce { .. } => (13, "debounce", 1),
+        PipeStage::Timeout { .. } => (14, "timeout", 1),
+        PipeStage::DelayBy { .. } => (15, "delay_by", 1),
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn single_stage_journal_items(pipe: crate::PipeVal) -> Vec<Value> {
+    let cmd = crate::PipeTerminal::Count(Arc::new(pipe)).to_journal_command();
+    let Value::Tuple(table) = &cmd.args[0] else {
+        panic!("expected pipes tuple, got {:?}", cmd.args[0]);
+    };
+    let Value::List(nodes) = &table[1] else {
+        panic!("expected node list, got {:?}", table[1]);
+    };
+    let Value::Tuple(chain) = &nodes.as_slice()[0] else {
+        panic!("expected chain tuple, got {:?}", nodes.as_slice()[0]);
+    };
+    let Value::List(stages) = &chain[2] else {
+        panic!("expected stage list, got {:?}", chain[2]);
+    };
+    let Value::Tuple(items) = &stages.as_slice()[0] else {
+        panic!("expected stage tuple, got {:?}", stages.as_slice()[0]);
+    };
+    items.to_vec()
+}
+
+#[cfg(feature = "pipe")]
+fn assert_pipe_stage_codecs(
+    stage: &crate::PipeStage,
+    expected_tag: &str,
+    expected_args: usize,
+    expected_artifact: &str,
+    expected_journal: &str,
+) {
+    let pipe = crate::PipeVal::new(crate::PipeHead::Empty).append(stage.clone());
+    let (snapshot_text, journal_text) = snapshot_and_journal_text(pipe.clone());
+
+    let expected_pending = format!(
+        ":pending_pipe [\"count\" [\"pipes\" [[\"chain\" [\"empty\"] [{expected_artifact}]]] 0]]"
+    );
+    assert!(
+        snapshot_text.contains(&expected_pending),
+        "expected {expected_pending} in {snapshot_text}"
+    );
+
+    let decoded = pending_count_pipe(IoCache::from_text(&snapshot_text).expect("snapshot decodes"));
+    assert_eq!(*decoded, pipe);
+    assert_eq!(decoded.stages().collect::<Vec<_>>(), vec![stage]);
+
+    let expected_journal_text = format!(
+        "{{:version 1 :entries [{{:command \"pipe/count\" :args [(tuple \"pipes\" [(tuple \"chain\" (tuple \"empty\" nil) [{expected_journal}])] 0)] :result 3}}]}}"
+    );
+    assert_eq!(journal_text, expected_journal_text);
+    Journal::from_text(&journal_text).expect("journal parses");
+
+    let items = single_stage_journal_items(pipe);
+    assert_eq!(items[0], Value::text(expected_tag));
+    let expected_journal_args = if expected_args == 0 { 1 } else { expected_args };
+    assert_eq!(items.len() - 1, expected_journal_args);
+    if expected_args == 0 {
+        assert_eq!(items[1], Value::nil());
+    }
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage() {
+    use crate::PipeStage;
+    const STAGE_COUNT: usize = 16;
+    let cases = [
+        (
+            PipeStage::Map(reverse_func()),
+            r#"["map" ["builtin" "reverse"]]"#,
+            r#"(tuple "map" (tuple "builtin" "reverse"))"#,
+        ),
+        (
+            PipeStage::Filter(reverse_func()),
+            r#"["filter" ["builtin" "reverse"]]"#,
+            r#"(tuple "filter" (tuple "builtin" "reverse"))"#,
+        ),
+        (
+            PipeStage::FilterMap(reverse_func()),
+            r#"["filter_map" ["builtin" "reverse"]]"#,
+            r#"(tuple "filter_map" (tuple "builtin" "reverse"))"#,
+        ),
+        (
+            PipeStage::FlatMap(reverse_func()),
+            r#"["flat_map" ["builtin" "reverse"]]"#,
+            r#"(tuple "flat_map" (tuple "builtin" "reverse"))"#,
+        ),
+        (
+            PipeStage::Scan {
+                init: Value::Int(42),
+                step: reverse_func(),
+            },
+            r#"["scan" 42 ["builtin" "reverse"]]"#,
+            r#"(tuple "scan" 42 (tuple "builtin" "reverse"))"#,
+        ),
+        (PipeStage::Take(5), r#"["take" 5]"#, r#"(tuple "take" 5)"#),
+        (PipeStage::Drop(2), r#"["drop" 2]"#, r#"(tuple "drop" 2)"#),
+        (
+            PipeStage::TakeWhile(reverse_func()),
+            r#"["take_while" ["builtin" "reverse"]]"#,
+            r#"(tuple "take_while" (tuple "builtin" "reverse"))"#,
+        ),
+        (
+            PipeStage::Chunks(3),
+            r#"["chunks" 3]"#,
+            r#"(tuple "chunks" 3)"#,
+        ),
+        (
+            PipeStage::Enumerate,
+            r#"["enumerate"]"#,
+            r#"(tuple "enumerate" nil)"#,
+        ),
+        (
+            PipeStage::EvalMap(reverse_func()),
+            r#"["eval_map" ["builtin" "reverse"]]"#,
+            r#"(tuple "eval_map" (tuple "builtin" "reverse"))"#,
+        ),
+        (
+            PipeStage::ChunksTimeout {
+                size: 4,
+                timeout_ms: 250,
+            },
+            r#"["chunks_timeout" 4 250]"#,
+            r#"(tuple "chunks_timeout" 4 250)"#,
+        ),
+        (
+            PipeStage::Throttle { ms: 10 },
+            r#"["throttle" 10]"#,
+            r#"(tuple "throttle" 10)"#,
+        ),
+        (
+            PipeStage::Debounce { ms: 20 },
+            r#"["debounce" 20]"#,
+            r#"(tuple "debounce" 20)"#,
+        ),
+        (
+            PipeStage::Timeout { ms: 300 },
+            r#"["timeout" 300]"#,
+            r#"(tuple "timeout" 300)"#,
+        ),
+        (
+            PipeStage::DelayBy { ms: 15 },
+            r#"["delay_by" 15]"#,
+            r#"(tuple "delay_by" 15)"#,
+        ),
+    ];
+
+    let mut seen = [false; STAGE_COUNT];
+    for (stage, expected_artifact, expected_journal) in &cases {
+        let (index, expected_tag, expected_args) = pipe_stage_spec(stage);
+        assert!(!seen[index], "duplicate PipeStage case for {expected_tag}");
+        seen[index] = true;
+        assert_pipe_stage_codecs(
+            stage,
+            expected_tag,
+            expected_args,
+            expected_artifact,
+            expected_journal,
+        );
+    }
+    assert!(seen.iter().all(|&covered| covered));
+}
