@@ -1,7 +1,7 @@
 ---
 id: ADR-015
 title: Clojure prelude macros and immutable map and set builtins
-status: accepted
+status: implementing
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add 8 macros to STANDARD_PRELUDE and 20 pure map/set builtins (with variadic assoc/dissoc/merge)
@@ -174,3 +174,16 @@ follow-up ADRs.
   updated documentation.
 - Existing stored-journal and artifact corpus tests under `tests/` pass
   unchanged, confirming backward compatibility.
+
+## Tasks
+
+- [ ] T1 Add 10 non-callback map builtins (`get`, `assoc`, `dissoc`, `merge`, `keys`, `vals`, `entries`, `from_entries`, `has_key`, `map_len`) in `src/builtins.rs` and `src/typer.rs` with variadic direct-call `assoc`/`dissoc`/`merge`, deterministic `BTreeMap` ordering, `Budget` accounting, and unit tests
+- [ ] T2 Add `update` and `update_or` map builtins with `CallFrame::UpdateMap` in `src/eval.rs`, additive `IoCache` codec entry in `src/artifact.rs`, `Budget` accounting, and tests including `!`/`io/await` snapshot/resume inside `^(io _)` callbacks (after: T1)
+- [ ] T3 Add 8 set builtins (`set/conj`, `set/disj`, `set/union`, `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`, `set/len`) in `src/builtins.rs` and `src/typer.rs` with deterministic `BTreeSet` ordering, `Budget` accounting, and unit tests
+- [ ] T4 Switch `declare_module` in `src/module.rs` to two-pass top-level macro collection and expansion before `lower::parse_def_header`, with unit tests
+- [ ] T5 Add 8 macros (`->`, `->>`, `as->`, `some->`, `some->>`, `if_let`, `when_let`, `defn`) to `prelude/standard.klisp` with expansion, execution, top-level `defn`, and `CompiledFn::expanded()` round-trip tests (after: T4)
+- [ ] T6 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for the 8 prelude macros and 20 map/set builtins (after: T1, T2, T3, T5)
+- [ ] G1 `cargo test` passes covering all 20 map/set builtins, edge cases, deterministic ordering, and `BudgetExceeded` enforcement (after: T1, T2, T3)
+- [ ] G2 `cargo test --all-features` passes covering all 8 prelude macros, two-pass `declare_module`, `CompiledFn::expanded()` round-trip, and `IoCache` snapshot/resume in `update`/`update_or` (after: T2, T4, T5)
+- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T6)
+- [ ] G4 Existing stored-journal and artifact corpus tests under `tests/` pass unchanged (after: T1, T2, T3, T4, T5)
