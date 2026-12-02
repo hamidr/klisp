@@ -1,7 +1,7 @@
 ---
 id: ADR-018
 title: Structural typed records with row polymorphism
-status: proposed
+status: accepted
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add row-polymorphic structural records {:k v}, :k accessors, {:keys [...]} destructuring, and CommandType::Record
@@ -42,13 +42,16 @@ and algebraic user-defined types (`defrecord`, sum types).
      store monomorphic `Type`, `src/typer.rs:103-126,507-517`), so
      row-polymorphic helpers like `(defn adult? [{:keys [age]}] (>= age 18))`
      instantiate a fresh row variable at each call site and work across
-     different record shapes. Top-level `Signature` (`src/signature.rs`) still
-     requires concrete scalar `BoundaryType`s for host-callable functions.
+     different record shapes. Each `Scheme` carries the `Want` constraints
+     (`Num`, `Ord`, `Eq`, `Key`) attached to its generalized variables and
+     re-emits them on instantiation so constrained polymorphic helpers stay
+     sound. Top-level `Signature` (`src/signature.rs`) still requires concrete
+     scalar `BoundaryType`s for host-callable functions.
    - Unifying two records matches common fields pairwise and unifies missing
-     fields against the other side's open row tail (with occurs checks on row
-     variables). Unifying a closed record missing a required field against a
-     record requiring that field is a compile-time error naming the missing
-     field.
+     fields against the other side's open row tail, with an explicit
+     row-variable occurs check in `unify_rows` rejecting cyclic row types.
+     Unifying a closed record missing a required field against a record
+     requiring that field is a compile-time error naming the missing field.
    - Extend `is_equatable` (`src/typer.rs:426`) for `Type::Record` (equatable
      iff all resolved field types are equatable, and rejecting unresolved open
      rows in `=`); keep `Want::Key` (`src/typer.rs:431`) rejecting records
