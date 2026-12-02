@@ -424,17 +424,21 @@ impl Machine<'_, '_> {
                 [Value::List(l)] => Ok(Value::List(l.tail())),
                 _ => body_error("argument is not a list", pos),
             },
-            Builtin::Cons => match args.as_slice() {
-                [head, Value::List(l)] => {
-                    self.spend(l.len() as u64 + 1)?;
-                    self.alloc_values(l.len() + 1)?;
-                    let mut out = Vec::with_capacity(l.len() + 1);
-                    out.push(head.clone());
-                    out.extend_from_slice(l.as_slice());
-                    Ok(Value::list(out))
+            Builtin::Cons => {
+                if !matches!(args.as_slice(), [_, Value::List(_)]) {
+                    return body_error("arguments are not an element and a list", pos);
                 }
-                _ => body_error("arguments are not an element and a list", pos),
-            },
+                let mut iter = args.into_iter();
+                let (Some(head), Some(Value::List(l))) = (iter.next(), iter.next()) else {
+                    unreachable!();
+                };
+                let (steps, alloc) = l.cons_cost();
+                self.spend(steps)?;
+                if alloc > 0 {
+                    self.alloc_values(alloc)?;
+                }
+                Ok(Value::List(l.cons(head)))
+            }
             Builtin::Some => {
                 self.alloc_values(1)?;
                 Ok(Value::some(args[0].clone()))

@@ -63,6 +63,48 @@ impl ListVal {
             off: (self.off + 1).min(self.buf.len()),
         }
     }
+
+    pub(crate) fn cons_cost(&self) -> (u64, usize) {
+        if Arc::strong_count(&self.buf) == 1 {
+            if self.off > 0 {
+                (1, 0)
+            } else {
+                let len = self.buf.len();
+                let slack = len.max(8);
+                (len as u64 + 1, slack.saturating_add(len))
+            }
+        } else {
+            let len = self.len();
+            (len as u64 + 1, len.saturating_add(1))
+        }
+    }
+
+    pub(crate) fn cons(mut self, head: Value) -> ListVal {
+        if Arc::strong_count(&self.buf) == 1 {
+            if self.off > 0 {
+                self.off -= 1;
+                Arc::make_mut(&mut self.buf)[self.off] = head;
+                return self;
+            }
+            let len = self.buf.len();
+            let slack = len.max(8);
+            let new_off = slack - 1;
+            let mut out = Vec::with_capacity(slack.saturating_add(len));
+            out.resize(new_off, Value::nil());
+            out.push(head);
+            if let Ok(owned) = Arc::try_unwrap(self.buf) {
+                out.extend(owned);
+            }
+            return ListVal {
+                buf: Arc::new(out),
+                off: new_off,
+            };
+        }
+        let mut out = Vec::with_capacity(self.len().saturating_add(1));
+        out.push(head);
+        out.extend_from_slice(self.as_slice());
+        ListVal::new(out)
+    }
 }
 
 impl PartialEq for ListVal {

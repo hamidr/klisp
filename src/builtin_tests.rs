@@ -1017,3 +1017,52 @@ fn given_unique_record_in_loop_when_assoc_and_update_run_then_cost_is_constant_a
           (+ (* (:a r) 1000) (+ (* (:a r2) 10) (:b r3)))))"#;
     assert_eq!(ok(shared_src, vec![]), Value::Int(2002));
 }
+
+#[test]
+fn given_unique_list_in_loop_and_fold_when_cons_runs_then_cost_is_linear_and_shared_lists_stay_pure(
+) {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 400i64;
+    let xs = Value::list((0..n).map(Value::Int).collect());
+    let linear_cap = std::mem::size_of::<Value>() * (n as usize) * 12;
+    let linear_fuel = 10_000;
+
+    let cases = [
+        (
+            "cons_loop",
+            "(fn [n] (car (loop [acc '() i 0] (if (>= i n) acc (recur (cons i acc) (+ i 1))))))",
+            vec![Value::Int(n)],
+            Value::some(Value::Int(n - 1)),
+        ),
+        (
+            "cons_fold",
+            "(fn [xs] (car (fold (fn [^int x acc] (cons x acc)) '() xs)))",
+            vec![xs],
+            Value::some(Value::Int(n - 1)),
+        ),
+    ];
+
+    for (name, src, args, expected) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(linear_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, args, &limits);
+        match res {
+            Ok(v) => assert_eq!(v, expected, "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within linear fuel and memory budget, got {err:?}")
+            }
+        }
+    }
+
+    let shared_src = r#"(fn []
+        (let [xs '(2 3)
+              a (cons 1 xs)
+              b (cons 9 xs)]
+          (+ (* (match (car xs) nil 0 (some x) x) 100)
+             (+ (* (match (car a) nil 0 (some x) x) 10)
+                (match (car b) nil 0 (some x) x)))))"#;
+    assert_eq!(ok(shared_src, vec![]), Value::Int(219));
+}
