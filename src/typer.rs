@@ -16,8 +16,6 @@ pub(crate) struct TypeError {
 pub(crate) struct Inferred {
     pub(crate) params: Vec<Type>,
     pub(crate) ret: Type,
-    // TODO(ADR-017 T2): pass partial_arities to bytecode::compile_functions.
-    #[allow(dead_code)]
     pub(crate) partial_arities: PartialArities,
 }
 
@@ -25,8 +23,6 @@ pub(crate) struct Inferred {
 #[derive(Debug)]
 pub(crate) struct ModuleInferred {
     pub(crate) defs: BTreeMap<Arc<str>, Inferred>,
-    // TODO(ADR-017 T2): pass partial_arities to bytecode::compile_functions.
-    #[allow(dead_code)]
     pub(crate) partial_arities: PartialArities,
 }
 

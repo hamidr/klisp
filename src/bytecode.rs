@@ -1,7 +1,8 @@
 #[cfg(feature = "io")]
 use crate::ast::Hint;
-use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos};
+use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
+use crate::typer::PartialArities;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -68,6 +69,7 @@ pub(crate) struct Chunk {
 
 pub(crate) fn compile_functions(
     defs: &[(Arc<str>, Arc<Lambda>)],
+    partial_arities: &PartialArities,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
@@ -105,6 +107,7 @@ pub(crate) fn compile_functions(
             lambda,
             &[],
             &globals,
+            partial_arities,
             &cmd_names,
             &pipe_src_names,
             &mut chunks,
@@ -128,6 +131,7 @@ struct RecurTarget {
 
 struct Compiler<'a> {
     globals: &'a BTreeMap<Arc<str>, u32>,
+    partial_arities: &'a PartialArities,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
     cmd_names: &'a BTreeSet<Arc<str>>,
     #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
@@ -145,12 +149,14 @@ fn compile_lambda(
     lambda: &Lambda,
     captures: &[Arc<str>],
     globals: &BTreeMap<Arc<str>, u32>,
+    partial_arities: &PartialArities,
     #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
     #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<Arc<str>>,
     chunks: &mut Vec<Chunk>,
 ) -> Chunk {
     let mut c = Compiler {
         globals,
+        partial_arities,
         cmd_names,
         pipe_src_names,
         chunks,
@@ -408,14 +414,20 @@ impl Compiler<'_> {
                 }
             }
             Kind::Call(items) => {
-                for item in items {
-                    self.emit_expr(item, false);
-                }
-                let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
-                if is_tail {
-                    self.emit(Op::TailCall(argc), pos);
+                if let Some(&remaining) =
+                    self.partial_arities.get(&(std::ptr::from_ref(e) as usize))
+                {
+                    self.emit_partial(items, remaining, pos);
                 } else {
-                    self.emit(Op::Call(argc), pos);
+                    for item in items {
+                        self.emit_expr(item, false);
+                    }
+                    let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
+                    if is_tail {
+                        self.emit(Op::TailCall(argc), pos);
+                    } else {
+                        self.emit(Op::Call(argc), pos);
+                    }
                 }
             }
             Kind::Lambda(def) => {
@@ -433,6 +445,7 @@ impl Compiler<'_> {
                     def,
                     &capture_names,
                     self.globals,
+                    self.partial_arities,
                     self.cmd_names,
                     self.pipe_src_names,
                     self.chunks,
@@ -448,6 +461,42 @@ impl Compiler<'_> {
                 );
             }
         }
+    }
+
+    fn emit_partial(&mut self, items: &[E], remaining: u16, pos: Pos) {
+        let mark_slot = self.next_slot;
+        let mut capture_slots = Vec::with_capacity(items.len().saturating_sub(1));
+        for item in &items[1..] {
+            self.emit_expr(item, false);
+            let slot = self.alloc_slot();
+            self.emit(Op::StoreLocal(slot), item.pos);
+            capture_slots.push(slot);
+        }
+        let bound_count = u16::try_from(items.len().saturating_sub(2)).unwrap_or(u16::MAX);
+        let total_args = bound_count.saturating_add(remaining);
+        let locals_count = total_args.saturating_add(1);
+        let mut code = Vec::with_capacity(usize::from(locals_count) + 2);
+        for slot in 0..locals_count {
+            code.push(Op::LoadLocal(slot));
+        }
+        code.push(Op::TailCall(total_args));
+        code.push(Op::Return);
+        let positions = vec![pos; code.len()];
+        let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+        self.chunks.push(Chunk {
+            params_count: remaining,
+            locals_count,
+            code,
+            positions,
+        });
+        self.emit(
+            Op::MakeClosure {
+                chunk_id,
+                capture_slots,
+            },
+            pos,
+        );
+        self.next_slot = mark_slot;
     }
 
     fn emit_irrefutable_bind(&mut self, pat: &Pat) -> RecurBind {

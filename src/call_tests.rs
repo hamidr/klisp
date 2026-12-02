@@ -503,3 +503,180 @@ fn tuple_eval_and_patterns_memory_budget_accounting() {
     assert!(matches!(out.result, Err(CallError::Memory)));
     assert_eq!(meter.live.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn given_partial_on_builtin_when_called_then_it_fixes_leading_arguments() {
+    let f = function(
+        "sub10",
+        r#"(fn [x]
+             (let [from10 (partial - 10)
+                   xs (map (partial + 1) '(1 2 3))]
+               (+ (from10 x) (fold + 0 xs))))"#,
+    );
+    let out = f.call(&[Value::Int(3)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(16));
+}
+
+#[test]
+fn given_partial_on_closure_and_nested_partial_when_called_then_argument_order_is_preserved() {
+    let f = function(
+        "pack",
+        r#"(fn [x]
+             (let [combine (fn [a b c d] (+ (* a 1000) (+ (* b 100) (+ (* c 10) d))))
+                   p2 (partial combine 1 2)
+                   p_nested (partial (partial combine 1) 2)
+                   apply_deferred (fn [g a b xs] (map (partial (partial g a) b) xs))
+                   three (fn [a b c] (+ (* a 100) (+ (* b 10) c)))]
+               (+ (+ (p2 3 x) (p_nested 3 x))
+                  (fold + 0 (apply_deferred three 1 2 '(3 4))))))"#,
+    );
+    let out = f.call(&[Value::Int(4)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(1234 + 1234 + 123 + 124));
+}
+
+#[test]
+fn given_partial_on_self_recursive_function_when_called_then_it_evaluates() {
+    let f = function(
+        "sum_from",
+        r#"(fn ^int [^int step ^int n]
+             (if (<= n 0)
+               0
+               (let [next (partial sum_from step)]
+                 (+ n (next (- n step))))))"#,
+    );
+    let out = f.call(&[Value::Int(2), Value::Int(6)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(12));
+}
+
+#[test]
+fn given_partial_on_variadic_map_builtins_when_called_then_canonical_arity_works() {
+    let f = function(
+        "map_ops",
+        r#"(fn [v]
+             (let [base {"a" 1 "b" 2}
+                   put (partial assoc base)
+                   put_c (partial assoc base "c")
+                   drop_from (partial dissoc base)
+                   merge_into (partial merge base)
+                   m1 (put "c" v)
+                   m2 (put_c v)
+                   m3 (drop_from "a")
+                   m4 (merge_into {"b" v})]
+               (+ (+ (get_or m1 "c" 0) (get_or m2 "c" 0))
+                  (+ (get_or m3 "a" 10) (get_or m4 "b" 0)))))"#,
+    );
+    let out = f.call(&[Value::Int(7)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(7 + 7 + 10 + 7));
+}
+
+#[test]
+fn given_partial_inside_lambda_capturing_outer_locals_when_called_then_captures_are_preserved() {
+    let f = function(
+        "make_adder",
+        r#"(fn [base]
+             (let [combine (fn [a b c] (+ a (+ b c)))
+                   factory (fn [mid] (partial combine base mid))
+                   p (factory 20)]
+               (p 3)))"#,
+    );
+    let out = f.call(&[Value::Int(100)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(123));
+}
+
+#[test]
+fn given_shadowed_partial_binding_when_called_then_it_invokes_the_local_binding() {
+    let f = function(
+        "shadowed",
+        r#"(fn [x]
+             (let [call_param (fn [partial] (partial x))
+                   local_let (let [partial (fn [a] (+ a 10))] (partial x))]
+               (+ (call_param (fn [n] (* n 2))) local_let)))"#,
+    );
+    let out = f.call(&[Value::Int(5)], &Limits::unbounded(10_000));
+    assert_eq!(out.result.unwrap(), Value::Int(25));
+}
+
+#[test]
+fn given_partial_with_failing_bound_argument_when_never_called_then_it_fails_eagerly() {
+    let f = function(
+        "eager_err",
+        r#"(fn [d]
+             (let [p (partial + (/ 1 d))]
+               42))"#,
+    );
+    let ok = f.call(&[Value::Int(1)], &Limits::unbounded(10_000));
+    assert_eq!(ok.result.unwrap(), Value::Int(42));
+    let err = f.call(&[Value::Int(0)], &Limits::unbounded(10_000));
+    assert!(matches!(
+        err.result,
+        Err(CallError::Body { ref reason, .. }) if reason == "division by zero"
+    ));
+}
+
+#[test]
+fn given_partial_with_expensive_bound_argument_when_called_repeatedly_then_bound_arg_runs_once() {
+    let once = function(
+        "once",
+        r#"(fn [n]
+             (let [work (loop [i n acc 0]
+                          (if (= i 0) acc (recur (- i 1) (+ acc i))))
+                   p (partial + work)]
+               (p 1)))"#,
+    );
+    let ten_times = function(
+        "ten_times",
+        r#"(fn [n]
+             (let [p (partial + (loop [i n acc 0]
+                                  (if (= i 0) acc (recur (- i 1) (+ acc i)))))]
+               (loop [k 10 acc 0]
+                 (if (= k 0) acc (recur (- k 1) (+ acc (p 1)))))))"#,
+    );
+    let limits = Limits::unbounded(1_000_000);
+    let out_once = once.call(&[Value::Int(500)], &limits);
+    let out_ten = ten_times.call(&[Value::Int(500)], &limits);
+    assert_eq!(out_once.result.unwrap(), Value::Int(125_251));
+    assert_eq!(out_ten.result.unwrap(), Value::Int(1_252_510));
+    assert!(
+        out_ten.fuel_used < out_once.fuel_used * 2,
+        "bound argument should be evaluated once: once={}, ten={}",
+        out_once.fuel_used,
+        out_ten.fuel_used
+    );
+}
+
+#[test]
+fn given_partial_in_tail_position_when_iterated_past_max_depth_then_stack_does_not_grow() {
+    let f = function(
+        "tail_partial",
+        r#"(fn ^int [^int n ^int acc]
+             (if (= n 0)
+               acc
+               ((partial tail_partial (- n 1)) (+ acc 1))))"#,
+    );
+    let out = f.call(
+        &[Value::Int(2_000), Value::Int(0)],
+        &Limits::unbounded(1_000_000),
+    );
+    assert_eq!(out.result.unwrap(), Value::Int(2_000));
+}
+
+#[test]
+fn given_partial_closures_when_budget_is_small_then_memory_error_is_returned_and_released() {
+    let f = function(
+        "many_partials",
+        r#"(fn [n]
+             (let [combine (fn [a b c d] (+ a (+ b (+ c d))))]
+               (loop [i n last (partial combine 1 2 3)]
+                 (if (= i 0)
+                   (last 0)
+                   (recur (- i 1) (partial combine i 2 3))))))"#,
+    );
+    let meter = Meter {
+        cap: Some(512),
+        ..Meter::default()
+    };
+    let limits = Limits::unbounded(1_000_000).with_budget(&meter);
+    let out = f.call(&[Value::Int(200)], &limits);
+    assert!(matches!(out.result, Err(CallError::Memory)));
+    assert_eq!(meter.live.load(Ordering::SeqCst), 0);
+}

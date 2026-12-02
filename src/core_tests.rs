@@ -1,7 +1,7 @@
 use crate::ast::Lambda;
 use crate::eval::{run, Program, Stop};
 use crate::testkit::*;
-use crate::typer::{check_lambda, Inferred, TypeError};
+use crate::typer::{check_lambda, Inferred, PartialArities, TypeError};
 use crate::types::Type;
 use crate::value::Value;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ fn program(name: &str, lambda: Arc<Lambda>) -> (String, Arc<Lambda>, Program) {
     let prog = Program::new_single(
         Arc::from(name),
         &lambda,
+        &PartialArities::new(),
         #[cfg(feature = "io")]
         Vec::new(),
         #[cfg(feature = "pipe")]

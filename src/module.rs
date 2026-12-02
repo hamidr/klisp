@@ -490,18 +490,19 @@ fn compile_collected(
         lowered_defs.push((def_name, lambda));
     }
 
-    let inferred_map = typer::check_module_defs(
+    let module_inferred = typer::check_module_defs(
         &lowered_defs,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )
-    .map_err(|e| Diagnostic::new(e.msg, e.pos))?
-    .defs;
+    .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+    let inferred_map = module_inferred.defs;
 
     let shared_chunks = Arc::new(crate::bytecode::compile_functions(
         &lowered_defs,
+        &module_inferred.partial_arities,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]

@@ -2,6 +2,7 @@ use crate::ast::{Lambda, Pos};
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
 use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule};
+use crate::typer::PartialArities;
 use crate::value::{Callable, Func, Key, Value};
 #[cfg(feature = "io")]
 use crate::value::{Io, IoVal};
@@ -36,13 +37,15 @@ pub(crate) struct Program {
 impl Program {
     pub(crate) fn new_single(
         name: Arc<str>,
-        lambda: &Lambda,
+        lambda: &Arc<Lambda>,
+        partial_arities: &PartialArities,
         #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
         #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
     ) -> Self {
-        let defs = [(Arc::clone(&name), Arc::new(lambda.clone()))];
+        let defs = [(Arc::clone(&name), Arc::clone(lambda))];
         let chunks = compile_functions(
             &defs,
+            partial_arities,
             #[cfg(feature = "io")]
             &commands,
             #[cfg(feature = "pipe")]
@@ -1041,6 +1044,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         chunk_id: cid,
                         capture_slots,
                     } => {
+                        self.alloc_values(capture_slots.len())?;
                         let mut caps = Vec::with_capacity(capture_slots.len());
                         for s in capture_slots {
                             caps.push(locals[usize::from(*s)].clone());

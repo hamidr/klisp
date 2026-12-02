@@ -322,6 +322,7 @@ pub(crate) fn compile_core_with(
     let program = Program::new_single(
         Arc::from(name),
         &lambda,
+        &inferred.partial_arities,
         #[cfg(feature = "io")]
         dialect.commands.clone(),
         #[cfg(feature = "pipe")]
