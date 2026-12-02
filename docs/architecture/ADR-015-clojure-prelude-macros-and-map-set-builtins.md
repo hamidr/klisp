@@ -1,7 +1,7 @@
 ---
 id: ADR-015
 title: Clojure prelude macros and immutable map and set builtins
-status: proposed
+status: accepted
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add 8 macros to STANDARD_PRELUDE and 20 pure map/set builtins (with variadic assoc/dissoc/merge)
