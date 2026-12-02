@@ -181,5 +181,5 @@ serialization (`src/artifact.rs`).
 - [x] T4 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for `(partial f arg1 ...)` (after: T2)
 - [x] G1 `cargo test` passes covering `partial` typing, deferred fixpoint inference, boundary/bare/1-arg `str` rejections, shadowing, eager evaluation, `Op::TailCall`, and `BudgetExceeded` (after: T2)
 - [x] G2 `cargo test --all-features` passes covering `io` commands/`IoCache`, `pipe`/`update` callbacks and purity, macro same-`Pos` expansion, `expanded()` and artifact round-trips, and `declare_module` (after: T3)
-- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T4)
+- [x] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T4)
 - [x] G4 Existing stored-journal and artifact corpus tests under `tests/` pass unchanged (after: T2, T3)
