@@ -317,6 +317,64 @@ let out = summary.call(&[Value::text("b")], &Limits::unbounded(DEFAULT_FUEL));
 assert_eq!(out.result.unwrap(), Value::Int(230 + 21));
 ```
 
+## Tail-recursive iteration (`loop` and `recur`)
+
+`loop` and `recur` are built into the zero-feature core and execute in O(1)
+stack space by compiling to existing VM `StoreLocal` and `Jump` opcodes:
+
+- **Bindings**: `(loop [pat init ...] body)` evaluates each `init` expression
+  sequentially (like `let`) and binds any irrefutable pattern (`_`, variable
+  names, or tuple destructuring `[a b]`).
+- **Targets**: `(recur expr ...)` evaluates its arguments against the current
+  bindings, then simultaneously rebinds and jumps to the nearest enclosing
+  `loop`, or if none, the nearest enclosing `fn` (enabling anonymous
+  self-recursion).
+- **Compile-time checks**: `recur` is rejected outside tail position (valid in
+  the body of `loop`/`fn`, `if` branches, `cond` results, `match` arms, and
+  `let` bodies). The typechecker verifies exact arity, unifies argument types
+  with target bindings, and requires at least one statically reachable
+  non-`recur` exit path.
+- **Runtime guarantees**: Every iteration charges fuel and polls cancellation
+  via `Jump`. Closures created inside a `loop` capture local slots by value, so
+  subsequent `recur` rebindings never mutate captured values.
+- **Feature integration**: With `io`, `!` / `io/await` works inside `loop` and
+  `fn`-targeted `recur` with full `IoCache` snapshot and resume support. With
+  `macros`, `defsyntax` templates emitting `loop` rename template-introduced
+  bindings hygienically (`hygiene_loop`), and `CompiledFn::expanded()`
+  preserves `loop` and `recur` directly as core forms.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let fib = declare(
+    "fib",
+    r#"(fn [n]
+         (loop [i n [a b] [0 1]]
+           (if (<= i 0)
+             a
+             (recur (- i 1) [b (+ a b)]))))"#,
+)
+.expect("valid loop function");
+
+let out = fib.call(&[Value::Int(10)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(55));
+
+let fact = declare(
+    "fact",
+    r#"(fn [n acc]
+         (if (<= n 1)
+           acc
+           (recur (- n 1) (* acc n))))"#,
+)
+.expect("valid fn-recur function");
+
+let out = fact.call(
+    &[Value::Int(5), Value::Int(1)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(120));
+```
+
 ## Language at a glance
 
 - **Boundary types**: `int` (`i64`), `float` (`f64`, finite only), `bool`, and
@@ -324,9 +382,10 @@ assert_eq!(out.result.unwrap(), Value::Int(230 + 21));
 - **Internal types**: `char`, homogeneous lists `'(...)`, fixed-arity
   heterogeneous tuples `[e1 e2 ...]` (arity >= 2), maps `{k v}`, sets
   `#{k ...}`, first-class functions, and lazy stream blueprints `(pipe T)`.
-- **Core forms**: `fn`, `let` (with tuple destructuring), `if`, `cond`, `match`
-  (literals, `nil`, `(some p)`, `'()`, `(cons h t)`, tuples), `and`, `or`, plus
-  feature-gated `defsyntax`, `def`, and `include`.
+- **Core forms**: `fn`, `let` (with tuple destructuring), `loop` (with
+  irrefutable pattern bindings), `recur` (tail-position `loop`/`fn` rebinding),
+  `if`, `cond`, `match` (literals, `nil`, `(some p)`, `'()`, `(cons h t)`,
+  tuples), `and`, `or`, plus feature-gated `defsyntax`, `def`, and `include`.
 - **Intentional departures from Clojure**:
   - Static Hindley-Milner type inference with homogeneous collections and no
     dynamic `Any` type.
