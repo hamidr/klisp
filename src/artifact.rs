@@ -476,6 +476,20 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
+        Op::CallBuiltin(b, n) => {
+            out.push_str("[\"call_builtin\" ");
+            write_str(out, b.name());
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::TailCallBuiltin(b, n) => {
+            out.push_str("[\"tail_call_builtin\" ");
+            write_str(out, b.name());
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
         #[cfg(feature = "io")]
         Op::WrapIoDone => out.push_str("[\"wrap_io_done\"]"),
         Op::Return => out.push_str("[\"ret\"]"),
@@ -2188,6 +2202,36 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
         ("no_match", [_]) => Ok(Op::NoMatch),
         ("call", [_, n]) => Ok(Op::Call(decode_u16(n)?)),
         ("tail_call", [_, n]) => Ok(Op::TailCall(decode_u16(n)?)),
+        (
+            "call_builtin",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }, n],
+        ) => {
+            let bname = decode_esc(s)?;
+            let Some(b) = Builtin::from_name(&bname) else {
+                return Err(ArtifactError::InvalidFormat(format!(
+                    "unknown builtin `{bname}`"
+                )));
+            };
+            Ok(Op::CallBuiltin(b, decode_u16(n)?))
+        }
+        (
+            "tail_call_builtin",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }, n],
+        ) => {
+            let bname = decode_esc(s)?;
+            let Some(b) = Builtin::from_name(&bname) else {
+                return Err(ArtifactError::InvalidFormat(format!(
+                    "unknown builtin `{bname}`"
+                )));
+            };
+            Ok(Op::TailCallBuiltin(b, decode_u16(n)?))
+        }
         #[cfg(feature = "io")]
         ("wrap_io_done", [_]) => Ok(Op::WrapIoDone),
         ("ret", [_]) => Ok(Op::Return),
@@ -2408,7 +2452,11 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height -= 1;
             }
-            Op::MakeList(n) | Op::MakeTuple(n) | Op::MakeSet(n) => {
+            Op::MakeList(n)
+            | Op::MakeTuple(n)
+            | Op::MakeSet(n)
+            | Op::CallBuiltin(_, n)
+            | Op::TailCallBuiltin(_, n) => {
                 let count = usize::from(*n);
                 if height < count {
                     return Err(ArtifactError::InvalidFormat(

@@ -382,6 +382,24 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
         Value::Int(99)
     );
 
+    assert!(
+        base.contains(r#"["call_builtin" ">" 2]"#),
+        "expected fused call_builtin in artifact, got: {base}"
+    );
+    assert!(
+        base.contains(r#"["tail_call_builtin" "+" 2]"#),
+        "expected fused tail_call_builtin in artifact, got: {base}"
+    );
+    let base_dec = CompiledFn::from_artifact_text(&base).unwrap();
+    assert_eq!(
+        base_dec.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::Int(6)
+    );
+    assert_eq!(
+        base_dec.call(&[Value::Int(-1)], &limits).result.unwrap(),
+        Value::Int(0)
+    );
+
     let bad_jump = base.replace(r#"["jfalse" "#, r#"["jfalse" 999"#);
     assert!(matches!(
         CompiledFn::from_artifact_text(&bad_jump),

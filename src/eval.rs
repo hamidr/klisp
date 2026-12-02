@@ -1299,6 +1299,50 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::NoMatch => {
                             return body_error("no match arm applies", pos);
                         }
+                        Op::CallBuiltin(b, argc) | Op::TailCallBuiltin(b, argc) => {
+                            let is_tail = matches!(op, Op::TailCallBuiltin(_, _));
+                            let b = *b;
+                            let count = usize::from(*argc);
+                            let split = stack.len() - count;
+                            if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
+                                let res = res?;
+                                stack.truncate(split);
+                                if is_tail {
+                                    if let Some(popped) = frames.pop() {
+                                        self.release_frame(&popped);
+                                    }
+                                    self.depth = base_depth + frames.len();
+                                    if frames.is_empty() {
+                                        return Ok(Some(VmStep::Done(res)));
+                                    }
+                                    stack.push(res);
+                                    return Ok(None);
+                                }
+                                stack.push(res);
+                                continue;
+                            }
+                            let args = stack.split_off(split);
+                            #[cfg(feature = "io")]
+                            if can_await {
+                                return self.invoke_builtin_in_vm(
+                                    b, args, pos, frames, stack, base_depth, is_tail,
+                                );
+                            }
+                            if let Some(res) = self.push_call(
+                                Value::Func(Func(Callable::Builtin(b))),
+                                args,
+                                pos,
+                                frames,
+                                stack,
+                                base_depth,
+                                is_tail,
+                                #[cfg(feature = "io")]
+                                can_await,
+                            )? {
+                                return Ok(Some(VmStep::Done(res)));
+                            }
+                            return Ok(None);
+                        }
                         Op::Call(argc) | Op::TailCall(argc) => {
                             let is_tail = matches!(op, Op::TailCall(_));
                             let count = usize::from(*argc);

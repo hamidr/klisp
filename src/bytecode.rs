@@ -62,6 +62,8 @@ pub(crate) enum Op {
     NoMatch,
     Call(u16),
     TailCall(u16),
+    CallBuiltin(Builtin, u16),
+    TailCallBuiltin(Builtin, u16),
     #[cfg(feature = "io")]
     WrapIoDone,
     Return,
@@ -268,7 +270,7 @@ fn compute_op_live_out(
                 bit_or(out, t);
             }
         }
-        Op::Return | Op::NoMatch | Op::TailCall(_) => {}
+        Op::Return | Op::NoMatch | Op::TailCall(_) | Op::TailCallBuiltin(_, _) => {}
         _ => {
             if let Some(next) = live_in.get(pc + 1) {
                 bit_or(out, next);
@@ -686,6 +688,24 @@ impl Compiler<'_> {
                     self.partial_arities.get(&(std::ptr::from_ref(e) as usize))
                 {
                     self.emit_partial(items, remaining, pos);
+                } else if let Some(b) = items.first().and_then(|head| match &head.kind {
+                    Kind::Var(name)
+                        if self.lookup_local(name).is_none()
+                            && !self.globals.contains_key(name) =>
+                    {
+                        Builtin::from_name(name)
+                    }
+                    _ => None,
+                }) {
+                    for arg in &items[1..] {
+                        self.emit_expr(arg, false);
+                    }
+                    let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
+                    if is_tail {
+                        self.emit(Op::TailCallBuiltin(b, argc), pos);
+                    } else {
+                        self.emit(Op::CallBuiltin(b, argc), pos);
+                    }
                 } else {
                     for item in items {
                         self.emit_expr(item, false);
