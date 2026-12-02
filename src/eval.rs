@@ -98,14 +98,14 @@ pub(crate) enum CallFrame {
     },
     MapLoop {
         func: Value,
-        items: Vec<Value>,
+        items: crate::value::ListVal,
         index: usize,
         out: Vec<Value>,
         pos: Pos,
     },
     FilterLoop {
         func: Value,
-        items: Vec<Value>,
+        items: crate::value::ListVal,
         index: usize,
         out: Vec<Value>,
         pending: Option<Value>,
@@ -113,7 +113,7 @@ pub(crate) enum CallFrame {
     },
     FoldLoop {
         func: Value,
-        items: Vec<Value>,
+        items: crate::value::ListVal,
         index: usize,
         pos: Pos,
     },
@@ -499,28 +499,37 @@ impl<'p, 'l> Machine<'p, 'l> {
         match callee {
             Value::Func(Func(Callable::Builtin(b))) => match b {
                 Builtin::Map => {
-                    let [f, Value::List(l)] = args.as_slice() else {
+                    if !matches!(args.as_slice(), [_, Value::List(_)]) {
                         return body_error("arguments are not a function and a list", pos);
+                    }
+                    let mut iter = args.into_iter();
+                    let (Some(f), Some(Value::List(l))) = (iter.next(), iter.next()) else {
+                        unreachable!();
                     };
                     if is_tail {
                         if let Some(popped) = frames.pop() {
                             self.release_frame(&popped);
                         }
                     }
-                    self.alloc_values(l.len())?;
+                    let len = l.len();
+                    self.alloc_values(len)?;
                     frames.push(CallFrame::MapLoop {
-                        func: f.clone(),
-                        items: l.as_slice().to_vec(),
+                        func: f,
+                        items: l,
                         index: 0,
-                        out: Vec::with_capacity(l.len()),
+                        out: Vec::with_capacity(len),
                         pos,
                     });
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
                 Builtin::Filter => {
-                    let [f, Value::List(l)] = args.as_slice() else {
+                    if !matches!(args.as_slice(), [_, Value::List(_)]) {
                         return body_error("arguments are not a function and a list", pos);
+                    }
+                    let mut iter = args.into_iter();
+                    let (Some(f), Some(Value::List(l))) = (iter.next(), iter.next()) else {
+                        unreachable!();
                     };
                     if is_tail {
                         if let Some(popped) = frames.pop() {
@@ -528,8 +537,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     frames.push(CallFrame::FilterLoop {
-                        func: f.clone(),
-                        items: l.as_slice().to_vec(),
+                        func: f,
+                        items: l,
                         index: 0,
                         out: Vec::new(),
                         pending: None,
@@ -556,7 +565,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     stack.push(init);
                     frames.push(CallFrame::FoldLoop {
                         func: f,
-                        items: l.as_slice().to_vec(),
+                        items: l,
                         index: 0,
                         pos,
                     });
@@ -832,7 +841,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     out.push(mapped);
                 }
                 if *index < items.len() {
-                    let item = items[*index].clone();
+                    let item = items.as_slice()[*index].clone();
                     let callee = func.clone();
                     let call_pos = *pos;
                     *index += 1;
@@ -902,7 +911,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     unreachable!("FilterLoop at top of frames");
                 };
                 if *index < items.len() {
-                    let item = items[*index].clone();
+                    let item = items.as_slice()[*index].clone();
                     let callee = func.clone();
                     let call_pos = *pos;
                     *pending = Some(item.clone());
@@ -954,7 +963,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             } => {
                 if *index < items.len() {
                     let acc = stack.pop().expect("fold accumulator on stack");
-                    let item = items[*index].clone();
+                    let item = items.as_slice()[*index].clone();
                     let callee = func.clone();
                     let call_pos = *pos;
                     *index += 1;

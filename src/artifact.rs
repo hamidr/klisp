@@ -680,7 +680,7 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             out.push_str("[\"map_loop\" ");
             write_rt_value(out, func);
             out.push_str(" [");
-            for (i, v) in items.iter().enumerate() {
+            for (i, v) in items.as_slice().iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
@@ -712,7 +712,7 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             out.push_str("[\"filter_loop\" ");
             write_rt_value(out, func);
             out.push_str(" [");
-            for (i, v) in items.iter().enumerate() {
+            for (i, v) in items.as_slice().iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
@@ -751,7 +751,7 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             out.push_str("[\"fold_loop\" ");
             write_rt_value(out, func);
             out.push_str(" [");
-            for (i, v) in items.iter().enumerate() {
+            for (i, v) in items.as_slice().iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
@@ -2479,7 +2479,7 @@ impl SnapshotDecoder {
                 let pos = decode_pos(pos_node)?;
                 Ok(CallFrame::MapLoop {
                     func,
-                    items,
+                    items: crate::value::ListVal::new(items),
                     index,
                     out,
                     pos,
@@ -2528,7 +2528,7 @@ impl SnapshotDecoder {
                 let pos = decode_pos(pos_node)?;
                 Ok(CallFrame::FilterLoop {
                     func,
-                    items,
+                    items: crate::value::ListVal::new(items),
                     index,
                     out,
                     pending,
@@ -2551,7 +2551,7 @@ impl SnapshotDecoder {
                 let pos = decode_pos(pos_node)?;
                 Ok(CallFrame::FoldLoop {
                     func,
-                    items,
+                    items: crate::value::ListVal::new(items),
                     index,
                     pos,
                 })
