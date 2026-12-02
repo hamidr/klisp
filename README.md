@@ -375,6 +375,65 @@ let out = fact.call(
 assert_eq!(out.result.unwrap(), Value::Int(120));
 ```
 
+## Partial application (`partial`)
+
+`(partial f arg1 ...)` is built into the zero-feature core and desugars at
+compile time into a standard closure with tail-call dispatch, preserving full
+`Budget`, `IoCache`, and artifact compatibility:
+
+- **Leading-argument binding**: Fixes the first `k` arguments of an `n`-argument
+  function `f` and returns a closure expecting the remaining `n - k` arguments
+  (binding middle or trailing arguments still uses `(fn [...] ...)`). Both `f`
+  and `arg1 ...` are evaluated eagerly left-to-right once when the partial
+  closure is created.
+- **Strict arity rules (`1 <= k < n`)**: Supplying zero arguments `(partial f)`,
+  all `n` arguments `(partial f a1 ... an)`, more than `n` arguments, targeting
+  a 0-arg or 1-arg function, or referencing bare `partial` outside call head
+  position is a compile-time error. Variadic builtins use their canonical fixed
+  signatures (`assoc` 3 args, `dissoc` 2 args, `merge` 2 args; 1-arg `str` is
+  rejected).
+- **Deferred arity inference**: When `f` is an unconstrained parameter (such as
+  `(fn [f x xs] (map (partial f x) xs))`), type inference resolves its arity
+  from the surrounding context, including nested partials, and reports a
+  compile-time error if neither side fixes the arity.
+- **Local shadowing**: `partial` can be shadowed by parameters, `let` bindings,
+  or module `def`s (for example `(fn [partial] (partial 1))` calls the
+  parameter).
+- **Feature integration**: Works across `io` (including `!` / `io/await` in
+  bound arguments and `IoCache` resume), `pipe` callbacks, `modules`, and
+  `macros`; `CompiledFn::expanded()` preserves `(partial ...)` directly as a
+  core form.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let scaled_sum = declare(
+    "scaled_sum",
+    r#"(fn [factor offset]
+         (let [apply_each (fn [f a xs] (map (partial f a) xs))
+               add_offset (partial + offset)]
+           (fold + 0 (map add_offset (apply_each * factor '(1 2 3))))))"#,
+)
+.expect("valid partial function");
+
+let out = scaled_sum.call(
+    &[Value::Int(10), Value::Int(1)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(63));
+
+let shadowed = declare(
+    "shadowed",
+    r#"(fn [x]
+         (let [partial (fn [n] (+ n 1))]
+           (partial x)))"#,
+)
+.expect("valid shadowed partial");
+
+let out = shadowed.call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(42));
+```
+
 ## Language at a glance
 
 - **Boundary types**: `int` (`i64`), `float` (`f64`, finite only), `bool`, and
@@ -384,8 +443,9 @@ assert_eq!(out.result.unwrap(), Value::Int(120));
   `#{k ...}`, first-class functions, and lazy stream blueprints `(pipe T)`.
 - **Core forms**: `fn`, `let` (with tuple destructuring), `loop` (with
   irrefutable pattern bindings), `recur` (tail-position `loop`/`fn` rebinding),
-  `if`, `cond`, `match` (literals, `nil`, `(some p)`, `'()`, `(cons h t)`,
-  tuples), `and`, `or`, plus feature-gated `defsyntax`, `def`, and `include`.
+  `partial` (compile-time leading-argument partial application), `if`, `cond`,
+  `match` (literals, `nil`, `(some p)`, `'()`, `(cons h t)`, tuples), `and`,
+  `or`, plus feature-gated `defsyntax`, `def`, and `include`.
 - **Intentional departures from Clojure**:
   - Static Hindley-Milner type inference with homogeneous collections and no
     dynamic `Any` type.
