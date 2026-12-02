@@ -1,7 +1,7 @@
 ---
 id: ADR-016
 title: Tail-recursive loop and recur over existing VM jump opcodes
-status: proposed
+status: accepted
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add loop and recur with irrefutable patterns, fn/loop targets, and exit-path checking using StoreLocal and Jump
