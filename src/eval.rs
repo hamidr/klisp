@@ -386,14 +386,14 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: Vec<Value>,
         pos: Pos,
     ) -> Result<CallFrame, Stop> {
-        self.make_frame_reusing(chunk_id, captures, args, pos, Vec::new())
+        self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())
     }
 
     fn make_frame_reusing(
         &mut self,
         chunk_id: u32,
         captures: &[Value],
-        args: Vec<Value>,
+        args: impl ExactSizeIterator<Item = Value>,
         pos: Pos,
         mut locals: Vec<Value>,
     ) -> Result<CallFrame, Stop> {
@@ -734,7 +734,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         None => Vec::new(),
                     };
                     let new_frame =
-                        self.make_frame_reusing(chunk_id, captures, args, pos, reused)?;
+                        self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, reused)?;
                     frames.push(new_frame);
                     self.depth = base_depth + frames.len();
                     Ok(None)
@@ -1341,6 +1341,42 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     stack.push(res);
                                     continue;
                                 }
+                            }
+                            if let Value::Func(Func(Callable::Closure {
+                                chunk_id: cid,
+                                captures,
+                            })) = &stack[split - 1]
+                            {
+                                let cid = *cid;
+                                let captures = Arc::clone(captures);
+                                let reused = if is_tail {
+                                    match frames.pop() {
+                                        Some(old) => {
+                                            self.release_frame(&old);
+                                            match old {
+                                                CallFrame::Bytecode { locals, .. } => locals,
+                                                _ => Vec::new(),
+                                            }
+                                        }
+                                        None => Vec::new(),
+                                    }
+                                } else {
+                                    if base_depth + frames.len() >= self.limits.max_depth {
+                                        return body_error("recursion too deep", pos);
+                                    }
+                                    Vec::new()
+                                };
+                                let new_frame = self.make_frame_reusing(
+                                    cid,
+                                    &captures,
+                                    stack.drain(split..),
+                                    pos,
+                                    reused,
+                                )?;
+                                stack.pop();
+                                frames.push(new_frame);
+                                self.depth = base_depth + frames.len();
+                                return Ok(None);
                             }
                             let args = stack.split_off(split);
                             let callee = stack.pop().expect("callee on stack");
