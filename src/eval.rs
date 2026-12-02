@@ -1285,16 +1285,35 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Op::NoMatch => {
                         return body_error("no match arm applies", pos);
                     }
-                    Op::Call(argc) => {
+                    Op::Call(argc) | Op::TailCall(argc) => {
+                        let is_tail = matches!(op, Op::TailCall(_));
                         let count = usize::from(*argc);
                         let split = stack.len() - count;
+                        if let Value::Func(Func(Callable::Builtin(b))) = &stack[split - 1] {
+                            let b = *b;
+                            if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
+                                let res = res?;
+                                stack.truncate(split - 1);
+                                if is_tail {
+                                    if let Some(popped) = frames.pop() {
+                                        self.release_frame(&popped);
+                                    }
+                                    self.depth = base_depth + frames.len();
+                                    if frames.is_empty() {
+                                        return Ok(Some(VmStep::Done(res)));
+                                    }
+                                }
+                                stack.push(res);
+                                return Ok(None);
+                            }
+                        }
                         let args = stack.split_off(split);
                         let callee = stack.pop().expect("callee on stack");
                         #[cfg(feature = "io")]
                         if can_await {
                             if let Value::Func(Func(Callable::Builtin(b))) = &callee {
                                 return self.invoke_builtin_in_vm(
-                                    *b, args, pos, frames, stack, base_depth, false,
+                                    *b, args, pos, frames, stack, base_depth, is_tail,
                                 );
                             }
                         }
@@ -1305,34 +1324,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             frames,
                             stack,
                             base_depth,
-                            false,
-                            #[cfg(feature = "io")]
-                            can_await,
-                        )? {
-                            return Ok(Some(VmStep::Done(res)));
-                        }
-                    }
-                    Op::TailCall(argc) => {
-                        let count = usize::from(*argc);
-                        let split = stack.len() - count;
-                        let args = stack.split_off(split);
-                        let callee = stack.pop().expect("callee on stack");
-                        #[cfg(feature = "io")]
-                        if can_await {
-                            if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                                return self.invoke_builtin_in_vm(
-                                    *b, args, pos, frames, stack, base_depth, true,
-                                );
-                            }
-                        }
-                        if let Some(res) = self.push_call(
-                            callee,
-                            args,
-                            pos,
-                            frames,
-                            stack,
-                            base_depth,
-                            true,
+                            is_tail,
                             #[cfg(feature = "io")]
                             can_await,
                         )? {

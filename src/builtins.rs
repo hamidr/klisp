@@ -323,20 +323,20 @@ fn equal(a: &Value, b: &Value) -> bool {
 }
 
 impl Machine<'_, '_> {
-    pub(crate) fn builtin(
+    pub(crate) fn try_builtin_slice(
         &mut self,
         b: Builtin,
-        args: Vec<Value>,
+        args: &[Value],
         pos: Pos,
-    ) -> Result<Value, Stop> {
-        match b {
+    ) -> Option<Result<Value, Stop>> {
+        let res = match b {
             Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div | Builtin::Rem => {
-                arithmetic(b, &args, pos)
+                arithmetic(b, args, pos)
             }
             Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge => {
                 let ord = args[0].compare(&args[1]);
                 let Some(ord) = ord else {
-                    return body_error("values are not comparable", pos);
+                    return Some(body_error("values are not comparable", pos));
                 };
                 Ok(Value::Bool(match b {
                     Builtin::Lt => ord.is_lt(),
@@ -347,10 +347,113 @@ impl Machine<'_, '_> {
             }
             Builtin::Eq => Ok(Value::Bool(equal(&args[0], &args[1]))),
             Builtin::Ne => Ok(Value::Bool(!equal(&args[0], &args[1]))),
-            Builtin::Not => match args.as_slice() {
+            Builtin::Not => match args {
                 [Value::Bool(x)] => Ok(Value::Bool(!x)),
                 _ => body_error("argument is not a bool", pos),
             },
+            Builtin::Car => match args {
+                [Value::List(l)] => match l.head() {
+                    Some(v) => match self.alloc_values(1) {
+                        Ok(()) => Ok(Value::some(v.clone())),
+                        Err(e) => Err(e),
+                    },
+                    None => Ok(Value::nil()),
+                },
+                _ => body_error("argument is not a list", pos),
+            },
+            Builtin::IsNil => Ok(Value::Bool(matches!(args[0], Value::Option(None)))),
+            Builtin::ToFloat => match args {
+                [Value::Int(n)] => Ok(Value::Float(*n as f64)),
+                _ => body_error("argument is not an int", pos),
+            },
+            Builtin::GetOr => match args {
+                [Value::Map(m), key, default] => match key.key() {
+                    Some(key) => Ok(m.get(&key).cloned().unwrap_or_else(|| default.clone())),
+                    None => body_error("map key is not a scalar", pos),
+                },
+                _ => body_error("arguments are not a map, a key and a default", pos),
+            },
+            Builtin::Get => match args {
+                [Value::Map(m), key] => match key.key() {
+                    Some(key) => match m.get(&key) {
+                        Some(v) => match self.alloc_values(1) {
+                            Ok(()) => Ok(Value::some(v.clone())),
+                            Err(e) => Err(e),
+                        },
+                        None => Ok(Value::nil()),
+                    },
+                    None => body_error("map key is not a scalar", pos),
+                },
+                _ => body_error("arguments are not a map and a key", pos),
+            },
+            Builtin::HasKey => match args {
+                [Value::Map(m), key] => match key.key() {
+                    Some(key) => Ok(Value::Bool(m.contains_key(&key))),
+                    None => body_error("map key is not a scalar", pos),
+                },
+                _ => body_error("arguments are not a map and a key", pos),
+            },
+            Builtin::MapLen => match args {
+                [Value::Map(m)] => Ok(Value::Int(m.len() as i64)),
+                _ => body_error("argument is not a map", pos),
+            },
+            Builtin::Contains => match args {
+                [Value::Set(s), member] => match member.key() {
+                    Some(key) => Ok(Value::Bool(s.contains(&key))),
+                    None => body_error("set member is not a scalar", pos),
+                },
+                _ => body_error("arguments are not a set and a member", pos),
+            },
+            Builtin::SetLen => match args {
+                [Value::Set(s)] => Ok(Value::Int(s.len() as i64)),
+                _ => body_error("argument is not a set", pos),
+            },
+            Builtin::Fst => match args {
+                [Value::Tuple(items)] if items.len() == 2 => Ok(items[0].clone()),
+                _ => body_error("argument is not a 2-tuple", pos),
+            },
+            Builtin::Snd => match args {
+                [Value::Tuple(items)] if items.len() == 2 => Ok(items[1].clone()),
+                _ => body_error("argument is not a 2-tuple", pos),
+            },
+            _ => return None,
+        };
+        Some(res)
+    }
+
+    pub(crate) fn builtin(
+        &mut self,
+        b: Builtin,
+        args: Vec<Value>,
+        pos: Pos,
+    ) -> Result<Value, Stop> {
+        if let Some(res) = self.try_builtin_slice(b, &args, pos) {
+            return res;
+        }
+        match b {
+            Builtin::Add
+            | Builtin::Sub
+            | Builtin::Mul
+            | Builtin::Div
+            | Builtin::Rem
+            | Builtin::Lt
+            | Builtin::Gt
+            | Builtin::Le
+            | Builtin::Ge
+            | Builtin::Eq
+            | Builtin::Ne
+            | Builtin::Not
+            | Builtin::Car
+            | Builtin::IsNil
+            | Builtin::ToFloat
+            | Builtin::GetOr
+            | Builtin::Get
+            | Builtin::HasKey
+            | Builtin::MapLen
+            | Builtin::Contains
+            | Builtin::SetLen
+            | Builtin::Fst
+            | Builtin::Snd => unreachable!("handled by try_builtin_slice"),
             Builtin::Chars => match args.as_slice() {
                 [Value::Text(s)] => {
                     let count = s.chars().count();
@@ -410,16 +513,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("argument is not a list", pos),
             },
-            Builtin::Car => match args.as_slice() {
-                [Value::List(l)] => match l.head() {
-                    Some(v) => {
-                        self.alloc_values(1)?;
-                        Ok(Value::some(v.clone()))
-                    }
-                    None => Ok(Value::nil()),
-                },
-                _ => body_error("argument is not a list", pos),
-            },
             Builtin::Cdr => match args.as_slice() {
                 [Value::List(l)] => Ok(Value::List(l.tail())),
                 _ => body_error("argument is not a list", pos),
@@ -443,35 +536,6 @@ impl Machine<'_, '_> {
                 self.alloc_values(1)?;
                 Ok(Value::some(args[0].clone()))
             }
-            Builtin::IsNil => Ok(Value::Bool(matches!(args[0], Value::Option(None)))),
-            Builtin::ToFloat => match args.as_slice() {
-                [Value::Int(n)] => Ok(Value::Float(*n as f64)),
-                _ => body_error("argument is not an int", pos),
-            },
-            Builtin::GetOr => match args.as_slice() {
-                [Value::Map(m), key, default] => {
-                    let Some(key) = key.key() else {
-                        return body_error("map key is not a scalar", pos);
-                    };
-                    Ok(m.get(&key).cloned().unwrap_or_else(|| default.clone()))
-                }
-                _ => body_error("arguments are not a map, a key and a default", pos),
-            },
-            Builtin::Get => match args.as_slice() {
-                [Value::Map(m), key] => {
-                    let Some(key) = key.key() else {
-                        return body_error("map key is not a scalar", pos);
-                    };
-                    match m.get(&key) {
-                        Some(v) => {
-                            self.alloc_values(1)?;
-                            Ok(Value::some(v.clone()))
-                        }
-                        None => Ok(Value::nil()),
-                    }
-                }
-                _ => body_error("arguments are not a map and a key", pos),
-            },
             Builtin::Assoc => self.assoc_map(args, pos),
             Builtin::Dissoc => self.dissoc_map(args, pos),
             Builtin::Update => self.update_map(args, pos),
@@ -506,28 +570,6 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a map", pos),
             },
             Builtin::FromEntries => self.map_from_entries(&args, pos),
-            Builtin::HasKey => match args.as_slice() {
-                [Value::Map(m), key] => {
-                    let Some(key) = key.key() else {
-                        return body_error("map key is not a scalar", pos);
-                    };
-                    Ok(Value::Bool(m.contains_key(&key)))
-                }
-                _ => body_error("arguments are not a map and a key", pos),
-            },
-            Builtin::MapLen => match args.as_slice() {
-                [Value::Map(m)] => Ok(Value::Int(m.len() as i64)),
-                _ => body_error("argument is not a map", pos),
-            },
-            Builtin::Contains => match args.as_slice() {
-                [Value::Set(s), member] => {
-                    let Some(key) = member.key() else {
-                        return body_error("set member is not a scalar", pos);
-                    };
-                    Ok(Value::Bool(s.contains(&key)))
-                }
-                _ => body_error("arguments are not a set and a member", pos),
-            },
             Builtin::SetConj => self.set_conj(args, pos),
             Builtin::SetDisj => self.set_disj(args, pos),
             Builtin::SetUnion => self.set_union(args, pos),
@@ -550,18 +592,6 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a set", pos),
             },
             Builtin::SetFromList => self.set_from_list(&args, pos),
-            Builtin::SetLen => match args.as_slice() {
-                [Value::Set(s)] => Ok(Value::Int(s.len() as i64)),
-                _ => body_error("argument is not a set", pos),
-            },
-            Builtin::Fst => match args.as_slice() {
-                [Value::Tuple(items)] if items.len() == 2 => Ok(items[0].clone()),
-                _ => body_error("argument is not a 2-tuple", pos),
-            },
-            Builtin::Snd => match args.as_slice() {
-                [Value::Tuple(items)] if items.len() == 2 => Ok(items[1].clone()),
-                _ => body_error("argument is not a 2-tuple", pos),
-            },
             #[cfg(feature = "io")]
             Builtin::IoDone => {
                 self.alloc_values(1)?;
