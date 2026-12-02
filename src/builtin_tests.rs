@@ -680,15 +680,18 @@ fn given_tight_budget_when_allocating_set_builtins_run_then_budget_exceeded_stop
 
     let cases = [
         ("set/conj", r##"(fn [] (set/len (set/conj #{1 2} 3)))"##),
-        ("set/disj", r##"(fn [] (set/len (set/disj #{1 2} 1)))"##),
+        (
+            "set/disj_shared",
+            r##"(fn [] (let [s #{1 2}] (+ (set/len (set/disj s 1)) (set/len s))))"##,
+        ),
         ("set/union", r##"(fn [] (set/len (set/union #{1} #{2})))"##),
         (
             "set/intersection",
             r##"(fn [] (set/len (set/intersection #{1 2} #{2 3})))"##,
         ),
         (
-            "set/difference",
-            r##"(fn [] (set/len (set/difference #{1 2} #{2 3})))"##,
+            "set/difference_shared",
+            r##"(fn [] (let [s #{1 2}] (+ (set/len (set/difference s #{2})) (set/len s))))"##,
         ),
         ("set/to_list", r##"(fn [] (car (set/to_list #{1 2})))"##),
         (
@@ -896,4 +899,73 @@ fn given_unique_map_in_loop_recur_when_updated_then_move_local_keeps_cost_linear
             (f 10)
             (recur (let [prev f] (fn [x] (+ (prev x) 1))) (+ i 1)))))"#;
     assert_eq!(ok(captured_in_loop, vec![Value::Int(4)]), Value::Int(14));
+}
+
+#[test]
+fn given_unique_set_in_loop_and_fold_when_updated_then_cost_is_linear_and_shared_sets_stay_pure() {
+    use crate::budget::Limits;
+    use crate::eval::run_with;
+
+    let n = 200i64;
+    let xs = Value::list((0..n).map(Value::Int).collect());
+    let linear_cap = std::mem::size_of::<Value>() * (n as usize) * 16;
+    let linear_fuel = 10_000;
+
+    let cases = [
+        (
+            "set_conj_fold",
+            "(fn [xs] (set/len (fold (fn [^int x s] (set/conj s x)) #{} xs)))",
+            vec![xs.clone()],
+            Value::Int(n),
+        ),
+        (
+            "set_conj_loop",
+            "(fn [n] (set/len (loop [s #{} i 0] (if (>= i n) s (recur (set/conj s i) (+ i 1))))))",
+            vec![Value::Int(n)],
+            Value::Int(n),
+        ),
+        (
+            "set_disj_fold",
+            "(fn [xs] (set/len (fold (fn [^int x s] (set/disj s x)) (fold (fn [^int x s] (set/conj s x)) #{} xs) xs)))",
+            vec![xs.clone()],
+            Value::Int(0),
+        ),
+        (
+            "set_union_fold",
+            "(fn [xs] (set/len (fold (fn [^int x s] (set/union s #{x})) #{} xs)))",
+            vec![xs.clone()],
+            Value::Int(n),
+        ),
+        (
+            "set_diff_fold",
+            "(fn [xs] (set/len (fold (fn [^int x s] (set/difference s #{x})) (fold (fn [^int x s] (set/conj s x)) #{} xs) xs)))",
+            vec![xs],
+            Value::Int(0),
+        ),
+    ];
+
+    for (name, src, args, expected) in cases {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
+        let budget = TestCapBudget::new(linear_cap);
+        let limits = Limits::unbounded(linear_fuel).with_budget(&budget);
+        let (res, _) = run_with(&c.program, args, &limits);
+        match res {
+            Ok(v) => assert_eq!(v, expected, "{name} returned wrong value"),
+            Err(err) => {
+                panic!("{name} should run within linear fuel and memory budget, got {err:?}")
+            }
+        }
+    }
+
+    let shared_src = r##"(fn []
+        (let [s #{1 2}
+              s_conj (set/conj s 3)
+              s_disj (set/disj s 1)
+              s_union (set/union s #{4})
+              s_diff (set/difference s #{1})]
+          (+ (* (set/len s) 1000)
+             (+ (* (set/len s_conj) 100)
+                (+ (* (set/len s_disj) 10)
+                   (+ (set/len s_union) (set/len s_diff)))))))"##;
+    assert_eq!(ok(shared_src, vec![]), Value::Int(2314));
 }

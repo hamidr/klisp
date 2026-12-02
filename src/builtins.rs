@@ -524,47 +524,9 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a set and a member", pos),
             },
-            Builtin::SetConj => match args.as_slice() {
-                [Value::Set(s), member] => {
-                    let Some(key) = member.key() else {
-                        return body_error("set member is not a scalar", pos);
-                    };
-                    let new_len = if s.contains(&key) {
-                        s.len()
-                    } else {
-                        s.len().saturating_add(1)
-                    };
-                    self.spend(new_len as u64)?;
-                    self.alloc_values(new_len)?;
-                    let mut out = (**s).clone();
-                    out.insert(key);
-                    Ok(Value::Set(Arc::new(out)))
-                }
-                _ => body_error("arguments are not a set and a member", pos),
-            },
-            Builtin::SetDisj => match args.as_slice() {
-                [Value::Set(s), member] => {
-                    let Some(key) = member.key() else {
-                        return body_error("set member is not a scalar", pos);
-                    };
-                    self.spend(s.len().saturating_add(1) as u64)?;
-                    self.alloc_values(s.len())?;
-                    let mut out = (**s).clone();
-                    out.remove(&key);
-                    Ok(Value::Set(Arc::new(out)))
-                }
-                _ => body_error("arguments are not a set and a member", pos),
-            },
-            Builtin::SetUnion => match args.as_slice() {
-                [Value::Set(a), Value::Set(b)] => {
-                    let total = a.len().saturating_add(b.len());
-                    self.spend(total as u64)?;
-                    self.alloc_values(total)?;
-                    let out: BTreeSet<Key> = a.union(b).cloned().collect();
-                    Ok(Value::Set(Arc::new(out)))
-                }
-                _ => body_error("arguments are not two sets", pos),
-            },
+            Builtin::SetConj => self.set_conj(args, pos),
+            Builtin::SetDisj => self.set_disj(args, pos),
+            Builtin::SetUnion => self.set_union(args, pos),
             Builtin::SetIntersection => match args.as_slice() {
                 [Value::Set(a), Value::Set(b)] => {
                     self.spend(a.len().saturating_add(b.len()) as u64)?;
@@ -574,15 +536,7 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not two sets", pos),
             },
-            Builtin::SetDifference => match args.as_slice() {
-                [Value::Set(a), Value::Set(b)] => {
-                    self.spend(a.len().saturating_add(b.len()) as u64)?;
-                    self.alloc_values(a.len())?;
-                    let out: BTreeSet<Key> = a.difference(b).cloned().collect();
-                    Ok(Value::Set(Arc::new(out)))
-                }
-                _ => body_error("arguments are not two sets", pos),
-            },
+            Builtin::SetDifference => self.set_difference(args, pos),
             Builtin::SetToList => match args.as_slice() {
                 [Value::Set(s)] => {
                     self.spend(s.len() as u64)?;
@@ -1231,6 +1185,106 @@ impl Machine<'_, '_> {
             out.insert(key, pair[1].clone());
         }
         Ok(Value::Map(Arc::new(out)))
+    }
+
+    fn set_conj(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Set(_), _]) {
+            return body_error("arguments are not a set and a member", pos);
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Set(mut s)), Some(member)) = (iter.next(), iter.next()) else {
+            unreachable!();
+        };
+        let Some(key) = member.key() else {
+            return body_error("set member is not a scalar", pos);
+        };
+        let present = s.contains(&key);
+        if Arc::strong_count(&s) == 1 {
+            self.spend(1)?;
+            if !present {
+                self.alloc_values(1)?;
+            }
+        } else {
+            let new_len = if present {
+                s.len()
+            } else {
+                s.len().saturating_add(1)
+            };
+            self.spend(new_len as u64)?;
+            self.alloc_values(new_len)?;
+        }
+        Arc::make_mut(&mut s).insert(key);
+        Ok(Value::Set(s))
+    }
+
+    fn set_disj(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Set(_), _]) {
+            return body_error("arguments are not a set and a member", pos);
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Set(mut s)), Some(member)) = (iter.next(), iter.next()) else {
+            unreachable!();
+        };
+        let Some(key) = member.key() else {
+            return body_error("set member is not a scalar", pos);
+        };
+        if Arc::strong_count(&s) == 1 {
+            self.spend(1)?;
+        } else {
+            self.spend(s.len().saturating_add(1) as u64)?;
+            self.alloc_values(s.len())?;
+        }
+        Arc::make_mut(&mut s).remove(&key);
+        Ok(Value::Set(s))
+    }
+
+    fn set_union(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Set(_), Value::Set(_)]) {
+            return body_error("arguments are not two sets", pos);
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Set(mut a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+            unreachable!();
+        };
+        if Arc::strong_count(&a) == 1 {
+            self.spend(b.len().max(1) as u64)?;
+            self.alloc_values(b.len())?;
+            let out = Arc::make_mut(&mut a);
+            match Arc::try_unwrap(b) {
+                Ok(owned) => out.extend(owned),
+                Err(shared) => out.extend(shared.iter().cloned()),
+            }
+            Ok(Value::Set(a))
+        } else {
+            let total = a.len().saturating_add(b.len());
+            self.spend(total as u64)?;
+            self.alloc_values(total)?;
+            let out: BTreeSet<Key> = a.union(&b).cloned().collect();
+            Ok(Value::Set(Arc::new(out)))
+        }
+    }
+
+    fn set_difference(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
+        if !matches!(args.as_slice(), [Value::Set(_), Value::Set(_)]) {
+            return body_error("arguments are not two sets", pos);
+        }
+        let mut iter = args.into_iter();
+        let (Some(Value::Set(mut a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+            unreachable!();
+        };
+        if Arc::strong_count(&a) == 1 {
+            self.spend(b.len().max(1) as u64)?;
+            let out = Arc::make_mut(&mut a);
+            for k in b.iter() {
+                out.remove(k);
+            }
+            Ok(Value::Set(a))
+        } else {
+            self.spend(a.len().saturating_add(b.len()) as u64)?;
+            self.alloc_values(a.len())?;
+            let out: BTreeSet<Key> = a.difference(&b).cloned().collect();
+            Ok(Value::Set(Arc::new(out)))
+        }
     }
 
     fn set_from_list(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
