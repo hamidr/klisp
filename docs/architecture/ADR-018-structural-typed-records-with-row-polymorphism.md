@@ -1,7 +1,7 @@
 ---
 id: ADR-018
 title: Structural typed records with row polymorphism
-status: accepted
+status: implementing
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add row-polymorphic structural records {:k v}, :k accessors, {:keys [...]} destructuring, and CommandType::Record
@@ -184,3 +184,16 @@ and algebraic user-defined types (`defrecord`, sum types).
 - Existing stored-journal and artifact corpus tests under `tests/` and
   `klisp-lazyflow` bridge tests (`cargo test --manifest-path
   klisp-lazyflow/Cargo.toml`) pass unchanged.
+
+## Tasks
+
+- [ ] T1 Add `Type::Record(BTreeMap<Arc<str>, Type>, Option<u32>)`, row-polymorphic unification (`unify_rows` with row-variable occurs check and missing-field diagnostics), `is_equatable` and `Want::Key` handling, record type formatting, and HM `Scheme` generalization with carried `Want` constraints for `let`-bound `Kind::Fn` and SCC-completed module `def`s in `src/types.rs` and `src/typer.rs` with unit tests
+- [ ] T2 Add `Value::Record` with sorted keys, structural equality, and `Budget` accounting, additive VM opcodes (`Op::MakeRecord`, `Op::GetField`, `Op::SetFields`), `PatRule::Record`, `CallFrame::UpdateRecord`, `verify_chunk_stack` rules, and backward-compatible artifact, journal, and `IoCache` codecs in `src/value.rs`, `src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`, `src/journal.rs`, and `src/edn_codec.rs` with unit tests (after: T1)
+- [ ] T3 Add record literals (`{:k v}` with duplicate/mixed-key errors, `{}` staying empty map), field access (`(:k rec)` and bare `:k` accessor, keeping `cond` `:else`), `assoc` and `update` keyword-key record updates, `Hint::Record` closed `^{...}` hints, and `prelude/standard.klisp` `defn` `^ ?hint` generalization end-to-end across `src/ast.rs`, `src/lower.rs`, `src/typer.rs`, and `src/bytecode.rs` with core unit tests (after: T2)
+- [ ] T4 Add record destructuring and pattern matching (`{:keys [...]}` and `{:k pat}`, nested irrefutable/refutable patterns in `let`/`fn`/`defn`/`loop`/`match`) and `src/macros.rs` hygiene (`hygiene_pat`/`collect_pat_vars`) end-to-end across `src/ast.rs`, `src/lower.rs`, `src/typer.rs`, `src/bytecode.rs`, and `src/macros.rs` with unit tests (after: T3)
+- [ ] T5 Add `CommandType::Record` in `src/io.rs` and `src/typer.rs` (keeping `BoundaryType` scalar-only) and `io`, `pipe`, `macros`, and `modules` integration tests (`CommandType::Record` IO commands, `!`/`io/await` inside `(update rec :k f)` with `IoCache` snapshot/resume, `Journal` round-trip replay, threaded `(pipe {:k T})` blueprints, `defsyntax` macro hygiene for record patterns, and row-polymorphic module `def`s) (after: T4)
+- [ ] T6 Update user-facing documentation (`README.md` and rustdoc/doc-tests) for structural records, row polymorphism, `:k` accessors, `{:keys [...]}` destructuring, `assoc`/`update`, and `CommandType::Record` (after: T5)
+- [ ] G1 `cargo test` passes covering record literals, row-polymorphic inference, `:k` accessors, `{:keys [...]}`/`{:k pat}` destructuring, `^{...}` hints, `assoc`/`update`, compile-time errors, `BudgetExceeded`, and artifact round-trip (after: T4)
+- [ ] G2 `cargo test --all-features` passes covering `CommandType::Record` IO commands, `!`/`io/await` in `(update rec :k f)` with `IoCache` resume, `Journal` replay, threaded `(pipe {:k T})` blueprints, and `defsyntax` macro hygiene (after: T5)
+- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T6)
+- [ ] G4 Existing stored-journal and artifact corpus tests under `tests/` and `klisp-lazyflow` bridge tests (`cargo test --manifest-path klisp-lazyflow/Cargo.toml`) pass unchanged (after: T5)
