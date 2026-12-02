@@ -32,20 +32,35 @@ and algebraic user-defined types (`defrecord`, sum types).
 
 ## Decision
 
-1. **Structural records with row polymorphism (`src/types.rs`, `src/typer.rs`).**
+1. **Structural records with row polymorphism and HM generalization (`src/types.rs`, `src/typer.rs`, `prelude/standard.klisp`).**
    - Add `Type::Record(BTreeMap<Arc<str>, Type>, Option<u32>)` where the
      optional tail is a row unification variable (`None` = closed record,
      `Some(var)` = open row-polymorphic record).
+   - Add Hindley-Milner generalization and fresh instantiation (`Scheme`) for
+     `let`-bound `Kind::Fn` values (value restriction) and SCC-completed module
+     `def` functions in `src/typer.rs` (`self.vars` and `self.defs` currently
+     store monomorphic `Type`, `src/typer.rs:103-126,507-517`), so
+     row-polymorphic helpers like `(defn adult? [{:keys [age]}] (>= age 18))`
+     instantiate a fresh row variable at each call site and work across
+     different record shapes. Top-level `Signature` (`src/signature.rs`) still
+     requires concrete scalar `BoundaryType`s for host-callable functions.
    - Unifying two records matches common fields pairwise and unifies missing
      fields against the other side's open row tail (with occurs checks on row
      variables). Unifying a closed record missing a required field against a
      record requiring that field is a compile-time error naming the missing
      field.
+   - Extend `is_equatable` (`src/typer.rs:426`) for `Type::Record` (equatable
+     iff all resolved field types are equatable, and rejecting unresolved open
+     rows in `=`); keep `Want::Key` (`src/typer.rs:431`) rejecting records
+     (matching `Tuple`, records are not map keys or set members).
    - Diagnostics print closed records as `{:age int :name text}` and open
      records as `{:age int | _}`.
-   - Closed record type hints `^{:age int :name text}` are accepted in
-     `src/lower.rs` / `src/typer.rs` when an author wants to pin a closed
-     record type explicitly.
+   - Closed record type hints `^{:age int :name text}` (tokenized by
+     `clojure-reader` as `^` + `SyntaxKind::Map`, matching `^(io _)` in
+     `src/lower.rs:144-162`) are accepted via `Hint::Record` on `fn` params and
+     returns; generalize `defn`'s 2-token return-hint clause in
+     `prelude/standard.klisp:79-80` from `^(io _)` to `^ ?hint` so
+     `(defn f ^{:age int} [x] ...)` expands cleanly too.
 
 2. **Keywords as record field labels and accessors (`src/ast.rs`, `src/lower.rs`).**
    - `:field` is a record label, not a standalone runtime value type.
@@ -100,10 +115,15 @@ and algebraic user-defined types (`defrecord`, sum types).
      and `pipe` sources/sinks can pass and return closed typed records. Keep
      `BoundaryType` (`CompiledFn::call` top-level `Signature`) scalar-only.
    - Add additive bytecode opcodes (`Op::MakeRecord`, `Op::GetField`,
-     `Op::SetFields`), additive `CallFrame::UpdateRecord` in `IoCache`, and
-     additive `Value::Record` encoding in artifact, journal, and EDN codecs so
-     `ARTIFACT_VERSION = 1` and all existing stored artifacts, journals, and
-     `IoCache` snapshots decode unchanged.
+     `Op::SetFields`), additive `PatRule::Record(Vec<(Arc<str>, PatRule)>)`
+     for `Op::TryMatch` (`src/bytecode.rs:9-21`), stack-verification rules in
+     `verify_chunk_stack` (`src/artifact.rs`), additive
+     `CallFrame::UpdateRecord` in `IoCache`, and additive `Value::Record`
+     encoding as `{:k v}` in artifact and journal codecs (unambiguous against
+     `Value::Map` in `src/artifact.rs:984` and `src/journal.rs:93` because map
+     keys are `Int`/`Text`/`Bool`/`Char`, never `:keyword`, and `{}` remains
+     an empty map). `ARTIFACT_VERSION = 1` and all existing stored artifacts,
+     journals, and `IoCache` snapshots decode unchanged.
 
 ### Rejected alternatives
 
