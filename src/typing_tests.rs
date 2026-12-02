@@ -1216,3 +1216,282 @@ fn given_exitless_loop_or_fn_when_inferred_then_refused() {
         assert!(err.contains("no exit path"), "{src} -> {err}");
     }
 }
+
+#[test]
+fn given_partial_on_builtins_and_closures_when_inferred_then_remaining_signature_matches() {
+    assert_eq!(
+        sig("f", "(fn [x] (fold + 0 (map (partial + 1) (cons x '()))))"),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            "(fn [x] (fold + 0.0 (map (partial + 1.5) (cons x '()))))"
+        ),
+        "(float) -> float"
+    );
+    assert_eq!(
+        sig("f", "(fn [x] ((partial fold + 0) (cons x '())))"),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            "(fn [a b] ((partial (fn [x y z] (+ x (+ y z))) 1) a b))"
+        ),
+        "(int, int) -> int"
+    );
+    assert_eq!(
+        sig("f", "(fn [a] ((partial (fn [x y z] (+ x (+ y z))) 1 2) a))"),
+        "(int) -> int"
+    );
+}
+
+#[test]
+fn given_partial_on_variadic_builtins_when_inferred_then_canonical_arities_apply_and_str_is_refused(
+) {
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [k v] (get_or ((partial assoc {"z" 0}) k v) k 0))"#
+        ),
+        "(text, int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [v] (get_or ((partial assoc {"z" 0} "a") v) "a" 0))"#
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [k] (get_or ((partial dissoc {"a" 1}) k) "a" 0))"#
+        ),
+        "(text) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            r#"(fn [v] (get_or ((partial merge {"a" 1}) {"b" v}) "b" 0))"#
+        ),
+        "(int) -> int"
+    );
+
+    let refused_cases = [
+        r#"(fn [m] (partial assoc m "a" 1))"#,
+        r#"(fn [m] (partial dissoc m "a"))"#,
+        r#"(fn [m] (partial merge m m))"#,
+        r#"(fn [s] (partial str s))"#,
+        r#"(fn [] (partial str (chars "a")))"#,
+    ];
+    for src in refused_cases {
+        let err = refused("f", src);
+        assert!(
+            err.contains("partial") && !err.contains("unknown symbol"),
+            "{src} -> {err}"
+        );
+    }
+}
+
+#[test]
+fn given_partial_with_invalid_arity_or_non_function_when_inferred_then_refused() {
+    let cases = [
+        "(fn [] (partial))",
+        "(fn [] (partial +))",
+        "(fn [] (partial + 1 2))",
+        "(fn [] (partial + 1 2 3))",
+        "(fn [] (partial (fn [] 1) 1))",
+        "(fn [] (partial (fn [x] (+ x 1)) 1))",
+        "(fn [] (partial not true))",
+        "(fn [] (partial 42 1))",
+    ];
+    for src in cases {
+        let err = refused("f", src);
+        assert!(
+            err.contains("partial") && !err.contains("unknown symbol"),
+            "{src} -> {err}"
+        );
+    }
+
+    let err = refused("f", r#"(fn [x] ((partial + "a") x))"#);
+    assert!(err.contains("expected int or float, found text"), "{err}");
+}
+
+#[test]
+fn given_bare_unshadowed_partial_when_inferred_then_refused() {
+    let cases = [
+        "(fn [] partial)",
+        "(fn [x] (let [p partial] (p + x)))",
+        "(fn [] (partial partial +))",
+    ];
+    for src in cases {
+        let err = refused("f", src);
+        assert!(
+            err.contains("partial") && !err.contains("unknown symbol"),
+            "{src} -> {err}"
+        );
+    }
+}
+
+#[test]
+fn given_shadowed_partial_when_inferred_then_local_binding_wins() {
+    assert_eq!(
+        sig(
+            "f",
+            "(fn [x] ((fn [partial] (partial x)) (fn [y] (+ y 1))))"
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("f", "(fn [x] (let [partial (fn [y] (+ y 1))] (partial x)))"),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("f", "(fn [x] (let [partial (+ x 1)] partial))"),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig("partial", "(fn [n] (if (= n 0) 0 (partial (- n 1))))"),
+        "(int) -> int"
+    );
+}
+
+#[test]
+fn given_deferred_partial_arity_when_context_or_target_fixes_it_then_inferred() {
+    assert_eq!(
+        sig(
+            "f",
+            "(fn [x] (fold + 0 ((fn [g y ys] (map (partial g y) ys)) + 1 (cons x '()))))"
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            "(fn [x] (fold + 0 ((fn [g a b ys] (map (partial (partial g a) b) ys)) (fn [p q r] (+ p (+ q r))) 1 2 (cons x '()))))"
+        ),
+        "(int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "f",
+            "(fn [a b] ((fn [g x y] (let [h (partial g x) _ (g x y)] (h y))) + a b))"
+        ),
+        "(int, int) -> int"
+    );
+    assert_eq!(
+        sig(
+            "rec",
+            "(fn [a b] (if (= a 0) b (fold (fn [x acc] (+ x acc)) 0 (map (partial rec (- a 1)) (cons b '())))))"
+        ),
+        "(int, int) -> int"
+    );
+}
+
+#[test]
+fn given_unresolved_or_invalid_deferred_partial_when_inferred_then_refused() {
+    let cases = [
+        "(fn [x] (let [fix1 (fn [f a] (partial f a))] (+ x 1)))",
+        "(fn [x] ((fn [f a] (let [g (partial f a)] (g))) (fn [y] (+ y 1)) x))",
+        "(fn [x] ((fn [f a] (+ 1 (partial f a))) + x))",
+        "(fn [x] (let [h (fn [f a] (let [g (partial f a) _ (+ f 1)] (map g '(1))))] (+ x 1)))",
+    ];
+    for src in cases {
+        let err = refused("f", src);
+        assert!(
+            err.contains("partial") && !err.contains("unknown symbol"),
+            "{src} -> {err}"
+        );
+    }
+}
+
+#[test]
+fn given_nested_deferred_partials_when_checked_then_side_table_records_expr_ptrs_and_remaining_arities(
+) {
+    let core = crate::compile_core(
+        "nested",
+        "(fn [f a b xs] (map (partial (partial f a) b) xs))",
+    )
+    .expect("nested deferred partial should type-check");
+
+    let crate::ast::Kind::Call(map_items) = &core.lambda.body.kind else {
+        panic!("expected map call");
+    };
+    let outer = &map_items[1];
+    let crate::ast::Kind::Call(outer_items) = &outer.kind else {
+        panic!("expected outer partial call");
+    };
+    let inner = &outer_items[1];
+
+    let outer_id = std::ptr::from_ref(outer.as_ref()) as usize;
+    let inner_id = std::ptr::from_ref(inner.as_ref()) as usize;
+    assert_ne!(outer_id, inner_id);
+    assert_eq!(core.inferred.partial_arities.len(), 2);
+    assert_eq!(core.inferred.partial_arities.get(&outer_id), Some(&1));
+    assert_eq!(core.inferred.partial_arities.get(&inner_id), Some(&2));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalone_polymorphic_is_refused(
+) {
+    use std::sync::Arc;
+
+    let parse_def = |name: &str, src: &str| {
+        let form = crate::syntax::parse_prelude_forms_with(src, crate::SourceLimits::default())
+            .expect("parse")
+            .pop()
+            .expect("form");
+        let lambda = crate::lower::lower_form(&form).expect("lower");
+        (Arc::<str>::from(name), lambda)
+    };
+
+    let bad_defs = vec![parse_def("fix1", "(fn [f x] (partial f x))")];
+    let err = crate::typer::check_module_defs(
+        &bad_defs,
+        #[cfg(feature = "io")]
+        &[],
+        #[cfg(feature = "pipe")]
+        &[],
+    )
+    .expect_err("standalone arity-polymorphic partial helper must be refused");
+    assert!(err.msg.contains("partial"), "{}", err.msg);
+
+    let good_defs = vec![
+        parse_def("add3", "(fn [a b c] (+ a (+ b c)))"),
+        parse_def("main", "(fn [x] ((partial add3 1 2) x))"),
+    ];
+    let inferred = crate::typer::check_module_defs(
+        &good_defs,
+        #[cfg(feature = "io")]
+        &[],
+        #[cfg(feature = "pipe")]
+        &[],
+    )
+    .expect("module partial on def should succeed");
+    assert_eq!(inferred.partial_arities.len(), 1);
+    assert_eq!(
+        inferred
+            .partial_arities
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    let shadowed_defs = vec![
+        parse_def("partial", "(fn [x] (+ x 1))"),
+        parse_def("main", "(fn [x] (partial x))"),
+    ];
+    let shadowed = crate::typer::check_module_defs(
+        &shadowed_defs,
+        #[cfg(feature = "io")]
+        &[],
+        #[cfg(feature = "pipe")]
+        &[],
+    )
+    .expect("module def named partial should shadow core partial");
+    assert!(shadowed.partial_arities.is_empty());
+}

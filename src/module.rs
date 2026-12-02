@@ -497,7 +497,8 @@ fn compile_collected(
         #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )
-    .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+    .map_err(|e| Diagnostic::new(e.msg, e.pos))?
+    .defs;
 
     let shared_chunks = Arc::new(crate::bytecode::compile_functions(
         &lowered_defs,

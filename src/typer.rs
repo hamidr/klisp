@@ -1,7 +1,10 @@
 use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
 use crate::types::{Infer, Type};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+pub(crate) type PartialArities = BTreeMap<usize, u16>;
 
 #[derive(Debug)]
 pub(crate) struct TypeError {
@@ -13,6 +16,18 @@ pub(crate) struct TypeError {
 pub(crate) struct Inferred {
     pub(crate) params: Vec<Type>,
     pub(crate) ret: Type,
+    // TODO(ADR-017 T2): pass partial_arities to bytecode::compile_functions.
+    #[allow(dead_code)]
+    pub(crate) partial_arities: PartialArities,
+}
+
+#[cfg(feature = "modules")]
+#[derive(Debug)]
+pub(crate) struct ModuleInferred {
+    pub(crate) defs: BTreeMap<Arc<str>, Inferred>,
+    // TODO(ADR-017 T2): pass partial_arities to bytecode::compile_functions.
+    #[allow(dead_code)]
+    pub(crate) partial_arities: PartialArities,
 }
 
 enum Want {
@@ -36,10 +51,25 @@ fn is_equatable(t: &Type) -> bool {
     }
 }
 
-struct Constraint {
+struct ClassConstraint {
     ty: Type,
     pos: Pos,
     want: Want,
+}
+
+struct PartialConstraint {
+    call_id: usize,
+    target_ty: Type,
+    target_pos: Pos,
+    bound_tys: Vec<Type>,
+    bound_pos: Vec<Pos>,
+    result_ty: Type,
+    pos: Pos,
+}
+
+enum Constraint {
+    Class(ClassConstraint),
+    Partial(PartialConstraint),
 }
 
 pub(crate) fn check_lambda(
@@ -60,9 +90,10 @@ pub(crate) fn check_lambda(
         #[cfg(feature = "io")]
         in_io_scope: false,
         #[cfg(feature = "modules")]
-        defs: std::collections::BTreeMap::new(),
+        defs: BTreeMap::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
+        partial_arities: PartialArities::new(),
     };
     c.self_ty = c.infer.fresh();
     let ty = c.lambda(lambda)?;
@@ -70,7 +101,11 @@ pub(crate) fn check_lambda(
     c.expect(&self_ty, &ty, lambda.pos)?;
     c.settle()?;
     match c.infer.resolve(&ty) {
-        Type::Fn(params, ret) => Ok(Inferred { params, ret: *ret }),
+        Type::Fn(params, ret) => Ok(Inferred {
+            params,
+            ret: *ret,
+            partial_arities: c.partial_arities,
+        }),
         _ => Err(TypeError {
             msg: "declaration is not a function".to_string(),
             pos: lambda.pos,
@@ -83,7 +118,7 @@ pub(crate) fn check_module_defs(
     defs: &[(Arc<str>, Arc<Lambda>)],
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
-) -> Result<std::collections::BTreeMap<Arc<str>, Inferred>, TypeError> {
+) -> Result<ModuleInferred, TypeError> {
     let sccs = scc_order(defs);
     let mut c = Checker {
         infer: Infer::default(),
@@ -96,9 +131,10 @@ pub(crate) fn check_module_defs(
         pipe_sources,
         #[cfg(feature = "io")]
         in_io_scope: false,
-        defs: std::collections::BTreeMap::new(),
+        defs: BTreeMap::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
+        partial_arities: PartialArities::new(),
     };
     for group in sccs {
         let mut group_tys = Vec::with_capacity(group.len());
@@ -124,12 +160,19 @@ pub(crate) fn check_module_defs(
             c.defs.insert(Arc::clone(name), resolved);
         }
     }
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = BTreeMap::new();
     for (name, lambda) in defs {
         let ty = c.infer.resolve(c.defs.get(name).expect("def typed"));
         match ty {
             Type::Fn(params, ret) => {
-                out.insert(Arc::clone(name), Inferred { params, ret: *ret });
+                out.insert(
+                    Arc::clone(name),
+                    Inferred {
+                        params,
+                        ret: *ret,
+                        partial_arities: PartialArities::new(),
+                    },
+                );
             }
             _ => {
                 return Err(TypeError {
@@ -139,7 +182,10 @@ pub(crate) fn check_module_defs(
             }
         }
     }
-    Ok(out)
+    Ok(ModuleInferred {
+        defs: out,
+        partial_arities: c.partial_arities,
+    })
 }
 
 #[cfg(feature = "modules")]
@@ -339,9 +385,10 @@ struct Checker<'a> {
     #[cfg(feature = "io")]
     in_io_scope: bool,
     #[cfg(feature = "modules")]
-    defs: std::collections::BTreeMap<Arc<str>, Type>,
+    defs: BTreeMap<Arc<str>, Type>,
     constraints: Vec<Constraint>,
     recur_targets: Vec<RecurTarget>,
+    partial_arities: PartialArities,
 }
 
 #[allow(unused_variables)]
@@ -399,46 +446,134 @@ impl Checker<'_> {
     }
 
     fn require(&mut self, ty: &Type, pos: Pos, want: Want) {
-        self.constraints.push(Constraint {
+        self.constraints.push(Constraint::Class(ClassConstraint {
             ty: ty.clone(),
             pos,
             want,
-        });
+        }));
     }
 
     fn settle(&mut self) -> Result<(), TypeError> {
+        let mut partials = Vec::new();
+        let mut classes = Vec::new();
         for c in std::mem::take(&mut self.constraints) {
-            let t = self.infer.resolve(&c.ty);
-            let (ok, msg) = match (&c.want, &t) {
-                (Want::Num | Want::Ord, Type::Var(_)) => {
-                    self.infer.unify(&t, &Type::Int);
-                    (true, String::new())
-                }
-                (Want::Num, Type::Int | Type::Float) => (true, String::new()),
-                (Want::Num, _) => (false, format!("expected int or float, found {t}")),
-                (Want::Ord, Type::Int | Type::Float | Type::Text | Type::Char | Type::Bool) => {
-                    (true, String::new())
-                }
-                (Want::Ord, _) => (
-                    false,
-                    format!("expected int, float, text, char or bool, found {t}"),
-                ),
-                (Want::Eq, _) if is_equatable(&t) => (true, String::new()),
-                (Want::Eq, _) => (
-                    false,
-                    format!("values of type {t} cannot be compared with `=` or `!=`"),
-                ),
-                (Want::Key(_), Type::Var(_) | Type::Int | Type::Text | Type::Bool | Type::Char) => {
-                    (true, String::new())
-                }
-                (Want::Key(what), _) => (
-                    false,
-                    format!("{what} must be int, text, bool or char, found {t}"),
-                ),
-            };
-            if !ok {
-                return Err(TypeError { msg, pos: c.pos });
+            match c {
+                Constraint::Partial(p) => partials.push(p),
+                Constraint::Class(cl) => classes.push(cl),
             }
+        }
+        self.settle_partials(partials)?;
+        for c in classes {
+            self.settle_class(c)?;
+        }
+        Ok(())
+    }
+
+    fn settle_partials(&mut self, mut pending: Vec<PartialConstraint>) -> Result<(), TypeError> {
+        while !pending.is_empty() {
+            let mut next = Vec::new();
+            let mut progress = false;
+            for pc in pending {
+                let target = self.infer.shallow(&pc.target_ty);
+                let result = self.infer.shallow(&pc.result_ty);
+                match (target, result) {
+                    (Type::Fn(params, ret), _) => {
+                        let inferred_res = self.apply_partial_target(
+                            pc.call_id,
+                            &params,
+                            *ret,
+                            &pc.bound_tys,
+                            &pc.bound_pos,
+                            pc.pos,
+                        )?;
+                        self.expect(&pc.result_ty, &inferred_res, pc.pos)?;
+                        progress = true;
+                    }
+                    (Type::Var(_), Type::Fn(rem_params, ret)) => {
+                        if rem_params.is_empty() {
+                            return Err(TypeError {
+                                msg: "`partial` result must take at least 1 argument; use `(fn [] ...)` for a 0-argument function".to_string(),
+                                pos: pc.pos,
+                            });
+                        }
+                        let remaining = u16::try_from(rem_params.len()).map_err(|_| TypeError {
+                            msg: "`partial` remaining arity exceeds maximum".to_string(),
+                            pos: pc.pos,
+                        })?;
+                        let mut full_params =
+                            Vec::with_capacity(pc.bound_tys.len() + rem_params.len());
+                        full_params.extend(pc.bound_tys);
+                        full_params.extend(rem_params);
+                        let target_fn = Type::Fn(full_params, ret);
+                        self.expect(&pc.target_ty, &target_fn, pc.pos)?;
+                        self.partial_arities.insert(pc.call_id, remaining);
+                        progress = true;
+                    }
+                    (Type::Var(_), Type::Var(_)) => {
+                        next.push(pc);
+                    }
+                    (Type::Var(_), other) => {
+                        return Err(TypeError {
+                            msg: format!(
+                                "`partial` returns a function, found {}",
+                                self.infer.resolve(&other)
+                            ),
+                            pos: pc.pos,
+                        });
+                    }
+                    (other, _) => {
+                        return Err(TypeError {
+                            msg: format!(
+                                "`partial` expects a function, found {}",
+                                self.infer.resolve(&other)
+                            ),
+                            pos: pc.target_pos,
+                        });
+                    }
+                }
+            }
+            if !progress {
+                return Err(TypeError {
+                    msg: "`partial` target arity cannot be inferred; add a type annotation or call site that fixes its arity".to_string(),
+                    pos: next[0].pos,
+                });
+            }
+            pending = next;
+        }
+        Ok(())
+    }
+
+    fn settle_class(&mut self, c: ClassConstraint) -> Result<(), TypeError> {
+        let t = self.infer.resolve(&c.ty);
+        let (ok, msg) = match (&c.want, &t) {
+            (Want::Num | Want::Ord, Type::Var(_)) => {
+                self.infer.unify(&t, &Type::Int);
+                (true, String::new())
+            }
+            (Want::Num, Type::Int | Type::Float) => (true, String::new()),
+            (Want::Num, _) => (false, format!("expected int or float, found {t}")),
+            (Want::Ord, Type::Int | Type::Float | Type::Text | Type::Char | Type::Bool) => {
+                (true, String::new())
+            }
+            (Want::Ord, _) => (
+                false,
+                format!("expected int, float, text, char or bool, found {t}"),
+            ),
+            (Want::Eq, _) if is_equatable(&t) => (true, String::new()),
+            (Want::Eq, _) => (
+                false,
+                format!("values of type {t} cannot be compared with `=` or `!=`"),
+            ),
+            (Want::Key(_), Type::Var(_) | Type::Int | Type::Text | Type::Bool | Type::Char) => {
+                (true, String::new())
+            }
+            (Want::Key(what), _) => (
+                false,
+                format!("{what} must be int, text, bool or char, found {t}"),
+            ),
+        };
+        if !ok {
+            return Err(TypeError { msg, pos: c.pos });
         }
         Ok(())
     }
@@ -463,7 +598,7 @@ impl Checker<'_> {
             Kind::Loop(binds, body) => self.loop_expr(binds, body, e.pos),
             Kind::Recur(args) => self.recur_expr(args, in_tail, e.pos),
             Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos, in_tail),
-            Kind::Call(items) => Ok((self.call(items, e.pos)?, true)),
+            Kind::Call(items) => Ok((self.call(e, items, e.pos)?, true)),
             Kind::List(items) => {
                 let elem = self.elements(items)?;
                 Ok((Type::List(Box::new(elem)), true))
@@ -514,6 +649,12 @@ impl Checker<'_> {
         #[cfg(feature = "modules")]
         if let Some(t) = self.defs.get(name) {
             return Ok(t.clone());
+        }
+        if name.as_ref() == "partial" {
+            return Err(TypeError {
+                msg: "`partial` can only be called directly as `(partial f arg1 ...)`".to_string(),
+                pos,
+            });
         }
         if let Some(b) = Builtin::from_name(name) {
             #[cfg(feature = "io")]
@@ -1206,18 +1347,110 @@ impl Checker<'_> {
         }
     }
 
+    fn is_shadowed(&self, name: &Arc<str>) -> bool {
+        if self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name) {
+            return true;
+        }
+        #[cfg(feature = "modules")]
+        if self.defs.contains_key(name) {
+            return true;
+        }
+        false
+    }
+
+    fn is_unshadowed_partial(&self, head: &Expr) -> bool {
+        matches!(&head.kind, Kind::Var(name) if name.as_ref() == "partial" && !self.is_shadowed(name))
+    }
+
     fn direct_builtin(&self, head: &Expr) -> Option<Builtin> {
         let Kind::Var(name) = &head.kind else {
             return None;
         };
-        if self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name) {
-            return None;
-        }
-        #[cfg(feature = "modules")]
-        if self.defs.contains_key(name) {
+        if self.is_shadowed(name) {
             return None;
         }
         Builtin::from_name(name)
+    }
+
+    fn apply_partial_target(
+        &mut self,
+        call_id: usize,
+        params: &[Type],
+        ret: Type,
+        bound_tys: &[Type],
+        bound_pos: &[Pos],
+        pos: Pos,
+    ) -> Result<Type, TypeError> {
+        let n = params.len();
+        let k = bound_tys.len();
+        if n < 2 {
+            return Err(TypeError {
+                msg: format!(
+                    "`partial` requires a function of at least 2 arguments, found {n}-argument function"
+                ),
+                pos,
+            });
+        }
+        if k >= n {
+            return Err(TypeError {
+                msg: format!(
+                    "`partial` bound {k} arguments for a {n}-argument function; must leave at least 1 argument"
+                ),
+                pos,
+            });
+        }
+        for ((param, found), &arg_pos) in params[..k].iter().zip(bound_tys).zip(bound_pos) {
+            self.expect(param, found, arg_pos)?;
+        }
+        let remaining = u16::try_from(n - k).map_err(|_| TypeError {
+            msg: "`partial` remaining arity exceeds maximum".to_string(),
+            pos,
+        })?;
+        self.partial_arities.insert(call_id, remaining);
+        Ok(Type::Fn(params[k..].to_vec(), Box::new(ret)))
+    }
+
+    fn partial_call(&mut self, call_expr: &Expr, args: &[E], pos: Pos) -> Result<Type, TypeError> {
+        if args.len() < 2 {
+            return Err(TypeError {
+                msg: "`partial` expects a function and at least one bound argument".to_string(),
+                pos,
+            });
+        }
+        let call_id = std::ptr::from_ref(call_expr) as usize;
+        let target_ty = self.expr(&args[0])?;
+        let mut bound_tys = Vec::with_capacity(args.len() - 1);
+        let mut bound_pos = Vec::with_capacity(args.len() - 1);
+        for arg in &args[1..] {
+            bound_tys.push(self.expr(arg)?);
+            bound_pos.push(arg.pos);
+        }
+        match self.infer.shallow(&target_ty) {
+            Type::Fn(params, ret) => {
+                self.apply_partial_target(call_id, &params, *ret, &bound_tys, &bound_pos, pos)
+            }
+            Type::Var(_) => {
+                let result_ty = self.infer.fresh();
+                self.constraints
+                    .push(Constraint::Partial(PartialConstraint {
+                        call_id,
+                        target_ty,
+                        target_pos: args[0].pos,
+                        bound_tys,
+                        bound_pos,
+                        result_ty: result_ty.clone(),
+                        pos,
+                    }));
+                Ok(result_ty)
+            }
+            other => Err(TypeError {
+                msg: format!(
+                    "`partial` expects a function, found {}",
+                    self.infer.resolve(&other)
+                ),
+                pos: args[0].pos,
+            }),
+        }
     }
 
     fn str_call(&mut self, args: &[E]) -> Result<Type, TypeError> {
@@ -1296,18 +1529,8 @@ impl Checker<'_> {
 
     #[cfg(feature = "pipe")]
     fn is_pure_pipe_callback_arg(&self, head: &Expr, arg_idx: usize) -> bool {
-        let Kind::Var(name) = &head.kind else {
-            return false;
-        };
-        if self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name) {
-            return false;
-        }
-        #[cfg(feature = "modules")]
-        if self.defs.contains_key(name) {
-            return false;
-        }
         matches!(
-            (Builtin::from_name(name), arg_idx),
+            (self.direct_builtin(head), arg_idx),
             (
                 Some(
                     Builtin::PipeIterate
@@ -1323,7 +1546,10 @@ impl Checker<'_> {
         )
     }
 
-    fn call(&mut self, items: &[E], pos: Pos) -> Result<Type, TypeError> {
+    fn call(&mut self, call_expr: &Expr, items: &[E], pos: Pos) -> Result<Type, TypeError> {
+        if self.is_unshadowed_partial(&items[0]) {
+            return self.partial_call(call_expr, &items[1..], pos);
+        }
         match self.direct_builtin(&items[0]) {
             Some(Builtin::Str) => return self.str_call(&items[1..]),
             Some(Builtin::Assoc) => return self.assoc_call(&items[1..], pos),
