@@ -1,0 +1,78 @@
+# Macros and Preludes
+
+Requires the `macros` Cargo feature.
+
+klisp provides hygienic pattern macros via `defsyntax` (`?x` pattern variables
+and `...` repetition) rather than arbitrary compile-time `defmacro` code
+execution. Macro expansion is strictly bounded in depth and output node count.
+
+## Standard prelude
+
+`STANDARD_PRELUDE` is never loaded by default. Opt in on a `Dialect` with
+`Dialect::with_standard_prelude()`:
+
+- **Function and IO sugar**: `pred`, `action`, `io/do`.
+- **Threading**: `->`, `->>`, `as->` (accepting both `(f args ...)` and
+  bare-symbol `f` steps).
+- **Option threading and binding**: `some->`, `some->>` (short-circuiting on
+  `nil` without double-wrapping `option`), `if_let`
+  (`(if_let [x opt] then else)`), and `when_let` (`(when_let [x opt] body)`
+  returning `(option R)`).
+- **Module sugar**: `defn` for top-level definitions in `declare_module`,
+  supporting plain `(defn name [params] body)`, scalar return hints
+  `(defn name ^ret [params] body)`, closed record return hints
+  `(defn name ^{:age int :name text} [params] body)`, and
+  `(defn name ^(io _) [params] body)`.
+
+## Custom syntax and limits
+
+Register custom macros with `Dialect::prelude`, bound expansion with
+`Dialect::with_expansion_limits(ExpansionLimits)`, and optionally forbid
+user-defined `defsyntax` forms in untrusted scripts with
+`Dialect::forbid_user_macros(true)`.
+
+`CompiledFn::expanded()` exports macro-free core source that compiles cleanly
+with an empty `Dialect`:
+
+```rust
+use klisp::{declare, declare_with, Dialect, ExpansionLimits, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new()
+    .with_standard_prelude()
+    .prelude(
+        r#"(defsyntax add
+             ([?a ?b] (+ ?a ?b))
+             ([?a ?b ...] (+ ?a (add ?b ...))))"#,
+    )
+    .with_expansion_limits(ExpansionLimits::default());
+
+let adult = declare_with(&dialect, "adult", "(pred [age] (>= age 18))")
+    .expect("valid predicate");
+assert_eq!(adult.signature().to_string(), "(int) -> bool");
+assert_eq!(
+    declare("adult", adult.expanded()).unwrap().signature(),
+    adult.signature(),
+);
+
+let bonus = declare_with(
+    &dialect,
+    "bonus",
+    r#"(fn [k]
+         (let [scores (-> {"a" 10} (assoc "b" 20) (update "b" (fn [v] (+ v 5))))
+               double_opt (fn [n] (some (* n 2)))]
+           (if_let [v (some-> (get scores k) double_opt)]
+             v
+             0)))"#,
+)
+.expect("valid prelude macro call");
+let bonus_out = bonus.call(&[Value::text("b")], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(bonus_out.result.unwrap(), Value::Int(50));
+
+let sum3 = declare_with(&dialect, "sum3", "(fn [a b c] (add a b c))")
+    .expect("valid macro call");
+let out = sum3.call(
+    &[Value::Int(1), Value::Int(2), Value::Int(3)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(6));
+```

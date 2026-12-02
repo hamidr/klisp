@@ -1,0 +1,180 @@
+# klisp Architecture Guide
+
+klisp is an embeddable, statically typed, pure Clojure-flavored Lisp for Rust
+hosts. Source text is parsed with `clojure-reader`, optionally macro-expanded,
+lowered to a typed core AST, inferred with Hindley-Milner type inference,
+compiled to stack bytecode, and executed on a bounded VM.
+
+This document is split into three parts:
+
+1. **Map**: crate and module layout, compilation and execution pipeline, and
+   Cargo feature boundaries.
+2. **Contracts**: purity, determinism, resource budgets, type soundness,
+   artifact serialization, and IO replay guarantees.
+3. **Reference**: per-module responsibilities, test suites, and design records.
+
+For *why* a decision was made, see the ADRs in [`docs/architecture/`](architecture/)
+and [`docs/TRACKER.md`](TRACKER.md). For *what* features exist, see
+[`docs/product/PRD-001-klisp.md`](product/PRD-001-klisp.md) and
+[`docs/guide/`](guide/index.md).
+
+---
+
+# Part 1: Map
+
+## Compilation and Execution Pipeline
+
+```
+source text
+  |
+  v
+syntax.rs       (EDN parsing via clojure-reader, SourceLimits, scan_balanced_form, inspect_form)
+  |
+  v  [optional: include / fs-loader]
+module.rs       (include resolution with cycle detection and cumulative SourceLimits)
+  |
+  v  [optional: macros]
+macros.rs       (hygienic defsyntax expansion under ExpansionLimits -> macro-free source)
+  |
+  v
+lower.rs        (EDN forms -> core AST in ast.rs: fn, let, loop/recur, partial, match, records, maps, sets)
+  |
+  v
+typer.rs        (Hindley-Milner inference over types.rs, row polymorphism, boundary Signature validation)
+  |
+  v
+bytecode.rs     (typed core AST -> stack bytecode chunks, constant pool, jump/tail-call/loop opcodes)
+  |
+  +--> artifact.rs  (plain-text bytecode + expanded source serialization/deserialization)
+  |
+  v
+eval.rs         (stack bytecode VM under budget.rs: fuel, depth, memory, cooperative cancellation)
+  |
+  v  [optional: io / pipe]
+io.rs           (StepResult, Journal replay, IoCache continuation snapshots, step_batch, PipeTerminal)
+```
+
+## Crate and Workspace Structure
+
+- **`klisp`** (root crate): standalone MIT library with one runtime dependency
+  (`clojure-reader`). All optional capabilities (`io`, `pipe`, `macros`,
+  `include`, `fs-loader`, `modules`) are gated by Cargo features so hosts pay
+  only for what they enable (ADR-004).
+- **`klisp-lazyflow/`**: separate companion crate (excluded from the published
+  `klisp` crate) that lowers `(pipe T)` `PipeVal` and `PipeTerminal` blueprints
+  onto `lazyflow` `Pipe<Value>` streams on Tokio (ADR-009, ADR-011, ADR-014).
+
+## Feature Boundaries
+
+- Zero features compile a single pure function (`declare` / `declare_with` ->
+  `CompiledFn::call`).
+- `io` adds `(io T)`, host `CommandSig` registration, `!` / `io/await`
+  delimited continuation snapshots, combinators, `Journal`, `IoCache`, and
+  `step` / `step_cached` / `step_batch` (ADR-001, ADR-005, ADR-008).
+- `pipe` implies `io` and adds pure `(pipe T)` stream blueprints, flat stage
+  chains (`PipeHead` + `Vec<PipeStage>`), stage fusion metadata, and bounded
+  closure invocation (`apply_func` / `step_func`) (ADR-009, ADR-011, ADR-012).
+- `macros` adds `defsyntax` pattern macros, `STANDARD_PRELUDE`
+  (`prelude/standard.klisp`), `ExpansionLimits`, `forbid_user_macros`, and
+  `CompiledFn::expanded()` (ADR-002, ADR-010, ADR-015).
+- `include` and `fs-loader` add `(include "name")` via host callbacks or
+  root-confined filesystem loading (ADR-003).
+- `modules` adds multi-function `declare_module` with mutual recursion and
+  boundary-only exports (ADR-003).
+
+---
+
+# Part 2: Contracts
+
+## Purity and Determinism
+
+- Scripts cannot perform ambient IO, read clocks, generate randomness, or
+  mutate shared state.
+- Collections (`Record`, `Map`, `Set`) use deterministic ordered structures
+  (`BTreeMap` / `BTreeSet`), so iteration (`keys`, `vals`, `entries`,
+  `set/to_list`) and serialization produce identical output on every host.
+- Floating-point operations reject NaN and infinity at value boundaries.
+
+## Resource Budgets
+
+Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
+
+- **Fuel**: every bytecode step and loop/jump iteration consumes fuel.
+- **Recursion depth**: non-tail calls are capped (`DEFAULT_MAX_DEPTH`); tail
+  calls and `loop` / `recur` execute in O(1) stack space.
+- **Memory**: allocations (strings, lists, tuples, records, maps, sets,
+  closures) are accounted against optional memory limits.
+- **Cancellation**: cooperative cancellation is polled every
+  `CANCEL_POLL_STEPS` VM steps.
+- **Compile-time bounds**: `SourceLimits` bounds source bytes and reader
+  nesting; `ExpansionLimits` bounds macro depth and expanded node count.
+
+## Type Soundness and Boundary Signatures
+
+- `typer.rs` performs Hindley-Milner inference with let-polymorphism and
+  row-polymorphic structural records (ADR-018).
+- Top-level `CompiledFn` signatures are validated against `BoundaryType`
+  (scalars, optional returns, `(io T)`); internal-only types (lists, maps,
+  sets, closures, polymorphic variables) are rejected at the top-level boundary
+  and kept private in `Module`s.
+- Host commands and pipe sources use `CommandType`, which additionally permits
+  non-empty closed records and structured collections.
+
+## Artifacts and Fallback
+
+- `CompiledFn::to_artifact_text()` emits plain, inspectable text containing
+  the bytecode chunks, signature, and macro-free expanded source (ADR-006).
+- `artifact_expanded_text()` extracts the expanded source without decoding
+  bytecode so hosts can transparently recompile persisted artifacts when the
+  bytecode format version changes (ADR-010).
+
+## IO Journal and Continuation Snapshots
+
+- `Journal` records command names, arguments, and host outcomes (value or
+  failure) in deterministic step order.
+- `IoCache` snapshots VM call frames and operand stacks at `!` / `io/await`
+  suspension points (ADR-008) so `step_cached` resumes without re-executing
+  completed prefixes.
+- Both `Journal` and `IoCache` serialize to plain text (`to_text` /
+  `from_text`) using `edn_codec.rs`.
+
+---
+
+# Part 3: Reference
+
+## Module Map (`src/`)
+
+| Module | Responsibility |
+| --- | --- |
+| `lib.rs` | Public API (`Dialect`, `CompiledFn`, `declare`, `declare_with`), crate re-exports, `STANDARD_PRELUDE`. |
+| `syntax.rs` | EDN reader wrapper, `SourceLimits`, `scan_balanced_form`, `inspect_form`. |
+| `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits` (`macros` feature). |
+| `module.rs` | Multi-function `declare_module`, `Module`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`). |
+| `ast.rs` | Core expression, pattern, and `Pos` types. |
+| `lower.rs` | EDN-to-AST lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation). |
+| `types.rs` | Internal type representation, type variables, and row types. |
+| `typer.rs` | Hindley-Milner type inference, unification, exhaustiveness/exit-path checks. |
+| `signature.rs` | `BoundaryType` and `Signature` validation and formatting. |
+| `builtins.rs` | Builtin registry, signatures, and runtime implementations. |
+| `bytecode.rs` | Stack bytecode instruction set and AST-to-bytecode compiler. |
+| `eval.rs` | Stack bytecode VM, call frames, tail calls, and delimited continuation capture. |
+| `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`. |
+| `value.rs` | Runtime `Value`, `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
+| `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `BatchStepResult`, `IoCache`, `ChainLimits` (`io` feature). |
+| `journal.rs` | `Journal`, `JournalEntry`, `JournalError`, text codec (`io` feature). |
+| `artifact.rs` | Plain-text bytecode artifact encoder/decoder and `artifact_expanded_text`. |
+| `edn_codec.rs` | Shared deterministic EDN text codec used by artifacts, journals, and caches. |
+| `diag.rs` | `Diagnostic` error formatting and host offset framing. |
+
+## Tests, Fuzzing, and Benchmarks
+
+- **Unit tests**: `src/*_tests.rs` (`core_tests`, `builtin_tests`,
+  `lower_tests`, `typing_tests`, `call_tests`, `io_tests`, `macro_tests`,
+  `module_tests`).
+- **Integration tests**: `tests/e2e.rs`, `tests/adr_examples.rs`,
+  `tests/clause_chains.rs`, `tests/runtime_chains.rs`.
+- **Doc-tests**: `README.md` (via `#![doc = include_str!("../README.md")]`) and
+  rustdoc comments across `src/`.
+- **Fuzzing**: `fuzz/` targets driven via `scripts/fuzz.sh` (nightly shell).
+- **Benchmarks**: `benches/function_cost.rs` and `benches/step_replay.rs`,
+  gated on `KLISP_RUN_BENCH=1`.

@@ -1,0 +1,82 @@
+# Rust API Reference
+
+This page summarizes the public Rust API for embedding `klisp` in a host
+application. For full type signatures and rustdoc comments, run
+`cargo doc --all-features --open` or visit [docs.rs/klisp](https://docs.rs/klisp).
+
+## Compilation entry points
+
+- `declare(name, source) -> Result<CompiledFn, Diagnostic>`: compile a single
+  function with the default empty `Dialect`.
+- `declare_with(dialect, name, source) -> Result<CompiledFn, Diagnostic>`:
+  compile a single function using a configured `Dialect`.
+- `declare_module(dialect, name, source) -> Result<Module, Diagnostic>`
+  (`modules` feature): compile a multi-function module and return its exported
+  boundary functions.
+
+## Configuring a `Dialect`
+
+`Dialect::new()` starts with zero commands, zero preludes, and default source
+limits. Builder methods:
+
+- `with_source_limits(SourceLimits)`: cap source byte size and nesting depth
+  (`DEFAULT_MAX_SOURCE_BYTES`, `DEFAULT_MAX_NESTING`).
+- `command(CommandSig)` (`io`): register an IO command callable from `^(io _)`
+  functions.
+- `pipe_source(CommandSig)` (`pipe`): register a host stream source.
+- `prelude(source)` / `with_standard_prelude()` (`macros`): register `defsyntax`
+  preludes.
+- `with_expansion_limits(ExpansionLimits)` (`macros`): bound macro expansion
+  depth and node count (`DEFAULT_MAX_EXPANSION_DEPTH`,
+  `DEFAULT_MAX_EXPANSION_NODES`).
+- `forbid_user_macros(bool)` (`macros`): reject `defsyntax` in user source while
+  still allowing host preludes.
+- `with_loader(F)` (`include`) / `with_fs_loader(root)` (`fs-loader`): resolve
+  `(include "name")` forms.
+
+## Running compiled functions
+
+`CompiledFn` exposes:
+
+- `name() -> &str` and `signature() -> &Signature`
+- `call(args: &[Value], limits: &Limits) -> CallOutcome`: run a pure function
+  under fuel, recursion depth, memory, and cooperative cancellation (`Budget` /
+  `Unlimited`).
+- `step`, `step_cached`, `step_batch` (`io`): drive `(io T)` workflows under
+  `ChainLimits` with `Journal` and `IoCache`.
+- `apply_func` and `step_func` (`pipe`): invoke first-class `Func` callbacks
+  captured inside `(pipe T)` blueprints under explicit limits.
+
+## Values and types
+
+- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Nil`, `Some`,
+  `List`, `Tuple`, `Record`, `Map`, `Set`, `Func`, `Pipe`, etc.).
+- `BoundaryType`: scalar boundary types (`Int`, `Float`, `Bool`, `Text`) for
+  `Signature`.
+- `CommandType` (`io`): command parameter and return types (`Scalar`, `Record`,
+  lists, maps, sets, options, tuples).
+
+## Artifacts and version-agnostic fallback
+
+Compiled functions serialize to inspectable plain-text bytecode artifacts:
+
+- `CompiledFn::to_artifact_text() -> String`
+- `CompiledFn::from_artifact_text(text) -> Result<CompiledFn, ArtifactError>`
+- `CompiledFn::from_artifact_text_with(text, limits) -> Result<CompiledFn, ArtifactError>`
+- `artifact_expanded_text(text)` / `artifact_expanded_text_with(text, limits)`:
+  extract the embedded macro-free expanded source from an artifact without
+  decoding bytecode, allowing hosts to recompile stored artifacts across
+  bytecode format upgrades.
+
+## Host parser composition
+
+For hosts that embed klisp forms inside a larger grammar (for example a schema
+or query language):
+
+- `scan_balanced_form(input, start, limits)`: locate the balanced end of a
+  klisp form in a larger buffer without running the full compiler.
+- `inspect_form(source, limits) -> Result<FormInfo, Diagnostic>`: inspect a
+  form's head and shape before macro expansion.
+- `Diagnostic`: structured compile error carrying source position (`Pos`) with
+  offset framing helpers so host parsers can map klisp spans back to the outer
+  document.

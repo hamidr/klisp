@@ -1,0 +1,265 @@
+# Language Reference
+
+klisp is a pure, statically typed, Clojure-flavored Lisp. All expressions are
+type-checked with Hindley-Milner inference before execution on the bytecode VM.
+
+## Types
+
+### Boundary types
+
+Top-level functions compiled with `declare` or `declare_with` accept and return
+boundary types:
+
+- `int`: 64-bit signed integer (`i64`)
+- `float`: finite 64-bit floating point (`f64`, NaN and infinity rejected)
+- `bool`: boolean (`true` / `false`)
+- `text`: UTF-8 string
+- Optional returns (`T?` via `nil` and `(some x)`)
+- `(io T)` actions (with the `io` feature)
+
+With `io` or `pipe` enabled, host commands and stream sources/sinks can also
+pass and return non-empty closed structural records via `CommandType::Record`
+and `Value::Record`.
+
+### Internal types
+
+Inside functions and across internal helpers, klisp supports:
+
+- `char`: Unicode scalar value
+- Homogeneous lists: `'(1 2 3)`, `'()`, `(cons h t)`
+- Fixed-arity heterogeneous tuples: `[e1 e2 ...]` (arity >= 2)
+- Row-polymorphic structural records: `{:name "ada" :age 30}`
+- Immutable maps: `{k v}` (deterministic `BTreeMap` order)
+- Immutable sets: `#{k ...}` (deterministic `BTreeSet` order)
+- First-class functions and closures
+- Lazy stream blueprints: `(pipe T)` (with the `pipe` feature)
+
+## Core forms
+
+- `fn`: anonymous functions with optional return type hints (`^int`,
+  `^{:age int :name text}`, `^(io _)`) and tuple/record parameter destructuring.
+- `let`: sequential local bindings with irrefutable pattern destructuring.
+- `loop` and `recur`: O(1)-stack tail-recursive iteration.
+- `partial`: compile-time leading-argument partial application.
+- `:keyword` accessors: `(:k rec)` reads field `:k`, and bare `:k` is a
+  first-class accessor function.
+- `if`, `cond`, `and`, `or`: strict boolean branching and short-circuit logic.
+- `match`: pattern matching over literals, `nil`, `(some p)`, `'()`,
+  `(cons h t)`, tuples, and structural records (including refutable nested
+  sub-patterns).
+- Feature-gated forms: `defsyntax` (`macros`), `def` (`modules`), and `include`
+  (`include`).
+
+## Structural records
+
+Statically typed structural records with row polymorphism are built into the
+zero-feature core, backed by deterministic sorted keys (`BTreeMap`) and bounded
+memory accounting:
+
+- **Record literals vs maps**: A non-empty `{:name "ada" :age 30}` whose keys
+  are all `:keyword` literals lowers to a closed structural record. Non-keyword
+  keys lower to a homogeneous map `{k v}`, and empty `{}` remains an empty map.
+  Duplicate keys or mixing `:keyword` and non-keyword keys in one `{...}`
+  literal is a compile-time error.
+- **Row-polymorphic field access**: `(:age u)` reads field `:age` with inferred
+  type `{:age T | r} -> T`. A bare `:name` in expression position is a
+  first-class accessor function (for example `(map :name users)` or
+  `(pipe/map p :amount)`). `let`-bound functions and module `def`s generalize
+  row variables so helpers work across different record shapes carrying the
+  required fields.
+- **Destructuring and pattern matching**: Both Clojure `{:keys [name age]}`
+  shorthand and explicit `{:name n :age a}` (including nested patterns) work in
+  `let`, `fn` / `defn` parameters, `loop` bindings, and `match` arms (with
+  refutable nested sub-patterns in `match`).
+- **Closed record type hints**: Annotate `fn` parameters or returns (and `defn`
+  returns) with closed record hints such as `^{:age int :name text}`.
+- **Same-type updates**: `(assoc u :age 31)` (with one or more `:k v` pairs)
+  and `(update u :age f)` require every updated field to exist in the record's
+  type and preserve its type, catching field-name typos at compile time. With
+  `io`, `!` / `io/await` works inside `(update u :age f)` with full `IoCache`
+  snapshot and resume support.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let describe = declare(
+    "describe",
+    r#"(fn [name age]
+         (let [adult? (fn [{:keys [age]}] (>= age 18))
+               make_user (fn ^{:age int :name text} [n a] {:name n :age a})
+               u1 (make_user name age)
+               u2 (update (assoc u1 :age (+ (:age u1) 1)) :age (fn [a] (+ a 1)))
+               tagged {:name "lin" :age 25 :role "admin"}
+               names (map :name (cons u2 (cons {:name "bob" :age 12} '())))]
+           (let [{:name first_name :age new_age} u2]
+             (if (and (adult? u2) (adult? tagged) (= new_age 32))
+               (fold (fn [s acc] (if (= acc "") s (str acc "," s))) "" names)
+               first_name))))"#,
+)
+.expect("valid record function");
+
+let out = describe.call(
+    &[Value::text("ada"), Value::Int(30)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::text("ada,bob"));
+```
+
+## Maps and sets
+
+Immutable maps (`{k v}`, backed by `BTreeMap`) and sets (`#{k ...}`, backed by
+`BTreeSet`) are built into the zero-feature core with deterministic key order
+and bounded memory accounting:
+
+- **Maps**: `get`, `get_or`, `assoc`, `dissoc`, `update`, `update_or`, `merge`,
+  `keys`, `vals`, `entries`, `from_entries`, `has_key`, `map_len`.
+  - Direct calls to `assoc` (`1 + 2n` args, `n >= 1`, left-to-right), `dissoc`
+    (`1 + n` args, `n >= 1`), and `merge` (`>= 2` maps, right-biased
+    left-to-right) are variadic while retaining fixed arity as first-class
+    function values.
+  - `keys`, `vals`, and `entries` return lists in deterministic key order;
+    `from_entries` keeps the last value on duplicate keys; `map_len` is O(1).
+  - `update` (no-op if the key is absent) and `update_or` (always runs the
+    callback on `(get_or m k default)`) support `!` / `io/await` callbacks
+    inside `^(io _)` functions, including `IoCache` snapshot and resume.
+- **Sets**: `contains`, `set/conj`, `set/disj`, `set/union`,
+  `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`,
+  `set/len`.
+  - `set/to_list` returns elements in deterministic key order; `set/len` is
+    O(1).
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let summary = declare(
+    "summary",
+    r#"(fn [k]
+         (let [m (merge (assoc {"a" 1} "b" 2 "c" 3) {"b" 20})
+               m2 (update_or (dissoc m "c") k 0 (fn [v] (+ v 1)))
+               s (set/union (set/from_list (keys m2)) #{"z"})]
+           (+ (* (map_len m2) 100)
+              (+ (* (set/len s) 10)
+                 (get_or m2 k 0)))))"#,
+)
+.expect("valid map/set function");
+
+let out = summary.call(&[Value::text("b")], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(230 + 21));
+```
+
+## Tail-recursive iteration (`loop` and `recur`)
+
+`loop` and `recur` are built into the zero-feature core and execute in O(1)
+stack space by compiling to VM `StoreLocal` and `Jump` opcodes:
+
+- **Bindings**: `(loop [pat init ...] body)` evaluates each `init` expression
+  sequentially (like `let`) and binds any irrefutable pattern (`_`, variable
+  names, tuple destructuring `[a b]`, or record destructuring `{:keys [...]}` /
+  `{:k pat}`).
+- **Targets**: `(recur expr ...)` evaluates its arguments against the current
+  bindings, then simultaneously rebinds and jumps to the nearest enclosing
+  `loop`, or if none, the nearest enclosing `fn` (enabling anonymous
+  self-recursion).
+- **Compile-time checks**: `recur` is rejected outside tail position (valid in
+  the body of `loop` / `fn`, `if` branches, `cond` results, `match` arms, and
+  `let` bodies). The typechecker verifies exact arity, unifies argument types
+  with target bindings, and requires at least one statically reachable
+  non-`recur` exit path.
+- **Runtime guarantees**: Every iteration charges fuel and polls cancellation
+  via `Jump`. Closures created inside a `loop` capture local slots by value, so
+  subsequent `recur` rebindings never mutate captured values.
+- **Feature integration**: With `io`, `!` / `io/await` works inside `loop` and
+  `fn`-targeted `recur` with full `IoCache` snapshot and resume support. With
+  `macros`, `defsyntax` templates emitting `loop` rename template-introduced
+  bindings hygienically, and `CompiledFn::expanded()` preserves `loop` and
+  `recur` directly as core forms.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let fib = declare(
+    "fib",
+    r#"(fn [n]
+         (loop [i n [a b] [0 1]]
+           (if (<= i 0)
+             a
+             (recur (- i 1) [b (+ a b)]))))"#,
+)
+.expect("valid loop function");
+
+let out = fib.call(&[Value::Int(10)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(55));
+
+let fact = declare(
+    "fact",
+    r#"(fn [n acc]
+         (if (<= n 1)
+           acc
+           (recur (- n 1) (* acc n))))"#,
+)
+.expect("valid fn-recur function");
+
+let out = fact.call(
+    &[Value::Int(5), Value::Int(1)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(120));
+```
+
+## Partial application (`partial`)
+
+`(partial f arg1 ...)` is built into the zero-feature core and desugars at
+compile time into a standard closure with tail-call dispatch, preserving full
+`Budget`, `IoCache`, and artifact compatibility:
+
+- **Leading-argument binding**: Fixes the first `k` arguments of an `n`-argument
+  function `f` and returns a closure expecting the remaining `n - k` arguments
+  (binding middle or trailing arguments uses `(fn [...] ...)`). Both `f` and
+  `arg1 ...` are evaluated eagerly left-to-right once when the partial closure
+  is created.
+- **Strict arity rules (`1 <= k < n`)**: Supplying zero arguments `(partial f)`,
+  all `n` arguments `(partial f a1 ... an)`, more than `n` arguments, targeting
+  a 0-arg or 1-arg function, or referencing bare `partial` outside call head
+  position is a compile-time error. Variadic builtins use their canonical fixed
+  signatures (`assoc` 3 args, `dissoc` 2 args, `merge` 2 args; 1-arg `str` is
+  rejected).
+- **Deferred arity inference**: When `f` is an unconstrained parameter (such as
+  `(fn [f x xs] (map (partial f x) xs))`), type inference resolves its arity
+  from the surrounding context, including nested partials, and reports a
+  compile-time error if neither side fixes the arity.
+- **Local shadowing**: `partial` can be shadowed by parameters, `let` bindings,
+  or module `def`s (for example `(fn [partial] (partial 1))` calls the
+  parameter).
+- **Feature integration**: Works across `io` (including `!` / `io/await` in
+  bound arguments and `IoCache` resume), `pipe` callbacks, `modules`, and
+  `macros`; `CompiledFn::expanded()` preserves `(partial ...)` directly as a
+  core form.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let scaled_sum = declare(
+    "scaled_sum",
+    r#"(fn [factor offset]
+         (let [apply_each (fn [f a xs] (map (partial f a) xs))
+               add_offset (partial + offset)]
+           (fold + 0 (map add_offset (apply_each * factor '(1 2 3))))))"#,
+)
+.expect("valid partial function");
+
+let out = scaled_sum.call(
+    &[Value::Int(10), Value::Int(1)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(63));
+```
+
+## Intentional departures from Clojure
+
+- Static Hindley-Milner type inference with homogeneous collections and no
+  dynamic `Any` type.
+- Strict `bool` conditions in `if` and `cond`; `nil` belongs only to optional
+  types.
+- `[...]` denotes fixed-arity heterogeneous tuples in expressions and patterns;
+  variable-length lists are written `'(1 2 3)`.
+- Strict, pure evaluation with no `defmacro`, mutable atoms, or ambient IO.
