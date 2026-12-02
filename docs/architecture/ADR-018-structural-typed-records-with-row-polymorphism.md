@@ -1,7 +1,7 @@
 ---
 id: ADR-018
 title: Structural typed records with row polymorphism
-status: implementing
+status: implemented
 date: 2026-12-02
 status_date: 2026-12-02
 summary: Add row-polymorphic structural records {:k v}, :k accessors, {:keys [...]} destructuring, and CommandType::Record
