@@ -539,17 +539,23 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Ok(None)
                 }
                 Builtin::Fold => {
-                    let [f, init, Value::List(l)] = args.as_slice() else {
+                    if !matches!(args.as_slice(), [_, _, Value::List(_)]) {
                         return body_error("arguments are not a function, a seed and a list", pos);
+                    }
+                    let mut iter = args.into_iter();
+                    let (Some(f), Some(init), Some(Value::List(l))) =
+                        (iter.next(), iter.next(), iter.next())
+                    else {
+                        unreachable!();
                     };
                     if is_tail {
                         if let Some(popped) = frames.pop() {
                             self.release_frame(&popped);
                         }
                     }
-                    stack.push(init.clone());
+                    stack.push(init);
                     frames.push(CallFrame::FoldLoop {
-                        func: f.clone(),
+                        func: f,
                         items: l.as_slice().to_vec(),
                         index: 0,
                         pos,
@@ -558,14 +564,20 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Ok(None)
                 }
                 Builtin::Update => {
-                    let [Value::Map(m), key, f] = args.as_slice() else {
+                    if !matches!(args.as_slice(), [Value::Map(_), _, _]) {
                         return body_error("arguments are not a map, a key and a function", pos);
+                    }
+                    let mut iter = args.into_iter();
+                    let (Some(Value::Map(m)), Some(key_val), Some(f)) =
+                        (iter.next(), iter.next(), iter.next())
+                    else {
+                        unreachable!();
                     };
-                    let Some(key) = key.key() else {
+                    let Some(key) = key_val.key() else {
                         return body_error("map key is not a scalar", pos);
                     };
-                    let Some(current) = m.get(&key) else {
-                        let res = Value::Map(Arc::clone(m));
+                    let Some(current) = m.get(&key).cloned() else {
+                        let res = Value::Map(m);
                         if is_tail {
                             if let Some(popped) = frames.pop() {
                                 self.release_frame(&popped);
@@ -584,34 +596,40 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                     }
                     frames.push(CallFrame::UpdateMap {
-                        map: Arc::clone(m),
+                        map: m,
                         key,
-                        pending: Some((f.clone(), current.clone())),
+                        pending: Some((f, current)),
                         pos,
                     });
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
                 Builtin::UpdateOr => {
-                    let [Value::Map(m), key, default, f] = args.as_slice() else {
+                    if !matches!(args.as_slice(), [Value::Map(_), _, _, _]) {
                         return body_error(
                             "arguments are not a map, a key, a default and a function",
                             pos,
                         );
+                    }
+                    let mut iter = args.into_iter();
+                    let (Some(Value::Map(m)), Some(key_val), Some(default), Some(f)) =
+                        (iter.next(), iter.next(), iter.next(), iter.next())
+                    else {
+                        unreachable!();
                     };
-                    let Some(key) = key.key() else {
+                    let Some(key) = key_val.key() else {
                         return body_error("map key is not a scalar", pos);
                     };
-                    let current = m.get(&key).cloned().unwrap_or_else(|| default.clone());
+                    let current = m.get(&key).cloned().unwrap_or(default);
                     if is_tail {
                         if let Some(popped) = frames.pop() {
                             self.release_frame(&popped);
                         }
                     }
                     frames.push(CallFrame::UpdateMap {
-                        map: Arc::clone(m),
+                        map: m,
                         key,
-                        pending: Some((f.clone(), current)),
+                        pending: Some((f, current)),
                         pos,
                     });
                     self.depth = base_depth + frames.len();
