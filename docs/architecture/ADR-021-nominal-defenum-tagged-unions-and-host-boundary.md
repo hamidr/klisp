@@ -175,4 +175,4 @@ Rust host boundaries:
 - [x] T5 Update user-facing documentation (`docs/guide/`, `README.md`, rustdoc and doc-tests) for `defdata`, `Enum/Variant`, exhaustive `match`, `Value::Variant`, `BoundaryType::Enum`, and `CommandType::enum_type` (after: T4)
 - [x] G1 `cargo test` passes verifying core `defdata`, `match`, equality, diagnostics, `BudgetExceeded`, iterative `Drop` stack safety, and artifact round-trips (after: T4)
 - [x] G2 `cargo test --all-features` passes verifying `defdata` across `include`, `BoundaryType::Enum` and `CommandType::enum_type` in IO `commands` and `pipe_sources`, `Value::Variant` in `OpenRecord` extra fields, `Journal`/`IoCache` round-trips, and `defsyntax` macro hygiene (after: T4)
-- [ ] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T5)
+- [x] G3 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T5)
