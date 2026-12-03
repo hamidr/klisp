@@ -71,14 +71,14 @@ Add `klisp` to `Cargo.toml` (zero features enabled by default):
 
 ```toml
 [dependencies]
-klisp = "0.6"
+klisp = "0.7"
 ```
 
 Enable optional features as needed:
 
 ```toml
 [dependencies]
-klisp = { version = "0.6", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
+klisp = { version = "0.7", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
 ```
 
 Try it interactively from a clone of the repo (inside `nix develop` for the
