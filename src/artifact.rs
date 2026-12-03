@@ -124,6 +124,7 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
         BoundaryType::Float => write_str(out, "float"),
         BoundaryType::Bool => write_str(out, "bool"),
         BoundaryType::Text => write_str(out, "text"),
+        BoundaryType::Unit => write_str(out, "unit"),
         BoundaryType::Option(inner) => {
             out.push_str("[\"option\" ");
             write_boundary_type(out, inner);
@@ -325,6 +326,7 @@ fn write_op(out: &mut String, op: &Op) {
             write_str(out, s);
             out.push(']');
         }
+        Op::LoadUnit => out.push_str("[\"unit\"]"),
         Op::LoadNil => out.push_str("[\"nil\"]"),
         Op::LoadConst(v) => {
             out.push_str("[\"const\" ");
@@ -532,6 +534,7 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
             write_pat_rule(out, t);
             out.push(']');
         }
+        PatRule::Unit => out.push_str("[\"unit\"]"),
         PatRule::Nil => out.push_str("[\"nil\"]"),
         PatRule::Some(inner) => {
             out.push_str("[\"some\" ");
@@ -1151,6 +1154,7 @@ fn write_rt_value(out: &mut String, v: &Value) {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Text(s) => write_str(out, s),
         Value::Char(c) => write_char(out, *c),
+        Value::Unit => out.push_str("unit"),
         Value::Option(None) => out.push_str("nil"),
         Value::Option(Some(inner)) => {
             out.push_str("(some ");
@@ -1302,6 +1306,7 @@ fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
         "float" => Ok(BoundaryType::Float),
         "bool" => Ok(BoundaryType::Bool),
         "text" => Ok(BoundaryType::Text),
+        "unit" => Ok(BoundaryType::Unit),
         other => Err(ArtifactError::InvalidFormat(format!(
             "unknown boundary type `{other}`"
         ))),
@@ -1781,6 +1786,7 @@ fn write_const_value(out: &mut String, v: &Value) {
             write_str(out, s);
             out.push(']');
         }
+        Value::Unit => out.push_str("[\"unit\"]"),
         Value::Option(None) => out.push_str("[\"nil\"]"),
         Value::List(l) => {
             out.push_str("[\"list\" [");
@@ -1891,6 +1897,7 @@ fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
                 ..
             }],
         ) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
+        ("unit", [_]) => Ok(Value::Unit),
         ("nil", [_]) => Ok(Value::nil()),
         (
             "list",
@@ -2036,6 +2043,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 ..
             }],
         ) => Ok(Op::LoadText(Arc::from(decode_esc(s)?))),
+        ("unit", [_]) => Ok(Op::LoadUnit),
         ("nil", [_]) => Ok(Op::LoadNil),
         ("const", [_, v]) => Ok(Op::LoadConst(decode_const_value(v)?)),
         ("load_local", [_, s]) => Ok(Op::LoadLocal(decode_u16(s)?)),
@@ -2290,6 +2298,7 @@ fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
             Box::new(decode_pat_rule(h)?),
             Box::new(decode_pat_rule(t)?),
         )),
+        ("unit", [_]) => Ok(PatRule::Unit),
         ("nil", [_]) => Ok(PatRule::Nil),
         ("some", [_, inner]) => Ok(PatRule::Some(Box::new(decode_pat_rule(inner)?))),
         (
@@ -2427,6 +2436,7 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::LoadBool(_)
             | Op::LoadChar(_)
             | Op::LoadText(_)
+            | Op::LoadUnit
             | Op::LoadNil
             | Op::LoadConst(_)
             | Op::LoadLocal(_)
@@ -3538,6 +3548,7 @@ impl SnapshotDecoder {
             NodeKind::Bool(b) => Ok(Value::Bool(*b)),
             NodeKind::Str(s) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
             NodeKind::Char(c) => Ok(Value::Char(*c)),
+            NodeKind::Symbol("unit") => Ok(Value::Unit),
             NodeKind::Nil => Ok(Value::nil()),
             NodeKind::List(children, _) => match children.as_slice() {
                 [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {

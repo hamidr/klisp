@@ -1120,6 +1120,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::LoadBool(b) => stack.push(Value::Bool(*b)),
                         Op::LoadChar(c) => stack.push(Value::Char(*c)),
                         Op::LoadText(s) => stack.push(Value::Text(Arc::clone(s))),
+                        Op::LoadUnit => stack.push(Value::Unit),
                         Op::LoadNil => stack.push(Value::nil()),
                         Op::LoadConst(v) => stack.push(v.clone()),
                         Op::LoadLocal(slot) => {
@@ -1471,6 +1472,7 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
         (PatRule::Bool(a), Value::Bool(b)) => a == b,
         (PatRule::Char(a), Value::Char(b)) => a == b,
         (PatRule::Text(a), Value::Text(b)) => a == b,
+        (PatRule::Unit, Value::Unit) => true,
         (PatRule::Nil, Value::Option(None)) => true,
         (PatRule::Some(inner), Value::Option(Some(x))) => match_rule(inner, x, locals),
         (PatRule::Some(_), Value::Option(None)) => false,

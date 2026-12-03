@@ -59,7 +59,13 @@ impl Scheme {
 
 fn is_equatable(t: &Type) -> bool {
     match t {
-        Type::Var(_) | Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => true,
+        Type::Var(_)
+        | Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Text
+        | Type::Char
+        | Type::Unit => true,
         Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable(e),
         Type::Map(k, v) => is_equatable(k) && is_equatable(v),
         Type::Tuple(ts) => ts.iter().all(is_equatable),
@@ -75,7 +81,13 @@ fn is_equatable(t: &Type) -> bool {
 
 fn is_equatable_open(t: &Type) -> bool {
     match t {
-        Type::Var(_) | Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => true,
+        Type::Var(_)
+        | Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Text
+        | Type::Char
+        | Type::Unit => true,
         Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable_open(e),
         Type::Map(k, v) => is_equatable_open(k) && is_equatable_open(v),
         Type::Tuple(ts) => ts.iter().all(is_equatable_open),
@@ -455,6 +467,7 @@ fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
         Hint::Float => (Type::Float, "float".to_string()),
         Hint::Text => (Type::Text, "text".to_string()),
         Hint::Bool => (Type::Bool, "bool".to_string()),
+        Hint::Unit => (Type::Unit, "unit".to_string()),
         Hint::Record(fields) => {
             let mut map = BTreeMap::new();
             for (k, v) in fields {
@@ -896,6 +909,7 @@ impl Checker<'_> {
             Kind::Int(_) => Ok((Type::Int, true)),
             Kind::Float(_) => Ok((Type::Float, true)),
             Kind::Bool(_) => Ok((Type::Bool, true)),
+            Kind::Unit => Ok((Type::Unit, true)),
             Kind::Text(_) => Ok((Type::Text, true)),
             Kind::Char(_) => Ok((Type::Char, true)),
             Kind::Nil => Ok((Type::Option(Box::new(self.infer.fresh())), true)),
@@ -1691,6 +1705,7 @@ impl Checker<'_> {
             }
             PatKind::Int(_) => Ok(Type::Int),
             PatKind::Bool(_) => Ok(Type::Bool),
+            PatKind::Unit => Ok(Type::Unit),
             PatKind::Text(_) => Ok(Type::Text),
             PatKind::Char(_) => Ok(Type::Char),
             PatKind::EmptyList => Ok(Type::List(Box::new(self.infer.fresh()))),

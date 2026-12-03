@@ -1924,6 +1924,7 @@ fn arb_scalar() -> impl Strategy<Value = Value> {
             .prop_filter("finite", |x| x.is_finite())
             .prop_map(Value::Float),
         any::<bool>().prop_map(Value::Bool),
+        Just(Value::Unit),
         "[a-zA-Z0-9 _\\-\"\\\\\n\t]{0,16}".prop_map(|s| Value::text(&s)),
     ]
 }
@@ -4803,5 +4804,107 @@ fn pipe_records_with_command_type_record_source_accessors_destructuring_and_sink
             .result
             .unwrap(),
         StepResult::Done(Value::Int(13))
+    );
+}
+
+#[test]
+fn given_unit_command_when_invoked_direct_style_then_returns_io_unit_and_round_trips() {
+    assert_eq!(CommandType::unit(), CommandType::Scalar(BoundaryType::Unit));
+    assert!(CommandType::unit().matches_value(&Value::Unit));
+    assert!(!CommandType::unit().matches_value(&Value::Int(0)));
+
+    let dialect = Dialect::new().command(CommandSig::new(
+        "log/info",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::unit(),
+    ));
+
+    let f = declare_with(
+        &dialect,
+        "log_once",
+        "(fn ^(io _) [msg] (! (log/info msg)))",
+    )
+    .expect("direct-style log/info returning (io unit) should compile");
+    assert_eq!(f.signature().to_string(), "(text) -> (io unit)");
+    assert!(f.signature().ret_io);
+    assert_eq!(f.signature().ret, BoundaryType::Unit);
+
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let step0 = f.step(&[Value::text("hi")], &journal, &limits);
+    assert_eq!(
+        step0.result.expect("step0 command"),
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "log/info".to_string(),
+                args: vec![Value::text("hi")],
+            },
+        }
+    );
+
+    journal.push("log/info", vec![Value::text("hi")], Value::Unit);
+    let journal_text = journal.to_text();
+    let decoded_journal = Journal::from_text(&journal_text).expect("journal round-trip");
+    let step1 = f.step(&[Value::text("hi")], &decoded_journal, &limits);
+    assert_eq!(
+        step1.result.expect("step1 done"),
+        StepResult::Done(Value::Unit)
+    );
+
+    let restored = crate::CompiledFn::from_artifact_text(&f.to_artifact_text())
+        .expect("io unit artifact round-trip");
+    assert_eq!(restored.signature(), f.signature());
+    assert_eq!(
+        restored
+            .step(&[Value::text("hi")], &decoded_journal, &limits)
+            .result
+            .expect("restored step done"),
+        StepResult::Done(Value::Unit)
+    );
+
+    let f_multi = declare_with(
+        &dialect,
+        "log_twice",
+        "(fn ^(io _) [a b] (let [_ (! (log/info a))] (! (log/info b))))",
+    )
+    .expect("multi-step direct-style returning (io unit) should compile");
+    assert_eq!(f_multi.signature().to_string(), "(text, text) -> (io unit)");
+    let mut cache = IoCache::new();
+    let mut j2 = Journal::new();
+    let s0 = f_multi.step_cached(
+        &[Value::text("one"), Value::text("two")],
+        &j2,
+        &mut cache,
+        &limits,
+    );
+    assert!(matches!(
+        s0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+    j2.push("log/info", vec![Value::text("one")], Value::Unit);
+    let s1 = f_multi.step_cached(
+        &[Value::text("one"), Value::text("two")],
+        &j2,
+        &mut cache,
+        &limits,
+    );
+    assert!(matches!(
+        s1.result,
+        Ok(StepResult::Command { index: 1, .. })
+    ));
+    let snap = cache.to_text();
+    let mut restored_cache =
+        IoCache::from_text(&snap).expect("cache snapshot with unit round-trip");
+    j2.push("log/info", vec![Value::text("two")], Value::Unit);
+    let s2 = f_multi.step_cached(
+        &[Value::text("one"), Value::text("two")],
+        &j2,
+        &mut restored_cache,
+        &limits,
+    );
+    assert_eq!(
+        s2.result.expect("multi done"),
+        StepResult::Done(Value::Unit)
     );
 }

@@ -141,7 +141,10 @@ fn given_cond_without_else_when_compiled_then_it_is_refused() {
 #[test]
 fn given_an_unknown_hint_when_compiled_then_the_known_ones_are_listed() {
     let text = refused("f", "(fn [^bogus x] x)");
-    assert!(text.contains("^int, ^float, ^text or ^bool"), "{text}");
+    assert!(
+        text.contains("^int, ^float, ^text, ^bool or ^unit"),
+        "{text}"
+    );
 }
 
 #[test]

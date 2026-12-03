@@ -364,6 +364,7 @@ pub(crate) enum SyntaxKind {
     Str(Arc<str>),
     Symbol(Arc<str>),
     Key(Arc<str>),
+    Unit,
     Nil,
     Quote(Box<Syntax>),
     List(Vec<Syntax>),
@@ -518,6 +519,7 @@ fn from_node(node: &Node<'_>) -> Syntax {
         NodeKind::Bool(b) => SyntaxKind::Bool(*b),
         NodeKind::Char(c) => SyntaxKind::Char(*c),
         NodeKind::Str(s) => SyntaxKind::Str(Arc::from(*s)),
+        NodeKind::Symbol("unit") => SyntaxKind::Unit,
         NodeKind::Symbol(s) => SyntaxKind::Symbol(Arc::from(*s)),
         NodeKind::Key(k) => SyntaxKind::Key(Arc::from(*k)),
         NodeKind::Nil => SyntaxKind::Nil,
@@ -638,6 +640,7 @@ fn write_syntax(out: &mut String, node: &Syntax) {
         SyntaxKind::Str(s) => write_str(out, s),
         SyntaxKind::Symbol(s) => out.push_str(s),
         SyntaxKind::Key(k) => write_key(out, k),
+        SyntaxKind::Unit => out.push_str("unit"),
         SyntaxKind::Nil => out.push_str("nil"),
         SyntaxKind::Quote(inner) => {
             out.push('\'');

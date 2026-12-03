@@ -10,6 +10,7 @@ pub(crate) enum Type {
     Bool,
     Text,
     Char,
+    Unit,
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Set(Box<Type>),
@@ -39,6 +40,7 @@ impl fmt::Display for Type {
             Type::Bool => f.write_str("bool"),
             Type::Text => f.write_str("text"),
             Type::Char => f.write_str("char"),
+            Type::Unit => f.write_str("unit"),
             Type::List(t) => write!(f, "(list {t})"),
             Type::Map(k, v) => write!(f, "(map {k} {v})"),
             Type::Set(t) => write!(f, "(set {t})"),
@@ -117,7 +119,7 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
             }
             free_vars(ret, out);
         }
-        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => {}
+        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => {}
     }
 }
 
@@ -147,7 +149,7 @@ pub(crate) fn substitute_vars(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
             args.iter().map(|a| substitute_vars(a, map)).collect(),
             Box::new(substitute_vars(ret, map)),
         ),
-        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char => t.clone(),
+        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => t.clone(),
     }
 }
 
@@ -266,7 +268,8 @@ impl Infer {
             | (Type::Float, Type::Float)
             | (Type::Bool, Type::Bool)
             | (Type::Text, Type::Text)
-            | (Type::Char, Type::Char) => Ok(()),
+            | (Type::Char, Type::Char)
+            | (Type::Unit, Type::Unit) => Ok(()),
             (Type::List(x), Type::List(y))
             | (Type::Set(x), Type::Set(y))
             | (Type::Option(x), Type::Option(y)) => self.unify(x, y),

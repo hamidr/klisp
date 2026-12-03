@@ -74,6 +74,7 @@ fn write_value(out: &mut String, v: &Value) {
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Text(s) => write_str(out, s),
         Value::Char(c) => write_char(out, *c),
+        Value::Unit => out.push_str("unit"),
         Value::Option(None) => out.push_str("nil"),
         Value::Option(Some(inner)) => {
             out.push_str("(some ");
@@ -256,6 +257,7 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
             })?)))
         }
         NodeKind::Char(c) => Ok(Value::Char(*c)),
+        NodeKind::Symbol("unit") => Ok(Value::Unit),
         NodeKind::Nil => Ok(Value::nil()),
         NodeKind::List(children, _) => match children.as_slice() {
             [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
@@ -361,5 +363,32 @@ mod record_journal_tests {
             from_text(dup),
             Err(JournalError::InvalidFormat(_))
         ));
+    }
+
+    #[test]
+    fn given_journal_with_unit_values_when_round_tripped_then_bare_unit_preserved() {
+        let mut fields = BTreeMap::new();
+        fields.insert(Arc::from("done"), Value::Unit);
+        let rec = Value::record(fields);
+        let nested = Value::tuple(vec![Value::Unit, Value::some(Value::Unit), rec]);
+
+        let mut journal = Journal::new();
+        journal.push(
+            "log/info",
+            vec![Value::text("hello"), Value::Unit, nested.clone()],
+            Value::Unit,
+        );
+
+        let text = to_text(&journal);
+        assert!(text.contains(":result unit"));
+        assert!(text.contains("(some unit)"));
+
+        let decoded = from_text(&text).expect("decode unit journal");
+        assert_eq!(decoded.entries().len(), 1);
+        assert_eq!(
+            decoded.entries()[0].args,
+            vec![Value::text("hello"), Value::Unit, nested]
+        );
+        assert_eq!(decoded.entries()[0].result, Value::Unit);
     }
 }

@@ -14,6 +14,7 @@ pub(crate) enum PatRule {
     Bool(bool),
     Text(Arc<str>),
     Char(char),
+    Unit,
     EmptyList,
     Cons(Box<PatRule>, Box<PatRule>),
     Nil,
@@ -29,6 +30,7 @@ pub(crate) enum Op {
     LoadBool(bool),
     LoadChar(char),
     LoadText(Arc<str>),
+    LoadUnit,
     LoadNil,
     LoadConst(crate::value::Value),
     LoadLocal(u16),
@@ -195,6 +197,7 @@ fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
         | PatRule::Text(_)
         | PatRule::Char(_)
         | PatRule::EmptyList
+        | PatRule::Unit
         | PatRule::Nil => {}
     }
 }
@@ -452,6 +455,7 @@ impl Compiler<'_> {
             Kind::Bool(b) => Some(Value::Bool(*b)),
             Kind::Char(c) => Some(Value::Char(*c)),
             Kind::Text(s) => Some(Value::Text(Arc::clone(s))),
+            Kind::Unit => Some(Value::Unit),
             Kind::Nil => Some(Value::nil()),
             Kind::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -530,6 +534,9 @@ impl Compiler<'_> {
             Value::Text(s) => {
                 self.emit(Op::LoadText(s), pos);
             }
+            Value::Unit => {
+                self.emit(Op::LoadUnit, pos);
+            }
             Value::Option(None) => {
                 self.emit(Op::LoadNil, pos);
             }
@@ -575,6 +582,9 @@ impl Compiler<'_> {
             }
             Kind::Text(s) => {
                 self.emit(Op::LoadText(Arc::clone(s)), pos);
+            }
+            Kind::Unit => {
+                self.emit(Op::LoadUnit, pos);
             }
             Kind::Nil => {
                 self.emit(Op::LoadNil, pos);
@@ -942,6 +952,7 @@ impl Compiler<'_> {
                 let tr = self.compile_pat_rule(t);
                 PatRule::Cons(Box::new(hr), Box::new(tr))
             }
+            PatKind::Unit => PatRule::Unit,
             PatKind::Nil => PatRule::Nil,
             PatKind::Some(inner) => PatRule::Some(Box::new(self.compile_pat_rule(inner))),
             PatKind::Tuple(pats) => {

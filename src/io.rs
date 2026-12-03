@@ -27,6 +27,11 @@ pub enum CommandType {
 }
 
 impl CommandType {
+    /// Builds the `unit` command type (`CommandType::Scalar(BoundaryType::Unit)`).
+    pub fn unit() -> Self {
+        CommandType::Scalar(BoundaryType::Unit)
+    }
+
     pub fn list(elem: CommandType) -> Self {
         CommandType::List(Box::new(elem))
     }
@@ -1274,6 +1279,7 @@ fn encode_journal_value(v: &Value) -> Value {
         | Value::Bool(_)
         | Value::Text(_)
         | Value::Char(_)
+        | Value::Unit
         | Value::Set(_) => v.clone(),
         Value::List(l) => Value::list(l.as_slice().iter().map(encode_journal_value).collect()),
         Value::Tuple(items) => Value::tuple(items.iter().map(encode_journal_value).collect()),
@@ -1455,6 +1461,7 @@ fn is_pure_data_value(v: &Value) -> bool {
         | Value::Bool(_)
         | Value::Text(_)
         | Value::Char(_)
+        | Value::Unit
         | Value::Set(_)
         | Value::Option(None) => true,
         Value::Option(Some(inner)) => is_pure_data_value(inner),
@@ -1477,6 +1484,7 @@ fn matches_init_shape(init: &Value, v: &Value) -> bool {
         | (Value::Bool(_), Value::Bool(_))
         | (Value::Text(_), Value::Text(_))
         | (Value::Char(_), Value::Char(_))
+        | (Value::Unit, Value::Unit)
         | (Value::List(_), Value::List(_))
         | (Value::Map(_), Value::Map(_))
         | (Value::Set(_), Value::Set(_))

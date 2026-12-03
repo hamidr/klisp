@@ -110,9 +110,10 @@ fn keyword_name(raw: &str, pos: Pos) -> Res<Arc<str>> {
 fn record_hint_val(node: &Syntax) -> Res<Hint> {
     match &node.kind {
         SyntaxKind::Symbol(name) => hint_of(name, node.pos),
+        SyntaxKind::Unit => Ok(Hint::Unit),
         SyntaxKind::Map(entries) => record_hint(entries, node.pos),
         _ => Err(Diagnostic::new(
-            "record field type hint must be int, float, text, bool or {:field type}",
+            "record field type hint must be int, float, text, bool, unit or {:field type}",
             node.pos,
         )),
     }
@@ -148,8 +149,9 @@ fn hint_of(name: &str, pos: Pos) -> Res<Hint> {
         "float" => Ok(Hint::Float),
         "text" => Ok(Hint::Text),
         "bool" => Ok(Hint::Bool),
+        "unit" => Ok(Hint::Unit),
         other => Err(Diagnostic::new(
-            format!("unknown type hint `^{other}`; use ^int, ^float, ^text or ^bool"),
+            format!("unknown type hint `^{other}`; use ^int, ^float, ^text, ^bool or ^unit"),
             pos,
         )),
     }
@@ -206,7 +208,7 @@ fn items(nodes: &[Syntax]) -> Res<Vec<Item<'_>>> {
                         }
                     }
                     return Err(Diagnostic::new(
-                        "metadata is not supported; use ^int, ^float, ^text, ^bool or ^{:field type}",
+                        "metadata is not supported; use ^int, ^float, ^text, ^bool, ^unit or ^{:field type}",
                         pos,
                     ));
                 }
@@ -305,6 +307,7 @@ impl Lower {
         match &item.node.kind {
             SyntaxKind::Int(n) => Ok(node_expr(Kind::Int(*n), pos)),
             SyntaxKind::Float(x) => Ok(node_expr(Kind::Float(*x), pos)),
+            SyntaxKind::Unit => Ok(node_expr(Kind::Unit, pos)),
             SyntaxKind::Nil => Ok(node_expr(Kind::Nil, pos)),
             SyntaxKind::Map(entries) => self.map_or_record(entries, pos),
             SyntaxKind::Set(nodes) => {
@@ -573,7 +576,7 @@ impl Lower {
             #[cfg(feature = "io")]
             if let Some((Hint::Io, hpos)) = &p.hint {
                 return Err(Diagnostic::new(
-                    "parameters cannot be hinted ^(io _); parameters are int, float, text, bool or {:field type}",
+                    "parameters cannot be hinted ^(io _); parameters are int, float, text, bool, unit or {:field type}",
                     *hpos,
                 ));
             }
@@ -866,6 +869,7 @@ fn pattern(item: &Item) -> Res<Pat> {
             SyntaxKind::Bool(b) => PatKind::Bool(*b),
             SyntaxKind::Char(c) => PatKind::Char(*c),
             SyntaxKind::Str(s) => PatKind::Text(Arc::clone(s)),
+            SyntaxKind::Unit => PatKind::Unit,
             SyntaxKind::Nil => PatKind::Nil,
             SyntaxKind::Vector(nodes) => {
                 let children = items(nodes)?;

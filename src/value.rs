@@ -1144,6 +1144,7 @@ pub enum Value {
     Bool(bool),
     Text(Arc<str>),
     Char(char),
+    Unit,
     List(ListVal),
     Tuple(Arc<Vec<Value>>),
     Map(OrdMap<Key, Value>),
@@ -1207,6 +1208,7 @@ impl Value {
             Value::Bool(_) => "bool",
             Value::Text(_) => "text",
             Value::Char(_) => "char",
+            Value::Unit => "unit",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
             Value::Map(_) => "map",
@@ -1344,6 +1346,7 @@ impl PartialEq for Value {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Char(a), Value::Char(b)) => a == b,
             (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Unit, Value::Unit) => true,
             (Value::List(a), Value::List(b)) => a.as_slice() == b.as_slice(),
             (Value::Tuple(a), Value::Tuple(b)) => a == b,
             (Value::Map(a), Value::Map(b)) => a == b,
@@ -1376,6 +1379,12 @@ impl From<bool> for Value {
 impl From<&str> for Value {
     fn from(s: &str) -> Value {
         Value::text(s)
+    }
+}
+
+impl From<()> for Value {
+    fn from(_: ()) -> Value {
+        Value::Unit
     }
 }
 
@@ -1413,6 +1422,7 @@ impl fmt::Display for Value {
             Value::Bool(b) => write!(f, "{b}"),
             Value::Text(s) => write!(f, "{s:?}"),
             Value::Char(c) => write_char(f, *c),
+            Value::Unit => f.write_str("unit"),
             Value::List(l) => {
                 f.write_str("'(")?;
                 for (i, v) in l.as_slice().iter().enumerate() {

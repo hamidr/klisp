@@ -43,6 +43,7 @@ pub enum Kind {
     Bool(bool),
     Text(Arc<str>),
     Char(char),
+    Unit,
     Nil,
     Var(Arc<str>),
     If(E, E, E),
@@ -86,6 +87,7 @@ pub enum Hint {
     Float,
     Text,
     Bool,
+    Unit,
     Record(BTreeMap<Arc<str>, Hint>),
     #[cfg(feature = "io")]
     Io,
@@ -105,6 +107,7 @@ pub enum PatKind {
     Bool(bool),
     Text(Arc<str>),
     Char(char),
+    Unit,
     EmptyList,
     Cons(Box<Pat>, Box<Pat>),
     Nil,
@@ -116,7 +119,7 @@ pub enum PatKind {
 impl Pat {
     pub fn is_irrefutable(&self) -> bool {
         match &self.kind {
-            PatKind::Wild | PatKind::Var(_) => true,
+            PatKind::Wild | PatKind::Var(_) | PatKind::Unit => true,
             PatKind::Tuple(pats) => pats.iter().all(Pat::is_irrefutable),
             PatKind::Record(fields) => fields.iter().all(|(_, p)| p.is_irrefutable()),
             _ => false,

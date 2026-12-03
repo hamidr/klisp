@@ -69,6 +69,7 @@ pub enum BoundaryType {
     Float,
     Bool,
     Text,
+    Unit,
     Option(Box<BoundaryType>),
     List(Box<BoundaryType>),
     Tuple(Vec<BoundaryType>),
@@ -135,6 +136,7 @@ impl BoundaryType {
             | BoundaryType::Float
             | BoundaryType::Bool
             | BoundaryType::Text
+            | BoundaryType::Unit
             | BoundaryType::Set(_) => false,
             BoundaryType::Option(inner)
             | BoundaryType::List(inner)
@@ -152,7 +154,8 @@ impl BoundaryType {
             (BoundaryType::Int, Value::Int(_))
             | (BoundaryType::Float, Value::Float(_))
             | (BoundaryType::Bool, Value::Bool(_))
-            | (BoundaryType::Text, Value::Text(_)) => true,
+            | (BoundaryType::Text, Value::Text(_))
+            | (BoundaryType::Unit, Value::Unit) => true,
             (BoundaryType::Option(_), Value::Option(None)) => true,
             (BoundaryType::Option(inner), Value::Option(Some(val))) => inner.matches_value(val),
             (BoundaryType::List(elem), Value::List(list)) => {
@@ -190,6 +193,7 @@ impl BoundaryType {
             BoundaryType::Float => Type::Float,
             BoundaryType::Bool => Type::Bool,
             BoundaryType::Text => Type::Text,
+            BoundaryType::Unit => Type::Unit,
             BoundaryType::Option(inner) => Type::Option(Box::new(inner.to_type())),
             BoundaryType::List(elem) => Type::List(Box::new(elem.to_type())),
             BoundaryType::Tuple(items) => {
@@ -215,6 +219,7 @@ impl BoundaryType {
             Type::Float => Ok(BoundaryType::Float),
             Type::Bool => Ok(BoundaryType::Bool),
             Type::Text => Ok(BoundaryType::Text),
+            Type::Unit => Ok(BoundaryType::Unit),
             Type::Option(inner) => Ok(BoundaryType::option(Self::from_type(inner)?)),
             Type::List(elem) => Ok(BoundaryType::list(Self::from_type(elem)?)),
             Type::Tuple(items) => {
@@ -260,6 +265,7 @@ impl fmt::Display for BoundaryType {
             BoundaryType::Float => f.write_str("float"),
             BoundaryType::Bool => f.write_str("bool"),
             BoundaryType::Text => f.write_str("text"),
+            BoundaryType::Unit => f.write_str("unit"),
             BoundaryType::Option(t) => write!(f, "(option {t})"),
             BoundaryType::List(t) => write!(f, "(list {t})"),
             BoundaryType::Tuple(ts) => {

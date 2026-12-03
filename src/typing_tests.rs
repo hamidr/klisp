@@ -2048,3 +2048,142 @@ fn given_defn_with_record_destructuring_when_called_on_different_shapes_then_row
         crate::Value::Bool(false)
     );
 }
+
+#[test]
+fn given_bare_unit_literal_and_hints_when_declared_then_inferred_evaluated_and_round_tripped() {
+    let lim = crate::Limits::unbounded(10_000);
+
+    let f_lit = crate::declare("ret_unit", "(fn [] unit)").expect("bare unit literal");
+    assert_eq!(f_lit.signature().to_string(), "() -> unit");
+    assert_eq!(f_lit.signature().ret, crate::BoundaryType::Unit);
+    let out = f_lit.call(&[], &lim).result.expect("call ret_unit");
+    assert_eq!(out, crate::Value::Unit);
+    assert_eq!(out.to_string(), "unit");
+    assert_eq!(out.type_name(), "unit");
+    assert_eq!(crate::Value::from(()), crate::Value::Unit);
+
+    let f_param = crate::declare("id_unit", "(fn [^unit x] x)").expect("^unit param hint");
+    assert_eq!(f_param.signature().to_string(), "(unit) -> unit");
+    assert_eq!(
+        f_param.call(&[crate::Value::Unit], &lim).result.unwrap(),
+        crate::Value::Unit
+    );
+    assert!(f_param.call(&[crate::Value::Int(0)], &lim).result.is_err());
+
+    let f_ret = crate::declare("ret_hint_unit", "(fn ^unit [x] x)").expect("^unit ret hint");
+    assert_eq!(f_ret.signature().to_string(), "(unit) -> unit");
+
+    let f_rec = crate::declare("rec_unit", "(fn [^{:done unit} r] (:done r))")
+        .expect("record field unit hint");
+    assert_eq!(f_rec.signature().to_string(), "({:done unit}) -> unit");
+
+    let bad_ret = crate::declare("bad_unit_ret", "(fn ^unit [] 1)");
+    assert!(bad_ret.is_err(), "mismatched ^unit return hint must fail");
+
+    let f_pat = crate::declare("match_unit", "(fn [u] (match u unit 42))")
+        .expect("unit pattern should be exhaustive");
+    assert_eq!(f_pat.signature().to_string(), "(unit) -> int");
+    assert_eq!(
+        f_pat.call(&[crate::Value::Unit], &lim).result.unwrap(),
+        crate::Value::Int(42)
+    );
+
+    let f_let = crate::declare("let_unit", "(fn [u] (let [unit u] 1))")
+        .expect("unit pattern should be irrefutable in let");
+    assert_eq!(f_let.signature().to_string(), "(unit) -> int");
+    assert_eq!(
+        f_let.call(&[crate::Value::Unit], &lim).result.unwrap(),
+        crate::Value::Int(1)
+    );
+
+    let f_const = crate::declare("const_units", "(fn [] '(unit unit))")
+        .expect("constant list of unit should compile");
+    assert_eq!(f_const.signature().to_string(), "() -> (list unit)");
+    let restored_const = crate::CompiledFn::from_artifact_text(&f_const.to_artifact_text())
+        .expect("const unit artifact round-trip");
+    assert_eq!(restored_const.signature(), f_const.signature());
+    assert_eq!(
+        restored_const.call(&[], &lim).result.unwrap(),
+        crate::Value::list(vec![crate::Value::Unit, crate::Value::Unit])
+    );
+
+    let restored_lit = crate::CompiledFn::from_artifact_text(&f_lit.to_artifact_text())
+        .expect("LoadUnit artifact round-trip");
+    assert_eq!(restored_lit.signature(), f_lit.signature());
+    assert_eq!(
+        restored_lit.call(&[], &lim).result.unwrap(),
+        crate::Value::Unit
+    );
+
+    let restored_pat = crate::CompiledFn::from_artifact_text(&f_pat.to_artifact_text())
+        .expect("PatRule::Unit artifact round-trip");
+    assert_eq!(
+        restored_pat
+            .call(&[crate::Value::Unit], &lim)
+            .result
+            .unwrap(),
+        crate::Value::Int(42)
+    );
+}
+
+#[test]
+fn given_unit_type_class_constraints_when_checked_then_eq_allowed_and_num_ord_key_rejected() {
+    let lim = crate::Limits::unbounded(10_000);
+
+    let f_eq = crate::declare("eq_unit", "(fn [] (= unit unit))").expect("unit is Eq");
+    assert_eq!(
+        f_eq.call(&[], &lim).result.unwrap(),
+        crate::Value::Bool(true)
+    );
+
+    let f_ne = crate::declare("ne_unit", "(fn [] (!= unit unit))").expect("unit supports !=");
+    assert_eq!(
+        f_ne.call(&[], &lim).result.unwrap(),
+        crate::Value::Bool(false)
+    );
+
+    let f_eq_param = crate::declare("eq_unit_param", "(fn [^unit a ^unit b] (= a b))")
+        .expect("unit params are Eq");
+    assert_eq!(
+        f_eq_param
+            .call(&[crate::Value::Unit, crate::Value::Unit], &lim)
+            .result
+            .unwrap(),
+        crate::Value::Bool(true)
+    );
+
+    let f_eq_nested = crate::declare(
+        "eq_unit_nested",
+        "(fn [] (= {:done unit :tag 1} {:done unit :tag 1}))",
+    )
+    .expect("record containing unit is Eq");
+    assert_eq!(
+        f_eq_nested.call(&[], &lim).result.unwrap(),
+        crate::Value::Bool(true)
+    );
+
+    assert!(
+        crate::declare("num_unit", "(fn [] (+ unit unit))").is_err(),
+        "unit must not satisfy Want::Num"
+    );
+    assert!(
+        crate::declare("ord_lt_unit", "(fn [] (< unit unit))").is_err(),
+        "unit must not satisfy Want::Ord"
+    );
+    assert!(
+        crate::declare("ord_ge_unit", "(fn [] (>= unit unit))").is_err(),
+        "unit must not satisfy Want::Ord"
+    );
+    assert!(
+        crate::declare("map_key_unit", "(fn [] {unit 1})").is_err(),
+        "unit must not be allowed as a map key"
+    );
+    assert!(
+        crate::declare("set_elem_unit", "(fn [] #{unit})").is_err(),
+        "unit must not be allowed as a set member"
+    );
+    assert_eq!(crate::Value::Unit.key(), None);
+    assert_eq!(crate::Value::Unit.compare(&crate::Value::Unit), None);
+    assert!(crate::BoundaryType::Unit.matches_value(&crate::Value::Unit));
+    assert!(!crate::BoundaryType::Unit.matches_value(&crate::Value::Int(0)));
+}
