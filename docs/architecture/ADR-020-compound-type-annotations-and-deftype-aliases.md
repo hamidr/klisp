@@ -43,17 +43,23 @@ Two ergonomics gaps follow when writing strongly-typed scripts and modules:
    boundary types, `(io T)`, and `(open {:k T})`.**
    - Surface syntax after `^` matches `Signature::Display` 1:1:
      - Scalars: `int`, `float`, `text`, `bool`, `unit`.
-     - Containers: `(option T)`, `(list T)`, `(map K V)` (where `K` resolves to
-       a valid map key type), `(set K)` (valid set key type), `[T1 T2 ...]`
-       (tuples of length >= 2), and `(pipe T)` (under `pipe` feature).
+     - Containers: `(option T)`, `(list T)`, `(map K V)` (where `K` resolves
+       after alias expansion to a boundary key type: `int`, `bool`, or `text`),
+       `(set K)` (same key-type rule), `[T1 T2 ...]` (tuples of length >= 2),
+       and `(pipe T)` (under `pipe` feature).
      - Records: `{:k T ...}` (closed, non-empty, where field values may be any
        compound type annotation) and `(open {:k T ...})` (open, non-empty,
-       unifying with a fresh `RowVar`; permitted in parameter positions
-       including nested containers, rejected in return position per ADR-019).
-     - IO return annotations (under `io` feature): `(io T)` unifies the body's
-       inner type with `T` and enables direct-style `!` / `io/await`, while
-       `(io _)` remains supported for inferred inner types; `(io ...)` remains
-       forbidden in parameter positions and nested inside non-return positions.
+       unifying with a fresh `RowVar`, meaning "at least these fields" so the
+       body may access additional fields; permitted in parameter positions
+       including nested containers, rejected anywhere in return position after
+       alias expansion per ADR-019).
+     - IO return annotations (under `io` feature): replace `Hint::Io` with
+       `Hint::Io(Option<Box<Hint>>)` (updating `src/typer.rs` and
+       `src/signature.rs` from `== Some(Hint::Io)` to `matches!(...,
+       Some(Hint::Io(_)))`). `(io T)` unifies the body's inner type with `T`
+       and enables direct-style `!` / `io/await`, while `(io _)` remains
+       supported for inferred inner types; `(io ...)` remains forbidden in
+       parameter positions and nested inside containers or records.
      - Named types: any `deftype` (or future `defenum`) name in scope, usable
        both at top level (`^User`) and nested inside any compound annotation
        (`^(io (option User))`, `^(list SignupEvent)`).
@@ -61,15 +67,21 @@ Two ergonomics gaps follow when writing strongly-typed scripts and modules:
 2. **Add top-level structural type aliases via `(deftype Name TypeExpr)`.**
    - `deftype` is a top-level module form alongside `def`, `defsyntax`, and
      `include` (`src/module.rs`, `src/lower.rs`), shareable across modules via
-     `include`.
+     `include`, and is also accepted in `include`d files under `--features
+     include` without `modules` (`parse_declaration_with_includes`) so
+     single-function `declare_with` scripts can import shared type libraries.
    - Monomorphic and non-recursive in v1: cyclic aliases, duplicate type names,
      and names shadowing builtin type constructors (`int`, `float`, `text`,
      `bool`, `unit`, `option`, `list`, `map`, `set`, `io`, `pipe`, `open`, `_`)
      are compile-time `Diagnostic` errors.
-   - Aliases are purely compile-time structural expansions: a `User` alias
-     expands to its underlying `Type`, remains compatible with row-polymorphic
-     open-record functions and host `Value::Record`s, and requires zero VM,
-     bytecode, `Value`, `BoundaryType`, or artifact/journal codec changes.
+   - Aliases are purely compile-time structural expansions resolved during
+     lowering before `Lambda` validation: a `User` alias expands to its
+     underlying `Type`, remains compatible with row-polymorphic open-record
+     functions and host `Value::Record`s, and requires zero VM, bytecode,
+     `Value`, `BoundaryType`, or artifact/journal codec changes. A `deftype`
+     may alias a top-level `(io T)` or `(io _)` (valid only when used as a
+     top-level return annotation; still rejected in parameter or nested
+     container positions after expansion).
 
 ### Rejected alternatives
 
@@ -93,6 +105,13 @@ Two ergonomics gaps follow when writing strongly-typed scripts and modules:
 - **Allow local `deftype` inside single-expression `declare_with`:** requires
   changing `declare_with` from a single `(fn ...)` expression to multi-form
   input; modules and `include` already own multi-form declarations.
+- **Disallow `(io ...)` as a top-level `deftype` RHS:** prevents naming
+  recurring effect return types (such as `(deftype TriggerResult (io unit))`);
+  post-expansion validation already keeps `(io ...)` out of parameters and
+  nested containers.
+- **Gate `deftype` behind `modules` only:** prevents single-function
+  `declare_with` hosts using `--features include` from sharing type libraries
+  via `(include "types.klisp")`.
 
 ## Consequences
 
