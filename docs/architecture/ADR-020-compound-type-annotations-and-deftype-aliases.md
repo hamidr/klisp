@@ -1,7 +1,7 @@
 ---
 id: ADR-020
 title: Compound type annotations and structural deftype aliases
-status: accepted
+status: implementing
 date: 2026-12-03
 status_date: 2026-12-03
 summary: Add full compound ^ type annotations (including io, open records) and top-level structural deftype aliases
@@ -141,3 +141,11 @@ Two ergonomics gaps follow when writing strongly-typed scripts and modules:
 - **Documentation:** `cargo test --doc --all-features` and
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with
   updated `docs/guide/` and `README.md` documentation.
+
+## Tasks
+
+- [ ] T1 Extend `Hint` across `src/ast.rs`, `src/lower.rs`, `src/typer.rs`, and `src/signature.rs` for full compound `^` type annotations (`(option T)`, `(list T)`, `(map K V)`, `(set K)`, `[T1 T2 ...]`, `(pipe T)`, `{:k T ...}` with compound field types, `(open {:k T ...})` in param position only, and `Hint::Io(Option<Box<Hint>>)` for `(io T)` / `(io _)` in return position only) with unit tests
+- [ ] T2 Add top-level structural `(deftype Name TypeExpr)` aliases across `src/module.rs` and `src/lower.rs` (module forms, `include` sharing with `modules` and under `--features include` without `modules` via `parse_declaration_with_includes`, compile-time expansion before `Lambda` validation including top-level `(io T)` / `(io _)` aliases, post-expansion map/set key and return-position `(open ...)` checks, and cycle/duplicate/unknown/builtin-shadowing `Diagnostic` errors) with unit and integration tests (after: T1)
+- [ ] T3 Update user-facing documentation (`docs/guide/`, `README.md`, rustdoc/doc-tests) for compound `^` type annotations, `^(io T)`, `^(open {:k T})`, and `(deftype Name TypeExpr)` (after: T2)
+- [ ] G1 `cargo test --all-features` passes verifying compound annotations (`^(io unit)`, `^(io text)`, `^(io _)`, `^(option T)`, `^(list T)`, `^(map K V)`, `^(set K)`, `^[T1 T2]`, `^(pipe T)`, `^{:k (list T)}`, `^(open {:k T})`), `(deftype ...)` in modules and `include` (with and without `modules`), and all compile-time `Diagnostic` rejections (after: T2)
+- [ ] G2 `cargo test --doc --all-features` and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with updated documentation (after: T3)
