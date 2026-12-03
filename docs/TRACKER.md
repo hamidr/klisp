@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 002
 
-**Next ADR number:** 020
+**Next ADR number:** 022
 
 ## PRDs
 
@@ -37,3 +37,5 @@ document, then regenerate.
 | [ADR-017](architecture/ADR-017-core-partial-application.md) | Core partial application via compile-time closure desugaring | implemented | 8/8 | ADR-002, ADR-006, ADR-008, ADR-015 | Add Clojure-style partial with deferred arity inference and compile-time desugaring to Callable::Closure |  |
 | [ADR-018](architecture/ADR-018-structural-typed-records-with-row-polymorphism.md) | Structural typed records with row polymorphism | implemented | 10/10 | ADR-002, ADR-006, ADR-007, ADR-008, ADR-009, ADR-015, ADR-016 | Add row-polymorphic structural records {:k v}, :k accessors, {:keys [...]} destructuring, and CommandType::Record |  |
 | [ADR-019](architecture/ADR-019-open-record-signatures-any-record-commands-and-unit.md) | Open-record boundary signatures, open-record host commands, and unit type | implemented | 7/7 | ADR-001, ADR-006, ADR-008, ADR-018 | Add BoundaryType::OpenRecord, CommandType::OpenRecord (with any_record()), and unit across Type, Value, and BoundaryType |  |
+| [ADR-020](architecture/ADR-020-compound-type-annotations-and-deftype-aliases.md) | Compound type annotations and structural deftype aliases | proposed | -- | ADR-001, ADR-003, ADR-007, ADR-008, ADR-009, ADR-018, ADR-019 | Add full compound ^ type annotations (including io, open records) and top-level structural deftype aliases |  |
+| [ADR-021](architecture/ADR-021-nominal-defenum-tagged-unions-and-host-boundary.md) | Nominal defenum tagged unions with exhaustive match and host boundary | proposed | -- | ADR-003, ADR-006, ADR-018, ADR-019, ADR-020 | Add nominal defenum tagged unions (Enum/Variant), exhaustive match, Value::Variant, BoundaryType::Enum, and codecs |  |
