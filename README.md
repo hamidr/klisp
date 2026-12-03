@@ -4,44 +4,27 @@
 [![docs.rs](https://docs.rs/klisp/badge.svg)](https://docs.rs/klisp)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-An embeddable, statically typed, pure Clojure-flavored Lisp for Rust hosts.
+**A statically typed, sandboxed, Clojure-flavored Lisp you embed in Rust.**
 
-Embed user-supplied rules, expressions, plugins, and durable workflows in Rust
-without giving up static safety, determinism, or resource control.
+Let users write rules, expressions, plugins, and durable workflows, and run them
+inside your Rust program with type checking, deterministic execution, and hard
+resource limits.
 
-## Why klisp
+## Highlights
 
-- **Static types without ceremony.** Hindley-Milner type inference checks
-  scripts at compile time and reports exact typed signatures (including
-  row-polymorphic open-record parameters, nominal tagged unions, and
-  first-class `unit`) to your Rust host, with optional compound `^` type
-  annotations (`^(option T)`, `^(list T)`, `^(open {:k T})`, `^(io T)`),
-  top-level `(deftype Name T)` structural aliases, and `(defdata Name
-  Variant...)` nominal tagged unions / newtypes with `Enum/Variant`
-  constructors and type-directed exhaustive `match`.
-- **Pure and sandboxed by default.** No ambient IO, no mutable state, and no
-  runaway execution. Every call runs on a stack bytecode VM under explicit
-  fuel, depth, and memory budgets.
-- **Resumable, host-controlled IO.** With the `io` feature, scripts stay pure
-  and return inert `(io T)` values (including fire-and-forget `(io unit)`)
-  using direct-style `!` / `io/await` or combinators. Your host registers
-  typed commands (including open-record parameters via `CommandType::OpenRecord`
-  / `CommandType::any_record()` and nominal enums via `CommandType::enum_type`),
-  batches independent effects, and persists `Journal` and `IoCache` snapshots
-  to resume across restarts.
-- **Compile once, ship as text.** Compiled functions serialize to inspectable
-  plain-text bytecode artifacts (`to_artifact_text` / `from_artifact_text`),
-  with parser helpers (`scan_balanced_form`, `inspect_form`, offset-framed
-  diagnostics) for embedding inside larger host grammars.
-- **Pay only for what you use.** Zero feature flags compile a single pure
-  function. Opt into `io`, lazy stream blueprints (`pipe`), hygienic pattern
-  macros (`macros`), multi-function `modules`, and `include` / `fs-loader` as
-  needed.
+- **Type-checked before it runs.** Hindley-Milner inference hands your host an
+  exact signature such as `(int) -> text`. Annotations, records, and tagged
+  unions with exhaustive `match` are there when you want them.
+- **Sandboxed by default.** No ambient IO, no mutation. Every call runs on a
+  bytecode VM under fuel, depth, and memory budgets.
+- **Resumable IO, owned by the host.** Scripts return inert `(io T)` values;
+  your host runs the typed commands, batches them, and journals results so a
+  workflow can resume after a restart.
+- **Compile once, ship as text.** Compiled functions round-trip through a
+  plain-text bytecode artifact.
+- **Pay for what you use.** The default build is just the pure core.
 
-## Quick example
-
-Compile a function from source, inspect its inferred signature, run it under a
-budget, and round-trip it as a serialized artifact:
+## Example
 
 ```rust
 use klisp::{declare, CompiledFn, Limits, Value, DEFAULT_FUEL};
@@ -65,43 +48,36 @@ let restored = CompiledFn::from_artifact_text(&artifact).expect("valid artifact"
 assert_eq!(restored.signature(), tier.signature());
 ```
 
-## Getting started
-
-Add `klisp` to `Cargo.toml` (zero features enabled by default):
+## Install
 
 ```toml
 [dependencies]
 klisp = "0.7"
 ```
 
-Enable optional features as needed:
+| Feature     | Adds                                             |
+| ----------- | ------------------------------------------------ |
+| `io`        | `(io T)` effects, host commands, journal, cache  |
+| `pipe`      | lazy stream blueprints (implies `io`)            |
+| `macros`    | hygienic pattern macros                          |
+| `modules`   | multi-function modules                           |
+| `include`   | `include` of other sources                       |
+| `fs-loader` | root-confined file loading (implies `include`)   |
 
-```toml
-[dependencies]
-klisp = { version = "0.7", features = ["io", "pipe", "macros", "modules", "fs-loader"] }
-```
-
-Try it interactively from a clone of the repo (inside `nix develop` for the
-pinned toolchain):
+Try it from a clone (use `nix develop` for the pinned toolchain):
 
 ```bash
 cargo run --example repl --features io,macros,modules,fs-loader
 cargo run --example host_app --all-features
-cargo test --all-features
 ```
 
-## Documentation
+## Docs
 
-- [`docs/guide/`](docs/guide/index.md): user guide covering the language,
-  records and collections, host-controlled IO, lazy pipes, macros, modules, and
-  the Rust embedding API.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): developer guide to module
-  layout, compilation pipeline, VM execution, and invariants.
-- [`docs/CONTRIBUTING.md`](docs/CONTRIBUTING.md): development setup, testing,
-  and contribution guidelines.
-- [`docs/TRACKER.md`](docs/TRACKER.md): active PRDs and ADRs.
+- [User guide](docs/guide/index.md): language, IO, pipes, macros, modules, Rust API
+- [Architecture](docs/ARCHITECTURE.md): pipeline, VM, invariants
+- [Contributing](docs/CONTRIBUTING.md): setup and tests
 
 ## License
 
-Licensed under the MIT License (see `LICENSE`). Contains code derived from
-BLisp 0.4.7 (see `LICENSE-BLISP` and `NOTICE`).
+MIT (see `LICENSE`). Contains code derived from BLisp 0.4.7 (see
+`LICENSE-BLISP` and `NOTICE`).
