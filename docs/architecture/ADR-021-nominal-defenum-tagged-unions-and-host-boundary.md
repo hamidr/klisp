@@ -1,16 +1,16 @@
 ---
 id: ADR-021
-title: Nominal defenum tagged unions with exhaustive match and host boundary
+title: Nominal defdata tagged unions with exhaustive match and host boundary
 status: proposed
 date: 2026-12-03
 status_date: 2026-12-03
-summary: Add nominal defenum tagged unions (Enum/Variant), exhaustive match, Value::Variant, BoundaryType::Enum, and codecs
+summary: Add nominal defdata tagged unions (Enum/Variant), exhaustive match, Value::Variant, BoundaryType::Enum, and codecs
 depends_on: [ADR-003, ADR-006, ADR-018, ADR-019, ADR-020]
 supersedes: []
 superseded_by: []
 ---
 
-# ADR-021: Nominal `defenum` tagged unions with exhaustive `match` and host boundary
+# ADR-021: Nominal `defdata` tagged unions with exhaustive `match` and host boundary
 
 ## Context
 
@@ -29,19 +29,27 @@ Rust host boundaries:
 
 ## Decision
 
-1. **Add top-level `(defenum Name Variant...)` declarations.**
-   - `defenum` is a top-level module form alongside `def`, `defsyntax`,
+1. **Add top-level `(defdata Name Variant...)` declarations.**
+   - `defdata` is a top-level module form alongside `def`, `defsyntax`,
      `deftype`, and `include` (`src/module.rs`, `src/lower.rs`), shareable
-     across modules via `include`.
+     across modules via `include`, and is also accepted in `include`d files
+     under `--features include` without `modules`
+     (`parse_declaration_with_includes`, matching ADR-020's `deftype` rule) so
+     single-function `declare_with` scripts can import shared ADT libraries.
    - Monomorphic and non-recursive in v1: duplicate enum names, duplicate
      variant tags within an enum, names shadowing builtin types or `deftype`
-     aliases, empty variant lists, and cyclic enum definitions are compile-time
-     `Diagnostic` errors.
+     aliases, empty variant lists, and cyclic definitions (including mutual
+     cycles between `deftype` and `defdata`, resolved in one unified
+     cycle-checked pass in `src/lower.rs`) are compile-time `Diagnostic`
+     errors.
    - Each variant carries **zero or one payload** (using ADR-020's compound
-     type annotation grammar):
+     type annotation grammar, forbidding `(io ...)`, `(open ...)`, and
+     `(pipe ...)` directly or through a `deftype` alias so open records, IO
+     handles, and pipes cannot be smuggled into enum values, return positions,
+     or journals):
      - Unit variant: `Pending`
      - Payload variant: `(Signup {:email text})` or `(Err text)`
-     - A single-variant `defenum` (for example `(defenum UserId (UserId int))`)
+     - A single-variant `defdata` (for example `(defdata UserId (UserId int))`)
        serves as a nominal newtype distinct from `int` and other wrappers.
 2. **Namespaced `Enum/Variant` constructors and `match` patterns.**
    - Constructors and patterns use the enum name as a namespace:
@@ -59,32 +67,49 @@ Rust host boundaries:
    - Payload constructors are first-class functions `(PayloadType) -> Enum`
      (usable in `map`, `partial`, etc.); unit variants are values of type
      `Enum`.
-3. **Nominal typing, exhaustive `match`, and equality rules.**
+3. **Nominal typing, exhaustive `match`, macro hygiene, and equality rules.**
    - Add `Type::Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>)` (nominal by
-     enum name; two distinct `defenum` declarations never unify even if their
+     enum name; two distinct `defdata` declarations never unify even if their
      variants have identical shapes).
-   - `match` on a `Type::Enum` verifies **exhaustiveness** (every variant
-     covered or a wildcard `_` / binding arm present) and rejects duplicate or
-     unreachable variant arms and wrong-enum patterns at compile time.
+   - `match` on a `Type::Enum` uses type-directed exhaustiveness checking
+     (`exhaustive` in `src/typer.rs` takes the resolved scrutinee `Type`),
+     verifying every variant is covered (and recursively checking each
+     variant's payload sub-patterns) unless a wildcard `_` / binding arm is
+     present, and rejecting duplicate or unreachable variant arms and
+     wrong-enum patterns at compile time.
+   - `src/macros.rs` treats qualified `Enum/Variant` symbols (containing `/`)
+     in pattern positions as constructor/tag heads rather than alpha-renamed
+     pattern variables.
    - `=` / `!=` (`Want::Eq`) is permitted on a `Type::Enum` iff every variant's
      payload type is equatable (matching closed `Type::Record`). `Type::Enum`
      is disallowed for `Want::Num`, `Want::Ord`, and `KeyType` (map/set keys).
 4. **Full host boundary, VM, and codec support.**
-   - Add `Value::Variant { enum_name: Arc<str>, tag: Arc<str>, payload: Option<Box<Value>> }`
-     with `Budget` heap accounting and structural equality (comparing
-     `enum_name`, `tag`, and `payload`).
+   - Add `Value::Variant { enum_name: Arc<str>, tag: Arc<str>, payload: Option<Arc<Value>> }`
+     (matching `Value::Option`'s `Arc<Value>` for O(1) cloning), handled in
+     `Value`'s iterative `Drop` worklist (`src/value.rs`), `Budget` heap
+     accounting, and structural equality (comparing `enum_name`, `tag`, and
+     `payload`).
    - Add `BoundaryType::Enum { name: String, variants: BTreeMap<String, Option<BoundaryType>> }`
-     and `CommandType::Enum { name: String, variants: BTreeMap<String, Option<CommandType>> }`
-     (non-recursive finite trees), with `matches_value` checking enum name,
-     variant tag, and payload presence/type, plus `is_boundary_value` support so
-     variants can also appear inside `BoundaryType::OpenRecord` /
+     (non-recursive finite tree) with `matches_value` checking enum name,
+     variant tag, and payload presence/type, plus `is_boundary_value` support
+     so variants can also appear inside `BoundaryType::OpenRecord` /
      `CommandType::OpenRecord` extra fields.
+   - Do not add a separate `CommandType::Enum` enum variant:
+     `CommandType::Scalar` and `CommandType::Option` already wrap
+     `BoundaryType`, so expose `CommandType::enum_type(name, variants)`
+     returning `CommandType::Scalar(BoundaryType::Enum { .. })` (matching
+     `CommandType::unit()` from ADR-019, avoiding duplicate representations and
+     an extra artifact codec tag).
    - Add additive VM opcodes (`Op::MakeVariant`) and `PatRule::Variant` with
      `verify_chunk_stack` validation, plus backward-compatible artifact,
      `IoCache`, and journal EDN codecs (preserving all existing tags).
 
 ### Rejected alternatives
 
+- **Use `defenum` instead of `defdata`:** familiar to Rust hosts, but
+  connotes bare tag-only enums to C/Java/TS readers and reads awkwardly for
+  single-variant nominal newtypes (`(defdata UserId (UserId int))`); `defdata`
+  pairs cleanly with `deftype` (structural alias vs nominal ADT).
 - **Bare `Variant` constructor names instead of `Enum/Variant`:** shorter at
   call sites, but collides whenever two enums in a module or `include` share
   common tag names like `Pending` or `Active`.
@@ -94,13 +119,17 @@ Rust host boundaries:
 - **Script-internal enums only (no host boundary):** prevents hosts from
   passing typed event enums or receiving `Result`-like enum outcomes across
   `Signature` and `CommandSig`.
-- **Recursive `defenum` or parameterized `(defenum Result [t e] ...)` in v1:**
+- **Recursive `defdata` or parameterized `(defdata Result [t e] ...)` in v1:**
   recursive enums require a type-table indirection in `Signature` and artifact
   codecs, and generics add monomorphized boundary export; keeping v1
   monomorphic and non-recursive keeps `BoundaryType::Enum` a finite tree and
   leaves syntax open for a later extension.
 - **Disallow `=` / `!=` on enums:** forces boilerplate `match` expressions in
   tests and scripts even for pure data enums.
+- **Gate `defdata` behind `modules` only:** prevents single-function
+  `declare_with` hosts using `--features include` from sharing `defdata`
+  libraries via `(include "types.klisp")` (inconsistent with ADR-020's
+  `deftype`).
 
 ## Consequences
 
@@ -109,27 +138,30 @@ Rust host boundaries:
   newtypes like `UserId`) with compile-time exhaustiveness and pre-run host
   boundary validation.
 - **Additive VM and codec surface:** introduces `Value::Variant`,
-  `BoundaryType::Enum`, `CommandType::Enum`, `Op::MakeVariant`,
-  `PatRule::Variant`, and new artifact/journal tags while keeping existing
-  v1 artifacts and journals backward-compatible.
+  `BoundaryType::Enum` (with `CommandType::enum_type(...)` reusing
+  `CommandType::Scalar`), `Op::MakeVariant`, `PatRule::Variant`, and new
+  artifact/journal tags while keeping existing v1 artifacts and journals
+  backward-compatible.
 - **Finite enum trees in v1:** recursive ADTs (such as JSON or AST trees) are
   deferred until a future ADR adds a type-environment table to `Signature` and
   artifacts.
 
 ## Measurement plan
 
-- **Core `defenum`, `match`, and equality:** `cargo test` verifies unit and
+- **Core `defdata`, `match`, and equality:** `cargo test` verifies unit and
   payload variants, single-variant nominal newtypes (`UserId` vs `OrderId`
-  rejection), `Enum/Variant` constructors as first-class values, exhaustive
-  `match` (missing variant, duplicate arm, wrong-enum pattern diagnostics),
-  `=`/`!=` on equatable enums and rejection on non-equatable payloads / `Num` /
-  `Ord` / `KeyType`, cycle/duplicate/builtin-shadowing diagnostics,
-  `BudgetExceeded` accounting, and artifact round-trips.
+  rejection), `Enum/Variant` constructors as first-class values, type-directed
+  exhaustive `match` (missing variant, non-exhaustive payload sub-patterns,
+  duplicate arm, wrong-enum pattern diagnostics), `=`/`!=` on equatable enums
+  and rejection on non-equatable payloads / `Num` / `Ord` / `KeyType`, mutual
+  `deftype`/`defdata` cycle, duplicate, builtin-shadowing, and forbidden
+  `(io ...)`/`(open ...)`/`(pipe ...)` payload diagnostics, `BudgetExceeded`
+  and iterative `Drop` stack safety, and artifact round-trips.
 - **Host boundary, IO, modules, and codecs:** `cargo test --all-features`
-  verifies `defenum` shared across `include`, `BoundaryType::Enum` and
-  `CommandType::Enum` in IO `commands` and `pipe_sources`, `Value::Variant`
-  inside `OpenRecord` extra fields, `Journal` and `IoCache` round-trips, and
-  `defsyntax` macro hygiene for `Enum/Variant` patterns.
+  verifies `defdata` shared across `include`, `BoundaryType::Enum` and
+  `CommandType::enum_type(...)` in IO `commands` and `pipe_sources`,
+  `Value::Variant` inside `OpenRecord` extra fields, `Journal` and `IoCache`
+  round-trips, and `defsyntax` macro hygiene for `Enum/Variant` patterns.
 - **Documentation:** `cargo test --doc --all-features` and
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` pass with
   updated `docs/guide/`, `README.md`, and rustdoc.
