@@ -461,6 +461,19 @@ fn write_op(out: &mut String, op: &Op) {
             }
             out.push_str("]]");
         }
+        Op::MakeVariant {
+            enum_name,
+            tag,
+            has_payload,
+        } => {
+            out.push_str("[\"variant\" ");
+            write_str(out, enum_name);
+            out.push(' ');
+            write_str(out, tag);
+            out.push(' ');
+            out.push_str(if *has_payload { "true" } else { "false" });
+            out.push(']');
+        }
         Op::GetField(field) => {
             out.push_str("[\"get_field\" ");
             write_str(out, field);
@@ -595,6 +608,21 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
                 out.push(']');
             }
             out.push_str("]]");
+        }
+        PatRule::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => {
+            out.push_str("[\"variant\" ");
+            write_str(out, enum_name);
+            out.push(' ');
+            write_str(out, tag);
+            if let Some(inner) = payload {
+                out.push(' ');
+                write_pat_rule(out, inner);
+            }
+            out.push(']');
         }
     }
 }
@@ -2355,6 +2383,32 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             Ok(Op::MakeRecord(keys))
         }
         (
+            "variant",
+            [_, Node {
+                kind: NodeKind::Str(raw_enum),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_tag),
+                ..
+            }, Node {
+                kind: NodeKind::Bool(has_payload),
+                ..
+            }],
+        ) => {
+            let enum_name = decode_esc(raw_enum)?;
+            let tag = decode_esc(raw_tag)?;
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "variant op requires non-empty enum name and tag".to_string(),
+                ));
+            }
+            Ok(Op::MakeVariant {
+                enum_name: Arc::from(enum_name),
+                tag: Arc::from(tag),
+                has_payload: *has_payload,
+            })
+        }
+        (
             "get_field",
             [_, Node {
                 kind: NodeKind::Str(s),
@@ -2531,6 +2585,52 @@ fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
             }
             Ok(PatRule::Record(fields))
         }
+        (
+            "variant",
+            [_, Node {
+                kind: NodeKind::Str(raw_enum),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_tag),
+                ..
+            }],
+        ) => {
+            let enum_name = decode_esc(raw_enum)?;
+            let tag = decode_esc(raw_tag)?;
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "variant pat rule requires non-empty enum name and tag".to_string(),
+                ));
+            }
+            Ok(PatRule::Variant {
+                enum_name: Arc::from(enum_name),
+                tag: Arc::from(tag),
+                payload: None,
+            })
+        }
+        (
+            "variant",
+            [_, Node {
+                kind: NodeKind::Str(raw_enum),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_tag),
+                ..
+            }, payload_node],
+        ) => {
+            let enum_name = decode_esc(raw_enum)?;
+            let tag = decode_esc(raw_tag)?;
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "variant pat rule requires non-empty enum name and tag".to_string(),
+                ));
+            }
+            Ok(PatRule::Variant {
+                enum_name: Arc::from(enum_name),
+                tag: Arc::from(tag),
+                payload: Some(Box::new(decode_pat_rule(payload_node)?)),
+            })
+        }
         _ => Err(ArtifactError::InvalidFormat(format!(
             "invalid pat rule `{tag}`"
         ))),
@@ -2602,6 +2702,13 @@ fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError
                 Op::MakeRecord(keys) if keys.is_empty() => {
                     return Err(ArtifactError::InvalidFormat(
                         "record op requires at least one key".to_string(),
+                    ));
+                }
+                Op::MakeVariant { enum_name, tag, .. }
+                    if enum_name.is_empty() || tag.is_empty() =>
+                {
+                    return Err(ArtifactError::InvalidFormat(
+                        "variant op requires non-empty enum name and tag".to_string(),
                     ));
                 }
                 Op::SetFields(keys) if keys.is_empty() => {
@@ -2683,6 +2790,17 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                 }
                 height = height - count + 1;
             }
+            Op::MakeVariant { has_payload, .. } => {
+                if *has_payload {
+                    if height < 1 {
+                        return Err(ArtifactError::InvalidFormat(
+                            "bytecode stack underflow".to_string(),
+                        ));
+                    }
+                } else {
+                    height += 1;
+                }
+            }
             Op::GetField(_) => {
                 if height < 1 {
                     return Err(ArtifactError::InvalidFormat(
@@ -2756,6 +2874,21 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
         PatRule::Record(fields) => {
             for (_, r) in fields {
                 verify_pat_rule(r, locals_count)?;
+            }
+            Ok(())
+        }
+        PatRule::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => {
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "variant pat rule requires non-empty enum name and tag".to_string(),
+                ));
+            }
+            if let Some(inner) = payload {
+                verify_pat_rule(inner, locals_count)?;
             }
             Ok(())
         }
@@ -3960,6 +4093,165 @@ mod record_artifact_tests {
             ],
         );
         assert!(verify_chunks(&[bad_pat], 0).is_err());
+    }
+
+    #[test]
+    fn given_chunk_with_variant_ops_and_pat_rules_when_round_tripped_through_artifact_text_then_chunks_match(
+    ) {
+        let chunk = chunk_with(
+            0,
+            2,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Pending"),
+                    has_payload: false,
+                },
+                Op::TryMatch {
+                    rule: PatRule::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from("Pending"),
+                        payload: None,
+                    },
+                    fail_target: 8,
+                },
+                Op::LoadText(Arc::from("ada@example.test")),
+                Op::MakeRecord(vec![Arc::from("email")]),
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Signup"),
+                    has_payload: true,
+                },
+                Op::TryMatch {
+                    rule: PatRule::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from("Signup"),
+                        payload: Some(Box::new(PatRule::Record(vec![(
+                            Arc::from("email"),
+                            PatRule::Var(1),
+                        )]))),
+                    },
+                    fail_target: 8,
+                },
+                Op::LoadLocal(1),
+                Op::Return,
+                Op::NoMatch,
+            ],
+        );
+        let program = Program::from_bytecode(
+            Arc::from("variant_test"),
+            Arc::new(vec![chunk.clone()]),
+            0,
+            #[cfg(feature = "io")]
+            Vec::new(),
+            #[cfg(feature = "pipe")]
+            Vec::new(),
+        );
+        let compiled = CompiledFn {
+            program,
+            signature: Signature {
+                params: vec![],
+                ret: BoundaryType::Text,
+                ret_optional: false,
+                #[cfg(feature = "io")]
+                ret_io: false,
+            },
+            expanded: "(fn [] \"ok\")".to_string(),
+        };
+
+        let text = fn_to_text(&compiled);
+        let decoded = fn_from_text(&text, SourceLimits::default()).expect("decode artifact");
+        assert_eq!(decoded.program.chunks.as_ref(), &[chunk]);
+    }
+
+    #[test]
+    fn given_chunk_with_variant_stack_and_slot_errors_when_verified_then_rejected() {
+        let valid_unit = chunk_with(
+            0,
+            0,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Pending"),
+                    has_payload: false,
+                },
+                Op::Return,
+            ],
+        );
+        assert!(verify_chunk_stack(&valid_unit).is_ok());
+
+        let underflow_payload = chunk_with(
+            0,
+            0,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Signup"),
+                    has_payload: true,
+                },
+                Op::Return,
+            ],
+        );
+        assert!(verify_chunk_stack(&underflow_payload).is_err());
+
+        let empty_names_op = chunk_with(
+            0,
+            0,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from(""),
+                    tag: Arc::from("Pending"),
+                    has_payload: false,
+                },
+                Op::Return,
+            ],
+        );
+        assert!(verify_chunks(&[empty_names_op], 0).is_err());
+
+        let bad_pat_slot = chunk_with(
+            0,
+            1,
+            vec![
+                Op::LoadInt(1),
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Id"),
+                    has_payload: true,
+                },
+                Op::TryMatch {
+                    rule: PatRule::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from("Id"),
+                        payload: Some(Box::new(PatRule::Var(1))),
+                    },
+                    fail_target: 3,
+                },
+                Op::NoMatch,
+            ],
+        );
+        assert!(verify_chunks(&[bad_pat_slot], 0).is_err());
+
+        let empty_names_pat = chunk_with(
+            0,
+            1,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Pending"),
+                    has_payload: false,
+                },
+                Op::TryMatch {
+                    rule: PatRule::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from(""),
+                        payload: None,
+                    },
+                    fail_target: 2,
+                },
+                Op::NoMatch,
+            ],
+        );
+        assert!(verify_chunks(&[empty_names_pat], 0).is_err());
     }
 
     #[cfg(feature = "io")]

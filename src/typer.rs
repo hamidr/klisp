@@ -541,6 +541,12 @@ fn collect_free_refs(
             collect_free_refs(rec, bound, targets, out);
             collect_free_refs(func, bound, targets, out);
         }
+        Kind::Variant {
+            payload: Some(inner),
+            ..
+        } => {
+            collect_free_refs(inner, bound, targets, out);
+        }
         Kind::Lambda(def) => {
             let mut added = Vec::new();
             for p in &def.params {
@@ -576,6 +582,10 @@ fn collect_pat_bound(pat: &Pat, out: &mut Vec<Arc<str>>) {
                 collect_pat_bound(p, out);
             }
         }
+        PatKind::Variant {
+            payload: Some(inner),
+            ..
+        } => collect_pat_bound(inner, out),
         _ => {}
     }
 }
@@ -663,6 +673,14 @@ fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
             let (map, body) = hint_record_fields(infer, fields);
             let row = infer.fresh_var();
             (Type::Record(map, Some(row)), format!("(open {body})"))
+        }
+        Hint::Enum(name, variants) => {
+            let mut map = BTreeMap::new();
+            for (tag, payload) in variants.iter() {
+                let ty = payload.as_ref().map(|h| hint_type(infer, h).0);
+                map.insert(Arc::clone(tag), ty);
+            }
+            (Type::Enum(Arc::clone(name), map), name.to_string())
         }
         #[cfg(feature = "pipe")]
         Hint::Pipe(inner) => {
@@ -1240,6 +1258,44 @@ impl Checker<'_> {
                     tys.push(self.expr(item)?);
                 }
                 Ok((Type::Tuple(tys), true))
+            }
+            Kind::Variant {
+                enum_name,
+                tag,
+                variants,
+                payload,
+            } => {
+                let mut variant_types = BTreeMap::new();
+                for (vtag, vhint) in variants.iter() {
+                    let ty = vhint.as_ref().map(|h| hint_type(&mut self.infer, h).0);
+                    variant_types.insert(Arc::clone(vtag), ty);
+                }
+                match (variant_types.get(tag), payload) {
+                    (Some(Some(expected)), Some(expr)) => {
+                        let actual = self.expr(expr)?;
+                        self.expect(expected, &actual, expr.pos)?;
+                    }
+                    (Some(None), None) => {}
+                    (Some(Some(_)), None) => {
+                        return Err(TypeError {
+                            msg: format!("variant `{enum_name}/{tag}` requires a payload"),
+                            pos: e.pos,
+                        });
+                    }
+                    (Some(None), Some(expr)) => {
+                        return Err(TypeError {
+                            msg: format!("variant `{enum_name}/{tag}` takes no payload"),
+                            pos: expr.pos,
+                        });
+                    }
+                    (None, _) => {
+                        return Err(TypeError {
+                            msg: format!("unknown variant `{enum_name}/{tag}`"),
+                            pos: e.pos,
+                        });
+                    }
+                }
+                Ok((Type::Enum(Arc::clone(enum_name), variant_types), true))
             }
             Kind::Lambda(def) => Ok((self.lambda(def)?, true)),
         }
@@ -1986,6 +2042,46 @@ impl Checker<'_> {
                     map.insert(Arc::clone(name), ty);
                 }
                 Ok(Type::Record(map, Some(self.infer.fresh_var())))
+            }
+            PatKind::Variant {
+                enum_name,
+                tag,
+                variants,
+                payload,
+            } => {
+                let mut variant_types = BTreeMap::new();
+                for (vtag, vhint) in variants.iter() {
+                    let ty = vhint.as_ref().map(|h| hint_type(&mut self.infer, h).0);
+                    variant_types.insert(Arc::clone(vtag), ty);
+                }
+                match (variant_types.get(tag), payload) {
+                    (Some(Some(expected)), Some(sub)) => {
+                        let actual = self.pat(sub)?;
+                        self.expect(expected, &actual, sub.pos)?;
+                    }
+                    (Some(None), None) => {}
+                    (Some(Some(_)), None) => {
+                        return Err(TypeError {
+                            msg: format!(
+                                "variant pattern `{enum_name}/{tag}` requires a payload pattern"
+                            ),
+                            pos: p.pos,
+                        });
+                    }
+                    (Some(None), Some(sub)) => {
+                        return Err(TypeError {
+                            msg: format!("variant pattern `{enum_name}/{tag}` takes no payload"),
+                            pos: sub.pos,
+                        });
+                    }
+                    (None, _) => {
+                        return Err(TypeError {
+                            msg: format!("unknown variant `{enum_name}/{tag}`"),
+                            pos: p.pos,
+                        });
+                    }
+                }
+                Ok(Type::Enum(Arc::clone(enum_name), variant_types))
             }
         }
     }

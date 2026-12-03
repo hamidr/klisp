@@ -21,6 +21,11 @@ pub(crate) enum PatRule {
     Some(Box<PatRule>),
     Tuple(Vec<PatRule>),
     Record(Vec<(Arc<str>, PatRule)>),
+    Variant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        payload: Option<Box<PatRule>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -52,6 +57,11 @@ pub(crate) enum Op {
     MakeSet(u16),
     MakeMap(u16),
     MakeRecord(Vec<Arc<str>>),
+    MakeVariant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        has_payload: bool,
+    },
     GetField(Arc<str>),
     SetFields(Vec<Arc<str>>),
     UpdateField(Arc<str>),
@@ -189,6 +199,11 @@ fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
         PatRule::Record(fields) => {
             for (_, sub) in fields {
                 pat_rule_slots(sub, out);
+            }
+        }
+        PatRule::Variant { payload, .. } => {
+            if let Some(inner) = payload {
+                pat_rule_slots(inner, out);
             }
         }
         PatRule::Wild
@@ -495,6 +510,22 @@ impl Compiler<'_> {
                 }
                 Some(Value::Record(Arc::new(out)))
             }
+            Kind::Variant {
+                enum_name,
+                tag,
+                payload,
+                ..
+            } => {
+                let payload_val = match payload {
+                    Some(inner) => Some(self.try_eval_const(inner)?),
+                    None => None,
+                };
+                Some(Value::variant(
+                    Arc::clone(enum_name),
+                    Arc::clone(tag),
+                    payload_val,
+                ))
+            }
             Kind::If(c, t, f) => match self.try_eval_const(c)? {
                 Value::Bool(true) => self.try_eval_const(t),
                 Value::Bool(false) => self.try_eval_const(f),
@@ -684,6 +715,28 @@ impl Compiler<'_> {
                 }
                 let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
                 self.emit(Op::MakeTuple(n), pos);
+            }
+            Kind::Variant {
+                enum_name,
+                tag,
+                payload,
+                ..
+            } => {
+                if let Some(val) = self.try_eval_const(e) {
+                    self.emit(Op::LoadConst(val), pos);
+                    return;
+                }
+                if let Some(inner) = payload {
+                    self.emit_expr(inner, false);
+                }
+                self.emit(
+                    Op::MakeVariant {
+                        enum_name: Arc::clone(enum_name),
+                        tag: Arc::clone(tag),
+                        has_payload: payload.is_some(),
+                    },
+                    pos,
+                );
             }
             Kind::If(c, t, f) => {
                 if let Some(crate::value::Value::Bool(b)) = self.try_eval_const(c) {
@@ -969,6 +1022,18 @@ impl Compiler<'_> {
                 }
                 PatRule::Record(rules)
             }
+            PatKind::Variant {
+                enum_name,
+                tag,
+                payload,
+                ..
+            } => PatRule::Variant {
+                enum_name: Arc::clone(enum_name),
+                tag: Arc::clone(tag),
+                payload: payload
+                    .as_ref()
+                    .map(|inner| Box::new(self.compile_pat_rule(inner))),
+            },
         }
     }
 }
@@ -1066,6 +1131,12 @@ fn collect_lambda_captures(
             collect_lambda_captures(rec, bound, outer_locals, out);
             collect_lambda_captures(func, bound, outer_locals, out);
         }
+        Kind::Variant {
+            payload: Some(inner),
+            ..
+        } => {
+            collect_lambda_captures(inner, bound, outer_locals, out);
+        }
         Kind::Lambda(def) => {
             let mut added = Vec::new();
             for p in &def.params {
@@ -1100,6 +1171,135 @@ fn collect_pat_names(pat: &Pat, out: &mut Vec<Arc<str>>) {
                 collect_pat_names(p, out);
             }
         }
+        PatKind::Variant {
+            payload: Some(inner),
+            ..
+        } => collect_pat_names(inner, out),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod variant_bytecode_tests {
+    use super::*;
+    use crate::ast::{Hint, Param};
+    use crate::eval::{run, Program};
+    use crate::value::Value;
+
+    fn pos() -> Pos {
+        Pos { line: 1, col: 1 }
+    }
+
+    #[test]
+    fn given_ast_with_variant_expr_and_pat_when_compiled_and_run_then_emits_variant_ops_and_matches(
+    ) {
+        let mut variants = BTreeMap::new();
+        variants.insert(Arc::from("Pending"), None);
+        variants.insert(Arc::from("Num"), Some(Hint::Int));
+        let variants = Arc::new(variants);
+
+        let scrut = Arc::new(Expr {
+            kind: Kind::Variant {
+                enum_name: Arc::from("Event"),
+                tag: Arc::from("Num"),
+                variants: Arc::clone(&variants),
+                payload: Some(Arc::new(Expr {
+                    kind: Kind::Var(Arc::from("x")),
+                    pos: pos(),
+                })),
+            },
+            pos: pos(),
+        });
+        let match_expr = Arc::new(Expr {
+            kind: Kind::Match(
+                scrut,
+                vec![
+                    (
+                        Pat {
+                            kind: PatKind::Variant {
+                                enum_name: Arc::from("Event"),
+                                tag: Arc::from("Pending"),
+                                variants: Arc::clone(&variants),
+                                payload: None,
+                            },
+                            pos: pos(),
+                        },
+                        Arc::new(Expr {
+                            kind: Kind::Int(0),
+                            pos: pos(),
+                        }),
+                    ),
+                    (
+                        Pat {
+                            kind: PatKind::Variant {
+                                enum_name: Arc::from("Event"),
+                                tag: Arc::from("Num"),
+                                variants: Arc::clone(&variants),
+                                payload: Some(Box::new(Pat {
+                                    kind: PatKind::Var(Arc::from("n")),
+                                    pos: pos(),
+                                })),
+                            },
+                            pos: pos(),
+                        },
+                        Arc::new(Expr {
+                            kind: Kind::Var(Arc::from("n")),
+                            pos: pos(),
+                        }),
+                    ),
+                ],
+            ),
+            pos: pos(),
+        });
+        let lambda = Arc::new(Lambda {
+            params: vec![Param {
+                name: Arc::from("x"),
+                hint: Some(Hint::Int),
+                pos: pos(),
+            }],
+            body: match_expr,
+            ret_hint: Some(Hint::Int),
+            pos: pos(),
+        });
+        let partial = PartialArities::new();
+        let chunks = compile_functions(
+            &[(Arc::from("f"), lambda)],
+            &partial,
+            #[cfg(feature = "io")]
+            &[],
+            #[cfg(feature = "pipe")]
+            &[],
+        );
+        assert!(chunks[0].code.iter().any(|op| matches!(
+            op,
+            Op::MakeVariant {
+                enum_name,
+                tag,
+                has_payload: true,
+            } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
+        )));
+        assert!(chunks[0].code.iter().any(|op| matches!(
+            op,
+            Op::TryMatch {
+                rule: PatRule::Variant {
+                    enum_name,
+                    tag,
+                    payload: Some(_),
+                },
+                ..
+            } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
+        )));
+
+        let prog = Program::from_bytecode(
+            Arc::from("f"),
+            Arc::new(chunks),
+            0,
+            #[cfg(feature = "io")]
+            Vec::new(),
+            #[cfg(feature = "pipe")]
+            Vec::new(),
+        );
+        let (res, _) = run(&prog, vec![Value::Int(42)], 1000);
+        assert_eq!(res.unwrap(), Value::Int(42));
     }
 }

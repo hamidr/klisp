@@ -646,12 +646,7 @@ fn hygiene_match_pat(
     state: &mut Expander,
 ) -> Syntax {
     match &pat.kind {
-        SyntaxKind::Symbol(name)
-            if !is_pat_var(name)
-                && name.as_ref() != "_"
-                && name.as_ref() != "'"
-                && name.as_ref() != "..." =>
-        {
+        SyntaxKind::Symbol(name) if is_hygiene_binder(name) => {
             let fresh = state.fresh_name(name);
             renames.insert(Arc::clone(name), Arc::clone(&fresh));
             Syntax::new(SyntaxKind::Symbol(fresh), pat.pos)
@@ -666,7 +661,8 @@ fn hygiene_match_pat(
         SyntaxKind::List(children)
             if matches!(
                 children.first().map(|n| &n.kind),
-                Some(SyntaxKind::Symbol(s)) if matches!(s.as_ref(), "some" | "cons")
+                Some(SyntaxKind::Symbol(s))
+                    if matches!(s.as_ref(), "some" | "cons") || is_qualified_ctor(s)
             ) =>
         {
             let mut out = Vec::with_capacity(children.len());
@@ -685,8 +681,12 @@ fn is_keys_keyword(node: &Syntax) -> bool {
     matches!(&node.kind, SyntaxKind::Key(raw) if raw.strip_prefix(':').unwrap_or(raw) == "keys")
 }
 
+fn is_qualified_ctor(name: &str) -> bool {
+    !is_pat_var(name) && name.contains('/')
+}
+
 fn is_hygiene_binder(name: &str) -> bool {
-    !is_pat_var(name) && name != "_" && name != "'" && name != "..."
+    !is_pat_var(name) && name != "_" && name != "'" && name != "..." && !is_qualified_ctor(name)
 }
 
 fn hygiene_record_pat(
@@ -1189,7 +1189,9 @@ fn expand_match(
 
 fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
     match &pat.kind {
-        SyntaxKind::Symbol(name) if name.as_ref() != "_" && name.as_ref() != "'" => {
+        SyntaxKind::Symbol(name)
+            if name.as_ref() != "_" && name.as_ref() != "'" && !is_qualified_ctor(name) =>
+        {
             locals.insert(Arc::clone(name));
         }
         SyntaxKind::Vector(children) => {
@@ -1200,7 +1202,8 @@ fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
         SyntaxKind::List(children)
             if matches!(
                 children.first().map(|n| &n.kind),
-                Some(SyntaxKind::Symbol(s)) if matches!(s.as_ref(), "some" | "cons")
+                Some(SyntaxKind::Symbol(s))
+                    if matches!(s.as_ref(), "some" | "cons") || is_qualified_ctor(s)
             ) =>
         {
             for child in &children[1..] {

@@ -1773,3 +1773,86 @@ fn standard_prelude_matches_all_slices() {
     );
     assert_eq!(crate::STANDARD_PRELUDE.trim_end(), combined);
 }
+
+fn expand_for_hygiene_test(source: &str) -> String {
+    let mut forms = crate::syntax::parse_prelude_forms_with(source, crate::SourceLimits::default())
+        .expect("parse forms");
+    let form = forms.pop().expect("body form");
+    let expanded = crate::macros::expand_declaration(&[], &forms, form, ExpansionLimits::default())
+        .expect("expand declaration");
+    crate::syntax::format_syntax(&expanded)
+}
+
+#[test]
+fn given_defsyntax_with_qualified_enum_variant_patterns_when_expanded_then_ctors_stay_unrenamed_and_payload_vars_are_hygienic(
+) {
+    let source = r#"
+(defsyntax handle_event
+  ([?ev ?fallback]
+   (match ?ev
+     Event/Pending ?fallback
+     (Event/Signup {:email e}) (str e ":" ?fallback)
+     (Event/Nested (Inner/Wrap v)) (+ v 1))))
+
+(fn [ev e v]
+  (handle_event ev e))
+"#;
+    let rendered = expand_for_hygiene_test(source);
+
+    assert!(
+        rendered.contains("Event/Pending"),
+        "unit variant constructor should not be renamed: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Event/Pending__m"),
+        "unit variant constructor was alpha-renamed: {rendered}"
+    );
+    assert!(
+        rendered.contains("(Event/Signup {:email e__m"),
+        "payload variant constructor should stay unrenamed while payload var `e` is alpha-renamed: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Event/Signup__m"),
+        "payload variant constructor was alpha-renamed: {rendered}"
+    );
+    assert!(
+        rendered.contains("(Event/Nested (Inner/Wrap v__m"),
+        "nested qualified variant constructors should stay unrenamed while `v` is alpha-renamed: {rendered}"
+    );
+    assert!(
+        !rendered.contains("Inner/Wrap__m"),
+        "nested qualified variant constructor was alpha-renamed: {rendered}"
+    );
+    assert!(
+        rendered.contains("(str e__m"),
+        "arm body should reference hygienically renamed payload binding `e__m*`: {rendered}"
+    );
+    assert!(
+        rendered.contains(":\" e)"),
+        "caller-supplied `e` in ?fallback must not be captured by macro pattern binding: {rendered}"
+    );
+}
+
+#[test]
+fn given_match_arm_with_qualified_variant_payload_binding_shadowing_macro_when_expanded_then_local_shadows_macro(
+) {
+    let source = r#"
+(defsyntax ping
+  ([] 99))
+
+(fn [ev]
+  (match ev
+    Event/Pending (ping)
+    (Event/Signup {:email ping}) (ping)))
+"#;
+    let rendered = expand_for_hygiene_test(source);
+
+    assert!(
+        rendered.contains("Event/Pending 99"),
+        "Event/Pending must not shadow macro `ping`: {rendered}"
+    );
+    assert!(
+        rendered.contains("(Event/Signup {:email ping}) (ping)"),
+        "payload binding `ping` inside qualified variant pattern must shadow macro `ping`: {rendered}"
+    );
+}

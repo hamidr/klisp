@@ -63,6 +63,13 @@ pub enum Kind {
     UpdateField(E, Arc<str>, E),
     Set(Vec<E>),
     Tuple(Vec<E>),
+    #[allow(dead_code)]
+    Variant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        variants: Arc<BTreeMap<Arc<str>, Option<Hint>>>,
+        payload: Option<E>,
+    },
     Lambda(Arc<Lambda>),
 }
 
@@ -95,6 +102,8 @@ pub enum Hint {
     Tuple(Vec<Hint>),
     Record(BTreeMap<Arc<str>, Hint>),
     OpenRecord(BTreeMap<Arc<str>, Hint>),
+    #[allow(dead_code)]
+    Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
     #[cfg(feature = "pipe")]
     Pipe(Box<Hint>),
     #[cfg(feature = "io")]
@@ -113,6 +122,7 @@ impl Hint {
             Hint::Map(k, v) => k.contains_open_record() || v.contains_open_record(),
             Hint::Tuple(hs) => hs.iter().any(Hint::contains_open_record),
             Hint::Record(fields) => fields.values().any(Hint::contains_open_record),
+            Hint::Enum(_, variants) => variants.values().flatten().any(Hint::contains_open_record),
             #[cfg(feature = "pipe")]
             Hint::Pipe(h) => h.contains_open_record(),
             #[cfg(feature = "io")]
@@ -145,6 +155,13 @@ pub enum PatKind {
     Some(Box<Pat>),
     Tuple(Vec<Pat>),
     Record(Vec<(Arc<str>, Pat)>),
+    #[allow(dead_code)]
+    Variant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        variants: Arc<BTreeMap<Arc<str>, Option<Hint>>>,
+        payload: Option<Box<Pat>>,
+    },
 }
 
 impl Pat {
@@ -153,6 +170,9 @@ impl Pat {
             PatKind::Wild | PatKind::Var(_) | PatKind::Unit => true,
             PatKind::Tuple(pats) => pats.iter().all(Pat::is_irrefutable),
             PatKind::Record(fields) => fields.iter().all(|(_, p)| p.is_irrefutable()),
+            PatKind::Variant {
+                variants, payload, ..
+            } => variants.len() == 1 && payload.as_deref().is_none_or(Pat::is_irrefutable),
             _ => false,
         }
     }

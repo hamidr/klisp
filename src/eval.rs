@@ -332,6 +332,16 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.alloc(bytes)
     }
 
+    fn alloc_variant(&mut self, enum_name: &str, tag: &str, has_payload: bool) -> Result<(), Stop> {
+        let base = enum_name.len().saturating_add(tag.len());
+        let bytes = if has_payload {
+            base.saturating_add(std::mem::size_of::<Value>())
+        } else {
+            base
+        };
+        self.alloc(bytes)
+    }
+
     fn insert_updated_record(
         &mut self,
         mut record: Arc<BTreeMap<Arc<str>, Value>>,
@@ -1227,6 +1237,23 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             stack.push(Value::Record(Arc::new(rec)));
                         }
+                        Op::MakeVariant {
+                            enum_name,
+                            tag,
+                            has_payload,
+                        } => {
+                            self.alloc_variant(enum_name, tag, *has_payload)?;
+                            let payload = if *has_payload {
+                                Some(Arc::new(stack.pop().expect("variant payload on stack")))
+                            } else {
+                                None
+                            };
+                            stack.push(Value::Variant {
+                                enum_name: Arc::clone(enum_name),
+                                tag: Arc::clone(tag),
+                                payload,
+                            });
+                        }
                         Op::GetField(field) => {
                             let rec_val = stack.pop().expect("record on stack");
                             let Value::Record(rec) = rec_val else {
@@ -1494,6 +1521,26 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
         (PatRule::Record(fields), Value::Record(rec)) => fields
             .iter()
             .all(|(k, r)| rec.get(k).is_some_and(|val| match_rule(r, val, locals))),
+        (
+            PatRule::Variant {
+                enum_name: pat_enum,
+                tag: pat_tag,
+                payload: pat_payload,
+            },
+            Value::Variant {
+                enum_name: val_enum,
+                tag: val_tag,
+                payload: val_payload,
+            },
+        ) => {
+            pat_enum == val_enum
+                && pat_tag == val_tag
+                && match (pat_payload, val_payload) {
+                    (None, None) => true,
+                    (Some(rule), Some(val)) => match_rule(rule, val, locals),
+                    _ => false,
+                }
+        }
         _ => false,
     }
 }
@@ -1738,5 +1785,155 @@ mod record_vm_tests {
         expected.insert(Arc::from("age"), Value::Int(31));
         expected.insert(Arc::from("name"), Value::text("ada"));
         assert_eq!(val, Value::record(expected));
+    }
+
+    #[test]
+    fn given_make_variant_unit_and_payload_ops_when_run_then_produces_variant_values() {
+        let unit_prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Pending"),
+                    has_payload: false,
+                },
+                Op::Return,
+            ],
+        )]);
+        let (res, _) = run(&unit_prog, vec![], 1000);
+        assert_eq!(res.unwrap(), Value::variant("Event", "Pending", None));
+
+        let payload_prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadText(Arc::from("a@example.test")),
+                Op::MakeRecord(vec![Arc::from("email")]),
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Signup"),
+                    has_payload: true,
+                },
+                Op::Return,
+            ],
+        )]);
+        let (res, _) = run(&payload_prog, vec![], 1000);
+        let mut fields = BTreeMap::new();
+        fields.insert(Arc::from("email"), Value::text("a@example.test"));
+        assert_eq!(
+            res.unwrap(),
+            Value::variant("Event", "Signup", Some(Value::record(fields)))
+        );
+    }
+
+    #[test]
+    fn given_make_variant_under_tight_budget_when_run_then_budget_exceeded_stops_execution() {
+        let unit_prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Pending"),
+                    has_payload: false,
+                },
+                Op::Return,
+            ],
+        )]);
+        let budget = CapBudget::new(1);
+        let limits = Limits::unbounded(1000).with_budget(&budget);
+        let (res, _) = run_with(&unit_prog, vec![], &limits);
+        assert!(matches!(res, Err(Stop::Memory)));
+
+        let payload_prog = make_program(vec![make_chunk(
+            0,
+            0,
+            vec![
+                Op::LoadInt(7),
+                Op::MakeVariant {
+                    enum_name: Arc::from("Event"),
+                    tag: Arc::from("Id"),
+                    has_payload: true,
+                },
+                Op::Return,
+            ],
+        )]);
+        let budget2 = CapBudget::new(4);
+        let limits2 = Limits::unbounded(1000).with_budget(&budget2);
+        let (res2, _) = run_with(&payload_prog, vec![], &limits2);
+        assert!(matches!(res2, Err(Stop::Memory)));
+    }
+
+    #[test]
+    fn given_pat_rule_variant_when_matched_then_checks_enum_tag_and_nested_payload_binding() {
+        let prog = make_program(vec![make_chunk(
+            1,
+            2,
+            vec![
+                Op::LoadLocal(0),
+                Op::TryMatch {
+                    rule: PatRule::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from("Pending"),
+                        payload: None,
+                    },
+                    fail_target: 4,
+                },
+                Op::LoadText(Arc::from("waiting")),
+                Op::Return,
+                Op::LoadLocal(0),
+                Op::TryMatch {
+                    rule: PatRule::Variant {
+                        enum_name: Arc::from("Event"),
+                        tag: Arc::from("Signup"),
+                        payload: Some(Box::new(PatRule::Record(vec![(
+                            Arc::from("email"),
+                            PatRule::Var(1),
+                        )]))),
+                    },
+                    fail_target: 8,
+                },
+                Op::LoadLocal(1),
+                Op::Return,
+                Op::LoadText(Arc::from("other")),
+                Op::Return,
+            ],
+        )]);
+
+        let (r1, _) = run(&prog, vec![Value::variant("Event", "Pending", None)], 1000);
+        assert_eq!(r1.unwrap(), Value::text("waiting"));
+
+        let mut fields = BTreeMap::new();
+        fields.insert(Arc::from("email"), Value::text("ada@example.test"));
+        let (r2, _) = run(
+            &prog,
+            vec![Value::variant(
+                "Event",
+                "Signup",
+                Some(Value::record(fields)),
+            )],
+            1000,
+        );
+        assert_eq!(r2.unwrap(), Value::text("ada@example.test"));
+
+        // Mismatch on enum_name
+        let (r3, _) = run(&prog, vec![Value::variant("Other", "Pending", None)], 1000);
+        assert_eq!(r3.unwrap(), Value::text("other"));
+
+        // Mismatch on tag
+        let (r4, _) = run(&prog, vec![Value::variant("Event", "Closed", None)], 1000);
+        assert_eq!(r4.unwrap(), Value::text("other"));
+
+        // Mismatch on payload presence (unit pattern vs payload value, payload pattern vs unit value)
+        let (r5, _) = run(
+            &prog,
+            vec![Value::variant("Event", "Pending", Some(Value::Int(1)))],
+            1000,
+        );
+        assert_eq!(r5.unwrap(), Value::text("other"));
+
+        let (r6, _) = run(&prog, vec![Value::variant("Event", "Signup", None)], 1000);
+        assert_eq!(r6.unwrap(), Value::text("other"));
     }
 }

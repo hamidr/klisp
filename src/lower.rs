@@ -584,6 +584,10 @@ impl<'a> Lower<'a> {
                     self.bind_pat(p);
                 }
             }
+            PatKind::Variant {
+                payload: Some(inner),
+                ..
+            } => self.bind_pat(inner),
             _ => {}
         }
     }
@@ -1330,6 +1334,10 @@ fn check_unique_pat_vars(pat: &Pat, seen: &mut BTreeSet<Arc<str>>) -> Res<()> {
                 check_unique_pat_vars(p, seen)?;
             }
         }
+        PatKind::Variant {
+            payload: Some(inner),
+            ..
+        } => check_unique_pat_vars(inner, seen)?,
         _ => {}
     }
     Ok(())
