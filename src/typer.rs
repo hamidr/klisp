@@ -588,7 +588,20 @@ struct Checker<'a> {
     partial_arities: PartialArities,
 }
 
-#[allow(unused_variables)]
+fn hint_record_fields(
+    infer: &mut Infer,
+    fields: &BTreeMap<Arc<str>, Hint>,
+) -> (BTreeMap<Arc<str>, Type>, String) {
+    let mut map = BTreeMap::new();
+    let mut parts = Vec::with_capacity(fields.len());
+    for (k, v) in fields {
+        let (t, s) = hint_type(infer, v);
+        map.insert(Arc::clone(k), t);
+        parts.push(format!(":{k} {s}"));
+    }
+    (map, format!("{{{}}}", parts.join(" ")))
+}
+
 fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
     match h {
         Hint::Int => (Type::Int, "int".to_string()),
@@ -596,18 +609,57 @@ fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
         Hint::Text => (Type::Text, "text".to_string()),
         Hint::Bool => (Type::Bool, "bool".to_string()),
         Hint::Unit => (Type::Unit, "unit".to_string()),
-        Hint::Record(fields) => {
-            let mut map = BTreeMap::new();
-            for (k, v) in fields {
-                let (t, _) = hint_type(infer, v);
-                map.insert(Arc::clone(k), t);
+        Hint::Option(inner) => {
+            let (t, s) = hint_type(infer, inner);
+            (Type::Option(Box::new(t)), format!("(option {s})"))
+        }
+        Hint::List(inner) => {
+            let (t, s) = hint_type(infer, inner);
+            (Type::List(Box::new(t)), format!("(list {s})"))
+        }
+        Hint::Map(k, v) => {
+            let (kt, ks) = hint_type(infer, k);
+            let (vt, vs) = hint_type(infer, v);
+            (
+                Type::Map(Box::new(kt), Box::new(vt)),
+                format!("(map {ks} {vs})"),
+            )
+        }
+        Hint::Set(k) => {
+            let (kt, ks) = hint_type(infer, k);
+            (Type::Set(Box::new(kt)), format!("(set {ks})"))
+        }
+        Hint::Tuple(items) => {
+            let mut ts = Vec::with_capacity(items.len());
+            let mut ss = Vec::with_capacity(items.len());
+            for item in items {
+                let (t, s) = hint_type(infer, item);
+                ts.push(t);
+                ss.push(s);
             }
-            let ty = Type::Record(map, None);
-            let name = ty.to_string();
-            (ty, name)
+            (Type::Tuple(ts), format!("[{}]", ss.join(" ")))
+        }
+        Hint::Record(fields) => {
+            let (map, body) = hint_record_fields(infer, fields);
+            (Type::Record(map, None), body)
+        }
+        Hint::OpenRecord(fields) => {
+            let (map, body) = hint_record_fields(infer, fields);
+            let row = infer.fresh_var();
+            (Type::Record(map, Some(row)), format!("(open {body})"))
+        }
+        #[cfg(feature = "pipe")]
+        Hint::Pipe(inner) => {
+            let (t, s) = hint_type(infer, inner);
+            (Type::Pipe(Box::new(t)), format!("(pipe {s})"))
         }
         #[cfg(feature = "io")]
-        Hint::Io => (Type::Io(Box::new(infer.fresh())), "(io _)".to_string()),
+        Hint::Io(None) => (Type::Io(Box::new(infer.fresh())), "(io _)".to_string()),
+        #[cfg(feature = "io")]
+        Hint::Io(Some(inner)) => {
+            let (t, s) = hint_type(infer, inner);
+            (Type::Io(Box::new(t)), format!("(io {s})"))
+        }
     }
 }
 
@@ -2189,7 +2241,7 @@ impl Checker<'_> {
         #[cfg(feature = "io")]
         let prev_io = self.in_io_scope;
         #[cfg(feature = "io")]
-        if def.ret_hint == Some(Hint::Io) {
+        if matches!(def.ret_hint, Some(Hint::Io(_))) {
             self.in_io_scope = true;
         }
         let body_res = self.expr_in(&def.body, true);
@@ -2224,7 +2276,7 @@ impl Checker<'_> {
         }
         if let Some(h) = &def.ret_hint {
             #[cfg(feature = "io")]
-            if matches!(h, Hint::Io) && !matches!(self.infer.shallow(&ret), Type::Io(_)) {
+            if matches!(h, Hint::Io(_)) && !matches!(self.infer.shallow(&ret), Type::Io(_)) {
                 ret = Type::Io(Box::new(ret));
             }
             let (ht, name) = hint_type(&mut self.infer, h);

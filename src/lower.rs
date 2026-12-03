@@ -107,19 +107,7 @@ fn keyword_name(raw: &str, pos: Pos) -> Res<Arc<str>> {
     Ok(Arc::from(name))
 }
 
-fn record_hint_val(node: &Syntax) -> Res<Hint> {
-    match &node.kind {
-        SyntaxKind::Symbol(name) => hint_of(name, node.pos),
-        SyntaxKind::Unit => Ok(Hint::Unit),
-        SyntaxKind::Map(entries) => record_hint(entries, node.pos),
-        _ => Err(Diagnostic::new(
-            "record field type hint must be int, float, text, bool, unit or {:field type}",
-            node.pos,
-        )),
-    }
-}
-
-fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<Hint> {
+fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos, open: bool) -> Res<Hint> {
     if entries.is_empty() {
         return Err(Diagnostic::new("record type hint cannot be empty", pos));
     }
@@ -138,9 +126,13 @@ fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<Hint> {
                 k.pos,
             ));
         }
-        fields.insert(field, record_hint_val(v)?);
+        fields.insert(field, parse_hint(v, false)?);
     }
-    Ok(Hint::Record(fields))
+    Ok(if open {
+        Hint::OpenRecord(fields)
+    } else {
+        Hint::Record(fields)
+    })
 }
 
 fn hint_of(name: &str, pos: Pos) -> Res<Hint> {
@@ -157,18 +149,159 @@ fn hint_of(name: &str, pos: Pos) -> Res<Hint> {
     }
 }
 
-#[cfg(feature = "io")]
-fn is_io_hint(node: &Syntax) -> bool {
-    matches!(
-        &node.kind,
-        SyntaxKind::List(children)
-            if matches!(
-                children.as_slice(),
-                [a, b]
-                    if matches!(&a.kind, SyntaxKind::Symbol(s) if s.as_ref() == "io")
-                        && matches!(&b.kind, SyntaxKind::Symbol(s) if s.as_ref() == "_")
-            )
-    )
+#[cfg_attr(not(feature = "io"), allow(unused_variables))]
+fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
+    let Some(first) = elems.first() else {
+        return Err(Diagnostic::new("type hint cannot be an empty list", pos));
+    };
+    let SyntaxKind::Symbol(head) = &first.kind else {
+        return Err(Diagnostic::new(
+            "compound type hint must start with a type constructor",
+            first.pos,
+        ));
+    };
+    match head.as_ref() {
+        "option" => {
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new(
+                    "`option` type hint expects 1 argument: (option T)",
+                    pos,
+                ));
+            };
+            Ok(Hint::Option(Box::new(parse_hint(inner, false)?)))
+        }
+        "list" => {
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new(
+                    "`list` type hint expects 1 argument: (list T)",
+                    pos,
+                ));
+            };
+            Ok(Hint::List(Box::new(parse_hint(inner, false)?)))
+        }
+        "map" => {
+            let [_, k_node, v_node] = elems else {
+                return Err(Diagnostic::new(
+                    "`map` type hint expects 2 arguments: (map K V)",
+                    pos,
+                ));
+            };
+            let k = parse_hint(k_node, false)?;
+            if !k.is_key_type() {
+                return Err(Diagnostic::new(
+                    "map key type hint must be int, bool, or text",
+                    k_node.pos,
+                ));
+            }
+            let v = parse_hint(v_node, false)?;
+            Ok(Hint::Map(Box::new(k), Box::new(v)))
+        }
+        "set" => {
+            let [_, k_node] = elems else {
+                return Err(Diagnostic::new(
+                    "`set` type hint expects 1 argument: (set K)",
+                    pos,
+                ));
+            };
+            let k = parse_hint(k_node, false)?;
+            if !k.is_key_type() {
+                return Err(Diagnostic::new(
+                    "set element type hint must be int, bool, or text",
+                    k_node.pos,
+                ));
+            }
+            Ok(Hint::Set(Box::new(k)))
+        }
+        "open" => {
+            let [_, rec_node] = elems else {
+                return Err(Diagnostic::new(
+                    "`open` type hint expects 1 record map argument: (open {:field type})",
+                    pos,
+                ));
+            };
+            let SyntaxKind::Map(entries) = &rec_node.kind else {
+                return Err(Diagnostic::new(
+                    "`open` type hint expects a record map like (open {:field type})",
+                    rec_node.pos,
+                ));
+            };
+            record_hint(entries, rec_node.pos, true)
+        }
+        "pipe" => {
+            #[cfg(feature = "pipe")]
+            {
+                let [_, inner] = elems else {
+                    return Err(Diagnostic::new(
+                        "`pipe` type hint expects 1 argument: (pipe T)",
+                        pos,
+                    ));
+                };
+                Ok(Hint::Pipe(Box::new(parse_hint(inner, false)?)))
+            }
+            #[cfg(not(feature = "pipe"))]
+            Err(Diagnostic::new(
+                "`(pipe ...)` type hints require the `pipe` feature",
+                pos,
+            ))
+        }
+        "io" => {
+            #[cfg(feature = "io")]
+            {
+                if !allow_io {
+                    return Err(Diagnostic::new(
+                        "`(io ...)` type hints are only allowed at the top level of a return hint",
+                        pos,
+                    ));
+                }
+                let [_, inner] = elems else {
+                    return Err(Diagnostic::new(
+                        "`io` type hint expects 1 argument: (io T) or (io _)",
+                        pos,
+                    ));
+                };
+                if matches!(&inner.kind, SyntaxKind::Symbol(s) if s.as_ref() == "_") {
+                    Ok(Hint::Io(None))
+                } else {
+                    Ok(Hint::Io(Some(Box::new(parse_hint(inner, false)?))))
+                }
+            }
+            #[cfg(not(feature = "io"))]
+            Err(Diagnostic::new(
+                "`(io ...)` type hints require the `io` feature",
+                pos,
+            ))
+        }
+        other => Err(Diagnostic::new(
+            format!("unknown compound type hint `({other} ...)`"),
+            first.pos,
+        )),
+    }
+}
+
+fn parse_hint(node: &Syntax, allow_io: bool) -> Res<Hint> {
+    match &node.kind {
+        SyntaxKind::Symbol(name) => hint_of(name, node.pos),
+        SyntaxKind::Unit => Ok(Hint::Unit),
+        SyntaxKind::Map(entries) => record_hint(entries, node.pos, false),
+        SyntaxKind::Vector(elems) => {
+            if elems.len() < 2 {
+                return Err(Diagnostic::new(
+                    "tuple type hint must have at least 2 elements",
+                    node.pos,
+                ));
+            }
+            let mut items = Vec::with_capacity(elems.len());
+            for elem in elems {
+                items.push(parse_hint(elem, false)?);
+            }
+            Ok(Hint::Tuple(items))
+        }
+        SyntaxKind::List(elems) => parse_list_hint(elems, node.pos, allow_io),
+        _ => Err(Diagnostic::new(
+            "invalid type hint; expected int, float, text, bool, unit, a container, tuple, or record type",
+            node.pos,
+        )),
+    }
 }
 
 fn items(nodes: &[Syntax]) -> Res<Vec<Item<'_>>> {
@@ -193,24 +326,13 @@ fn items(nodes: &[Syntax]) -> Res<Vec<Item<'_>>> {
                 }
                 let pos = node.pos;
                 if name.is_empty() {
-                    #[cfg(feature = "io")]
-                    if idx < nodes.len() && is_io_hint(&nodes[idx]) {
+                    if idx < nodes.len() {
+                        let parsed = parse_hint(&nodes[idx], true)?;
                         idx += 1;
-                        hint = Some((Hint::Io, pos));
+                        hint = Some((parsed, pos));
                         continue;
                     }
-                    if idx < nodes.len() {
-                        if let SyntaxKind::Map(entries) = &nodes[idx].kind {
-                            let map_pos = nodes[idx].pos;
-                            idx += 1;
-                            hint = Some((record_hint(entries, map_pos)?, pos));
-                            continue;
-                        }
-                    }
-                    return Err(Diagnostic::new(
-                        "metadata is not supported; use ^int, ^float, ^text, ^bool, ^unit or ^{:field type}",
-                        pos,
-                    ));
+                    return Err(Diagnostic::new("a type hint has nothing to attach to", pos));
                 }
                 hint = Some((hint_of(name, pos)?, pos));
                 continue;
@@ -566,6 +688,14 @@ impl Lower {
                 params_item.node.pos,
             ));
         }
+        if let Some((h, hpos)) = &params_item.hint {
+            if h.contains_open_record() {
+                return Err(Diagnostic::new(
+                    "return type hint cannot contain `(open ...)`",
+                    *hpos,
+                ));
+            }
+        }
         let mut params = Vec::new();
         let mut desugared_binds = Vec::new();
         for (idx, p) in items(param_nodes)?.into_iter().enumerate() {
@@ -574,9 +704,9 @@ impl Lower {
                 return Err(Diagnostic::new("a parameter cannot be quoted", ppos));
             }
             #[cfg(feature = "io")]
-            if let Some((Hint::Io, hpos)) = &p.hint {
+            if let Some((Hint::Io(_), hpos)) = &p.hint {
                 return Err(Diagnostic::new(
-                    "parameters cannot be hinted ^(io _); parameters are int, float, text, bool, unit or {:field type}",
+                    "parameters cannot be hinted ^(io _) or ^(io T)",
                     *hpos,
                 ));
             }

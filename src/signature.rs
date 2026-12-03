@@ -486,7 +486,7 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
     #[cfg(feature = "io")]
     let (ret_ty, ret_io) = match &inferred.ret {
         Type::Io(inner) => {
-            if lambda.ret_hint != Some(crate::ast::Hint::Io) {
+            if !matches!(lambda.ret_hint, Some(crate::ast::Hint::Io(_))) {
                 return Err(Diagnostic::new(
                     format!(
                         "the result has type {}, which is not a boundary type; add a ^(io _) return hint for IO functions",

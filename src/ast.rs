@@ -88,9 +88,40 @@ pub enum Hint {
     Text,
     Bool,
     Unit,
+    Option(Box<Hint>),
+    List(Box<Hint>),
+    Map(Box<Hint>, Box<Hint>),
+    Set(Box<Hint>),
+    Tuple(Vec<Hint>),
     Record(BTreeMap<Arc<str>, Hint>),
+    OpenRecord(BTreeMap<Arc<str>, Hint>),
+    #[cfg(feature = "pipe")]
+    Pipe(Box<Hint>),
     #[cfg(feature = "io")]
-    Io,
+    Io(Option<Box<Hint>>),
+}
+
+impl Hint {
+    pub(crate) fn is_key_type(&self) -> bool {
+        matches!(self, Hint::Int | Hint::Bool | Hint::Text)
+    }
+
+    pub(crate) fn contains_open_record(&self) -> bool {
+        match self {
+            Hint::OpenRecord(_) => true,
+            Hint::Option(h) | Hint::List(h) | Hint::Set(h) => h.contains_open_record(),
+            Hint::Map(k, v) => k.contains_open_record() || v.contains_open_record(),
+            Hint::Tuple(hs) => hs.iter().any(Hint::contains_open_record),
+            Hint::Record(fields) => fields.values().any(Hint::contains_open_record),
+            #[cfg(feature = "pipe")]
+            Hint::Pipe(h) => h.contains_open_record(),
+            #[cfg(feature = "io")]
+            Hint::Io(Some(h)) => h.contains_open_record(),
+            #[cfg(feature = "io")]
+            Hint::Io(None) => false,
+            Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Unit => false,
+        }
+    }
 }
 
 #[derive(Debug)]

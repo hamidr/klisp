@@ -2187,3 +2187,323 @@ fn given_unit_type_class_constraints_when_checked_then_eq_allowed_and_num_ord_ke
     assert!(crate::BoundaryType::Unit.matches_value(&crate::Value::Unit));
     assert!(!crate::BoundaryType::Unit.matches_value(&crate::Value::Int(0)));
 }
+
+#[test]
+fn given_compound_container_and_tuple_hints_when_declared_then_signatures_match() {
+    assert_eq!(
+        sig("opt_hint", r#"(fn ^(option text) [^(option text) x] x)"#),
+        "((option text)) -> text?"
+    );
+    assert_eq!(
+        sig("list_hint", r#"(fn ^(list int) [^(list int) xs] xs)"#),
+        "((list int)) -> (list int)"
+    );
+    assert_eq!(
+        sig(
+            "list_rec_hint",
+            r#"(fn ^(list {:id int}) [^(list {:id int}) xs] xs)"#
+        ),
+        "((list {:id int})) -> (list {:id int})"
+    );
+    assert_eq!(
+        sig(
+            "map_hints",
+            r#"(fn ^(map text (list bool)) [^(map text (list bool)) m ^(map int text) _ ^(map bool int) _] m)"#
+        ),
+        "((map text (list bool)), (map int text), (map bool int)) -> (map text (list bool))"
+    );
+    assert_eq!(
+        sig(
+            "set_hints",
+            r#"(fn ^(set text) [^(set text) s ^(set int) _ ^(set bool) _] s)"#
+        ),
+        "((set text), (set int), (set bool)) -> (set text)"
+    );
+    assert_eq!(
+        sig(
+            "tuple_hints",
+            r#"(fn ^[int text bool] [^[int text] p] (let [[a b] p] [a b true]))"#
+        ),
+        "((tuple int text)) -> (tuple int text bool)"
+    );
+    assert_eq!(
+        sig(
+            "rec_compound_fields",
+            r#"(fn ^{:items (list int) :opt (option float) :pair [text bool]} [^{:items (list int) :opt (option float) :pair [text bool]} r] r)"#
+        ),
+        "({:items (list int) :opt (option float) :pair (tuple text bool)}) -> {:items (list int) :opt (option float) :pair (tuple text bool)}"
+    );
+
+    let bad_list = refused("bad_list", r#"(fn ^(list text) [] '(1 2))"#);
+    assert!(bad_list.contains("hinted ^(list text)"), "{bad_list}");
+
+    let bad_tuple = refused("bad_tuple", r#"(fn ^[int text] [] [1 2])"#);
+    assert!(bad_tuple.contains("hinted ^[int text]"), "{bad_tuple}");
+
+    let bad_opt = refused("bad_opt", r#"(fn ^(option int) [] (some "a"))"#);
+    assert!(bad_opt.contains("hinted ^(option int)"), "{bad_opt}");
+}
+
+#[test]
+fn given_open_record_hints_in_params_when_declared_then_row_polymorphism_works() {
+    assert_eq!(
+        sig(
+            "open_basic",
+            r#"(fn [^(open {:email text}) ev] (:email ev))"#
+        ),
+        "({:email text, ...}) -> text"
+    );
+    assert_eq!(
+        sig(
+            "open_extra_access",
+            r#"(fn [^(open {:email text}) ev] (str (:email ev) ":" (:name ev)))"#
+        ),
+        "({:email text :name text, ...}) -> text"
+    );
+    assert_eq!(
+        sig(
+            "open_in_containers",
+            r#"(fn [^(option (open {:email text})) _
+                    ^(list (open {:email text})) _
+                    ^[(open {:email text}) int] _
+                    ^(map text (open {:email text})) _
+                    ^{:u (open {:email text})} _
+                    ^(open {:u (open {:email text})}) _]
+                true)"#
+        ),
+        "((option {:email text, ...}), (list {:email text, ...}), (tuple {:email text, ...} int), (map text {:email text, ...}), {:u {:email text, ...}}, {:u {:email text, ...}, ...}) -> bool"
+    );
+
+    let lim = crate::Limits::unbounded(10_000);
+    let f = crate::declare(
+        "open_call",
+        r#"(fn [^(open {:email text}) ev] (:email ev))"#,
+    )
+    .expect("open record param should compile");
+    let rec = crate::Value::record(std::collections::BTreeMap::from([
+        (std::sync::Arc::from("email"), crate::Value::text("a@b.c")),
+        (std::sync::Arc::from("extra"), crate::Value::Int(99)),
+    ]));
+    assert_eq!(
+        f.call(&[rec], &lim).result.unwrap(),
+        crate::Value::text("a@b.c")
+    );
+}
+
+#[test]
+fn given_invalid_compound_hints_when_compiled_then_compile_time_diagnostics_are_returned() {
+    for src in [
+        r#"(fn [^(map float int) m] m)"#,
+        r#"(fn [^(map unit int) m] m)"#,
+        r#"(fn [^(map (list int) int) m] m)"#,
+        r#"(fn [^(map {:a int} int) m] m)"#,
+    ] {
+        let err = refused("bad_map_key", src);
+        assert!(err.contains("map key"), "{src} -> {err}");
+    }
+
+    for src in [
+        r#"(fn [^(set float) s] s)"#,
+        r#"(fn [^(set unit) s] s)"#,
+        r#"(fn [^(set (list text)) s] s)"#,
+    ] {
+        let err = refused("bad_set_elem", src);
+        assert!(err.contains("set"), "{src} -> {err}");
+    }
+
+    for src in [r#"(fn ^[] [] 1)"#, r#"(fn ^[int] [x] x)"#] {
+        let err = refused("bad_tuple_len", src);
+        assert!(err.contains("tuple"), "{src} -> {err}");
+    }
+
+    for src in [r#"(fn [^{} x] x)"#, r#"(fn [^(open {}) x] x)"#] {
+        let err = refused("empty_rec", src);
+        assert!(err.contains("empty"), "{src} -> {err}");
+    }
+
+    for src in [
+        r#"(fn ^(open {:email text}) [x] x)"#,
+        r#"(fn ^(option (open {:email text})) [x] x)"#,
+        r#"(fn ^(list (open {:email text})) [x] x)"#,
+        r#"(fn ^[(open {:email text}) int] [x] x)"#,
+        r#"(fn ^(map text (open {:email text})) [x] x)"#,
+        r#"(fn ^{:u (open {:email text})} [x] x)"#,
+    ] {
+        let err = refused("open_in_ret", src);
+        assert!(err.contains("open"), "{src} -> {err}");
+    }
+
+    for src in [
+        r#"(fn [^(open int) x] x)"#,
+        r#"(fn [^(list) x] x)"#,
+        r#"(fn [^(list int text) x] x)"#,
+        r#"(fn [^(map text) x] x)"#,
+        r#"(fn [^(option) x] x)"#,
+        r#"(fn [^(set int text) x] x)"#,
+        r#"(fn [^() x] x)"#,
+    ] {
+        let _ = refused("malformed_hint", src);
+    }
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn given_io_compound_hints_when_declared_then_payload_is_checked_and_direct_style_works() {
+    assert_eq!(
+        sig("io_unit", r#"(fn ^(io unit) [] unit)"#),
+        "() -> (io unit)"
+    );
+    assert_eq!(
+        sig("io_text", r#"(fn ^(io text) [] "ok")"#),
+        "() -> (io text)"
+    );
+    assert_eq!(sig("io_wild", r#"(fn ^(io _) [] 42)"#), "() -> (io int)");
+    assert_eq!(
+        sig(
+            "io_opt",
+            r#"(fn ^(io (option text)) [^bool b] (if b (some "ok") nil))"#
+        ),
+        "(bool) -> (io text?)"
+    );
+
+    let d = crate::Dialect::new()
+        .command(crate::CommandSig::new(
+            "notify",
+            vec![crate::CommandType::Scalar(crate::BoundaryType::Text)],
+            crate::CommandType::unit(),
+        ))
+        .command(crate::CommandSig::new(
+            "fetch",
+            vec![crate::CommandType::Scalar(crate::BoundaryType::Text)],
+            crate::CommandType::Scalar(crate::BoundaryType::Text),
+        ));
+
+    let f_unit = crate::declare_with(
+        &d,
+        "do_notify",
+        r#"(fn ^(io unit) [^text msg] (! (notify msg)))"#,
+    )
+    .expect("^(io unit) direct-style should compile");
+    assert_eq!(f_unit.signature().to_string(), "(text) -> (io unit)");
+
+    let f_text = crate::declare_with(
+        &d,
+        "do_fetch",
+        r#"(fn ^(io text) [^text k] (let [v (! (fetch k))] (str "got:" v)))"#,
+    )
+    .expect("^(io text) direct-style should compile");
+    assert_eq!(f_text.signature().to_string(), "(text) -> (io text)");
+
+    let f_pure_io = crate::declare("pure_io_text", r#"(fn ^(io text) [^text s] (str "hi " s))"#)
+        .expect("^(io text) pure body should auto-wrap");
+    let step = f_pure_io.step(
+        &[crate::Value::text("ada")],
+        &crate::Journal::new(),
+        &crate::ChainLimits::unbounded(10_000),
+    );
+    assert_eq!(
+        step.result.unwrap(),
+        crate::StepResult::Done(crate::Value::text("hi ada"))
+    );
+
+    let bad_payload = refused("bad_io_payload", r#"(fn ^(io text) [^int x] x)"#);
+    assert!(
+        bad_payload.contains("hinted ^(io text)") && bad_payload.contains("(io int)"),
+        "{bad_payload}"
+    );
+
+    let bad_unit = refused("bad_io_unit", r#"(fn ^(io unit) [] "nope")"#);
+    assert!(
+        bad_unit.contains("hinted ^(io unit)") && bad_unit.contains("(io text)"),
+        "{bad_unit}"
+    );
+
+    for src in [
+        r#"(fn [^(io text) x] x)"#,
+        r#"(fn [^(io _) x] x)"#,
+        r#"(fn ^(list (io text)) [x] x)"#,
+        r#"(fn ^(option (io int)) [x] x)"#,
+        r#"(fn ^[(io int) text] [x] x)"#,
+        r#"(fn ^(map text (io int)) [x] x)"#,
+        r#"(fn ^{:k (io int)} [x] x)"#,
+        r#"(fn [^(open {:k (io int)}) x] x)"#,
+        r#"(fn ^(io (io int)) [] 1)"#,
+    ] {
+        let err = refused("io_disallowed", src);
+        assert!(err.contains("io"), "{src} -> {err}");
+    }
+
+    let io_open_ret = refused("io_open_ret", r#"(fn ^(io (open {:email text})) [x] x)"#);
+    assert!(io_open_ret.contains("open"), "{io_open_ret}");
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_pipe_compound_hints_when_declared_then_pipe_types_unify() {
+    assert_eq!(
+        sig("pipe_hint", r#"(fn ^(pipe int) [^(pipe int) p] p)"#),
+        "((pipe int)) -> (pipe int)"
+    );
+    assert_eq!(
+        sig(
+            "pipe_open_param",
+            r#"(fn [^(pipe (open {:email text})) p] (pipe/map p (fn [e] (:email e))))"#
+        ),
+        "((pipe {:email text, ...})) -> (pipe text)"
+    );
+    let bad_pipe_ret = refused(
+        "pipe_open_ret",
+        r#"(fn ^(pipe (open {:email text})) [p] p)"#,
+    );
+    assert!(bad_pipe_ret.contains("open"), "{bad_pipe_ret}");
+
+    let bad_pipe_io = refused("pipe_io", r#"(fn [^(pipe (io int)) p] p)"#);
+    assert!(bad_pipe_io.contains("io"), "{bad_pipe_io}");
+}
+
+#[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
+#[test]
+fn given_defn_with_compound_hints_when_declared_in_module_then_signatures_match() {
+    let src = r#"
+(defn ping ^(io unit) [^text _msg]
+  unit)
+(defn greet ^(io text) [^(open {:email text}) ev]
+  (str "hi " (:email ev)))
+(defn pair ^[int text] [^int n ^text s]
+  [n s])
+(defn tags ^(list text) [^text t]
+  (cons t '()))
+"#;
+    let m = crate::declare_module(
+        &crate::Dialect::new().with_standard_prelude(),
+        "compound_defn",
+        src,
+    )
+    .unwrap_or_else(|d| panic!("{}", d.render("compound_defn", src)));
+    assert_eq!(
+        m.get("ping").unwrap().signature().to_string(),
+        "(text) -> (io unit)"
+    );
+    assert_eq!(
+        m.get("greet").unwrap().signature().to_string(),
+        "({:email text, ...}) -> (io text)"
+    );
+    assert_eq!(
+        m.get("pair").unwrap().signature().to_string(),
+        "(int, text) -> (tuple int text)"
+    );
+    assert_eq!(
+        m.get("tags").unwrap().signature().to_string(),
+        "(text) -> (list text)"
+    );
+
+    let bad = r#"(defn bad ^(open {:email text}) [x] x)"#;
+    let err = crate::declare_module(
+        &crate::Dialect::new().with_standard_prelude(),
+        "bad_defn",
+        bad,
+    )
+    .expect_err("open record in defn return must fail")
+    .render("bad_defn", bad);
+    assert!(err.contains("open"), "{err}");
+}

@@ -400,7 +400,7 @@ fn compile_lambda(
     });
     let params_count = u16::try_from(lambda.params.len()).unwrap_or(u16::MAX);
     #[cfg(feature = "io")]
-    let wrap_io = lambda.ret_hint == Some(Hint::Io);
+    let wrap_io = matches!(lambda.ret_hint, Some(Hint::Io(_)));
     #[cfg(not(feature = "io"))]
     let wrap_io = false;
     c.emit_expr(&lambda.body, !wrap_io);
