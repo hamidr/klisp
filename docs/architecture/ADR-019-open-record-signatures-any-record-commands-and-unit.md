@@ -1,7 +1,7 @@
 ---
 id: ADR-019
 title: Open-record boundary signatures, open-record host commands, and unit type
-status: proposed
+status: accepted
 date: 2026-12-03
 status_date: 2026-12-03
 summary: Add BoundaryType::OpenRecord, CommandType::OpenRecord (with any_record()), and unit across Type, Value, and BoundaryType
