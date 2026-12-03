@@ -77,14 +77,46 @@ pub enum BoundaryType {
     Set(KeyType),
     /// Closed structural record with deterministic sorted field names.
     Record(BTreeMap<String, BoundaryType>),
+    /// Open structural record with required fields (parameter position only).
+    OpenRecord(BTreeMap<String, BoundaryType>),
     #[cfg(feature = "pipe")]
     Pipe(Box<BoundaryType>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Position {
+    Param,
+    Return,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BoundaryReject {
     Open,
     Unsupported,
+}
+
+fn is_boundary_key(key: &Key) -> bool {
+    matches!(key, Key::Int(_) | Key::Bool(_) | Key::Text(_))
+}
+
+pub(crate) fn is_boundary_value(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Text(_) | Value::Unit => true,
+        Value::Option(None) => true,
+        Value::Option(Some(inner)) => is_boundary_value(inner),
+        Value::List(list) => list.as_slice().iter().all(is_boundary_value),
+        Value::Tuple(vals) => vals.len() >= 2 && vals.iter().all(is_boundary_value),
+        Value::Map(map) => map
+            .iter()
+            .all(|(k, val)| is_boundary_key(k) && is_boundary_value(val)),
+        Value::Set(set) => set.iter().all(is_boundary_key),
+        Value::Record(rec) => !rec.is_empty() && rec.values().all(is_boundary_value),
+        Value::Char(_) | Value::Func(_) => false,
+        #[cfg(feature = "io")]
+        Value::Io(_) => false,
+        #[cfg(feature = "pipe")]
+        Value::Pipe(_) => false,
+    }
 }
 
 impl BoundaryType {
@@ -118,6 +150,11 @@ impl BoundaryType {
         BoundaryType::Record(fields)
     }
 
+    /// Builds an open structural record boundary type from required field names and types.
+    pub fn open_record(fields: BTreeMap<String, BoundaryType>) -> Self {
+        BoundaryType::OpenRecord(fields)
+    }
+
     /// Builds a stream pipeline boundary type `(pipe elem)`.
     #[cfg(feature = "pipe")]
     pub fn pipe(elem: BoundaryType) -> Self {
@@ -142,9 +179,30 @@ impl BoundaryType {
             | BoundaryType::List(inner)
             | BoundaryType::Map(_, inner) => inner.contains_pipe(),
             BoundaryType::Tuple(items) => items.iter().any(BoundaryType::contains_pipe),
-            BoundaryType::Record(fields) => fields.values().any(BoundaryType::contains_pipe),
+            BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
+                fields.values().any(BoundaryType::contains_pipe)
+            }
             #[cfg(feature = "pipe")]
             BoundaryType::Pipe(_) => true,
+        }
+    }
+
+    pub(crate) fn contains_open_record(&self) -> bool {
+        match self {
+            BoundaryType::Int
+            | BoundaryType::Float
+            | BoundaryType::Bool
+            | BoundaryType::Text
+            | BoundaryType::Unit
+            | BoundaryType::Set(_) => false,
+            BoundaryType::Option(inner)
+            | BoundaryType::List(inner)
+            | BoundaryType::Map(_, inner) => inner.contains_open_record(),
+            BoundaryType::Tuple(items) => items.iter().any(BoundaryType::contains_open_record),
+            BoundaryType::Record(fields) => fields.values().any(BoundaryType::contains_open_record),
+            BoundaryType::OpenRecord(_) => true,
+            #[cfg(feature = "pipe")]
+            BoundaryType::Pipe(elem) => elem.contains_open_record(),
         }
     }
 
@@ -180,6 +238,16 @@ impl BoundaryType {
                         .iter()
                         .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
             }
+            (BoundaryType::OpenRecord(field_tys), Value::Record(rec)) => {
+                !field_tys.is_empty()
+                    && field_tys
+                        .iter()
+                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
+                    && rec
+                        .iter()
+                        .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
+                        .all(|(_, val)| is_boundary_value(val))
+            }
             #[cfg(feature = "pipe")]
             (BoundaryType::Pipe(_), Value::Pipe(_)) => true,
             _ => false,
@@ -201,7 +269,7 @@ impl BoundaryType {
             }
             BoundaryType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
             BoundaryType::Set(k) => Type::Set(Box::new(k.to_type())),
-            BoundaryType::Record(fields) => Type::Record(
+            BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => Type::Record(
                 fields
                     .iter()
                     .map(|(k, v)| (Arc::from(k.as_str()), v.to_type()))
@@ -213,45 +281,52 @@ impl BoundaryType {
         }
     }
 
-    fn from_type(t: &Type) -> Result<BoundaryType, BoundaryReject> {
+    fn from_type(t: &Type, pos: Position) -> Result<BoundaryType, BoundaryReject> {
         match t {
             Type::Int => Ok(BoundaryType::Int),
             Type::Float => Ok(BoundaryType::Float),
             Type::Bool => Ok(BoundaryType::Bool),
             Type::Text => Ok(BoundaryType::Text),
             Type::Unit => Ok(BoundaryType::Unit),
-            Type::Option(inner) => Ok(BoundaryType::option(Self::from_type(inner)?)),
-            Type::List(elem) => Ok(BoundaryType::list(Self::from_type(elem)?)),
+            Type::Option(inner) => Ok(BoundaryType::option(Self::from_type(inner, pos)?)),
+            Type::List(elem) => Ok(BoundaryType::list(Self::from_type(elem, pos)?)),
             Type::Tuple(items) => {
                 if items.len() < 2 {
                     return Err(BoundaryReject::Unsupported);
                 }
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(Self::from_type(item)?);
+                    out.push(Self::from_type(item, pos)?);
                 }
                 Ok(BoundaryType::tuple(out))
             }
             Type::Map(k, v) => Ok(BoundaryType::map(
                 KeyType::from_type(k)?,
-                Self::from_type(v)?,
+                Self::from_type(v, pos)?,
             )),
             Type::Set(k) => Ok(BoundaryType::set(KeyType::from_type(k)?)),
             Type::Record(fields, tail) => {
                 if tail.is_some() {
-                    return Err(BoundaryReject::Open);
+                    if pos == Position::Return || fields.is_empty() {
+                        return Err(BoundaryReject::Open);
+                    }
+                    let mut out = BTreeMap::new();
+                    for (k, v) in fields {
+                        out.insert(k.to_string(), Self::from_type(v, pos)?);
+                    }
+                    return Ok(BoundaryType::open_record(out));
                 }
                 if fields.is_empty() {
                     return Err(BoundaryReject::Unsupported);
                 }
                 let mut out = BTreeMap::new();
                 for (k, v) in fields {
-                    out.insert(k.to_string(), Self::from_type(v)?);
+                    out.insert(k.to_string(), Self::from_type(v, pos)?);
                 }
                 Ok(BoundaryType::record(out))
             }
             #[cfg(feature = "pipe")]
-            Type::Pipe(elem) => Ok(BoundaryType::pipe(Self::from_type(elem)?)),
+            Type::Pipe(elem) => Ok(BoundaryType::pipe(Self::from_type(elem, pos)?)),
             Type::Var(_) => Err(BoundaryReject::Open),
             _ => Err(BoundaryReject::Unsupported),
         }
@@ -284,6 +359,21 @@ impl fmt::Display for BoundaryType {
                         f.write_str(" ")?;
                     }
                     write!(f, ":{k} {v}")?;
+                }
+                f.write_str("}")
+            }
+            BoundaryType::OpenRecord(fields) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, ":{k} {v}")?;
+                }
+                if fields.is_empty() {
+                    f.write_str("...")?;
+                } else {
+                    f.write_str(", ...")?;
                 }
                 f.write_str("}")
             }
@@ -341,7 +431,7 @@ const OPEN_HINT: &str = "use it in the body or add a hint such as ^int";
 pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Signature, Diagnostic> {
     let mut params = Vec::with_capacity(inferred.params.len());
     for (ty, param) in inferred.params.iter().zip(&lambda.params) {
-        match BoundaryType::from_type(ty) {
+        match BoundaryType::from_type(ty, Position::Param) {
             Ok(k) => params.push(k),
             Err(BoundaryReject::Open) => {
                 return Err(Diagnostic::new(
@@ -383,7 +473,7 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
         Type::Option(inner) => (inner.as_ref(), true),
         other => (other, false),
     };
-    match BoundaryType::from_type(inner) {
+    match BoundaryType::from_type(inner, Position::Return) {
         Ok(ret) => Ok(Signature {
             params,
             ret,
@@ -542,14 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn given_open_record_or_open_list_or_unsupported_type_when_declared_then_refused() {
-        let open_rec = declare("f", "(fn [r] (+ (:age r) 1))").unwrap_err();
-        assert!(
-            open_rec.message.contains("open"),
-            "expected open type error for open record, got: {}",
-            open_rec.message
-        );
-
+    fn given_open_list_or_unsupported_type_when_declared_then_refused() {
         let open_list = declare("f", "(fn [] '())").unwrap_err();
         assert!(
             open_list.message.contains("open"),
@@ -569,6 +652,265 @@ mod tests {
             fn_ret.message.contains("not a boundary type"),
             "expected non-boundary error for function return, got: {}",
             fn_ret.message
+        );
+    }
+
+    #[test]
+    fn given_open_record_param_when_declared_without_annotation_then_exports_open_record_and_runs()
+    {
+        let f = declare("format_event", "(fn [ev] (str (:event ev) (:email ev)))")
+            .expect("open record param should declare without annotation");
+        let expected_fields = BTreeMap::from([
+            ("email".to_string(), super::BoundaryType::Text),
+            ("event".to_string(), super::BoundaryType::Text),
+        ]);
+        assert_eq!(
+            f.signature().params,
+            vec![super::BoundaryType::OpenRecord(expected_fields)]
+        );
+        assert_eq!(f.signature().ret, super::BoundaryType::Text);
+        assert_eq!(
+            f.signature().to_string(),
+            "({:email text :event text, ...}) -> text"
+        );
+
+        let mut rec = BTreeMap::new();
+        rec.insert(Arc::from("event"), Value::text("signup:"));
+        rec.insert(Arc::from("email"), Value::text("ada@example.com"));
+        rec.insert(Arc::from("extra_unit"), Value::Unit);
+        rec.insert(Arc::from("extra_int"), Value::Int(42));
+        rec.insert(Arc::from("extra_opt"), Value::some(Value::Bool(true)));
+        rec.insert(
+            Arc::from("extra_list"),
+            Value::list(vec![Value::Float(1.5), Value::Float(2.5)]),
+        );
+        rec.insert(
+            Arc::from("extra_tuple"),
+            Value::tuple(vec![Value::Int(1), Value::text("x")]),
+        );
+        rec.insert(
+            Arc::from("extra_map"),
+            Value::map([(crate::Key::Text(Arc::from("k")), Value::Int(9))]),
+        );
+        rec.insert(Arc::from("extra_set"), Value::set([crate::Key::Int(7)]));
+        let mut nested = BTreeMap::new();
+        nested.insert(Arc::from("ok"), Value::Bool(true));
+        rec.insert(Arc::from("extra_rec"), Value::record(nested));
+
+        let out = f
+            .call(&[Value::record(rec)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("call with valid extra boundary fields should succeed");
+        assert_eq!(out, Value::text("signup:ada@example.com"));
+
+        let restored = CompiledFn::from_artifact_text(&f.to_artifact_text())
+            .expect("open record signature artifact should round-trip");
+        assert_eq!(restored.signature(), f.signature());
+    }
+
+    #[test]
+    fn given_nested_open_record_params_when_declared_then_exports_nested_open_records() {
+        let f_nested = declare("city_tag", r#"(fn [ev] (str (:city (:address ev)) "!"))"#)
+            .expect("nested open record param should declare");
+        assert_eq!(
+            f_nested.signature().to_string(),
+            "({:address {:city text, ...}, ...}) -> text"
+        );
+
+        let f_list = declare(
+            "emails",
+            r#"(fn [evs] (fold (fn [acc s] (str acc s)) "" (map :email evs)))"#,
+        )
+        .expect("list of open records param should declare");
+        assert_eq!(
+            f_list.signature().to_string(),
+            "((list {:email text, ...})) -> text"
+        );
+
+        let f_opt = declare(
+            "opt_email",
+            r#"(fn [ev] (match ev (some r) (str (:email r) "") nil ""))"#,
+        )
+        .expect("option of open record param should declare");
+        assert_eq!(
+            f_opt.signature().to_string(),
+            "((option {:email text, ...})) -> text"
+        );
+
+        let f_tuple = declare("pair_age", "(fn [p] (+ (:age (fst p)) (snd p)))")
+            .expect("tuple with open record param should declare");
+        assert_eq!(
+            f_tuple.signature().to_string(),
+            "((tuple {:age int, ...} int)) -> int"
+        );
+
+        for f in [&f_nested, &f_list, &f_opt, &f_tuple] {
+            let restored = CompiledFn::from_artifact_text(&f.to_artifact_text())
+                .expect("nested open record artifact should round-trip");
+            assert_eq!(restored.signature(), f.signature());
+        }
+    }
+
+    #[test]
+    fn given_open_record_matches_value_when_checked_then_validates_required_and_extra_fields() {
+        let open_ty = super::BoundaryType::open_record(BTreeMap::from([(
+            "email".to_string(),
+            super::BoundaryType::Text,
+        )]));
+
+        let mut ok_rec = BTreeMap::new();
+        ok_rec.insert(Arc::from("email"), Value::text("ada@example.com"));
+        ok_rec.insert(Arc::from("extra"), Value::Unit);
+        assert!(open_ty.matches_value(&Value::record(ok_rec)));
+
+        let mut missing_rec = BTreeMap::new();
+        missing_rec.insert(Arc::from("other"), Value::Int(1));
+        assert!(!open_ty.matches_value(&Value::record(missing_rec)));
+
+        let mut wrong_type_rec = BTreeMap::new();
+        wrong_type_rec.insert(Arc::from("email"), Value::Int(123));
+        assert!(!open_ty.matches_value(&Value::record(wrong_type_rec)));
+
+        let mut char_extra_rec = BTreeMap::new();
+        char_extra_rec.insert(Arc::from("email"), Value::text("a@b.c"));
+        char_extra_rec.insert(Arc::from("ch"), Value::Char('x'));
+        assert!(!open_ty.matches_value(&Value::record(char_extra_rec)));
+
+        let mut func_extra_rec = BTreeMap::new();
+        func_extra_rec.insert(Arc::from("email"), Value::text("a@b.c"));
+        func_extra_rec.insert(
+            Arc::from("fn"),
+            Value::Func(crate::value::Func(crate::value::Callable::Builtin(
+                crate::builtins::Builtin::Add,
+            ))),
+        );
+        assert!(!open_ty.matches_value(&Value::record(func_extra_rec)));
+
+        #[cfg(feature = "pipe")]
+        {
+            let mut pipe_extra_rec = BTreeMap::new();
+            pipe_extra_rec.insert(Arc::from("email"), Value::text("a@b.c"));
+            pipe_extra_rec.insert(
+                Arc::from("p"),
+                Value::pipe(crate::value::PipeVal::new(crate::value::PipeHead::Empty)),
+            );
+            assert!(!open_ty.matches_value(&Value::record(pipe_extra_rec)));
+        }
+
+        let empty_open_ty = super::BoundaryType::open_record(BTreeMap::new());
+        let mut non_empty_rec = BTreeMap::new();
+        non_empty_rec.insert(Arc::from("email"), Value::text("a@b.c"));
+        assert!(!empty_open_ty.matches_value(&Value::record(non_empty_rec)));
+    }
+
+    #[test]
+    fn given_empty_or_unannotated_or_return_open_record_when_declared_then_rejected() {
+        let unused_param = declare("f", "(fn [ev] 1)").unwrap_err();
+        assert!(
+            unused_param.message.contains("open"),
+            "expected open error for unused param, got: {}",
+            unused_param.message
+        );
+
+        let unannotated_field = declare("f", "(fn [ev] (:email ev))").unwrap_err();
+        assert!(
+            unannotated_field.message.contains("open"),
+            "expected open error for unannotated field, got: {}",
+            unannotated_field.message
+        );
+
+        let nested_unannotated = declare("f", "(fn [ev] (:city (:address ev)))").unwrap_err();
+        assert!(
+            nested_unannotated.message.contains("open"),
+            "expected open error for nested unannotated field, got: {}",
+            nested_unannotated.message
+        );
+
+        let list_unannotated = declare("f", "(fn [evs] (map :email evs))").unwrap_err();
+        assert!(
+            list_unannotated.message.contains("open"),
+            "expected open error for list unannotated field, got: {}",
+            list_unannotated.message
+        );
+
+        let ret_top = declare("f", "(fn [ev] (if (> (:age ev) 0) ev ev))").unwrap_err();
+        assert!(
+            ret_top.message.contains("result has an open type"),
+            "expected return open error, got: {}",
+            ret_top.message
+        );
+
+        let ret_opt = declare("f", "(fn [ev] (if (> (:age ev) 0) (some ev) nil))").unwrap_err();
+        assert!(
+            ret_opt.message.contains("result has an open type"),
+            "expected option return open error, got: {}",
+            ret_opt.message
+        );
+
+        let ret_list =
+            declare("f", "(fn [ev] (if (> (:age ev) 0) (cons ev '()) '()))").unwrap_err();
+        assert!(
+            ret_list.message.contains("result has an open type"),
+            "expected list return open error, got: {}",
+            ret_list.message
+        );
+
+        let ret_tuple = declare("f", "(fn [ev] [(+ (:age ev) 1) ev])").unwrap_err();
+        assert!(
+            ret_tuple.message.contains("result has an open type"),
+            "expected tuple return open error, got: {}",
+            ret_tuple.message
+        );
+
+        let ret_rec = declare("f", "(fn [ev] {:age (+ (:age ev) 1) :raw ev})").unwrap_err();
+        assert!(
+            ret_rec.message.contains("result has an open type"),
+            "expected record return open error, got: {}",
+            ret_rec.message
+        );
+    }
+
+    #[test]
+    fn given_closed_vs_open_record_boundary_when_displayed_and_serialized_then_distinct() {
+        let closed = super::BoundaryType::record(BTreeMap::from([(
+            "email".to_string(),
+            super::BoundaryType::Text,
+        )]));
+        let open = super::BoundaryType::open_record(BTreeMap::from([(
+            "email".to_string(),
+            super::BoundaryType::Text,
+        )]));
+        assert_eq!(closed.to_string(), "{:email text}");
+        assert_eq!(open.to_string(), "{:email text, ...}");
+        assert_ne!(closed, open);
+
+        let f_closed = declare("f_closed", "(fn [^{:email text} ev] (:email ev))").unwrap();
+        let f_open = declare("f_open", r#"(fn [ev] (str (:email ev) ""))"#).unwrap();
+        let closed_art = f_closed.to_artifact_text();
+        let open_art = f_open.to_artifact_text();
+        assert!(closed_art.contains(r#"["record" [["email" "text"]]]"#));
+        assert!(open_art.contains(r#"["open_record" [["email" "text"]]]"#));
+        assert_eq!(
+            CompiledFn::from_artifact_text(&closed_art)
+                .unwrap()
+                .signature(),
+            f_closed.signature()
+        );
+        assert_eq!(
+            CompiledFn::from_artifact_text(&open_art)
+                .unwrap()
+                .signature(),
+            f_open.signature()
+        );
+
+        let tampered_ret = open_art.replace(
+            r#":ret "text""#,
+            r#":ret ["open_record" [["email" "text"]]]"#,
+        );
+        let err = CompiledFn::from_artifact_text(&tampered_ret).unwrap_err();
+        assert!(
+            matches!(err, crate::ArtifactError::InvalidFormat(ref msg) if msg.contains("open record")),
+            "expected invalid format for open record in ret, got: {err:?}"
         );
     }
 

@@ -440,7 +440,10 @@ fn row_polymorphic_module_defs_instantiate_across_distinct_record_shapes() {
     let m = declare_module(&Dialect::new(), "row_poly_mod", source)
         .unwrap_or_else(|d| panic!("{}", d.render("row_poly_mod", source)));
 
-    assert!(m.get("adult?").is_none());
+    let adult = m
+        .get("adult?")
+        .expect("open-record param def is now a boundary function");
+    assert_eq!(adult.signature().to_string(), "({:age int, ...}) -> bool");
     assert!(m.get("bump_age").is_none());
     let check = m.get("check_two").expect("scalar boundary def is public");
     assert_eq!(check.signature().to_string(), "(int, int) -> int");

@@ -157,20 +157,8 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
             write_str(out, k.name());
             out.push(']');
         }
-        BoundaryType::Record(fields) => {
-            out.push_str("[\"record\" [");
-            for (i, (k, v)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push('[');
-                write_str(out, k);
-                out.push(' ');
-                write_boundary_type(out, v);
-                out.push(']');
-            }
-            out.push_str("]]");
-        }
+        BoundaryType::Record(fields) => write_boundary_record(out, "record", fields),
+        BoundaryType::OpenRecord(fields) => write_boundary_record(out, "open_record", fields),
         #[cfg(feature = "pipe")]
         BoundaryType::Pipe(elem) => {
             out.push_str("[\"pipe\" ");
@@ -178,6 +166,23 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
             out.push(']');
         }
     }
+}
+
+fn write_boundary_record(out: &mut String, tag: &str, fields: &BTreeMap<String, BoundaryType>) {
+    out.push('[');
+    write_str(out, tag);
+    out.push_str(" [");
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push('[');
+        write_str(out, k);
+        out.push(' ');
+        write_boundary_type(out, v);
+        out.push(']');
+    }
+    out.push_str("]]");
 }
 
 #[cfg(feature = "io")]
@@ -1355,7 +1360,12 @@ fn decode_boundary_node(node: &Node) -> Result<BoundaryType, ArtifactError> {
                     decode_boundary_node(&items[2])?,
                 )),
                 "set" if items.len() == 2 => Ok(BoundaryType::set(decode_key_type(&items[1])?)),
-                "record" if items.len() == 2 => decode_boundary_record(&items[1]),
+                "record" if items.len() == 2 => Ok(BoundaryType::record(
+                    decode_boundary_record_fields(&items[1])?,
+                )),
+                "open_record" if items.len() == 2 => Ok(BoundaryType::open_record(
+                    decode_boundary_record_fields(&items[1])?,
+                )),
                 #[cfg(feature = "pipe")]
                 "pipe" if items.len() == 2 => {
                     Ok(BoundaryType::pipe(decode_boundary_node(&items[1])?))
@@ -1371,7 +1381,9 @@ fn decode_boundary_node(node: &Node) -> Result<BoundaryType, ArtifactError> {
     }
 }
 
-fn decode_boundary_record(node: &Node) -> Result<BoundaryType, ArtifactError> {
+fn decode_boundary_record_fields(
+    node: &Node,
+) -> Result<BTreeMap<String, BoundaryType>, ArtifactError> {
     let NodeKind::Vector(fnodes, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "expected record field vector".into(),
@@ -1411,7 +1423,7 @@ fn decode_boundary_record(node: &Node) -> Result<BoundaryType, ArtifactError> {
             ));
         }
     }
-    Ok(BoundaryType::record(fields))
+    Ok(fields)
 }
 
 /// Extracts the macro-free `:expanded` klisp source from a serialized
@@ -1482,6 +1494,11 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         ));
     };
     let ret = decode_boundary_node(ret_node)?;
+    if ret.contains_open_record() {
+        return Err(ArtifactError::InvalidFormat(
+            "open record is not allowed in return position".to_string(),
+        ));
+    }
     let ret_optional = decode_bool_field(sig_pairs, "ret_optional")?;
     #[cfg(feature = "io")]
     let ret_io = find_field(sig_pairs, "ret_io")

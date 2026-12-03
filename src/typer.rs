@@ -2378,11 +2378,31 @@ mod tests {
             ret: Type::Int,
             partial_arities: PartialArities::new(),
         };
-        let err = crate::signature::from_inferred(&open_inf, &lambda).unwrap_err();
+        let open_sig = crate::signature::from_inferred(&open_inf, &lambda).unwrap();
+        assert_eq!(open_sig.to_string(), "({:age int, ...}) -> int");
+
+        let open_ret_inf = Inferred {
+            params: vec![rec(&[("age", Type::Int)], Some(0))],
+            ret: rec(&[("age", Type::Int)], Some(0)),
+            partial_arities: PartialArities::new(),
+        };
+        let err = crate::signature::from_inferred(&open_ret_inf, &lambda).unwrap_err();
         assert!(
-            err.message.contains("parameter `u` has an open type"),
+            err.message.contains("the result has an open type"),
             "{}",
             err.message
+        );
+
+        let empty_open_inf = Inferred {
+            params: vec![rec(&[], Some(0))],
+            ret: Type::Int,
+            partial_arities: PartialArities::new(),
+        };
+        let empty_err = crate::signature::from_inferred(&empty_open_inf, &lambda).unwrap_err();
+        assert!(
+            empty_err.message.contains("parameter `u` has an open type"),
+            "{}",
+            empty_err.message
         );
     }
 }
