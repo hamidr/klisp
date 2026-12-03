@@ -1486,8 +1486,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let split = stack.len() - count;
                             if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
                                 let res = res?;
-                                stack.truncate(split);
                                 if is_tail {
+                                    stack.truncate(split);
                                     if let Some(popped) = frames.pop() {
                                         self.release_frame_owned(popped);
                                     }
@@ -1498,7 +1498,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     stack.push(res);
                                     return Ok(None);
                                 }
-                                stack.push(res);
+                                if count > 0 {
+                                    stack[split] = res;
+                                    stack.truncate(split + 1);
+                                } else {
+                                    stack.push(res);
+                                }
                                 continue;
                             }
                             let args = stack.split_off(split);

@@ -1298,6 +1298,7 @@ impl Value {
         }
     }
 
+    #[inline]
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),

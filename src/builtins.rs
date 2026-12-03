@@ -281,6 +281,7 @@ fn finite(x: f64, pos: Pos) -> Result<Value, Stop> {
     }
 }
 
+#[inline]
 fn arithmetic(b: Builtin, args: &[Value], pos: Pos) -> Result<Value, Stop> {
     match args {
         [Value::Int(x), Value::Int(y)] => match b {
@@ -323,6 +324,7 @@ fn equal(a: &Value, b: &Value) -> bool {
 }
 
 impl Machine<'_, '_> {
+    #[inline]
     pub(crate) fn try_builtin_slice(
         &mut self,
         b: Builtin,
