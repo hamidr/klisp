@@ -115,11 +115,14 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 - `typer.rs` performs Hindley-Milner inference with let-polymorphism and
   row-polymorphic structural records (ADR-018).
 - Top-level `CompiledFn` signatures are validated against `BoundaryType`
-  (scalars, optional returns, `(io T)`); internal-only types (lists, maps,
-  sets, closures, polymorphic variables) are rejected at the top-level boundary
-  and kept private in `Module`s.
-- Host commands and pipe sources use `CommandType`, which additionally permits
-  non-empty closed records and structured collections.
+  (scalars, `unit`, containers, closed `Record`, parameter-position
+  `OpenRecord`, optional returns, `(io T)`, and `(pipe T)`); internal-only
+  types (closures, `char`, unresolved polymorphic variables, open-record
+  returns) are rejected at the top-level boundary and kept private in
+  `Module`s.
+- Host commands and pipe sources use `CommandType` (`Scalar`,
+  `CommandType::unit()`, closed `Record`, parameter-position `OpenRecord` /
+  `CommandType::any_record()`, and structured collections).
 
 ## Artifacts and Fallback
 

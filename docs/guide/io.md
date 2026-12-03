@@ -99,8 +99,31 @@ at the storage layer.
 
 ## Structural records across the IO boundary
 
-Host commands can accept and return non-empty closed typed records using
-`CommandType::record` and `Value::record`:
+Host commands (and `pipe_source` signatures) can accept and return non-empty
+closed typed records using `CommandType::record` and `Value::record`. In
+parameter positions, commands can also accept open records:
+
+- **`CommandType::any_record()`**: accepts any non-empty record whose fields
+  all have concrete boundary-serializable types (useful for generic structured
+  write commands such as `(db/insert "audit" {:entity 1 :msg "ok"})`).
+- **`CommandType::open_record(req)` / `CommandType::OpenRecord(req)`**:
+  partially typed open record requiring specific fields (`req`) plus any
+  boundary-valid extra fields.
+
+Open-record command rules:
+
+- **Parameter position only**: `CommandType::OpenRecord` anywhere in a command
+  or pipe-source return type (including nested in `List`, `Option`, `Tuple`,
+  `Map`, or `Record`) is rejected at compile/declare time with a `Diagnostic`.
+  Placing `BoundaryType::OpenRecord` inside `CommandType::Scalar` or
+  `CommandType::Option` is also rejected.
+- **Strict static field checking**: every field passed to an open-record
+  command parameter must have a concrete boundary-valid type (scalars, `unit`,
+  options, lists, maps, sets, tuples, or nested records). Closures, pipes, IO
+  handles, empty records, and unresolved polymorphic values (such as bare
+  `nil` or `'()` without a concrete type) are rejected.
+- **Durability**: open-record command arguments round-trip unchanged through
+  `Journal` and `IoCache` serialization.
 
 ```rust
 use klisp::{
@@ -151,4 +174,60 @@ assert_eq!(
     step1.result.unwrap(),
     StepResult::Done(Value::text("adult:ada"))
 );
+```
+
+## Fire-and-forget commands (`unit`)
+
+Side-effect-only host commands can return `CommandType::unit()` (a helper for
+`CommandType::Scalar(BoundaryType::Unit)`), so direct-style `^(io _)` functions
+and `io/do` workflows can end with `(! (log/info ...))` and return `(io unit)`
+without returning dummy `int` or `text` values:
+
+```rust
+use klisp::{
+    declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache, Journal,
+    StepResult, Value, DEFAULT_FUEL,
+};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+let dialect = Dialect::new().command(CommandSig::new(
+    "audit/write",
+    vec![
+        CommandType::Scalar(BoundaryType::Text),
+        CommandType::any_record(),
+    ],
+    CommandType::unit(),
+));
+
+let on_signup = declare_with(
+    &dialect,
+    "on_signup",
+    r#"(fn ^(io _) [ev]
+         (! (audit/write "signup" {:email (str "" (:email ev)) :ok true})))"#,
+)
+.expect("valid open-record unit IO function");
+
+assert_eq!(
+    on_signup.signature().to_string(),
+    "({:email text, ...}) -> (io unit)"
+);
+
+let args = [Value::record(BTreeMap::from([
+    (Arc::from("email"), Value::text("ada@example.test")),
+    (Arc::from("source"), Value::text("web")),
+]))];
+let mut journal = Journal::new();
+let mut cache = IoCache::new();
+let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+let step0 = on_signup.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    panic!("expected audit/write command");
+};
+assert_eq!(command.name, "audit/write");
+
+journal.push(command.name, command.args, Value::Unit);
+let step1 = on_signup.step_cached(&args, &journal, &mut cache, &limits);
+assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Unit));
 ```

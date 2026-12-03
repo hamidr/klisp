@@ -69,6 +69,7 @@ pub enum BoundaryType {
     Float,
     Bool,
     Text,
+    /// Zero-payload `unit` type (`unit` literal, `^unit` hint).
     Unit,
     Option(Box<BoundaryType>),
     List(Box<BoundaryType>),
@@ -78,6 +79,12 @@ pub enum BoundaryType {
     /// Closed structural record with deterministic sorted field names.
     Record(BTreeMap<String, BoundaryType>),
     /// Open structural record with required fields (parameter position only).
+    ///
+    /// Formatted as `{:field type, ...}` (distinct from closed `{:field type}`).
+    /// Allowed at top-level parameter positions and recursively inside `List`,
+    /// `Option`, `Tuple`, and outer `OpenRecord` parameters; rejected in return
+    /// position. Accepts any [`Value::Record`] containing all required fields
+    /// plus extra boundary-valid fields (no closures, pipes, or IO handles).
     OpenRecord(BTreeMap<String, BoundaryType>),
     #[cfg(feature = "pipe")]
     Pipe(Box<BoundaryType>),
@@ -151,6 +158,31 @@ impl BoundaryType {
     }
 
     /// Builds an open structural record boundary type from required field names and types.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use klisp::{declare, BoundaryType, Limits, Value, DEFAULT_FUEL};
+    /// use std::collections::BTreeMap;
+    /// use std::sync::Arc;
+    ///
+    /// let mailto = declare("mailto", r#"(fn [ev] (str "mailto:" (:email ev)))"#).unwrap();
+    /// assert_eq!(
+    ///     mailto.signature().params,
+    ///     vec![BoundaryType::open_record(BTreeMap::from([(
+    ///         "email".to_string(),
+    ///         BoundaryType::Text,
+    ///     )]))],
+    /// );
+    /// assert_eq!(mailto.signature().to_string(), "({:email text, ...}) -> text");
+    ///
+    /// let ev = Value::record(BTreeMap::from([
+    ///     (Arc::from("email"), Value::text("ada@example.test")),
+    ///     (Arc::from("extra"), Value::Int(1)),
+    /// ]));
+    /// let out = mailto.call(&[ev], &Limits::unbounded(DEFAULT_FUEL));
+    /// assert_eq!(out.result.unwrap(), Value::text("mailto:ada@example.test"));
+    /// ```
     pub fn open_record(fields: BTreeMap<String, BoundaryType>) -> Self {
         BoundaryType::OpenRecord(fields)
     }

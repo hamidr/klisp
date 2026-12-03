@@ -6,9 +6,10 @@ Requires the `modules`, `include`, and/or `fs-loader` Cargo features.
 
 `declare_module` compiles a source containing multiple `(def name (fn ...))`
 definitions with mutual recursion. Functions whose inferred signatures are
-valid boundary types are exported on the returned `Module` (`module.get(name)`);
-helpers with non-boundary signatures (such as functions returning internal lists
-or polymorphic closures) stay private to the module.
+valid boundary types (including `unit` and parameter-position open records) are
+exported on the returned `Module` (`module.get(name)`); helpers with
+non-boundary signatures (such as unresolved polymorphic parameters, open-record
+returns, or closures) stay private to the module.
 
 ## Sharing code with `include` and `fs-loader`
 

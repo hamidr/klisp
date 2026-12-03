@@ -51,15 +51,16 @@ limits. Builder methods:
 
 ## Values and types
 
-- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Nil`, `Some`,
-  `List`, `Tuple`, `Record`, `Map`, `Set`, `Func`, `Pipe`, etc.).
+- `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Unit`, `Nil`,
+  `Some`, `List`, `Tuple`, `Record`, `Map`, `Set`, `Func`, `Pipe`, etc.).
 - `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
-  `Text`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`, and
-  feature-gated `Pipe`).
+  `Text`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`,
+  parameter-position `OpenRecord`, and feature-gated `Pipe`).
 - `KeyType`: scalar key types (`Int`, `Bool`, `Text`) for `BoundaryType::Map`,
   `BoundaryType::Set`, and `CommandType::Map`.
-- `CommandType` (`io`): command parameter and return types (`Scalar`, `Record`,
-  lists, maps, sets, options, tuples).
+- `CommandType` (`io`): command parameter and return types (`Scalar`,
+  `CommandType::unit()`, closed `Record`, parameter-position `OpenRecord` /
+  `CommandType::any_record()`, lists, maps, options, tuples).
 
 ## Artifacts and version-agnostic fallback
 

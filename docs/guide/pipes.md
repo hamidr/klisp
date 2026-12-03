@@ -11,7 +11,9 @@ driver executes under explicit resource limits.
 
 ### Sources
 
-- Host sources registered via `Dialect::pipe_source(CommandSig)`
+- Host sources registered via `Dialect::pipe_source(CommandSig)` (parameters
+  may use `CommandType::OpenRecord` / `CommandType::any_record()`; stream
+  element return types must remain closed)
 - Pure constructors: `pipe/from_list`, `pipe/empty`, `pipe/once`,
   `pipe/iterate`, `pipe/unfold`
 

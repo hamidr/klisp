@@ -25,11 +25,21 @@ pub enum CommandType {
     /// Closed structural record with named fields and typed values.
     Record(BTreeMap<String, CommandType>),
     /// Open structural record with required fields and boundary-valid extra fields (parameter position only).
+    ///
+    /// Validated at compile/declare time for both IO commands and pipe sources:
+    /// rejected anywhere in return position, and `BoundaryType::OpenRecord` is
+    /// rejected inside `CommandType::Scalar` or `CommandType::Option`. At each
+    /// call site, passed records must be non-empty with concrete boundary-valid
+    /// field types (no closures, pipes, IO handles, or unresolved polymorphic
+    /// values).
     OpenRecord(BTreeMap<String, CommandType>),
 }
 
 impl CommandType {
     /// Builds the `unit` command type (`CommandType::Scalar(BoundaryType::Unit)`).
+    ///
+    /// Use this as the return type of fire-and-forget host commands so `^(io _)`
+    /// functions can return `(io unit)` without dummy values.
     pub fn unit() -> Self {
         CommandType::Scalar(BoundaryType::Unit)
     }
@@ -57,6 +67,52 @@ impl CommandType {
     }
 
     /// Builds an open structural record command type accepting any non-empty boundary-valid record.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use klisp::{
+    ///     declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, Journal,
+    ///     StepResult, Value, DEFAULT_FUEL,
+    /// };
+    /// use std::collections::BTreeMap;
+    /// use std::sync::Arc;
+    ///
+    /// let dialect = Dialect::new().command(CommandSig::new(
+    ///     "audit/write",
+    ///     vec![
+    ///         CommandType::Scalar(BoundaryType::Text),
+    ///         CommandType::any_record(),
+    ///     ],
+    ///     CommandType::unit(),
+    /// ));
+    ///
+    /// let f = declare_with(
+    ///     &dialect,
+    ///     "record_event",
+    ///     r#"(fn ^(io _) [ev]
+    ///          (! (audit/write "signup" {:email (str "" (:email ev)) :ok true})))"#,
+    /// )
+    /// .unwrap();
+    /// assert_eq!(f.signature().to_string(), "({:email text, ...}) -> (io unit)");
+    ///
+    /// let args = [Value::record(BTreeMap::from([
+    ///     (Arc::from("email"), Value::text("ada@example.test")),
+    ///     (Arc::from("id"), Value::Int(7)),
+    /// ]))];
+    /// let mut journal = Journal::new();
+    /// let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    ///
+    /// let step0 = f.step(&args, &journal, &limits);
+    /// let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    ///     panic!("expected audit/write command");
+    /// };
+    /// journal.push(command.name, command.args, Value::Unit);
+    ///
+    /// let restored = Journal::from_text(&journal.to_text()).unwrap();
+    /// let step1 = f.step(&args, &restored, &limits);
+    /// assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Unit));
+    /// ```
     pub fn any_record() -> Self {
         CommandType::OpenRecord(BTreeMap::new())
     }

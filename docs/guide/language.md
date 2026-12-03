@@ -14,12 +14,14 @@ boundary types:
 - `float`: finite 64-bit floating point (`f64`, NaN and infinity rejected)
 - `bool`: boolean (`true` / `false`)
 - `text`: UTF-8 string
+- `unit`: zero-payload unit value (`unit` literal, `^unit` hint)
 - Homogeneous lists (`(list T)`), fixed-arity tuples (`(tuple T1 T2 ...)`),
-  typed maps (`(map K V)`), typed sets (`(set K)`), and non-empty closed
-  structural records (`{:k1 T1 :k2 T2}`)
+  typed maps (`(map K V)`), typed sets (`(set K)`), non-empty closed
+  structural records (`{:k1 T1 :k2 T2}`), and parameter-position open
+  structural records (`{:k1 T1, ...}`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
   and `(some x)`)
-- `(io T)` actions (with the `io` feature)
+- `(io T)` actions (with the `io` feature), including fire-and-forget `(io unit)`
 - `(pipe T)` stream blueprints (with the `pipe` feature)
 
 ### Internal types
@@ -37,7 +39,7 @@ Inside functions and across internal helpers, klisp supports:
 
 ## Core forms
 
-- `fn`: anonymous functions with optional return type hints (`^int`,
+- `fn`: anonymous functions with optional return type hints (`^int`, `^unit`,
   `^{:age int :name text}`, `^(io _)`) and tuple/record parameter destructuring.
 - `let`: sequential local bindings with irrefutable pattern destructuring.
 - `loop` and `recur`: O(1)-stack tail-recursive iteration.
@@ -74,6 +76,18 @@ memory accounting:
   refutable nested sub-patterns in `match`).
 - **Closed record type hints**: Annotate `fn` parameters or returns (and `defn`
   returns) with closed record hints such as `^{:age int :name text}`.
+- **Open-record boundary parameters**: Top-level functions that only read a
+  subset of fields with concrete inferred types (such as
+  `(fn [ev] (str "mailto:" (:email ev)))` or
+  `(fn ^text [ev] (:city (:address ev)))`) compile without `^{...}`
+  annotations and export `BoundaryType::OpenRecord` (formatted
+  `{:email text, ...}`). Open records are allowed at top-level parameter
+  positions and nested inside `List`, `Option`, `Tuple`, and outer
+  `OpenRecord` parameters. At call time, the host may pass any
+  `Value::Record` containing the required fields plus extra boundary-valid
+  fields (no closures, pipes, or IO handles). Empty open records, accessed
+  fields with unresolved polymorphic types, and open records in return
+  position are still rejected at the boundary.
 - **Same-type updates**: `(assoc u :age 31)` (with one or more `:k v` pairs)
   and `(update u :age f)` require every updated field to exist in the record's
   type and preserve its type, catching field-name typos at compile time. With
@@ -105,6 +119,42 @@ let out = describe.call(
 );
 assert_eq!(out.result.unwrap(), Value::text("ada,bob"));
 ```
+
+An open-record boundary parameter needs no closed annotation and accepts extra
+boundary-valid fields from the host:
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+let mailto = declare("mailto", r#"(fn [ev] (str "mailto:" (:email ev)))"#)
+    .expect("valid open-record function");
+assert_eq!(
+    mailto.signature().to_string(),
+    "({:email text, ...}) -> text"
+);
+
+let event = Value::record(BTreeMap::from([
+    (Arc::from("email"), Value::text("ada@example.test")),
+    (Arc::from("event_id"), Value::Int(42)),
+]));
+let out = mailto.call(&[event], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::text("mailto:ada@example.test"));
+```
+
+## The `unit` type
+
+`unit` is a first-class zero-payload type (`Value::Unit`, `BoundaryType::Unit`)
+with bare literal `unit` and type hint `^unit`:
+
+- **Equality**: `(= unit unit)` evaluates to `true` and `(!= unit unit)` to
+  `false`.
+- **Restrictions**: `unit` is not numeric, not ordered (`<`, `<=`, `>`, `>=`
+  are rejected), and cannot be used as a map key or set element.
+- **IO workflows**: Side-effect-only host commands return `CommandType::unit()`
+  so `^(io _)` functions can end with `(! (log/info ...))` and return
+  `(io unit)` without dummy return values.
 
 ## Maps and sets
 

@@ -1144,6 +1144,7 @@ pub enum Value {
     Bool(bool),
     Text(Arc<str>),
     Char(char),
+    /// Zero-payload `unit` value (`unit` literal).
     Unit,
     List(ListVal),
     Tuple(Arc<Vec<Value>>),

@@ -12,15 +12,18 @@ without giving up static safety, determinism, or resource control.
 ## Why klisp
 
 - **Static types without ceremony.** Hindley-Milner type inference checks
-  scripts at compile time and reports exact typed signatures to your Rust host,
-  using concise Clojure-like EDN syntax.
+  scripts at compile time and reports exact typed signatures (including
+  row-polymorphic open-record parameters and first-class `unit`) to your Rust
+  host, using concise Clojure-like EDN syntax.
 - **Pure and sandboxed by default.** No ambient IO, no mutable state, and no
   runaway execution. Every call runs on a stack bytecode VM under explicit
   fuel, depth, and memory budgets.
 - **Resumable, host-controlled IO.** With the `io` feature, scripts stay pure
-  and return inert `(io T)` values using direct-style `!` / `io/await` or
-  combinators. Your host executes commands, batches independent effects, and
-  persists `Journal` and `IoCache` snapshots to resume across restarts.
+  and return inert `(io T)` values (including fire-and-forget `(io unit)`)
+  using direct-style `!` / `io/await` or combinators. Your host registers
+  typed commands (including open-record parameters via `CommandType::OpenRecord`
+  and `CommandType::any_record()`), batches independent effects, and persists
+  `Journal` and `IoCache` snapshots to resume across restarts.
 - **Compile once, ship as text.** Compiled functions serialize to inspectable
   plain-text bytecode artifacts (`to_artifact_text` / `from_artifact_text`),
   with parser helpers (`scan_balanced_form`, `inspect_form`, offset-framed
