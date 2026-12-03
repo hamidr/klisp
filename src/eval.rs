@@ -7,8 +7,98 @@ use crate::value::{Callable, Func, Key, Value};
 #[cfg(feature = "io")]
 use crate::value::{Io, IoVal};
 use imbl::{OrdMap, OrdSet};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+fn empty_captures() -> Arc<Vec<Value>> {
+    static EMPTY: OnceLock<Arc<Vec<Value>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+struct VmScratch {
+    frames: Vec<CallFrame>,
+    stack: Vec<Value>,
+    locals: Vec<Value>,
+}
+
+impl VmScratch {
+    fn new() -> Self {
+        VmScratch {
+            frames: Vec::new(),
+            stack: Vec::new(),
+            locals: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static VM_SCRATCH: RefCell<VmScratch> = RefCell::new(VmScratch::new());
+}
+
+const MAX_SCRATCH_CAP: usize = 64;
+
+struct ScratchGuard {
+    frames: Vec<CallFrame>,
+    stack: Vec<Value>,
+    locals: Vec<Value>,
+}
+
+impl ScratchGuard {
+    fn take() -> Self {
+        VM_SCRATCH
+            .try_with(|cell| {
+                if let Ok(mut s) = cell.try_borrow_mut() {
+                    ScratchGuard {
+                        frames: std::mem::take(&mut s.frames),
+                        stack: std::mem::take(&mut s.stack),
+                        locals: std::mem::take(&mut s.locals),
+                    }
+                } else {
+                    ScratchGuard {
+                        frames: Vec::new(),
+                        stack: Vec::new(),
+                        locals: Vec::new(),
+                    }
+                }
+            })
+            .unwrap_or_else(|_| ScratchGuard {
+                frames: Vec::new(),
+                stack: Vec::new(),
+                locals: Vec::new(),
+            })
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        self.frames.clear();
+        self.stack.clear();
+        self.locals.clear();
+        if self.frames.capacity() > MAX_SCRATCH_CAP {
+            self.frames = Vec::new();
+        }
+        if self.stack.capacity() > MAX_SCRATCH_CAP {
+            self.stack = Vec::new();
+        }
+        if self.locals.capacity() > MAX_SCRATCH_CAP {
+            self.locals = Vec::new();
+        }
+        let _ = VM_SCRATCH.try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                if s.frames.capacity() < self.frames.capacity() {
+                    s.frames = std::mem::take(&mut self.frames);
+                }
+                if s.stack.capacity() < self.stack.capacity() {
+                    s.stack = std::mem::take(&mut self.stack);
+                }
+                if s.locals.capacity() < self.locals.capacity() {
+                    s.locals = std::mem::take(&mut self.locals);
+                }
+            }
+        });
+    }
+}
 
 #[derive(Debug)]
 pub(crate) enum Stop {
@@ -163,6 +253,7 @@ pub(crate) struct Machine<'p, 'l> {
     pub(crate) used: u64,
     charged: usize,
     depth: usize,
+    spare_locals: Vec<Value>,
 }
 
 #[cfg(test)]
@@ -170,7 +261,7 @@ pub(crate) fn run(program: &Program, args: Vec<Value>, fuel: u64) -> (Result<Val
     run_with(program, args, &Limits::unbounded(fuel))
 }
 
-#[cfg(any(test, not(feature = "io")))]
+#[cfg(test)]
 pub(crate) fn run_with(
     program: &Program,
     args: Vec<Value>,
@@ -178,6 +269,18 @@ pub(crate) fn run_with(
 ) -> (Result<Value, Stop>, u64) {
     let mut m = Machine::with_used(program, limits, 0);
     let result = m.call_top(args);
+    m.release_all();
+    (result, m.used)
+}
+
+#[cfg(not(feature = "io"))]
+pub(crate) fn run_with_slice(
+    program: &Program,
+    args: &[Value],
+    limits: &Limits<'_>,
+) -> (Result<Value, Stop>, u64) {
+    let mut m = Machine::with_used(program, limits, 0);
+    let result = m.call_top_slice(args);
     m.release_all();
     (result, m.used)
 }
@@ -190,6 +293,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             used,
             charged: 0,
             depth: 0,
+            spare_locals: Vec::new(),
         }
     }
 
@@ -206,19 +310,31 @@ impl<'p, 'l> Machine<'p, 'l> {
         Ok(Value::Pipe(crate::value::Pipe(Arc::new(stage))))
     }
 
+    #[cfg(any(test, feature = "io"))]
     pub(crate) fn call_top(&mut self, args: Vec<Value>) -> Result<Value, Stop> {
-        let f = Value::Func(Func(Callable::Closure {
-            chunk_id: self.program.entry_chunk,
-            captures: Arc::new(Vec::new()),
-        }));
-        self.apply(&f, args, Pos::default())
+        self.run_closure_iter(
+            self.program.entry_chunk,
+            &[],
+            args.into_iter(),
+            Pos::default(),
+        )
+    }
+
+    #[cfg(not(feature = "io"))]
+    pub(crate) fn call_top_slice(&mut self, args: &[Value]) -> Result<Value, Stop> {
+        self.run_closure_iter(
+            self.program.entry_chunk,
+            &[],
+            args.iter().cloned(),
+            Pos::default(),
+        )
     }
 
     #[cfg(feature = "io")]
     pub(crate) fn call_top_step(&mut self, args: Vec<Value>) -> Result<VmStep, Stop> {
         let f = Value::Func(Func(Callable::Closure {
             chunk_id: self.program.entry_chunk,
-            captures: Arc::new(Vec::new()),
+            captures: empty_captures(),
         }));
         self.apply_step(&f, args, Pos::default())
     }
@@ -445,6 +561,20 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
+    fn release_frame_owned(&mut self, frame: CallFrame) {
+        if let CallFrame::Bytecode { mut locals, .. } = frame {
+            let bytes = locals.len().saturating_mul(std::mem::size_of::<Value>());
+            self.limits.budget.release(bytes);
+            self.charged = self.charged.saturating_sub(bytes);
+            if locals.capacity() > self.spare_locals.capacity()
+                && locals.capacity() <= MAX_SCRATCH_CAP
+            {
+                locals.clear();
+                self.spare_locals = locals;
+            }
+        }
+    }
+
     fn run_closure(
         &mut self,
         chunk_id: u32,
@@ -452,17 +582,35 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: Vec<Value>,
         pos: Pos,
     ) -> Result<Value, Stop> {
+        self.run_closure_iter(chunk_id, captures, args.into_iter(), pos)
+    }
+
+    fn run_closure_iter(
+        &mut self,
+        chunk_id: u32,
+        captures: &[Value],
+        args: impl ExactSizeIterator<Item = Value>,
+        pos: Pos,
+    ) -> Result<Value, Stop> {
         if self.depth >= self.limits.max_depth {
             return body_error("recursion too deep", pos);
         }
-        let first_frame = self.make_frame(chunk_id, captures, args, pos)?;
+        let mut scratch = ScratchGuard::take();
+        let locals = if self.spare_locals.capacity() >= scratch.locals.capacity() {
+            std::mem::take(&mut self.spare_locals)
+        } else {
+            std::mem::take(&mut scratch.locals)
+        };
+        let first_frame = self.make_frame_reusing(chunk_id, captures, args, pos, locals)?;
         let base_depth = self.depth;
         self.depth += 1;
-        let mut frames = vec![first_frame];
-        let mut stack: Vec<Value> = Vec::new();
-        let res = self.exec_frames(&mut frames, &mut stack, base_depth);
-        for f in &frames {
-            self.release_frame(f);
+        scratch.frames.push(first_frame);
+        let res = self.exec_frames(&mut scratch.frames, &mut scratch.stack, base_depth);
+        for f in scratch.frames.drain(..) {
+            self.release_frame_owned(f);
+        }
+        if self.spare_locals.capacity() > scratch.locals.capacity() {
+            scratch.locals = std::mem::take(&mut self.spare_locals);
         }
         self.depth = base_depth;
         res
@@ -883,10 +1031,10 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut Vec<Value>,
         base_depth: usize,
     ) -> Result<Value, Stop> {
-        let chunks = Arc::clone(&self.program.chunks);
+        let chunks = self.program.chunks.as_slice();
         while !frames.is_empty() {
             if let Some(res) = self.step_one_frame(
-                &chunks,
+                chunks,
                 frames,
                 stack,
                 base_depth,
@@ -912,9 +1060,9 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut Vec<Value>,
         base_depth: usize,
     ) -> Result<VmStep, Stop> {
-        let chunks = Arc::clone(&self.program.chunks);
+        let chunks = self.program.chunks.as_slice();
         while !frames.is_empty() {
-            if let Some(step) = self.step_one_frame(&chunks, frames, stack, base_depth, true)? {
+            if let Some(step) = self.step_one_frame(chunks, frames, stack, base_depth, true)? {
                 return Ok(step);
             }
         }
@@ -1148,7 +1296,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::LoadGlobal(gid) => {
                             stack.push(Value::Func(Func(Callable::Closure {
                                 chunk_id: *gid,
-                                captures: Arc::new(Vec::new()),
+                                captures: empty_captures(),
                             })));
                         }
                         Op::LoadBuiltin(b) => {
@@ -1200,9 +1348,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let count = usize::from(*n);
                             self.alloc_values(count)?;
                             let split = stack.len() - count;
-                            let vals = stack.split_off(split);
                             let mut set = OrdSet::new();
-                            for item in vals {
+                            for item in stack.drain(split..) {
                                 let Some(key) = item.key() else {
                                     return body_error("set member is not a scalar", pos);
                                 };
@@ -1214,14 +1361,15 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let count = usize::from(*n);
                             self.alloc_values(count * 2)?;
                             let split = stack.len() - count * 2;
-                            let items = stack.split_off(split);
                             let mut map = OrdMap::new();
-                            let mut it = items.into_iter();
-                            while let (Some(k), Some(v)) = (it.next(), it.next()) {
-                                let Some(key) = k.key() else {
-                                    return body_error("map key is not a scalar", pos);
-                                };
-                                map.insert(key, v);
+                            {
+                                let mut it = stack.drain(split..);
+                                while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                                    let Some(key) = k.key() else {
+                                        return body_error("map key is not a scalar", pos);
+                                    };
+                                    map.insert(key, v);
+                                }
                             }
                             stack.push(Value::Map(map));
                         }
@@ -1230,9 +1378,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let key_bytes: usize = keys.iter().map(|k| k.len()).sum();
                             self.alloc_record(count, key_bytes)?;
                             let split = stack.len() - count;
-                            let vals = stack.split_off(split);
                             let mut rec = BTreeMap::new();
-                            for (k, v) in keys.iter().zip(vals) {
+                            for (k, v) in keys.iter().zip(stack.drain(split..)) {
                                 rec.insert(Arc::clone(k), v);
                             }
                             stack.push(Value::Record(Arc::new(rec)));
@@ -1267,13 +1414,16 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::SetFields(keys) => {
                             let count = keys.len();
                             let split = stack.len() - count;
-                            let vals = stack.split_off(split);
-                            let rec_val = stack.pop().expect("record on stack");
+                            let rec_idx = split - 1;
+                            let rec_val =
+                                std::mem::replace(&mut stack[rec_idx], Value::Bool(false));
                             let Value::Record(mut rec) = rec_val else {
+                                stack.truncate(rec_idx);
                                 return body_error("value is not a record", pos);
                             };
                             for k in keys {
                                 if !rec.contains_key(k) {
+                                    stack.truncate(rec_idx);
                                     return body_error(format!("record has no field :{k}"), pos);
                                 }
                             }
@@ -1285,10 +1435,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 self.alloc_record(rec.len(), key_bytes)?;
                             }
                             let out = Arc::make_mut(&mut rec);
-                            for (k, v) in keys.iter().zip(vals) {
+                            for (k, v) in keys.iter().zip(stack.drain(split..)) {
                                 out.insert(Arc::clone(k), v);
                             }
-                            stack.push(Value::Record(rec));
+                            stack[rec_idx] = Value::Record(rec);
                         }
                         Op::UpdateField(field) => {
                             let callee = stack.pop().expect("update function on stack");
@@ -1339,7 +1489,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 stack.truncate(split);
                                 if is_tail {
                                     if let Some(popped) = frames.pop() {
-                                        self.release_frame(&popped);
+                                        self.release_frame_owned(popped);
                                     }
                                     self.depth = base_depth + frames.len();
                                     if frames.is_empty() {
@@ -1472,7 +1622,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::Return => {
                             let res = stack.pop().expect("return value on stack");
                             if let Some(popped) = frames.pop() {
-                                self.release_frame(&popped);
+                                self.release_frame_owned(popped);
                             }
                             self.depth = base_depth + frames.len();
                             if frames.is_empty() {

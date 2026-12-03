@@ -742,7 +742,7 @@ impl CompiledFn {
                     fuel_used: 0,
                 };
             }
-            let (result, fuel_used) = eval::run_with(&self.program, args.to_vec(), limits);
+            let (result, fuel_used) = eval::run_with_slice(&self.program, args, limits);
             let result = match result {
                 Ok(v) if self.signature.ret_optional && !matches!(v, Value::Option(_)) => {
                     Ok(Value::some(v))
