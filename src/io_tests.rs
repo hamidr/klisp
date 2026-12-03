@@ -5564,3 +5564,212 @@ fn given_module_open_record_command_with_polymorphic_and_unresolved_field_then_r
         "let-generalized helper with unresolved :note nil must fail"
     );
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_io_commands_and_open_record_with_defdata_variants_when_stepped_then_journal_and_iocache_round_trip(
+) {
+    let event_variants = BTreeMap::from([
+        ("Pending".to_string(), None),
+        (
+            "Signup".to_string(),
+            Some(BoundaryType::Record(BTreeMap::from([(
+                "email".to_string(),
+                BoundaryType::Text,
+            )]))),
+        ),
+        ("Deleted".to_string(), Some(BoundaryType::Int)),
+    ]);
+    let outcome_variants = BTreeMap::from([
+        ("Ok".to_string(), None),
+        ("Err".to_string(), Some(BoundaryType::Text)),
+    ]);
+
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "events/dispatch",
+            vec![CommandType::enum_type("Event", event_variants.clone())],
+            CommandType::enum_type("Outcome", outcome_variants.clone()),
+        ))
+        .command(CommandSig::new(
+            "audit/record",
+            vec![CommandType::open_record(BTreeMap::from([(
+                "seq".to_string(),
+                CommandType::Scalar(BoundaryType::Int),
+            )]))],
+            CommandType::unit(),
+        ));
+
+    let source = r#"
+(defdata Event
+  Pending
+  (Signup {:email text})
+  (Deleted int))
+
+(defdata Outcome
+  Ok
+  (Err text))
+
+(def process_event (fn ^(io text) [^Event ev]
+  (let [_ (! (audit/record {:seq 1 :event ev}))
+        out (! (events/dispatch ev))]
+    (match out
+      Outcome/Ok "dispatched"
+      (Outcome/Err reason) (str "failed:" reason)))))
+"#;
+
+    let module = crate::declare_module(&dialect, "event_io", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("event_io", source)));
+    let func = module.get("process_event").expect("process_event exported");
+    assert_eq!(func.signature().to_string(), "(Event) -> (io text)");
+
+    let artifact_text = func.to_artifact_text();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let signup_ev = Value::variant(
+        "Event",
+        "Signup",
+        Some(Value::record(BTreeMap::from([(
+            std::sync::Arc::from("email"),
+            Value::text("ada@klisp.dev"),
+        )]))),
+    );
+    let args = [signup_ev.clone()];
+
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let mut active =
+        crate::CompiledFn::from_artifact_text(&artifact_text).expect("artifact restore");
+    let mut seen_commands = Vec::new();
+
+    let final_val = loop {
+        match active
+            .step_cached(&args, &journal, &mut cache, &limits)
+            .result
+        {
+            Ok(StepResult::Done(v)) => break v,
+            Ok(StepResult::Command { command, .. }) => {
+                seen_commands.push(command.name.clone());
+                match command.name.as_str() {
+                    "audit/record" => {
+                        assert_eq!(
+                            command.args,
+                            vec![Value::record(BTreeMap::from([
+                                (std::sync::Arc::from("event"), signup_ev.clone()),
+                                (std::sync::Arc::from("seq"), Value::Int(1)),
+                            ]))]
+                        );
+                        journal.push(command.name, command.args, Value::Unit);
+                    }
+                    "events/dispatch" => {
+                        assert_eq!(command.args, vec![signup_ev.clone()]);
+                        journal.push(
+                            command.name,
+                            command.args,
+                            Value::variant("Outcome", "Err", Some(Value::text("rate-limited"))),
+                        );
+                    }
+                    other => panic!("unexpected command: {other}"),
+                }
+
+                journal = Journal::from_text(&journal.to_text()).expect("journal EDN round-trip");
+                cache = IoCache::from_text(&cache.to_text()).expect("IoCache round-trip");
+                active = crate::CompiledFn::from_artifact_text(&artifact_text)
+                    .expect("artifact restore");
+            }
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    };
+
+    assert_eq!(seen_commands, vec!["audit/record", "events/dispatch"]);
+    assert_eq!(final_val, Value::text("failed:rate-limited"));
+
+    // Full replay from deserialized Journal without IoCache must match.
+    let replayed = active.step(&args, &journal, &limits).result.unwrap();
+    assert_eq!(
+        replayed,
+        StepResult::Done(Value::text("failed:rate-limited"))
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "pipe"))]
+#[test]
+fn given_pipe_source_with_command_type_enum_when_compiled_and_stepped_then_variants_flow_through_pipe(
+) {
+    let filter_variants =
+        BTreeMap::from([("All".to_string(), None), ("OnlyErrors".to_string(), None)]);
+    let event_variants = BTreeMap::from([
+        ("Pending".to_string(), None),
+        ("Error".to_string(), Some(BoundaryType::Text)),
+    ]);
+
+    let dialect = Dialect::new().pipe_source(CommandSig::new(
+        "stream/events",
+        vec![CommandType::enum_type("Filter", filter_variants)],
+        CommandType::enum_type("Event", event_variants),
+    ));
+
+    let source = r#"
+(defdata Filter All OnlyErrors)
+(defdata Event Pending (Error text))
+
+(def collect_labels (fn ^(io (list text)) [^Filter flt]
+  (pipe/collect
+    (pipe/map
+      (stream/events flt)
+      (fn [ev]
+        (match ev
+          Event/Pending "pending"
+          (Event/Error msg) (str "err:" msg)))))))
+"#;
+
+    let module = crate::declare_module(&dialect, "pipe_adt", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("pipe_adt", source)));
+    let func = module
+        .get("collect_labels")
+        .expect("collect_labels exported");
+    assert_eq!(func.signature().to_string(), "(Filter) -> (io (list text))");
+
+    let restored = crate::CompiledFn::from_artifact_text(&func.to_artifact_text())
+        .expect("pipe enum artifact round-trip");
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let apply_limits = crate::Limits::unbounded(DEFAULT_FUEL);
+    let flt = Value::variant("Filter", "OnlyErrors", None);
+
+    for f in [func, &restored] {
+        match f
+            .step(std::slice::from_ref(&flt), &Journal::new(), &limits)
+            .result
+        {
+            Ok(StepResult::Pipe {
+                terminal: crate::PipeTerminal::Collect(pipe),
+                ..
+            }) => {
+                assert!(pipe.reads_host_source());
+                let stages: Vec<&crate::PipeStage> = pipe.stages().collect();
+                assert_eq!(stages.len(), 1);
+                let crate::PipeStage::Map(mapper) = stages[0] else {
+                    panic!("expected PipeStage::Map, got {:?}", stages[0]);
+                };
+                let pending_out = f
+                    .apply_func(
+                        mapper,
+                        &[Value::variant("Event", "Pending", None)],
+                        &apply_limits,
+                    )
+                    .result
+                    .unwrap();
+                assert_eq!(pending_out, Value::text("pending"));
+                let err_out = f
+                    .apply_func(
+                        mapper,
+                        &[Value::variant("Event", "Error", Some(Value::text("boom")))],
+                        &apply_limits,
+                    )
+                    .result
+                    .unwrap();
+                assert_eq!(err_out, Value::text("err:boom"));
+            }
+            other => panic!("expected StepResult::Pipe(Collect), got {other:?}"),
+        }
+    }
+}

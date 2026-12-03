@@ -1019,8 +1019,7 @@ fn given_declare_with_included_defdata_without_modules_then_variants_work_and_lo
 (fn ^text [^Event ev]
   (match ev
     Event/Pending "waiting"
-    (Event/Signup {:email e}) e
-    _ ""))
+    (Event/Signup {:email e}) e))
 "#;
     let compiled = crate::declare_with(&dialect, "describe_event", src)
         .unwrap_or_else(|d| panic!("{}", d.render("describe_event", src)));
@@ -1403,12 +1402,20 @@ fn given_defdata_shared_across_include_with_modules_then_types_and_duplicates_wo
 (include "aliases.klisp")
 (def make_all (fn ^StatusList [^text msg]
   (cons Status/Active (cons (Status/Paused msg) '()))))
+(def label_status (fn ^text [^Status s]
+  (match s
+    Status/Active "active"
+    (Status/Paused msg) msg)))
 "#;
     let m =
         declare_module(&dialect, "app", src).unwrap_or_else(|d| panic!("{}", d.render("app", src)));
     assert_eq!(
         m.get("make_all").unwrap().signature().to_string(),
         "(text) -> (list Status)"
+    );
+    assert_eq!(
+        m.get("label_status").unwrap().signature().to_string(),
+        "(Status) -> text"
     );
     let out = m
         .get("make_all")
@@ -1423,6 +1430,17 @@ fn given_defdata_shared_across_include_with_modules_then_types_and_duplicates_wo
             Value::variant("Status", "Paused", Some(Value::text("brb"))),
         ])
     );
+    assert_eq!(
+        m.get("label_status")
+            .unwrap()
+            .call(
+                &[Value::variant("Status", "Paused", Some(Value::text("brb")))],
+                &Limits::unbounded(DEFAULT_FUEL),
+            )
+            .result
+            .unwrap(),
+        Value::text("brb")
+    );
 
     let dup_src = "(include \"adt.klisp\")\n(include \"dup.klisp\")\n(def f (fn [^Status s] s))";
     let dup_err = declare_module(&dialect, "dup_app", dup_src)
@@ -1431,5 +1449,493 @@ fn given_defdata_shared_across_include_with_modules_then_types_and_duplicates_wo
     assert!(
         dup_err.contains("adt.klisp") && dup_err.contains("dup.klisp"),
         "{dup_err}"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defdata_exhaustive_match_when_checked_then_nested_payloads_and_unreachable_arms_are_enforced(
+) {
+    let valid_src = r#"
+(defdata Inner A B)
+(defdata Event
+  Pending
+  (Signup {:email text})
+  (Deleted int))
+(defdata Wrap
+  Empty
+  (Opt (option int))
+  (Nested Inner)
+  (Pair [Inner (option int)])
+  (Rec {:inner Inner :flag (option bool)}))
+
+(def describe_exhaustive (fn ^text [^Event ev]
+  (match ev
+    Event/Pending "waiting"
+    (Event/Signup {:email e}) (str "signup:" e)
+    (Event/Deleted id) (if (> id 0) "deleted+" "deleted0"))))
+
+(def describe_wildcard (fn ^text [^Event ev]
+  (match ev
+    Event/Pending "waiting"
+    _ "other")))
+
+(def wrap_score (fn ^int [^Wrap w]
+  (match w
+    Wrap/Empty 0
+    (Wrap/Opt (some 0)) 10
+    (Wrap/Opt (some n)) n
+    (Wrap/Opt nil) -1
+    (Wrap/Nested Inner/A) 1
+    (Wrap/Nested Inner/B) 2
+    (Wrap/Pair [Inner/A (some n)]) (+ n 100)
+    (Wrap/Pair [Inner/A nil]) 100
+    (Wrap/Pair [Inner/B _]) 200
+    (Wrap/Rec {:inner Inner/A :flag (some _)}) 301
+    (Wrap/Rec {:inner Inner/A :flag nil}) 300
+    (Wrap/Rec {:inner Inner/B}) 400)))
+"#;
+    let m = declare_module(&Dialect::new(), "exh", valid_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("exh", valid_src)));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        m.get("describe_exhaustive")
+            .unwrap()
+            .call(&[Value::variant("Event", "Pending", None)], &limits)
+            .result
+            .unwrap(),
+        Value::text("waiting")
+    );
+    assert_eq!(
+        m.get("wrap_score")
+            .unwrap()
+            .call(
+                &[Value::variant(
+                    "Wrap",
+                    "Opt",
+                    Some(Value::Option(Some(std::sync::Arc::new(Value::Int(0)))))
+                )],
+                &limits
+            )
+            .result
+            .unwrap(),
+        Value::Int(10)
+    );
+    assert_eq!(
+        m.get("wrap_score")
+            .unwrap()
+            .call(
+                &[Value::variant(
+                    "Wrap",
+                    "Nested",
+                    Some(Value::variant("Inner", "B", None))
+                )],
+                &limits
+            )
+            .result
+            .unwrap(),
+        Value::Int(2)
+    );
+
+    let preamble = r#"
+(defdata Inner A B)
+(defdata Other X Y)
+(defdata Event Pending (Signup {:email text}) (Deleted int))
+(defdata Wrap Empty (Opt (option int)) (Nested Inner) (Pair [Inner (option int)]) (Rec {:inner Inner :flag (option bool)}))
+"#;
+    let rejected = [
+        (
+            "missing_variant",
+            "(def f (fn [^Event ev] (match ev Event/Pending 1 (Event/Signup _) 2)))",
+            "not exhaustive",
+        ),
+        (
+            "non_exhaustive_option_payload",
+            "(def f (fn [^Wrap w] (match w Wrap/Empty 0 (Wrap/Opt (some x)) x (Wrap/Nested _) 1 (Wrap/Pair _) 2 (Wrap/Rec _) 3)))",
+            "not exhaustive",
+        ),
+        (
+            "non_exhaustive_nested_enum_payload",
+            "(def f (fn [^Wrap w] (match w Wrap/Empty 0 (Wrap/Opt _) 1 (Wrap/Nested Inner/A) 2 (Wrap/Pair _) 3 (Wrap/Rec _) 4)))",
+            "not exhaustive",
+        ),
+        (
+            "non_exhaustive_tuple_payload",
+            "(def f (fn [^Wrap w] (match w Wrap/Empty 0 (Wrap/Opt _) 1 (Wrap/Nested _) 2 (Wrap/Pair [Inner/A (some n)]) n (Wrap/Pair [Inner/B _]) 3 (Wrap/Rec _) 4)))",
+            "not exhaustive",
+        ),
+        (
+            "non_exhaustive_record_payload",
+            "(def f (fn [^Wrap w] (match w Wrap/Empty 0 (Wrap/Opt _) 1 (Wrap/Nested _) 2 (Wrap/Pair _) 3 (Wrap/Rec {:inner Inner/A :flag (some _)}) 4 (Wrap/Rec {:inner Inner/B}) 5)))",
+            "not exhaustive",
+        ),
+        (
+            "duplicate_unit_variant",
+            "(def f (fn [^Event ev] (match ev Event/Pending 1 Event/Pending 2 (Event/Signup _) 3 (Event/Deleted _) 4)))",
+            "unreachable",
+        ),
+        (
+            "variant_after_wildcard",
+            "(def f (fn [^Event ev] (match ev _ 0 Event/Pending 1)))",
+            "unreachable",
+        ),
+        (
+            "variant_after_var_binding",
+            "(def f (fn [^Event ev] (match ev x 0 Event/Pending 1)))",
+            "unreachable",
+        ),
+        (
+            "duplicate_payload_wildcard_arm",
+            "(def f (fn [^Event ev] (match ev Event/Pending 1 (Event/Signup _) 2 (Event/Signup {:email e}) 3 (Event/Deleted _) 4)))",
+            "unreachable",
+        ),
+        (
+            "redundant_payload_subpattern_after_irrefutable",
+            "(def f (fn [^Wrap w] (match w Wrap/Empty 0 (Wrap/Opt (some x)) x (Wrap/Opt (some 1)) 99 (Wrap/Opt nil) 0 (Wrap/Nested _) 1 (Wrap/Pair _) 2 (Wrap/Rec _) 3)))",
+            "unreachable",
+        ),
+        (
+            "redundant_nested_enum_arm",
+            "(def f (fn [^Wrap w] (match w Wrap/Empty 0 (Wrap/Opt _) 1 (Wrap/Nested Inner/A) 2 (Wrap/Nested Inner/B) 3 (Wrap/Nested _) 4 (Wrap/Pair _) 5 (Wrap/Rec _) 6)))",
+            "unreachable",
+        ),
+        (
+            "wrong_enum_pattern",
+            "(def f (fn [^Event ev] (match ev Event/Pending 1 Other/X 2 _ 3)))",
+            "expected Event, found Other",
+        ),
+    ];
+
+    for (name, body, expected) in rejected {
+        let src = format!("{preamble}\n{body}");
+        let err = declare_module(&Dialect::new(), name, &src)
+            .expect_err(&format!("case `{name}` must fail"))
+            .render(name, &src);
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "case `{name}`: expected `{expected}` in:\n{err}"
+        );
+    }
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defdata_nominal_newtypes_first_class_ctors_and_equality_constraints_when_typed_then_rules_hold(
+) {
+    let valid_src = r#"
+(defdata Event Pending (Signup {:email text}) (Deleted int))
+(defdata UserId (UserId int))
+(defdata OrderId (OrderId int))
+
+(def same_event (fn ^bool [^Event a ^Event b] (= a b)))
+(def diff_event (fn ^bool [^Event a ^Event b] (!= a b)))
+(def same_uid (fn ^bool [^UserId a ^UserId b] (= a b)))
+(def unwrap_uid (fn ^int [^UserId u] (match u (UserId/UserId n) n)))
+(def wrap_all_uids (fn [^(list int) xs] (map UserId/UserId xs)))
+(def wrap_all_deleted (fn [^(list int) xs] ((partial map Event/Deleted) xs)))
+(def apply_ctor (fn [f x] (f x)))
+(def make_oid (fn ^OrderId [^int n] (apply_ctor OrderId/OrderId n)))
+(def unit_val (fn ^Event [] Event/Pending))
+"#;
+    let m = declare_module(&Dialect::new(), "nom_eq", valid_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("nom_eq", valid_src)));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    assert_eq!(
+        m.get("wrap_all_uids").unwrap().signature().to_string(),
+        "((list int)) -> (list UserId)"
+    );
+    assert_eq!(
+        m.get("wrap_all_deleted").unwrap().signature().to_string(),
+        "((list int)) -> (list Event)"
+    );
+    assert_eq!(
+        m.get("make_oid").unwrap().signature().to_string(),
+        "(int) -> OrderId"
+    );
+    assert_eq!(
+        m.get("unit_val").unwrap().signature().to_string(),
+        "() -> Event"
+    );
+
+    let p = Value::variant("Event", "Pending", None);
+    let d1 = Value::variant("Event", "Deleted", Some(Value::Int(1)));
+    let d2 = Value::variant("Event", "Deleted", Some(Value::Int(2)));
+    assert_eq!(
+        m.get("same_event")
+            .unwrap()
+            .call(&[p.clone(), p.clone()], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("same_event")
+            .unwrap()
+            .call(&[d1.clone(), d1.clone()], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("diff_event")
+            .unwrap()
+            .call(&[d1.clone(), d2], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("same_uid")
+            .unwrap()
+            .call(
+                &[
+                    Value::variant("UserId", "UserId", Some(Value::Int(5))),
+                    Value::variant("UserId", "UserId", Some(Value::Int(5))),
+                ],
+                &limits
+            )
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        m.get("unwrap_uid")
+            .unwrap()
+            .call(
+                &[Value::variant("UserId", "UserId", Some(Value::Int(42)))],
+                &limits
+            )
+            .result
+            .unwrap(),
+        Value::Int(42)
+    );
+    assert_eq!(
+        m.get("wrap_all_uids")
+            .unwrap()
+            .call(&[Value::list(vec![Value::Int(1), Value::Int(2)])], &limits)
+            .result
+            .unwrap(),
+        Value::list(vec![
+            Value::variant("UserId", "UserId", Some(Value::Int(1))),
+            Value::variant("UserId", "UserId", Some(Value::Int(2))),
+        ])
+    );
+    assert_eq!(
+        m.get("make_oid")
+            .unwrap()
+            .call(&[Value::Int(9)], &limits)
+            .result
+            .unwrap(),
+        Value::variant("OrderId", "OrderId", Some(Value::Int(9)))
+    );
+
+    let preamble = r#"
+(defdata Event Pending (Signup {:email text}) (Deleted int))
+(defdata UserId (UserId int))
+(defdata OrderId (OrderId int))
+"#;
+    let rejected = [
+        (
+            "nominal_newtype_eq_mismatch",
+            "(def f (fn [^UserId u ^OrderId o] (= u o)))",
+            "hinted ^OrderId but is used as UserId",
+        ),
+        (
+            "nominal_newtype_vs_int",
+            "(def f (fn [^UserId u] (= u 1)))",
+            "hinted ^UserId but is used as int",
+        ),
+        (
+            "first_class_ctor_wrong_payload",
+            "(def f (fn [^(list text) xs] (map Event/Deleted xs)))",
+            "hinted ^(list text) but is used as (list int)",
+        ),
+        (
+            "enum_num_add_rejected",
+            "(def f (fn [^Event a ^Event b] (+ a b)))",
+            "expected int or float, found Event",
+        ),
+        (
+            "enum_ord_lt_rejected",
+            "(def f (fn [^Event a ^Event b] (< a b)))",
+            "expected int, float, text, char or bool, found Event",
+        ),
+        (
+            "enum_map_key_rejected",
+            "(def f (fn [^Event a] {a 1}))",
+            "map keys must be int, text, bool or char, found Event",
+        ),
+        (
+            "enum_set_member_rejected",
+            "(def f (fn [^Event a] #{a}))",
+            "set members must be int, text, bool or char, found Event",
+        ),
+        (
+            "newtype_non_exhaustive_literal",
+            "(def f (fn [^UserId u] (match u (UserId/UserId 0) 0)))",
+            "not exhaustive",
+        ),
+    ];
+    for (name, body, expected) in rejected {
+        let src = format!("{preamble}\n{body}");
+        let err = declare_module(&Dialect::new(), name, &src)
+            .expect_err(&format!("case `{name}` must fail"))
+            .render(name, &src);
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "case `{name}`: expected `{expected}` in:\n{err}"
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn given_defsyntax_macro_generating_defdata_match_when_compiled_and_run_then_hygiene_preserves_variant_heads(
+) {
+    let source = r#"
+(defdata Event
+  Pending
+  (Signup {:email text})
+  (Deleted int))
+
+(defsyntax handle_event
+  ([?ev ?on_pending ?on_signup ?on_deleted]
+   (let [tag "prefix:"]
+     (match ?ev
+       Event/Pending (str tag ?on_pending)
+       (Event/Signup {:email e}) (str tag (?on_signup e))
+       (Event/Deleted n) (str tag (?on_deleted n))))))
+
+(def run_event (fn ^text [^Event ev ^text tag]
+  (handle_event ev
+    tag
+    (fn [email] (str "user=" email))
+    (fn [n] (if (> n 0) "pos" "zero")))))
+"#;
+    let m = declare_module(&Dialect::new(), "macro_adt", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("macro_adt", source)));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let f = m.get("run_event").expect("run_event exported");
+    assert_eq!(f.signature().to_string(), "(Event, text) -> text");
+
+    assert_eq!(
+        f.call(
+            &[
+                Value::variant("Event", "Pending", None),
+                Value::text("wait")
+            ],
+            &limits
+        )
+        .result
+        .unwrap(),
+        Value::text("prefix:wait")
+    );
+    assert_eq!(
+        f.call(
+            &[
+                Value::variant(
+                    "Event",
+                    "Signup",
+                    Some(Value::record(std::collections::BTreeMap::from([(
+                        std::sync::Arc::from("email"),
+                        Value::text("a@b.c"),
+                    )]))),
+                ),
+                Value::text("ignored"),
+            ],
+            &limits
+        )
+        .result
+        .unwrap(),
+        Value::text("prefix:user=a@b.c")
+    );
+    assert_eq!(
+        f.call(
+            &[
+                Value::variant("Event", "Deleted", Some(Value::Int(3))),
+                Value::text("ignored"),
+            ],
+            &limits
+        )
+        .result
+        .unwrap(),
+        Value::text("prefix:pos")
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defdata_module_when_serialized_to_artifact_then_deserialized_module_runs_exhaustive_match()
+{
+    let source = r#"
+(defdata Outcome
+  Ok
+  (Retry int)
+  (Failed {:reason text}))
+
+(def classify (fn ^text [^Outcome o]
+  (match o
+    Outcome/Ok "ok"
+    (Outcome/Retry 0) "retry-now"
+    (Outcome/Retry _) "retry-later"
+    (Outcome/Failed {:reason r}) (str "fail:" r))))
+
+(def make_retry (fn ^Outcome [^int n] (Outcome/Retry n)))
+"#;
+    let m = declare_module(&Dialect::new(), "outcomes", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("outcomes", source)));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    let classify = m.get("classify").expect("classify");
+    let classify_bytes = classify.to_artifact_text();
+    let classify_restored = crate::CompiledFn::from_artifact_text(&classify_bytes)
+        .expect("classify artifact round-trip");
+    assert_eq!(classify_restored.signature(), classify.signature());
+
+    let make_retry = m.get("make_retry").expect("make_retry");
+    let make_retry_restored = crate::CompiledFn::from_artifact_text(&make_retry.to_artifact_text())
+        .expect("make_retry artifact round-trip");
+    assert_eq!(make_retry_restored.signature(), make_retry.signature());
+
+    let r0 = make_retry_restored
+        .call(&[Value::Int(0)], &limits)
+        .result
+        .unwrap();
+    let r5 = make_retry_restored
+        .call(&[Value::Int(5)], &limits)
+        .result
+        .unwrap();
+    assert_eq!(
+        classify_restored
+            .call(&[Value::variant("Outcome", "Ok", None)], &limits)
+            .result
+            .unwrap(),
+        Value::text("ok")
+    );
+    assert_eq!(
+        classify_restored.call(&[r0], &limits).result.unwrap(),
+        Value::text("retry-now")
+    );
+    assert_eq!(
+        classify_restored.call(&[r5], &limits).result.unwrap(),
+        Value::text("retry-later")
+    );
+    assert_eq!(
+        classify_restored
+            .call(
+                &[Value::variant(
+                    "Outcome",
+                    "Failed",
+                    Some(Value::record(std::collections::BTreeMap::from([(
+                        std::sync::Arc::from("reason"),
+                        Value::text("timeout"),
+                    )]))),
+                )],
+                &limits
+            )
+            .result
+            .unwrap(),
+        Value::text("fail:timeout")
     );
 }

@@ -614,6 +614,18 @@ struct Checker<'a> {
     partial_arities: PartialArities,
 }
 
+fn hint_enum_variants(
+    infer: &mut Infer,
+    variants: &BTreeMap<Arc<str>, Option<Hint>>,
+) -> BTreeMap<Arc<str>, Option<Type>> {
+    let mut map = BTreeMap::new();
+    for (tag, payload) in variants {
+        let ty = payload.as_ref().map(|h| hint_type(infer, h).0);
+        map.insert(Arc::clone(tag), ty);
+    }
+    map
+}
+
 fn hint_record_fields(
     infer: &mut Infer,
     fields: &BTreeMap<Arc<str>, Hint>,
@@ -675,11 +687,7 @@ fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
             (Type::Record(map, Some(row)), format!("(open {body})"))
         }
         Hint::Enum(name, variants) => {
-            let mut map = BTreeMap::new();
-            for (tag, payload) in variants.iter() {
-                let ty = payload.as_ref().map(|h| hint_type(infer, h).0);
-                map.insert(Arc::clone(tag), ty);
-            }
+            let map = hint_enum_variants(infer, variants);
             (Type::Enum(Arc::clone(name), map), name.to_string())
         }
         #[cfg(feature = "pipe")]
@@ -1265,11 +1273,7 @@ impl Checker<'_> {
                 variants,
                 payload,
             } => {
-                let mut variant_types = BTreeMap::new();
-                for (vtag, vhint) in variants.iter() {
-                    let ty = vhint.as_ref().map(|h| hint_type(&mut self.infer, h).0);
-                    variant_types.insert(Arc::clone(vtag), ty);
-                }
+                let variant_types = hint_enum_variants(&mut self.infer, variants);
                 match (variant_types.get(tag), payload) {
                     (Some(Some(expected)), Some(expr)) => {
                         let actual = self.expr(expr)?;
@@ -1994,12 +1998,8 @@ impl Checker<'_> {
                 Some(prev) => self.join(&prev, &bt, body.pos)?,
             });
         }
-        if !exhaustive(arms) {
-            return Err(TypeError {
-                msg: "match is not exhaustive: add a `_` arm".to_string(),
-                pos,
-            });
-        }
+        let scrutinee_ty = self.infer.resolve(&st);
+        check_match_arms(arms, &scrutinee_ty, pos)?;
         Ok((result.unwrap_or_else(|| self.infer.fresh()), any_exit))
     }
 
@@ -2049,11 +2049,7 @@ impl Checker<'_> {
                 variants,
                 payload,
             } => {
-                let mut variant_types = BTreeMap::new();
-                for (vtag, vhint) in variants.iter() {
-                    let ty = vhint.as_ref().map(|h| hint_type(&mut self.infer, h).0);
-                    variant_types.insert(Arc::clone(vtag), ty);
-                }
+                let variant_types = hint_enum_variants(&mut self.infer, variants);
                 match (variant_types.get(tag), payload) {
                     (Some(Some(expected)), Some(sub)) => {
                         let actual = self.pat(sub)?;
@@ -2406,87 +2402,369 @@ impl Checker<'_> {
     }
 }
 
-fn exhaustive(arms: &[(Pat, E)]) -> bool {
-    let pats: Vec<&Pat> = arms.iter().map(|(p, _)| p).collect();
-    exhaustive_pats(&pats)
+#[derive(Clone, Copy)]
+enum PatView<'a> {
+    Wild,
+    Pat(&'a Pat),
+    VariantWild {
+        tag: &'a Arc<str>,
+        has_payload: bool,
+    },
 }
 
-fn exhaustive_pats(pats: &[&Pat]) -> bool {
-    if pats.iter().any(|p| p.is_irrefutable()) {
-        return true;
-    }
-    let has = |f: &dyn Fn(&PatKind) -> bool| pats.iter().any(|p| f(&p.kind));
-    let list = has(&|k| matches!(k, PatKind::EmptyList))
-        && has(&|k| matches!(k, PatKind::Cons(h, t) if h.is_irrefutable() && t.is_irrefutable()));
-    let option = has(&|k| matches!(k, PatKind::Nil))
-        && has(&|k| matches!(k, PatKind::Some(p) if p.is_irrefutable()));
-    if list || option || exhaustive_records(pats) {
-        return true;
-    }
-    // Check if a set of tuple patterns of arity N covers all cases when every
-    // position but one is irrefutable and the remaining position is covered exhaustively.
-    let Some(arity) = pats.iter().find_map(|p| match &p.kind {
-        PatKind::Tuple(sub) => Some(sub.len()),
-        _ => None,
-    }) else {
-        return false;
-    };
-    let tuples: Vec<&[Pat]> = pats
-        .iter()
-        .filter_map(|p| match &p.kind {
-            PatKind::Tuple(sub) if sub.len() == arity => Some(sub.as_slice()),
-            _ => None,
-        })
-        .collect();
-    (0..arity).any(|focus| {
-        let focused: Vec<&Pat> = tuples
-            .iter()
-            .filter(|sub| {
-                sub.iter()
-                    .enumerate()
-                    .all(|(i, p)| i == focus || p.is_irrefutable())
-            })
-            .map(|sub| &sub[focus])
-            .collect();
-        exhaustive_pats(&focused)
-    })
-}
-
-fn exhaustive_records(pats: &[&Pat]) -> bool {
-    let records: Vec<&[(Arc<str>, Pat)]> = pats
-        .iter()
-        .filter_map(|p| match &p.kind {
-            PatKind::Record(fields) => Some(fields.as_slice()),
-            _ => None,
-        })
-        .collect();
-    if records.is_empty() {
-        return false;
-    }
-    let mut keys = BTreeSet::new();
-    for fields in &records {
-        for (k, _) in *fields {
-            keys.insert(k.as_ref());
+impl PatView<'_> {
+    fn is_wild(self) -> bool {
+        match self {
+            PatView::Wild => true,
+            PatView::Pat(p) => matches!(p.kind, PatKind::Wild | PatKind::Var(_) | PatKind::Unit),
+            PatView::VariantWild { .. } => false,
         }
     }
-    keys.into_iter().any(|focus| {
-        let focused: Vec<&Pat> = records
-            .iter()
-            .filter_map(|fields| {
-                let other_irrefutable = fields
-                    .iter()
-                    .all(|(k, p)| k.as_ref() == focus || p.is_irrefutable());
-                if !other_irrefutable {
-                    return None;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Ctor {
+    Int(i64),
+    Bool(bool),
+    Text(Arc<str>),
+    Char(char),
+    EmptyList,
+    Cons,
+    Nil,
+    Some,
+    Tuple(usize),
+    Record(Vec<Arc<str>>),
+    Variant { tag: Arc<str>, has_payload: bool },
+}
+
+impl Ctor {
+    fn arity(&self) -> usize {
+        match self {
+            Ctor::Int(_)
+            | Ctor::Bool(_)
+            | Ctor::Text(_)
+            | Ctor::Char(_)
+            | Ctor::EmptyList
+            | Ctor::Nil => 0,
+            Ctor::Some => 1,
+            Ctor::Cons => 2,
+            Ctor::Tuple(n) => *n,
+            Ctor::Record(keys) => keys.len(),
+            Ctor::Variant { has_payload, .. } => usize::from(*has_payload),
+        }
+    }
+}
+
+fn pat_contains_variant(pat: &Pat) -> bool {
+    match &pat.kind {
+        PatKind::Variant { .. } => true,
+        PatKind::Cons(h, t) => pat_contains_variant(h) || pat_contains_variant(t),
+        PatKind::Some(inner) => pat_contains_variant(inner),
+        PatKind::Tuple(items) => items.iter().any(pat_contains_variant),
+        PatKind::Record(fields) => fields.iter().any(|(_, p)| pat_contains_variant(p)),
+        _ => false,
+    }
+}
+
+fn collect_record_keys(matrix: &[Vec<PatView<'_>>], row: &[PatView<'_>]) -> Vec<Arc<str>> {
+    let mut keys = BTreeSet::new();
+    let mut add = |pv: PatView<'_>| {
+        if let PatView::Pat(p) = pv {
+            if let PatKind::Record(fields) = &p.kind {
+                for (k, _) in fields {
+                    keys.insert(Arc::clone(k));
                 }
-                fields
-                    .iter()
-                    .find(|(k, _)| k.as_ref() == focus)
-                    .map(|(_, p)| p)
-            })
-            .collect();
-        !focused.is_empty() && exhaustive_pats(&focused)
-    })
+            }
+        }
+    };
+    for r in matrix {
+        add(r[0]);
+    }
+    add(row[0]);
+    keys.into_iter().collect()
+}
+
+fn ctor_of(pv: PatView<'_>, record_keys: &[Arc<str>]) -> Option<Ctor> {
+    match pv {
+        PatView::Wild => None,
+        PatView::VariantWild { tag, has_payload } => Some(Ctor::Variant {
+            tag: Arc::clone(tag),
+            has_payload,
+        }),
+        PatView::Pat(p) => match &p.kind {
+            PatKind::Wild | PatKind::Var(_) | PatKind::Unit => None,
+            PatKind::Int(n) => Some(Ctor::Int(*n)),
+            PatKind::Bool(b) => Some(Ctor::Bool(*b)),
+            PatKind::Text(s) => Some(Ctor::Text(Arc::clone(s))),
+            PatKind::Char(c) => Some(Ctor::Char(*c)),
+            PatKind::EmptyList => Some(Ctor::EmptyList),
+            PatKind::Cons(..) => Some(Ctor::Cons),
+            PatKind::Nil => Some(Ctor::Nil),
+            PatKind::Some(_) => Some(Ctor::Some),
+            PatKind::Tuple(items) => Some(Ctor::Tuple(items.len())),
+            PatKind::Record(_) => Some(Ctor::Record(record_keys.to_vec())),
+            PatKind::Variant { tag, payload, .. } => Some(Ctor::Variant {
+                tag: Arc::clone(tag),
+                has_payload: payload.is_some(),
+            }),
+        },
+    }
+}
+
+fn complete_ctors(ty: &Type, record_keys: &[Arc<str>]) -> Option<Vec<Ctor>> {
+    match ty {
+        Type::Bool => Some(vec![Ctor::Bool(true), Ctor::Bool(false)]),
+        Type::Option(_) => Some(vec![Ctor::Nil, Ctor::Some]),
+        Type::List(_) => Some(vec![Ctor::EmptyList, Ctor::Cons]),
+        Type::Tuple(items) => Some(vec![Ctor::Tuple(items.len())]),
+        Type::Record(_, _) => Some(vec![Ctor::Record(record_keys.to_vec())]),
+        Type::Enum(_, variants) => Some(
+            variants
+                .iter()
+                .map(|(tag, payload)| Ctor::Variant {
+                    tag: Arc::clone(tag),
+                    has_payload: payload.is_some(),
+                })
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+fn ctor_sub_tys(ctor: &Ctor, col_ty: &Type) -> Vec<Type> {
+    match ctor {
+        Ctor::Int(_)
+        | Ctor::Bool(_)
+        | Ctor::Text(_)
+        | Ctor::Char(_)
+        | Ctor::EmptyList
+        | Ctor::Nil => Vec::new(),
+        Ctor::Cons => match col_ty {
+            Type::List(elem) => vec![(**elem).clone(), col_ty.clone()],
+            _ => vec![Type::Var(0), Type::List(Box::new(Type::Var(0)))],
+        },
+        Ctor::Some => match col_ty {
+            Type::Option(inner) => vec![(**inner).clone()],
+            _ => vec![Type::Var(0)],
+        },
+        Ctor::Tuple(n) => match col_ty {
+            Type::Tuple(items) if items.len() == *n => items.clone(),
+            _ => vec![Type::Var(0); *n],
+        },
+        Ctor::Record(keys) => match col_ty {
+            Type::Record(fields, _) => keys
+                .iter()
+                .map(|k| fields.get(k).cloned().unwrap_or(Type::Var(0)))
+                .collect(),
+            _ => vec![Type::Var(0); keys.len()],
+        },
+        Ctor::Variant { tag, has_payload } => {
+            if !*has_payload {
+                Vec::new()
+            } else if let Type::Enum(_, variants) = col_ty {
+                vec![variants
+                    .get(tag)
+                    .and_then(|o| o.clone())
+                    .unwrap_or(Type::Var(0))]
+            } else {
+                vec![Type::Var(0)]
+            }
+        }
+    }
+}
+
+fn specialize_row<'a>(row: &[PatView<'a>], ctor: &Ctor) -> Option<Vec<PatView<'a>>> {
+    let tail = &row[1..];
+    match row[0] {
+        pv if pv.is_wild() => {
+            let mut out = Vec::with_capacity(ctor.arity() + tail.len());
+            out.extend(std::iter::repeat_n(PatView::Wild, ctor.arity()));
+            out.extend_from_slice(tail);
+            Some(out)
+        }
+        PatView::VariantWild { tag, has_payload } => match ctor {
+            Ctor::Variant {
+                tag: ct,
+                has_payload: chp,
+            } if ct == tag && *chp == has_payload => {
+                let mut out = Vec::with_capacity(usize::from(has_payload) + tail.len());
+                if has_payload {
+                    out.push(PatView::Wild);
+                }
+                out.extend_from_slice(tail);
+                Some(out)
+            }
+            _ => None,
+        },
+        PatView::Pat(p) => match (&p.kind, ctor) {
+            (PatKind::Int(a), Ctor::Int(b)) if a == b => Some(tail.to_vec()),
+            (PatKind::Bool(a), Ctor::Bool(b)) if a == b => Some(tail.to_vec()),
+            (PatKind::Text(a), Ctor::Text(b)) if a == b => Some(tail.to_vec()),
+            (PatKind::Char(a), Ctor::Char(b)) if a == b => Some(tail.to_vec()),
+            (PatKind::EmptyList, Ctor::EmptyList) => Some(tail.to_vec()),
+            (PatKind::Cons(h, t), Ctor::Cons) => {
+                let mut out = Vec::with_capacity(2 + tail.len());
+                out.push(PatView::Pat(h));
+                out.push(PatView::Pat(t));
+                out.extend_from_slice(tail);
+                Some(out)
+            }
+            (PatKind::Nil, Ctor::Nil) => Some(tail.to_vec()),
+            (PatKind::Some(inner), Ctor::Some) => {
+                let mut out = Vec::with_capacity(1 + tail.len());
+                out.push(PatView::Pat(inner));
+                out.extend_from_slice(tail);
+                Some(out)
+            }
+            (PatKind::Tuple(items), Ctor::Tuple(n)) if items.len() == *n => {
+                let mut out = Vec::with_capacity(*n + tail.len());
+                out.extend(items.iter().map(PatView::Pat));
+                out.extend_from_slice(tail);
+                Some(out)
+            }
+            (PatKind::Record(fields), Ctor::Record(keys)) => {
+                let mut out = Vec::with_capacity(keys.len() + tail.len());
+                for k in keys {
+                    let sub = fields
+                        .iter()
+                        .find(|(fk, _)| fk == k)
+                        .map_or(PatView::Wild, |(_, sp)| PatView::Pat(sp));
+                    out.push(sub);
+                }
+                out.extend_from_slice(tail);
+                Some(out)
+            }
+            (
+                PatKind::Variant {
+                    tag: pt, payload, ..
+                },
+                Ctor::Variant {
+                    tag: ct,
+                    has_payload,
+                },
+            ) if pt == ct => {
+                let mut out = Vec::with_capacity(usize::from(*has_payload) + tail.len());
+                if *has_payload {
+                    out.push(payload.as_deref().map_or(PatView::Wild, PatView::Pat));
+                }
+                out.extend_from_slice(tail);
+                Some(out)
+            }
+            _ => None,
+        },
+        PatView::Wild => unreachable!("handled by is_wild"),
+    }
+}
+
+fn specialize_and_check(
+    matrix: &[Vec<PatView<'_>>],
+    row: &[PatView<'_>],
+    tys: &[Type],
+    ctor: &Ctor,
+) -> bool {
+    let spec_matrix: Vec<Vec<PatView<'_>>> = matrix
+        .iter()
+        .filter_map(|r| specialize_row(r, ctor))
+        .collect();
+    let Some(spec_row) = specialize_row(row, ctor) else {
+        return false;
+    };
+    let mut spec_tys = ctor_sub_tys(ctor, &tys[0]);
+    spec_tys.extend_from_slice(&tys[1..]);
+    is_useful(&spec_matrix, &spec_row, &spec_tys)
+}
+
+fn is_useful(matrix: &[Vec<PatView<'_>>], row: &[PatView<'_>], tys: &[Type]) -> bool {
+    if tys.is_empty() {
+        return matrix.is_empty();
+    }
+    if matrix.is_empty() {
+        return true;
+    }
+    let record_keys = collect_record_keys(matrix, row);
+    if let Some(ctor) = ctor_of(row[0], &record_keys) {
+        return specialize_and_check(matrix, row, tys, &ctor);
+    }
+    let mut present = BTreeSet::new();
+    for r in matrix {
+        if let Some(c) = ctor_of(r[0], &record_keys) {
+            present.insert(c);
+        }
+    }
+    if present.is_empty() {
+        let next_matrix: Vec<Vec<PatView<'_>>> = matrix.iter().map(|r| r[1..].to_vec()).collect();
+        return is_useful(&next_matrix, &row[1..], &tys[1..]);
+    }
+    if let Some(complete) = complete_ctors(&tys[0], &record_keys) {
+        if complete.iter().all(|c| present.contains(c)) {
+            return complete
+                .iter()
+                .any(|c| specialize_and_check(matrix, row, tys, c));
+        }
+    }
+    let default_matrix: Vec<Vec<PatView<'_>>> = matrix
+        .iter()
+        .filter(|r| r[0].is_wild())
+        .map(|r| r[1..].to_vec())
+        .collect();
+    is_useful(&default_matrix, &row[1..], &tys[1..])
+}
+
+fn check_match_arms(
+    arms: &[(Pat, E)],
+    scrutinee_ty: &Type,
+    match_pos: Pos,
+) -> Result<(), TypeError> {
+    let tys = std::slice::from_ref(scrutinee_ty);
+    let mut prev_matrix: Vec<Vec<PatView<'_>>> = Vec::with_capacity(arms.len());
+    for (pat, _) in arms {
+        if pat_contains_variant(pat) && !is_useful(&prev_matrix, &[PatView::Pat(pat)], tys) {
+            let msg = match &pat.kind {
+                PatKind::Variant { enum_name, tag, .. } => format!(
+                    "unreachable match arm: variant `{enum_name}/{tag}` is already covered by previous arms"
+                ),
+                _ => "unreachable match arm: pattern is already covered by previous arms"
+                    .to_string(),
+            };
+            return Err(TypeError { msg, pos: pat.pos });
+        }
+        prev_matrix.push(vec![PatView::Pat(pat)]);
+    }
+    if is_useful(&prev_matrix, &[PatView::Wild], tys) {
+        if let Type::Enum(enum_name, variants) = scrutinee_ty {
+            let missing: Vec<String> = variants
+                .iter()
+                .filter(|(tag, payload)| {
+                    is_useful(
+                        &prev_matrix,
+                        &[PatView::VariantWild {
+                            tag,
+                            has_payload: payload.is_some(),
+                        }],
+                        tys,
+                    )
+                })
+                .map(|(tag, _)| format!("`{enum_name}/{tag}`"))
+                .collect();
+            let msg = if missing.is_empty() {
+                format!("match is not exhaustive on `{enum_name}`: add a `_` arm")
+            } else {
+                format!(
+                    "match is not exhaustive on `{enum_name}`: missing {} (or add a `_` arm)",
+                    missing.join(", ")
+                )
+            };
+            return Err(TypeError {
+                msg,
+                pos: match_pos,
+            });
+        }
+        return Err(TypeError {
+            msg: "match is not exhaustive: add a `_` arm".to_string(),
+            pos: match_pos,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
