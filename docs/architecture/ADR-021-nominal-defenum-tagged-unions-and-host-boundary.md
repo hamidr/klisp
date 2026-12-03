@@ -1,7 +1,7 @@
 ---
 id: ADR-021
 title: Nominal defdata tagged unions with exhaustive match and host boundary
-status: proposed
+status: accepted
 date: 2026-12-03
 status_date: 2026-12-03
 summary: Add nominal defdata tagged unions (Enum/Variant), exhaustive match, Value::Variant, BoundaryType::Enum, and codecs
