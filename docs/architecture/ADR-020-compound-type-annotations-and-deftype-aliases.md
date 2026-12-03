@@ -1,7 +1,7 @@
 ---
 id: ADR-020
 title: Compound type annotations and structural deftype aliases
-status: proposed
+status: accepted
 date: 2026-12-03
 status_date: 2026-12-03
 summary: Add full compound ^ type annotations (including io, open records) and top-level structural deftype aliases
