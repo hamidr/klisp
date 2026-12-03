@@ -1,4 +1,4 @@
-#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use crate::diag::Diagnostic;
 #[cfg(feature = "modules")]
 use crate::eval::Program;
@@ -6,17 +6,17 @@ use crate::eval::Program;
 use crate::lower;
 #[cfg(feature = "modules")]
 use crate::signature;
-#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use crate::syntax::{self, Syntax};
 #[cfg(feature = "modules")]
 use crate::typer;
 #[cfg(feature = "modules")]
 use crate::CompiledFn;
-#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use crate::Dialect;
 #[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
 use std::collections::BTreeMap;
-#[cfg(all(feature = "include", any(feature = "modules", feature = "macros")))]
+#[cfg(feature = "include")]
 use std::collections::BTreeSet;
 #[cfg(feature = "fs-loader")]
 use std::path::{Component, Path};
@@ -68,75 +68,100 @@ pub(crate) fn load_confined_file(root: &Path, name: &str) -> Result<String, Stri
     read_confined_file(root, name, crate::syntax::DEFAULT_MAX_SOURCE_BYTES)
 }
 
-#[cfg(all(feature = "include", feature = "macros"))]
+#[cfg(feature = "include")]
+pub(crate) struct ParsedDeclaration {
+    #[cfg(feature = "macros")]
+    pub(crate) macro_defs: Vec<Syntax>,
+    pub(crate) type_defs: Vec<(String, Syntax)>,
+    pub(crate) body: Syntax,
+}
+
+#[cfg(feature = "include")]
+struct SingleDeclState {
+    included: BTreeSet<String>,
+    active_stack: Vec<String>,
+    total_bytes: usize,
+    #[cfg(feature = "macros")]
+    macro_defs: Vec<(String, Syntax)>,
+    type_defs: Vec<(String, Syntax)>,
+    body_forms: Vec<Syntax>,
+}
+
+#[cfg(feature = "include")]
 pub(crate) fn parse_declaration_with_includes(
     dialect: &Dialect,
     name: &str,
     source: &str,
-) -> Result<(Vec<Syntax>, Syntax), Diagnostic> {
-    let mut included = BTreeSet::new();
-    let mut active_stack = vec![name.to_string()];
-    let mut total_bytes = 0usize;
-    let mut macro_defs: Vec<(String, Syntax)> = Vec::new();
-    let mut body_forms: Vec<Syntax> = Vec::new();
-    collect_single_decl(
-        dialect,
-        name,
-        source,
-        true,
-        &mut included,
-        &mut active_stack,
-        &mut total_bytes,
-        &mut macro_defs,
-        &mut body_forms,
-    )?;
-    if body_forms.is_empty() {
-        if macro_defs.is_empty() {
-            return Err(Diagnostic::unplaced("the declaration is empty"));
+) -> Result<ParsedDeclaration, Diagnostic> {
+    let mut state = SingleDeclState {
+        included: BTreeSet::new(),
+        active_stack: vec![name.to_string()],
+        total_bytes: 0,
+        #[cfg(feature = "macros")]
+        macro_defs: Vec::new(),
+        type_defs: Vec::new(),
+        body_forms: Vec::new(),
+    };
+    collect_single_decl(dialect, name, source, true, &mut state)?;
+    if state.body_forms.is_empty() {
+        #[cfg(feature = "macros")]
+        if !state.macro_defs.is_empty() {
+            return Err(Diagnostic::unplaced(
+                "the declaration has no function form after defsyntax",
+            ));
         }
-        return Err(Diagnostic::unplaced(
-            "the declaration has no function form after defsyntax",
-        ));
+        if !state.type_defs.is_empty() || !state.included.is_empty() {
+            return Err(Diagnostic::unplaced(
+                "the declaration has no function form after include",
+            ));
+        }
+        return Err(Diagnostic::unplaced("the declaration is empty"));
     }
-    if body_forms.len() > 1 {
+    if state.body_forms.len() > 1 {
         return Err(Diagnostic::new(
             "a declaration is exactly one form; this starts a second one",
-            body_forms[1].pos,
+            state.body_forms[1].pos,
         ));
     }
-    let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
-    let mut out_macros = Vec::with_capacity(macro_defs.len());
-    for (src_name, mform) in macro_defs {
-        if let syntax::SyntaxKind::List(items) = &mform.kind {
-            if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
-                if let Some(prev_src) = defined_owners.insert(Arc::clone(mname), src_name.clone()) {
-                    return Err(Diagnostic::new(
-                        format!("`{mname}` is defined in both `{prev_src}` and `{src_name}`"),
-                        mform.pos,
-                    ));
+    #[cfg(feature = "macros")]
+    let out_macros = {
+        let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
+        let mut out_macros = Vec::with_capacity(state.macro_defs.len());
+        for (src_name, mform) in state.macro_defs {
+            if let syntax::SyntaxKind::List(items) = &mform.kind {
+                if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
+                    if let Some(prev_src) =
+                        defined_owners.insert(Arc::clone(mname), src_name.clone())
+                    {
+                        return Err(Diagnostic::new(
+                            format!("`{mname}` is defined in both `{prev_src}` and `{src_name}`"),
+                            mform.pos,
+                        ));
+                    }
                 }
             }
+            out_macros.push(mform);
         }
-        out_macros.push(mform);
-    }
-    Ok((out_macros, body_forms.remove(0)))
+        out_macros
+    };
+    Ok(ParsedDeclaration {
+        #[cfg(feature = "macros")]
+        macro_defs: out_macros,
+        type_defs: state.type_defs,
+        body: state.body_forms.remove(0),
+    })
 }
 
-#[cfg(all(feature = "include", feature = "macros"))]
-#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "include")]
 fn collect_single_decl(
     dialect: &Dialect,
     source_name: &str,
     source: &str,
     is_root: bool,
-    included: &mut BTreeSet<String>,
-    active_stack: &mut Vec<String>,
-    total_bytes: &mut usize,
-    macro_defs: &mut Vec<(String, Syntax)>,
-    body_forms: &mut Vec<Syntax>,
+    state: &mut SingleDeclState,
 ) -> Result<(), Diagnostic> {
-    *total_bytes = total_bytes.saturating_add(source.len());
-    if *total_bytes > dialect.source_limits.max_bytes {
+    state.total_bytes = state.total_bytes.saturating_add(source.len());
+    if state.total_bytes > dialect.source_limits.max_bytes {
         return Err(Diagnostic::unplaced(format!(
             "declaration is larger than {} bytes",
             dialect.source_limits.max_bytes
@@ -145,7 +170,7 @@ fn collect_single_decl(
     let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)?;
     for form in forms {
         if let Some(inc_res) = form.include_target() {
-            if !body_forms.is_empty() {
+            if !state.body_forms.is_empty() {
                 return Err(Diagnostic::new(
                     "a declaration is exactly one form; this starts a second one",
                     form.pos,
@@ -158,51 +183,57 @@ fn collect_single_decl(
                     form.pos,
                 ));
             };
-            if active_stack.iter().any(|s| s == target.as_ref()) {
+            if state.active_stack.iter().any(|s| s == target.as_ref()) {
                 return Err(Diagnostic::new(
                     format!("include cycle detected involving `{target}`"),
                     form.pos,
                 ));
             }
-            if included.insert(target.to_string()) {
+            if state.included.insert(target.to_string()) {
                 let loaded = loader(&target).map_err(|e| {
                     Diagnostic::new(format!("failed to include `{target}`: {e}"), form.pos)
                 })?;
-                active_stack.push(target.to_string());
-                collect_single_decl(
-                    dialect,
-                    &target,
-                    &loaded,
-                    false,
-                    included,
-                    active_stack,
-                    total_bytes,
-                    macro_defs,
-                    body_forms,
-                )?;
-                active_stack.pop();
+                state.active_stack.push(target.to_string());
+                collect_single_decl(dialect, &target, &loaded, false, state)?;
+                state.active_stack.pop();
             }
             continue;
         }
         if form.is_defsyntax() {
-            if dialect.forbid_user_macros {
+            #[cfg(feature = "macros")]
+            {
+                if dialect.forbid_user_macros {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        form.pos,
+                    ));
+                }
+                if !state.body_forms.is_empty() {
+                    return Err(Diagnostic::new(
+                        "a declaration is exactly one form; this starts a second one",
+                        form.pos,
+                    ));
+                }
+                state.macro_defs.push((source_name.to_string(), form));
+                continue;
+            }
+            #[cfg(not(feature = "macros"))]
+            {
                 return Err(Diagnostic::new(
-                    "defsyntax is not allowed in declarations",
+                    "defsyntax requires the `macros` feature",
                     form.pos,
                 ));
             }
-            if !body_forms.is_empty() {
-                return Err(Diagnostic::new(
-                    "a declaration is exactly one form; this starts a second one",
-                    form.pos,
-                ));
-            }
-            macro_defs.push((source_name.to_string(), form));
-        } else if is_root {
-            body_forms.push(form);
+        }
+        if !is_root && form.is_deftype() {
+            state.type_defs.push((source_name.to_string(), form));
+            continue;
+        }
+        if is_root {
+            state.body_forms.push(form);
         } else {
             return Err(Diagnostic::new(
-                "included source without `modules` feature may only contain `include` and `defsyntax`",
+                "included source without `modules` feature may only contain `include`, `deftype`, and `defsyntax`",
                 form.pos,
             ));
         }
@@ -259,6 +290,7 @@ struct CollectState {
     active_stack: Vec<String>,
     total_bytes: usize,
     macro_defs: Vec<(String, Syntax)>,
+    type_defs: Vec<(String, Syntax)>,
     raw_forms: Vec<RawForm>,
 }
 
@@ -277,6 +309,7 @@ pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Mod
         active_stack: vec![name.to_string()],
         total_bytes: 0,
         macro_defs: Vec::new(),
+        type_defs: Vec::new(),
         raw_forms: Vec::new(),
     };
     collect_source(dialect, name, source, &mut state)?;
@@ -323,6 +356,10 @@ fn collect_source(
                     form.pos,
                 ));
             }
+        }
+        if form.is_deftype() {
+            state.type_defs.push((source_name.to_string(), form));
+            continue;
         }
         #[cfg(feature = "macros")]
         if dialect.forbid_user_macros {
@@ -440,9 +477,11 @@ fn compile_collected(
     #[allow(unused_variables)]
     let CollectState {
         macro_defs,
+        type_defs,
         raw_forms,
         ..
     } = state;
+    let type_aliases = lower::resolve_type_aliases(&type_defs)?;
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
     #[cfg(feature = "macros")]
     let local_macros: Vec<Syntax> = {
@@ -485,7 +524,7 @@ fn compile_collected(
                 expanded_body.pos,
             ));
         }
-        let lambda = lower::lower_form(&expanded_body)?;
+        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases)?;
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
         lowered_defs.push((def_name, lambda));
     }

@@ -332,40 +332,73 @@ pub(crate) fn compile_core_with(
 ) -> Result<Core, Diagnostic> {
     #[cfg(test)]
     lower::bump_reads();
-    #[cfg(feature = "macros")]
-    let expanded_node = {
-        #[cfg(feature = "include")]
-        let (local_defs, body) = module::parse_declaration_with_includes(dialect, name, source)?;
-        #[cfg(not(feature = "include"))]
-        let (local_defs, body) = syntax::parse_declaration_forms_with(
-            source,
-            dialect.source_limits,
-            dialect.forbid_user_macros,
-        )?;
-        if dialect.forbid_user_macros {
-            if let Some(def) = local_defs.first() {
-                return Err(Diagnostic::new(
-                    "defsyntax is not allowed in declarations",
-                    def.pos,
-                ));
+    #[cfg(feature = "include")]
+    let (expanded_node, lambda) = {
+        let parsed = module::parse_declaration_with_includes(dialect, name, source)?;
+        let aliases = lower::resolve_type_aliases(&parsed.type_defs)?;
+        #[cfg(feature = "macros")]
+        let expanded_node = {
+            if dialect.forbid_user_macros {
+                if let Some(def) = parsed.macro_defs.first() {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        def.pos,
+                    ));
+                }
+                if let Some(pos) = parsed.body.contains_defsyntax() {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        pos,
+                    ));
+                }
             }
-            if let Some(pos) = body.contains_defsyntax() {
-                return Err(Diagnostic::new(
-                    "defsyntax is not allowed in declarations",
-                    pos,
-                ));
-            }
-        }
-        macros::expand_declaration(
-            &dialect.preludes,
-            &local_defs,
-            body,
-            dialect.expansion_limits,
-        )?
+            macros::expand_declaration(
+                &dialect.preludes,
+                &parsed.macro_defs,
+                parsed.body,
+                dialect.expansion_limits,
+            )?
+        };
+        #[cfg(not(feature = "macros"))]
+        let expanded_node = parsed.body;
+        let lambda = lower::lower_form_with_aliases(&expanded_node, &aliases)?;
+        (expanded_node, lambda)
     };
-    #[cfg(not(feature = "macros"))]
-    let expanded_node = syntax::parse_single_form_with(source, dialect.source_limits)?;
-    let lambda = lower::lower_form(&expanded_node)?;
+    #[cfg(not(feature = "include"))]
+    let (expanded_node, lambda) = {
+        #[cfg(feature = "macros")]
+        let expanded_node = {
+            let (local_defs, body) = syntax::parse_declaration_forms_with(
+                source,
+                dialect.source_limits,
+                dialect.forbid_user_macros,
+            )?;
+            if dialect.forbid_user_macros {
+                if let Some(def) = local_defs.first() {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        def.pos,
+                    ));
+                }
+                if let Some(pos) = body.contains_defsyntax() {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        pos,
+                    ));
+                }
+            }
+            macros::expand_declaration(
+                &dialect.preludes,
+                &local_defs,
+                body,
+                dialect.expansion_limits,
+            )?
+        };
+        #[cfg(not(feature = "macros"))]
+        let expanded_node = syntax::parse_single_form_with(source, dialect.source_limits)?;
+        let lambda = lower::lower_form(&expanded_node)?;
+        (expanded_node, lambda)
+    };
     let expanded = syntax::format_syntax(&expanded_node);
     let inferred = typer::check_lambda(
         name,

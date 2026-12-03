@@ -403,7 +403,16 @@ impl Syntax {
         }
     }
 
-    #[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+    #[cfg(any(feature = "modules", feature = "include"))]
+    pub(crate) fn is_deftype(&self) -> bool {
+        matches!(
+            &self.kind,
+            SyntaxKind::List(items)
+                if matches!(items.first().map(|n| &n.kind), Some(SyntaxKind::Symbol(s)) if s.as_ref() == "deftype")
+        )
+    }
+
+    #[cfg(any(feature = "modules", feature = "include"))]
     pub(crate) fn include_target(&self) -> Option<Result<Arc<str>, Diagnostic>> {
         let SyntaxKind::List(items) = &self.kind else {
             return None;
@@ -537,7 +546,7 @@ fn from_node(node: &Node<'_>) -> Syntax {
     Syntax::new(kind, pos)
 }
 
-#[cfg(not(feature = "macros"))]
+#[cfg(all(not(feature = "macros"), not(feature = "include")))]
 pub(crate) fn parse_single_form_with(
     source: &str,
     limits: SourceLimits,
@@ -563,7 +572,7 @@ pub(crate) fn parse_prelude_forms(source: &str) -> Result<Vec<Syntax>, Diagnosti
     parse_prelude_forms_with(source, SourceLimits::default())
 }
 
-#[cfg(any(feature = "macros", feature = "modules"))]
+#[cfg(any(feature = "macros", feature = "modules", feature = "include"))]
 pub(crate) fn parse_prelude_forms_with(
     source: &str,
     limits: SourceLimits,

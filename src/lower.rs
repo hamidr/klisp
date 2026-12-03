@@ -27,11 +27,153 @@ pub(crate) fn bump_reads() {
     READS.with(|r| r.set(r.get() + 1));
 }
 
+pub(crate) type TypeAliases = BTreeMap<Arc<str>, Hint>;
+
+#[cfg(any(feature = "modules", feature = "include"))]
+const BUILTIN_TYPE_NAMES: &[&str] = &[
+    "int", "float", "text", "bool", "unit", "option", "list", "map", "set", "io", "pipe", "open",
+    "_",
+];
+
+enum HintEnv<'a> {
+    Resolved(&'a TypeAliases),
+    #[cfg(any(feature = "modules", feature = "include"))]
+    Resolving {
+        raw: &'a BTreeMap<Arc<str>, (Syntax, Pos)>,
+        visiting: Vec<Arc<str>>,
+        resolved: TypeAliases,
+    },
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn parse_deftype(node: &Syntax) -> Res<(Arc<str>, Pos, Syntax)> {
+    let SyntaxKind::List(children) = &node.kind else {
+        return Err(Diagnostic::new(
+            "expected a `(deftype Name TypeExpr)` form",
+            node.pos,
+        ));
+    };
+    let empty = TypeAliases::new();
+    let parsed = items(children, &empty)?;
+    let [_, name_item, rhs_item] = parsed.as_slice() else {
+        return Err(Diagnostic::new(
+            "deftype takes a name and a type expression: (deftype Name TypeExpr)",
+            node.pos,
+        ));
+    };
+    forbid_hint(name_item)?;
+    forbid_hint(rhs_item)?;
+    if name_item.quoted || rhs_item.quoted {
+        return Err(Diagnostic::new(
+            "deftype arguments cannot be quoted",
+            node.pos,
+        ));
+    }
+    let name: Arc<str> = match &name_item.node.kind {
+        SyntaxKind::Unit => {
+            return Err(Diagnostic::new(
+                "cannot define type `unit`: shadows builtin type name",
+                name_item.node.pos,
+            ));
+        }
+        SyntaxKind::Symbol(sym) => {
+            if BUILTIN_TYPE_NAMES.contains(&sym.as_ref()) {
+                return Err(Diagnostic::new(
+                    format!("cannot define type `{sym}`: shadows builtin type name"),
+                    name_item.node.pos,
+                ));
+            }
+            Arc::clone(sym)
+        }
+        _ => {
+            return Err(Diagnostic::new(
+                "deftype name must be a plain symbol",
+                name_item.node.pos,
+            ));
+        }
+    };
+    Ok((name, name_item.node.pos, rhs_item.node.clone()))
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+pub(crate) fn resolve_type_aliases(defs: &[(String, Syntax)]) -> Res<TypeAliases> {
+    if defs.is_empty() {
+        return Ok(TypeAliases::new());
+    }
+    let mut owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
+    let mut raw: BTreeMap<Arc<str>, (Syntax, Pos)> = BTreeMap::new();
+    for (src_name, form) in defs {
+        let (name, name_pos, rhs) = parse_deftype(form)?;
+        if let Some(prev_src) = owners.insert(Arc::clone(&name), src_name.clone()) {
+            let msg = if prev_src == *src_name {
+                format!("duplicate type definition `{name}`")
+            } else {
+                format!("type `{name}` is defined in both `{prev_src}` and `{src_name}`")
+            };
+            return Err(Diagnostic::new(msg, name_pos));
+        }
+        raw.insert(name, (rhs, name_pos));
+    }
+    let mut env = HintEnv::Resolving {
+        raw: &raw,
+        visiting: Vec::new(),
+        resolved: TypeAliases::new(),
+    };
+    for (name, (_, name_pos)) in &raw {
+        resolve_alias(name, *name_pos, &mut env)?;
+    }
+    match env {
+        HintEnv::Resolving { resolved, .. } => Ok(resolved),
+        HintEnv::Resolved(_) => unreachable!(),
+    }
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn resolve_alias(name: &str, use_pos: Pos, env: &mut HintEnv<'_>) -> Res<Hint> {
+    let (key, rhs) = match env {
+        HintEnv::Resolving {
+            raw,
+            visiting,
+            resolved,
+        } => {
+            if let Some(hint) = resolved.get(name) {
+                return Ok(hint.clone());
+            }
+            if visiting.iter().any(|n| n.as_ref() == name) {
+                return Err(Diagnostic::new(
+                    format!("cyclic type alias `{name}`"),
+                    use_pos,
+                ));
+            }
+            let Some((key, (rhs, _))) = raw.get_key_value(name) else {
+                return Err(Diagnostic::new(format!("unknown type `{name}`"), use_pos));
+            };
+            visiting.push(Arc::clone(key));
+            (Arc::clone(key), rhs.clone())
+        }
+        HintEnv::Resolved(_) => unreachable!(),
+    };
+    let hint = parse_hint(&rhs, true, env)?;
+    if let HintEnv::Resolving {
+        visiting, resolved, ..
+    } = env
+    {
+        visiting.pop();
+        resolved.insert(key, hint.clone());
+    }
+    Ok(hint)
+}
+
+#[allow(dead_code)]
 pub(crate) fn lower_form(node: &Syntax) -> Res<Arc<Lambda>> {
+    lower_form_with_aliases(node, &TypeAliases::new())
+}
+
+pub(crate) fn lower_form_with_aliases(node: &Syntax, aliases: &TypeAliases) -> Res<Arc<Lambda>> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(NO_FN, node.pos));
     };
-    let items = items(children)?;
+    let items = items(children, aliases)?;
     let Some(first) = items.first() else {
         return Err(Diagnostic::new("the form is empty", node.pos));
     };
@@ -39,7 +181,7 @@ pub(crate) fn lower_form(node: &Syntax) -> Res<Arc<Lambda>> {
         return Err(Diagnostic::new(NO_FN, first.node.pos));
     };
     match head.as_ref() {
-        "fn" => Lower::default().lambda(node.pos, &items[1..]),
+        "fn" => Lower::new(aliases).lambda(node.pos, &items[1..]),
         "defn" | "defn-" | "def" => Err(Diagnostic::new(
             format!(
                 "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
@@ -61,7 +203,8 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
             node.pos,
         ));
     };
-    let items = items(children)?;
+    let empty = TypeAliases::new();
+    let items = items(children, &empty)?;
     let Some(first) = items.first() else {
         return Err(Diagnostic::new("the form is empty", node.pos));
     };
@@ -73,7 +216,9 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
     };
     if head.as_ref() != "def" {
         return Err(Diagnostic::new(
-            format!("unknown module form `{head}`; expected `def`, `defsyntax` or `include`"),
+            format!(
+                "unknown module form `{head}`; expected `def`, `deftype`, `defsyntax` or `include`"
+            ),
             first.node.pos,
         ));
     }
@@ -107,7 +252,12 @@ fn keyword_name(raw: &str, pos: Pos) -> Res<Arc<str>> {
     Ok(Arc::from(name))
 }
 
-fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos, open: bool) -> Res<Hint> {
+fn record_hint(
+    entries: &[(Syntax, Syntax)],
+    pos: Pos,
+    open: bool,
+    env: &mut HintEnv<'_>,
+) -> Res<Hint> {
     if entries.is_empty() {
         return Err(Diagnostic::new("record type hint cannot be empty", pos));
     }
@@ -126,7 +276,7 @@ fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos, open: bool) -> Res<Hint> 
                 k.pos,
             ));
         }
-        fields.insert(field, parse_hint(v, false)?);
+        fields.insert(field, parse_hint(v, false, env)?);
     }
     Ok(if open {
         Hint::OpenRecord(fields)
@@ -135,22 +285,41 @@ fn record_hint(entries: &[(Syntax, Syntax)], pos: Pos, open: bool) -> Res<Hint> 
     })
 }
 
-fn hint_of(name: &str, pos: Pos) -> Res<Hint> {
+#[cfg_attr(not(feature = "io"), allow(unused_variables))]
+fn resolve_symbol_hint(name: &str, pos: Pos, allow_io: bool, env: &mut HintEnv<'_>) -> Res<Hint> {
     match name {
-        "int" => Ok(Hint::Int),
-        "float" => Ok(Hint::Float),
-        "text" => Ok(Hint::Text),
-        "bool" => Ok(Hint::Bool),
-        "unit" => Ok(Hint::Unit),
-        other => Err(Diagnostic::new(
-            format!("unknown type hint `^{other}`; use ^int, ^float, ^text, ^bool or ^unit"),
-            pos,
-        )),
+        "int" => return Ok(Hint::Int),
+        "float" => return Ok(Hint::Float),
+        "text" => return Ok(Hint::Text),
+        "bool" => return Ok(Hint::Bool),
+        "unit" => return Ok(Hint::Unit),
+        _ => {}
     }
+    let hint = match env {
+        HintEnv::Resolved(aliases) => match aliases.get(name) {
+            Some(h) => h.clone(),
+            None => {
+                return Err(Diagnostic::new(
+                    format!("unknown type hint `^{name}`; use ^int, ^float, ^text, ^bool or ^unit"),
+                    pos,
+                ));
+            }
+        },
+        #[cfg(any(feature = "modules", feature = "include"))]
+        HintEnv::Resolving { .. } => resolve_alias(name, pos, env)?,
+    };
+    #[cfg(feature = "io")]
+    if !allow_io && matches!(hint, Hint::Io(_)) {
+        return Err(Diagnostic::new(
+            "`(io ...)` type hints are only allowed at the top level of a return hint",
+            pos,
+        ));
+    }
+    Ok(hint)
 }
 
 #[cfg_attr(not(feature = "io"), allow(unused_variables))]
-fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
+fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool, env: &mut HintEnv<'_>) -> Res<Hint> {
     let Some(first) = elems.first() else {
         return Err(Diagnostic::new("type hint cannot be an empty list", pos));
     };
@@ -168,7 +337,7 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                     pos,
                 ));
             };
-            Ok(Hint::Option(Box::new(parse_hint(inner, false)?)))
+            Ok(Hint::Option(Box::new(parse_hint(inner, false, env)?)))
         }
         "list" => {
             let [_, inner] = elems else {
@@ -177,7 +346,7 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                     pos,
                 ));
             };
-            Ok(Hint::List(Box::new(parse_hint(inner, false)?)))
+            Ok(Hint::List(Box::new(parse_hint(inner, false, env)?)))
         }
         "map" => {
             let [_, k_node, v_node] = elems else {
@@ -186,14 +355,14 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                     pos,
                 ));
             };
-            let k = parse_hint(k_node, false)?;
+            let k = parse_hint(k_node, false, env)?;
             if !k.is_key_type() {
                 return Err(Diagnostic::new(
                     "map key type hint must be int, bool, or text",
                     k_node.pos,
                 ));
             }
-            let v = parse_hint(v_node, false)?;
+            let v = parse_hint(v_node, false, env)?;
             Ok(Hint::Map(Box::new(k), Box::new(v)))
         }
         "set" => {
@@ -203,7 +372,7 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                     pos,
                 ));
             };
-            let k = parse_hint(k_node, false)?;
+            let k = parse_hint(k_node, false, env)?;
             if !k.is_key_type() {
                 return Err(Diagnostic::new(
                     "set element type hint must be int, bool, or text",
@@ -225,7 +394,7 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                     rec_node.pos,
                 ));
             };
-            record_hint(entries, rec_node.pos, true)
+            record_hint(entries, rec_node.pos, true, env)
         }
         "pipe" => {
             #[cfg(feature = "pipe")]
@@ -236,7 +405,7 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                         pos,
                     ));
                 };
-                Ok(Hint::Pipe(Box::new(parse_hint(inner, false)?)))
+                Ok(Hint::Pipe(Box::new(parse_hint(inner, false, env)?)))
             }
             #[cfg(not(feature = "pipe"))]
             Err(Diagnostic::new(
@@ -262,7 +431,7 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
                 if matches!(&inner.kind, SyntaxKind::Symbol(s) if s.as_ref() == "_") {
                     Ok(Hint::Io(None))
                 } else {
-                    Ok(Hint::Io(Some(Box::new(parse_hint(inner, false)?))))
+                    Ok(Hint::Io(Some(Box::new(parse_hint(inner, false, env)?))))
                 }
             }
             #[cfg(not(feature = "io"))]
@@ -278,11 +447,11 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool) -> Res<Hint> {
     }
 }
 
-fn parse_hint(node: &Syntax, allow_io: bool) -> Res<Hint> {
+fn parse_hint(node: &Syntax, allow_io: bool, env: &mut HintEnv<'_>) -> Res<Hint> {
     match &node.kind {
-        SyntaxKind::Symbol(name) => hint_of(name, node.pos),
+        SyntaxKind::Symbol(name) => resolve_symbol_hint(name, node.pos, allow_io, env),
         SyntaxKind::Unit => Ok(Hint::Unit),
-        SyntaxKind::Map(entries) => record_hint(entries, node.pos, false),
+        SyntaxKind::Map(entries) => record_hint(entries, node.pos, false, env),
         SyntaxKind::Vector(elems) => {
             if elems.len() < 2 {
                 return Err(Diagnostic::new(
@@ -292,11 +461,11 @@ fn parse_hint(node: &Syntax, allow_io: bool) -> Res<Hint> {
             }
             let mut items = Vec::with_capacity(elems.len());
             for elem in elems {
-                items.push(parse_hint(elem, false)?);
+                items.push(parse_hint(elem, false, env)?);
             }
             Ok(Hint::Tuple(items))
         }
-        SyntaxKind::List(elems) => parse_list_hint(elems, node.pos, allow_io),
+        SyntaxKind::List(elems) => parse_list_hint(elems, node.pos, allow_io, env),
         _ => Err(Diagnostic::new(
             "invalid type hint; expected int, float, text, bool, unit, a container, tuple, or record type",
             node.pos,
@@ -304,7 +473,8 @@ fn parse_hint(node: &Syntax, allow_io: bool) -> Res<Hint> {
     }
 }
 
-fn items(nodes: &[Syntax]) -> Res<Vec<Item<'_>>> {
+fn items<'a>(nodes: &'a [Syntax], aliases: &TypeAliases) -> Res<Vec<Item<'a>>> {
+    let mut env = HintEnv::Resolved(aliases);
     let mut out = Vec::with_capacity(nodes.len());
     let mut hint = None;
     let mut quoted = false;
@@ -327,14 +497,14 @@ fn items(nodes: &[Syntax]) -> Res<Vec<Item<'_>>> {
                 let pos = node.pos;
                 if name.is_empty() {
                     if idx < nodes.len() {
-                        let parsed = parse_hint(&nodes[idx], true)?;
+                        let parsed = parse_hint(&nodes[idx], true, &mut env)?;
                         idx += 1;
                         hint = Some((parsed, pos));
                         continue;
                     }
                     return Err(Diagnostic::new("a type hint has nothing to attach to", pos));
                 }
-                hint = Some((hint_of(name, pos)?, pos));
+                hint = Some((resolve_symbol_hint(name, pos, true, &mut env)?, pos));
                 continue;
             }
         }
@@ -379,12 +549,19 @@ fn forbid_hint(item: &Item) -> Res<()> {
     }
 }
 
-#[derive(Default)]
-struct Lower {
+struct Lower<'a> {
     locals: Vec<Arc<str>>,
+    aliases: &'a TypeAliases,
 }
 
-impl Lower {
+impl<'a> Lower<'a> {
+    fn new(aliases: &'a TypeAliases) -> Self {
+        Self {
+            locals: Vec::new(),
+            aliases,
+        }
+    }
+
     fn is_bound(&self, name: &str) -> bool {
         self.locals.iter().any(|n| n.as_ref() == name)
     }
@@ -418,7 +595,7 @@ impl Lower {
             return match &item.node.kind {
                 SyntaxKind::List(children) => {
                     let mut elems = Vec::new();
-                    for child in items(children)? {
+                    for child in items(children, self.aliases)? {
                         elems.push(self.expr(&child)?);
                     }
                     Ok(node_expr(Kind::List(elems), pos))
@@ -434,7 +611,7 @@ impl Lower {
             SyntaxKind::Map(entries) => self.map_or_record(entries, pos),
             SyntaxKind::Set(nodes) => {
                 let mut members = Vec::with_capacity(nodes.len());
-                for member in items(nodes)? {
+                for member in items(nodes, self.aliases)? {
                     members.push(self.expr(&member)?);
                 }
                 Ok(node_expr(Kind::Set(members), pos))
@@ -465,7 +642,7 @@ impl Lower {
                 ))
             }
             SyntaxKind::Vector(nodes) => {
-                let children = items(nodes)?;
+                let children = items(nodes, self.aliases)?;
                 if children.len() < 2 {
                     return Err(Diagnostic::new("a tuple needs at least 2 elements", pos));
                 }
@@ -610,7 +787,7 @@ impl Lower {
     }
 
     fn list_form(&mut self, children: &[Syntax], pos: Pos) -> Res<E> {
-        let items = items(children)?;
+        let items = items(children, self.aliases)?;
         let Some(first) = items.first() else {
             return Err(Diagnostic::new("an empty form is not a call", pos));
         };
@@ -698,7 +875,7 @@ impl Lower {
         }
         let mut params = Vec::new();
         let mut desugared_binds = Vec::new();
-        for (idx, p) in items(param_nodes)?.into_iter().enumerate() {
+        for (idx, p) in items(param_nodes, self.aliases)?.into_iter().enumerate() {
             let ppos = p.node.pos;
             if p.quoted {
                 return Err(Diagnostic::new("a parameter cannot be quoted", ppos));
@@ -719,11 +896,14 @@ impl Lower {
                     });
                 }
                 SyntaxKind::Map(_) | SyntaxKind::Vector(_) => {
-                    let pat = pattern(&Item {
-                        node: p.node,
-                        hint: None,
-                        quoted: false,
-                    })?;
+                    let pat = pattern(
+                        &Item {
+                            node: p.node,
+                            hint: None,
+                            quoted: false,
+                        },
+                        self.aliases,
+                    )?;
                     if !pat.is_irrefutable() {
                         return Err(Diagnostic::new(
                             "parameter pattern must be irrefutable (_, a name, a tuple, or a record)",
@@ -783,7 +963,7 @@ impl Lower {
                 bindings.node.pos,
             ));
         };
-        let pairs = items(nodes)?;
+        let pairs = items(nodes, self.aliases)?;
         if !pairs.len().is_multiple_of(2) {
             return Err(Diagnostic::new(
                 "let bindings come in name and value pairs",
@@ -793,7 +973,7 @@ impl Lower {
         let mark = self.locals.len();
         let mut binds = Vec::new();
         for pair in pairs.chunks(2) {
-            let name = match pattern(&pair[0]) {
+            let name = match pattern(&pair[0], self.aliases) {
                 Ok(p) => p,
                 Err(e) => {
                     self.locals.truncate(mark);
@@ -842,7 +1022,7 @@ impl Lower {
                 bindings.node.pos,
             ));
         };
-        let pairs = items(nodes)?;
+        let pairs = items(nodes, self.aliases)?;
         if !pairs.len().is_multiple_of(2) {
             return Err(Diagnostic::new(
                 "loop bindings come in pattern and value pairs",
@@ -852,7 +1032,7 @@ impl Lower {
         let mark = self.locals.len();
         let mut binds = Vec::with_capacity(pairs.len() / 2);
         for pair in pairs.chunks(2) {
-            let pat = match pattern(&pair[0]) {
+            let pat = match pattern(&pair[0], self.aliases) {
                 Ok(p) => p,
                 Err(e) => {
                     self.locals.truncate(mark);
@@ -944,7 +1124,7 @@ impl Lower {
         let scrut_expr = self.expr(scrutinee)?;
         let mut cases = Vec::new();
         for pair in arms.chunks(2) {
-            let pat = pattern(&pair[0])?;
+            let pat = pattern(&pair[0], self.aliases)?;
             let mark = self.locals.len();
             self.bind_pat(&pat);
             let body = self.expr(&pair[1]);
@@ -983,7 +1163,7 @@ impl Lower {
     }
 }
 
-fn pattern(item: &Item) -> Res<Pat> {
+fn pattern(item: &Item, aliases: &TypeAliases) -> Res<Pat> {
     forbid_hint(item)?;
     let pos = item.node.pos;
     let kind = if item.quoted {
@@ -1002,7 +1182,7 @@ fn pattern(item: &Item) -> Res<Pat> {
             SyntaxKind::Unit => PatKind::Unit,
             SyntaxKind::Nil => PatKind::Nil,
             SyntaxKind::Vector(nodes) => {
-                let children = items(nodes)?;
+                let children = items(nodes, aliases)?;
                 if children.len() < 2 {
                     return Err(Diagnostic::new(
                         "a tuple pattern needs at least 2 elements",
@@ -1011,12 +1191,12 @@ fn pattern(item: &Item) -> Res<Pat> {
                 }
                 let mut pats = Vec::with_capacity(children.len());
                 for child in children {
-                    pats.push(pattern(&child)?);
+                    pats.push(pattern(&child, aliases)?);
                 }
                 PatKind::Tuple(pats)
             }
-            SyntaxKind::List(children) => list_pattern(children, pos)?,
-            SyntaxKind::Map(entries) => record_pattern(entries, pos)?,
+            SyntaxKind::List(children) => list_pattern(children, pos, aliases)?,
+            SyntaxKind::Map(entries) => record_pattern(entries, pos, aliases)?,
             _ => return Err(Diagnostic::new("this is not a pattern", pos)),
         }
     };
@@ -1038,7 +1218,7 @@ fn plain_item(node: &Syntax) -> Item<'_> {
     }
 }
 
-fn record_pattern(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<PatKind> {
+fn record_pattern(entries: &[(Syntax, Syntax)], pos: Pos, aliases: &TypeAliases) -> Res<PatKind> {
     if entries.is_empty() {
         return Err(Diagnostic::new("a record pattern cannot be empty", pos));
     }
@@ -1053,7 +1233,7 @@ fn record_pattern(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<PatKind> {
         };
         let key = keyword_name(raw, k.pos)?;
         if key.as_ref() == "keys" {
-            expand_keys_shorthand(v, &mut seen_keys, &mut fields)?;
+            expand_keys_shorthand(v, &mut seen_keys, &mut fields, aliases)?;
         } else {
             if !seen_keys.insert(Arc::clone(&key)) {
                 return Err(Diagnostic::new(
@@ -1061,7 +1241,7 @@ fn record_pattern(entries: &[(Syntax, Syntax)], pos: Pos) -> Res<PatKind> {
                     k.pos,
                 ));
             }
-            let sub = pattern(&plain_item(v))?;
+            let sub = pattern(&plain_item(v), aliases)?;
             fields.push((key, sub));
         }
     }
@@ -1076,6 +1256,7 @@ fn expand_keys_shorthand(
     node: &Syntax,
     seen_keys: &mut BTreeSet<Arc<str>>,
     fields: &mut Vec<(Arc<str>, Pat)>,
+    aliases: &TypeAliases,
 ) -> Res<()> {
     let SyntaxKind::Vector(nodes) = &node.kind else {
         return Err(Diagnostic::new(
@@ -1083,7 +1264,7 @@ fn expand_keys_shorthand(
             node.pos,
         ));
     };
-    let key_items = items(nodes)?;
+    let key_items = items(nodes, aliases)?;
     if key_items.is_empty() {
         return Err(Diagnostic::new("`:keys` vector cannot be empty", node.pos));
     }
@@ -1154,14 +1335,17 @@ fn check_unique_pat_vars(pat: &Pat, seen: &mut BTreeSet<Arc<str>>) -> Res<()> {
     Ok(())
 }
 
-fn list_pattern(children: &[Syntax], pos: Pos) -> Res<PatKind> {
-    let items = items(children)?;
+fn list_pattern(children: &[Syntax], pos: Pos, aliases: &TypeAliases) -> Res<PatKind> {
+    let items = items(children, aliases)?;
     match items.as_slice() {
         [head, a, b] if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "cons") => {
-            Ok(PatKind::Cons(Box::new(pattern(a)?), Box::new(pattern(b)?)))
+            Ok(PatKind::Cons(
+                Box::new(pattern(a, aliases)?),
+                Box::new(pattern(b, aliases)?),
+            ))
         }
         [head, inner] if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "some") => {
-            Ok(PatKind::Some(Box::new(pattern(inner)?)))
+            Ok(PatKind::Some(Box::new(pattern(inner, aliases)?)))
         }
         _ => Err(Diagnostic::new(
             "unknown pattern; use _, a name, a literal, nil, (some p), '() or (cons head tail)",

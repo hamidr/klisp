@@ -2,7 +2,7 @@
 use crate::declare_module;
 #[cfg(any(feature = "modules", feature = "include"))]
 use crate::Dialect;
-#[cfg(any(feature = "modules", all(feature = "fs-loader", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use crate::{Limits, Value, DEFAULT_FUEL};
 
 #[cfg(feature = "modules")]
@@ -461,5 +461,361 @@ fn row_polymorphic_module_defs_instantiate_across_distinct_record_shapes() {
             .result
             .unwrap(),
         Value::Int(1)
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_deftype_aliases_in_module_when_declared_then_forward_refs_nested_and_structural_compat_work(
+) {
+    let source = r#"
+(deftype Team {:lead User :members (list User)})
+(deftype User {:id int :email Email :backup Email})
+(deftype Email text)
+(deftype SignupEvent (open {:email Email}))
+(deftype ScoreMap (map Email int))
+(deftype EmailSet (set Email))
+
+(def user_email (fn ^Email [^User u]
+  (let [extract (fn ^Email [^User x] (:email x))]
+    (extract u))))
+(def greet_event (fn ^text [^SignupEvent ev] (:email ev)))
+(def check_structural (fn ^text [^User u] (greet_event u)))
+(def lead_email (fn ^Email [^Team t] (:email (:lead t))))
+(def count_scores (fn ^int [^ScoreMap m ^EmailSet s] (if (contains s "a") (match (get m "a") (some n) n nil 0) 0)))
+"#;
+    let m = declare_module(&Dialect::new(), "deftype_mod", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("deftype_mod", source)));
+
+    assert_eq!(
+        m.get("user_email").unwrap().signature().to_string(),
+        "({:backup text :email text :id int}) -> text"
+    );
+    assert_eq!(
+        m.get("greet_event").unwrap().signature().to_string(),
+        "({:email text, ...}) -> text"
+    );
+    assert_eq!(
+        m.get("check_structural").unwrap().signature().to_string(),
+        "({:backup text :email text :id int}) -> text"
+    );
+    assert_eq!(
+        m.get("lead_email").unwrap().signature().to_string(),
+        "({:lead {:backup text :email text :id int} :members (list {:backup text :email text :id int})}) -> text"
+    );
+    assert_eq!(
+        m.get("count_scores").unwrap().signature().to_string(),
+        "((map text int), (set text)) -> int"
+    );
+
+    let mut rec = std::collections::BTreeMap::new();
+    rec.insert(std::sync::Arc::from("id"), Value::Int(1));
+    rec.insert(
+        std::sync::Arc::from("email"),
+        Value::Text("a@b.test".into()),
+    );
+    rec.insert(
+        std::sync::Arc::from("backup"),
+        Value::Text("c@d.test".into()),
+    );
+    let user_val = Value::Record(std::sync::Arc::new(rec));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let out = m
+        .get("check_structural")
+        .unwrap()
+        .call(std::slice::from_ref(&user_val), &limits);
+    assert_eq!(out.result.unwrap(), Value::Text("a@b.test".into()));
+    let out2 = m.get("greet_event").unwrap().call(&[user_val], &limits);
+    assert_eq!(out2.result.unwrap(), Value::Text("a@b.test".into()));
+}
+
+#[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
+#[test]
+fn given_io_deftype_aliases_when_used_in_defn_then_return_succeeds_and_bad_positions_fail() {
+    use crate::{BoundaryType, CommandSig, CommandType};
+
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .command(CommandSig::new(
+            "log",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Unit),
+        ));
+
+    let source = r#"
+(deftype HookResult (io unit))
+(deftype AnyEffect (io _))
+(deftype Email text)
+(deftype SignupEvent (open {:email Email}))
+
+(defn on_signup ^HookResult [^SignupEvent ev]
+  (! (log (:email ev))))
+
+(defn on_any ^AnyEffect [^SignupEvent ev]
+  (let [_ (! (log (:email ev)))]
+    (:email ev)))
+"#;
+    let m = declare_module(&dialect, "io_deftype", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("io_deftype", source)));
+
+    assert_eq!(
+        m.get("on_signup").unwrap().signature().to_string(),
+        "({:email text, ...}) -> (io unit)"
+    );
+    assert_eq!(
+        m.get("on_any").unwrap().signature().to_string(),
+        "({:email text, ...}) -> (io text)"
+    );
+
+    let bad_payload = r#"
+(deftype HookResult (io unit))
+(defn bad ^HookResult [^text msg] msg)
+"#;
+    let err = declare_module(&dialect, "bad_payload", bad_payload)
+        .unwrap_err()
+        .render("bad_payload", bad_payload);
+    assert!(err.contains("unit") && err.contains("text"), "{err}");
+
+    let bad_param = r#"
+(deftype HookResult (io unit))
+(defn bad [^HookResult x] x)
+"#;
+    let err = declare_module(&dialect, "bad_param", bad_param)
+        .unwrap_err()
+        .render("bad_param", bad_param);
+    assert!(err.contains("io"), "{err}");
+
+    let bad_nested = r#"
+(deftype HookResult (io unit))
+(deftype BadList (list HookResult))
+(defn bad [^BadList xs] xs)
+"#;
+    let err = declare_module(&dialect, "bad_nested", bad_nested)
+        .unwrap_err()
+        .render("bad_nested", bad_nested);
+    assert!(err.contains("io"), "{err}");
+
+    let bad_open_in_io = r#"
+(deftype Ev (open {:email text}))
+(deftype IoEv (io Ev))
+(defn bad ^IoEv [^Ev e] e)
+"#;
+    let err = declare_module(&dialect, "bad_open_in_io", bad_open_in_io)
+        .unwrap_err()
+        .render("bad_open_in_io", bad_open_in_io);
+    assert!(err.contains("open"), "{err}");
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_invalid_deftype_uses_and_definitions_when_declared_then_diagnostics_are_reported() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "self_cycle",
+            "(deftype Loop Loop)\n(def f (fn [^Loop x] x))",
+            "cyclic",
+        ),
+        (
+            "record_cycle",
+            "(deftype Node {:next (option Node)})\n(def f (fn [^Node x] x))",
+            "cyclic",
+        ),
+        (
+            "mutual_cycle",
+            "(deftype A {:b B})\n(deftype B {:a A})\n(def f (fn [^A x] x))",
+            "cyclic",
+        ),
+        (
+            "duplicate_type",
+            "(deftype Id int)\n(deftype Id text)\n(def f (fn [^Id x] x))",
+            "duplicate",
+        ),
+        (
+            "unknown_in_deftype",
+            "(deftype User {:id Missing})\n(def f (fn [^User x] x))",
+            "Missing",
+        ),
+        (
+            "unknown_in_fn",
+            "(def f (fn [^NoSuchType x] x))",
+            "NoSuchType",
+        ),
+        (
+            "bad_map_key_alias",
+            "(deftype BadKey (list int))\n(deftype M (map BadKey int))\n(def f (fn [^M x] x))",
+            "map key",
+        ),
+        (
+            "bad_set_key_alias",
+            "(deftype BadKey (list int))\n(deftype S (set BadKey))\n(def f (fn [^S x] x))",
+            "set element",
+        ),
+        (
+            "open_alias_return",
+            "(deftype Ev (open {:email text}))\n(def f (fn ^Ev [e] e))",
+            "open",
+        ),
+        (
+            "open_alias_nested_return_list",
+            "(deftype Ev (open {:email text}))\n(def f (fn ^(list Ev) [xs] xs))",
+            "open",
+        ),
+        (
+            "open_alias_nested_return_tuple",
+            "(deftype Ev (open {:email text}))\n(def f (fn ^[Ev int] [e] [e 1]))",
+            "open",
+        ),
+        ("arity_zero", "(deftype)", "deftype"),
+        ("arity_one", "(deftype Foo)", "deftype"),
+        ("arity_three", "(deftype Foo int text)", "deftype"),
+        ("non_symbol_name", "(deftype 42 int)", "plain symbol"),
+        ("quoted_name", "(deftype '(Foo) int)", "quoted"),
+        ("quoted_rhs", "(deftype Foo '(list int))", "quoted"),
+    ];
+
+    let dialect = Dialect::new();
+    for (name, src, expected) in cases {
+        let err = declare_module(&dialect, name, src)
+            .expect_err(&format!("case `{name}` must fail"))
+            .render(name, src);
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "case `{name}` expected `{expected}`, got:\n{err}"
+        );
+    }
+
+    for builtin in [
+        "int", "float", "text", "bool", "unit", "option", "list", "map", "set", "io", "pipe",
+        "open", "_",
+    ] {
+        let src = format!("(deftype {builtin} int)\n(def f (fn [x] x))");
+        let err = declare_module(&dialect, "shadow", &src)
+            .expect_err(&format!("shadowing `{builtin}` must fail"))
+            .render("shadow", &src);
+        assert!(
+            err.contains(builtin) && err.to_lowercase().contains("builtin"),
+            "shadowing `{builtin}` expected builtin diagnostic, got:\n{err}"
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_deftype_across_module_includes_when_declared_then_diamond_works_and_duplicate_fails() {
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "base.klisp" => Ok("(deftype Email text)".to_string()),
+        "users.klisp" => Ok(r#"
+(include "base.klisp")
+(deftype User {:id int :email Email})
+"#
+        .to_string()),
+        "events.klisp" => Ok(r#"
+(include "base.klisp")
+(deftype SignupEvent (open {:email Email}))
+"#
+        .to_string()),
+        "dup.klisp" => Ok("(deftype Email int)".to_string()),
+        other => Err(format!("not found: {other}")),
+    });
+
+    let src = r#"
+(include "users.klisp")
+(include "events.klisp")
+(def on_signup (fn ^Email [^SignupEvent ev] (:email ev)))
+(def check_user (fn ^Email [^User u] (on_signup u)))
+"#;
+    let m =
+        declare_module(&dialect, "app", src).unwrap_or_else(|d| panic!("{}", d.render("app", src)));
+    assert_eq!(
+        m.get("check_user").unwrap().signature().to_string(),
+        "({:email text :id int}) -> text"
+    );
+
+    let dup_src = r#"
+(include "base.klisp")
+(include "dup.klisp")
+(def f (fn [^Email e] e))
+"#;
+    let dup_err = declare_module(&dialect, "app", dup_src)
+        .unwrap_err()
+        .render("app", dup_src);
+    assert!(
+        dup_err.contains("base.klisp") && dup_err.contains("dup.klisp"),
+        "{dup_err}"
+    );
+}
+
+#[cfg(feature = "include")]
+#[test]
+fn given_declare_with_included_deftype_without_modules_then_aliases_expand_and_local_deftype_fails()
+{
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "base.klisp" => Ok("(deftype Email text)".to_string()),
+        "types.klisp" => Ok(r#"
+(include "base.klisp")
+(deftype User {:id int :email Email})
+(deftype SignupEvent (open {:email Email}))
+"#
+        .to_string()),
+        "cycle.klisp" => Ok("(deftype A B)\n(deftype B A)".to_string()),
+        "dup.klisp" => Ok("(deftype Email int)".to_string()),
+        other => Err(format!("not found: {other}")),
+    });
+
+    let src = r#"
+(include "types.klisp")
+(fn ^Email [^User u] (:email u))
+"#;
+    let compiled = crate::declare_with(&dialect, "user_email", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("user_email", src)));
+    assert_eq!(
+        compiled.signature().to_string(),
+        "({:email text :id int}) -> text"
+    );
+    let mut rec = std::collections::BTreeMap::new();
+    rec.insert(std::sync::Arc::from("id"), Value::Int(7));
+    rec.insert(
+        std::sync::Arc::from("email"),
+        Value::Text("ada@klisp.dev".into()),
+    );
+    let out = compiled.call(
+        &[Value::Record(std::sync::Arc::new(rec))],
+        &Limits::unbounded(DEFAULT_FUEL),
+    );
+    assert_eq!(out.result.unwrap(), Value::Text("ada@klisp.dev".into()));
+
+    let open_src = r#"
+(include "types.klisp")
+(fn ^Email [^SignupEvent ev] (:email ev))
+"#;
+    let open_fn = crate::declare_with(&dialect, "ev_email", open_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("ev_email", open_src)));
+    assert_eq!(
+        open_fn.signature().to_string(),
+        "({:email text, ...}) -> text"
+    );
+
+    let cyc_src = "(include \"cycle.klisp\")\n(fn [^A x] x)";
+    let cyc_err = crate::declare_with(&dialect, "cyc", cyc_src)
+        .unwrap_err()
+        .render("cyc", cyc_src);
+    assert!(cyc_err.to_lowercase().contains("cyclic"), "{cyc_err}");
+
+    let dup_src = "(include \"base.klisp\")\n(include \"dup.klisp\")\n(fn [^Email x] x)";
+    let dup_err = crate::declare_with(&dialect, "dup", dup_src)
+        .unwrap_err()
+        .render("dup", dup_src);
+    assert!(
+        dup_err.contains("base.klisp") && dup_err.contains("dup.klisp"),
+        "{dup_err}"
+    );
+
+    let local_src = "(deftype Local int)\n(fn [^Local x] x)";
+    let local_err = crate::declare_with(&dialect, "local", local_src)
+        .unwrap_err()
+        .render("local", local_src);
+    assert!(
+        local_err.contains("exactly one form"),
+        "local deftype in declare_with must be refused, got:\n{local_err}"
     );
 }
