@@ -241,21 +241,27 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
             }
             out.push_str("]]");
         }
-        CommandType::Record(fields) => {
-            out.push_str("[\"record\" [");
-            for (i, (k, v)) in fields.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push('[');
-                write_str(out, k);
-                out.push(' ');
-                write_cmd_type(out, v);
-                out.push(']');
-            }
-            out.push_str("]]");
-        }
+        CommandType::Record(fields) => write_cmd_record(out, "record", fields),
+        CommandType::OpenRecord(fields) => write_cmd_record(out, "open_record", fields),
     }
+}
+
+#[cfg(feature = "io")]
+fn write_cmd_record(out: &mut String, tag: &str, fields: &BTreeMap<String, CommandType>) {
+    out.push('[');
+    write_str(out, tag);
+    out.push_str(" [");
+    for (i, (k, v)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push('[');
+        write_str(out, k);
+        out.push(' ');
+        write_cmd_type(out, v);
+        out.push(']');
+    }
+    out.push_str("]]");
 }
 
 #[cfg(feature = "io")]
@@ -1517,7 +1523,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         }) = find_field(pairs, "commands")
         {
             for cn in cmd_nodes {
-                cmds.push(decode_cmd_sig(cn)?);
+                cmds.push(decode_cmd_sig(cn, "command")?);
             }
         }
         cmds
@@ -1532,7 +1538,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         }) = find_field(pairs, "pipe_sources")
         {
             for sn in src_nodes {
-                srcs.push(decode_cmd_sig(sn)?);
+                srcs.push(decode_cmd_sig(sn, "pipe source")?);
             }
         }
         srcs
@@ -1579,7 +1585,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
 }
 
 #[cfg(feature = "io")]
-fn decode_cmd_sig(node: &Node) -> Result<CommandSig, ArtifactError> {
+fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "command sig must be map".to_string(),
@@ -1605,7 +1611,9 @@ fn decode_cmd_sig(node: &Node) -> Result<CommandSig, ArtifactError> {
         ));
     };
     let ret = decode_cmd_type(ret_node)?;
-    Ok(CommandSig::new(name, params, ret))
+    let sig = CommandSig::new(name, params, ret);
+    sig.validate(kind).map_err(ArtifactError::InvalidFormat)?;
+    Ok(sig)
 }
 
 #[cfg(feature = "io")]
@@ -1661,52 +1669,63 @@ fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
             }
             Ok(CommandType::tuple(tys))
         }
-        "record" if items.len() == 2 => {
-            let NodeKind::Vector(fnodes, _) = &items[1].kind else {
-                return Err(ArtifactError::InvalidFormat(
-                    "expected record field vector".into(),
-                ));
-            };
-            if fnodes.is_empty() {
-                return Err(ArtifactError::InvalidFormat(
-                    "record command type requires at least 1 field".into(),
-                ));
-            }
-            let mut fields = BTreeMap::new();
-            for fnode in fnodes {
-                let NodeKind::Vector(pair, _) = &fnode.kind else {
-                    return Err(ArtifactError::InvalidFormat(
-                        "expected record field [name type] pair".into(),
-                    ));
-                };
-                if pair.len() != 2 {
-                    return Err(ArtifactError::InvalidFormat(
-                        "expected record field [name type] pair".into(),
-                    ));
-                }
-                let NodeKind::Str(raw_k) = &pair[0].kind else {
-                    return Err(ArtifactError::InvalidFormat(
-                        "expected record field name".into(),
-                    ));
-                };
-                let k = decode_esc(raw_k)?;
-                if k.is_empty() {
-                    return Err(ArtifactError::InvalidFormat(
-                        "record field name cannot be empty".into(),
-                    ));
-                }
-                if fields.insert(k, decode_cmd_type(&pair[1])?).is_some() {
-                    return Err(ArtifactError::InvalidFormat(
-                        "duplicate field in record command type".into(),
-                    ));
-                }
-            }
-            Ok(CommandType::Record(fields))
-        }
+        "record" if items.len() == 2 => Ok(CommandType::Record(decode_cmd_record_fields(
+            &items[1], false,
+        )?)),
+        "open_record" if items.len() == 2 => Ok(CommandType::OpenRecord(decode_cmd_record_fields(
+            &items[1], true,
+        )?)),
         _ => Err(ArtifactError::InvalidFormat(
             "invalid command type".to_string(),
         )),
     }
+}
+
+#[cfg(feature = "io")]
+fn decode_cmd_record_fields(
+    node: &Node,
+    allow_empty: bool,
+) -> Result<BTreeMap<String, CommandType>, ArtifactError> {
+    let NodeKind::Vector(fnodes, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "expected record field vector".into(),
+        ));
+    };
+    if !allow_empty && fnodes.is_empty() {
+        return Err(ArtifactError::InvalidFormat(
+            "record command type requires at least 1 field".into(),
+        ));
+    }
+    let mut fields = BTreeMap::new();
+    for fnode in fnodes {
+        let NodeKind::Vector(pair, _) = &fnode.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "expected record field [name type] pair".into(),
+            ));
+        };
+        if pair.len() != 2 {
+            return Err(ArtifactError::InvalidFormat(
+                "expected record field [name type] pair".into(),
+            ));
+        }
+        let NodeKind::Str(raw_k) = &pair[0].kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "expected record field name".into(),
+            ));
+        };
+        let k = decode_esc(raw_k)?;
+        if k.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                "record field name cannot be empty".into(),
+            ));
+        }
+        if fields.insert(k, decode_cmd_type(&pair[1])?).is_some() {
+            return Err(ArtifactError::InvalidFormat(
+                "duplicate field in record command type".into(),
+            ));
+        }
+    }
+    Ok(fields)
 }
 
 fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {

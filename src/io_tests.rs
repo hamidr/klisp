@@ -4908,3 +4908,659 @@ fn given_unit_command_when_invoked_direct_style_then_returns_io_unit_and_round_t
         StepResult::Done(Value::Unit)
     );
 }
+
+#[test]
+fn given_any_record_command_when_called_with_varied_shapes_and_nested_values_then_steps_and_round_trips(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "db/insert",
+        vec![
+            CommandType::Scalar(BoundaryType::Text),
+            CommandType::any_record(),
+        ],
+        CommandType::unit(),
+    ));
+
+    let src = r#"(fn ^(io _) [^int id]
+        (let [tags '("a" "b")
+              _ (! (db/insert "audit" {:entity id
+                                       :msg "ok"
+                                       :tags tags
+                                       :opt (some 7)
+                                       :m {"k" 2}
+                                       :s #{"x"}
+                                       :t [1 true]
+                                       :nested {:k 9}}))]
+          (! (db/insert "other" {:flag true :u unit}))))"#;
+    let f = declare_with(&dialect, "insert_two", src)
+        .expect("any_record command should accept different shapes and nested boundary values");
+    assert_eq!(f.signature().to_string(), "(int) -> (io unit)");
+
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+
+    let s0 = f
+        .step_cached(&[Value::Int(42)], &journal, &mut cache, &limits)
+        .result
+        .expect("step 0 command");
+    let expected_rec0 = Value::record(BTreeMap::from([
+        (Arc::from("entity"), Value::Int(42)),
+        (Arc::from("msg"), Value::text("ok")),
+        (
+            Arc::from("tags"),
+            Value::list(vec![Value::text("a"), Value::text("b")]),
+        ),
+        (Arc::from("opt"), Value::some(Value::Int(7))),
+        (
+            Arc::from("m"),
+            Value::map(BTreeMap::from([(Key::Text(Arc::from("k")), Value::Int(2))])),
+        ),
+        (Arc::from("s"), Value::set(vec![Key::Text(Arc::from("x"))])),
+        (
+            Arc::from("t"),
+            Value::tuple(vec![Value::Int(1), Value::Bool(true)]),
+        ),
+        (
+            Arc::from("nested"),
+            Value::record(BTreeMap::from([(Arc::from("k"), Value::Int(9))])),
+        ),
+    ]));
+    assert_eq!(
+        s0,
+        StepResult::Command {
+            index: 0,
+            command: Command {
+                name: "db/insert".to_string(),
+                args: vec![Value::text("audit"), expected_rec0.clone()],
+            },
+        }
+    );
+    journal.push(
+        "db/insert",
+        vec![Value::text("audit"), expected_rec0],
+        Value::Unit,
+    );
+
+    let cache_text = cache.to_text();
+    let mut restored_cache = IoCache::from_text(&cache_text).expect("cache round-trip");
+    let journal_text = journal.to_text();
+    let mut restored_journal = Journal::from_text(&journal_text).expect("journal round-trip");
+
+    let s1 = f
+        .step_cached(
+            &[Value::Int(42)],
+            &restored_journal,
+            &mut restored_cache,
+            &limits,
+        )
+        .result
+        .expect("step 1 command");
+    let expected_rec1 = Value::record(BTreeMap::from([
+        (Arc::from("flag"), Value::Bool(true)),
+        (Arc::from("u"), Value::Unit),
+    ]));
+    assert_eq!(
+        s1,
+        StepResult::Command {
+            index: 1,
+            command: Command {
+                name: "db/insert".to_string(),
+                args: vec![Value::text("other"), expected_rec1.clone()],
+            },
+        }
+    );
+    restored_journal.push(
+        "db/insert",
+        vec![Value::text("other"), expected_rec1],
+        Value::Unit,
+    );
+    let final_journal =
+        Journal::from_text(&restored_journal.to_text()).expect("final journal round-trip");
+    let s2 = f
+        .step_cached(
+            &[Value::Int(42)],
+            &final_journal,
+            &mut restored_cache,
+            &limits,
+        )
+        .result
+        .expect("step 2 done");
+    assert_eq!(s2, StepResult::Done(Value::Unit));
+
+    let artifact_text = f.to_artifact_text();
+    assert!(artifact_text.contains("[\"open_record\" []]"));
+    let restored_fn =
+        crate::CompiledFn::from_artifact_text(&artifact_text).expect("artifact round-trip");
+    assert_eq!(restored_fn.program.commands, f.program.commands);
+    assert_eq!(
+        restored_fn
+            .step(&[Value::Int(42)], &final_journal, &limits)
+            .result
+            .expect("restored fn replay"),
+        StepResult::Done(Value::Unit)
+    );
+}
+
+#[test]
+fn given_partially_typed_open_record_command_when_fields_match_or_mismatch_then_enforces_required_fields(
+) {
+    let req = BTreeMap::from([
+        ("entity".to_string(), CommandType::Scalar(BoundaryType::Int)),
+        (
+            "meta".to_string(),
+            CommandType::open_record(BTreeMap::from([(
+                "source".to_string(),
+                CommandType::Scalar(BoundaryType::Text),
+            )])),
+        ),
+    ]);
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "db/write",
+            vec![CommandType::open_record(req.clone())],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "db/closed",
+            vec![CommandType::record(BTreeMap::from([(
+                "id".to_string(),
+                CommandType::Scalar(BoundaryType::Int),
+            )]))],
+            CommandType::unit(),
+        ));
+
+    let ok_src = r#"(fn ^(io _) [id]
+        (let [_ (! (db/write {:entity id :meta {:source "hook" :ver 2} :extra true}))]
+          (! (db/closed {:id id}))))"#;
+    let f = declare_with(&dialect, "write_ok", ok_src)
+        .expect("partially typed open record should accept required fields plus extras");
+    let artifact_text = f.to_artifact_text();
+    assert!(artifact_text.contains("\"open_record\""));
+    assert!(artifact_text.contains("\"record\""));
+    let restored = crate::CompiledFn::from_artifact_text(&artifact_text)
+        .expect("partial open_record round-trip");
+    assert_eq!(restored.program.commands, f.program.commands);
+    assert_eq!(
+        restored.program.commands[0].params[0],
+        CommandType::OpenRecord(req)
+    );
+    assert!(matches!(
+        restored.program.commands[1].params[0],
+        CommandType::Record(_)
+    ));
+
+    let missing_req = declare_with(
+        &dialect,
+        "missing_req",
+        r#"(fn ^(io _) [] (! (db/write {:meta {:source "hook"}})))"#,
+    );
+    assert!(
+        missing_req.is_err(),
+        "missing required field :entity must fail"
+    );
+
+    let wrong_ty = declare_with(
+        &dialect,
+        "wrong_ty",
+        r#"(fn ^(io _) [] (! (db/write {:entity "bad" :meta {:source "hook"}})))"#,
+    );
+    assert!(wrong_ty.is_err(), "wrong type for :entity must fail");
+
+    let missing_nested = declare_with(
+        &dialect,
+        "missing_nested",
+        r#"(fn ^(io _) [] (! (db/write {:entity 1 :meta {:ver 2}})))"#,
+    );
+    assert!(
+        missing_nested.is_err(),
+        "missing required nested field :source must fail"
+    );
+}
+
+#[test]
+fn given_open_record_command_when_invalid_args_passed_then_rejected_at_compile_time() {
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "db/insert",
+            vec![
+                CommandType::Scalar(BoundaryType::Text),
+                CommandType::any_record(),
+            ],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "log/ping",
+            vec![],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    assert!(
+        declare_with(
+            &dialect,
+            "non_record",
+            r#"(fn ^(io _) [] (! (db/insert "t" 42)))"#
+        )
+        .is_err(),
+        "non-record argument must fail"
+    );
+    assert!(
+        declare_with(
+            &dialect,
+            "with_closure",
+            r#"(fn ^(io _) [] (! (db/insert "t" {:a 1 :f (fn [x] (+ x 1))})))"#
+        )
+        .is_err(),
+        "record containing closure must fail"
+    );
+    assert!(
+        declare_with(
+            &dialect,
+            "with_io_handle",
+            r#"(fn ^(io _) [] (! (db/insert "t" {:a 1 :eff (log/ping)})))"#
+        )
+        .is_err(),
+        "record containing io handle must fail"
+    );
+    assert!(
+        declare_with(
+            &dialect,
+            "with_char",
+            r#"(fn ^(io _) [] (! (db/insert "t" {:a 1 :c \a})))"#
+        )
+        .is_err(),
+        "record containing char must fail"
+    );
+    assert!(
+        declare_with(
+            &dialect,
+            "with_unresolved_nil",
+            r#"(fn ^(io _) [] (! (db/insert "t" {:note nil})))"#
+        )
+        .is_err(),
+        "record containing bare nil (unresolved Type::Var) must fail"
+    );
+    let unresolved_list = declare_with(
+        &dialect,
+        "with_unresolved_list",
+        r#"(fn ^(io _) [] (let [xs '()] (! (db/insert "t" {:items xs}))))"#,
+    );
+    assert!(
+        unresolved_list
+            .as_ref()
+            .is_err_and(|d| d.message.contains("unresolved type variable")),
+        "record containing bare '() (unresolved Type::Var) must fail with unresolved type variable: {:?}",
+        unresolved_list
+    );
+    assert!(
+        declare_with(
+            &dialect,
+            "with_unresolved_param",
+            r#"(fn ^(io _) [ev] (! (db/insert "t" ev)))"#
+        )
+        .is_err(),
+        "unconstrained open-record parameter must fail"
+    );
+
+    let ok_concrete_nil = declare_with(
+        &dialect,
+        "concrete_nil",
+        r#"(fn ^(io _) [flag] (! (db/insert "t" {:note (if flag (some 1) nil)})))"#,
+    );
+    assert!(
+        ok_concrete_nil.is_ok(),
+        "option with concrete element type should pass: {:?}",
+        ok_concrete_nil.err()
+    );
+
+    let ok_num_default = declare_with(
+        &dialect,
+        "num_default",
+        r#"(fn ^(io _) [x y] (! (db/insert "t" {:sum (+ x y)})))"#,
+    );
+    assert!(
+        ok_num_default.is_ok(),
+        "numeric defaulting inside open record should pass: {:?}",
+        ok_num_default.err()
+    );
+
+    let ok_forwarded_open_param = declare_with(
+        &dialect,
+        "forward_open_param",
+        r#"(fn ^(io _) [ev] (let [_ (str (:email ev) "!")] (! (db/insert "t" ev))))"#,
+    );
+    assert!(
+        ok_forwarded_open_param.is_ok(),
+        "open-record parameter with concrete accessed field should pass: {:?}",
+        ok_forwarded_open_param.err()
+    );
+}
+
+#[test]
+fn given_open_record_command_type_when_matching_runtime_values_then_enforces_non_empty_and_boundary_values(
+) {
+    let any = CommandType::any_record();
+    assert!(!any.matches_value(&Value::record(BTreeMap::new())));
+    assert!(!any.matches_value(&Value::Int(1)));
+    assert!(any.matches_value(&Value::record(BTreeMap::from([
+        (Arc::from("a"), Value::Int(1)),
+        (Arc::from("b"), Value::list(vec![Value::text("x")])),
+    ]))));
+    assert!(!any.matches_value(&Value::record(BTreeMap::from([(
+        Arc::from("c"),
+        Value::Char('x'),
+    )]))));
+    assert!(!any.matches_value(&Value::record(BTreeMap::from([(
+        Arc::from("io"),
+        Value::Io(crate::value::Io(Arc::new(crate::value::IoVal::Done(
+            Value::Int(1),
+        )))),
+    )]))));
+
+    let partial = CommandType::open_record(BTreeMap::from([(
+        "id".to_string(),
+        CommandType::Scalar(BoundaryType::Int),
+    )]));
+    assert!(!partial.matches_value(&Value::record(BTreeMap::new())));
+    assert!(!partial.matches_value(&Value::record(BTreeMap::from([(
+        Arc::from("other"),
+        Value::Int(1),
+    )]))));
+    assert!(!partial.matches_value(&Value::record(BTreeMap::from([(
+        Arc::from("id"),
+        Value::text("wrong"),
+    )]))));
+    assert!(partial.matches_value(&Value::record(BTreeMap::from([
+        (Arc::from("id"), Value::Int(5)),
+        (Arc::from("extra"), Value::Unit),
+    ]))));
+    assert!(!partial.matches_value(&Value::record(BTreeMap::from([
+        (Arc::from("id"), Value::Int(5)),
+        (Arc::from("bad"), Value::Char('z')),
+    ]))));
+}
+
+#[test]
+fn given_invalid_command_sig_when_declaring_then_emits_diagnostic() {
+    let open_boundary =
+        BoundaryType::open_record(BTreeMap::from([("id".to_string(), BoundaryType::Int)]));
+
+    let invalid_cases = vec![
+        CommandSig::new("ret_open", vec![], CommandType::any_record()),
+        CommandSig::new(
+            "ret_list_open",
+            vec![],
+            CommandType::list(CommandType::any_record()),
+        ),
+        CommandSig::new(
+            "ret_tuple_open",
+            vec![],
+            CommandType::tuple(vec![
+                CommandType::Scalar(BoundaryType::Int),
+                CommandType::any_record(),
+            ]),
+        ),
+        CommandSig::new(
+            "ret_map_open",
+            vec![],
+            CommandType::map(KeyType::Text, CommandType::any_record()),
+        ),
+        CommandSig::new(
+            "ret_record_open",
+            vec![],
+            CommandType::record(BTreeMap::from([(
+                "inner".to_string(),
+                CommandType::any_record(),
+            )])),
+        ),
+        CommandSig::new(
+            "param_scalar_open",
+            vec![CommandType::Scalar(open_boundary.clone())],
+            CommandType::unit(),
+        ),
+        CommandSig::new(
+            "param_option_open",
+            vec![CommandType::Option(open_boundary.clone())],
+            CommandType::unit(),
+        ),
+        CommandSig::new(
+            "param_nested_scalar_open",
+            vec![CommandType::list(CommandType::Scalar(
+                open_boundary.clone(),
+            ))],
+            CommandType::unit(),
+        ),
+        CommandSig::new(
+            "ret_scalar_open",
+            vec![],
+            CommandType::Scalar(open_boundary.clone()),
+        ),
+        CommandSig::new(
+            "ret_option_open",
+            vec![],
+            CommandType::Option(open_boundary),
+        ),
+    ];
+
+    for sig in invalid_cases {
+        let name = sig.name.clone();
+        let dialect = Dialect::new().command(sig);
+        let res = declare_with(&dialect, "noop", "(fn [x] (+ x 1))");
+        assert!(
+            res.is_err(),
+            "invalid command sig `{name}` must emit Diagnostic at declare time"
+        );
+    }
+
+    let valid_dialect = Dialect::new().command(CommandSig::new(
+        "db/insert",
+        vec![CommandType::any_record()],
+        CommandType::unit(),
+    ));
+    let f = declare_with(
+        &valid_dialect,
+        "f",
+        r#"(fn ^(io _) [] (! (db/insert {:a 1})))"#,
+    )
+    .expect("valid open_record command");
+    let bad_ret_artifact = f
+        .to_artifact_text()
+        .replace(":ret [\"scalar\" \"unit\"]", ":ret [\"open_record\" []]");
+    assert!(
+        crate::CompiledFn::from_artifact_text(&bad_ret_artifact).is_err(),
+        "artifact decoder must reject open_record in command :ret"
+    );
+    let bad_scalar_artifact = f.to_artifact_text().replace(
+        ":params [[\"open_record\" []]]",
+        ":params [[\"scalar\" [\"open_record\" [[\"id\" \"int\"]]]]]",
+    );
+    assert!(
+        crate::CompiledFn::from_artifact_text(&bad_scalar_artifact).is_err(),
+        "artifact decoder must reject BoundaryType::OpenRecord inside CommandType::Scalar"
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_open_record_pipe_source_when_declared_then_accepts_params_and_rejects_ret_and_pipe_field()
+{
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "db/insert",
+            vec![CommandType::any_record()],
+            CommandType::unit(),
+        ))
+        .pipe_source(CommandSig::new(
+            "events/query",
+            vec![CommandType::any_record()],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    let src = r#"(fn ^(io _) []
+        (let [n (! (pipe/count (events/query {:table "users" :limit 10})))]
+          (let [m (! (pipe/count (events/query {:active true})))]
+            (+ n m))))"#;
+    let f = declare_with(&dialect, "query_both", src)
+        .expect("pipe_source with any_record param should accept varied shapes");
+    let artifact_text = f.to_artifact_text();
+    let restored = crate::CompiledFn::from_artifact_text(&artifact_text)
+        .expect("pipe_source artifact round-trip");
+    assert_eq!(restored.program.pipe_sources, f.program.pipe_sources);
+
+    let with_pipe_field = declare_with(
+        &dialect,
+        "with_pipe_field",
+        r#"(fn ^(io _) [] (! (db/insert {:p (events/query {:table "x"})})))"#,
+    );
+    assert!(
+        with_pipe_field.is_err(),
+        "record containing pipe handle must fail"
+    );
+
+    let bad_ret_pipe = Dialect::new().pipe_source(CommandSig::new(
+        "bad/src",
+        vec![],
+        CommandType::any_record(),
+    ));
+    assert!(
+        declare_with(&bad_ret_pipe, "noop", "(fn [x] (+ x 1))").is_err(),
+        "pipe_source returning OpenRecord must emit Diagnostic"
+    );
+
+    let bad_nested_ret_pipe = Dialect::new().pipe_source(CommandSig::new(
+        "bad/src_list",
+        vec![],
+        CommandType::list(CommandType::any_record()),
+    ));
+    assert!(
+        declare_with(&bad_nested_ret_pipe, "noop", "(fn [x] (+ x 1))").is_err(),
+        "pipe_source returning List(OpenRecord) must emit Diagnostic"
+    );
+
+    let open_boundary =
+        BoundaryType::open_record(BTreeMap::from([("id".to_string(), BoundaryType::Int)]));
+    let bad_param_pipe = Dialect::new().pipe_source(CommandSig::new(
+        "bad/src_param",
+        vec![CommandType::Option(open_boundary)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    assert!(
+        declare_with(&bad_param_pipe, "noop", "(fn [x] (+ x 1))").is_err(),
+        "pipe_source with BoundaryType::OpenRecord inside Option must emit Diagnostic"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_with_open_record_command_when_helper_called_then_checks_each_call_site() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "db/insert",
+        vec![CommandType::any_record()],
+        CommandType::unit(),
+    ));
+
+    let ok_mod = crate::declare_module(
+        &dialect,
+        "ok_mod",
+        r#"
+        (def log-it (fn ^(io _) [r] (! (db/insert r))))
+        (def main (fn ^(io _) []
+          (let [_ (! (log-it {:a 1}))]
+            (! (log-it {:b "ok" :nested {:x true}})))))
+        "#,
+    );
+    assert!(
+        ok_mod.is_ok(),
+        "polymorphic module helper forwarding to any_record should pass: {:?}",
+        ok_mod.err()
+    );
+
+    let bad_mod = crate::declare_module(
+        &dialect,
+        "bad_mod",
+        r#"
+        (def log-it (fn ^(io _) [r] (! (db/insert r))))
+        (def main (fn ^(io _) []
+          (! (log-it {:a 1 :f (fn [x] (+ x 1))}))))
+        "#,
+    );
+    assert!(
+        bad_mod.is_err(),
+        "module helper called with closure field must fail"
+    );
+
+    let invalid_dialect = Dialect::new().command(CommandSig::new(
+        "bad/ret",
+        vec![],
+        CommandType::any_record(),
+    ));
+    assert!(
+        crate::declare_module(&invalid_dialect, "bad_sig", "(def f (fn [x] (+ x 1)))").is_err(),
+        "declare_module must reject invalid CommandSig"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_open_record_command_with_polymorphic_and_unresolved_field_then_rejected() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "db/insert",
+        vec![
+            CommandType::Scalar(BoundaryType::Text),
+            CommandType::any_record(),
+        ],
+        CommandType::unit(),
+    ));
+
+    let num_and_nil = crate::declare_module(
+        &dialect,
+        "num_and_nil",
+        r#"(def f (fn ^(io _) [x y] (! (db/insert "t" {:sum (+ x y) :note nil}))))"#,
+    );
+    assert!(
+        num_and_nil.is_err(),
+        "declare_module must reject unresolved :note nil alongside polymorphic numeric params"
+    );
+
+    let open_rec_and_nil = crate::declare_module(
+        &dialect,
+        "open_rec_and_nil",
+        r#"(def f (fn ^(io _) [ev] (let [_ (str (:email ev) "!")] (! (db/insert "t" {:ev ev :note nil})))))"#,
+    );
+    assert!(
+        open_rec_and_nil.is_err(),
+        "declare_module must reject unresolved :note nil alongside open-record param"
+    );
+
+    let ok_num_mod = crate::declare_module(
+        &dialect,
+        "ok_num_mod",
+        r#"(def f (fn ^(io _) [x y] (! (db/insert "t" {:sum (+ x y)}))))"#,
+    )
+    .expect("polymorphic numeric param without unresolved field should compile in module");
+    assert!(
+        ok_num_mod.get("f").is_some(),
+        "defaulted numeric function should be exported"
+    );
+
+    let let_capture_ok = declare_with(
+        &dialect,
+        "let_capture_ok",
+        r#"(fn ^(io _) [^int x] (let [g (fn ^(io _) [y] (! (db/insert "t" {:x x :y y})))] (! (g 1))))"#,
+    );
+    assert!(
+        let_capture_ok.is_ok(),
+        "let-generalized helper capturing outer env var should pass: {:?}",
+        let_capture_ok.err()
+    );
+
+    let let_escaping_nil = declare_with(
+        &dialect,
+        "let_escaping_nil",
+        r#"(fn ^(io _) [^int x] (let [g (fn ^(io _) [y] (! (db/insert "t" {:x x :y y :note nil})))] (! (g 1))))"#,
+    );
+    assert!(
+        let_escaping_nil.is_err(),
+        "let-generalized helper with unresolved :note nil must fail"
+    );
+}

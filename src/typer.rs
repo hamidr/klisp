@@ -32,6 +32,8 @@ enum Want {
     Ord,
     Eq,
     Key(&'static str),
+    #[cfg(feature = "io")]
+    BoundaryRecord,
 }
 
 #[derive(Clone, Debug)]
@@ -121,12 +123,131 @@ enum Constraint {
     Partial(PartialConstraint),
 }
 
+#[cfg(feature = "io")]
+fn validate_command_sigs(
+    commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    pos: Pos,
+) -> Result<(), TypeError> {
+    for sig in commands {
+        if let Err(msg) = sig.validate("command") {
+            return Err(TypeError { msg, pos });
+        }
+    }
+    #[cfg(feature = "pipe")]
+    for sig in pipe_sources {
+        if let Err(msg) = sig.validate("pipe source") {
+            return Err(TypeError { msg, pos });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "io")]
+fn check_boundary_key_type(
+    k: &Type,
+    what: &str,
+    allowed_open: Option<&BTreeSet<u32>>,
+) -> Result<(), String> {
+    match k {
+        Type::Int | Type::Bool | Type::Text => Ok(()),
+        Type::Var(id) if allowed_open.is_some_and(|s| s.contains(id)) => Ok(()),
+        Type::Var(_) => Err(format!(
+            "{what} in open-record command argument has an unresolved type variable; add a type annotation"
+        )),
+        other => Err(format!(
+            "{what} `{other}` in open-record command argument is not boundary-serializable"
+        )),
+    }
+}
+
+#[cfg(feature = "io")]
+fn check_boundary_value_type(t: &Type, allowed_open: Option<&BTreeSet<u32>>) -> Result<(), String> {
+    match t {
+        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Unit => Ok(()),
+        Type::Var(id) if allowed_open.is_some_and(|s| s.contains(id)) => Ok(()),
+        Type::Var(_) => Err(
+            "open-record command argument contains an unresolved type variable; add a type annotation"
+                .to_string(),
+        ),
+        Type::Option(inner) | Type::List(inner) => check_boundary_value_type(inner, allowed_open),
+        Type::Tuple(items) => {
+            if items.len() < 2 {
+                return Err(format!(
+                    "tuple `{t}` in open-record command argument must have at least 2 elements"
+                ));
+            }
+            for item in items {
+                check_boundary_value_type(item, allowed_open)?;
+            }
+            Ok(())
+        }
+        Type::Map(k, v) => {
+            check_boundary_key_type(k, "map key", allowed_open)?;
+            check_boundary_value_type(v, allowed_open)
+        }
+        Type::Set(k) => check_boundary_key_type(k, "set element", allowed_open),
+        Type::Record(fields, tail) => {
+            let tail_open = tail.is_some_and(|id| allowed_open.is_some_and(|s| s.contains(&id)));
+            if fields.is_empty() && !tail_open {
+                return Err(
+                    "open-record command argument requires a non-empty record with concrete fields"
+                        .to_string(),
+                );
+            }
+            for (name, v) in fields {
+                check_boundary_value_type(v, allowed_open)
+                    .map_err(|e| format!("field `:{name}`: {e}"))?;
+            }
+            Ok(())
+        }
+        Type::Char => Err(
+            "`char` values are not boundary-serializable in open-record command arguments"
+                .to_string(),
+        ),
+        Type::Fn(..) => Err(
+            "function values are not boundary-serializable in open-record command arguments"
+                .to_string(),
+        ),
+        Type::Io(_) => Err(
+            "`io` handles are not boundary-serializable in open-record command arguments"
+                .to_string(),
+        ),
+        #[cfg(feature = "pipe")]
+        Type::Pipe(_) => Err(
+            "`pipe` handles are not boundary-serializable in open-record command arguments"
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(feature = "io")]
+fn check_boundary_record_type(
+    t: &Type,
+    allowed_open: Option<&BTreeSet<u32>>,
+) -> Result<(), String> {
+    match t {
+        Type::Var(id) if allowed_open.is_some_and(|s| s.contains(id)) => Ok(()),
+        Type::Record(..) => check_boundary_value_type(t, allowed_open),
+        other => Err(format!(
+            "open-record command parameter expects a record, found {other}"
+        )),
+    }
+}
+
 pub(crate) fn check_lambda(
     name: &str,
     lambda: &Lambda,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
+    #[cfg(feature = "io")]
+    validate_command_sigs(
+        commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
+        lambda.pos,
+    )?;
     let mut c = Checker {
         infer: Infer::default(),
         vars: Vec::new(),
@@ -168,6 +289,13 @@ pub(crate) fn check_module_defs(
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
+    #[cfg(feature = "io")]
+    validate_command_sigs(
+        commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
+        defs.first().map_or(Pos::default(), |(_, l)| l.pos),
+    )?;
     let sccs = scc_order(defs);
     let mut c = Checker {
         infer: Infer::default(),
@@ -208,7 +336,7 @@ pub(crate) fn check_module_defs(
     let mut out = BTreeMap::new();
     for (name, lambda) in defs {
         let scheme = c.defs.get(name).expect("def typed").clone();
-        let ty = c.instantiate_for_export(&scheme);
+        let ty = c.instantiate_for_export(&scheme, lambda.pos)?;
         match ty {
             Type::Fn(params, ret) => {
                 out.insert(
@@ -585,7 +713,14 @@ impl Checker<'_> {
         out
     }
 
-    fn check_open_class(&self, t: &Type, want: Want, pos: Pos) -> Result<(), TypeError> {
+    fn check_open_class(
+        &self,
+        t: &Type,
+        want: Want,
+        pos: Pos,
+        allowed_open: &BTreeSet<u32>,
+    ) -> Result<(), TypeError> {
+        let _ = allowed_open;
         let (ok, msg) = match (want, t) {
             (Want::Num, Type::Var(_) | Type::Int | Type::Float) => (true, String::new()),
             (Want::Num, _) => (false, format!("expected int or float, found {t}")),
@@ -609,6 +744,11 @@ impl Checker<'_> {
                 false,
                 format!("{what} must be int, text, bool or char, found {t}"),
             ),
+            #[cfg(feature = "io")]
+            (Want::BoundaryRecord, _) => match check_boundary_record_type(t, Some(allowed_open)) {
+                Ok(()) => (true, String::new()),
+                Err(msg) => (false, msg),
+            },
         };
         if !ok {
             return Err(TypeError { msg, pos });
@@ -652,15 +792,17 @@ impl Checker<'_> {
                 }
             }
         }
+        let mut allowed_open: BTreeSet<u32> = quantified.union(&env_vars).copied().collect();
         let mut captured = Vec::new();
         loop {
             let mut rest = Vec::new();
             let mut grew = false;
             for (cl, rt, c_vars) in pending {
                 if c_vars.iter().any(|v| quantified.contains(v)) {
-                    self.check_open_class(&rt, cl.want, cl.pos)?;
+                    self.check_open_class(&rt, cl.want, cl.pos, &allowed_open)?;
                     for v in c_vars {
                         if !env_vars.contains(&v) && quantified.insert(v) {
+                            allowed_open.insert(v);
                             grew = true;
                         }
                     }
@@ -720,15 +862,13 @@ impl Checker<'_> {
             let mut c_vars = BTreeSet::new();
             free_vars(&rt, &mut c_vars);
             if c_vars.iter().any(|v| scc_vars.contains(v)) {
-                self.check_open_class(&rt, cl.want, cl.pos)?;
+                self.check_open_class(&rt, cl.want, cl.pos, &scc_vars)?;
                 open_classes.push((rt, cl.want, c_vars));
             } else {
                 closed_classes.push(cl);
             }
         }
-        for cl in closed_classes {
-            self.settle_class(cl)?;
-        }
+        self.settle_classes(closed_classes)?;
 
         for (idx, rt) in resolved_tys {
             let (name, _) = &defs[idx];
@@ -757,7 +897,8 @@ impl Checker<'_> {
     }
 
     #[cfg(feature = "modules")]
-    fn instantiate_for_export(&mut self, scheme: &Scheme) -> Type {
+    fn instantiate_for_export(&mut self, scheme: &Scheme, pos: Pos) -> Result<Type, TypeError> {
+        let _ = pos;
         let mut fresh_map = BTreeMap::new();
         for &q in &scheme.quantified {
             fresh_map.insert(q, self.infer.fresh_var());
@@ -771,7 +912,21 @@ impl Checker<'_> {
                 }
             }
         }
-        self.infer.resolve(&inst_ty)
+        let resolved = self.infer.resolve(&inst_ty);
+        #[cfg(feature = "io")]
+        {
+            let mut export_vars = BTreeSet::new();
+            free_vars(&resolved, &mut export_vars);
+            for sc in &scheme.constraints {
+                if matches!(sc.want, Want::BoundaryRecord) {
+                    let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                    if let Err(msg) = check_boundary_record_type(&ct, Some(&export_vars)) {
+                        return Err(TypeError { msg, pos });
+                    }
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     fn settle(&mut self) -> Result<(), TypeError> {
@@ -784,7 +939,23 @@ impl Checker<'_> {
             }
         }
         self.settle_partials(partials)?;
+        self.settle_classes(classes)?;
+        Ok(())
+    }
+
+    fn settle_classes(&mut self, classes: Vec<ClassConstraint>) -> Result<(), TypeError> {
+        #[cfg(feature = "io")]
+        let mut deferred = Vec::new();
         for c in classes {
+            #[cfg(feature = "io")]
+            if matches!(c.want, Want::BoundaryRecord) {
+                deferred.push(c);
+                continue;
+            }
+            self.settle_class(c)?;
+        }
+        #[cfg(feature = "io")]
+        for c in deferred {
             self.settle_class(c)?;
         }
         Ok(())
@@ -892,6 +1063,11 @@ impl Checker<'_> {
                 false,
                 format!("{what} must be int, text, bool or char, found {t}"),
             ),
+            #[cfg(feature = "io")]
+            (Want::BoundaryRecord, _) => match check_boundary_record_type(&t, None) {
+                Ok(()) => (true, String::new()),
+                Err(msg) => (false, msg),
+            },
         };
         if !ok {
             return Err(TypeError { msg, pos: c.pos });
@@ -1041,21 +1217,29 @@ impl Checker<'_> {
         }
         #[cfg(feature = "io")]
         if let Some(cmd) = self.commands.iter().find(|c| c.name == name.as_ref()) {
+            let mut open_records = Vec::new();
             let params = cmd
                 .params
                 .iter()
-                .map(crate::io::CommandType::to_type)
+                .map(|p| p.to_param_type(&mut self.infer, &mut open_records))
                 .collect();
+            for rec_ty in open_records {
+                self.require(&rec_ty, pos, Want::BoundaryRecord);
+            }
             let ret = Type::Io(Box::new(cmd.ret.to_type()));
             return Ok(Type::Fn(params, Box::new(ret)));
         }
         #[cfg(feature = "pipe")]
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name.as_ref()) {
+            let mut open_records = Vec::new();
             let params = src
                 .params
                 .iter()
-                .map(crate::io::CommandType::to_type)
+                .map(|p| p.to_param_type(&mut self.infer, &mut open_records))
                 .collect();
+            for rec_ty in open_records {
+                self.require(&rec_ty, pos, Want::BoundaryRecord);
+            }
             let ret = Type::Pipe(Box::new(src.ret.to_type()));
             return Ok(Type::Fn(params, Box::new(ret)));
         }

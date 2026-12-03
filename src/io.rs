@@ -2,8 +2,8 @@ use crate::ast::Pos;
 use crate::budget::Limits;
 use crate::eval::{CallFrame, Machine, Program, Stop, VmStep};
 use crate::journal::JournalError;
-use crate::signature::{BoundaryType, KeyType};
-use crate::types::Type;
+use crate::signature::{is_boundary_value, BoundaryType, KeyType};
+use crate::types::{Infer, Type};
 #[cfg(feature = "pipe")]
 use crate::value::{Callable, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::value::{Func, IoVal, Value};
@@ -24,6 +24,8 @@ pub enum CommandType {
     Tuple(Vec<CommandType>),
     /// Closed structural record with named fields and typed values.
     Record(BTreeMap<String, CommandType>),
+    /// Open structural record with required fields and boundary-valid extra fields (parameter position only).
+    OpenRecord(BTreeMap<String, CommandType>),
 }
 
 impl CommandType {
@@ -49,6 +51,80 @@ impl CommandType {
         CommandType::Record(fields)
     }
 
+    /// Builds an open structural record command type from required field names and types.
+    pub fn open_record(fields: BTreeMap<String, CommandType>) -> Self {
+        CommandType::OpenRecord(fields)
+    }
+
+    /// Builds an open structural record command type accepting any non-empty boundary-valid record.
+    pub fn any_record() -> Self {
+        CommandType::OpenRecord(BTreeMap::new())
+    }
+
+    pub(crate) fn contains_boundary_open_record(&self) -> bool {
+        match self {
+            CommandType::Scalar(b) | CommandType::Option(b) => b.contains_open_record(),
+            CommandType::List(inner) | CommandType::Map(_, inner) => {
+                inner.contains_boundary_open_record()
+            }
+            CommandType::Tuple(items) => {
+                items.iter().any(CommandType::contains_boundary_open_record)
+            }
+            CommandType::Record(fields) | CommandType::OpenRecord(fields) => fields
+                .values()
+                .any(CommandType::contains_boundary_open_record),
+        }
+    }
+
+    pub(crate) fn contains_command_open_record(&self) -> bool {
+        match self {
+            CommandType::Scalar(_) | CommandType::Option(_) => false,
+            CommandType::List(inner) | CommandType::Map(_, inner) => {
+                inner.contains_command_open_record()
+            }
+            CommandType::Tuple(items) => {
+                items.iter().any(CommandType::contains_command_open_record)
+            }
+            CommandType::Record(fields) => fields
+                .values()
+                .any(CommandType::contains_command_open_record),
+            CommandType::OpenRecord(_) => true,
+        }
+    }
+
+    pub(crate) fn to_param_type(&self, infer: &mut Infer, open_records: &mut Vec<Type>) -> Type {
+        match self {
+            CommandType::Scalar(b) => b.to_type(),
+            CommandType::Option(b) => Type::Option(Box::new(b.to_type())),
+            CommandType::List(e) => Type::List(Box::new(e.to_param_type(infer, open_records))),
+            CommandType::Map(k, v) => Type::Map(
+                Box::new(k.to_type()),
+                Box::new(v.to_param_type(infer, open_records)),
+            ),
+            CommandType::Tuple(ts) => Type::Tuple(
+                ts.iter()
+                    .map(|t| t.to_param_type(infer, open_records))
+                    .collect(),
+            ),
+            CommandType::Record(fields) => Type::Record(
+                fields
+                    .iter()
+                    .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_param_type(infer, open_records)))
+                    .collect(),
+                None,
+            ),
+            CommandType::OpenRecord(fields) => {
+                let req = fields
+                    .iter()
+                    .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_param_type(infer, open_records)))
+                    .collect();
+                let ty = Type::Record(req, Some(infer.fresh_var()));
+                open_records.push(ty.clone());
+                ty
+            }
+        }
+    }
+
     pub(crate) fn to_type(&self) -> Type {
         match self {
             CommandType::Scalar(b) => b.to_type(),
@@ -56,7 +132,7 @@ impl CommandType {
             CommandType::List(e) => Type::List(Box::new(e.to_type())),
             CommandType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
             CommandType::Tuple(ts) => Type::Tuple(ts.iter().map(CommandType::to_type).collect()),
-            CommandType::Record(fields) => Type::Record(
+            CommandType::Record(fields) | CommandType::OpenRecord(fields) => Type::Record(
                 fields
                     .iter()
                     .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_type()))
@@ -92,6 +168,16 @@ impl CommandType {
                         .iter()
                         .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
             }
+            (CommandType::OpenRecord(field_tys), Value::Record(rec)) => {
+                !rec.is_empty()
+                    && field_tys
+                        .iter()
+                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
+                    && rec
+                        .iter()
+                        .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
+                        .all(|(_, val)| is_boundary_value(val))
+            }
             _ => false,
         }
     }
@@ -112,6 +198,30 @@ impl CommandSig {
             params,
             ret,
         }
+    }
+
+    pub(crate) fn validate(&self, kind: &str) -> Result<(), String> {
+        for (i, param) in self.params.iter().enumerate() {
+            if param.contains_boundary_open_record() {
+                return Err(format!(
+                    "{kind} `{}` parameter {} contains BoundaryType::OpenRecord inside Scalar/Option; use CommandType::OpenRecord instead",
+                    self.name, i
+                ));
+            }
+        }
+        if self.ret.contains_boundary_open_record() {
+            return Err(format!(
+                "{kind} `{}` return type contains BoundaryType::OpenRecord inside Scalar/Option; open records are only allowed in parameter position",
+                self.name
+            ));
+        }
+        if self.ret.contains_command_open_record() {
+            return Err(format!(
+                "{kind} `{}` return type contains CommandType::OpenRecord; open records are only allowed in parameter position",
+                self.name
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -116,7 +116,17 @@ fn write_value(out: &mut String, v: &Value) {
             out.push('}');
         }
         Value::Tuple(items) => write_tuple(out, items, write_value),
-        Value::Set(_) | Value::Func(_) | Value::Io(_) => out.push_str("nil"),
+        Value::Set(s) => {
+            out.push_str("#{");
+            for (i, k) in s.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_key(out, k);
+            }
+            out.push('}');
+        }
+        Value::Func(_) | Value::Io(_) => out.push_str("nil"),
         #[cfg(feature = "pipe")]
         Value::Pipe(_) => out.push_str("nil"),
     }
@@ -317,6 +327,16 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
                 map.insert(key, decode_value(v)?);
             }
             Ok(Value::Map(map))
+        }
+        NodeKind::Set(items, _) => {
+            let mut set = imbl::OrdSet::new();
+            for item in items {
+                let key = decode_value(item)?
+                    .key()
+                    .ok_or_else(|| JournalError::InvalidFormat("invalid set key".to_string()))?;
+                set.insert(key);
+            }
+            Ok(Value::Set(set))
         }
         _ => Err(JournalError::InvalidFormat(
             "unsupported value in journal".to_string(),
