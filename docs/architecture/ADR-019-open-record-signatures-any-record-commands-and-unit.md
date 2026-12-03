@@ -56,38 +56,54 @@ commands):
      `Type::Var`) still reject with `BoundaryReject::Open`, as do open records
      anywhere in return position.
    - `BoundaryType::OpenRecord(req).matches_value(v)` accepts any
-     `Value::Record` containing every key in `req` with a matching value type;
-     extra fields supplied by the host are allowed.
+     `Value::Record` containing every key in `req` with a matching value type,
+     provided every extra field supplied by the host is also a valid boundary
+     value (same predicate as `CommandType::OpenRecord::matches_value`; no
+     `Value::Pipe`, `Value::Fn`, or `Value::Io`).
    - `Display` formats open records distinctly from closed records (for example
      `{:email text, ...}` vs `{:email text}`), and artifact serialization
      preserves the open/closed bit.
 2. **Add `CommandType::OpenRecord(BTreeMap<String, CommandType>)` with
-   `CommandType::any_record()` for host IO command parameter positions.**
+   `CommandType::any_record()` for host IO command and pipe-source parameter
+   positions.**
    - `CommandType::any_record()` constructs
      `CommandType::OpenRecord(BTreeMap::new())`, unifying `BoundaryType` and
      `CommandType` while also allowing partially-typed host commands that
      require a subset of fields plus arbitrary extra fields.
    - Because `CommandSig::new` is infallible and `CommandSig`'s fields are
-     public, validation runs at compile/declare time as a `Diagnostic` and
-     inspects `ret` recursively, rejecting `CommandType::OpenRecord` anywhere in
-     return position (including nested inside `List`, `Option`, `Tuple`, `Map`,
-     or `Record`).
-   - At each call site, the type checker instantiates a fresh open record
-     constraint `Type::Record(required_fields, Some(fresh_row))` and verifies
-     after inference that every concrete field value in the passed record is
-     boundary-serializable (allowing any boundary-valid `Value`: scalars,
-     options, lists, maps, sets, tuples, and nested records; rejecting closures,
-     pipes, or IO handles).
+     public, validation runs at compile/declare time as a `Diagnostic` for both
+     IO `commands` and `Dialect::pipe_source` signatures (`pipe_sources`):
+     - Reject `CommandType::OpenRecord` anywhere in `ret` (recursively across
+       `List`, `Option`, `Tuple`, `Map`, and `Record`).
+     - Reject `BoundaryType::OpenRecord` anywhere inside `CommandType::Scalar`
+       or `CommandType::Option` (in both `params` and `ret`), so open records
+       in command signatures always go through `CommandType::OpenRecord` and
+       cannot smuggle an open record into `ret`.
+   - At each call site (and command/pipe-source symbol lookup), the type checker
+     instantiates parameter-position `CommandType::OpenRecord(req)` using
+     `&mut Infer` to produce `Type::Record(required_fields, Some(fresh_row))`
+     (keeping `ret` strictly closed). After inference, it verifies that every
+     concrete field value in the passed record is boundary-serializable:
+     allowing any concrete boundary-valid `Value` (scalars, options, lists,
+     maps, sets, tuples, and nested records), and rejecting closures, pipes, IO
+     handles, and unresolved `Type::Var`s (strict, matching
+     `BoundaryType::from_type` -> `BoundaryReject::Open`, e.g., bare `nil` or
+     `[]` without a concrete element type).
    - At runtime, `CommandType::OpenRecord(req).matches_value(v)` accepts any
-     `Value::Record` containing every key in `req` with a matching type whose
-     extra field values are all valid boundary values, passing the
-     `Value::Record` unchanged to the host handler and journal codec.
+     non-empty `Value::Record` containing every key in `req` with a matching
+     type whose extra field values are all valid boundary values (rejecting
+     empty `Value::Record` for consistency with `BoundaryType::Record` and
+     `CommandType::Record`), passing the `Value::Record` unchanged to the host
+     handler and journal codec.
 3. **Add first-class `unit` across `Type`, `Value`, and `BoundaryType`, with
    `CommandType::unit()`.**
    - Introduce `Type::Unit`, `Value::Unit`, and `BoundaryType::Unit` with
      `Display` as `unit`, bare literal `unit` (consistent with `true`, `false`,
      and `nil`, avoiding `()` list/call parser ambiguity), type hint `^unit`,
      and dedicated bytecode/artifact/journal codec tags.
+   - Class rules for `Type::Unit`: equatable (`Want::Eq`, so `(= unit unit)` is
+     `true` and `(!= unit unit)` is `false`), and disallowed for `Want::Num`,
+     `Want::Ord`, and `KeyType` (map/set keys).
    - Do not add a separate `CommandType::Unit` enum variant: `CommandType::Scalar`
      already wraps `BoundaryType`, so expose `CommandType::unit()` returning
      `CommandType::Scalar(BoundaryType::Unit)`. This avoids duplicate
@@ -148,18 +164,23 @@ commands):
   `(fn [ev] (str (:event ev) (:email ev)))`,
   `(fn [ev] (:city (:address ev)))`, and `(fn [evs] (map :email evs))` compile
   without `^{...}` annotations, export `BoundaryType::OpenRecord` at top-level
-  and nested parameter positions, accept host `Value::Record`s with extra
-  fields, reject records missing a required field, and reject open records
-  anywhere in return position.
-- **`CommandType::OpenRecord`:** `cargo test --features io` verifies that a
-  command taking `(Text, CommandType::any_record())` or a partially-typed
-  `CommandType::OpenRecord(req)` type-checks calls with different record shapes
-  and nested boundary values (lists, options, nested records) in the same
-  function, rejects non-record arguments, missing required fields, and records
-  containing closures, round-trips through `Journal` and `IoCache`, and emits a
-  `Diagnostic` when `CommandType::OpenRecord` appears anywhere in command
-  return position (including `List(any_record())`).
+  and nested parameter positions, accept host `Value::Record`s with valid
+  boundary extra fields, reject records missing a required field or carrying
+  non-boundary extra fields, and reject open records anywhere in return
+  position.
+- **`CommandType::OpenRecord`:** `cargo test --all-features` verifies that IO
+  `commands` and `pipe_sources` taking `(Text, CommandType::any_record())` or a
+  partially-typed `CommandType::OpenRecord(req)` type-check calls with
+  different record shapes and nested boundary values (lists, options, nested
+  records) in the same function, reject non-record arguments, empty
+  `Value::Record`, missing required fields, records containing closures, and
+  unresolved `Type::Var` fields (`{:note nil}` without a concrete type),
+  round-trip through `Journal` and `IoCache`, and emit a `Diagnostic` when
+  `CommandType::OpenRecord` appears anywhere in `ret` (including
+  `List(any_record())`) or `BoundaryType::OpenRecord` appears inside
+  `CommandType::Scalar` or `CommandType::Option`.
 - **`unit` type:** `cargo test --all-features` verifies bare `unit` literal
-  inference, `^unit` type hints, `CommandType::unit()`, direct-style
+  inference, `^unit` type hints, `(= unit unit)` equality alongside `Num`/`Ord`/
+  `KeyType` rejection, `CommandType::unit()`, direct-style
   `(! (log/info ...))` returning `(io unit)`, and `Value::Unit` /
   `BoundaryType::Unit` round-trips through VM, artifact, and journal codecs.
