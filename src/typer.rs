@@ -2656,34 +2656,52 @@ fn specialize_row<'a>(row: &[PatView<'a>], ctor: &Ctor) -> Option<Vec<PatView<'a
     }
 }
 
+const MAX_MATCH_MATRIX_STEPS: usize = 50_000;
+
 fn specialize_and_check(
     matrix: &[Vec<PatView<'_>>],
     row: &[PatView<'_>],
     tys: &[Type],
     ctor: &Ctor,
-) -> bool {
+    steps: &mut usize,
+    pos: Pos,
+) -> Result<bool, TypeError> {
     let spec_matrix: Vec<Vec<PatView<'_>>> = matrix
         .iter()
         .filter_map(|r| specialize_row(r, ctor))
         .collect();
     let Some(spec_row) = specialize_row(row, ctor) else {
-        return false;
+        return Ok(false);
     };
     let mut spec_tys = ctor_sub_tys(ctor, &tys[0]);
     spec_tys.extend_from_slice(&tys[1..]);
-    is_useful(&spec_matrix, &spec_row, &spec_tys)
+    is_useful(&spec_matrix, &spec_row, &spec_tys, steps, pos)
 }
 
-fn is_useful(matrix: &[Vec<PatView<'_>>], row: &[PatView<'_>], tys: &[Type]) -> bool {
+fn is_useful(
+    matrix: &[Vec<PatView<'_>>],
+    row: &[PatView<'_>],
+    tys: &[Type],
+    steps: &mut usize,
+    pos: Pos,
+) -> Result<bool, TypeError> {
+    if *steps >= MAX_MATCH_MATRIX_STEPS {
+        return Err(TypeError {
+            msg: "match exhaustiveness check exceeded complexity limit: simplify patterns or add a `_` arm"
+                .to_string(),
+            pos,
+        });
+    }
+    *steps += 1;
     if tys.is_empty() {
-        return matrix.is_empty();
+        return Ok(matrix.is_empty());
     }
     if matrix.is_empty() {
-        return true;
+        return Ok(true);
     }
     let record_keys = collect_record_keys(matrix, row);
     if let Some(ctor) = ctor_of(row[0], &record_keys) {
-        return specialize_and_check(matrix, row, tys, &ctor);
+        return specialize_and_check(matrix, row, tys, &ctor, steps, pos);
     }
     let mut present = BTreeSet::new();
     for r in matrix {
@@ -2693,13 +2711,16 @@ fn is_useful(matrix: &[Vec<PatView<'_>>], row: &[PatView<'_>], tys: &[Type]) -> 
     }
     if present.is_empty() {
         let next_matrix: Vec<Vec<PatView<'_>>> = matrix.iter().map(|r| r[1..].to_vec()).collect();
-        return is_useful(&next_matrix, &row[1..], &tys[1..]);
+        return is_useful(&next_matrix, &row[1..], &tys[1..], steps, pos);
     }
     if let Some(complete) = complete_ctors(&tys[0], &record_keys) {
         if complete.iter().all(|c| present.contains(c)) {
-            return complete
-                .iter()
-                .any(|c| specialize_and_check(matrix, row, tys, c));
+            for c in &complete {
+                if specialize_and_check(matrix, row, tys, c, steps, pos)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
         }
     }
     let default_matrix: Vec<Vec<PatView<'_>>> = matrix
@@ -2707,7 +2728,7 @@ fn is_useful(matrix: &[Vec<PatView<'_>>], row: &[PatView<'_>], tys: &[Type]) -> 
         .filter(|r| r[0].is_wild())
         .map(|r| r[1..].to_vec())
         .collect();
-    is_useful(&default_matrix, &row[1..], &tys[1..])
+    is_useful(&default_matrix, &row[1..], &tys[1..], steps, pos)
 }
 
 fn check_match_arms(
@@ -2716,9 +2737,12 @@ fn check_match_arms(
     match_pos: Pos,
 ) -> Result<(), TypeError> {
     let tys = std::slice::from_ref(scrutinee_ty);
+    let mut steps = 0usize;
     let mut prev_matrix: Vec<Vec<PatView<'_>>> = Vec::with_capacity(arms.len());
     for (pat, _) in arms {
-        if pat_contains_variant(pat) && !is_useful(&prev_matrix, &[PatView::Pat(pat)], tys) {
+        if pat_contains_variant(pat)
+            && !is_useful(&prev_matrix, &[PatView::Pat(pat)], tys, &mut steps, pat.pos)?
+        {
             let msg = match &pat.kind {
                 PatKind::Variant { enum_name, tag, .. } => format!(
                     "unreachable match arm: variant `{enum_name}/{tag}` is already covered by previous arms"
@@ -2730,22 +2754,23 @@ fn check_match_arms(
         }
         prev_matrix.push(vec![PatView::Pat(pat)]);
     }
-    if is_useful(&prev_matrix, &[PatView::Wild], tys) {
+    if is_useful(&prev_matrix, &[PatView::Wild], tys, &mut steps, match_pos)? {
         if let Type::Enum(enum_name, variants) = scrutinee_ty {
-            let missing: Vec<String> = variants
-                .iter()
-                .filter(|(tag, payload)| {
-                    is_useful(
-                        &prev_matrix,
-                        &[PatView::VariantWild {
-                            tag,
-                            has_payload: payload.is_some(),
-                        }],
-                        tys,
-                    )
-                })
-                .map(|(tag, _)| format!("`{enum_name}/{tag}`"))
-                .collect();
+            let mut missing = Vec::new();
+            for (tag, payload) in variants {
+                if is_useful(
+                    &prev_matrix,
+                    &[PatView::VariantWild {
+                        tag,
+                        has_payload: payload.is_some(),
+                    }],
+                    tys,
+                    &mut steps,
+                    match_pos,
+                )? {
+                    missing.push(format!("`{enum_name}/{tag}`"));
+                }
+            }
             let msg = if missing.is_empty() {
                 format!("match is not exhaustive on `{enum_name}`: add a `_` arm")
             } else {

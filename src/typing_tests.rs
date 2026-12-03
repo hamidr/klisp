@@ -2507,3 +2507,28 @@ fn given_defn_with_compound_hints_when_declared_in_module_then_signatures_match(
     .render("bad_defn", bad);
     assert!(err.contains("open"), "{err}");
 }
+
+#[test]
+fn given_adversarial_wide_bool_tuple_match_when_checked_then_complexity_limit_stops_quickly() {
+    let cols = 20;
+    let params: Vec<String> = (0..cols).map(|i| format!("^bool b{i}")).collect();
+    let tuple_expr: Vec<String> = (0..cols).map(|i| format!("b{i}")).collect();
+    let mut arms = Vec::new();
+    for col in 0..cols {
+        for val in ["true", "false"] {
+            let mut pat = vec!["_"; cols];
+            pat[col] = val;
+            arms.push(format!("[{}] 1", pat.join(" ")));
+        }
+    }
+    let src = format!(
+        "(fn [{}] (match [{}] {}))",
+        params.join(" "),
+        tuple_expr.join(" "),
+        arms.join(" ")
+    );
+    let err = crate::declare("wide_match", &src)
+        .expect_err("adversarial wide match should hit complexity limit")
+        .render("wide_match", &src);
+    assert!(err.contains("complexity limit"), "{err}");
+}
