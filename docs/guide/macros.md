@@ -24,8 +24,12 @@ enabled Cargo features) or compose individual slices:
   for top-level definitions in `declare_module`, supporting plain
   `(defn name [params] body)` and any `^` return annotation, including scalars
   (`^int`), compound containers (`^(option text)`, `^(list {:id int})`), closed
-  records (`^{:age int :name text}`), IO returns (`^(io unit)`, `^(io _)`), and
-  `deftype` aliases (`^User`).
+  records (`^{:age int :name text}`), IO returns (`^(io unit)`, `^(io _)`),
+  `deftype` aliases (`^User`), and `defdata` enum names (`^Event`).
+
+When templates emit `match` arms on `defdata` enums, `defsyntax` preserves
+qualified `Enum/Variant` symbols in pattern positions as constructor heads
+rather than alpha-renaming them as pattern variables.
 
 ## Custom syntax and limits
 

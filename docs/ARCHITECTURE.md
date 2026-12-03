@@ -37,7 +37,7 @@ module.rs       (include resolution with cycle detection and cumulative SourceLi
 macros.rs       (hygienic defsyntax expansion under ExpansionLimits -> macro-free source)
   |
   v
-lower.rs        (EDN forms -> core AST in ast.rs: fn, let, loop/recur, partial, match, records, maps, sets, deftype, ^ hints)
+lower.rs        (EDN forms -> core AST in ast.rs: fn, let, loop/recur, partial, match, records, maps, sets, deftype, defdata, ^ hints)
   |
   v
 typer.rs        (Hindley-Milner inference over types.rs, row polymorphism, boundary Signature validation)
@@ -103,8 +103,8 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 - **Fuel**: every bytecode step and loop/jump iteration consumes fuel.
 - **Recursion depth**: non-tail calls are capped (`DEFAULT_MAX_DEPTH`); tail
   calls and `loop` / `recur` execute in O(1) stack space.
-- **Memory**: allocations (strings, lists, tuples, records, maps, sets,
-  closures) are accounted against optional memory limits.
+- **Memory**: allocations (strings, lists, tuples, records, variants, maps,
+  sets, closures) are accounted against optional memory limits.
 - **Cancellation**: cooperative cancellation is polled every
   `CANCEL_POLL_STEPS` VM steps.
 - **Compile-time bounds**: `SourceLimits` bounds source bytes and reader
@@ -112,22 +112,28 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 
 ## Type Soundness and Boundary Signatures
 
-- `typer.rs` performs Hindley-Milner inference with let-polymorphism and
-  row-polymorphic structural records (ADR-018).
+- `typer.rs` performs Hindley-Milner inference with let-polymorphism,
+  row-polymorphic structural records (ADR-018), and nominal `Type::Enum`
+  tagged unions with type-directed exhaustive `match` (ADR-021).
 - Surface `^` type annotations cover all boundary types (`int`, `float`,
   `text`, `bool`, `unit`, `option`, `list`, `map`, `set`, tuples, `pipe`,
-  closed records, parameter-position `open` records, and return-position
-  `(io T)` / `(io _)`), and top-level `(deftype Name TypeExpr)` aliases expand
-  structurally during lowering with zero runtime or codec impact (ADR-020).
+  closed records, parameter-position `open` records, return-position
+  `(io T)` / `(io _)`, and named `deftype` / `defdata` types). Top-level
+  `(deftype Name TypeExpr)` aliases expand structurally during lowering with
+  zero runtime or codec impact (ADR-020), while `(defdata Name Variant...)`
+  declares nominal tagged unions and newtypes with `Enum/Variant` constructors
+  (`Op::MakeVariant`, `PatRule::Variant`) and `Value::Variant` runtime values
+  (ADR-021).
 - Top-level `CompiledFn` signatures are validated against `BoundaryType`
   (scalars, `unit`, containers, closed `Record`, parameter-position
-  `OpenRecord`, optional returns, `(io T)`, and `(pipe T)`); internal-only
-  types (closures, `char`, unresolved polymorphic variables, open-record
-  returns) are rejected at the top-level boundary and kept private in
-  `Module`s.
+  `OpenRecord`, nominal `Enum`, optional returns, `(io T)`, and `(pipe T)`);
+  internal-only types (closures, `char`, unresolved polymorphic variables,
+  open-record returns) are rejected at the top-level boundary and kept private
+  in `Module`s.
 - Host commands and pipe sources use `CommandType` (`Scalar`,
-  `CommandType::unit()`, closed `Record`, parameter-position `OpenRecord` /
-  `CommandType::any_record()`, and structured collections).
+  `CommandType::unit()`, `CommandType::enum_type(...)`, closed `Record`,
+  parameter-position `OpenRecord` / `CommandType::any_record()`, and
+  structured collections).
 
 ## Artifacts and Fallback
 
@@ -160,12 +166,12 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits` (`macros` feature). |
 | `module.rs` | Multi-function `declare_module`, `Module`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`). |
 | `ast.rs` | Core expression, pattern, and `Pos` types. |
-| `lower.rs` | EDN-to-AST lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype` alias resolution). |
-| `types.rs` | Internal type representation, type variables, and row types. |
+| `lower.rs` | EDN-to-AST lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype`/`defdata` resolution). |
+| `types.rs` | Internal type representation, type variables, row types, and nominal `Type::Enum`. |
 | `typer.rs` | Hindley-Milner type inference, unification, exhaustiveness/exit-path checks. |
 | `signature.rs` | `BoundaryType` and `Signature` validation and formatting. |
 | `builtins.rs` | Builtin registry, signatures, and runtime implementations. |
-| `bytecode.rs` | Stack bytecode instruction set and AST-to-bytecode compiler. |
+| `bytecode.rs` | Stack bytecode instruction set (`Op::MakeVariant`, `PatRule::Variant`, etc.) and AST-to-bytecode compiler. |
 | `eval.rs` | Stack bytecode VM, call frames, tail calls, and delimited continuation capture. |
 | `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`. |
 | `value.rs` | Runtime `Value`, `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |

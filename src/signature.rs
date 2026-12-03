@@ -87,6 +87,12 @@ pub enum BoundaryType {
     /// plus extra boundary-valid fields (no closures, pipes, or IO handles).
     OpenRecord(BTreeMap<String, BoundaryType>),
     /// Nominal tagged union with sorted variant tags and optional payload types.
+    ///
+    /// Formatted by its nominal enum `name` (for example `Event`). Each variant
+    /// carries either `None` (unit variant) or `Some(BoundaryType)` (single
+    /// payload). [`BoundaryType::matches_value`] validates the enum name,
+    /// variant tag, and payload presence/type. Variant values are also accepted
+    /// as boundary-valid extra fields inside [`BoundaryType::OpenRecord`].
     Enum {
         name: String,
         variants: BTreeMap<String, Option<BoundaryType>>,
@@ -202,6 +208,52 @@ impl BoundaryType {
     }
 
     /// Builds a nominal tagged union boundary type from its name and variant definitions.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use klisp::{BoundaryType, Value};
+    /// use std::collections::BTreeMap;
+    /// use std::sync::Arc;
+    ///
+    /// let event_ty = BoundaryType::enum_type(
+    ///     "Event",
+    ///     BTreeMap::from([
+    ///         ("Pending".to_string(), None),
+    ///         (
+    ///             "Signup".to_string(),
+    ///             Some(BoundaryType::record(BTreeMap::from([(
+    ///                 "email".to_string(),
+    ///                 BoundaryType::Text,
+    ///             )]))),
+    ///         ),
+    ///     ]),
+    /// );
+    /// assert_eq!(event_ty.to_string(), "Event");
+    ///
+    /// let signup = Value::variant(
+    ///     "Event",
+    ///     "Signup",
+    ///     Some(Value::record(BTreeMap::from([(
+    ///         Arc::from("email"),
+    ///         Value::text("ada@example.test"),
+    ///     )]))),
+    /// );
+    /// assert!(event_ty.matches_value(&Value::variant("Event", "Pending", None)));
+    /// assert!(event_ty.matches_value(&signup));
+    /// assert!(!event_ty.matches_value(&Value::variant("Other", "Pending", None)));
+    ///
+    /// // Variants are also boundary-valid extra fields inside OpenRecord values.
+    /// let open = BoundaryType::open_record(BTreeMap::from([(
+    ///     "id".to_string(),
+    ///     BoundaryType::Int,
+    /// )]));
+    /// let rec = Value::record(BTreeMap::from([
+    ///     (Arc::from("id"), Value::Int(1)),
+    ///     (Arc::from("event"), signup),
+    /// ]));
+    /// assert!(open.matches_value(&rec));
+    /// ```
     pub fn enum_type(
         name: impl Into<String>,
         variants: BTreeMap<String, Option<BoundaryType>>,

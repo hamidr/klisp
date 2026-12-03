@@ -13,10 +13,12 @@ without giving up static safety, determinism, or resource control.
 
 - **Static types without ceremony.** Hindley-Milner type inference checks
   scripts at compile time and reports exact typed signatures (including
-  row-polymorphic open-record parameters and first-class `unit`) to your Rust
-  host, with optional compound `^` type annotations (`^(option T)`,
-  `^(list T)`, `^(open {:k T})`, `^(io T)`) and top-level `(deftype Name T)`
-  structural type aliases using concise Clojure-like EDN syntax.
+  row-polymorphic open-record parameters, nominal tagged unions, and
+  first-class `unit`) to your Rust host, with optional compound `^` type
+  annotations (`^(option T)`, `^(list T)`, `^(open {:k T})`, `^(io T)`),
+  top-level `(deftype Name T)` structural aliases, and `(defdata Name
+  Variant...)` nominal tagged unions / newtypes with `Enum/Variant`
+  constructors and type-directed exhaustive `match`.
 - **Pure and sandboxed by default.** No ambient IO, no mutable state, and no
   runaway execution. Every call runs on a stack bytecode VM under explicit
   fuel, depth, and memory budgets.
@@ -24,8 +26,9 @@ without giving up static safety, determinism, or resource control.
   and return inert `(io T)` values (including fire-and-forget `(io unit)`)
   using direct-style `!` / `io/await` or combinators. Your host registers
   typed commands (including open-record parameters via `CommandType::OpenRecord`
-  and `CommandType::any_record()`), batches independent effects, and persists
-  `Journal` and `IoCache` snapshots to resume across restarts.
+  / `CommandType::any_record()` and nominal enums via `CommandType::enum_type`),
+  batches independent effects, and persists `Journal` and `IoCache` snapshots
+  to resume across restarts.
 - **Compile once, ship as text.** Compiled functions serialize to inspectable
   plain-text bytecode artifacts (`to_artifact_text` / `from_artifact_text`),
   with parser helpers (`scan_balanced_form`, `inspect_form`, offset-framed

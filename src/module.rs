@@ -297,11 +297,12 @@ struct CollectState {
 /// Declares and type-checks a multi-function module source against `dialect`.
 ///
 /// Top-level forms include `(def name (fn ...))`, `(deftype Name TypeExpr)`
-/// structural type aliases, and optional `(defsyntax ...)` / `(include ...)`
-/// forms. Function parameters and returns accept full compound `^` type
-/// annotations (scalars, `(option T)`, `(list T)`, `(map K V)`, `(set K)`,
-/// `[T1 T2]`, `(pipe T)`, `{:k T}`, parameter-position `(open {:k T})`,
-/// return-position `(io T)` / `(io _)`, and `deftype` aliases).
+/// structural type aliases, `(defdata Name Variant...)` nominal tagged unions
+/// and newtypes, and optional `(defsyntax ...)` / `(include ...)` forms.
+/// Function parameters and returns accept full compound `^` type annotations
+/// (scalars, `(option T)`, `(list T)`, `(map K V)`, `(set K)`, `[T1 T2]`,
+/// `(pipe T)`, `{:k T}`, parameter-position `(open {:k T})`, return-position
+/// `(io T)` / `(io _)`, `deftype` aliases, and `defdata` enum names).
 ///
 /// When the `macros` feature is enabled, top-level macros (such as `defn` from
 /// `STANDARD_PRELUDE`, supporting plain `[params]` and any `^` return
@@ -309,28 +310,70 @@ struct CollectState {
 /// parsed.
 ///
 /// ```
-/// use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+/// use klisp::{declare_module, BoundaryType, Dialect, Limits, Value, DEFAULT_FUEL};
+/// use std::collections::BTreeMap;
+/// use std::sync::Arc;
 ///
 /// let module = declare_module(
 ///     &Dialect::new(),
-///     "users",
+///     "events",
 ///     r#"(deftype User {:email text :tags (list text)})
 ///        (deftype EmailEvent (open {:email text}))
+///        (defdata Event Pending (Signup {:email text}))
 ///        (def format_email (fn ^text [^EmailEvent ev] (str "mailto:" (:email ev))))
 ///        (def make_user (fn ^User [email] {:email email :tags (cons "new" '())}))
-///        (def welcome (fn ^text [email] (format_email (make_user email))))"#,
+///        (def welcome (fn ^text [email] (format_email (make_user email))))
+///        (def describe_event (fn ^text [^Event ev]
+///          (match ev
+///            Event/Pending "waiting"
+///            (Event/Signup {:email e}) (str "signup:" e))))"#,
 /// )
-/// .expect("valid deftype module");
+/// .expect("valid module");
 ///
 /// assert_eq!(
 ///     module.get("format_email").unwrap().signature().to_string(),
 ///     "({:email text, ...}) -> text"
 /// );
+/// assert_eq!(
+///     module.get("describe_event").unwrap().signature().to_string(),
+///     "(Event) -> text"
+/// );
+/// assert_eq!(
+///     module.get("describe_event").unwrap().signature().params,
+///     vec![BoundaryType::enum_type(
+///         "Event",
+///         BTreeMap::from([
+///             ("Pending".to_string(), None),
+///             (
+///                 "Signup".to_string(),
+///                 Some(BoundaryType::record(BTreeMap::from([(
+///                     "email".to_string(),
+///                     BoundaryType::Text,
+///                 )]))),
+///             ),
+///         ]),
+///     )]
+/// );
+///
 /// let out = module
 ///     .get("welcome")
 ///     .unwrap()
 ///     .call(&[Value::text("ada@example.test")], &Limits::unbounded(DEFAULT_FUEL));
 /// assert_eq!(out.result.unwrap(), Value::text("mailto:ada@example.test"));
+///
+/// let signup = Value::variant(
+///     "Event",
+///     "Signup",
+///     Some(Value::record(BTreeMap::from([(
+///         Arc::from("email"),
+///         Value::text("ada@example.test"),
+///     )]))),
+/// );
+/// let desc = module
+///     .get("describe_event")
+///     .unwrap()
+///     .call(&[signup], &Limits::unbounded(DEFAULT_FUEL));
+/// assert_eq!(desc.result.unwrap(), Value::text("signup:ada@example.test"));
 /// ```
 #[cfg(feature = "modules")]
 pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Module, Diagnostic> {

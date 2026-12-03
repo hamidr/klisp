@@ -19,6 +19,8 @@ boundary types:
   typed maps (`(map K V)`), typed sets (`(set K)`), non-empty closed
   structural records (`{:k1 T1 :k2 T2}`), and parameter-position open
   structural records (`{:k1 T1, ...}`)
+- Nominal tagged unions and single-variant newtypes declared with `defdata`
+  (`BoundaryType::Enum`, formatted by enum name such as `Event`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
   and `(some x)`)
 - `(io T)` actions (with the `io` feature), including fire-and-forget `(io unit)`
@@ -50,10 +52,12 @@ Inside functions and across internal helpers, klisp supports:
   first-class accessor function.
 - `if`, `cond`, `and`, `or`: strict boolean branching and short-circuit logic.
 - `match`: pattern matching over literals, `nil`, `(some p)`, `'()`,
-  `(cons h t)`, tuples, and structural records (including refutable nested
+  `(cons h t)`, tuples, structural records, and `defdata` `Enum/Variant`
+  constructors (with type-directed exhaustiveness checking and refutable nested
   sub-patterns).
 - Feature-gated top-level forms: `defsyntax` (`macros`), `def` (`modules`),
-  `deftype` (`modules` and `include`d files), and `include` (`include`).
+  `deftype` and `defdata` (`modules` and `include`d files), and `include`
+  (`include`).
 
 ## Type annotations and `deftype` aliases
 
@@ -89,9 +93,9 @@ Surface syntax after `^` matches `Signature::Display`:
     type.
   - `(io ...)` is valid only in top-level return position; it is rejected in
     parameter positions and nested inside containers or records.
-- **Named aliases**: any `deftype` name in scope works at top level (`^User`)
-  and nested inside compound annotations (`^(io (option User))`,
-  `^(list SignupEvent)`).
+- **Named types and aliases**: any `deftype` alias or `defdata` enum name in
+  scope works at top level (`^User`, `^Event`) and nested inside compound
+  annotations (`^(io (option User))`, `^(list Event)`).
 - Higher-order function type annotations (`^(fn [...] ...)`) are not supported.
 
 ### Structural `(deftype Name TypeExpr)` aliases
@@ -115,6 +119,100 @@ single-function `declare_with` scripts):
 
 See [Modules and Includes](modules.md#structural-type-aliases-deftype) for
 complete examples.
+
+## Tagged unions and nominal newtypes (`defdata`)
+
+`(defdata Name Variant...)` declares a nominal tagged union (algebraic data
+type) at the top level of a module (`modules` feature) or inside an `include`d
+file (both with `modules` and under `--features include` without `modules` for
+single-function `declare_with` scripts):
+
+- **Unit and payload variants**: each variant carries zero or one payload using
+  the compound type annotation grammar:
+  - Unit variant: `Pending`
+  - Payload variant: `(Signup {:email text})` or `(Err text)`
+  - Single-variant nominal newtype: `(defdata UserId (UserId int))` is nominal
+    by name, so `UserId` is distinct from `int` and from another wrapper such as
+    `(defdata OrderId (OrderId int))`.
+- **v1 rules (monomorphic and non-recursive)**: duplicate enum names, duplicate
+  variant tags within an enum, empty variant lists, names shadowing builtin
+  types or `deftype` aliases, and cyclic definitions (including mutual cycles
+  between `deftype` and `defdata`) are rejected at compile time with a
+  `Diagnostic`.
+- **Forbidden payload types**: `(io ...)`, `(open ...)`, and `(pipe ...)` are
+  forbidden in variant payloads (both directly and through a `deftype` alias),
+  ensuring IO handles, open records, and pipes cannot be smuggled into enum
+  values, return positions, or journals.
+- **Namespaced `Enum/Variant` constructors**:
+  - Unit variants evaluate to values of type `Enum` (for example
+    `Event/Pending`).
+  - Payload variants construct values via application
+    (`(Event/Signup {:email "ada@example.test"})`) and are also first-class
+    functions of type `(PayloadType) -> Enum`, usable with `map`, `partial`, and
+    other higher-order functions (for example `(map UserId/UserId '(1 2 3))`).
+- **Type-directed exhaustive `match`**:
+  - Matching on a `defdata` enum checks that every variant is covered (and
+    recursively checks each variant's payload sub-patterns, such as
+    `(Event/Signup {:email e})` or nested options/tuples/records/enums) unless a
+    wildcard `_` or binding arm is present.
+  - Missing variants, non-exhaustive payload sub-patterns, duplicate or
+    unreachable variant arms, and patterns belonging to a different enum are
+    rejected at compile time.
+- **Equality and typeclass rules**:
+  - `=` and `!=` are allowed on a `defdata` enum when every variant's payload
+    type is equatable (matching closed records).
+  - `defdata` enums are not numeric, not ordered (`<`, `<=`, `>`, `>=` are
+    rejected), and cannot be used as map keys or set elements (`KeyType`).
+- **Rust host boundary**: values cross the boundary as `Value::Variant`
+  (constructed with `Value::variant(enum_name, tag, payload)`) and export
+  `BoundaryType::Enum` (`BoundaryType::enum_type(name, variants)`, formatted by
+  enum name). Variants are also boundary-valid extra fields inside
+  `BoundaryType::OpenRecord` / `CommandType::OpenRecord` records and round-trip
+  through compiled artifacts, `Journal`, and `IoCache`.
+
+```rust
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+let module = declare_module(
+    &Dialect::new(),
+    "events",
+    r#"(defdata UserId (UserId int))
+       (defdata Event
+         Pending
+         (Signup {:email text :id UserId})
+         (Deleted UserId))
+
+       (def make_ids (fn [xs] (map UserId/UserId xs)))
+       (def describe (fn ^text [^Event ev]
+         (match ev
+           Event/Pending "waiting"
+           (Event/Signup {:email e :id (UserId/UserId n)})
+             (if (> n 0) (str "signup:" e) "invalid")
+           (Event/Deleted (UserId/UserId _)) "deleted")))"#,
+)
+.expect("valid defdata module");
+
+assert_eq!(
+    module.get("describe").unwrap().signature().to_string(),
+    "(Event) -> text"
+);
+
+let ev = Value::variant(
+    "Event",
+    "Signup",
+    Some(Value::record(BTreeMap::from([
+        (Arc::from("email"), Value::text("ada@example.test")),
+        (Arc::from("id"), Value::variant("UserId", "UserId", Some(Value::Int(7)))),
+    ]))),
+);
+let out = module
+    .get("describe")
+    .unwrap()
+    .call(&[ev], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::text("signup:ada@example.test"));
+```
 
 ## Structural records
 

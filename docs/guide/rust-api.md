@@ -34,8 +34,9 @@ limits. Builder methods:
 - `forbid_user_macros(bool)` (`macros`): reject `defsyntax` in user source while
   still allowing host preludes.
 - `with_loader(F)` (`include`) / `with_fs_loader(root)` (`fs-loader`): resolve
-  `(include "name")` forms (including shared `(deftype ...)` type libraries in
-  both `declare_module` and single-function `declare_with` declarations).
+  `(include "name")` forms (including shared `(deftype ...)` and `(defdata ...)`
+  type libraries in both `declare_module` and single-function `declare_with`
+  declarations).
 
 ## Running compiled functions
 
@@ -53,15 +54,18 @@ limits. Builder methods:
 ## Values and types
 
 - `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Unit`, `Nil`,
-  `Some`, `List`, `Tuple`, `Record`, `Map`, `Set`, `Func`, `Pipe`, etc.).
+  `Some`, `List`, `Tuple`, `Record`, `Variant` via `Value::variant`, `Map`,
+  `Set`, `Func`, `Pipe`, etc.).
 - `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
   `Text`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`,
-  parameter-position `OpenRecord`, and feature-gated `Pipe`).
+  parameter-position `OpenRecord`, nominal tagged union `Enum` via
+  `BoundaryType::enum_type`, and feature-gated `Pipe`).
 - `KeyType`: scalar key types (`Int`, `Bool`, `Text`) for `BoundaryType::Map`,
   `BoundaryType::Set`, and `CommandType::Map`.
 - `CommandType` (`io`): command parameter and return types (`Scalar`,
-  `CommandType::unit()`, closed `Record`, parameter-position `OpenRecord` /
-  `CommandType::any_record()`, lists, maps, options, tuples).
+  `CommandType::unit()`, `CommandType::enum_type(name, variants)`, closed
+  `Record`, parameter-position `OpenRecord` / `CommandType::any_record()`,
+  lists, maps, options, tuples).
 
 ## Artifacts and version-agnostic fallback
 

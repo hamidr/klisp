@@ -1166,6 +1166,11 @@ pub enum Value {
     Set(OrdSet<Key>),
     Option(Option<Arc<Value>>),
     /// Nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
+    ///
+    /// Constructed from scripts via `defdata` constructors (`Event/Pending`,
+    /// `(Event/Signup {:email "a@example.test"})`) or from Rust hosts via
+    /// [`Value::variant`]. Equality compares `enum_name`, `tag`, and `payload`
+    /// structurally; cloning is O(1) via `Arc`.
     Variant {
         enum_name: Arc<str>,
         tag: Arc<str>,
@@ -1221,6 +1226,30 @@ impl Value {
     }
 
     /// Builds a nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
+    ///
+    /// Pass `None` for a unit variant and `Some(value)` for a single-payload variant.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use klisp::{BoundaryType, Value};
+    /// use std::collections::BTreeMap;
+    ///
+    /// let pending = Value::variant("Event", "Pending", None);
+    /// let deleted = Value::variant("Event", "Deleted", Some(Value::Int(42)));
+    /// assert_ne!(pending, deleted);
+    /// assert_eq!(pending.type_name(), "variant");
+    ///
+    /// let event_ty = BoundaryType::enum_type(
+    ///     "Event",
+    ///     BTreeMap::from([
+    ///         ("Pending".to_string(), None),
+    ///         ("Deleted".to_string(), Some(BoundaryType::Int)),
+    ///     ]),
+    /// );
+    /// assert!(event_ty.matches_value(&pending));
+    /// assert!(event_ty.matches_value(&deleted));
+    /// ```
     pub fn variant(
         enum_name: impl Into<Arc<str>>,
         tag: impl Into<Arc<str>>,

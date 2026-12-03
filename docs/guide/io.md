@@ -124,9 +124,10 @@ Open-record command rules:
   `CommandType::Option` is also rejected.
 - **Strict static field checking**: every field passed to an open-record
   command parameter must have a concrete boundary-valid type (scalars, `unit`,
-  options, lists, maps, sets, tuples, or nested records). Closures, pipes, IO
-  handles, empty records, and unresolved polymorphic values (such as bare
-  `nil` or `'()` without a concrete type) are rejected.
+  nominal `defdata` enums, options, lists, maps, sets, tuples, or nested
+  records). Closures, pipes, IO handles, empty records, and unresolved
+  polymorphic values (such as bare `nil` or `'()` without a concrete type) are
+  rejected.
 - **Durability**: open-record command arguments round-trip unchanged through
   `Journal` and `IoCache` serialization.
 
@@ -235,4 +236,89 @@ assert_eq!(command.name, "audit/write");
 journal.push(command.name, command.args, Value::Unit);
 let step1 = on_signup.step_cached(&args, &journal, &mut cache, &limits);
 assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Unit));
+```
+
+## Tagged unions across the IO boundary
+
+Host commands (and `pipe_source` signatures) accept and return nominal `defdata`
+enums via `CommandType::enum_type(name, variants)` (a helper for
+`CommandType::Scalar(BoundaryType::Enum { .. })`) and `Value::variant`:
+
+- Enum values work directly as command parameters and return values, inside
+  containers (`List`, `Option`, `Map`, `Tuple`, `Record`), and as boundary-valid
+  extra fields in `CommandType::OpenRecord` / `CommandType::any_record()`.
+- `Value::Variant` values in command arguments, host results, and suspended VM
+  stacks round-trip unchanged through `Journal`, `IoCache`, and compiled
+  artifacts.
+
+```rust
+use klisp::{
+    declare_module, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache, Journal,
+    StepResult, Value, DEFAULT_FUEL,
+};
+use std::collections::BTreeMap;
+
+let event_variants = BTreeMap::from([
+    ("Pending".to_string(), None),
+    ("Deleted".to_string(), Some(BoundaryType::Int)),
+]);
+let outcome_variants = BTreeMap::from([
+    ("Ok".to_string(), None),
+    ("Err".to_string(), Some(BoundaryType::Text)),
+]);
+
+let dialect = Dialect::new()
+    .command(CommandSig::new(
+        "events/dispatch",
+        vec![CommandType::enum_type("Event", event_variants)],
+        CommandType::enum_type("Outcome", outcome_variants),
+    ))
+    .command(CommandSig::new(
+        "audit/record",
+        vec![CommandType::any_record()],
+        CommandType::unit(),
+    ));
+
+let module = declare_module(
+    &dialect,
+    "event_io",
+    r#"(defdata Event Pending (Deleted int))
+       (defdata Outcome Ok (Err text))
+       (def handle (fn ^(io text) [^Event ev]
+         (let [_ (! (audit/record {:kind "event" :payload ev}))
+               res (! (events/dispatch ev))]
+           (match res
+             Outcome/Ok "ok"
+             (Outcome/Err reason) (str "err:" reason)))))"#,
+)
+.expect("valid enum IO module");
+
+let handle = module.get("handle").expect("exported handle");
+assert_eq!(handle.signature().to_string(), "(Event) -> (io text)");
+
+let args = [Value::variant("Event", "Deleted", Some(Value::Int(9)))];
+let mut journal = Journal::new();
+let mut cache = IoCache::new();
+let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+let step0 = handle.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    panic!("expected audit/record command");
+};
+journal.push(command.name, command.args, Value::Unit);
+
+let step1 = handle.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 1, command } = step1.result.unwrap() else {
+    panic!("expected events/dispatch command");
+};
+journal.push(
+    command.name,
+    command.args,
+    Value::variant("Outcome", "Ok", None),
+);
+
+let restored_journal = Journal::from_text(&journal.to_text()).unwrap();
+let mut restored_cache = IoCache::from_text(&cache.to_text()).unwrap();
+let step2 = handle.step_cached(&args, &restored_journal, &mut restored_cache, &limits);
+assert_eq!(step2.result.unwrap(), StepResult::Done(Value::text("ok")));
 ```

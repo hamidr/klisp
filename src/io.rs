@@ -45,6 +45,53 @@ impl CommandType {
     }
 
     /// Builds a nominal tagged union command type (`CommandType::Scalar(BoundaryType::Enum { .. })`).
+    ///
+    /// Use this in [`CommandSig`] parameters or return types (and `pipe_source`
+    /// signatures) to pass or receive `defdata` enum values across the host IO
+    /// boundary with full `Journal` and `IoCache` serialization support.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use klisp::{
+    ///     declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, Journal,
+    ///     StepResult, Value, DEFAULT_FUEL,
+    /// };
+    /// use std::collections::BTreeMap;
+    ///
+    /// let outcome_ty = CommandType::enum_type(
+    ///     "Outcome",
+    ///     BTreeMap::from([
+    ///         ("Ok".to_string(), None),
+    ///         ("Err".to_string(), Some(BoundaryType::Text)),
+    ///     ]),
+    /// );
+    /// let dialect = Dialect::new().command(CommandSig::new(
+    ///     "submit",
+    ///     vec![CommandType::Scalar(BoundaryType::Text)],
+    ///     outcome_ty,
+    /// ));
+    ///
+    /// let f = declare_with(&dialect, "run", r#"(fn ^(io _) [msg] (! (submit msg)))"#).unwrap();
+    /// assert_eq!(f.signature().to_string(), "(text) -> (io Outcome)");
+    ///
+    /// let args = [Value::text("hello")];
+    /// let mut journal = Journal::new();
+    /// let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    ///
+    /// let step0 = f.step(&args, &journal, &limits);
+    /// let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    ///     panic!("expected submit command");
+    /// };
+    /// journal.push(command.name, command.args, Value::variant("Outcome", "Ok", None));
+    ///
+    /// let restored = Journal::from_text(&journal.to_text()).unwrap();
+    /// let step1 = f.step(&args, &restored, &limits);
+    /// assert_eq!(
+    ///     step1.result.unwrap(),
+    ///     StepResult::Done(Value::variant("Outcome", "Ok", None))
+    /// );
+    /// ```
     pub fn enum_type(
         name: impl Into<String>,
         variants: BTreeMap<String, Option<BoundaryType>>,
