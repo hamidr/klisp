@@ -17,7 +17,6 @@ pub(crate) enum Type {
     Tuple(Vec<Type>),
     Record(BTreeMap<Arc<str>, Type>, Option<u32>),
     Option(Box<Type>),
-    #[cfg_attr(not(feature = "io"), allow(dead_code))]
     Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>),
     #[cfg(feature = "io")]
     Io(Box<Type>),

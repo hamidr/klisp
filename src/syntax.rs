@@ -413,6 +413,15 @@ impl Syntax {
     }
 
     #[cfg(any(feature = "modules", feature = "include"))]
+    pub(crate) fn is_defdata(&self) -> bool {
+        matches!(
+            &self.kind,
+            SyntaxKind::List(items)
+                if matches!(items.first().map(|n| &n.kind), Some(SyntaxKind::Symbol(s)) if s.as_ref() == "defdata")
+        )
+    }
+
+    #[cfg(any(feature = "modules", feature = "include"))]
     pub(crate) fn include_target(&self) -> Option<Result<Arc<str>, Diagnostic>> {
         let SyntaxKind::List(items) = &self.kind else {
             return None;

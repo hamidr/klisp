@@ -675,3 +675,24 @@ fn given_loop_and_fn_recur_when_serialized_to_artifact_then_round_trip_verifies_
         assert_eq!(orig.call(&args, &lim).result.unwrap(), expected);
     }
 }
+
+#[test]
+fn given_unknown_qualified_variant_in_pattern_when_compiled_then_it_is_refused() {
+    let err_unit = refused("f", "(fn [x] (match x NoSuch/Tag 1 _ 2))");
+    assert!(
+        err_unit.contains("unknown variant `NoSuch/Tag` in pattern"),
+        "{err_unit}"
+    );
+
+    let err_payload = refused("f", "(fn [x] (match x (NoSuch/Tag y) y _ 2))");
+    assert!(
+        err_payload.contains("unknown variant `NoSuch/Tag` in pattern"),
+        "{err_payload}"
+    );
+
+    let err_param = refused("f", "(fn [NoSuch/Tag] 1)");
+    assert!(
+        err_param.contains("unknown variant `NoSuch/Tag` in pattern"),
+        "{err_param}"
+    );
+}

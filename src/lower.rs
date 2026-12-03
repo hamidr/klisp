@@ -35,11 +35,25 @@ const BUILTIN_TYPE_NAMES: &[&str] = &[
     "_",
 ];
 
+#[cfg(any(feature = "modules", feature = "include"))]
+#[derive(Clone)]
+struct RawVariant {
+    tag: Arc<str>,
+    payload: Option<(Syntax, Pos)>,
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+#[derive(Clone)]
+enum RawTypeDef {
+    Alias(Syntax),
+    Data(Vec<RawVariant>),
+}
+
 enum HintEnv<'a> {
     Resolved(&'a TypeAliases),
     #[cfg(any(feature = "modules", feature = "include"))]
     Resolving {
-        raw: &'a BTreeMap<Arc<str>, (Syntax, Pos)>,
+        raw: &'a BTreeMap<Arc<str>, (RawTypeDef, Pos)>,
         visiting: Vec<Arc<str>>,
         resolved: TypeAliases,
     },
@@ -96,14 +110,181 @@ fn parse_deftype(node: &Syntax) -> Res<(Arc<str>, Pos, Syntax)> {
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
+fn parse_defdata(node: &Syntax) -> Res<(Arc<str>, Pos, Vec<RawVariant>)> {
+    let SyntaxKind::List(children) = &node.kind else {
+        return Err(Diagnostic::new(
+            "expected a `(defdata Name Variant...)` form",
+            node.pos,
+        ));
+    };
+    let empty = TypeAliases::new();
+    let parsed = items(children, &empty)?;
+    if parsed.len() < 2 {
+        return Err(Diagnostic::new(
+            "defdata takes a name and at least one variant: (defdata Name Variant...)",
+            node.pos,
+        ));
+    }
+    let name_item = &parsed[1];
+    forbid_hint(name_item)?;
+    if name_item.quoted {
+        return Err(Diagnostic::new(
+            "defdata arguments cannot be quoted",
+            name_item.node.pos,
+        ));
+    }
+    let name: Arc<str> = match &name_item.node.kind {
+        SyntaxKind::Unit => {
+            return Err(Diagnostic::new(
+                "cannot define data type `unit`: shadows builtin type name",
+                name_item.node.pos,
+            ));
+        }
+        SyntaxKind::Symbol(sym) => {
+            if BUILTIN_TYPE_NAMES.contains(&sym.as_ref()) {
+                return Err(Diagnostic::new(
+                    format!("cannot define data type `{sym}`: shadows builtin type name"),
+                    name_item.node.pos,
+                ));
+            }
+            if sym.contains('/') {
+                return Err(Diagnostic::new(
+                    format!("defdata name `{sym}` cannot contain `/`"),
+                    name_item.node.pos,
+                ));
+            }
+            Arc::clone(sym)
+        }
+        _ => {
+            return Err(Diagnostic::new(
+                "defdata name must be a plain symbol",
+                name_item.node.pos,
+            ));
+        }
+    };
+    let variant_items = &parsed[2..];
+    if variant_items.is_empty() {
+        return Err(Diagnostic::new(
+            format!("defdata `{name}` must declare at least one variant"),
+            node.pos,
+        ));
+    }
+    let mut seen_tags = BTreeSet::new();
+    let mut variants = Vec::with_capacity(variant_items.len());
+    for v_item in variant_items {
+        forbid_hint(v_item)?;
+        if v_item.quoted {
+            return Err(Diagnostic::new(
+                "defdata variants cannot be quoted",
+                v_item.node.pos,
+            ));
+        }
+        match &v_item.node.kind {
+            SyntaxKind::Symbol(tag) => {
+                if tag.as_ref() == "_" || tag.contains('/') {
+                    return Err(Diagnostic::new(
+                        format!("invalid variant tag `{tag}` in defdata `{name}`"),
+                        v_item.node.pos,
+                    ));
+                }
+                if !seen_tags.insert(Arc::clone(tag)) {
+                    return Err(Diagnostic::new(
+                        format!("duplicate variant `{tag}` in defdata `{name}`"),
+                        v_item.node.pos,
+                    ));
+                }
+                variants.push(RawVariant {
+                    tag: Arc::clone(tag),
+                    payload: None,
+                });
+            }
+            SyntaxKind::List(v_children) => {
+                let v_parts = items(v_children, &empty)?;
+                let [tag_item, payload_item] = v_parts.as_slice() else {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "payload variant in defdata `{name}` must have the form `(Tag TypeExpr)`"
+                        ),
+                        v_item.node.pos,
+                    ));
+                };
+                forbid_hint(tag_item)?;
+                forbid_hint(payload_item)?;
+                if tag_item.quoted || payload_item.quoted {
+                    return Err(Diagnostic::new(
+                        "defdata variant arguments cannot be quoted",
+                        v_item.node.pos,
+                    ));
+                }
+                let SyntaxKind::Symbol(tag) = &tag_item.node.kind else {
+                    return Err(Diagnostic::new(
+                        "defdata variant tag must be a plain symbol",
+                        tag_item.node.pos,
+                    ));
+                };
+                if tag.as_ref() == "_" || tag.contains('/') {
+                    return Err(Diagnostic::new(
+                        format!("invalid variant tag `{tag}` in defdata `{name}`"),
+                        tag_item.node.pos,
+                    ));
+                }
+                if !seen_tags.insert(Arc::clone(tag)) {
+                    return Err(Diagnostic::new(
+                        format!("duplicate variant `{tag}` in defdata `{name}`"),
+                        tag_item.node.pos,
+                    ));
+                }
+                variants.push(RawVariant {
+                    tag: Arc::clone(tag),
+                    payload: Some((payload_item.node.clone(), payload_item.node.pos)),
+                });
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    "defdata variant must be a symbol `Tag` or `(Tag TypeExpr)`",
+                    v_item.node.pos,
+                ));
+            }
+        }
+    }
+    Ok((name, name_item.node.pos, variants))
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn forbidden_variant_payload(hint: &Hint) -> Option<&'static str> {
+    match hint {
+        Hint::OpenRecord(_) => Some("(open ...)"),
+        #[cfg(feature = "pipe")]
+        Hint::Pipe(_) => Some("(pipe ...)"),
+        #[cfg(feature = "io")]
+        Hint::Io(_) => Some("(io ...)"),
+        Hint::Option(h) | Hint::List(h) | Hint::Set(h) => forbidden_variant_payload(h),
+        Hint::Map(k, v) => forbidden_variant_payload(k).or_else(|| forbidden_variant_payload(v)),
+        Hint::Tuple(hs) => hs.iter().find_map(forbidden_variant_payload),
+        Hint::Record(fields) => fields.values().find_map(forbidden_variant_payload),
+        Hint::Enum(_, variants) => variants
+            .values()
+            .flatten()
+            .find_map(forbidden_variant_payload),
+        Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Unit => None,
+    }
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
 pub(crate) fn resolve_type_aliases(defs: &[(String, Syntax)]) -> Res<TypeAliases> {
     if defs.is_empty() {
         return Ok(TypeAliases::new());
     }
     let mut owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
-    let mut raw: BTreeMap<Arc<str>, (Syntax, Pos)> = BTreeMap::new();
+    let mut raw: BTreeMap<Arc<str>, (RawTypeDef, Pos)> = BTreeMap::new();
     for (src_name, form) in defs {
-        let (name, name_pos, rhs) = parse_deftype(form)?;
+        let (name, name_pos, def) = if form.is_defdata() {
+            let (name, name_pos, variants) = parse_defdata(form)?;
+            (name, name_pos, RawTypeDef::Data(variants))
+        } else {
+            let (name, name_pos, rhs) = parse_deftype(form)?;
+            (name, name_pos, RawTypeDef::Alias(rhs))
+        };
         if let Some(prev_src) = owners.insert(Arc::clone(&name), src_name.clone()) {
             let msg = if prev_src == *src_name {
                 format!("duplicate type definition `{name}`")
@@ -112,7 +293,7 @@ pub(crate) fn resolve_type_aliases(defs: &[(String, Syntax)]) -> Res<TypeAliases
             };
             return Err(Diagnostic::new(msg, name_pos));
         }
-        raw.insert(name, (rhs, name_pos));
+        raw.insert(name, (def, name_pos));
     }
     let mut env = HintEnv::Resolving {
         raw: &raw,
@@ -130,7 +311,7 @@ pub(crate) fn resolve_type_aliases(defs: &[(String, Syntax)]) -> Res<TypeAliases
 
 #[cfg(any(feature = "modules", feature = "include"))]
 fn resolve_alias(name: &str, use_pos: Pos, env: &mut HintEnv<'_>) -> Res<Hint> {
-    let (key, rhs) = match env {
+    let (key, def) = match env {
         HintEnv::Resolving {
             raw,
             visiting,
@@ -141,19 +322,43 @@ fn resolve_alias(name: &str, use_pos: Pos, env: &mut HintEnv<'_>) -> Res<Hint> {
             }
             if visiting.iter().any(|n| n.as_ref() == name) {
                 return Err(Diagnostic::new(
-                    format!("cyclic type alias `{name}`"),
+                    format!("cyclic type definition `{name}`"),
                     use_pos,
                 ));
             }
-            let Some((key, (rhs, _))) = raw.get_key_value(name) else {
+            let Some((key, (def, _))) = raw.get_key_value(name) else {
                 return Err(Diagnostic::new(format!("unknown type `{name}`"), use_pos));
             };
             visiting.push(Arc::clone(key));
-            (Arc::clone(key), rhs.clone())
+            (Arc::clone(key), def.clone())
         }
         HintEnv::Resolved(_) => unreachable!(),
     };
-    let hint = parse_hint(&rhs, true, env)?;
+    let hint = match def {
+        RawTypeDef::Alias(rhs) => parse_hint(&rhs, true, env)?,
+        RawTypeDef::Data(raw_variants) => {
+            let mut resolved_variants = BTreeMap::new();
+            for RawVariant { tag, payload } in raw_variants {
+                let payload_hint = match payload {
+                    None => None,
+                    Some((payload_node, payload_pos)) => {
+                        let h = parse_hint(&payload_node, false, env)?;
+                        if let Some(what) = forbidden_variant_payload(&h) {
+                            return Err(Diagnostic::new(
+                                format!(
+                                    "defdata variant `{key}/{tag}` payload cannot contain `{what}`"
+                                ),
+                                payload_pos,
+                            ));
+                        }
+                        Some(h)
+                    }
+                };
+                resolved_variants.insert(tag, payload_hint);
+            }
+            Hint::Enum(Arc::clone(&key), Arc::new(resolved_variants))
+        }
+    };
     if let HintEnv::Resolving {
         visiting, resolved, ..
     } = env
@@ -217,7 +422,7 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
     if head.as_ref() != "def" {
         return Err(Diagnostic::new(
             format!(
-                "unknown module form `{head}`; expected `def`, `deftype`, `defsyntax` or `include`"
+                "unknown module form `{head}`; expected `def`, `deftype`, `defdata`, `defsyntax` or `include`"
             ),
             first.node.pos,
         ));
@@ -549,6 +754,47 @@ fn forbid_hint(item: &Item) -> Res<()> {
     }
 }
 
+enum EnumLookup {
+    NotEnum,
+    Found {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        variants: Arc<BTreeMap<Arc<str>, Option<Hint>>>,
+        has_payload: bool,
+    },
+    UnknownVariant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+    },
+}
+
+fn lookup_enum_variant(name: &str, aliases: &TypeAliases) -> EnumLookup {
+    let Some((prefix, tag)) = name.split_once('/') else {
+        return EnumLookup::NotEnum;
+    };
+    if prefix.is_empty() || tag.is_empty() || tag.contains('/') {
+        return EnumLookup::NotEnum;
+    }
+    let Some(Hint::Enum(enum_name, variants)) = aliases.get(prefix) else {
+        return EnumLookup::NotEnum;
+    };
+    if enum_name.as_ref() != prefix {
+        return EnumLookup::NotEnum;
+    }
+    match variants.get_key_value(tag) {
+        Some((stored_tag, payload_hint)) => EnumLookup::Found {
+            enum_name: Arc::clone(enum_name),
+            tag: Arc::clone(stored_tag),
+            variants: Arc::clone(variants),
+            has_payload: payload_hint.is_some(),
+        },
+        None => EnumLookup::UnknownVariant {
+            enum_name: Arc::clone(enum_name),
+            tag: Arc::from(tag),
+        },
+    }
+}
+
 struct Lower<'a> {
     locals: Vec<Arc<str>>,
     aliases: &'a TypeAliases,
@@ -623,7 +869,69 @@ impl<'a> Lower<'a> {
             SyntaxKind::Bool(b) => Ok(node_expr(Kind::Bool(*b), pos)),
             SyntaxKind::Char(c) => Ok(node_expr(Kind::Char(*c), pos)),
             SyntaxKind::Str(s) => Ok(node_expr(Kind::Text(Arc::clone(s)), pos)),
-            SyntaxKind::Symbol(name) => Ok(node_expr(Kind::Var(Arc::clone(name)), pos)),
+            SyntaxKind::Symbol(name) => {
+                if !self.is_bound(name) {
+                    match lookup_enum_variant(name, self.aliases) {
+                        EnumLookup::NotEnum => {}
+                        EnumLookup::UnknownVariant { enum_name, tag } => {
+                            return Err(Diagnostic::new(
+                                format!("unknown variant `{enum_name}/{tag}`"),
+                                pos,
+                            ));
+                        }
+                        EnumLookup::Found {
+                            enum_name,
+                            tag,
+                            variants,
+                            has_payload: false,
+                        } => {
+                            return Ok(node_expr(
+                                Kind::Variant {
+                                    enum_name,
+                                    tag,
+                                    variants,
+                                    payload: None,
+                                },
+                                pos,
+                            ));
+                        }
+                        EnumLookup::Found {
+                            enum_name,
+                            tag,
+                            variants,
+                            has_payload: true,
+                        } => {
+                            let param_name: Arc<str> = Arc::from("$payload");
+                            let body = node_expr(
+                                Kind::Variant {
+                                    enum_name,
+                                    tag,
+                                    variants,
+                                    payload: Some(node_expr(
+                                        Kind::Var(Arc::clone(&param_name)),
+                                        pos,
+                                    )),
+                                },
+                                pos,
+                            );
+                            return Ok(node_expr(
+                                Kind::Lambda(Arc::new(Lambda {
+                                    params: vec![Param {
+                                        name: param_name,
+                                        hint: None,
+                                        pos,
+                                    }],
+                                    body,
+                                    ret_hint: None,
+                                    pos,
+                                })),
+                                pos,
+                            ));
+                        }
+                    }
+                }
+                Ok(node_expr(Kind::Var(Arc::clone(name)), pos))
+            }
             SyntaxKind::Key(raw) => {
                 let field = keyword_name(raw, pos)?;
                 let param_name: Arc<str> = Arc::from("$rec");
@@ -840,7 +1148,58 @@ impl<'a> Lower<'a> {
                 }
                 "and" => return self.logic_form(rest, pos, true),
                 "or" => return self.logic_form(rest, pos, false),
-                _ => {}
+                _ => {
+                    if !self.is_bound(head) {
+                        match lookup_enum_variant(head, self.aliases) {
+                            EnumLookup::NotEnum => {}
+                            EnumLookup::UnknownVariant { enum_name, tag } => {
+                                return Err(Diagnostic::new(
+                                    format!("unknown variant `{enum_name}/{tag}`"),
+                                    first.node.pos,
+                                ));
+                            }
+                            EnumLookup::Found {
+                                enum_name,
+                                tag,
+                                has_payload: false,
+                                ..
+                            } => {
+                                return Err(Diagnostic::new(
+                                    format!(
+                                        "unit variant `{enum_name}/{tag}` takes no arguments; write `{enum_name}/{tag}` without parentheses"
+                                    ),
+                                    pos,
+                                ));
+                            }
+                            EnumLookup::Found {
+                                enum_name,
+                                tag,
+                                variants,
+                                has_payload: true,
+                            } => {
+                                let [arg] = rest else {
+                                    return Err(Diagnostic::new(
+                                        format!(
+                                            "variant `{enum_name}/{tag}` expects 1 payload argument, found {}",
+                                            rest.len()
+                                        ),
+                                        pos,
+                                    ));
+                                };
+                                let payload = self.expr(arg)?;
+                                return Ok(node_expr(
+                                    Kind::Variant {
+                                        enum_name,
+                                        tag,
+                                        variants,
+                                        payload: Some(payload),
+                                    },
+                                    pos,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut calls = Vec::with_capacity(items.len());
@@ -892,14 +1251,17 @@ impl<'a> Lower<'a> {
                 ));
             }
             match &p.node.kind {
-                SyntaxKind::Symbol(name) => {
+                SyntaxKind::Symbol(name) if !name.contains('/') => {
                     params.push(Param {
                         name: Arc::clone(name),
                         hint: p.hint.map(|(h, _)| h),
                         pos: ppos,
                     });
                 }
-                SyntaxKind::Map(_) | SyntaxKind::Vector(_) => {
+                SyntaxKind::Symbol(_)
+                | SyntaxKind::Map(_)
+                | SyntaxKind::Vector(_)
+                | SyntaxKind::List(_) => {
                     let pat = pattern(
                         &Item {
                             node: p.node,
@@ -1178,6 +1540,46 @@ fn pattern(item: &Item, aliases: &TypeAliases) -> Res<Pat> {
     } else {
         match &item.node.kind {
             SyntaxKind::Symbol(name) if name.as_ref() == "_" => PatKind::Wild,
+            SyntaxKind::Symbol(name) if name.contains('/') => {
+                match lookup_enum_variant(name, aliases) {
+                    EnumLookup::Found {
+                        enum_name,
+                        tag,
+                        variants,
+                        has_payload: false,
+                    } => PatKind::Variant {
+                        enum_name,
+                        tag,
+                        variants,
+                        payload: None,
+                    },
+                    EnumLookup::Found {
+                        enum_name,
+                        tag,
+                        has_payload: true,
+                        ..
+                    } => {
+                        return Err(Diagnostic::new(
+                            format!(
+                                "variant pattern `{enum_name}/{tag}` requires a payload pattern: `({enum_name}/{tag} pat)`"
+                            ),
+                            pos,
+                        ));
+                    }
+                    EnumLookup::UnknownVariant { enum_name, tag } => {
+                        return Err(Diagnostic::new(
+                            format!("unknown variant `{enum_name}/{tag}` in pattern"),
+                            pos,
+                        ));
+                    }
+                    EnumLookup::NotEnum => {
+                        return Err(Diagnostic::new(
+                            format!("unknown variant `{name}` in pattern"),
+                            pos,
+                        ));
+                    }
+                }
+            }
             SyntaxKind::Symbol(name) => PatKind::Var(Arc::clone(name)),
             SyntaxKind::Int(n) => PatKind::Int(*n),
             SyntaxKind::Bool(b) => PatKind::Bool(*b),
@@ -1345,6 +1747,55 @@ fn check_unique_pat_vars(pat: &Pat, seen: &mut BTreeSet<Arc<str>>) -> Res<()> {
 
 fn list_pattern(children: &[Syntax], pos: Pos, aliases: &TypeAliases) -> Res<PatKind> {
     let items = items(children, aliases)?;
+    if let Some(head) = items.first() {
+        if let (SyntaxKind::Symbol(sym), false, None) = (&head.node.kind, head.quoted, &head.hint) {
+            if sym.contains('/') {
+                return match lookup_enum_variant(sym, aliases) {
+                    EnumLookup::Found {
+                        enum_name,
+                        tag,
+                        variants,
+                        has_payload: true,
+                    } => {
+                        let [_, sub] = items.as_slice() else {
+                            return Err(Diagnostic::new(
+                                format!(
+                                    "variant pattern `{enum_name}/{tag}` expects 1 payload pattern, found {}",
+                                    items.len() - 1
+                                ),
+                                pos,
+                            ));
+                        };
+                        Ok(PatKind::Variant {
+                            enum_name,
+                            tag,
+                            variants,
+                            payload: Some(Box::new(pattern(sub, aliases)?)),
+                        })
+                    }
+                    EnumLookup::Found {
+                        enum_name,
+                        tag,
+                        has_payload: false,
+                        ..
+                    } => Err(Diagnostic::new(
+                        format!(
+                            "unit variant pattern `{enum_name}/{tag}` takes no payload; write `{enum_name}/{tag}` without parentheses"
+                        ),
+                        pos,
+                    )),
+                    EnumLookup::UnknownVariant { enum_name, tag } => Err(Diagnostic::new(
+                        format!("unknown variant `{enum_name}/{tag}` in pattern"),
+                        head.node.pos,
+                    )),
+                    EnumLookup::NotEnum => Err(Diagnostic::new(
+                        format!("unknown variant `{sym}` in pattern"),
+                        head.node.pos,
+                    )),
+                };
+            }
+        }
+    }
     match items.as_slice() {
         [head, a, b] if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "cons") => {
             Ok(PatKind::Cons(
@@ -1356,7 +1807,7 @@ fn list_pattern(children: &[Syntax], pos: Pos, aliases: &TypeAliases) -> Res<Pat
             Ok(PatKind::Some(Box::new(pattern(inner, aliases)?)))
         }
         _ => Err(Diagnostic::new(
-            "unknown pattern; use _, a name, a literal, nil, (some p), '() or (cons head tail)",
+            "unknown pattern; use _, a name, a literal, nil, (some p), '(), (cons head tail), or Enum/Variant",
             pos,
         )),
     }

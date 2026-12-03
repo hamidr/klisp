@@ -63,7 +63,6 @@ pub enum Kind {
     UpdateField(E, Arc<str>, E),
     Set(Vec<E>),
     Tuple(Vec<E>),
-    #[allow(dead_code)]
     Variant {
         enum_name: Arc<str>,
         tag: Arc<str>,
@@ -102,7 +101,7 @@ pub enum Hint {
     Tuple(Vec<Hint>),
     Record(BTreeMap<Arc<str>, Hint>),
     OpenRecord(BTreeMap<Arc<str>, Hint>),
-    #[allow(dead_code)]
+    #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
     Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
     #[cfg(feature = "pipe")]
     Pipe(Box<Hint>),
@@ -155,7 +154,6 @@ pub enum PatKind {
     Some(Box<Pat>),
     Tuple(Vec<Pat>),
     Record(Vec<(Arc<str>, Pat)>),
-    #[allow(dead_code)]
     Variant {
         enum_name: Arc<str>,
         tag: Arc<str>,

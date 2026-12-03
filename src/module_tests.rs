@@ -819,3 +819,617 @@ fn given_declare_with_included_deftype_without_modules_then_aliases_expand_and_l
         "local deftype in declare_with must be refused, got:\n{local_err}"
     );
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defdata_module_when_constructing_and_matching_variants_then_values_and_signatures_work() {
+    let source = r#"
+(deftype EventList (list Event))
+(defdata Event
+  Pending
+  (Signup {:email text})
+  (Deleted int))
+(defdata UserId (UserId int))
+(defdata OrderId (OrderId int))
+(defdata Marker Only)
+
+(def make_pending (fn ^Event [] Event/Pending))
+(def make_signup (fn ^Event [^text email] (Event/Signup {:email email})))
+(def make_deleted_all (fn ^EventList [^(list int) ids] (map Event/Deleted ids)))
+(def make_deleted_partial (fn ^EventList [^(list int) ids] ((partial map Event/Deleted) ids)))
+(def apply1 (fn [f x] (f x)))
+(def make_uid_hof (fn ^UserId [^int n] (apply1 UserId/UserId n)))
+(def unwrap_uid_let (fn ^int [^UserId u] (let [(UserId/UserId id) u] id)))
+(def unwrap_uid_param (fn ^int [(UserId/UserId id)] id))
+(def accept_marker (fn ^int [Marker/Only] 1))
+(def describe (fn ^text [^Event ev]
+  (match ev
+    Event/Pending "waiting"
+    (Event/Signup {:email e}) (str "signup:" e)
+    (Event/Deleted id) (if (> id 0) "deleted+" "deleted0")
+    _ "other")))
+"#;
+    let m = declare_module(&Dialect::new(), "events", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("events", source)));
+
+    assert_eq!(
+        m.get("make_pending").unwrap().signature().to_string(),
+        "() -> Event"
+    );
+    assert_eq!(
+        m.get("make_signup").unwrap().signature().to_string(),
+        "(text) -> Event"
+    );
+    assert_eq!(
+        m.get("make_deleted_all").unwrap().signature().to_string(),
+        "((list int)) -> (list Event)"
+    );
+    assert_eq!(
+        m.get("make_deleted_partial")
+            .unwrap()
+            .signature()
+            .to_string(),
+        "((list int)) -> (list Event)"
+    );
+    assert_eq!(
+        m.get("make_uid_hof").unwrap().signature().to_string(),
+        "(int) -> UserId"
+    );
+    assert_eq!(
+        m.get("unwrap_uid_let").unwrap().signature().to_string(),
+        "(UserId) -> int"
+    );
+    assert_eq!(
+        m.get("unwrap_uid_param").unwrap().signature().to_string(),
+        "(UserId) -> int"
+    );
+    assert_eq!(
+        m.get("accept_marker").unwrap().signature().to_string(),
+        "(Marker) -> int"
+    );
+    assert_eq!(
+        m.get("describe").unwrap().signature().to_string(),
+        "(Event) -> text"
+    );
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let pending = m
+        .get("make_pending")
+        .unwrap()
+        .call(&[], &limits)
+        .result
+        .unwrap();
+    assert_eq!(pending, Value::variant("Event", "Pending", None));
+    assert_eq!(
+        m.get("describe")
+            .unwrap()
+            .call(&[pending], &limits)
+            .result
+            .unwrap(),
+        Value::text("waiting")
+    );
+
+    let signup = m
+        .get("make_signup")
+        .unwrap()
+        .call(&[Value::text("ada@klisp.dev")], &limits)
+        .result
+        .unwrap();
+    assert_eq!(
+        m.get("describe")
+            .unwrap()
+            .call(&[signup], &limits)
+            .result
+            .unwrap(),
+        Value::text("signup:ada@klisp.dev")
+    );
+
+    let deleted_list = m
+        .get("make_deleted_all")
+        .unwrap()
+        .call(
+            &[Value::list(vec![Value::Int(10), Value::Int(20)])],
+            &limits,
+        )
+        .result
+        .unwrap();
+    assert_eq!(
+        deleted_list,
+        Value::list(vec![
+            Value::variant("Event", "Deleted", Some(Value::Int(10))),
+            Value::variant("Event", "Deleted", Some(Value::Int(20))),
+        ])
+    );
+
+    let deleted_partial = m
+        .get("make_deleted_partial")
+        .unwrap()
+        .call(
+            &[Value::list(vec![Value::Int(10), Value::Int(20)])],
+            &limits,
+        )
+        .result
+        .unwrap();
+    assert_eq!(deleted_partial, deleted_list);
+
+    let uid = m
+        .get("make_uid_hof")
+        .unwrap()
+        .call(&[Value::Int(7)], &limits)
+        .result
+        .unwrap();
+    assert_eq!(uid, Value::variant("UserId", "UserId", Some(Value::Int(7))));
+    assert_eq!(
+        m.get("unwrap_uid_let")
+            .unwrap()
+            .call(std::slice::from_ref(&uid), &limits)
+            .result
+            .unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        m.get("unwrap_uid_param")
+            .unwrap()
+            .call(&[uid], &limits)
+            .result
+            .unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        m.get("accept_marker")
+            .unwrap()
+            .call(&[Value::variant("Marker", "Only", None)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(1)
+    );
+
+    let bad_nominal = r#"
+(defdata UserId (UserId int))
+(defdata OrderId (OrderId int))
+(def bad (fn ^OrderId [^UserId u] u))
+"#;
+    let err = declare_module(&Dialect::new(), "bad_nominal", bad_nominal)
+        .unwrap_err()
+        .render("bad_nominal", bad_nominal);
+    assert!(err.contains("OrderId") && err.contains("UserId"), "{err}");
+}
+
+#[cfg(feature = "include")]
+#[test]
+fn given_declare_with_included_defdata_without_modules_then_variants_work_and_local_defdata_fails()
+{
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "events.klisp" => Ok(r#"
+(defdata Event Pending (Signup {:email text}))
+(deftype EventList (list Event))
+"#
+        .to_string()),
+        "cycle.klisp" => Ok(r#"
+(deftype Box {:ev Ev})
+(defdata Ev (Wrap Box))
+"#
+        .to_string()),
+        "dup.klisp" => Ok("(deftype Event int)".to_string()),
+        other => Err(format!("not found: {other}")),
+    });
+
+    let src = r#"
+(include "events.klisp")
+(fn ^text [^Event ev]
+  (match ev
+    Event/Pending "waiting"
+    (Event/Signup {:email e}) e
+    _ ""))
+"#;
+    let compiled = crate::declare_with(&dialect, "describe_event", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("describe_event", src)));
+    assert_eq!(compiled.signature().to_string(), "(Event) -> text");
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let out = compiled.call(&[Value::variant("Event", "Pending", None)], &limits);
+    assert_eq!(out.result.unwrap(), Value::text("waiting"));
+
+    let cyc_src = "(include \"cycle.klisp\")\n(fn [^Ev x] x)";
+    let cyc_err = crate::declare_with(&dialect, "cyc", cyc_src)
+        .unwrap_err()
+        .render("cyc", cyc_src);
+    assert!(cyc_err.to_lowercase().contains("cyclic"), "{cyc_err}");
+
+    let dup_src = "(include \"events.klisp\")\n(include \"dup.klisp\")\n(fn [^Event x] x)";
+    let dup_err = crate::declare_with(&dialect, "dup", dup_src)
+        .unwrap_err()
+        .render("dup", dup_src);
+    assert!(
+        dup_err.contains("events.klisp") && dup_err.contains("dup.klisp"),
+        "{dup_err}"
+    );
+
+    let local_src = "(defdata Local A)\n(fn [^Local x] x)";
+    let local_err = crate::declare_with(&dialect, "local", local_src)
+        .unwrap_err()
+        .render("local", local_src);
+    assert!(
+        local_err.contains("exactly one form"),
+        "local defdata in declare_with must be refused, got:\n{local_err}"
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
+#[test]
+fn given_defdata_with_io_return_hint_when_declared_then_io_enum_signature_works() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let source = r#"
+(defdata Outcome Ok (Err text))
+(deftype OutcomeIo (io Outcome))
+
+(defn check ^(io Outcome) [^bool ok]
+  (if ok (io/done Outcome/Ok) (io/done (Outcome/Err "nope"))))
+
+(defn check_alias ^OutcomeIo [^bool ok]
+  (check ok))
+"#;
+    let m = declare_module(&dialect, "io_enum", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("io_enum", source)));
+    assert_eq!(
+        m.get("check").unwrap().signature().to_string(),
+        "(bool) -> (io Outcome)"
+    );
+    assert_eq!(
+        m.get("check_alias").unwrap().signature().to_string(),
+        "(bool) -> (io Outcome)"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_invalid_defdata_definitions_when_declared_then_diagnostics_are_reported() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "dup_enum",
+            "(defdata E A)\n(defdata E B)\n(def f (fn [^E x] x))",
+            "duplicate type definition `E`",
+        ),
+        (
+            "shadow_deftype_then_defdata",
+            "(deftype E int)\n(defdata E A)\n(def f (fn [^E x] x))",
+            "duplicate type definition `E`",
+        ),
+        (
+            "shadow_defdata_then_deftype",
+            "(defdata E A)\n(deftype E int)\n(def f (fn [^E x] x))",
+            "duplicate type definition `E`",
+        ),
+        (
+            "shadow_builtin_int",
+            "(defdata int A)\n(def f (fn [x] x))",
+            "shadows builtin type name",
+        ),
+        (
+            "shadow_builtin_unit",
+            "(defdata unit A)\n(def f (fn [x] x))",
+            "shadows builtin type name",
+        ),
+        (
+            "non_symbol_name",
+            "(defdata () A)\n(def f (fn [x] x))",
+            "defdata name must be a plain symbol",
+        ),
+        (
+            "shadow_builtin_list",
+            "(defdata list A)\n(def f (fn [x] x))",
+            "shadows builtin type name",
+        ),
+        (
+            "shadow_builtin_open",
+            "(defdata open A)\n(def f (fn [x] x))",
+            "shadows builtin type name",
+        ),
+        (
+            "shadow_builtin_wild",
+            "(defdata _ A)\n(def f (fn [x] x))",
+            "shadows builtin type name",
+        ),
+        (
+            "empty_variants",
+            "(defdata Empty)\n(def f (fn [x] x))",
+            "at least one variant",
+        ),
+        (
+            "no_name",
+            "(defdata)\n(def f (fn [x] x))",
+            "defdata takes a name",
+        ),
+        (
+            "dup_variant_unit",
+            "(defdata E A A)\n(def f (fn [x] x))",
+            "duplicate variant `A`",
+        ),
+        (
+            "dup_variant_mixed",
+            "(defdata E A (A int))\n(def f (fn [x] x))",
+            "duplicate variant `A`",
+        ),
+        (
+            "dup_variant_payload",
+            "(defdata E (A int) (A text))\n(def f (fn [x] x))",
+            "duplicate variant `A`",
+        ),
+        (
+            "direct_self_cycle",
+            "(defdata Tree Leaf (Branch [Tree Tree]))\n(def f (fn [^Tree x] x))",
+            "cyclic",
+        ),
+        (
+            "mutual_defdata_cycle",
+            "(defdata A (WrapB B))\n(defdata B (WrapA A))\n(def f (fn [^A x] x))",
+            "cyclic",
+        ),
+        (
+            "mutual_deftype_defdata_cycle",
+            "(deftype Box {:a A})\n(defdata A (MkA Box))\n(def f (fn [^A x] x))",
+            "cyclic",
+        ),
+        (
+            "forbidden_open_direct",
+            "(defdata Bad (Wrap (open {:a int})))\n(def f (fn [^Bad x] x))",
+            "(open ...)",
+        ),
+        (
+            "forbidden_open_nested_list",
+            "(defdata Bad (Wrap (list (open {:a int}))))\n(def f (fn [^Bad x] x))",
+            "(open ...)",
+        ),
+        (
+            "forbidden_open_nested_record",
+            "(defdata Bad (Wrap {:inner (open {:a int})}))\n(def f (fn [^Bad x] x))",
+            "(open ...)",
+        ),
+        (
+            "forbidden_open_via_deftype",
+            "(deftype OpenRec (open {:a int}))\n(defdata Bad (Wrap OpenRec))\n(def f (fn [^Bad x] x))",
+            "(open ...)",
+        ),
+        (
+            "forbidden_io_direct",
+            "(defdata Bad (Wrap (io int)))\n(def f (fn [^Bad x] x))",
+            "(io ...)",
+        ),
+        (
+            "slash_in_enum_name",
+            "(defdata A/B C)\n(def f (fn [x] x))",
+            "cannot contain `/`",
+        ),
+        (
+            "slash_in_variant_tag",
+            "(defdata E A/B)\n(def f (fn [x] x))",
+            "invalid variant tag",
+        ),
+        (
+            "wild_variant_tag",
+            "(defdata E _)\n(def f (fn [x] x))",
+            "invalid variant tag",
+        ),
+        (
+            "malformed_payload_arity",
+            "(defdata E (A int text))\n(def f (fn [x] x))",
+            "(Tag TypeExpr)",
+        ),
+        (
+            "malformed_variant_literal",
+            "(defdata E 123)\n(def f (fn [x] x))",
+            "defdata variant must be",
+        ),
+    ];
+
+    for (name, src, expected) in cases {
+        let err = declare_module(&Dialect::new(), name, src)
+            .unwrap_err()
+            .render(name, src);
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "case `{name}`: expected `{expected}` in:\n{err}"
+        );
+    }
+
+    #[cfg(feature = "io")]
+    {
+        let src = "(deftype MyIo (io int))\n(defdata Bad (Wrap MyIo))\n(def f (fn [^Bad x] x))";
+        let err = declare_module(&Dialect::new(), "io_via_deftype", src)
+            .unwrap_err()
+            .render("io_via_deftype", src);
+        assert!(err.contains("(io ...)"), "{err}");
+    }
+
+    #[cfg(feature = "pipe")]
+    {
+        let pipe_cases: &[(&str, &str)] = &[
+            (
+                "pipe_direct",
+                "(defdata Bad (Wrap (pipe int)))\n(def f (fn [^Bad x] x))",
+            ),
+            (
+                "pipe_nested",
+                "(defdata Bad (Wrap (option (pipe int))))\n(def f (fn [^Bad x] x))",
+            ),
+            (
+                "pipe_via_deftype",
+                "(deftype IntPipe (pipe int))\n(defdata Bad (Wrap IntPipe))\n(def f (fn [^Bad x] x))",
+            ),
+        ];
+        for (name, src) in pipe_cases {
+            let err = declare_module(&Dialect::new(), name, src)
+                .unwrap_err()
+                .render(name, src);
+            assert!(err.contains("(pipe ...)"), "case `{name}`:\n{err}");
+        }
+    }
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_invalid_enum_constructor_and_pattern_uses_when_declared_then_diagnostics_are_reported() {
+    let header = r#"
+(defdata Event Pending (Deleted int))
+(deftype EvAlias Event)
+"#;
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "call_unit_0_args",
+            "(def f (fn [] (Event/Pending)))",
+            "takes no arguments",
+        ),
+        (
+            "call_unit_1_arg",
+            "(def f (fn [] (Event/Pending 1)))",
+            "takes no arguments",
+        ),
+        (
+            "call_payload_0_args",
+            "(def f (fn [] (Event/Deleted)))",
+            "expects 1 payload argument, found 0",
+        ),
+        (
+            "call_payload_2_args",
+            "(def f (fn [] (Event/Deleted 1 2)))",
+            "expects 1 payload argument, found 2",
+        ),
+        (
+            "unknown_variant_value",
+            "(def f (fn [] Event/Nope))",
+            "unknown variant `Event/Nope`",
+        ),
+        (
+            "unknown_variant_call",
+            "(def f (fn [] (Event/Nope 1)))",
+            "unknown variant `Event/Nope`",
+        ),
+        (
+            "unknown_enum_value",
+            "(def f (fn [] NoSuch/Foo))",
+            "unknown symbol `NoSuch/Foo`",
+        ),
+        (
+            "deftype_alias_not_constructor",
+            "(def f (fn [] EvAlias/Pending))",
+            "unknown symbol `EvAlias/Pending`",
+        ),
+        (
+            "unit_pat_with_payload",
+            "(def f (fn [^Event ev] (match ev (Event/Pending x) x _ 0)))",
+            "takes no payload",
+        ),
+        (
+            "payload_pat_without_payload",
+            "(def f (fn [^Event ev] (match ev Event/Deleted 1 _ 0)))",
+            "requires a payload pattern",
+        ),
+        (
+            "payload_pat_wrong_arity",
+            "(def f (fn [^Event ev] (match ev (Event/Deleted a b) a _ 0)))",
+            "expects 1 payload pattern, found 2",
+        ),
+        (
+            "unknown_variant_pat_unit",
+            "(def f (fn [^Event ev] (match ev Event/Nope 1 _ 0)))",
+            "unknown variant `Event/Nope` in pattern",
+        ),
+        (
+            "unknown_variant_pat_payload",
+            "(def f (fn [^Event ev] (match ev (Event/Nope x) 1 _ 0)))",
+            "unknown variant `Event/Nope` in pattern",
+        ),
+        (
+            "unknown_enum_pat_unit",
+            "(def f (fn [^Event ev] (match ev NoSuch/Foo 1 _ 0)))",
+            "unknown variant `NoSuch/Foo` in pattern",
+        ),
+        (
+            "unknown_enum_pat_payload",
+            "(def f (fn [^Event ev] (match ev (NoSuch/Foo x) 1 _ 0)))",
+            "unknown variant `NoSuch/Foo` in pattern",
+        ),
+        (
+            "refutable_let",
+            "(def f (fn [^Event ev] (let [(Event/Deleted id) ev] id)))",
+            "irrefutable",
+        ),
+        (
+            "refutable_fn_param",
+            "(def f (fn [(Event/Deleted id)] id))",
+            "irrefutable",
+        ),
+        (
+            "refutable_fn_unit_param",
+            "(def f (fn [Event/Pending] 1))",
+            "irrefutable",
+        ),
+        (
+            "unknown_qualified_fn_param",
+            "(def f (fn [NoSuch/Tag] 1))",
+            "unknown variant `NoSuch/Tag` in pattern",
+        ),
+        (
+            "refutable_loop",
+            "(def f (fn [^Event ev] (loop [(Event/Deleted id) ev] id)))",
+            "irrefutable",
+        ),
+    ];
+
+    for (name, body, expected) in cases {
+        let src = format!("{header}\n{body}");
+        let err = declare_module(&Dialect::new(), name, &src)
+            .unwrap_err()
+            .render(name, &src);
+        assert!(
+            err.to_lowercase().contains(&expected.to_lowercase()),
+            "case `{name}`: expected `{expected}` in:\n{err}"
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_defdata_shared_across_include_with_modules_then_types_and_duplicates_work() {
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "adt.klisp" => Ok("(defdata Status Active (Paused text))".to_string()),
+        "aliases.klisp" => {
+            Ok("(include \"adt.klisp\")\n(deftype StatusList (list Status))".to_string())
+        }
+        "dup.klisp" => Ok("(defdata Status Other)".to_string()),
+        other => Err(format!("not found: {other}")),
+    });
+
+    let src = r#"
+(include "aliases.klisp")
+(def make_all (fn ^StatusList [^text msg]
+  (cons Status/Active (cons (Status/Paused msg) '()))))
+"#;
+    let m =
+        declare_module(&dialect, "app", src).unwrap_or_else(|d| panic!("{}", d.render("app", src)));
+    assert_eq!(
+        m.get("make_all").unwrap().signature().to_string(),
+        "(text) -> (list Status)"
+    );
+    let out = m
+        .get("make_all")
+        .unwrap()
+        .call(&[Value::text("brb")], &Limits::unbounded(DEFAULT_FUEL))
+        .result
+        .unwrap();
+    assert_eq!(
+        out,
+        Value::list(vec![
+            Value::variant("Status", "Active", None),
+            Value::variant("Status", "Paused", Some(Value::text("brb"))),
+        ])
+    );
+
+    let dup_src = "(include \"adt.klisp\")\n(include \"dup.klisp\")\n(def f (fn [^Status s] s))";
+    let dup_err = declare_module(&dialect, "dup_app", dup_src)
+        .unwrap_err()
+        .render("dup_app", dup_src);
+    assert!(
+        dup_err.contains("adt.klisp") && dup_err.contains("dup.klisp"),
+        "{dup_err}"
+    );
+}

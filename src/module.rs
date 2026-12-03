@@ -225,7 +225,7 @@ fn collect_single_decl(
                 ));
             }
         }
-        if !is_root && form.is_deftype() {
+        if !is_root && (form.is_deftype() || form.is_defdata()) {
             state.type_defs.push((source_name.to_string(), form));
             continue;
         }
@@ -233,7 +233,7 @@ fn collect_single_decl(
             state.body_forms.push(form);
         } else {
             return Err(Diagnostic::new(
-                "included source without `modules` feature may only contain `include`, `deftype`, and `defsyntax`",
+                "included source without `modules` feature may only contain `include`, `deftype`, `defdata`, and `defsyntax`",
                 form.pos,
             ));
         }
@@ -389,7 +389,7 @@ fn collect_source(
                 ));
             }
         }
-        if form.is_deftype() {
+        if form.is_deftype() || form.is_defdata() {
             state.type_defs.push((source_name.to_string(), form));
             continue;
         }
