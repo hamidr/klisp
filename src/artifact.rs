@@ -6,7 +6,8 @@ use crate::edn_codec::{
 };
 #[cfg(feature = "io")]
 use crate::edn_codec::{
-    decode_record_key, decode_tuple_items, write_key, write_record_key, write_tuple,
+    decode_record_key, decode_tuple_items, decode_variant_parts, write_key, write_record_key,
+    write_tuple, write_variant,
 };
 #[cfg(feature = "io")]
 use crate::eval::CallFrame;
@@ -159,6 +160,25 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
         }
         BoundaryType::Record(fields) => write_boundary_record(out, "record", fields),
         BoundaryType::OpenRecord(fields) => write_boundary_record(out, "open_record", fields),
+        BoundaryType::Enum { name, variants } => {
+            out.push_str("[\"enum\" ");
+            write_str(out, name);
+            out.push_str(" [");
+            for (i, (tag, payload)) in variants.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('[');
+                write_str(out, tag);
+                out.push(' ');
+                match payload {
+                    Some(ty) => write_boundary_type(out, ty),
+                    None => out.push_str("nil"),
+                }
+                out.push(']');
+            }
+            out.push_str("]]");
+        }
         #[cfg(feature = "pipe")]
         BoundaryType::Pipe(elem) => {
             out.push_str("[\"pipe\" ");
@@ -1172,6 +1192,11 @@ fn write_rt_value(out: &mut String, v: &Value) {
             write_rt_value(out, inner);
             out.push(')');
         }
+        Value::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => write_variant(out, enum_name, tag, payload.as_deref(), write_rt_value),
         Value::List(l) => {
             out.push('[');
             for (i, item) in l.as_slice().iter().enumerate() {
@@ -1372,6 +1397,7 @@ fn decode_boundary_node(node: &Node) -> Result<BoundaryType, ArtifactError> {
                 "open_record" if items.len() == 2 => Ok(BoundaryType::open_record(
                     decode_boundary_record_fields(&items[1])?,
                 )),
+                "enum" if items.len() == 3 => decode_boundary_enum(&items[1], &items[2]),
                 #[cfg(feature = "pipe")]
                 "pipe" if items.len() == 2 => {
                     Ok(BoundaryType::pipe(decode_boundary_node(&items[1])?))
@@ -1430,6 +1456,80 @@ fn decode_boundary_record_fields(
         }
     }
     Ok(fields)
+}
+
+fn decode_boundary_enum(
+    name_node: &Node,
+    variants_node: &Node,
+) -> Result<BoundaryType, ArtifactError> {
+    let NodeKind::Str(raw_name) = &name_node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "expected enum name string".into(),
+        ));
+    };
+    let name = decode_esc(raw_name)?;
+    if name.is_empty() {
+        return Err(ArtifactError::InvalidFormat(
+            "enum boundary type name must be non-empty".into(),
+        ));
+    }
+    let NodeKind::Vector(vnodes, _) = &variants_node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "expected enum variant vector".into(),
+        ));
+    };
+    if vnodes.is_empty() {
+        return Err(ArtifactError::InvalidFormat(
+            "enum boundary type requires at least 1 variant".into(),
+        ));
+    }
+    let mut variants = BTreeMap::new();
+    for vnode in vnodes {
+        let NodeKind::Vector(pair, _) = &vnode.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "expected enum variant [tag payload] pair".into(),
+            ));
+        };
+        if pair.len() != 2 {
+            return Err(ArtifactError::InvalidFormat(
+                "expected enum variant [tag payload] pair".into(),
+            ));
+        }
+        let NodeKind::Str(raw_tag) = &pair[0].kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "expected enum variant tag".into(),
+            ));
+        };
+        let tag = decode_esc(raw_tag)?;
+        if tag.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                "enum variant tag must be non-empty".into(),
+            ));
+        }
+        let payload = match pair[1].kind {
+            NodeKind::Nil => None,
+            _ => {
+                let ty = decode_boundary_node(&pair[1])?;
+                if ty.contains_open_record() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "enum variant payload cannot contain open record".into(),
+                    ));
+                }
+                if ty.contains_pipe() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "enum variant payload cannot contain pipe".into(),
+                    ));
+                }
+                Some(ty)
+            }
+        };
+        if variants.insert(tag, payload).is_some() {
+            return Err(ArtifactError::InvalidFormat(
+                "duplicate enum variant tag".into(),
+            ));
+        }
+    }
+    Ok(BoundaryType::Enum { name, variants })
 }
 
 /// Extracts the macro-free `:expanded` klisp source from a serialized
@@ -1878,6 +1978,21 @@ fn write_const_value(out: &mut String, v: &Value) {
             }
             out.push_str("]]");
         }
+        Value::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => {
+            out.push_str("[\"variant\" ");
+            write_str(out, enum_name);
+            out.push(' ');
+            write_str(out, tag);
+            if let Some(inner) = payload {
+                out.push(' ');
+                write_const_value(out, inner);
+            }
+            out.push(']');
+        }
         _ => unreachable!("non-ground value in LoadConst"),
     }
 }
@@ -2023,6 +2138,45 @@ fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
                 out.insert(key, val);
             }
             Ok(Value::Record(Arc::new(out)))
+        }
+        (
+            "variant",
+            [_, Node {
+                kind: NodeKind::Str(raw_enum),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_tag),
+                ..
+            }],
+        ) => {
+            let enum_name = decode_esc(raw_enum)?;
+            let tag = decode_esc(raw_tag)?;
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "const variant enum name and tag must be non-empty".to_string(),
+                ));
+            }
+            Ok(Value::variant(enum_name, tag, None))
+        }
+        (
+            "variant",
+            [_, Node {
+                kind: NodeKind::Str(raw_enum),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_tag),
+                ..
+            }, payload_node],
+        ) => {
+            let enum_name = decode_esc(raw_enum)?;
+            let tag = decode_esc(raw_tag)?;
+            if enum_name.is_empty() || tag.is_empty() {
+                return Err(ArtifactError::InvalidFormat(
+                    "const variant enum name and tag must be non-empty".to_string(),
+                ));
+            }
+            let payload = decode_const_value(payload_node)?;
+            Ok(Value::variant(enum_name, tag, Some(payload)))
         }
         _ => Err(ArtifactError::InvalidFormat(format!(
             "unknown const value tag `{tag}`"
@@ -3610,6 +3764,15 @@ impl SnapshotDecoder {
                     }
                     Ok(Value::tuple(vals))
                 }
+                [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
+                    let (enum_name, tag, payload_node) = decode_variant_parts(items)
+                        .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
+                    let payload = match payload_node {
+                        Some(node) => Some(self.decode_rt_value(node)?),
+                        None => None,
+                    };
+                    Ok(Value::variant(enum_name, tag, payload))
+                }
                 _ => Err(ArtifactError::InvalidFormat(
                     "unsupported list form in value".to_string(),
                 )),
@@ -3850,6 +4013,137 @@ mod record_artifact_tests {
                 CallFrame::UpdateRecord { record, field, pending: Some((_, Value::Int(30))), pos }
                 if record == &rec && field.as_ref() == "age" && *pos == Pos { line: 3, col: 5 }
             ) && stack == &[Value::Record(Arc::clone(&rec)), empty_map]
+        ));
+    }
+
+    #[test]
+    fn given_enum_boundary_and_const_variant_when_artifact_round_tripped_then_preserved() {
+        let event_ty = BoundaryType::enum_type(
+            "Event",
+            BTreeMap::from([
+                ("Pending".to_string(), None),
+                (
+                    "Signup".to_string(),
+                    Some(BoundaryType::record(BTreeMap::from([(
+                        "email".to_string(),
+                        BoundaryType::Text,
+                    )]))),
+                ),
+            ]),
+        );
+        let const_val = Value::variant(
+            "Event",
+            "Signup",
+            Some(Value::record(BTreeMap::from([(
+                Arc::from("email"),
+                Value::text("ada@example.test"),
+            )]))),
+        );
+        let chunk = chunk_with(1, 1, vec![Op::LoadConst(const_val.clone()), Op::Return]);
+        let program = Program::from_bytecode(
+            Arc::from("emit_event"),
+            Arc::new(vec![chunk]),
+            0,
+            #[cfg(feature = "io")]
+            vec![CommandSig::new(
+                "audit/emit",
+                vec![CommandType::enum_type(
+                    "Event",
+                    BTreeMap::from([
+                        ("Pending".to_string(), None),
+                        ("Signup".to_string(), Some(BoundaryType::Text)),
+                    ]),
+                )],
+                CommandType::unit(),
+            )],
+            #[cfg(feature = "pipe")]
+            vec![],
+        );
+        let func = CompiledFn {
+            program,
+            signature: Signature {
+                params: vec![event_ty.clone()],
+                ret: event_ty.clone(),
+                ret_optional: false,
+                #[cfg(feature = "io")]
+                ret_io: false,
+            },
+            expanded: "(fn [x] x)".to_string(),
+        };
+
+        let text = fn_to_text(&func);
+        assert!(text.contains(r#"["enum" "Event""#));
+        assert!(text.contains(r#"["variant" "Event" "Signup""#));
+
+        let decoded = fn_from_text(&text, SourceLimits::default()).expect("decode enum artifact");
+        assert_eq!(decoded.signature, func.signature);
+        assert_eq!(
+            decoded.program.chunks[0].code,
+            vec![Op::LoadConst(const_val), Op::Return]
+        );
+
+        let empty_enum = text.replace(
+            r#"["enum" "Event" [["Pending" nil] ["Signup" ["record" [["email" "text"]]]]]]"#,
+            r#"["enum" "Event" []]"#,
+        );
+        assert!(matches!(
+            fn_from_text(&empty_enum, SourceLimits::default()),
+            Err(ArtifactError::InvalidFormat(_))
+        ));
+
+        let open_payload_enum = text.replace(
+            r#"["record" [["email" "text"]]]"#,
+            r#"["open_record" [["email" "text"]]]"#,
+        );
+        assert!(matches!(
+            fn_from_text(&open_payload_enum, SourceLimits::default()),
+            Err(ArtifactError::InvalidFormat(_))
+        ));
+    }
+
+    #[cfg(feature = "io")]
+    #[test]
+    fn given_io_cache_with_variant_values_when_round_tripped_then_preserved() {
+        let pending = Value::variant("Event", "Pending", None);
+        let signup = Value::variant(
+            "Event",
+            "Signup",
+            Some(Value::record(BTreeMap::from([(
+                Arc::from("email"),
+                Value::text("ada@example.test"),
+            )]))),
+        );
+        let mut journal = Journal::new();
+        journal.push("emit", vec![pending.clone()], signup.clone());
+
+        let cache = IoCache {
+            snapshot: Some(CachedSnapshot {
+                chunks_digest: 99,
+                args: vec![pending.clone(), signup.clone()],
+                journal,
+                conts: vec![ContFrame::ResumeVm {
+                    frames: vec![],
+                    stack: vec![pending.clone(), signup.clone()],
+                    wrap_done: false,
+                }],
+                pending_name: Arc::from("next"),
+                pending_args: vec![signup.clone()],
+                #[cfg(feature = "pipe")]
+                pending_pipe: None,
+            }),
+        };
+
+        let text = cache_to_text(&cache);
+        let decoded = cache_from_text(&text, SourceLimits::default()).expect("decode IoCache");
+        let snap = decoded.snapshot.expect("snapshot present");
+        assert_eq!(snap.args, vec![pending.clone(), signup.clone()]);
+        assert_eq!(snap.pending_args, vec![signup.clone()]);
+        assert_eq!(snap.journal.entries().len(), 1);
+        assert_eq!(snap.journal.entries()[0].args, vec![pending.clone()]);
+        assert_eq!(snap.journal.entries()[0].result, signup.clone());
+        assert!(matches!(
+            &snap.conts[0],
+            ContFrame::ResumeVm { stack, .. } if stack == &[pending, signup]
         ));
     }
 }

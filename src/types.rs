@@ -17,6 +17,8 @@ pub(crate) enum Type {
     Tuple(Vec<Type>),
     Record(BTreeMap<Arc<str>, Type>, Option<u32>),
     Option(Box<Type>),
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>),
     #[cfg(feature = "io")]
     Io(Box<Type>),
     #[cfg(feature = "pipe")]
@@ -68,6 +70,7 @@ impl fmt::Display for Type {
                 f.write_str("}")
             }
             Type::Option(t) => write!(f, "(option {t})"),
+            Type::Enum(name, _) => f.write_str(name),
             #[cfg(feature = "io")]
             Type::Io(t) => write!(f, "(io {t})"),
             #[cfg(feature = "pipe")]
@@ -113,6 +116,11 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
                 out.insert(*id);
             }
         }
+        Type::Enum(_, variants) => {
+            for payload in variants.values().flatten() {
+                free_vars(payload, out);
+            }
+        }
         Type::Fn(args, ret) => {
             for a in args {
                 free_vars(a, out);
@@ -141,6 +149,18 @@ pub(crate) fn substitute_vars(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
             tail.map(|id| *map.get(&id).unwrap_or(&id)),
         ),
         Type::Option(e) => Type::Option(Box::new(substitute_vars(e, map))),
+        Type::Enum(name, variants) => Type::Enum(
+            Arc::clone(name),
+            variants
+                .iter()
+                .map(|(tag, payload)| {
+                    (
+                        Arc::clone(tag),
+                        payload.as_ref().map(|ty| substitute_vars(ty, map)),
+                    )
+                })
+                .collect(),
+        ),
         #[cfg(feature = "io")]
         Type::Io(e) => Type::Io(Box::new(substitute_vars(e, map))),
         #[cfg(feature = "pipe")]
@@ -217,6 +237,13 @@ impl Infer {
                 Type::Record(resolved, flat_tail)
             }
             Type::Option(e) => Type::Option(Box::new(self.resolve(&e))),
+            Type::Enum(name, variants) => Type::Enum(
+                name,
+                variants
+                    .into_iter()
+                    .map(|(tag, payload)| (tag, payload.map(|ty| self.resolve(&ty))))
+                    .collect(),
+            ),
             #[cfg(feature = "io")]
             Type::Io(e) => Type::Io(Box::new(self.resolve(&e))),
             #[cfg(feature = "pipe")]
@@ -243,6 +270,7 @@ impl Infer {
                 let (flat_fields, flat_tail) = self.flatten_record(&fields, tail);
                 flat_tail == Some(id) || flat_fields.values().any(|v| self.occurs(id, v))
             }
+            Type::Enum(_, variants) => variants.values().flatten().any(|ty| self.occurs(id, ty)),
             Type::Fn(args, ret) => args.iter().any(|a| self.occurs(id, a)) || self.occurs(id, &ret),
             _ => false,
         }
@@ -291,6 +319,22 @@ impl Infer {
                 Ok(())
             }
             (Type::Record(f1, t1), Type::Record(f2, t2)) => self.unify_rows(f1, *t1, f2, *t2),
+            (Type::Enum(n1, v1), Type::Enum(n2, v2)) => {
+                if n1 != n2 || v1.len() != v2.len() {
+                    return Err(UnifyError::Mismatch);
+                }
+                for ((t1, p1), (t2, p2)) in v1.iter().zip(v2.iter()) {
+                    if t1 != t2 {
+                        return Err(UnifyError::Mismatch);
+                    }
+                    match (p1, p2) {
+                        (None, None) => {}
+                        (Some(x), Some(y)) => self.unify(x, y)?,
+                        _ => return Err(UnifyError::Mismatch),
+                    }
+                }
+                Ok(())
+            }
             (Type::Fn(a1, r1), Type::Fn(a2, r2)) => {
                 if a1.len() != a2.len() {
                     return Err(UnifyError::Mismatch);
@@ -584,5 +628,36 @@ mod tests {
             sub,
             rec(&[("age", Type::Var(10)), ("name", Type::Text)], Some(20))
         );
+    }
+
+    fn enum_ty(name: &str, variants: &[(&str, Option<Type>)]) -> Type {
+        let mut map = BTreeMap::new();
+        for (tag, payload) in variants {
+            map.insert(Arc::from(*tag), payload.clone());
+        }
+        Type::Enum(Arc::from(name), map)
+    }
+
+    #[test]
+    fn enum_unification_is_nominal_and_checks_variant_shapes() {
+        let mut inf = Infer::default();
+        let user_id = enum_ty("UserId", &[("UserId", Some(Type::Int))]);
+        let user_id_same = enum_ty("UserId", &[("UserId", Some(Type::Int))]);
+        let order_id = enum_ty("OrderId", &[("UserId", Some(Type::Int))]);
+        let wrong_payload = enum_ty("UserId", &[("UserId", Some(Type::Text))]);
+        let wrong_tag = enum_ty("UserId", &[("Id", Some(Type::Int))]);
+
+        assert_eq!(user_id.to_string(), "UserId");
+        assert_eq!(inf.unify(&user_id, &user_id_same), Ok(()));
+        assert_eq!(inf.unify(&user_id, &order_id), Err(UnifyError::Mismatch));
+        assert_eq!(
+            inf.unify(&user_id, &wrong_payload),
+            Err(UnifyError::Mismatch)
+        );
+        assert_eq!(inf.unify(&user_id, &wrong_tag), Err(UnifyError::Mismatch));
+
+        let v = inf.fresh();
+        assert_eq!(inf.unify(&v, &user_id), Ok(()));
+        assert_eq!(inf.resolve(&v), user_id);
     }
 }

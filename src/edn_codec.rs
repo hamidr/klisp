@@ -84,6 +84,50 @@ pub(crate) fn decode_tuple_items<'a, 'e>(
     Ok(items)
 }
 
+#[cfg(feature = "io")]
+pub(crate) fn write_variant<F>(
+    out: &mut String,
+    enum_name: &str,
+    tag: &str,
+    payload: Option<&crate::value::Value>,
+    mut write_val: F,
+) where
+    F: FnMut(&mut String, &crate::value::Value),
+{
+    out.push_str("(variant ");
+    write_str(out, enum_name);
+    out.push(' ');
+    write_str(out, tag);
+    if let Some(inner) = payload {
+        out.push(' ');
+        write_val(out, inner);
+    }
+    out.push(')');
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn decode_variant_parts<'a, 'e>(
+    items: &'a [Node<'e>],
+) -> Result<(String, String, Option<&'a Node<'e>>), &'static str> {
+    let (enum_node, tag_node, payload_node) = match items {
+        [e, t] => (e, t, None),
+        [e, t, p] => (e, t, Some(p)),
+        _ => return Err("variant value requires (variant \"Enum\" \"Tag\" [payload])"),
+    };
+    let NodeKind::Str(raw_enum) = &enum_node.kind else {
+        return Err("variant enum name must be a string");
+    };
+    let NodeKind::Str(raw_tag) = &tag_node.kind else {
+        return Err("variant tag must be a string");
+    };
+    let enum_name = unescape_str(raw_enum)?;
+    let tag = unescape_str(raw_tag)?;
+    if enum_name.is_empty() || tag.is_empty() {
+        return Err("variant enum name and tag must be non-empty");
+    }
+    Ok((enum_name, tag, payload_node))
+}
+
 pub(crate) fn is_blank(text: &str) -> bool {
     text.lines().all(|l| {
         l.split(';')

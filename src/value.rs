@@ -170,6 +170,10 @@ fn push_if_nested(val: &mut Value, out: &mut Vec<Value>) {
             | Value::Map(_)
             | Value::Record(_)
             | Value::Option(Some(_))
+            | Value::Variant {
+                payload: Some(_),
+                ..
+            }
             | Value::Pipe(_)
     ) {
         out.push(std::mem::replace(val, Value::Bool(false)));
@@ -265,6 +269,14 @@ fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
             }
         }
         Value::Option(Some(inner)) => {
+            if let Some(inner) = Arc::get_mut(inner) {
+                out.push(std::mem::replace(inner, Value::Bool(false)));
+            }
+        }
+        Value::Variant {
+            payload: Some(inner),
+            ..
+        } => {
             if let Some(inner) = Arc::get_mut(inner) {
                 out.push(std::mem::replace(inner, Value::Bool(false)));
             }
@@ -1153,6 +1165,12 @@ pub enum Value {
     Record(Arc<BTreeMap<Arc<str>, Value>>),
     Set(OrdSet<Key>),
     Option(Option<Arc<Value>>),
+    /// Nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
+    Variant {
+        enum_name: Arc<str>,
+        tag: Arc<str>,
+        payload: Option<Arc<Value>>,
+    },
     Func(Func),
     #[cfg(feature = "io")]
     Io(Io),
@@ -1202,6 +1220,19 @@ impl Value {
         Value::Option(None)
     }
 
+    /// Builds a nominal tagged union value (`Enum/Variant` or `(Enum/Variant payload)`).
+    pub fn variant(
+        enum_name: impl Into<Arc<str>>,
+        tag: impl Into<Arc<str>>,
+        payload: Option<Value>,
+    ) -> Value {
+        Value::Variant {
+            enum_name: enum_name.into(),
+            tag: tag.into(),
+            payload: payload.map(Arc::new),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Int(_) => "int",
@@ -1216,6 +1247,7 @@ impl Value {
             Value::Record(_) => "record",
             Value::Set(_) => "set",
             Value::Option(_) => "option",
+            Value::Variant { .. } => "variant",
             Value::Func(_) => "function",
             #[cfg(feature = "io")]
             Value::Io(_) => "io",
@@ -1256,6 +1288,17 @@ impl Value {
             Value::Record(r) => saturating_sum(r.iter().map(|(k, v)| each(word * 2 + k.len(), v))),
             Value::Set(s) => s.len().saturating_mul(word),
             Value::Option(Some(v)) => each(word, v),
+            Value::Variant {
+                enum_name,
+                tag,
+                payload,
+            } => {
+                let base = enum_name.len().saturating_add(tag.len());
+                match payload {
+                    Some(v) => base.saturating_add(each(word, v)),
+                    None => base,
+                }
+            }
             #[cfg(feature = "io")]
             Value::Io(io) => io_heap_bytes(&io.0, word),
             #[cfg(feature = "pipe")]
@@ -1354,6 +1397,18 @@ impl PartialEq for Value {
             (Value::Record(a), Value::Record(b)) => a == b,
             (Value::Set(a), Value::Set(b)) => a == b,
             (Value::Option(a), Value::Option(b)) => a == b,
+            (
+                Value::Variant {
+                    enum_name: e1,
+                    tag: t1,
+                    payload: p1,
+                },
+                Value::Variant {
+                    enum_name: e2,
+                    tag: t2,
+                    payload: p2,
+                },
+            ) => e1 == e2 && t1 == t2 && p1 == p2,
             _ => false,
         }
     }
@@ -1476,6 +1531,16 @@ impl fmt::Display for Value {
             }
             Value::Option(None) => f.write_str("nil"),
             Value::Option(Some(v)) => write!(f, "(some {v})"),
+            Value::Variant {
+                enum_name,
+                tag,
+                payload: None,
+            } => write!(f, "{enum_name}/{tag}"),
+            Value::Variant {
+                enum_name,
+                tag,
+                payload: Some(v),
+            } => write!(f, "({enum_name}/{tag} {v})"),
             Value::Func(func) => write!(f, "{func:?}"),
             #[cfg(feature = "io")]
             Value::Io(_) => f.write_str("#<io>"),
@@ -1603,6 +1668,111 @@ mod record_tests {
                     let closure = Func(Callable::Closure {
                         chunk_id: 0,
                         captures: Arc::new(vec![rec]),
+                    });
+                    value = Value::Func(closure);
+                }
+                drop(value);
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
+    }
+}
+
+#[cfg(test)]
+mod variant_tests {
+    use super::*;
+    use crate::budget::{Budget, BudgetExceeded};
+    use std::cell::Cell;
+
+    struct CapBudget {
+        limit: usize,
+        used: Cell<usize>,
+    }
+
+    impl CapBudget {
+        fn new(limit: usize) -> Self {
+            Self {
+                limit,
+                used: Cell::new(0),
+            }
+        }
+    }
+
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let next = self.used.get().saturating_add(bytes);
+            if next > self.limit {
+                return Err(BudgetExceeded);
+            }
+            self.used.set(next);
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.set(self.used.get().saturating_sub(bytes));
+        }
+    }
+
+    #[test]
+    fn given_variants_when_compared_and_displayed_then_structural_eq_and_formatting_hold() {
+        let pending = Value::variant("Event", "Pending", None);
+        let pending_same = Value::Variant {
+            enum_name: Arc::from("Event"),
+            tag: Arc::from("Pending"),
+            payload: None,
+        };
+        let other_enum = Value::variant("OtherEvent", "Pending", None);
+        let other_tag = Value::variant("Event", "Done", None);
+        let signup_a = Value::variant("Event", "Signup", Some(Value::text("ada@example.test")));
+        let signup_b = Value::variant("Event", "Signup", Some(Value::text("ada@example.test")));
+        let signup_c = Value::variant("Event", "Signup", Some(Value::text("grace@example.test")));
+
+        assert_eq!(pending, pending_same);
+        assert_ne!(pending, other_enum);
+        assert_ne!(pending, other_tag);
+        assert_ne!(pending, signup_a);
+        assert_eq!(signup_a, signup_b);
+        assert_ne!(signup_a, signup_c);
+
+        assert_eq!(pending.type_name(), "variant");
+        assert_eq!(signup_a.type_name(), "variant");
+        assert_eq!(format!("{pending}"), "Event/Pending");
+        assert_eq!(format!("{signup_a}"), "(Event/Signup \"ada@example.test\")");
+    }
+
+    #[test]
+    fn given_variant_when_charged_to_budget_then_heap_bytes_triggers_budget_exceeded() {
+        let unit = Value::variant("Event", "Pending", None);
+        let payload = Value::variant("Event", "Signup", Some(Value::text("ada@example.test")));
+        let word = std::mem::size_of::<Value>();
+
+        let expected_unit = "Event".len() + "Pending".len();
+        let expected_payload = "Event".len() + "Signup".len() + word + "ada@example.test".len();
+
+        assert_eq!(unit.heap_bytes(), expected_unit);
+        assert_eq!(payload.heap_bytes(), expected_payload);
+
+        let tight = CapBudget::new(expected_payload - 1);
+        assert_eq!(tight.charge(payload.heap_bytes()), Err(BudgetExceeded));
+
+        let exact = CapBudget::new(expected_payload);
+        assert_eq!(exact.charge(payload.heap_bytes()), Ok(()));
+    }
+
+    #[test]
+    fn given_2000_deep_closure_variant_chain_when_dropped_on_256k_stack_then_it_does_not_overflow()
+    {
+        std::thread::Builder::new()
+            .name("drop-deep-closure-variant".into())
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut value = Value::Int(0);
+                for _ in 0..2000 {
+                    let wrapped = Value::variant("Wrap", "Next", Some(value));
+                    let closure = Func(Callable::Closure {
+                        chunk_id: 0,
+                        captures: Arc::new(vec![wrapped]),
                     });
                     value = Value::Func(closure);
                 }

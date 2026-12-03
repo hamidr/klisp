@@ -1,6 +1,7 @@
 use crate::edn_codec::{
-    check_text_limits, decode_record_key, decode_tuple_items, find_field, is_eof_blank,
-    unescape_str, write_char, write_float, write_key, write_record_key, write_str, write_tuple,
+    check_text_limits, decode_record_key, decode_tuple_items, decode_variant_parts, find_field,
+    is_eof_blank, unescape_str, write_char, write_float, write_key, write_record_key, write_str,
+    write_tuple, write_variant,
 };
 use crate::io::Journal;
 use crate::syntax::SourceLimits;
@@ -81,6 +82,11 @@ fn write_value(out: &mut String, v: &Value) {
             write_value(out, inner);
             out.push(')');
         }
+        Value::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => write_variant(out, enum_name, tag, payload.as_deref(), write_value),
         Value::List(l) => {
             out.push('[');
             for (i, item) in l.as_slice().iter().enumerate() {
@@ -282,8 +288,18 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
                 }
                 Ok(Value::tuple(vals))
             }
+            [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
+                let (enum_name, tag, payload_node) = decode_variant_parts(items)
+                    .map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
+                let payload = match payload_node {
+                    Some(node) => Some(decode_value(node)?),
+                    None => None,
+                };
+                Ok(Value::variant(enum_name, tag, payload))
+            }
             _ => Err(JournalError::InvalidFormat(
-                "list value must be (some <value>) or (tuple <v1> <v2> ...)".to_string(),
+                "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])"
+                    .to_string(),
             )),
         },
         NodeKind::Vector(items, _) => {
@@ -410,5 +426,48 @@ mod record_journal_tests {
             vec![Value::text("hello"), Value::Unit, nested]
         );
         assert_eq!(decoded.entries()[0].result, Value::Unit);
+    }
+
+    #[test]
+    fn given_journal_with_variant_values_when_round_tripped_then_unit_and_payload_preserved() {
+        let pending = Value::variant("Event", "Pending", None);
+        let signup = Value::variant(
+            "Event",
+            "Signup",
+            Some(Value::record(BTreeMap::from([(
+                Arc::from("email"),
+                Value::text("ada@example.test"),
+            )]))),
+        );
+        let nested = Value::variant("Outer", "Wrap", Some(signup.clone()));
+
+        let mut journal = Journal::new();
+        journal.push(
+            "emit",
+            vec![pending.clone(), signup.clone()],
+            nested.clone(),
+        );
+
+        let text = to_text(&journal);
+        assert!(text.contains(r#"(variant "Event" "Pending")"#));
+        assert!(text.contains(r#"(variant "Event" "Signup" {:email "ada@example.test"})"#));
+
+        let decoded = from_text(&text).expect("decode variant journal");
+        assert_eq!(decoded.entries().len(), 1);
+        assert_eq!(decoded.entries()[0].args, vec![pending, signup]);
+        assert_eq!(decoded.entries()[0].result, nested);
+
+        let bad_empty =
+            r#"{:version 1 :entries [{:command "c" :args [] :result (variant "" "Tag")}]}"#;
+        assert!(matches!(
+            from_text(bad_empty),
+            Err(JournalError::InvalidFormat(_))
+        ));
+        let bad_arity =
+            r#"{:version 1 :entries [{:command "c" :args [] :result (variant "Event")}]}"#;
+        assert!(matches!(
+            from_text(bad_arity),
+            Err(JournalError::InvalidFormat(_))
+        ));
     }
 }

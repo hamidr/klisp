@@ -86,6 +86,11 @@ pub enum BoundaryType {
     /// position. Accepts any [`Value::Record`] containing all required fields
     /// plus extra boundary-valid fields (no closures, pipes, or IO handles).
     OpenRecord(BTreeMap<String, BoundaryType>),
+    /// Nominal tagged union with sorted variant tags and optional payload types.
+    Enum {
+        name: String,
+        variants: BTreeMap<String, Option<BoundaryType>>,
+    },
     #[cfg(feature = "pipe")]
     Pipe(Box<BoundaryType>),
 }
@@ -118,6 +123,15 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
             .all(|(k, val)| is_boundary_key(k) && is_boundary_value(val)),
         Value::Set(set) => set.iter().all(is_boundary_key),
         Value::Record(rec) => !rec.is_empty() && rec.values().all(is_boundary_value),
+        Value::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => {
+            !enum_name.is_empty()
+                && !tag.is_empty()
+                && payload.as_deref().is_none_or(is_boundary_value)
+        }
         Value::Char(_) | Value::Func(_) => false,
         #[cfg(feature = "io")]
         Value::Io(_) => false,
@@ -187,6 +201,17 @@ impl BoundaryType {
         BoundaryType::OpenRecord(fields)
     }
 
+    /// Builds a nominal tagged union boundary type from its name and variant definitions.
+    pub fn enum_type(
+        name: impl Into<String>,
+        variants: BTreeMap<String, Option<BoundaryType>>,
+    ) -> Self {
+        BoundaryType::Enum {
+            name: name.into(),
+            variants,
+        }
+    }
+
     /// Builds a stream pipeline boundary type `(pipe elem)`.
     #[cfg(feature = "pipe")]
     pub fn pipe(elem: BoundaryType) -> Self {
@@ -214,6 +239,9 @@ impl BoundaryType {
             BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
                 fields.values().any(BoundaryType::contains_pipe)
             }
+            BoundaryType::Enum { variants, .. } => {
+                variants.values().flatten().any(BoundaryType::contains_pipe)
+            }
             #[cfg(feature = "pipe")]
             BoundaryType::Pipe(_) => true,
         }
@@ -233,6 +261,10 @@ impl BoundaryType {
             BoundaryType::Tuple(items) => items.iter().any(BoundaryType::contains_open_record),
             BoundaryType::Record(fields) => fields.values().any(BoundaryType::contains_open_record),
             BoundaryType::OpenRecord(_) => true,
+            BoundaryType::Enum { variants, .. } => variants
+                .values()
+                .flatten()
+                .any(BoundaryType::contains_open_record),
             #[cfg(feature = "pipe")]
             BoundaryType::Pipe(elem) => elem.contains_open_record(),
         }
@@ -280,6 +312,22 @@ impl BoundaryType {
                         .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
                         .all(|(_, val)| is_boundary_value(val))
             }
+            (
+                BoundaryType::Enum { name, variants },
+                Value::Variant {
+                    enum_name,
+                    tag,
+                    payload,
+                },
+            ) => {
+                !variants.is_empty()
+                    && name == enum_name.as_ref()
+                    && match (variants.get(tag.as_ref()), payload) {
+                        (Some(None), None) => true,
+                        (Some(Some(expected)), Some(actual)) => expected.matches_value(actual),
+                        _ => false,
+                    }
+            }
             #[cfg(feature = "pipe")]
             (BoundaryType::Pipe(_), Value::Pipe(_)) => true,
             _ => false,
@@ -307,6 +355,18 @@ impl BoundaryType {
                     .map(|(k, v)| (Arc::from(k.as_str()), v.to_type()))
                     .collect(),
                 None,
+            ),
+            BoundaryType::Enum { name, variants } => Type::Enum(
+                Arc::from(name.as_str()),
+                variants
+                    .iter()
+                    .map(|(tag, payload)| {
+                        (
+                            Arc::from(tag.as_str()),
+                            payload.as_ref().map(BoundaryType::to_type),
+                        )
+                    })
+                    .collect(),
             ),
             #[cfg(feature = "pipe")]
             BoundaryType::Pipe(elem) => Type::Pipe(Box::new(elem.to_type())),
@@ -356,6 +416,29 @@ impl BoundaryType {
                     out.insert(k.to_string(), Self::from_type(v, pos)?);
                 }
                 Ok(BoundaryType::record(out))
+            }
+            Type::Enum(name, variants) => {
+                if variants.is_empty() {
+                    return Err(BoundaryReject::Unsupported);
+                }
+                let mut out = BTreeMap::new();
+                for (tag, payload) in variants {
+                    let b_payload = match payload {
+                        Some(ty) => {
+                            let b = Self::from_type(ty, Position::Return)?;
+                            if b.contains_pipe() {
+                                return Err(BoundaryReject::Unsupported);
+                            }
+                            Some(b)
+                        }
+                        None => None,
+                    };
+                    out.insert(tag.to_string(), b_payload);
+                }
+                Ok(BoundaryType::Enum {
+                    name: name.to_string(),
+                    variants: out,
+                })
             }
             #[cfg(feature = "pipe")]
             Type::Pipe(elem) => Ok(BoundaryType::pipe(Self::from_type(elem, pos)?)),
@@ -409,6 +492,7 @@ impl fmt::Display for BoundaryType {
                 }
                 f.write_str("}")
             }
+            BoundaryType::Enum { name, .. } => f.write_str(name),
             #[cfg(feature = "pipe")]
             BoundaryType::Pipe(t) => write!(f, "(pipe {t})"),
         }
@@ -972,5 +1056,96 @@ mod tests {
         let restored_agg = CompiledFn::from_artifact_text(&f_agg.to_artifact_text())
             .expect("pipe -> io signature artifact should round-trip");
         assert_eq!(restored_agg.signature(), f_agg.signature());
+    }
+
+    #[test]
+    fn given_enum_boundary_type_when_matching_values_and_open_record_extras_then_rules_hold() {
+        use super::{is_boundary_value, BoundaryReject, BoundaryType, KeyType, Position};
+        use crate::types::Type;
+
+        let signup_payload =
+            BoundaryType::record(BTreeMap::from([("email".to_string(), BoundaryType::Text)]));
+        let event_ty = BoundaryType::enum_type(
+            "Event",
+            BTreeMap::from([
+                ("Pending".to_string(), None),
+                ("Signup".to_string(), Some(signup_payload)),
+            ]),
+        );
+        assert_eq!(event_ty.to_string(), "Event");
+        assert!(!event_ty.contains_pipe());
+        assert!(!event_ty.contains_open_record());
+
+        let pending = Value::variant("Event", "Pending", None);
+        let signup = Value::variant(
+            "Event",
+            "Signup",
+            Some(Value::record(BTreeMap::from([(
+                std::sync::Arc::from("email"),
+                Value::text("ada@example.test"),
+            )]))),
+        );
+        let wrong_enum = Value::variant("Other", "Pending", None);
+        let wrong_tag = Value::variant("Event", "Unknown", None);
+        let extra_payload = Value::variant("Event", "Pending", Some(Value::Int(1)));
+        let missing_payload = Value::variant("Event", "Signup", None);
+        let bad_payload_ty = Value::variant("Event", "Signup", Some(Value::Int(1)));
+
+        assert!(event_ty.matches_value(&pending));
+        assert!(event_ty.matches_value(&signup));
+        assert!(!event_ty.matches_value(&wrong_enum));
+        assert!(!event_ty.matches_value(&wrong_tag));
+        assert!(!event_ty.matches_value(&extra_payload));
+        assert!(!event_ty.matches_value(&missing_payload));
+        assert!(!event_ty.matches_value(&bad_payload_ty));
+
+        assert!(is_boundary_value(&pending));
+        assert!(is_boundary_value(&signup));
+        assert!(!is_boundary_value(&Value::variant("", "Pending", None)));
+        assert!(!is_boundary_value(&Value::variant(
+            "Event",
+            "Bad",
+            Some(Value::Char('a'))
+        )));
+
+        let open =
+            BoundaryType::open_record(BTreeMap::from([("id".to_string(), BoundaryType::Int)]));
+        let rec_with_variant = Value::record(BTreeMap::from([
+            (std::sync::Arc::from("id"), Value::Int(1)),
+            (std::sync::Arc::from("event"), signup.clone()),
+        ]));
+        let rec_with_bad_variant = Value::record(BTreeMap::from([
+            (std::sync::Arc::from("id"), Value::Int(1)),
+            (
+                std::sync::Arc::from("event"),
+                Value::variant("Event", "Bad", Some(Value::Char('x'))),
+            ),
+        ]));
+        assert!(open.matches_value(&rec_with_variant));
+        assert!(!open.matches_value(&rec_with_bad_variant));
+
+        let enum_type_ir = Type::Enum(
+            std::sync::Arc::from("Event"),
+            BTreeMap::from([
+                (std::sync::Arc::from("Pending"), None),
+                (
+                    std::sync::Arc::from("Signup"),
+                    Some(Type::Record(
+                        BTreeMap::from([(std::sync::Arc::from("email"), Type::Text)]),
+                        None,
+                    )),
+                ),
+            ]),
+        );
+        assert_eq!(
+            BoundaryType::from_type(&enum_type_ir, Position::Param),
+            Ok(event_ty.clone())
+        );
+        assert_eq!(
+            KeyType::from_type(&enum_type_ir),
+            Err(BoundaryReject::Unsupported)
+        );
+        #[cfg(feature = "io")]
+        assert_eq!(event_ty.to_type(), enum_type_ir);
     }
 }

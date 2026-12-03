@@ -73,6 +73,7 @@ fn is_equatable(t: &Type) -> bool {
         Type::Tuple(ts) => ts.iter().all(is_equatable),
         Type::Record(fields, None) => fields.values().all(is_equatable),
         Type::Record(_, Some(_)) => false,
+        Type::Enum(_, variants) => variants.values().flatten().all(is_equatable),
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
@@ -94,6 +95,7 @@ fn is_equatable_open(t: &Type) -> bool {
         Type::Map(k, v) => is_equatable_open(k) && is_equatable_open(v),
         Type::Tuple(ts) => ts.iter().all(is_equatable_open),
         Type::Record(fields, _) => fields.values().all(is_equatable_open),
+        Type::Enum(_, variants) => variants.values().flatten().all(is_equatable_open),
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
@@ -198,6 +200,20 @@ fn check_boundary_value_type(t: &Type, allowed_open: Option<&BTreeSet<u32>>) -> 
             for (name, v) in fields {
                 check_boundary_value_type(v, allowed_open)
                     .map_err(|e| format!("field `:{name}`: {e}"))?;
+            }
+            Ok(())
+        }
+        Type::Enum(name, variants) => {
+            if variants.is_empty() {
+                return Err(format!(
+                    "enum `{name}` in open-record command argument must have at least one variant"
+                ));
+            }
+            for (tag, payload) in variants {
+                if let Some(ty) = payload {
+                    check_boundary_value_type(ty, allowed_open)
+                        .map_err(|e| format!("variant `{name}/{tag}`: {e}"))?;
+                }
             }
             Ok(())
         }
@@ -2428,6 +2444,64 @@ mod tests {
 
         let open_rec = rec(&[("age", Type::Int)], Some(0));
         assert!(!is_equatable(&open_rec));
+    }
+
+    fn enum_ty(name: &str, variants: &[(&str, Option<Type>)]) -> Type {
+        let mut map = BTreeMap::new();
+        for (tag, payload) in variants {
+            map.insert(Arc::from(*tag), payload.clone());
+        }
+        Type::Enum(Arc::from(name), map)
+    }
+
+    #[test]
+    fn enum_equatability_and_class_constraints_match_adr_021_rules() {
+        let eq_enum = enum_ty(
+            "Event",
+            &[
+                ("Pending", None),
+                ("Signup", Some(rec(&[("email", Type::Text)], None))),
+            ],
+        );
+        let non_eq_enum = enum_ty(
+            "Callback",
+            &[
+                ("None", None),
+                ("Fn", Some(Type::Fn(vec![Type::Int], Box::new(Type::Int)))),
+            ],
+        );
+
+        assert!(is_equatable(&eq_enum));
+        assert!(!is_equatable(&non_eq_enum));
+
+        let mut c = test_checker();
+        assert!(c
+            .settle_class(ClassConstraint {
+                ty: eq_enum.clone(),
+                pos: Pos::default(),
+                want: Want::Eq,
+            })
+            .is_ok());
+
+        assert!(c
+            .settle_class(ClassConstraint {
+                ty: non_eq_enum,
+                pos: Pos::default(),
+                want: Want::Eq,
+            })
+            .is_err());
+
+        for want in [Want::Num, Want::Ord, Want::Key("map keys")] {
+            assert!(
+                c.settle_class(ClassConstraint {
+                    ty: eq_enum.clone(),
+                    pos: Pos::default(),
+                    want,
+                })
+                .is_err(),
+                "Type::Enum must be rejected for {want:?}"
+            );
+        }
     }
 
     #[test]

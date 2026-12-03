@@ -44,6 +44,14 @@ impl CommandType {
         CommandType::Scalar(BoundaryType::Unit)
     }
 
+    /// Builds a nominal tagged union command type (`CommandType::Scalar(BoundaryType::Enum { .. })`).
+    pub fn enum_type(
+        name: impl Into<String>,
+        variants: BTreeMap<String, Option<BoundaryType>>,
+    ) -> Self {
+        CommandType::Scalar(BoundaryType::enum_type(name, variants))
+    }
+
     pub fn list(elem: CommandType) -> Self {
         CommandType::List(Box::new(elem))
     }
@@ -1465,6 +1473,17 @@ fn encode_journal_value(v: &Value) -> Value {
         }
         Value::Option(None) => Value::nil(),
         Value::Option(Some(inner)) => Value::some(encode_journal_value(inner)),
+        Value::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => Value::Variant {
+            enum_name: Arc::clone(enum_name),
+            tag: Arc::clone(tag),
+            payload: payload
+                .as_ref()
+                .map(|inner| Arc::new(encode_journal_value(inner))),
+        },
         Value::Func(f) => encode_journal_func(f),
         Value::Pipe(p) => encode_journal_pipe(&p.0),
         Value::Io(io) => encode_journal_io(&io.0),
@@ -1635,6 +1654,15 @@ fn is_pure_data_value(v: &Value) -> bool {
         Value::Tuple(items) => items.len() >= 2 && items.iter().all(is_pure_data_value),
         Value::Map(m) => m.values().all(is_pure_data_value),
         Value::Record(r) => !r.is_empty() && r.values().all(is_pure_data_value),
+        Value::Variant {
+            enum_name,
+            tag,
+            payload,
+        } => {
+            !enum_name.is_empty()
+                && !tag.is_empty()
+                && payload.as_deref().is_none_or(is_pure_data_value)
+        }
         Value::Func(_) | Value::Io(_) | Value::Pipe(_) => false,
     }
 }
@@ -1667,6 +1695,7 @@ fn matches_init_shape(init: &Value, v: &Value) -> bool {
                     .zip(b.iter())
                     .all(|((ka, va), (kb, vb))| ka == kb && matches_init_shape(va, vb))
         }
+        (Value::Variant { enum_name: e1, .. }, Value::Variant { enum_name: e2, .. }) => e1 == e2,
         _ => false,
     }
 }
@@ -1718,5 +1747,52 @@ impl PipeTerminal {
                 matches!(result, Value::Int(_))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod command_enum_tests {
+    use super::*;
+
+    #[test]
+    fn given_command_type_enum_type_when_inspected_and_matched_then_wraps_scalar_boundary_enum() {
+        let variants = BTreeMap::from([
+            ("Pending".to_string(), None),
+            ("Done".to_string(), Some(BoundaryType::Int)),
+        ]);
+        let cmd_ty = CommandType::enum_type("Status", variants.clone());
+        assert_eq!(
+            cmd_ty,
+            CommandType::Scalar(BoundaryType::Enum {
+                name: "Status".to_string(),
+                variants,
+            })
+        );
+
+        let pending = Value::variant("Status", "Pending", None);
+        let done = Value::variant("Status", "Done", Some(Value::Int(42)));
+        let wrong = Value::variant("Status", "Done", Some(Value::text("no")));
+
+        assert!(cmd_ty.matches_value(&pending));
+        assert!(cmd_ty.matches_value(&done));
+        assert!(!cmd_ty.matches_value(&wrong));
+
+        let open_cmd = CommandType::open_record(BTreeMap::from([(
+            "id".to_string(),
+            CommandType::Scalar(BoundaryType::Int),
+        )]));
+        let rec_ok = Value::record(BTreeMap::from([
+            (Arc::from("id"), Value::Int(1)),
+            (Arc::from("status"), done),
+        ]));
+        let rec_bad = Value::record(BTreeMap::from([
+            (Arc::from("id"), Value::Int(1)),
+            (
+                Arc::from("status"),
+                Value::variant("Status", "Bad", Some(Value::Char('x'))),
+            ),
+        ]));
+        assert!(open_cmd.matches_value(&rec_ok));
+        assert!(!open_cmd.matches_value(&rec_bad));
     }
 }
