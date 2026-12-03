@@ -21,8 +21,8 @@ limits. Builder methods:
 
 - `with_source_limits(SourceLimits)`: cap source byte size and nesting depth
   (`DEFAULT_MAX_SOURCE_BYTES`, `DEFAULT_MAX_NESTING`).
-- `command(CommandSig)` (`io`): register an IO command callable from `^(io _)`
-  functions.
+- `command(CommandSig)` (`io`): register an IO command callable from `^(io T)`
+  / `^(io _)` functions.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
 - `prelude(source)` / `with_core_prelude()` / `with_standard_prelude()`
   (`macros`), plus `with_io_prelude()` (`io`) and `with_module_prelude()`
@@ -34,7 +34,8 @@ limits. Builder methods:
 - `forbid_user_macros(bool)` (`macros`): reject `defsyntax` in user source while
   still allowing host preludes.
 - `with_loader(F)` (`include`) / `with_fs_loader(root)` (`fs-loader`): resolve
-  `(include "name")` forms.
+  `(include "name")` forms (including shared `(deftype ...)` type libraries in
+  both `declare_module` and single-function `declare_with` declarations).
 
 ## Running compiled functions
 

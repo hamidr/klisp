@@ -4,18 +4,21 @@ Requires the `modules`, `include`, and/or `fs-loader` Cargo features.
 
 ## Multi-function modules (`modules`)
 
-`declare_module` compiles a source containing multiple `(def name (fn ...))`
-definitions with mutual recursion. Functions whose inferred signatures are
-valid boundary types (including `unit` and parameter-position open records) are
-exported on the returned `Module` (`module.get(name)`); helpers with
-non-boundary signatures (such as unresolved polymorphic parameters, open-record
-returns, or closures) stay private to the module.
+`declare_module` compiles a source containing `(def name (fn ...))`
+definitions (with mutual recursion), `(deftype Name TypeExpr)` structural type
+aliases, and optional `defsyntax` / `include` forms. Functions whose inferred
+signatures are valid boundary types (including `unit` and parameter-position
+open records) are exported on the returned `Module` (`module.get(name)`);
+helpers with non-boundary signatures (such as unresolved polymorphic
+parameters, open-record returns, or closures) stay private to the module.
 
 ## Sharing code with `include` and `fs-loader`
 
 - `include`: enables `(include "name")` via a host-supplied loader callback
   registered with `Dialect::with_loader`, with cycle detection and cumulative
-  `SourceLimits`.
+  `SourceLimits`. Included files can share `(deftype ...)` type libraries both
+  in `declare_module` and in single-function `declare_with` declarations (under
+  `--features include` even without `modules`).
 - `fs-loader` (implies `include`): provides `Dialect::with_fs_loader(root)` and
   `read_confined_file` for root-confined file loading that rejects path
   traversal outside `root`.
@@ -43,10 +46,73 @@ let out = quad.call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL));
 assert_eq!(out.result.unwrap(), Value::Int(12));
 ```
 
+## Structural type aliases (`deftype`)
+
+`(deftype Name TypeExpr)` defines a compile-time structural type alias at module
+top level or in any `include`d file (both in `declare_module` and in
+single-function `declare_with` declarations with the `include` feature):
+
+- Aliases expand structurally during lowering before type checking, so a closed
+  alias such as `User` can be passed directly to a row-polymorphic function
+  taking `^(open {:email text})` and matches host `Value::Record` values with
+  zero runtime overhead.
+- Aliases may reference earlier or later `deftype` definitions as long as there
+  are no cycles. Cyclic aliases, duplicate type names, unknown type names, and
+  names shadowing builtin type constructors (`int`, `float`, `text`, `bool`,
+  `unit`, `option`, `list`, `map`, `set`, `io`, `pipe`, `open`, `_`) are
+  compile-time `Diagnostic` errors. Aliases are monomorphic in v1.
+- A `deftype` may alias a top-level `(io T)` or `(io _)` (valid only in
+  top-level return position; still rejected in parameter or nested container
+  positions after expansion).
+
+```rust
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new()
+    .with_standard_prelude()
+    .with_loader(|name| match name {
+        "types.klisp" => Ok(r#"
+            (deftype User {:email text :tags (list text)})
+            (deftype EmailEvent (open {:email text}))
+            (deftype AuditResult (io unit))
+        "#
+        .to_string()),
+        other => Err(format!("unknown include: {other}")),
+    });
+
+let module = declare_module(
+    &dialect,
+    "users",
+    r#"(include "types.klisp")
+       (defn format_email ^text [^EmailEvent ev] (str "mailto:" (:email ev)))
+       (defn make_user ^User [email] {:email email :tags (cons "new" '())})
+       (defn welcome ^text [email] (format_email (make_user email)))
+       (defn noop ^AuditResult [^EmailEvent ev] (io/done unit))"#,
+)
+.expect("valid deftype module");
+
+assert_eq!(
+    module.get("format_email").unwrap().signature().to_string(),
+    "({:email text, ...}) -> text",
+);
+assert_eq!(
+    module.get("noop").unwrap().signature().to_string(),
+    "({:email text, ...}) -> (io unit)",
+);
+
+let out = module
+    .get("welcome")
+    .unwrap()
+    .call(&[Value::text("ada@example.test")], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::text("mailto:ada@example.test"));
+```
+
 ## Using `defn` in modules (`modules` + `macros`)
 
 When `macros` is enabled alongside `modules`, top-level macros such as
-`STANDARD_PRELUDE`'s `defn` expand before module definitions are lowered:
+`STANDARD_PRELUDE`'s `defn` expand before module definitions are lowered and
+accept any `^` return annotation (scalars, compound types, records, `(io T)` /
+`(io _)`, and `deftype` aliases):
 
 ```rust
 use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
@@ -57,7 +123,7 @@ let module = declare_module(
     "defs",
     r#"(defn inc [x] (+ x 1))
        (defn add_one ^int [x] (inc x))
-       (defn echo ^(io _) [x] (io/done (add_one x)))"#,
+       (defn echo ^(io int) [x] (io/done (add_one x)))"#,
 )
 .expect("valid defn module");
 

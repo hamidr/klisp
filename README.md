@@ -14,7 +14,9 @@ without giving up static safety, determinism, or resource control.
 - **Static types without ceremony.** Hindley-Milner type inference checks
   scripts at compile time and reports exact typed signatures (including
   row-polymorphic open-record parameters and first-class `unit`) to your Rust
-  host, using concise Clojure-like EDN syntax.
+  host, with optional compound `^` type annotations (`^(option T)`,
+  `^(list T)`, `^(open {:k T})`, `^(io T)`) and top-level `(deftype Name T)`
+  structural type aliases using concise Clojure-like EDN syntax.
 - **Pure and sandboxed by default.** No ambient IO, no mutable state, and no
   runaway execution. Every call runs on a stack bytecode VM under explicit
   fuel, depth, and memory budgets.

@@ -22,10 +22,10 @@ enabled Cargo features) or compose individual slices:
   `io/do`.
 - **`MODULE_PRELUDE` / `with_module_prelude()`** (`macros` + `modules`): `defn`
   for top-level definitions in `declare_module`, supporting plain
-  `(defn name [params] body)`, scalar return hints
-  `(defn name ^ret [params] body)`, closed record return hints
-  `(defn name ^{:age int :name text} [params] body)`, and
-  `(defn name ^(io _) [params] body)`.
+  `(defn name [params] body)` and any `^` return annotation, including scalars
+  (`^int`), compound containers (`^(option text)`, `^(list {:id int})`), closed
+  records (`^{:age int :name text}`), IO returns (`^(io unit)`, `^(io _)`), and
+  `deftype` aliases (`^User`).
 
 ## Custom syntax and limits
 

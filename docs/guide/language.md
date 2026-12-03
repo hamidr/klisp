@@ -39,8 +39,10 @@ Inside functions and across internal helpers, klisp supports:
 
 ## Core forms
 
-- `fn`: anonymous functions with optional return type hints (`^int`, `^unit`,
-  `^{:age int :name text}`, `^(io _)`) and tuple/record parameter destructuring.
+- `fn`: anonymous functions with optional parameter and return `^` type
+  annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
+  `^(open {:email text})`, `^(io unit)`, `^(io _)`, `^User`) and tuple/record
+  parameter destructuring.
 - `let`: sequential local bindings with irrefutable pattern destructuring.
 - `loop` and `recur`: O(1)-stack tail-recursive iteration.
 - `partial`: compile-time leading-argument partial application.
@@ -50,8 +52,69 @@ Inside functions and across internal helpers, klisp supports:
 - `match`: pattern matching over literals, `nil`, `(some p)`, `'()`,
   `(cons h t)`, tuples, and structural records (including refutable nested
   sub-patterns).
-- Feature-gated forms: `defsyntax` (`macros`), `def` (`modules`), and `include`
-  (`include`).
+- Feature-gated top-level forms: `defsyntax` (`macros`), `def` (`modules`),
+  `deftype` (`modules` and `include`d files), and `include` (`include`).
+
+## Type annotations and `deftype` aliases
+
+Type annotations are optional everywhere because Hindley-Milner inference
+deduces types automatically. When written, `^TypeExpr` annotations on `fn` /
+`defn` parameters and return positions check types at compile time and pinpoint
+mismatches directly on the offending expression.
+
+Surface syntax after `^` matches `Signature::Display`:
+
+- **Scalars**: `^int`, `^float`, `^text`, `^bool`, `^unit`.
+- **Containers**:
+  - `^(option T)`
+  - `^(list T)`
+  - `^(map K V)` where `K` resolves (after alias expansion) to a boundary key
+    type (`int`, `bool`, or `text`)
+  - `^(set K)` with the same key-type rule
+  - `^[T1 T2 ...]` for fixed-arity tuples of length >= 2
+  - `^(pipe T)` (with the `pipe` feature)
+- **Records**:
+  - `^{:k1 T1 :k2 T2}` for non-empty closed records whose field types may be
+    any compound type annotation (for example `^{:name text :tags (list text)}`)
+  - `^(open {:k1 T1 ...})` for non-empty open records ("at least these
+    fields"). Permitted in parameter positions (including nested inside
+    `option`, `list`, tuples, or outer records) and rejected anywhere in return
+    position after alias expansion.
+- **IO returns (`io` feature)**:
+  - `^(io T)` enables direct-style `!` / `io/await` and unifies the body's
+    inner type with `T` at compile time (for example `(fn ^(io text) [x] 42)`
+    fails at compile time with a return type mismatch between `^(io text)` and
+    `(io int)`).
+  - `^(io _)` enables direct-style `!` / `io/await` while inferring the inner
+    type.
+  - `(io ...)` is valid only in top-level return position; it is rejected in
+    parameter positions and nested inside containers or records.
+- **Named aliases**: any `deftype` name in scope works at top level (`^User`)
+  and nested inside compound annotations (`^(io (option User))`,
+  `^(list SignupEvent)`).
+- Higher-order function type annotations (`^(fn [...] ...)`) are not supported.
+
+### Structural `(deftype Name TypeExpr)` aliases
+
+`(deftype Name TypeExpr)` defines a compile-time structural type alias at the
+top level of a module (`modules` feature) or inside an `include`d file (both
+with `modules` and under `--features include` without `modules` for
+single-function `declare_with` scripts):
+
+- **Purely structural**: aliases expand during lowering before type checking,
+  so a `User` alias stays compatible with row-polymorphic open-record functions
+  and host `Value::Record`s with zero runtime overhead.
+- **IO aliases**: a `deftype` may alias a top-level `(io T)` or `(io _)` (for
+  example `(deftype TriggerResult (io unit))`); it is valid only when used as a
+  top-level return annotation and still rejected in parameter or nested
+  positions after expansion.
+- **Monomorphic and non-recursive**: cyclic aliases, duplicate type names,
+  unknown type names, and names shadowing builtin type constructors (`int`,
+  `float`, `text`, `bool`, `unit`, `option`, `list`, `map`, `set`, `io`,
+  `pipe`, `open`, `_`) are rejected at compile time with a `Diagnostic`.
+
+See [Modules and Includes](modules.md#structural-type-aliases-deftype) for
+complete examples.
 
 ## Structural records
 
@@ -74,8 +137,11 @@ memory accounting:
   shorthand and explicit `{:name n :age a}` (including nested patterns) work in
   `let`, `fn` / `defn` parameters, `loop` bindings, and `match` arms (with
   refutable nested sub-patterns in `match`).
-- **Closed record type hints**: Annotate `fn` parameters or returns (and `defn`
-  returns) with closed record hints such as `^{:age int :name text}`.
+- **Record type annotations**: Annotate `fn` / `defn` parameters or returns
+  with closed record hints (including compound field types, such as
+  `^{:age int :name text :tags (list text)}`), or annotate parameters with open
+  record hints such as `^(open {:email text})` to require at least those fields
+  while keeping the parameter open to extra host fields.
 - **Open-record boundary parameters**: Top-level functions that only read a
   subset of fields with concrete inferred types (such as
   `(fn [ev] (str "mailto:" (:email ev)))` or
@@ -153,8 +219,8 @@ with bare literal `unit` and type hint `^unit`:
 - **Restrictions**: `unit` is not numeric, not ordered (`<`, `<=`, `>`, `>=`
   are rejected), and cannot be used as a map key or set element.
 - **IO workflows**: Side-effect-only host commands return `CommandType::unit()`
-  so `^(io _)` functions can end with `(! (log/info ...))` and return
-  `(io unit)` without dummy return values.
+  so `^(io unit)` and `^(io _)` functions can end with `(! (log/info ...))` and
+  return `(io unit)` without dummy return values.
 
 ## Maps and sets
 
@@ -172,7 +238,8 @@ zero-feature core with deterministic key order and bounded memory accounting:
     `from_entries` keeps the last value on duplicate keys; `map_len` is O(1).
   - `update` (no-op if the key is absent) and `update_or` (always runs the
     callback on `(get_or m k default)`) support `!` / `io/await` callbacks
-    inside `^(io _)` functions, including `IoCache` snapshot and resume.
+    inside `^(io T)` and `^(io _)` functions, including `IoCache` snapshot and
+    resume.
 - **Sets**: `contains`, `set/conj`, `set/disj`, `set/union`,
   `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`,
   `set/len`.

@@ -2,10 +2,12 @@
 
 Requires the `pipe` Cargo feature (which implies `io`).
 
-klisp represents lazy streams as pure, inspectable `(pipe T)` blueprints. Scripts
-construct and compose pipelines without running any async runtime inside the VM;
-terminals yield a `StepResult::Pipe` (`PipeTerminal`) that an external stream
-driver executes under explicit resource limits.
+klisp represents lazy streams as pure, inspectable `(pipe T)` blueprints
+(annotatable with `^(pipe T)` in `fn` / `defn` parameter and return positions
+and in `deftype` aliases). Scripts construct and compose pipelines without
+running any async runtime inside the VM; terminals yield a `StepResult::Pipe`
+(`PipeTerminal`) that an external stream driver executes under explicit
+resource limits.
 
 ## Constructing and transforming pipes
 

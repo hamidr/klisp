@@ -296,10 +296,42 @@ struct CollectState {
 
 /// Declares and type-checks a multi-function module source against `dialect`.
 ///
+/// Top-level forms include `(def name (fn ...))`, `(deftype Name TypeExpr)`
+/// structural type aliases, and optional `(defsyntax ...)` / `(include ...)`
+/// forms. Function parameters and returns accept full compound `^` type
+/// annotations (scalars, `(option T)`, `(list T)`, `(map K V)`, `(set K)`,
+/// `[T1 T2]`, `(pipe T)`, `{:k T}`, parameter-position `(open {:k T})`,
+/// return-position `(io T)` / `(io _)`, and `deftype` aliases).
+///
 /// When the `macros` feature is enabled, top-level macros (such as `defn` from
-/// `STANDARD_PRELUDE`, supporting plain `[params]`, scalar return hints `^ret`,
-/// and `^(io _)`) are expanded to `(def ...)` forms before module headers are
+/// `STANDARD_PRELUDE`, supporting plain `[params]` and any `^` return
+/// annotation) are expanded to `(def ...)` forms before module headers are
 /// parsed.
+///
+/// ```
+/// use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+///
+/// let module = declare_module(
+///     &Dialect::new(),
+///     "users",
+///     r#"(deftype User {:email text :tags (list text)})
+///        (deftype EmailEvent (open {:email text}))
+///        (def format_email (fn ^text [^EmailEvent ev] (str "mailto:" (:email ev))))
+///        (def make_user (fn ^User [email] {:email email :tags (cons "new" '())}))
+///        (def welcome (fn ^text [email] (format_email (make_user email))))"#,
+/// )
+/// .expect("valid deftype module");
+///
+/// assert_eq!(
+///     module.get("format_email").unwrap().signature().to_string(),
+///     "({:email text, ...}) -> text"
+/// );
+/// let out = module
+///     .get("welcome")
+///     .unwrap()
+///     .call(&[Value::text("ada@example.test")], &Limits::unbounded(DEFAULT_FUEL));
+/// assert_eq!(out.result.unwrap(), Value::text("mailto:ada@example.test"));
+/// ```
 #[cfg(feature = "modules")]
 pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Module, Diagnostic> {
     let mut state = CollectState {

@@ -501,6 +501,72 @@ pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
 }
 
 /// Declares and type-checks a function against a host [`Dialect`].
+///
+/// Functions may carry optional compound `^` parameter and return annotations
+/// (`^int`, `^unit`, `^(option T)`, `^(list T)`, `^(map K V)`, `^(set K)`,
+/// `^[T1 T2]`, `^{:k T}`, parameter-position `^(open {:k T})`, and
+/// return-position `^(io T)` / `^(io _)` with the `io` feature). When the
+/// `include` feature is enabled, single-function declarations can also import
+/// shared `(deftype Name TypeExpr)` structural aliases via `(include ...)`.
+///
+/// ```
+/// use klisp::{declare_with, Dialect};
+///
+/// let mailto = declare_with(
+///     &Dialect::new(),
+///     "mailto",
+///     r#"(fn ^(option text) [^(open {:email text}) ev]
+///          (if (= (:email ev) "") nil (some (str "mailto:" (:email ev)))))"#,
+/// )
+/// .expect("valid compound annotations");
+///
+/// assert_eq!(
+///     mailto.signature().to_string(),
+///     "({:email text, ...}) -> text?"
+/// );
+/// ```
+///
+/// With the `io` and `include` features enabled, `declare_with` can combine
+/// `^(io T)`, `^(open {:k T})`, and shared `(deftype ...)` aliases:
+///
+/// ```
+/// # #[cfg(all(feature = "io", feature = "include"))]
+/// # {
+/// use klisp::{declare_with, BoundaryType, CommandSig, CommandType, Dialect};
+///
+/// let dialect = Dialect::new()
+///     .command(CommandSig::new(
+///         "audit/write",
+///         vec![
+///             CommandType::Scalar(BoundaryType::Text),
+///             CommandType::any_record(),
+///         ],
+///         CommandType::unit(),
+///     ))
+///     .with_loader(|name| match name {
+///         "types.klisp" => Ok(r#"
+///             (deftype SignupEvent (open {:email text}))
+///             (deftype AuditResult (io unit))
+///         "#
+///         .to_string()),
+///         other => Err(format!("unknown include: {other}")),
+///     });
+///
+/// let on_signup = declare_with(
+///     &dialect,
+///     "on_signup",
+///     r#"(include "types.klisp")
+///        (fn ^AuditResult [^SignupEvent ev]
+///          (! (audit/write "signup" {:email (:email ev) :ok true})))"#,
+/// )
+/// .expect("valid io + deftype declaration");
+///
+/// assert_eq!(
+///     on_signup.signature().to_string(),
+///     "({:email text, ...}) -> (io unit)"
+/// );
+/// # }
+/// ```
 pub fn declare_with(dialect: &Dialect, name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
     let c = compile_with(dialect, name, source)?;
     Ok(CompiledFn {
@@ -708,7 +774,7 @@ impl CompiledFn {
         CallOutcome { result, fuel_used }
     }
 
-    /// Steps a captured `^(io _)` [`Func`] with `args` against `journal` under `limits`.
+    /// Steps a captured `^(io T)` / `^(io _)` [`Func`] with `args` against `journal` under `limits`.
     #[cfg(feature = "pipe")]
     pub fn step_func(
         &self,

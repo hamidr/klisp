@@ -37,7 +37,7 @@ module.rs       (include resolution with cycle detection and cumulative SourceLi
 macros.rs       (hygienic defsyntax expansion under ExpansionLimits -> macro-free source)
   |
   v
-lower.rs        (EDN forms -> core AST in ast.rs: fn, let, loop/recur, partial, match, records, maps, sets)
+lower.rs        (EDN forms -> core AST in ast.rs: fn, let, loop/recur, partial, match, records, maps, sets, deftype, ^ hints)
   |
   v
 typer.rs        (Hindley-Milner inference over types.rs, row polymorphism, boundary Signature validation)
@@ -114,6 +114,11 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 
 - `typer.rs` performs Hindley-Milner inference with let-polymorphism and
   row-polymorphic structural records (ADR-018).
+- Surface `^` type annotations cover all boundary types (`int`, `float`,
+  `text`, `bool`, `unit`, `option`, `list`, `map`, `set`, tuples, `pipe`,
+  closed records, parameter-position `open` records, and return-position
+  `(io T)` / `(io _)`), and top-level `(deftype Name TypeExpr)` aliases expand
+  structurally during lowering with zero runtime or codec impact (ADR-020).
 - Top-level `CompiledFn` signatures are validated against `BoundaryType`
   (scalars, `unit`, containers, closed `Record`, parameter-position
   `OpenRecord`, optional returns, `(io T)`, and `(pipe T)`); internal-only
@@ -155,7 +160,7 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits` (`macros` feature). |
 | `module.rs` | Multi-function `declare_module`, `Module`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`). |
 | `ast.rs` | Core expression, pattern, and `Pos` types. |
-| `lower.rs` | EDN-to-AST lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation). |
+| `lower.rs` | EDN-to-AST lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype` alias resolution). |
 | `types.rs` | Internal type representation, type variables, and row types. |
 | `typer.rs` | Hindley-Milner type inference, unification, exhaustiveness/exit-path checks. |
 | `signature.rs` | `BoundaryType` and `Signature` validation and formatting. |

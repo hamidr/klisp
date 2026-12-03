@@ -6,8 +6,9 @@ bytecode, and executed under explicit fuel, depth, and memory budgets.
 
 ## Where to start
 
-- [Language Reference](language.md): types, core forms, structural records,
-  maps and sets, `loop` / `recur`, `partial`, and departures from Clojure.
+- [Language Reference](language.md): types, core forms, compound `^` type
+  annotations, `(deftype ...)` aliases, structural records, maps and sets,
+  `loop` / `recur`, `partial`, and departures from Clojure.
 - [Host-Controlled IO](io.md): `(io T)` values, host commands, `!` /
   `io/await`, combinators, `Journal`, `IoCache`, and resumable execution.
 - [Lazy Streams (pipe)](pipes.md): pure `(pipe T)` stream blueprints and the
@@ -15,7 +16,8 @@ bytecode, and executed under explicit fuel, depth, and memory budgets.
 - [Macros and Preludes](macros.md): hygienic `defsyntax` pattern macros,
   `STANDARD_PRELUDE`, `ExpansionLimits`, and `CompiledFn::expanded()`.
 - [Modules and Includes](modules.md): multi-function modules with
-  `declare_module`, `def` / `defn`, mutual recursion, and `include` loaders.
+  `declare_module`, `def` / `defn`, `(deftype ...)` structural type aliases,
+  mutual recursion, and `include` loaders.
 - [Rust API Reference](rust-api.md): `Dialect`, `CompiledFn`, `Limits`,
   `Value`, artifacts, parser composition helpers, and Cargo features.
 

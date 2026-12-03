@@ -2,11 +2,12 @@
 
 Requires the `io` Cargo feature.
 
-In klisp, scripts never perform ambient IO. Functions annotated with `^(io _)`
-return inert `(io T)` values describing host commands. The Rust host drives
-execution step by step, executes commands, batches independent effects, and can
-persist both the replay `Journal` and VM continuation `IoCache` snapshots across
-restarts.
+In klisp, scripts never perform ambient IO. Functions annotated with `^(io T)`
+(explicit inner type, checked at compile time) or `^(io _)` (inferred inner
+type) return inert `(io T)` values describing host commands. The Rust host
+drives execution step by step, executes commands, batches independent effects,
+and can persist both the replay `Journal` and VM continuation `IoCache`
+snapshots across restarts.
 
 ## Declaring commands and IO functions
 
@@ -64,10 +65,14 @@ assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
 
 ## Direct-style IO vs combinators
 
-- **Direct style (`!` / `io/await`)**: Inside a `^(io _)` function, `!` (an
-  alias for `io/await`) suspends the VM at an `(io T)` value, captures the call
-  frames and operand stack in `IoCache`, and resumes when the host records the
-  command outcome in the `Journal`.
+- **Direct style (`!` / `io/await`)**: Inside a `^(io T)` or `^(io _)`
+  function, `!` (an alias for `io/await`) suspends the VM at an `(io T)` value,
+  captures the call frames and operand stack in `IoCache`, and resumes when the
+  host records the command outcome in the `Journal`. Writing `^(io T)` (for
+  example `^(io unit)` or `^(io (option text))`) unifies the body's inner type
+  with `T` at compile time, while `^(io _)` infers it. `(io ...)` annotations
+  are permitted only in top-level return position (or via a `deftype` alias
+  used in top-level return position).
 - **Combinators**:
   - `io/done`: lift a pure value into `(io T)`.
   - `io/then`: sequence two IO actions (`(io/then m (fn [x] ...))`).
@@ -179,9 +184,9 @@ assert_eq!(
 ## Fire-and-forget commands (`unit`)
 
 Side-effect-only host commands can return `CommandType::unit()` (a helper for
-`CommandType::Scalar(BoundaryType::Unit)`), so direct-style `^(io _)` functions
-and `io/do` workflows can end with `(! (log/info ...))` and return `(io unit)`
-without returning dummy `int` or `text` values:
+`CommandType::Scalar(BoundaryType::Unit)`), so direct-style `^(io unit)` and
+`^(io _)` functions and `io/do` workflows can end with `(! (log/info ...))` and
+return `(io unit)` without returning dummy `int` or `text` values:
 
 ```rust
 use klisp::{
@@ -203,8 +208,8 @@ let dialect = Dialect::new().command(CommandSig::new(
 let on_signup = declare_with(
     &dialect,
     "on_signup",
-    r#"(fn ^(io _) [ev]
-         (! (audit/write "signup" {:email (str "" (:email ev)) :ok true})))"#,
+    r#"(fn ^(io unit) [^(open {:email text}) ev]
+         (! (audit/write "signup" {:email (:email ev) :ok true})))"#,
 )
 .expect("valid open-record unit IO function");
 
