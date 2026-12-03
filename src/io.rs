@@ -1520,17 +1520,11 @@ fn encode_journal_value(v: &Value) -> Value {
         }
         Value::Option(None) => Value::nil(),
         Value::Option(Some(inner)) => Value::some(encode_journal_value(inner)),
-        Value::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => Value::Variant {
-            enum_name: Arc::clone(enum_name),
-            tag: Arc::clone(tag),
-            payload: payload
-                .as_ref()
-                .map(|inner| Arc::new(encode_journal_value(inner))),
-        },
+        Value::Variant(variant) => Value::variant(
+            Arc::clone(&variant.enum_name),
+            Arc::clone(&variant.tag),
+            variant.payload.as_ref().map(encode_journal_value),
+        ),
         Value::Func(f) => encode_journal_func(f),
         Value::Pipe(p) => encode_journal_pipe(&p.0),
         Value::Io(io) => encode_journal_io(&io.0),
@@ -1701,14 +1695,10 @@ fn is_pure_data_value(v: &Value) -> bool {
         Value::Tuple(items) => items.len() >= 2 && items.iter().all(is_pure_data_value),
         Value::Map(m) => m.values().all(is_pure_data_value),
         Value::Record(r) => !r.is_empty() && r.values().all(is_pure_data_value),
-        Value::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => {
-            !enum_name.is_empty()
-                && !tag.is_empty()
-                && payload.as_deref().is_none_or(is_pure_data_value)
+        Value::Variant(variant) => {
+            !variant.enum_name.is_empty()
+                && !variant.tag.is_empty()
+                && variant.payload.as_ref().is_none_or(is_pure_data_value)
         }
         Value::Func(_) | Value::Io(_) | Value::Pipe(_) => false,
     }
@@ -1742,7 +1732,7 @@ fn matches_init_shape(init: &Value, v: &Value) -> bool {
                     .zip(b.iter())
                     .all(|((ka, va), (kb, vb))| ka == kb && matches_init_shape(va, vb))
         }
-        (Value::Variant { enum_name: e1, .. }, Value::Variant { enum_name: e2, .. }) => e1 == e2,
+        (Value::Variant(a), Value::Variant(b)) => a.enum_name == b.enum_name,
         _ => false,
     }
 }

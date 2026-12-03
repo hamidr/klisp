@@ -82,11 +82,13 @@ fn write_value(out: &mut String, v: &Value) {
             write_value(out, inner);
             out.push(')');
         }
-        Value::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => write_variant(out, enum_name, tag, payload.as_deref(), write_value),
+        Value::Variant(variant) => write_variant(
+            out,
+            &variant.enum_name,
+            &variant.tag,
+            variant.payload.as_ref(),
+            write_value,
+        ),
         Value::List(l) => {
             out.push('[');
             for (i, item) in l.as_slice().iter().enumerate() {

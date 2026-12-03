@@ -129,14 +129,10 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
             .all(|(k, val)| is_boundary_key(k) && is_boundary_value(val)),
         Value::Set(set) => set.iter().all(is_boundary_key),
         Value::Record(rec) => !rec.is_empty() && rec.values().all(is_boundary_value),
-        Value::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => {
-            !enum_name.is_empty()
-                && !tag.is_empty()
-                && payload.as_deref().is_none_or(is_boundary_value)
+        Value::Variant(variant) => {
+            !variant.enum_name.is_empty()
+                && !variant.tag.is_empty()
+                && variant.payload.as_ref().is_none_or(is_boundary_value)
         }
         Value::Char(_) | Value::Func(_) => false,
         #[cfg(feature = "io")]
@@ -364,17 +360,10 @@ impl BoundaryType {
                         .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
                         .all(|(_, val)| is_boundary_value(val))
             }
-            (
-                BoundaryType::Enum { name, variants },
-                Value::Variant {
-                    enum_name,
-                    tag,
-                    payload,
-                },
-            ) => {
+            (BoundaryType::Enum { name, variants }, Value::Variant(variant)) => {
                 !variants.is_empty()
-                    && name == enum_name.as_ref()
-                    && match (variants.get(tag.as_ref()), payload) {
+                    && name == variant.enum_name.as_ref()
+                    && match (variants.get(variant.tag.as_ref()), &variant.payload) {
                         (Some(None), None) => true,
                         (Some(Some(expected)), Some(actual)) => expected.matches_value(actual),
                         _ => false,

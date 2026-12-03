@@ -74,7 +74,7 @@ pub use syntax::{
 pub use value::{
     Func, FusableStage, Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId,
 };
-pub use value::{Key, ListVal, Value};
+pub use value::{Key, ListVal, Value, VariantVal};
 
 /// Opt-in predicate role macro (`pred`) expanding to `(fn ^bool [params] body)`.
 #[cfg(feature = "macros")]

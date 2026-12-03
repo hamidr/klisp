@@ -1220,11 +1220,13 @@ fn write_rt_value(out: &mut String, v: &Value) {
             write_rt_value(out, inner);
             out.push(')');
         }
-        Value::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => write_variant(out, enum_name, tag, payload.as_deref(), write_rt_value),
+        Value::Variant(variant) => write_variant(
+            out,
+            &variant.enum_name,
+            &variant.tag,
+            variant.payload.as_ref(),
+            write_rt_value,
+        ),
         Value::List(l) => {
             out.push('[');
             for (i, item) in l.as_slice().iter().enumerate() {
@@ -2006,16 +2008,12 @@ fn write_const_value(out: &mut String, v: &Value) {
             }
             out.push_str("]]");
         }
-        Value::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => {
+        Value::Variant(variant) => {
             out.push_str("[\"variant\" ");
-            write_str(out, enum_name);
+            write_str(out, &variant.enum_name);
             out.push(' ');
-            write_str(out, tag);
-            if let Some(inner) = payload {
+            write_str(out, &variant.tag);
+            if let Some(inner) = &variant.payload {
                 out.push(' ');
                 write_const_value(out, inner);
             }

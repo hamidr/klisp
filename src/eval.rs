@@ -1244,15 +1244,15 @@ impl<'p, 'l> Machine<'p, 'l> {
                         } => {
                             self.alloc_variant(enum_name, tag, *has_payload)?;
                             let payload = if *has_payload {
-                                Some(Arc::new(stack.pop().expect("variant payload on stack")))
+                                Some(stack.pop().expect("variant payload on stack"))
                             } else {
                                 None
                             };
-                            stack.push(Value::Variant {
-                                enum_name: Arc::clone(enum_name),
-                                tag: Arc::clone(tag),
+                            stack.push(Value::variant(
+                                Arc::clone(enum_name),
+                                Arc::clone(tag),
                                 payload,
-                            });
+                            ));
                         }
                         Op::GetField(field) => {
                             let rec_val = stack.pop().expect("record on stack");
@@ -1527,15 +1527,11 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
                 tag: pat_tag,
                 payload: pat_payload,
             },
-            Value::Variant {
-                enum_name: val_enum,
-                tag: val_tag,
-                payload: val_payload,
-            },
+            Value::Variant(variant),
         ) => {
-            pat_enum == val_enum
-                && pat_tag == val_tag
-                && match (pat_payload, val_payload) {
+            pat_enum == &variant.enum_name
+                && pat_tag == &variant.tag
+                && match (pat_payload, &variant.payload) {
                     (None, None) => true,
                     (Some(rule), Some(val)) => match_rule(rule, val, locals),
                     _ => false,

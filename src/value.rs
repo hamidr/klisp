@@ -170,10 +170,7 @@ fn push_if_nested(val: &mut Value, out: &mut Vec<Value>) {
             | Value::Map(_)
             | Value::Record(_)
             | Value::Option(Some(_))
-            | Value::Variant {
-                payload: Some(_),
-                ..
-            }
+            | Value::Variant(_)
             | Value::Pipe(_)
     ) {
         out.push(std::mem::replace(val, Value::Bool(false)));
@@ -273,12 +270,11 @@ fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
                 out.push(std::mem::replace(inner, Value::Bool(false)));
             }
         }
-        Value::Variant {
-            payload: Some(inner),
-            ..
-        } => {
-            if let Some(inner) = Arc::get_mut(inner) {
-                out.push(std::mem::replace(inner, Value::Bool(false)));
+        Value::Variant(variant) => {
+            if let Some(variant) = Arc::get_mut(variant) {
+                if let Some(inner) = variant.payload.take() {
+                    out.push(inner);
+                }
             }
         }
         #[cfg(feature = "pipe")]
@@ -1148,6 +1144,17 @@ pub(crate) enum IoVal {
     Pipe(PipeTerminal),
 }
 
+/// Payload of a nominal [`Value::Variant`] (`Enum/Variant` or `(Enum/Variant payload)`).
+///
+/// Boxed behind `Arc<VariantVal>` inside [`Value`] so every `Value` stays compact
+/// and cloning a variant is a single atomic reference-count bump.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VariantVal {
+    pub enum_name: Arc<str>,
+    pub tag: Arc<str>,
+    pub payload: Option<Value>,
+}
+
 /// A runtime value passed into, computed by, or returned from a klisp function.
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -1170,12 +1177,8 @@ pub enum Value {
     /// Constructed from scripts via `defdata` constructors (`Event/Pending`,
     /// `(Event/Signup {:email "a@example.test"})`) or from Rust hosts via
     /// [`Value::variant`]. Equality compares `enum_name`, `tag`, and `payload`
-    /// structurally; cloning is O(1) via `Arc`.
-    Variant {
-        enum_name: Arc<str>,
-        tag: Arc<str>,
-        payload: Option<Arc<Value>>,
-    },
+    /// structurally; cloning is O(1) via a single `Arc`.
+    Variant(Arc<VariantVal>),
     Func(Func),
     #[cfg(feature = "io")]
     Io(Io),
@@ -1255,11 +1258,11 @@ impl Value {
         tag: impl Into<Arc<str>>,
         payload: Option<Value>,
     ) -> Value {
-        Value::Variant {
+        Value::Variant(Arc::new(VariantVal {
             enum_name: enum_name.into(),
             tag: tag.into(),
-            payload: payload.map(Arc::new),
-        }
+            payload,
+        }))
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -1276,7 +1279,7 @@ impl Value {
             Value::Record(_) => "record",
             Value::Set(_) => "set",
             Value::Option(_) => "option",
-            Value::Variant { .. } => "variant",
+            Value::Variant(_) => "variant",
             Value::Func(_) => "function",
             #[cfg(feature = "io")]
             Value::Io(_) => "io",
@@ -1317,13 +1320,9 @@ impl Value {
             Value::Record(r) => saturating_sum(r.iter().map(|(k, v)| each(word * 2 + k.len(), v))),
             Value::Set(s) => s.len().saturating_mul(word),
             Value::Option(Some(v)) => each(word, v),
-            Value::Variant {
-                enum_name,
-                tag,
-                payload,
-            } => {
-                let base = enum_name.len().saturating_add(tag.len());
-                match payload {
+            Value::Variant(variant) => {
+                let base = variant.enum_name.len().saturating_add(variant.tag.len());
+                match &variant.payload {
                     Some(v) => base.saturating_add(each(word, v)),
                     None => base,
                 }
@@ -1426,18 +1425,7 @@ impl PartialEq for Value {
             (Value::Record(a), Value::Record(b)) => a == b,
             (Value::Set(a), Value::Set(b)) => a == b,
             (Value::Option(a), Value::Option(b)) => a == b,
-            (
-                Value::Variant {
-                    enum_name: e1,
-                    tag: t1,
-                    payload: p1,
-                },
-                Value::Variant {
-                    enum_name: e2,
-                    tag: t2,
-                    payload: p2,
-                },
-            ) => e1 == e2 && t1 == t2 && p1 == p2,
+            (Value::Variant(a), Value::Variant(b)) => a == b,
             _ => false,
         }
     }
@@ -1560,16 +1548,10 @@ impl fmt::Display for Value {
             }
             Value::Option(None) => f.write_str("nil"),
             Value::Option(Some(v)) => write!(f, "(some {v})"),
-            Value::Variant {
-                enum_name,
-                tag,
-                payload: None,
-            } => write!(f, "{enum_name}/{tag}"),
-            Value::Variant {
-                enum_name,
-                tag,
-                payload: Some(v),
-            } => write!(f, "({enum_name}/{tag} {v})"),
+            Value::Variant(variant) => match &variant.payload {
+                None => write!(f, "{}/{}", variant.enum_name, variant.tag),
+                Some(v) => write!(f, "({}/{} {v})", variant.enum_name, variant.tag),
+            },
             Value::Func(func) => write!(f, "{func:?}"),
             #[cfg(feature = "io")]
             Value::Io(_) => f.write_str("#<io>"),
@@ -1746,11 +1728,12 @@ mod variant_tests {
     #[test]
     fn given_variants_when_compared_and_displayed_then_structural_eq_and_formatting_hold() {
         let pending = Value::variant("Event", "Pending", None);
-        let pending_same = Value::Variant {
+        let pending_same = Value::Variant(Arc::new(VariantVal {
             enum_name: Arc::from("Event"),
             tag: Arc::from("Pending"),
             payload: None,
-        };
+        }));
+        assert_eq!(std::mem::size_of::<Value>(), 32);
         let other_enum = Value::variant("OtherEvent", "Pending", None);
         let other_tag = Value::variant("Event", "Done", None);
         let signup_a = Value::variant("Event", "Signup", Some(Value::text("ada@example.test")));
