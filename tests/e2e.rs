@@ -538,3 +538,63 @@ fn given_pipe_blueprint_with_prelude_threading_when_stepped_then_fused_stages_an
         }
     }
 }
+
+#[test]
+fn given_klisp_declaration_form_when_parsed_with_parse_form_then_returns_syntax_with_positions() {
+    use klisp::{parse_form, Pos, SourceLimits, SyntaxKind};
+
+    let source = "(type/def account\n  (id int :key)\n  (email (text 64) :unique :check :valid_email)\n  (:on :insert :audit))";
+    let form = parse_form(source, SourceLimits::default())
+        .unwrap_or_else(|d| panic!("{}", d.render("decl", source)));
+
+    assert_eq!(form.pos, Pos { line: 1, col: 1 });
+    let SyntaxKind::List(items) = &form.kind else {
+        panic!("expected outer list, got {:?}", form.kind);
+    };
+    assert_eq!(items.len(), 5);
+    assert!(matches!(&items[0].kind, SyntaxKind::Symbol(s) if s.as_ref() == "type/def"));
+    assert_eq!(items[0].pos, Pos { line: 1, col: 2 });
+    assert!(matches!(&items[1].kind, SyntaxKind::Symbol(s) if s.as_ref() == "account"));
+
+    let SyntaxKind::List(id_row) = &items[2].kind else {
+        panic!("expected id field list");
+    };
+    assert_eq!(items[2].pos, Pos { line: 2, col: 3 });
+    assert!(matches!(&id_row[0].kind, SyntaxKind::Symbol(s) if s.as_ref() == "id"));
+    assert!(matches!(&id_row[1].kind, SyntaxKind::Symbol(s) if s.as_ref() == "int"));
+    assert!(matches!(&id_row[2].kind, SyntaxKind::Key(k) if k.trim_start_matches(':') == "key"));
+
+    let SyntaxKind::List(email_row) = &items[3].kind else {
+        panic!("expected email field list");
+    };
+    let SyntaxKind::List(bounded_text) = &email_row[1].kind else {
+        panic!("expected bounded text list");
+    };
+    assert!(matches!(&bounded_text[0].kind, SyntaxKind::Symbol(s) if s.as_ref() == "text"));
+    assert!(matches!(bounded_text[1].kind, SyntaxKind::Int(64)));
+}
+
+#[test]
+fn given_invalid_or_multi_form_input_when_parsed_with_parse_form_then_rejects_with_diagnostic() {
+    use klisp::{parse_form, SourceLimits};
+
+    let limits = SourceLimits::default();
+    assert!(parse_form("   ; only comment\n", limits).is_err());
+    assert!(parse_form("(type/def a) (type/def b)", limits).is_err());
+    assert!(parse_form("(type/def a", limits).is_err());
+
+    let tight = SourceLimits {
+        max_bytes: 12,
+        max_nesting: 2,
+        ..limits
+    };
+    assert!(parse_form("(type/def too_long_name)", tight).is_err());
+    assert!(parse_form(
+        "(((deep)))",
+        SourceLimits {
+            max_nesting: 2,
+            ..limits
+        }
+    )
+    .is_err());
+}

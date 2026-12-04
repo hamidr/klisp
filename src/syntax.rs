@@ -349,28 +349,47 @@ pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diag
     })
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Syntax {
-    pub(crate) kind: SyntaxKind,
-    pub(crate) pos: Pos,
+/// A parsed klisp s-expression node with its 1-based source position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Syntax {
+    /// The syntactic form of this node.
+    pub kind: SyntaxKind,
+    /// 1-based line and column where this node starts.
+    pub pos: Pos,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum SyntaxKind {
+/// The kind of a parsed [`Syntax`] node.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SyntaxKind {
+    /// Signed 64-bit integer literal.
     Int(i64),
+    /// 64-bit floating-point literal.
     Float(f64),
+    /// Boolean literal (`true` or `false`).
     Bool(bool),
+    /// Character literal (`\a`, `\space`, ...).
     Char(char),
+    /// String literal.
     Str(Arc<str>),
+    /// Bare or namespaced symbol (`foo`, `type/def`).
     Symbol(Arc<str>),
+    /// Leading-colon keyword (`:key`, `:unique`).
     Key(Arc<str>),
+    /// The `unit` literal.
     Unit,
+    /// The `nil` literal.
     Nil,
+    /// Quoted form (`'x`).
     Quote(Box<Syntax>),
+    /// Parenthesized list `(...)`.
     List(Vec<Syntax>),
+    /// Bracketed vector `[...]`.
     Vector(Vec<Syntax>),
+    /// Hash-braced set `#{...}`.
     Set(Vec<Syntax>),
+    /// Braced key-value map `{k v ...}`.
     Map(Vec<(Syntax, Syntax)>),
+    /// Reader form not representable in klisp.
     Unsupported,
 }
 
@@ -555,11 +574,9 @@ fn from_node(node: &Node<'_>) -> Syntax {
     Syntax::new(kind, pos)
 }
 
-#[cfg(all(not(feature = "macros"), not(feature = "include")))]
-pub(crate) fn parse_single_form_with(
-    source: &str,
-    limits: SourceLimits,
-) -> Result<Syntax, Diagnostic> {
+/// Parses exactly one klisp s-expression form from `source` under `limits`
+/// without macro expansion or evaluation.
+pub fn parse_form(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnostic> {
     check_limits_with(source, limits)?;
     let mut reader = SourceReader::new(source);
     let node = parse(&mut reader).map_err(|e| read_error(&e))?;

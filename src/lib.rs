@@ -67,8 +67,8 @@ pub use module::read_confined_file;
 pub use module::{declare_module, Module};
 pub use signature::{BoundaryType, KeyType, Signature};
 pub use syntax::{
-    inspect_form, scan_balanced_form, FormInfo, SourceLimits, DEFAULT_MAX_NESTING,
-    DEFAULT_MAX_SOURCE_BYTES,
+    inspect_form, parse_form, scan_balanced_form, FormInfo, SourceLimits, Syntax, SyntaxKind,
+    DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES,
 };
 #[cfg(feature = "pipe")]
 pub use value::{
@@ -395,7 +395,7 @@ pub(crate) fn compile_core_with(
             )?
         };
         #[cfg(not(feature = "macros"))]
-        let expanded_node = syntax::parse_single_form_with(source, dialect.source_limits)?;
+        let expanded_node = syntax::parse_form(source, dialect.source_limits)?;
         let lambda = lower::lower_form(&expanded_node)?;
         (expanded_node, lambda)
     };
