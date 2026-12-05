@@ -138,7 +138,7 @@ fn given_failing_runtime_error_assertions_when_reported_then_each_failure_says_h
     );
     let outside = entries[0].failure.as_deref().expect("a file-level failure");
     assert!(
-        outside.contains("raises.spec.klisp:7: (runtime-error? \"overflow\" (+ x 1))\n  runtime-error? must sit directly in a deftest or testing block"),
+        outside.contains("raises.spec.klisp:7: (runtime-error? \"overflow\" (+ x 1))\n  runtime-error? must sit directly in a deftest, testing or with-fuel block"),
         "{outside}"
     );
     let message = entries[1].failure.as_deref().expect("a failure message");
@@ -153,7 +153,7 @@ fn given_failing_runtime_error_assertions_when_reported_then_each_failure_says_h
     assert!(message.contains("nope"), "{message}");
     let misplaced = entries[2].failure.as_deref().expect("a failure message");
     assert!(
-        misplaced.contains("raises.spec.klisp:6: (runtime-error? \"division by zero\" (/ 1 zero))\n  runtime-error? must sit directly in a deftest or testing block"),
+        misplaced.contains("raises.spec.klisp:6: (runtime-error? \"division by zero\" (/ 1 zero))\n  runtime-error? must sit directly in a deftest, testing or with-fuel block"),
         "{misplaced}"
     );
 }

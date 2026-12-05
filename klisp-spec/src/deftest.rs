@@ -2,16 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use klisp::{
-    BoundaryType, CallError, ChainLimits, Command, CommandSig, CommandType, CompiledFn,
-    DEFAULT_FUEL, Dialect, IoCache, Journal, StepResult, Syntax, SyntaxKind, Value, declare_module,
+    BoundaryType, CallError, Command, CommandSig, CommandType, CompiledFn, Dialect, IoCache,
+    Journal, StepResult, Syntax, SyntaxKind, Value, declare_module,
 };
 
 use crate::closure::{Closure, collect_symbols, top_level_forms};
 use crate::literal::{expected_value, symbol_name, text_literal};
+use crate::meter::{Exhausted, Grant, Halt, Meter, Owner};
 use crate::placement::{Placement, deftest_parts, misplaced_forms};
 use crate::script::{Answer, Script};
 use crate::stubs::{Lift, StubFrame, stub_for};
-use crate::{Failure, FailureKind, FileFailure, TestOutcome, TestReport};
+use crate::{Failure, FailureKind, FileFailure, Limit, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
 pub(crate) const RUNNER_NAMESPACE: &str = "spec/";
@@ -19,8 +20,7 @@ const DEFTEST_MARKER: &str = "spec/deftest";
 const REFUSED_MODULE: &str = "refused?";
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
-const MAX_SPEC_STEPS: usize = 65_536;
-const RECORD_COMMANDS: [&str; 9] = [
+const RECORD_COMMANDS: [&str; 10] = [
     "spec/is",
     "spec/is=",
     "spec/signature?",
@@ -29,6 +29,7 @@ const RECORD_COMMANDS: [&str; 9] = [
     "spec/fails?",
     "spec/with-commands",
     "spec/with-stubs",
+    "spec/with-fuel",
     LIFTED_COMMAND,
 ];
 
@@ -56,6 +57,11 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
         ))
         .command(CommandSig::new(
             "spec/end-stubs",
+            vec![],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "spec/end-fuel",
             vec![],
             CommandType::unit(),
         ));
@@ -208,6 +214,7 @@ fn mentions(form: &Syntax, name: &str) -> bool {
 
 enum Stop {
     Error { message: String, line: Option<u32> },
+    Exhausted(Exhausted),
     Reported,
 }
 
@@ -216,6 +223,15 @@ impl From<String> for Stop {
         Stop::Error {
             message,
             line: None,
+        }
+    }
+}
+
+impl From<Halt> for Stop {
+    fn from(halt: Halt) -> Self {
+        match halt {
+            Halt::Error(message) => Stop::from(message),
+            Halt::Exhausted(exhausted) => Stop::Exhausted(exhausted),
         }
     }
 }
@@ -257,6 +273,7 @@ struct DeftestRun<'a> {
     failures: Vec<Failure>,
     script: Option<ActiveScript>,
     stubs: Vec<StubFrame>,
+    meter: Meter,
 }
 
 impl<'a> DeftestRun<'a> {
@@ -269,6 +286,7 @@ impl<'a> DeftestRun<'a> {
             failures: Vec::new(),
             script: None,
             stubs: Vec::new(),
+            meter: Meter::new(),
         }
     }
 
@@ -280,6 +298,7 @@ impl<'a> DeftestRun<'a> {
                 line: line.unwrap_or(self.line),
                 kind: FailureKind::Error(message),
             }),
+            Err(Stop::Exhausted(exhausted)) => self.exhausted(exhausted),
             Err(Stop::Reported) => {}
             Ok(()) => self.close_open_script(),
         }
@@ -290,20 +309,25 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
+    fn exhausted(&mut self, Exhausted { limit, owner }: Exhausted) {
+        let (assertion, line) = match owner {
+            Owner::WithFuel(index) => match self.meter.frame(index) {
+                Some((size, line)) => (format!("(with-fuel {size} ...)"), line),
+                None => (format!("(deftest {})", self.name), self.line),
+            },
+            Owner::Deftest => (format!("(deftest {})", self.name), self.line),
+        };
+        self.fail(assertion, line, FailureKind::LimitExceeded(limit));
+    }
+
     fn drive(&mut self, function: &Arc<CompiledFn>) -> Result<(), Stop> {
-        let limits = spec_limits();
         let mut journal = Journal::new();
         let mut cache = IoCache::new();
-        let mut fuel_spent = 0;
         loop {
-            let step = function.step_cached(
-                &[],
-                &journal,
-                &mut cache,
-                &limits.with_fuel_spent(fuel_spent),
-            );
-            fuel_spent = fuel_spent.saturating_add(step.fuel_used);
-            match step.result.map_err(call_stop)? {
+            let grant = self.meter.grant();
+            let step = function.step_cached(&[], &journal, &mut cache, &self.meter.limits(grant));
+            self.meter.charge(step.fuel_used);
+            match step.result.map_err(|error| call_stop(error, grant))? {
                 StepResult::Done(_) => return Ok(()),
                 StepResult::Command { command, .. } => match self.answer(&command)? {
                     Answer::Value(value) => journal.push(command.name, command.args, value),
@@ -312,12 +336,17 @@ impl<'a> DeftestRun<'a> {
                 #[cfg(feature = "pipe")]
                 StepResult::Pipe { terminal, .. } => {
                     let command = terminal.to_journal_command();
-                    match crate::pipes::run_pipe(
+                    let grant = self.meter.grant();
+                    let (answer, used) = crate::pipes::run_pipe(
                         function,
                         &terminal,
                         self.spec.dialect,
                         &self.stubs,
-                    )? {
+                        grant,
+                        self.meter.memory(),
+                    );
+                    self.meter.charge(used);
+                    match answer? {
                         Answer::Value(value) => journal.push(command.name, command.args, value),
                         Answer::Fail(reason) => {
                             journal.push_error(command.name, command.args, reason)
@@ -330,13 +359,17 @@ impl<'a> DeftestRun<'a> {
 
     fn answer(&mut self, command: &Command) -> Result<Answer, Stop> {
         let Some(runner) = command.name.strip_prefix(RUNNER_NAMESPACE) else {
-            let Some(stub) = stub_for(&self.stubs, &command.name) else {
+            let Some(stub) = stub_for(&self.stubs, &command.name).cloned() else {
                 return self.scripted_answer(command);
             };
             if let Some(active) = self.script.as_mut() {
                 active.stubbed.insert(command.name.clone());
             }
-            return stub.answer(&command.args).map_err(Stop::from);
+            let grant = self.meter.grant();
+            let memory = self.meter.memory();
+            let (answer, used) = stub.answer(&command.args, grant, &memory);
+            self.meter.charge(used);
+            return answer.map_err(Stop::from);
         };
         match (runner, command.args.as_slice()) {
             ("deftest", []) => {}
@@ -356,6 +389,8 @@ impl<'a> DeftestRun<'a> {
             ("end-stubs", []) => {
                 self.stubs.pop();
             }
+            ("with-fuel", [Value::Record(fields)]) => self.start_fuel(fields)?,
+            ("end-fuel", []) => self.meter.close(),
             _ => return Err(unanswered(command)),
         }
         Ok(Answer::Value(Value::Unit))
@@ -435,6 +470,21 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
+    fn start_fuel(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+        let text = text_field(fields, "fuel")?;
+        let line = line_field(fields)?;
+        let opened = fuel_amount(text)
+            .map_err(FailureKind::NotLiteral)
+            .and_then(|fuel| self.meter.open(fuel, line).map_err(FailureKind::Error));
+        match opened {
+            Ok(()) => Ok(()),
+            Err(kind) => {
+                self.fail(format!("(with-fuel {text} ...)"), line, kind);
+                Err(Stop::Reported)
+            }
+        }
+    }
+
     fn close_open_script(&mut self) {
         if let Some(active) = self.script.take() {
             let missing = active
@@ -461,7 +511,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn check_runtime_error(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+    fn check_runtime_error(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
         let assertion = format!(
             "(runtime-error? {} {})",
             text_field(fields, "expected")?,
@@ -470,7 +520,7 @@ impl<'a> DeftestRun<'a> {
         let line = line_field(fields)?;
         let failure = match contained_text(text_field(fields, "expected")?) {
             Err(reason) => Some(FailureKind::NotLiteral(reason)),
-            Ok(expected) => self.runtime_error_failure(&expected, text_field(fields, "form")?),
+            Ok(expected) => self.runtime_error_failure(&expected, text_field(fields, "form")?)?,
         };
         if let Some(kind) = failure {
             self.fail(assertion, line, kind);
@@ -478,40 +528,39 @@ impl<'a> DeftestRun<'a> {
         Ok(())
     }
 
-    fn runtime_error_failure(&self, expected: &str, form: &str) -> Option<FailureKind> {
-        let ended = match self.lifted_call(form) {
-            Err(diagnostic) => return Some(FailureKind::NotLifted(diagnostic)),
+    fn runtime_error_failure(
+        &mut self,
+        expected: &str,
+        form: &str,
+    ) -> Result<Option<FailureKind>, Stop> {
+        let grant = self.meter.grant();
+        let ended = match self.lifted_call(form, grant) {
+            Err(diagnostic) => return Ok(Some(FailureKind::NotLifted(diagnostic))),
             Ok(ended) => ended,
         };
-        let actual = match ended {
-            Err(CallError::Body { reason, .. }) if reason.contains(expected) => return None,
-            Err(CallError::Body { reason, .. }) => {
-                return Some(FailureKind::Mismatch {
-                    expected: Value::text(expected).to_string(),
-                    actual: Value::text(&reason).to_string(),
-                });
-            }
-            Err(other) => format!("stopped with {other:?}"),
-            Ok(StepResult::Command { command, .. }) if command.name == LIFTED_COMMAND => {
-                lifted_value(&command.args)
-            }
-            Ok(StepResult::Command { command, .. }) => {
-                format!("suspended on the command `{}`", command.name)
-            }
-            Ok(StepResult::Done(value)) => format!("returned {value}"),
-            #[cfg(feature = "pipe")]
-            Ok(StepResult::Pipe { terminal, .. }) => format!(
-                "suspended on the pipe `{}`",
-                terminal.to_journal_command().name
-            ),
+        let reason = match ended {
+            Err(CallError::Body { reason, .. }) => reason,
+            Err(error) => match grant.exhausted(&error) {
+                Some(Exhausted {
+                    limit: limit @ Limit::Fuel { .. },
+                    owner: Owner::WithFuel(_),
+                }) => limit.to_string(),
+                Some(exhausted) => return Err(Stop::Exhausted(exhausted)),
+                None => return Ok(Some(no_runtime_error(expected, Err(error)))),
+            },
+            other => return Ok(Some(no_runtime_error(expected, other))),
         };
-        Some(FailureKind::NoRuntimeError {
-            expected: expected.to_string(),
-            actual,
-        })
+        Ok((!reason.contains(expected)).then(|| FailureKind::Mismatch {
+            expected: Value::text(expected).to_string(),
+            actual: Value::text(&reason).to_string(),
+        }))
     }
 
-    fn lifted_call(&self, form: &str) -> Result<Result<StepResult, CallError>, String> {
+    fn lifted_call(
+        &mut self,
+        form: &str,
+        grant: Grant,
+    ) -> Result<Result<StepResult, CallError>, String> {
         let Spec {
             dialect,
             name,
@@ -528,7 +577,9 @@ impl<'a> DeftestRun<'a> {
         let function = module
             .get(&lifted)
             .ok_or_else(|| format!("`{form}` compiled to no function"))?;
-        Ok(function.step(&[], &Journal::new(), &spec_limits()).result)
+        let outcome = function.step(&[], &Journal::new(), &self.meter.limits(grant));
+        self.meter.charge_deftest(outcome.fuel_used);
+        Ok(outcome.result)
     }
 
     fn check_fails(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
@@ -653,11 +704,45 @@ impl<'a> DeftestRun<'a> {
     }
 }
 
+fn no_runtime_error(expected: &str, ended: Result<StepResult, CallError>) -> FailureKind {
+    let actual = match ended {
+        Err(error) => format!("stopped with {error:?}"),
+        Ok(StepResult::Command { command, .. }) if command.name == LIFTED_COMMAND => {
+            lifted_value(&command.args)
+        }
+        Ok(StepResult::Command { command, .. }) => {
+            format!("suspended on the command `{}`", command.name)
+        }
+        Ok(StepResult::Done(value)) => format!("returned {value}"),
+        #[cfg(feature = "pipe")]
+        Ok(StepResult::Pipe { terminal, .. }) => format!(
+            "suspended on the pipe `{}`",
+            terminal.to_journal_command().name
+        ),
+    };
+    FailureKind::NoRuntimeError {
+        expected: expected.to_string(),
+        actual,
+    }
+}
+
+fn fuel_amount(text: &str) -> Result<u64, String> {
+    match expected_value(text)? {
+        Value::Int(fuel) if fuel > 0 => u64::try_from(fuel).map_err(|error| error.to_string()),
+        _ => Err(format!(
+            "`{text}` is not a positive int literal; with-fuel takes the fuel its body may spend"
+        )),
+    }
+}
+
 fn unanswered(command: &Command) -> Stop {
     Stop::from(format!("no runner answers the command `{}`", command.name))
 }
 
-fn call_stop(error: CallError) -> Stop {
+fn call_stop(error: CallError, grant: Grant) -> Stop {
+    if let Some(exhausted) = grant.exhausted(&error) {
+        return Stop::Exhausted(exhausted);
+    }
     match error {
         CallError::Body { reason, pos } => Stop::Error {
             message: reason,
@@ -668,10 +753,6 @@ fn call_stop(error: CallError) -> Stop {
         }
         other => Stop::from(format!("{other:?}")),
     }
-}
-
-pub(crate) fn spec_limits() -> ChainLimits<'static> {
-    ChainLimits::unbounded(DEFAULT_FUEL).with_max_steps(MAX_SPEC_STEPS)
 }
 
 fn lifted_name(taken: &BTreeSet<Arc<str>>) -> String {
@@ -739,7 +820,8 @@ mod tests {
         BoundaryType, CommandSig, CommandType, Dialect, Journal, StepResult, Value, declare_module,
     };
 
-    use super::{DeftestRun, Spec, spec_dialect, spec_limits};
+    use super::{DeftestRun, Spec, spec_dialect};
+    use crate::meter::Meter;
     use crate::{Failure, FailureKind};
 
     #[test]
@@ -770,9 +852,14 @@ mod tests {
         };
         let mut run = DeftestRun::new(spec, "posts", 1);
         let mut journal = Journal::new();
+        let meter = Meter::new();
 
         loop {
-            match function.step(&[], &journal, &spec_limits()).result.unwrap() {
+            match function
+                .step(&[], &journal, &meter.limits(meter.grant()))
+                .result
+                .unwrap()
+            {
                 StepResult::Done(_) => break,
                 StepResult::Command { command, .. } if command.name == "post" => {
                     journal.push_error(command.name, command.args, "refused");

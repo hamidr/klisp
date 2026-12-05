@@ -2,7 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use klisp::{BoundaryType, CommandSig, CommandType, Dialect};
-use klisp_spec::{Failure, FailureKind, FileReport, Outcome, TestOutcome, TestReport, run};
+use klisp_spec::{
+    DEFAULT_SPEC_FUEL, Failure, FailureKind, FileReport, Limit, Outcome, TestOutcome, TestReport,
+    run,
+};
 
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -568,8 +571,15 @@ fn given_a_stub_that_issues_a_command_or_never_returns_when_called_then_the_stop
         "the stub for `post` issued the command `post` instead of answering"
     );
     assert_eq!(
-        single_error(&tests[1]),
-        "the stub for `post` ran out of fuel before answering"
+        failures(&tests[1]),
+        &[Failure {
+            assertion: "(deftest spins)".to_string(),
+            path: vec![],
+            line: 4,
+            kind: FailureKind::LimitExceeded(Limit::Fuel {
+                budget: DEFAULT_SPEC_FUEL
+            }),
+        }]
     );
 }
 

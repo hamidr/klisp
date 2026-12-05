@@ -215,7 +215,7 @@ cargo tree --edges dev
 - [x] T6 Add `fails?` over text failures as `io/catch` produces them today (after: T2)
 - [x] T7 Add `with-commands` scripted journals: strict order, failure at the first differing index showing both commands (after: T2)
 - [x] T8 Add `with-stubs` for pipes and pipe sources (after: T7)
-- [ ] T9 Run each `deftest` under default fuel and memory limits and add `with-fuel` (after: T2)
+- [x] T9 Run each `deftest` under default fuel and memory limits and add `with-fuel` (after: T2)
 - [ ] T10 Add `(requires pipe)` so a runner built without the feature reports the file as skipped (after: T3)
 - [ ] T11 Add the coverage map: scan spec files for every builtin and special form, read the names from `klisp` (a minimal public accessor if none exists; stop and ask if that is judged too wide), fail unless listed with a reason in `specs/uncovered.txt`, and seed that file with every name not yet specified (after: T3)
 - [x] T12 Include each `docs/guide/` page into rustdoc as `README.md` is and fix any Rust block that no longer compiles or passes

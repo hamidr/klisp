@@ -10,6 +10,7 @@ mod closure;
 mod deftest;
 mod harness;
 mod literal;
+mod meter;
 #[cfg(feature = "pipe")]
 mod pipes;
 mod placement;
@@ -114,7 +115,8 @@ pub enum FailureKind {
     /// `runtime-error?` is rejected here too, since it would match any message.
     /// A `with-commands` script that is not command and literal pairs, or whose
     /// arguments do not fit the command's declared parameters, is rejected here,
-    /// as are `with-stubs` stubs that are not a map keyed by names.
+    /// as are `with-stubs` stubs that are not a map keyed by names and a
+    /// `with-fuel` amount that is not a positive int literal.
     NotLiteral(String),
     /// `signature?` named no public boundary-typed function of the spec module.
     UnknownFunction(String),
@@ -147,7 +149,8 @@ pub enum FailureKind {
     /// diagnostic message.
     NotLifted(String),
     /// `runtime-error?` was written somewhere other than directly in a `deftest`
-    /// or in a `testing` block that is itself direct, or `with-stubs` somewhere
+    /// or in a `testing` or `with-fuel` block that is itself direct, or
+    /// `with-stubs` somewhere
     /// other than directly in a `deftest` or in a `testing`, `with-commands` or
     /// `with-stubs` block that is itself direct: for example inside `let`,
     /// `fn`, `match`, `if`, `is`, a user macro call, a helper function, a
@@ -211,8 +214,69 @@ pub enum FailureKind {
     /// `deftest` could not run: written so it compiled to no deftest function, or
     /// produced by a macro instead of written at the top level. As a file-level
     /// failure at an `include`, the runner could not read that fixture to check
-    /// it for misplaced forms although klisp declared the spec file.
+    /// it for misplaced forms although klisp declared the spec file. A
+    /// `with-fuel` amount larger than its enclosing budget, which would not
+    /// lower it, stops the `deftest` here too before the body runs.
     Error(String),
+    /// The `deftest` ran out of a limit and stopped there; it never passes. The
+    /// failure's assertion and line name the budget that ran out: the `deftest`
+    /// for its own fuel, memory or command cap, or the `(with-fuel n ...)` block
+    /// whose fuel ran out.
+    LimitExceeded(Limit),
+}
+
+/// Fuel a `deftest` may spend in all, across its own steps, its `with-stubs`
+/// stub calls and its `runtime-error?` lifts: klisp's [`klisp::DEFAULT_FUEL`].
+pub const DEFAULT_SPEC_FUEL: u64 = klisp::DEFAULT_FUEL;
+
+/// Bytes of klisp heap a `deftest` may hold charged at once, across its own
+/// steps, its stub calls, its `runtime-error?` lifts and each pipe it awaits:
+/// two `Value` slots for each unit of [`DEFAULT_SPEC_FUEL`], so only allocation
+/// that outpaces fuel, such as records with long field names, reaches it.
+pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Host commands, the runner's own `spec/` commands included, a `deftest` may
+/// issue. Each one adds an entry to the journal the runner keeps in Rust, which
+/// neither fuel nor the memory budget sees, so this cap bounds it.
+pub const MAX_COMMANDS: usize = 2_048;
+
+/// A limit a `deftest` ran out of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Limit {
+    /// The fuel budget ran out: [`DEFAULT_SPEC_FUEL`] for the `deftest`, or `n`
+    /// for `(with-fuel n ...)`.
+    Fuel {
+        /// The budget's size.
+        budget: u64,
+    },
+    /// The klisp heap charged at once reached [`DEFAULT_MEMORY_BYTES`].
+    Memory {
+        /// The cap in bytes.
+        bytes: usize,
+    },
+    /// The `deftest` issued more than [`MAX_COMMANDS`] commands.
+    Commands {
+        /// The cap.
+        max: usize,
+    },
+}
+
+impl std::fmt::Display for Limit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Limit::Fuel { budget } => write!(f, "out of fuel: the budget of {budget} ran out"),
+            Limit::Memory { bytes } => {
+                write!(f, "out of memory: the cap of {bytes} bytes was reached")
+            }
+            Limit::Commands { max } => {
+                write!(
+                    f,
+                    "too many commands: the cap of {max} commands was reached"
+                )
+            }
+        }
+    }
 }
 
 /// Result of [`run`]: every spec file found, sorted by path.
@@ -243,15 +307,23 @@ pub struct Report {
 /// else, and empty diagnostic text, as [`FailureKind::NotLiteral`].
 ///
 /// `(runtime-error? "<message text>" expr)` may appear only directly in a
-/// `deftest`, or directly in a `testing` block that is itself direct, with no
-/// `let`, `fn`, branch, call or other macro in between. The runner lifts `expr`
+/// `deftest`, or directly in a `testing` or `with-fuel` block that is itself
+/// direct, with no `let`, `fn`, branch, call or other macro in between. The
+/// runner lifts `expr`
 /// into its own function, declared after the spec module's own definitions
 /// under a generated name that no symbol in the spec file, its included
 /// fixtures or the dialect's preludes uses, so it sees them but no `let`
-/// locals, and calls it under the same limits as a `deftest`. It passes
+/// locals, and calls it with what is left of the `deftest`'s budget (see
+/// Limits below). It passes
 /// when the call ends in a runtime error (a `CallError::Body`) whose message
-/// contains the expected text. Returning a value, suspending on any command, or
-/// stopping for another reason (fuel, memory, an IO failure) fails it as
+/// contains the expected text. Running out of the fuel of an enclosing
+/// `with-fuel` counts as a runtime error with the message
+/// `out of fuel: the budget of <n> ran out`, so
+/// `(with-fuel 1000 (runtime-error? "out of fuel" expr))` asserts that `expr`
+/// needs more than what is left of 1000. Running out of the `deftest`'s own
+/// fuel or memory stops the `deftest` with [`FailureKind::LimitExceeded`]
+/// instead, never a pass. Returning a value, suspending on any command, or
+/// stopping for another reason (an IO failure) fails it as
 /// [`FailureKind::NoRuntimeError`]; an expression that does not declare there
 /// fails as [`FailureKind::NotLifted`]. Every `runtime-error?` written anywhere
 /// else, including code that never runs, helpers and macro templates, in the
@@ -311,7 +383,10 @@ pub struct Report {
 /// the host dialect declares (with the `pipe` feature, also pipe sources); each
 /// value is a function expression the runner lifts into its own function in the
 /// spec module, as for `runtime-error?`, so it sees module definitions but no
-/// `let` locals, and calls under the same limits as a `deftest`. So that a
+/// `let` locals, and calls it with what is left of the `deftest`'s budget,
+/// charging the fuel it spends to the `deftest` and to every open `with-fuel`;
+/// a stub that runs a budget out stops the `deftest` with
+/// [`FailureKind::LimitExceeded`] naming that budget. So that a
 /// stub never sees a local binding, which its lifted function would silently
 /// resolve to a module definition of the same name, `with-stubs` may sit only
 /// directly in a `deftest`, or directly in a `testing`, `with-commands` or
@@ -340,11 +415,38 @@ pub struct Report {
 ///
 /// With the `pipe` feature the runner is the pipe host: a pipe terminal the
 /// body awaits runs to its result on `klisp-lazyflow` with its default
-/// `PipeLimits`, its pipe sources and the commands its stage callbacks issue
+/// `PipeLimits` and [`DEFAULT_MEMORY_BYTES`] as their memory cap, its pipe
+/// sources and the commands its stage callbacks issue
 /// answered by the stubs in effect, and a failed pipe fails the terminal so
 /// `fails?` and `io/catch` see it. A pipe source or a stage command no stub
 /// answers, including assertions inside stage callbacks, stops the `deftest`
-/// with a [`FailureKind::Error`].
+/// with a [`FailureKind::Error`]. Stage callbacks spend lazyflow's fuel, not
+/// the `deftest`'s, since lazyflow does not report what a terminal spent: a
+/// pipe limit (`pipe budget exceeded: ...`) fails the terminal, which
+/// `fails?` and `io/catch` can catch. The stubs answering a pipe's sources and
+/// stage commands spend the `deftest`'s fuel as anywhere else, and running
+/// that out stops the `deftest`.
+///
+/// Limits: each `deftest` has one fuel budget of [`DEFAULT_SPEC_FUEL`] and one
+/// memory cap of [`DEFAULT_MEMORY_BYTES`], shared by its own steps, its stub
+/// calls and its `runtime-error?` lifts, and may issue at most
+/// [`MAX_COMMANDS`] commands. Fuel bounds klisp's work; the command cap bounds
+/// the runner's, since every command grows the journal the runner keeps in
+/// Rust and checks again at each step, which fuel does not see. A `deftest`
+/// that runs out of any of them stops with [`FailureKind::LimitExceeded`] and
+/// never passes. `(with-fuel n body ...)` runs `body` with at most `n` more
+/// fuel, counted from where the block opens and still within every enclosing
+/// budget; `n` must be a positive int literal no larger than the enclosing
+/// budget's size (the `deftest`'s, or the enclosing `with-fuel`'s), or the
+/// `deftest` stops before the body runs with [`FailureKind::NotLiteral`] or
+/// [`FailureKind::Error`]. Running a `with-fuel` budget out stops the
+/// `deftest` with [`FailureKind::LimitExceeded`] at the `with-fuel`'s line,
+/// except inside a `runtime-error?` directly in it, which matches it as text.
+/// A lift is charged to the `deftest`'s budget only, so a lift that runs a
+/// `with-fuel` out leaves the rest of that block its fuel. `with-fuel` binds no
+/// names and works anywhere `is` does, including `let` and callbacks; the
+/// enclosing budget comes back when the body returns or is left by a failure
+/// caught outside the block.
 ///
 /// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
 /// anything outside it, replacing any loader `dialect` has. Included fixture

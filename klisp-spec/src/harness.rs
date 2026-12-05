@@ -155,7 +155,7 @@ fn render_failure(file: &str, failure: &Failure) -> String {
                 .to_string(),
         ),
         FailureKind::Misplaced => lines.push(
-            "  runtime-error? must sit directly in a deftest or testing block, where it runs as its own call"
+            "  runtime-error? must sit directly in a deftest, testing or with-fuel block, where it runs as its own call"
                 .to_string(),
         ),
         FailureKind::ScriptMismatch {
@@ -202,6 +202,7 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             "  the stub for `{command}` was refused when lifted into the spec module: {diagnostic}"
         )),
         FailureKind::Error(message) => lines.push(format!("  error: {message}")),
+        FailureKind::LimitExceeded(limit) => lines.push(format!("  limit: {limit}")),
     }
     lines.join("\n")
 }

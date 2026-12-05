@@ -11,6 +11,7 @@ const RUNTIME_ERROR: &str = "runtime-error?";
 const TESTING: &str = "testing";
 const WITH_STUBS: &str = "with-stubs";
 const WITH_COMMANDS: &str = "with-commands";
+const WITH_FUEL: &str = "with-fuel";
 
 #[derive(Default)]
 pub(crate) struct Placement {
@@ -103,6 +104,10 @@ impl Walk {
                 self.path.push(label_text(label));
                 body.iter().for_each(|item| self.direct(item, in_block));
                 self.path.pop();
+            }
+            Some((WITH_FUEL, [fuel, body @ ..])) => {
+                self.nested(fuel);
+                body.iter().for_each(|item| self.direct(item, in_block));
             }
             Some((WITH_STUBS, [stubs, body @ ..])) => {
                 self.nested(stubs);

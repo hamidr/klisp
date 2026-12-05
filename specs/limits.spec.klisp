@@ -1,0 +1,23 @@
+(defn spin-to [n] (loop [i 0] (if (< i n) (recur (+ i 1)) i)))
+
+(defn forever [i] (if (< i 0) i (forever (+ i 1))))
+
+(deftest with-fuel-lowers-the-budget
+  (testing "a body that fits its fuel passes"
+    (with-fuel 1000
+      (is (= 10 (spin-to 10)))))
+  (testing "an expression needing more runs out of fuel as its own call"
+    (with-fuel 1000
+      (runtime-error? "out of fuel" (spin-to 100000))
+      (runtime-error? "out of fuel" (forever 0))
+      (is (= 10 (spin-to 10)))))
+  (testing "a nested block lowers it further"
+    (with-fuel 5000
+      (with-fuel 100
+        (runtime-error? "out of fuel" (spin-to 100)))
+      (is (= 100 (spin-to 100))))))
+
+(deftest the-budget-comes-back-after-a-block
+  (let [x (with-fuel 500 (spin-to 10))]
+    (is (= 10 x)))
+  (is (= 20000 (spin-to 20000))))

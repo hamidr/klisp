@@ -7,7 +7,8 @@ use klisp::{
 };
 
 use crate::FailureKind;
-use crate::deftest::{RUNNER_NAMESPACE, spec_limits};
+use crate::deftest::RUNNER_NAMESPACE;
+use crate::meter::{Grant, Halt, MemoryCap};
 use crate::placement::syntax_text;
 use crate::script::Answer;
 
@@ -29,22 +30,36 @@ pub(crate) struct Stub {
 }
 
 impl Stub {
-    pub(crate) fn answer(&self, args: &[Value]) -> Result<Answer, String> {
-        match self
+    pub(crate) fn answer(
+        &self,
+        args: &[Value],
+        grant: Grant,
+        memory: &MemoryCap,
+    ) -> (Result<Answer, Halt>, u64) {
+        let outcome = self
             .function
-            .step(args, &Journal::new(), &spec_limits())
-            .result
-        {
+            .step(args, &Journal::new(), &grant.limits(memory));
+        let answer = match outcome.result {
             Ok(StepResult::Command { mut command, .. }) if command.name == ANSWER_COMMAND => {
-                command
-                    .args
-                    .pop()
-                    .map(Answer::Value)
-                    .ok_or_else(|| format!("the stub for `{}` answered with no value", self.name))
+                command.args.pop().map(Answer::Value).ok_or_else(|| {
+                    Halt::Error(format!(
+                        "the stub for `{}` answered with no value",
+                        self.name
+                    ))
+                })
             }
             Err(CallError::Body { reason, .. }) => Ok(Answer::Fail(reason)),
-            other => Err(format!("the stub for `{}` {}", self.name, ended(other))),
-        }
+            Err(error) => match grant.exhausted(&error) {
+                Some(exhausted) => Err(Halt::Exhausted(exhausted)),
+                None => Err(self.ended(Err(error))),
+            },
+            other => Err(self.ended(other)),
+        };
+        (answer, outcome.fuel_used)
+    }
+
+    fn ended(&self, outcome: Result<StepResult, CallError>) -> Halt {
+        Halt::Error(format!("the stub for `{}` {}", self.name, ended(outcome)))
     }
 }
 
@@ -56,7 +71,6 @@ fn ended(outcome: Result<StepResult, CallError>) -> String {
         Ok(StepResult::Done(_)) => "returned without answering".to_string(),
         #[cfg(feature = "pipe")]
         Ok(StepResult::Pipe { .. }) => "awaited a pipe instead of answering".to_string(),
-        Err(CallError::Fuel) => "ran out of fuel before answering".to_string(),
         Err(CallError::IoError(failure)) => {
             format!("failed with {} instead of answering", Value::text(&failure))
         }

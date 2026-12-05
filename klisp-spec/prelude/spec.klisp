@@ -12,6 +12,8 @@
                             :line (syntax/line ?expr)})))
   ([(testing ?label ?body ...)]
    (spec/do (! (spec/enter ?label)) (spec/direct ?body) ... (! (spec/leave))))
+  ([(with-fuel ?fuel ?body ...)]
+   (with-fuel ?fuel (spec/direct ?body) ...))
   ([?form]
    ?form))
 
@@ -69,6 +71,15 @@
                               (fn [_] (io/done (spec/do ?first ?body ...))))
                      (fn [why] (io/then (spec/end-stubs) (fn [_] (io/fail why))))))]
      (spec/do (! (spec/end-stubs)) result))))
+
+(defsyntax with-fuel
+  ([?fuel ?first ?body ...]
+   (let [result (! (io/catch
+                     (io/then (spec/with-fuel {:fuel (syntax/text ?fuel)
+                                               :line (syntax/line ?fuel)})
+                              (fn [_] (io/done (spec/do ?first ?body ...))))
+                     (fn [why] (io/then (spec/end-fuel) (fn [_] (io/fail why))))))]
+     (spec/do (! (spec/end-fuel)) result))))
 
 (defsyntax refused?
   ([?expected ?source]
