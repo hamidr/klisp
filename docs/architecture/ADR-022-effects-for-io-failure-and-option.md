@@ -1,7 +1,7 @@
 ---
 id: ADR-022
 title: Effects for IO, failure and optional values with inferred effect rows
-status: proposed
+status: accepted
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Replace (io T) values and io combinators with fixed io, fail and option effects tracked in inferred effect rows
