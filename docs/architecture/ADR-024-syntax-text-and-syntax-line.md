@@ -19,9 +19,9 @@ ADR-023's spec runner must receive the expected side of
 cannot approve itself, and it needs each assertion's `file:line` for
 failure reports. Neither is possible today:
 
-- `quote` builds a list and evaluates each element (`src/lower.rs:844-854`):
-  `'((+ 1 2) 4)` is `[3 4]`, and `'x` is refused.
-- `defsyntax` pattern leaves match any atom kind (`src/macros.rs:397-425`),
+- `quote` builds a list and evaluates each element (`src/lower.rs:843-853`):
+  `'((+ 1 2) 4)` is the list `(3 4)`, and `'x` is refused.
+- A `defsyntax` pattern variable matches any form (`src/macros.rs:399-402`),
   so a macro cannot test whether a form is a literal or turn it into text.
 - A host command carries only a name and arguments (`Command` in
   `src/io.rs`), no source position.
@@ -42,7 +42,9 @@ the host.
 2. **Compile time, usable anywhere.** Lowering replaces each form by its
    literal, in ordinary code and in macro templates alike. X is never
    evaluated or type-checked, so `(syntax/text (undefined-thing 1))` is
-   just text.
+   just text. Because the literal replaces the form during lowering, X
+   adds no reference to the module's dependency analysis, which runs on
+   lowered code (`collect_free_refs`, `src/typer.rs:451`).
 3. **No expansion inside.** The macro expander does not expand macro calls
    inside X (`expand_node`/`expand_compound`, `src/macros.rs:932`), so the
    text shows what the author wrote.
@@ -81,6 +83,9 @@ the host.
   text; forms from the call site, which `is` relies on, are unaffected.
 - The line of a template-built form is the macro call's line, which can
   surprise a macro author who expects the template's own line.
+- `format_syntax` prints a form the reader marks unsupported as `nil`, so
+  the text round-trips only for forms klisp can represent; the spec
+  runner rejects anything but a literal regardless.
 
 ## Measurement plan
 
@@ -98,12 +103,13 @@ cargo test --doc --all-features
 - Core forms: the zero-feature test run passes, including tests that
   `(syntax/text (+ 1 2))` is `"(+ 1 2)"`, `syntax/line` gives the form's
   start line, an unknown symbol inside X is no error, a wrong arity is a
-  diagnostic, and a `def` named `syntax/x` is refused.
+  diagnostic, and a `let` binding named `syntax/x` is refused.
 - Round trip: a property test shows `parse_form` of `(syntax/text X)`
   reproduces X for generated literals (numbers, strings, chars, keywords,
   lists, vectors, sets, maps).
 - Macros: the all-features run passes tests that a macro call inside X is
   not expanded, a `?x` bound at the call site reports its own line, and a
-  template-built form reports the macro call's line.
+  template-built form reports the macro call's line, and a `def` or
+  `defsyntax` named `syntax/x` is refused (`def` needs `modules`).
 - Docs: the guide's language and macro pages describe both forms, and the
   doctest run passes.
