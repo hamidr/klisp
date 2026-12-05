@@ -12,6 +12,40 @@ pub(crate) fn expected_value(text: &str) -> Result<Value, String> {
     }
 }
 
+pub(crate) fn text_literal(text: &str) -> Result<String, String> {
+    match expected_value(text)? {
+        Value::Text(raw) => unescape(&raw),
+        _ => Err(format!("`{text}` is not a text literal")),
+    }
+}
+
+fn unescape(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            other => return Err(format!("`\\{}` is not a text escape", other.unwrap_or(' '))),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn symbol_name(text: &str) -> Result<&str, String> {
+    match parse_form(text, SourceLimits::default()).map(|form| form.kind) {
+        Ok(SyntaxKind::Symbol(_)) => Ok(text),
+        _ => Err(format!("`{text}` is not a function name")),
+    }
+}
+
 fn literal_value(form: &Syntax) -> Result<Value, String> {
     match &form.kind {
         SyntaxKind::Int(n) => Ok(Value::Int(*n)),
@@ -89,7 +123,25 @@ mod tests {
 
     use klisp::{Key, Value};
 
-    use super::expected_value;
+    use super::{expected_value, symbol_name, text_literal};
+
+    #[test]
+    fn given_a_text_literal_with_escapes_when_read_as_text_then_the_escapes_are_decoded() {
+        assert_eq!(
+            text_literal(r#""say \"hi\"\n\\ \t""#),
+            Ok("say \"hi\"\n\\ \t".to_string())
+        );
+        assert!(text_literal("1").is_err());
+        assert!(text_literal("s").is_err());
+    }
+
+    #[test]
+    fn given_a_symbol_or_another_form_when_read_as_a_function_name_then_only_the_symbol_is_accepted()
+     {
+        assert_eq!(symbol_name("sum-of-squares"), Ok("sum-of-squares"));
+        assert!(symbol_name("(inc 1)").is_err());
+        assert!(symbol_name("\"inc\"").is_err());
+    }
 
     #[test]
     fn given_atom_literals_when_decoded_then_values_are_built_in_rust() {

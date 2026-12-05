@@ -73,6 +73,47 @@ fn given_a_name_filter_when_the_trials_run_then_only_the_matching_deftest_runs()
 }
 
 #[test]
+fn given_failing_signature_and_refused_assertions_when_reported_then_each_failure_says_what_differed()
+ {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-assertions");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("checks.spec.klisp"),
+        "(deftest checks\n  (signature? \"(int) -> int\" missing)\n  (refused? \"found text\" \"(def ok (fn [] 1))\")\n  (refused? \"found text\" \"(def ok (fn [] (\"))",
+    )
+    .unwrap();
+
+    let entries = run(&Dialect::new(), &dir).unwrap().entries();
+
+    let message = entries[0].failure.as_deref().expect("a failure message");
+    assert!(
+        message.contains("checks.spec.klisp:2: (signature? \"(int) -> int\" missing)"),
+        "{message}"
+    );
+    assert!(
+        message.contains("no public boundary-typed function `missing`"),
+        "{message}"
+    );
+    assert!(
+        message.contains("checks.spec.klisp:3: (refused?"),
+        "{message}"
+    );
+    assert!(
+        message.contains("expected: refused with a diagnostic containing \"found text\"\n  actual: the source declared"),
+        "{message}"
+    );
+    assert!(
+        message.contains("checks.spec.klisp:4: (refused?"),
+        "{message}"
+    );
+    assert!(
+        message.contains("expected: \"found text\"\n  actual: \""),
+        "{message}"
+    );
+}
+
+#[test]
 fn given_a_refused_spec_file_when_reported_then_it_is_one_failing_entry_named_by_its_path() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-refused");
     let _ = fs::remove_dir_all(&dir);

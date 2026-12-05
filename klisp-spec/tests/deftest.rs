@@ -14,8 +14,20 @@ fn fresh_dir(name: &str) -> PathBuf {
 }
 
 fn run_one(name: &str, dialect: &Dialect, source: &str) -> Vec<TestReport> {
+    run_with_fixtures(name, dialect, source, &[])
+}
+
+fn run_with_fixtures(
+    name: &str,
+    dialect: &Dialect,
+    source: &str,
+    fixtures: &[(&str, &str)],
+) -> Vec<TestReport> {
     let dir = fresh_dir(name);
     fs::write(dir.join("one.spec.klisp"), source).unwrap();
+    for (path, text) in fixtures {
+        fs::write(dir.join(path), text).unwrap();
+    }
     let report = run(dialect, &dir).unwrap();
     assert_eq!(report.files.len(), 1);
     assert_eq!(
@@ -298,5 +310,157 @@ fn given_a_runtime_error_inside_testing_when_run_then_the_deftest_fails_at_that_
         matches!(&failed[0].kind, FailureKind::Error(_)),
         "{:?}",
         failed[0].kind
+    );
+}
+
+const INC: &str = "(def inc (fn [x] (+ x 1)))\n";
+
+#[test]
+fn given_the_displayed_signature_when_signature_is_asserted_then_it_passes() {
+    let tests = run_one(
+        "signature-match",
+        &Dialect::new(),
+        &format!(
+            "{INC}(deftest typed\n  (signature? \"(int) -> int\" inc)\n  (signature? \"  (int) -> int \" inc))"
+        ),
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_different_signature_when_signature_is_asserted_then_both_texts_are_reported() {
+    let tests = run_one(
+        "signature-mismatch",
+        &Dialect::new(),
+        &format!(
+            "{INC}(deftest typed\n  (testing \"inc\"\n    (signature? \"(int) -> text\" inc)))"
+        ),
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[Failure {
+            assertion: "(signature? \"(int) -> text\" inc)".to_string(),
+            path: vec!["inc".to_string()],
+            line: 4,
+            kind: FailureKind::Mismatch {
+                expected: "\"(int) -> text\"".to_string(),
+                actual: "\"(int) -> int\"".to_string(),
+            },
+        }]
+    );
+}
+
+#[test]
+fn given_an_unknown_name_when_signature_is_asserted_then_the_failure_names_it() {
+    let tests = run_one(
+        "signature-unknown",
+        &Dialect::new(),
+        &format!("{INC}(deftest typed\n  (signature? \"(int) -> int\" missing))"),
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[Failure {
+            assertion: "(signature? \"(int) -> int\" missing)".to_string(),
+            path: vec![],
+            line: 3,
+            kind: FailureKind::UnknownFunction("missing".to_string()),
+        }]
+    );
+}
+
+const TYPE_ERROR: &str = r#""(def bad (fn [] (+ 1 \"a\")))""#;
+
+#[test]
+fn given_a_source_with_a_type_error_when_refused_is_asserted_with_part_of_its_message_then_it_passes()
+ {
+    let tests = run_one(
+        "refused-match",
+        &Dialect::new(),
+        &format!("(deftest refuses\n  (refused? \"found text\" {TYPE_ERROR}))"),
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_source_that_declares_when_refused_is_asserted_then_it_fails_saying_so() {
+    let tests = run_one(
+        "refused-declares",
+        &Dialect::new(),
+        "(deftest refuses\n  (refused? \"found text\" \"(def ok (fn [] (+ 1 2)))\"))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[Failure {
+            assertion: "(refused? \"found text\" \"(def ok (fn [] (+ 1 2)))\")".to_string(),
+            path: vec![],
+            line: 2,
+            kind: FailureKind::Declared {
+                expected: "found text".to_string(),
+            },
+        }]
+    );
+}
+
+#[test]
+fn given_a_refusal_with_a_different_message_when_refused_is_asserted_then_both_messages_are_reported()
+ {
+    let tests = run_one(
+        "refused-differs",
+        &Dialect::new(),
+        &format!("(deftest refuses\n  (refused? \"unbound symbol\" {TYPE_ERROR}))"),
+    );
+
+    let failed = failures(&tests[0]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].line, 2);
+    assert!(
+        matches!(
+            &failed[0].kind,
+            FailureKind::Mismatch { expected, actual }
+                if expected == "\"unbound symbol\"" && actual.contains("found text")
+        ),
+        "{:?}",
+        failed[0].kind
+    );
+}
+
+#[test]
+fn given_a_refused_source_that_includes_a_fixture_when_refused_is_asserted_then_the_confined_loader_serves_it()
+ {
+    let tests = run_with_fixtures(
+        "refused-include",
+        &Dialect::new(),
+        r#"(deftest refuses
+  (refused? "found text" "(include \"inc.klisp\")\n(def bad (fn [] (inc \"a\")))")
+  (refused? "`../outside.klisp` escapes root directory" "(include \"../outside.klisp\")"))"#,
+        &[("inc.klisp", INC)],
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_non_literal_text_arguments_when_signature_or_refused_is_asserted_then_they_are_rejected() {
+    let tests = run_one(
+        "assertion-non-literal",
+        &Dialect::new(),
+        &format!(
+            "{INC}(deftest authoring\n  (let [s \"(int) -> int\"]\n    (testing \"non-literal\"\n      (signature? s inc)\n      (refused? s {TYPE_ERROR})\n      (refused? \"found text\" s)\n      (refused? \"\" {TYPE_ERROR})\n      (signature? \"(int) -> int\" (inc 1)))))"
+        ),
+    );
+
+    let failed = failures(&tests[0]);
+    let lines: Vec<u32> = failed.iter().map(|failure| failure.line).collect();
+    assert_eq!(lines, vec![5, 6, 7, 8, 9]);
+    assert!(
+        failed
+            .iter()
+            .all(|failure| matches!(failure.kind, FailureKind::NotLiteral(_))),
+        "{failed:?}"
     );
 }

@@ -2,7 +2,7 @@ use std::io;
 use std::path::Path;
 use std::process::ExitCode;
 
-use klisp::Dialect;
+use klisp::{Dialect, Value};
 use libtest_mimic::{Arguments, Failed, Trial};
 
 use crate::{Failure, FailureKind, FileReport, Outcome, Report, TestOutcome, module_name, run};
@@ -111,7 +111,17 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             lines.push(format!("  actual: {actual}"));
         }
         FailureKind::NotLiteral(reason) => {
-            lines.push(format!("  expected side is not a literal: {reason}"));
+            lines.push(format!("  argument is not a literal: {reason}"));
+        }
+        FailureKind::UnknownFunction(name) => lines.push(format!(
+            "  no public boundary-typed function `{name}` in the spec module"
+        )),
+        FailureKind::Declared { expected } => {
+            lines.push(format!(
+                "  expected: refused with a diagnostic containing {}",
+                Value::text(expected)
+            ));
+            lines.push("  actual: the source declared".to_string());
         }
         FailureKind::Error(message) => lines.push(format!("  error: {message}")),
     }

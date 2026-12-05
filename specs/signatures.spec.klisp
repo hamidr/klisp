@@ -1,0 +1,21 @@
+(include "fixtures/numbers.klisp")
+
+(defn shout [^text s] (str s "!"))
+
+(def positive (fn ^(option int) [x] (if (> x 0) x nil)))
+
+(deftest boundary-signatures
+  (testing "inferred from the body"
+    (signature? "(int) -> int" square)
+    (signature? "(int, int) -> int" sum-of-squares))
+  (testing "fixed by hints"
+    (signature? "(text) -> text" shout)
+    (signature? "(int) -> int?" positive)))
+
+(deftest type-errors-refuse-the-module
+  (testing "arithmetic on text"
+    (refused? "found text" "(defn bad [] (+ 1 \"a\"))"))
+  (testing "a call to an unknown function"
+    (refused? "unknown symbol `nope`" "(defn bad [] (nope 1))"))
+  (testing "a misuse of an included fixture"
+    (refused? "found text" "(include \"fixtures/numbers.klisp\")\n(defn bad [] (square \"a\"))")))

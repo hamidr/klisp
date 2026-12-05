@@ -4,15 +4,16 @@ use std::sync::Arc;
 use klisp::{
     BoundaryType, CallError, ChainLimits, Command, CommandSig, CommandType, CompiledFn,
     DEFAULT_FUEL, Dialect, IoCache, Journal, Module, SourceLimits, StepResult, Syntax, SyntaxKind,
-    Value, parse_form, scan_balanced_form,
+    Value, declare_module, parse_form, scan_balanced_form,
 };
 
-use crate::literal::expected_value;
+use crate::literal::{expected_value, symbol_name, text_literal};
 use crate::{Failure, FailureKind, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
 const RUNNER_NAMESPACE: &str = "spec/";
 const DEFTEST_MARKER: &str = "spec/deftest";
+const REFUSED_MODULE: &str = "refused?";
 const MAX_SPEC_STEPS: usize = 65_536;
 
 pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
@@ -36,23 +37,41 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
             vec![CommandType::any_record()],
             CommandType::unit(),
         ))
+        .command(CommandSig::new(
+            "spec/signature?",
+            vec![CommandType::any_record()],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "spec/refused?",
+            vec![CommandType::any_record()],
+            CommandType::unit(),
+        ))
 }
 
-pub(crate) fn run_deftests(module: &Module, source: &str, limits: SourceLimits) -> Vec<TestReport> {
-    let forms = top_level_forms(source, limits);
+pub(crate) fn run_deftests(dialect: &Dialect, module: &Module, source: &str) -> Vec<TestReport> {
+    let forms = top_level_forms(source, dialect.source_limits());
+    let spec = Spec { dialect, module };
     let deftests: BTreeMap<&str, &CompiledFn> = module
         .functions()
         .iter()
         .filter(|(_, function)| is_deftest_function(function))
         .map(|(name, function)| (name.as_str(), function))
         .collect();
-    let mut reports = written_deftests(&forms, &deftests);
+    let mut reports = written_deftests(spec, &forms, &deftests);
     reports.extend(macro_deftests(&forms, &deftests, &reports));
     reports.sort_by_key(|report| report.line);
     reports
 }
 
+#[derive(Clone, Copy)]
+struct Spec<'a> {
+    dialect: &'a Dialect,
+    module: &'a Module,
+}
+
 fn written_deftests(
+    spec: Spec<'_>,
     forms: &[(Syntax, u32)],
     deftests: &BTreeMap<&str, &CompiledFn>,
 ) -> Vec<TestReport> {
@@ -61,7 +80,7 @@ fn written_deftests(
         .filter_map(|(form, line)| Some((deftest_name(form)?, *line)))
         .map(|(name, line)| {
             let outcome = match deftests.get(name.as_str()) {
-                Some(function) => DeftestRun::new(&name, line).run(function),
+                Some(function) => DeftestRun::new(spec, &name, line).run(function),
                 None => error_outcome(
                     &name,
                     line,
@@ -181,6 +200,7 @@ impl Stop {
 }
 
 struct DeftestRun<'a> {
+    spec: Spec<'a>,
     name: &'a str,
     line: u32,
     path: Vec<String>,
@@ -188,8 +208,9 @@ struct DeftestRun<'a> {
 }
 
 impl<'a> DeftestRun<'a> {
-    fn new(name: &'a str, line: u32) -> Self {
+    fn new(spec: Spec<'a>, name: &'a str, line: u32) -> Self {
         DeftestRun {
+            spec,
             name,
             line,
             path: Vec::new(),
@@ -255,9 +276,65 @@ impl<'a> DeftestRun<'a> {
             }
             (Some("is"), [Value::Record(fields)]) => self.check_true(fields)?,
             (Some("is="), [Value::Record(fields)]) => self.check_equal(fields)?,
+            (Some("signature?"), [Value::Record(fields)]) => self.check_signature(fields)?,
+            (Some("refused?"), [Value::Record(fields)]) => self.check_refused(fields)?,
             _ => return Err(format!("no runner answers the command `{}`", command.name)),
         }
         Ok(())
+    }
+
+    fn check_signature(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+        let expected_text = text_field(fields, "expected")?;
+        let name_text = text_field(fields, "name")?;
+        let assertion = format!("(signature? {expected_text} {name_text})");
+        let line = line_field(fields)?;
+        let failure = match (text_literal(expected_text), symbol_name(name_text)) {
+            (Err(reason), _) | (_, Err(reason)) => Some(FailureKind::NotLiteral(reason)),
+            (Ok(expected), Ok(name)) => self.signature_failure(expected.trim(), name),
+        };
+        if let Some(kind) = failure {
+            self.fail(assertion, line, kind);
+        }
+        Ok(())
+    }
+
+    fn signature_failure(&self, expected: &str, name: &str) -> Option<FailureKind> {
+        let Some(function) = self.spec.module.get(name) else {
+            return Some(FailureKind::UnknownFunction(name.to_string()));
+        };
+        let actual = function.signature().to_string();
+        (actual != expected).then(|| FailureKind::Mismatch {
+            expected: Value::text(expected).to_string(),
+            actual: Value::text(&actual).to_string(),
+        })
+    }
+
+    fn check_refused(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+        let expected_text = text_field(fields, "expected")?;
+        let source_text = text_field(fields, "source")?;
+        let assertion = format!("(refused? {expected_text} {source_text})");
+        let line = line_field(fields)?;
+        let failure = match (diagnostic_text(expected_text), text_literal(source_text)) {
+            (Err(reason), _) | (_, Err(reason)) => Some(FailureKind::NotLiteral(reason)),
+            (Ok(expected), Ok(source)) => self.refusal_failure(&expected, &source),
+        };
+        if let Some(kind) = failure {
+            self.fail(assertion, line, kind);
+        }
+        Ok(())
+    }
+
+    fn refusal_failure(&self, expected: &str, source: &str) -> Option<FailureKind> {
+        match declare_module(self.spec.dialect, REFUSED_MODULE, source) {
+            Ok(_) => Some(FailureKind::Declared {
+                expected: expected.to_string(),
+            }),
+            Err(diagnostic) if diagnostic.message.contains(expected) => None,
+            Err(diagnostic) => Some(FailureKind::Mismatch {
+                expected: Value::text(expected).to_string(),
+                actual: Value::text(&diagnostic.message).to_string(),
+            }),
+        }
     }
 
     fn check_true(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
@@ -313,6 +390,16 @@ fn call_stop(error: CallError) -> Stop {
         },
         other => Stop::message(format!("{other:?}")),
     }
+}
+
+fn diagnostic_text(text: &str) -> Result<String, String> {
+    let expected = text_literal(text)?;
+    if expected.trim().is_empty() {
+        return Err(
+            "the expected diagnostic text is empty and would match any refusal".to_string(),
+        );
+    }
+    Ok(expected)
 }
 
 fn field<'v>(fields: &'v BTreeMap<Arc<str>, Value>, name: &str) -> Result<&'v Value, String> {

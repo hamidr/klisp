@@ -71,13 +71,26 @@ pub struct Failure {
 pub enum FailureKind {
     /// The actual value differs from the expected one; both rendered as klisp values.
     Mismatch {
-        /// The expected value: the literal of `(is (= <literal> expr))`, or `true`.
+        /// The expected value: the literal of `(is (= <literal> expr))`, `true`,
+        /// the signature text of `signature?` or the diagnostic text of `refused?`.
         expected: String,
-        /// The value klisp computed.
+        /// The value klisp computed, the function's displayed signature, or the
+        /// refusal's diagnostic message.
         actual: String,
     },
-    /// The expected side of `(is (= <literal> expr))` is not a literal.
+    /// An argument that must be a literal is not one: the expected side of
+    /// `(is (= <literal> expr))`, either text of `refused?`, the signature text
+    /// of `signature?`, or its name side when that is not a symbol. Empty
+    /// diagnostic text in `refused?` is rejected here too, since it would
+    /// match any refusal.
     NotLiteral(String),
+    /// `signature?` named no public boundary-typed function of the spec module.
+    UnknownFunction(String),
+    /// The source given to `refused?` declared instead of being refused.
+    Declared {
+        /// The diagnostic text the refusal was expected to contain.
+        expected: String,
+    },
     /// The body stopped (a runtime error or a command no runner answers), or the
     /// `deftest` could not run: written so it compiled to no deftest function, or
     /// produced by a macro instead of written at the top level.
@@ -100,6 +113,16 @@ pub struct Report {
 /// `(is (= <literal> expr))` the expected side is never evaluated by klisp; the
 /// runner reads its source text, refuses anything but a literal, builds the
 /// value in Rust and compares it with `Value` equality.
+///
+/// `(signature? "(int) -> text" name)` passes when the public boundary-typed
+/// function `name` of the spec module displays exactly that signature, after
+/// trimming; `name` is read as a symbol and never evaluated.
+/// `(refused? "<diagnostic text>" "<source>")` declares `<source>` as a fresh
+/// module with the spec dialect, its confined `include` loader included, and
+/// passes when declaration fails with a diagnostic message containing the
+/// expected text. Both arguments of each must be text literals; the runner
+/// decodes their `\"`, `\\`, `\n`, `\r` and `\t` escapes and rejects anything
+/// else, and empty diagnostic text, as [`FailureKind::NotLiteral`].
 ///
 /// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
 /// anything outside it, replacing any loader `dialect` has. Included fixture
@@ -156,7 +179,7 @@ fn run_spec_file(dialect: &Dialect, dir: &Path, path: PathBuf) -> io::Result<Fil
     let (outcome, tests) = match klisp::declare_module(dialect, &name, &source) {
         Ok(module) => (
             Outcome::Declared,
-            deftest::run_deftests(&module, &source, dialect.source_limits()),
+            deftest::run_deftests(dialect, &module, &source),
         ),
         Err(diagnostic) => (
             Outcome::Refused(diagnostic.render(&name, &source)),
