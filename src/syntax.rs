@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// Default maximum byte length of a declaration (or module with includes).
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
 /// Default maximum nesting depth: each open delimiter (`(`, `[`, `{`) and each
-/// quote (`'`) still waiting for its form counts one level.
+/// quote (`'`) still waiting for its form counts one level. Delimiters inside
+/// strings, character literals, and comments do not count.
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
 /// Bounds on source byte size, nesting depth, and decoded pipe operators.
@@ -18,7 +19,9 @@ pub struct SourceLimits {
     /// Maximum source length in bytes (across all included files combined).
     pub max_bytes: usize,
     /// Maximum nesting depth: each open delimiter (`(`, `[`, `{`) and each
-    /// quote (`'`) still waiting for its form counts one level.
+    /// quote (`'`) still waiting for its form counts one level. Delimiters
+    /// inside strings, character literals, and comments do not count, and the
+    /// error is placed at the delimiter or quote that crosses the limit.
     pub max_nesting: usize,
     /// Maximum expanded operator count for pipes decoded from text snapshots.
     pub max_pipe_operators: usize,
@@ -496,28 +499,11 @@ fn read_error(e: &ReadError) -> Diagnostic {
     }
 }
 
-fn check_limits_with(source: &str, limits: SourceLimits) -> Result<(), Diagnostic> {
-    if source.len() > limits.max_bytes {
+fn check_source_size(source: &str, max_bytes: usize) -> Result<(), Diagnostic> {
+    if source.len() > max_bytes {
         return Err(Diagnostic::unplaced(format!(
-            "declaration is larger than {} bytes",
-            limits.max_bytes
+            "declaration is larger than {max_bytes} bytes"
         )));
-    }
-    let mut depth = 0usize;
-    for b in source.bytes() {
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > limits.max_nesting {
-                    return Err(Diagnostic::unplaced(format!(
-                        "declaration nests forms more than {} levels deep",
-                        limits.max_nesting
-                    )));
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
     }
     Ok(())
 }
@@ -552,7 +538,7 @@ struct ReaderInput<'s> {
 
 impl<'s> ReaderInput<'s> {
     fn new(source: &'s str, limits: SourceLimits) -> Result<Self, Diagnostic> {
-        check_limits_with(source, limits)?;
+        check_source_size(source, limits.max_bytes)?;
         let marks = standalone_quotes(source, limits.max_nesting)?;
         if marks.is_empty() {
             return Ok(Self {

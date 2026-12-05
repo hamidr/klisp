@@ -22,7 +22,9 @@ limits. Builder methods:
 - `with_source_limits(SourceLimits)`: cap source byte size and nesting depth
   (`DEFAULT_MAX_SOURCE_BYTES`, `DEFAULT_MAX_NESTING`). Each open `(`, `[`, `{`
   and each `'` still waiting for its form counts one nesting level, so `''(1)`
-  is three levels deep.
+  is three levels deep. Delimiters inside strings, character literals (`\(`),
+  and comments do not count. The nesting error names the line and column of
+  the delimiter or quote that crosses the limit.
 - `command(CommandSig)` (`io`): register an IO command callable from `^(io T)`
   / `^(io _)` functions.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.

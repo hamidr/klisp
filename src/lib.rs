@@ -168,7 +168,8 @@ impl Dialect {
     }
 
     /// Sets the maximum source byte length and nesting depth for declarations,
-    /// where each open delimiter and each quote awaiting its form counts one level.
+    /// where each open delimiter and each quote awaiting its form counts one level
+    /// (delimiters inside strings, character literals, and comments do not).
     pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
         self.source_limits = limits;
         self

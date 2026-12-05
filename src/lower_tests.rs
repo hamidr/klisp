@@ -839,6 +839,45 @@ fn given_syntax_text_of_a_map_with_a_quoted_value_when_called_then_the_quote_is_
 }
 
 #[test]
+fn given_a_string_literal_of_101_open_parens_when_parsed_or_declared_then_it_is_accepted() {
+    let parens = "(".repeat(101);
+    let form = crate::parse_form(&format!("\"{parens}\""), crate::SourceLimits::default())
+        .expect("brackets inside a string are not nesting");
+    assert_eq!(form.kind, crate::SyntaxKind::Str(parens.as_str().into()));
+    let declared = crate::declare("f", &format!("(fn [] \"{parens}\")")).expect("declare");
+    assert_eq!(declared.signature().to_string(), "() -> text");
+}
+
+#[test]
+fn given_a_comment_of_101_open_parens_when_parsed_then_it_is_accepted() {
+    let source = format!("; {}\n(1)", "(".repeat(101));
+    crate::parse_form(&source, crate::SourceLimits::default())
+        .expect("brackets inside a comment are not nesting");
+}
+
+#[test]
+fn given_char_literal_open_parens_past_the_nesting_limit_when_parsed_then_it_is_accepted() {
+    let source = format!("[{}]", "\\( ".repeat(101));
+    let form = crate::parse_form(&source, crate::SourceLimits::default())
+        .expect("bracket character literals are not nesting");
+    let crate::SyntaxKind::Vector(items) = &form.kind else {
+        panic!("expected a vector, got {form:?}");
+    };
+    assert_eq!(items.len(), 101);
+}
+
+#[test]
+fn given_101_nested_brackets_when_parsed_then_the_bracket_that_crosses_the_limit_is_placed() {
+    let source = format!("(\n{}1{}", "(".repeat(100), ")".repeat(101));
+    let err = crate::parse_form(&source, crate::SourceLimits::default()).unwrap_err();
+    assert_eq!(
+        err.message,
+        "declaration nests forms more than 100 levels deep"
+    );
+    assert_eq!(err.pos, Some(crate::Pos { line: 2, col: 100 }));
+}
+
+#[test]
 fn given_more_quotes_in_a_run_than_the_nesting_limit_when_parsed_then_it_is_the_nesting_diagnostic()
 {
     let source = format!("{}(1)", "'".repeat(101));
