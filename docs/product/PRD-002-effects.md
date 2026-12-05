@@ -4,11 +4,11 @@ title: Effects as klisp's unifying abstraction
 status: proposed
 date: 2026-12-05
 status_date: 2026-12-05
-summary: One effect-and-handler model for IO, failure, optional values and streams, replacing per-family combinators
+summary: One effect model for IO, failure and optional values, replacing per-family combinators
 depends_on: [PRD-001]
 supersedes: []
 superseded_by: []
-phases_total: 4
+phases_total: 3
 phases_done: 0
 ---
 
@@ -48,13 +48,12 @@ covers all four.
 
 ## Prior art
 
-- **Koka**: algebraic effects with inferred effect rows; the model this
-  PRD adopts, including row-polymorphic higher-order functions.
-- **OCaml 5 effects**: one-shot continuations in a production runtime,
-  untyped at the effect level; shows one-shot resumption suffices for IO,
-  generators and async.
-- **Unison abilities**: effects as the only IO mechanism, with handlers
-  written in the language and the runtime as the outermost handler.
+- **Koka**: algebraic effects with inferred effect rows, including
+  row-polymorphic higher-order functions; the model for klisp's rows.
+- **Unison abilities**: the runtime as the outermost handler for IO; the
+  model for commands answered by the host.
+- **Swift typed throws**: a failure's type in the function signature,
+  recovered by matching on the value.
 - **Haskell `mtl` and Scala `cats-effect`**: monad stacks and typeclasses;
   they unify names but keep combinator-style code and argument-order
   friction, and need higher-kinded types.
@@ -88,9 +87,8 @@ covers all four.
 - Replaying a journal under the new model performs nothing and issues the
   same commands in the same order, including inside parallel branches and
   after a failure in one of them.
-- Every declared function's signature names every effect it may perform,
-  and the type checker refuses a function that leaves an effect other than
-  IO or a typed failure unhandled at the host boundary.
+- Every declared function's signature names whether it performs IO and the
+  type of every failure it may raise.
 - The upgrade guide shows a before and after for every removed or renamed
   form, and each "after" snippet runs as a doc test.
 
@@ -98,15 +96,13 @@ covers all four.
 
 In scope:
 
-- One effect model covering IO, failure, optional short-circuit, stream
-  emission, and effects declared by scripts.
+- One effect model covering IO, failure and optional short-circuit.
 - Effects visible in inferred signatures, including through higher-order
-  functions and pipe stages.
-- Handling effects in the language, with clear rules for which effects may
-  reach the host.
+  functions and pipe stage callbacks.
+- Recovering from failures in the language, with clear rules for which
+  effects may reach the host.
 - Parallel execution of independent effectful work with deterministic
   replay.
-- Streams produced by script code and consumed by host-run pipes.
 - Typed failures across the host boundary, including from host commands.
 - A consistent accumulator-first fold, under one name per family.
 - A migration path documented for every breaking change, shipped as one
@@ -114,8 +110,11 @@ In scope:
 
 Out of scope:
 
-- Resuming a handler's continuation more than once (backtracking, list
-  nondeterminism).
+- Effects declared by scripts, and script handlers that resume the code
+  they handle (dependency injection, mocking IO, backtracking). Reconsider
+  when a script needs one.
+- Streams produced by script code (generators); pipe sources stay
+  host-provided.
 - Checkpointing a running pipe mid-stream; pipe terminals stay atomic.
 - Automatic parallelization of independent bindings.
 - Typeclasses, higher-kinded types, or one generic `map` across families.
@@ -136,23 +135,18 @@ the first release.
   from it by matching on that value, in pure code and in IO alike.
 - **R3** An author stops a computation early when an optional value is
   missing, without nesting conditionals.
-- **R4** An author declares an effect of their own and supplies its
-  meaning where the computation is run, so the same logic runs under
-  different interpretations.
-- **R5** An author produces a stream from ordinary code that the host's
-  pipe machinery consumes like any other source.
-- **R6** An author runs independent effectful steps in parallel and gets
+- **R4** An author runs independent effectful steps in parallel and gets
   every result, whatever their types, or the first failure.
-- **R7** A host learns from a function's signature every effect it may
+- **R5** A host learns from a function's signature every effect it may
   perform, before running it.
-- **R8** A host receives script failures and reports command failures as
+- **R6** A host receives script failures and reports command failures as
   typed values, and journals them so replay reproduces them.
-- **R9** A host resumes a suspended function from stored data and replays
-  deterministically, including parallel branches and handled effects.
-- **R10** An author or host upgrading from the previous release finds
+- **R7** A host resumes a suspended function from stored data and replays
+  deterministically, including parallel branches and recovered failures.
+- **R8** An author or host upgrading from the previous release finds
   every breaking change in one guide, and no unmigrated script changes
   behavior without a diagnostic.
-- **R11** Every effect operation, handler clause and parallel branch is
+- **R9** Every effect operation, failure recovery and parallel branch is
   bounded by the same fuel and limits as the rest of the call.
 
 ## Phases
@@ -160,39 +154,37 @@ the first release.
 Each phase depends only on the ones before it. Decisions land in ADRs that
 supersede the affected parts of ADR-001, ADR-005, ADR-008 and ADR-009.
 
-1. **Effect model.** Effects and handlers, inferred effect rows, failure
-   with typed values, option short-circuit, effects declared by scripts,
-   and the host boundary rule; IO values and their combinators removed.
-   Covers R2, R3, R4, R7, R11. Decisions in the umbrella ADR.
+1. **Effect model.** The `io`, `fail` and `option` effects, inferred
+   effect rows including through pipe stage callbacks, failure with typed
+   values and its recovery form, option short-circuit, and the host
+   boundary rule; IO values and their combinators removed. Covers R1, R2,
+   R3, R5, R9. Decisions in the umbrella ADR.
 2. **Parallel effects.** Parallel branches with deterministic replay and
-   fail-fast semantics. Covers R6, R9. Decisions in the `par` ADR.
-3. **Streams and effects.** Script-produced streams and effects inside
-   pipe stages. Covers R1, R5. Decisions in the `pipe/gen` ADR.
-4. **Host API and migration.** Typed failures across the boundary,
+   fail-fast semantics. Covers R4, R7. Decisions in the `par` ADR.
+3. **Host API and migration.** Typed failures across the boundary,
    command failure types, the accumulator-first `reduce` rename, and the
-   upgrade guide. Covers R8, R10. Decisions in the host-API ADR.
+   upgrade guide. Covers R6, R8. Decisions in the host-API ADR.
 
 ## Decisions from the brainstorm
 
-Settled on 2026-12-05; the ADRs record their rationale.
+Settled on 2026-12-05 and narrowed the same day to the three hurts above;
+the ADRs record their rationale.
 
-- Algebraic effects with handlers replace `(io T)` values and every `io/*`
-  combinator, `!`, `io/await`, `io/do`, `action` and the `^(io _)` hint.
-- Predeclared effects: `io`, `fail` (typed `defdata` payload), `option`
-  (`?`, stopping at the enclosing function), `emit`.
-- `(defeffect Name (op [types] ret))`, operations called as `Name/op`, and
-  a `match`-shaped `(handle expr (Name/op [args] k) body ... (return [x]
-  body))`.
-- Handlers resume at most once.
+- Effects replace `(io T)` values and every `io/*` combinator, `!`,
+  `io/await`, `io/do`, `action` and the `^(io _)` hint.
+- The effects are fixed: `io` (answered only by the host), `fail` (typed
+  `defdata` payload, recovered in the script) and `option` (`?`, stopping
+  at the enclosing function).
 - Inferred effect rows on ADR-018's row machinery, row-polymorphic
   everywhere including pipe stage callbacks, displayed as
   `(text) -> int ! {io, fail Err}` and `! {io | e}`.
+- Pipe stage callbacks may perform `io` and `fail`, as stages may perform
+  IO today; a failure in a stage fails the terminal, recoverable around
+  the terminal call; stages with an empty row stay fusible; pipe
+  terminals stay atomic.
 - `(par a b ...)` returns a tuple and `(par/map f xs)` a list; branches
   fail fast, the leftmost failure wins, and commands already issued are
   journaled and their results discarded.
-- `pipe/gen` with `emit` is a VM-run source pulled by klisp-lazyflow; pipe
-  terminals stay atomic; handlers travel with the pipe and are re-installed
-  per stage callback; stages with an empty row stay fusible.
 - Only `io` and `fail E` reach the host; an escaped failure is
   `CallError::Failed(Value)`, replacing `IoError` with no shim;
   `CommandSig::fails` opts a command into typed failures.
@@ -200,19 +192,22 @@ Settled on 2026-12-05; the ADRs record their rationale.
   becomes `pipe/reduce`, with no aliases.
 - `docs/guide/upgrading.md` documents every breaking change.
 
+Deferred by the narrowing, with no hurt stated behind them: `defeffect`
+and `Name/op` operations, a general `handle` form with a resumable
+continuation, the `emit` effect and `pipe/gen`, and script handlers
+travelling with a pipe into klisp-lazyflow.
+
 ## Open questions
 
+- Failure recovery form: a `match`-shaped `(handle expr (fail [e] body)
+  (return [x] body))` that leaves room for script-declared effects later,
+  or a dedicated form that only recovers failures.
 - Journal and cache compatibility: whether journals and `IoCache`
   snapshots written by the previous release must resume under this one,
   or the release declares them incompatible (PRD-001 promises resumption
   only within a major version).
-- Fuel ownership for handler clauses and stage callbacks run inside
+- Fuel ownership for stage callbacks that perform effects inside
   klisp-lazyflow: whose budget they draw from, and how a host bounds them.
-- Sandbox limits on script-declared handlers: maximum handler nesting
-  depth, and whether a host can forbid `defeffect` as it can forbid user
-  macros.
-- Effects across modules: whether `defeffect` follows `def` visibility
-  and `include` sharing, and how a module exports an effect.
 - Interaction with partial application (ADR-017, still unmerged): the
   effect row of a partially applied effectful function.
 - Performance budget: the cost of row inference on declare time and of

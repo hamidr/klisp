@@ -13,7 +13,7 @@ document, then regenerate.
 | # | Title | Status | Phases | Depends On | Summary | Flags |
 | --- | --- | --- | --- | --- | --- | --- |
 | [PRD-001](product/PRD-001-klisp.md) | klisp, an embeddable Clojure-like Lisp for Rust hosts | accepted | 4/4 | -- | An embeddable Clojure-like Lisp for Rust: static types, pure by default, IO only through the host |  |
-| [PRD-002](product/PRD-002-effects.md) | Effects as klisp's unifying abstraction | proposed | 0/4 | PRD-001 | One effect-and-handler model for IO, failure, optional values and streams, replacing per-family combinators |  |
+| [PRD-002](product/PRD-002-effects.md) | Effects as klisp's unifying abstraction | proposed | 0/3 | PRD-001 | One effect model for IO, failure and optional values, replacing per-family combinators |  |
 
 ## ADRs
 

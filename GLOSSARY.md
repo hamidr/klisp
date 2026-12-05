@@ -7,12 +7,12 @@ values that a Rust host executes, journals and resumes.
 
 **Effect**:
 A named set of operations a script may perform without knowing how they are
-answered; io, fail, option and emit are predeclared, and scripts may declare more.
+answered; the effects are io, fail and option, and scripts cannot declare more.
 _Avoid_: side effect, capability, action
 
 **Handler**:
-The part of a script that answers an effect's operations for the code it encloses,
-resuming that code at most once.
+The part of a script that recovers from a failure raised by the code it encloses;
+the host is the handler for io.
 _Avoid_: interceptor, catcher
 
 **Command**:
