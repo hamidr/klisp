@@ -1,7 +1,7 @@
 ---
 id: ADR-023
 title: Specs written in klisp, in clojure.test style, run by a klisp-spec crate
-status: proposed
+status: accepted
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Language behavior is specified in *.spec.klisp files checked by a Rust runner that hosts can reuse; CI runs every gate
