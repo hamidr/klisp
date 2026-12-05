@@ -1,7 +1,7 @@
 ---
 id: ADR-023
 title: Specs written in klisp, in clojure.test style, run by a klisp-spec crate
-status: accepted
+status: implementing
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Language behavior is specified in *.spec.klisp files checked by a Rust runner that hosts can reuse; CI runs every gate
@@ -194,3 +194,42 @@ cargo tree --edges dev
   only spec makes it exit non-zero naming that builtin.
 - CI: a pull request shows every job above green; the nightly workflow
   runs the powerset and fuzz jobs.
+
+## Tasks
+
+- [ ] T1 Create the `klisp-spec` crate (own workspace like `klisp-lazyflow`, path dependency on `klisp` with `io`, `macros` and `modules`, a forwarded `pipe` feature) with `run(&Dialect, dir)` that finds `**/*.spec.klisp` and declares each as a module; `klisp` gains no dev-dependency on it
+- [ ] T2 Add the spec prelude and runner answers for `deftest`, `testing`, `(is expr)` and `(is (= <literal> expr))`: macros expand to assertion commands the runner answers, a non-literal expected side is rejected, values compare with Rust `Value` equality, and runner commands never count toward a scripted journal (after: T1)
+- [ ] T3 Add `klisp_spec::harness()` and `klisp-spec/tests/specs.rs` (`harness = false`) over the repo's `specs/`: one `cargo test` entry per `deftest` named `file::deftest`, failures print `file:line`, the `testing` path and expected versus actual; add the first spec file (after: T2)
+- [ ] T4 Add `signature?` and `refused?` assertions (after: T2)
+- [ ] T5 Add `runtime-error?`, lifted at `deftest` or `testing` level and run as its own call, with an authoring error naming the form anywhere else (after: T2)
+- [ ] T6 Add `fails?` over text failures as `io/catch` produces them today (after: T2)
+- [ ] T7 Add `with-commands` scripted journals: strict order, failure at the first differing index showing both commands (after: T2)
+- [ ] T8 Add `with-stubs` for pipes and pipe sources (after: T7)
+- [ ] T9 Run each `deftest` under default fuel and memory limits and add `with-fuel` (after: T2)
+- [ ] T10 Add `(requires pipe)` so a runner built without the feature reports the file as skipped (after: T3)
+- [ ] T11 Add the coverage map: scan spec files for every builtin and special form, read the names from `klisp` (a minimal public accessor if none exists; stop and ask if that is judged too wide), fail unless listed with a reason in `specs/uncovered.txt`, and seed that file with every name not yet specified (after: T3)
+- [ ] T12 Include each `docs/guide/` page into rustdoc as `README.md` is and fix any Rust block that no longer compiles or passes
+- [ ] T13 Run `klisp` fenced blocks in the docs through the runner: a `deftest` block runs, any other block must declare as a module, `klisp no-run` skips (after: T3, T12)
+- [ ] T14 Migrate `src/builtin_tests.rs` behavior to specs, deleting each migrated Rust test in the same commit and naming what stays in Rust (after: T4, T5, T6, T9)
+- [ ] T15 Migrate `src/typing_tests.rs` behavior to specs, same rules (after: T4)
+- [ ] T16 Migrate `src/call_tests.rs` behavior to specs, same rules (after: T5, T6)
+- [ ] T17 Migrate `src/macro_tests.rs` behavior to specs, same rules (after: T4)
+- [ ] T18 Migrate `src/module_tests.rs` behavior to specs, same rules (after: T4)
+- [ ] T19 Migrate the non-pipe behavior of `src/io_tests.rs` to specs, leaving codecs and snapshot formats in Rust, same rules (after: T7, T8)
+- [ ] T20 Migrate the pipe behavior of `src/io_tests.rs` to `(requires pipe)` specs, same rules (after: T10, T19)
+- [ ] T21 Add the GitHub Actions workflow for push and pull request under Nix: fmt, clippy, `klisp` tests on all features and on the zero-feature build, specs on all features and on `io`, `macros`, `modules`, the lazyflow crate, rustdoc and the coverage map (after: T11, T13)
+- [ ] T22 Add the nightly workflow: the `cargo hack` feature powerset and a time-boxed fuzz run in the nightly shell (after: T21)
+- [ ] T23 Update user-facing docs: `docs/CONTRIBUTING.md` testing and CI sections, a `klisp-spec` section for hosts in `docs/guide/rust-api.md`, and the dependency claim that now omits `imbl` (after: T20, T22)
+- [ ] G1 `cargo test` in the klisp crate passes with no features, and `cargo tree --edges dev` lists no `klisp-spec` (after: T20)
+- [ ] G2 `cargo test --all-features` passes (after: T20)
+- [ ] G3 `cargo test --manifest-path klisp-spec/Cargo.toml` passes (after: T20)
+- [ ] G4 `cargo test --manifest-path klisp-spec/Cargo.toml --all-features` passes (after: T20)
+- [ ] G5 The klisp-spec test listing shows one `file::deftest` entry per `deftest`, and a seeded failing spec prints its `file:line`, `testing` path and expected versus actual (after: T3)
+- [ ] G6 The oracle unit test fails a wrong actual value and shows `(is (= <literal> expr))` never calls klisp's `=` (after: T2)
+- [ ] G7 The klisp-spec tests show `with-commands` failing on a reordered command with its index, and `with-stubs` answering a pipe source (after: T8)
+- [ ] G8 A klisp-spec run without `pipe` reports `(requires pipe)` files as skipped, not failed (after: T10)
+- [ ] G9 `cargo test --doc --all-features` runs every guide Rust block, and the spec run covers every `klisp` block not marked `no-run` (after: T13)
+- [ ] G10 `rg -c '#\[test\]' src/typing_tests.rs src/builtin_tests.rs src/call_tests.rs src/macro_tests.rs src/module_tests.rs` drops to the internals left in Rust, each named in its migration commit (after: T14, T15, T16, T17, T18)
+- [ ] G11 The coverage check exits 0, and removing one builtin's only spec makes it exit non-zero naming that builtin (after: T20, T11)
+- [ ] G12 A pull request shows every CI job green (after: T21)
+- [ ] G13 The nightly workflow runs the powerset and fuzz jobs (after: T22)
