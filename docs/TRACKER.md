@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 003
 
-**Next ADR number:** 025
+**Next ADR number:** 026
 
 ## PRDs
 
@@ -43,3 +43,4 @@ document, then regenerate.
 | [ADR-022](architecture/ADR-022-effects-for-io-failure-and-option.md) | Effects for IO, failure and optional values with inferred effect rows | accepted | -- | ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021, ADR-023 | Replace (io T) values and io combinators with fixed io, fail and option effects tracked in inferred effect rows |  |
 | [ADR-023](architecture/ADR-023-klisp-spec-suite.md) | Specs written in klisp, in clojure.test style, run by a klisp-spec crate | implementing | 5/36 | ADR-003, ADR-004, ADR-009, ADR-024 | Language behavior is specified in *.spec.klisp files checked by a Rust runner that hosts can reuse; CI runs every gate |  |
 | [ADR-024](architecture/ADR-024-syntax-text-and-syntax-line.md) | syntax/text and syntax/line turn a form into its source text and line | implementing | 2/10 | ADR-002 | Two compile-time special forms give a form's canonical source text and start line without evaluating it |  |
+| [ADR-025](architecture/ADR-025-decode-string-escapes-and-bump-artifact-version.md) | Decode string literal escapes at read time and bump the artifact version | proposed | -- | ADR-001, ADR-006, ADR-010, ADR-024 | Text literals decode the reader's five escapes when read, and stored artifacts move to version 2 |  |
