@@ -3,8 +3,7 @@ use std::process::ExitCode;
 use klisp::Dialect;
 
 fn main() -> ExitCode {
-    klisp_spec::harness(
-        &Dialect::new().with_standard_prelude(),
-        concat!(env!("CARGO_MANIFEST_DIR"), "/../specs"),
-    )
+    let dir = std::env::var("KLISP_SPEC_DIR")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../specs").to_string());
+    klisp_spec::harness(&Dialect::new().with_standard_prelude(), dir)
 }
