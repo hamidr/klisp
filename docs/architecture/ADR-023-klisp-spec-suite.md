@@ -5,7 +5,7 @@ status: implementing
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Language behavior is specified in *.spec.klisp files checked by a Rust runner that hosts can reuse; CI runs every gate
-depends_on: [ADR-003, ADR-004, ADR-009]
+depends_on: [ADR-003, ADR-004, ADR-009, ADR-024]
 supersedes: []
 superseded_by: []
 ---
@@ -47,10 +47,13 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
    commands the runner answers as the host, so assertions work anywhere a
    command can be called, including inside `let`, loops and callbacks.
    klisp evaluates the actual side; in `(is (= <literal> expr))` the
-   macro passes the expected side quoted, the runner rejects anything but
-   a literal, and compares with Rust `Value` equality, so a broken `=` or
-   evaluator cannot approve itself. `(is expr)` stays for predicates. The
-   runner's own commands never count toward a scripted journal.
+   macro passes `(syntax/text ?expected)` (ADR-024), the runner re-parses
+   that text with `parse_form`, rejects anything but a literal, builds the
+   value in Rust and compares with Rust `Value` equality, so a broken `=`
+   or evaluator cannot approve itself. Every assertion command also
+   carries `(syntax/line ...)` of its form, which gives failure reports
+   their `file:line`. `(is expr)` stays for predicates. The runner's own
+   commands never count toward a scripted journal.
 3. **Vocabulary.** `=`, a predicate, `(signature? "(int) -> text" name)`,
    `(refused? "<diagnostic text>" "<source>")`, `(runtime-error? "<message
    text>" expr)` and `(fails? <literal> expr)`, a text failure until

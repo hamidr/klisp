@@ -1,7 +1,7 @@
 ---
 id: ADR-024
 title: syntax/text and syntax/line turn a form into its source text and line
-status: proposed
+status: accepted
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Two compile-time special forms give a form's canonical source text and start line without evaluating it
