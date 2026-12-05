@@ -1,6 +1,6 @@
 use crate::ast::{Expr, Hint, Kind, Lambda, Param, Pat, PatKind, Pos, E};
 use crate::diag::Diagnostic;
-use crate::syntax::{Syntax, SyntaxKind};
+use crate::syntax::{format_syntax, Syntax, SyntaxKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -744,6 +744,30 @@ fn node_expr(kind: Kind, pos: Pos) -> E {
     Arc::new(Expr { kind, pos })
 }
 
+fn syntax_literal_form(children: &[Syntax], pos: Pos) -> Res<Option<E>> {
+    let Some((head, rest)) = children.split_first() else {
+        return Ok(None);
+    };
+    let SyntaxKind::Symbol(name) = &head.kind else {
+        return Ok(None);
+    };
+    if !matches!(name.as_ref(), "syntax/text" | "syntax/line") {
+        return Ok(None);
+    }
+    let [form] = rest else {
+        return Err(Diagnostic::new(
+            format!("`{name}` takes exactly one form, found {}", rest.len()),
+            pos,
+        ));
+    };
+    let kind = if name.as_ref() == "syntax/text" {
+        Kind::Text(Arc::from(format_syntax(form)))
+    } else {
+        Kind::Int(i64::from(form.pos.line))
+    };
+    Ok(Some(node_expr(kind, pos)))
+}
+
 fn forbid_hint(item: &Item) -> Res<()> {
     match &item.hint {
         Some((_, pos)) => Err(Diagnostic::new(
@@ -1099,6 +1123,9 @@ impl<'a> Lower<'a> {
     }
 
     fn list_form(&mut self, children: &[Syntax], pos: Pos) -> Res<E> {
+        if let Some(literal) = syntax_literal_form(children, pos)? {
+            return Ok(literal);
+        }
         let items = items(children, self.aliases)?;
         let Some(first) = items.first() else {
             return Err(Diagnostic::new("an empty form is not a call", pos));

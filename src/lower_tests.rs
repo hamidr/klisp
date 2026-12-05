@@ -696,3 +696,46 @@ fn given_unknown_qualified_variant_in_pattern_when_compiled_then_it_is_refused()
         "{err_param}"
     );
 }
+
+#[test]
+fn given_syntax_text_of_a_call_when_called_then_it_is_the_canonical_text_of_the_form() {
+    let c = compiled("f", "(fn [] (syntax/text (+   1\n 2)))");
+    assert_eq!(call(&c, vec![]), Value::text("(+ 1 2)"));
+}
+
+#[test]
+fn given_syntax_line_on_a_multi_line_form_when_called_then_it_is_the_start_line_of_the_form() {
+    let c = compiled("f", "(fn []\n  (syntax/line\n\n    (+ 1\n       2)))");
+    assert_eq!(call(&c, vec![]), Value::Int(4));
+}
+
+#[test]
+fn given_an_unknown_symbol_inside_syntax_text_when_compiled_then_it_is_no_error() {
+    let c = compiled("f", "(fn [] (syntax/text (undefined-thing 1)))");
+    assert_eq!(call(&c, vec![]), Value::text("(undefined-thing 1)"));
+    let c = compiled("g", "(fn [] (syntax/line (undefined-thing 1)))");
+    assert_eq!(call(&c, vec![]), Value::Int(1));
+}
+
+#[test]
+fn given_syntax_text_or_line_with_zero_or_two_forms_when_compiled_then_it_is_a_diagnostic() {
+    for head in ["syntax/text", "syntax/line"] {
+        for (args, found) in [("", 0), (" 1 2", 2)] {
+            let text = refused("f", &format!("(fn [] ({head}{args}))"));
+            assert!(
+                text.contains(&format!(
+                    "line 1, col 8: `{head}` takes exactly one form, found {found}"
+                )),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn given_syntax_text_and_syntax_line_when_typed_then_the_results_are_text_and_int() {
+    let text = crate::declare("f", "(fn [] (syntax/text (+ 1 2)))").expect("declare");
+    assert_eq!(text.signature().to_string(), "() -> text");
+    let line = crate::declare("g", "(fn [] (syntax/line (+ 1 2)))").expect("declare");
+    assert_eq!(line.signature().to_string(), "() -> int");
+}
