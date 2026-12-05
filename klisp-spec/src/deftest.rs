@@ -10,22 +10,24 @@ use klisp::{
 use crate::closure::{Closure, collect_symbols, top_level_forms};
 use crate::literal::{expected_value, symbol_name, text_literal};
 use crate::placement::{Placement, deftest_parts, misplaced_forms};
+use crate::script::{Answer, Script};
 use crate::{Failure, FailureKind, FileFailure, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
-const RUNNER_NAMESPACE: &str = "spec/";
+pub(crate) const RUNNER_NAMESPACE: &str = "spec/";
 const DEFTEST_MARKER: &str = "spec/deftest";
 const REFUSED_MODULE: &str = "refused?";
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
 const MAX_SPEC_STEPS: usize = 65_536;
-const RECORD_COMMANDS: [&str; 7] = [
+const RECORD_COMMANDS: [&str; 8] = [
     "spec/is",
     "spec/is=",
     "spec/signature?",
     "spec/refused?",
     "spec/runtime-error?",
     "spec/fails?",
+    "spec/with-commands",
     LIFTED_COMMAND,
 ];
 
@@ -40,7 +42,17 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
             vec![text],
             CommandType::unit(),
         ))
-        .command(CommandSig::new("spec/leave", vec![], CommandType::unit()));
+        .command(CommandSig::new("spec/leave", vec![], CommandType::unit()))
+        .command(CommandSig::new(
+            "spec/end-commands",
+            vec![],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "spec/left-commands",
+            vec![],
+            CommandType::unit(),
+        ));
     RECORD_COMMANDS.into_iter().fold(dialect, |dialect, name| {
         dialect.command(CommandSig::new(
             name,
@@ -186,18 +198,24 @@ fn mentions(form: &Syntax, name: &str) -> bool {
     }
 }
 
-struct Stop {
-    message: String,
-    line: Option<u32>,
+enum Stop {
+    Error { message: String, line: Option<u32> },
+    Reported,
 }
 
 impl From<String> for Stop {
     fn from(message: String) -> Self {
-        Stop {
+        Stop::Error {
             message,
             line: None,
         }
     }
+}
+
+struct ActiveScript {
+    script: Script,
+    assertion: String,
+    line: u32,
 }
 
 struct DeftestRun<'a> {
@@ -206,6 +224,7 @@ struct DeftestRun<'a> {
     line: u32,
     path: Vec<String>,
     failures: Vec<Failure>,
+    script: Option<ActiveScript>,
 }
 
 impl<'a> DeftestRun<'a> {
@@ -216,17 +235,20 @@ impl<'a> DeftestRun<'a> {
             line,
             path: Vec::new(),
             failures: Vec::new(),
+            script: None,
         }
     }
 
     fn run(mut self, function: &CompiledFn) -> TestOutcome {
-        if let Err(Stop { message, line }) = self.drive(function) {
-            self.failures.push(Failure {
+        match self.drive(function) {
+            Err(Stop::Error { message, line }) => self.failures.push(Failure {
                 assertion: format!("(deftest {})", self.name),
                 path: self.path.clone(),
                 line: line.unwrap_or(self.line),
                 kind: FailureKind::Error(message),
-            });
+            }),
+            Err(Stop::Reported) => {}
+            Ok(()) => self.close_open_script(),
         }
         if self.failures.is_empty() {
             TestOutcome::Passed
@@ -250,10 +272,10 @@ impl<'a> DeftestRun<'a> {
             fuel_spent = fuel_spent.saturating_add(step.fuel_used);
             match step.result.map_err(call_stop)? {
                 StepResult::Done(_) => return Ok(()),
-                StepResult::Command { command, .. } => {
-                    self.answer(&command)?;
-                    journal.push(command.name, command.args, Value::Unit);
-                }
+                StepResult::Command { command, .. } => match self.answer(&command)? {
+                    Answer::Value(value) => journal.push(command.name, command.args, value),
+                    Answer::Fail(reason) => journal.push_error(command.name, command.args, reason),
+                },
                 #[cfg(feature = "pipe")]
                 StepResult::Pipe { terminal, .. } => {
                     return Err(Stop::from(format!(
@@ -265,32 +287,92 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn answer(&mut self, command: &Command) -> Result<(), Stop> {
-        match (
-            command.name.strip_prefix(RUNNER_NAMESPACE),
-            command.args.as_slice(),
-        ) {
-            (Some("deftest"), []) => {}
-            (Some("enter"), [Value::Text(label)]) => self.path.push(label.to_string()),
-            (Some("leave"), []) => {
+    fn answer(&mut self, command: &Command) -> Result<Answer, Stop> {
+        let Some(runner) = command.name.strip_prefix(RUNNER_NAMESPACE) else {
+            return self.scripted_answer(command);
+        };
+        match (runner, command.args.as_slice()) {
+            ("deftest", []) => {}
+            ("enter", [Value::Text(label)]) => self.path.push(label.to_string()),
+            ("leave", []) => {
                 self.path.pop();
             }
-            (Some("is"), [Value::Record(fields)]) => self.check_true(fields)?,
-            (Some("is="), [Value::Record(fields)]) => self.check_equal(fields)?,
-            (Some("signature?"), [Value::Record(fields)]) => self.check_signature(fields)?,
-            (Some("refused?"), [Value::Record(fields)]) => self.check_refused(fields)?,
-            (Some("runtime-error?"), [Value::Record(fields)]) => {
-                self.check_runtime_error(fields)?;
-            }
-            (Some("fails?"), [Value::Record(fields)]) => self.check_fails(fields)?,
-            _ => {
-                return Err(Stop::from(format!(
-                    "no runner answers the command `{}`",
-                    command.name
-                )));
+            ("is", [Value::Record(fields)]) => self.check_true(fields)?,
+            ("is=", [Value::Record(fields)]) => self.check_equal(fields)?,
+            ("signature?", [Value::Record(fields)]) => self.check_signature(fields)?,
+            ("refused?", [Value::Record(fields)]) => self.check_refused(fields)?,
+            ("runtime-error?", [Value::Record(fields)]) => self.check_runtime_error(fields)?,
+            ("fails?", [Value::Record(fields)]) => self.check_fails(fields)?,
+            ("with-commands", [Value::Record(fields)]) => self.start_script(fields)?,
+            ("end-commands" | "left-commands", []) => self.end_script(),
+            _ => return Err(unanswered(command)),
+        }
+        Ok(Answer::Value(Value::Unit))
+    }
+
+    fn scripted_answer(&mut self, command: &Command) -> Result<Answer, Stop> {
+        let active = self.script.as_mut().ok_or_else(|| unanswered(command))?;
+        match active.script.answer(command) {
+            Ok(answer) => Ok(answer),
+            Err(kind) => {
+                let (assertion, line) = (active.assertion.clone(), active.line);
+                self.fail(assertion, line, kind);
+                Err(Stop::Reported)
             }
         }
-        Ok(())
+    }
+
+    fn start_script(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+        let text = text_field(fields, "script")?;
+        let assertion = format!("(with-commands {text} ...)");
+        let line = line_field(fields)?;
+        let script = if self.script.is_some() {
+            Err(FailureKind::Error(
+                "with-commands cannot nest inside another with-commands; list every command in one script"
+                    .to_string(),
+            ))
+        } else {
+            Script::parse(text, self.spec.dialect.commands())
+        };
+        match script {
+            Ok(script) => {
+                self.script = Some(ActiveScript {
+                    script,
+                    assertion,
+                    line,
+                });
+                Ok(())
+            }
+            Err(kind) => {
+                self.fail(assertion, line, kind);
+                Err(Stop::Reported)
+            }
+        }
+    }
+
+    fn close_open_script(&mut self) {
+        if let Some(active) = self.script.take() {
+            let missing = active
+                .script
+                .missing()
+                .map(|(_, command)| format!("; the first missing command is {command}"))
+                .unwrap_or_default();
+            self.fail(
+                active.assertion,
+                active.line,
+                FailureKind::Error(format!(
+                    "the with-commands body was left before the block ended{missing}"
+                )),
+            );
+        }
+    }
+
+    fn end_script(&mut self) {
+        if let Some(active) = self.script.take()
+            && let Some(kind) = active.script.finish()
+        {
+            self.fail(active.assertion, active.line, kind);
+        }
     }
 
     fn check_runtime_error(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
@@ -485,9 +567,13 @@ impl<'a> DeftestRun<'a> {
     }
 }
 
+fn unanswered(command: &Command) -> Stop {
+    Stop::from(format!("no runner answers the command `{}`", command.name))
+}
+
 fn call_stop(error: CallError) -> Stop {
     match error {
-        CallError::Body { reason, pos } => Stop {
+        CallError::Body { reason, pos } => Stop::Error {
             message: reason,
             line: Some(pos.line),
         },

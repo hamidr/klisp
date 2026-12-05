@@ -1087,3 +1087,503 @@ fn given_a_runtime_error_inside_the_action_when_fails_is_asserted_then_the_defte
         failed[0].kind
     );
 }
+
+fn scripted_host() -> Dialect {
+    let text = CommandType::Scalar(BoundaryType::Text);
+    Dialect::new()
+        .command(CommandSig::new(
+            "post",
+            vec![text.clone(), text.clone()],
+            CommandType::Scalar(BoundaryType::Int),
+        ))
+        .command(CommandSig::new(
+            "lookup",
+            vec![text],
+            CommandType::Option(BoundaryType::Text),
+        ))
+}
+
+fn script_mismatch(index: usize, expected: Option<&str>, actual: Option<&str>) -> FailureKind {
+    FailureKind::ScriptMismatch {
+        index,
+        expected: expected.map(str::to_string),
+        actual: actual.map(str::to_string),
+    }
+}
+
+fn script_failure(script: &str, path: &[&str], line: u32, kind: FailureKind) -> Failure {
+    Failure {
+        assertion: format!("(with-commands {script} ...)"),
+        path: path.iter().map(|label| label.to_string()).collect(),
+        line,
+        kind,
+    }
+}
+
+#[test]
+fn given_a_body_issuing_exactly_the_scripted_commands_when_run_then_it_passes_and_the_answers_are_its_command_results()
+ {
+    let tests = run_one(
+        "script-match",
+        &scripted_host(),
+        r#"(deftest posts
+  (let [total (with-commands [(post "u" "hi") 201
+                              (post "u" "bye") 202]
+                (+ (! (post "u" "hi")) (! (post "u" "bye"))))]
+    (is (= 403 total)))
+  (is (= nil (with-commands [(lookup "k") nil] (! (lookup "k")))))
+  (is (= 0 (with-commands [] 0))))
+(deftest sees-answers
+  (is (= 0 (with-commands [(post "u" "hi") 201] (! (post "u" "hi"))))))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        failures(&tests[1]),
+        &[Failure {
+            assertion:
+                "(is (= 0 (with-commands [(post \"u\" \"hi\") 201] (! (post \"u\" \"hi\")))))"
+                    .to_string(),
+            path: vec![],
+            line: 9,
+            kind: FailureKind::Mismatch {
+                expected: "0".to_string(),
+                actual: "201".to_string(),
+            },
+        }]
+    );
+}
+
+#[test]
+fn given_a_wrong_argument_at_index_1_when_run_then_the_deftest_stops_showing_both_commands_at_index_1()
+ {
+    let tests = run_one(
+        "script-wrong-argument",
+        &scripted_host(),
+        r#"(deftest posts
+  (testing "t"
+    (with-commands [(post "u" "hi") 201
+                    (post "u" "bye") 202]
+      (! (post "u" "hi"))
+      (! (post "u" "BYE"))))
+  (is (= 1 2)))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[(post \"u\" \"hi\") 201 (post \"u\" \"bye\") 202]",
+            &["t"],
+            3,
+            script_mismatch(
+                1,
+                Some("(post \"u\" \"bye\")"),
+                Some("(post \"u\" \"BYE\")")
+            ),
+        )]
+    );
+}
+
+#[test]
+fn given_commands_in_another_order_when_run_then_it_fails_at_the_first_differing_index() {
+    let tests = run_one(
+        "script-order",
+        &scripted_host(),
+        r#"(deftest ordered
+  (with-commands [(post "a" "1") 1
+                  (lookup "k") nil
+                  (post "b" "2") 2]
+    (! (post "a" "1"))
+    (! (post "b" "2"))
+    (! (lookup "k"))))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[(post \"a\" \"1\") 1 (lookup \"k\") nil (post \"b\" \"2\") 2]",
+            &[],
+            2,
+            script_mismatch(1, Some("(lookup \"k\")"), Some("(post \"b\" \"2\")")),
+        )]
+    );
+}
+
+#[test]
+fn given_more_or_fewer_commands_than_scripted_when_run_then_the_extra_or_the_missing_command_is_shown()
+ {
+    let tests = run_one(
+        "script-extra-missing",
+        &scripted_host(),
+        r#"(deftest extra
+  (with-commands [(post "u" "hi") 201]
+    (! (post "u" "hi"))
+    (! (post "u" "again"))))
+(deftest missing
+  (with-commands [(post "u" "hi") 201
+                  (lookup "k") nil]
+    (! (post "u" "hi")))
+  (is (= 1 2)))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[(post \"u\" \"hi\") 201]",
+            &[],
+            2,
+            script_mismatch(1, None, Some("(post \"u\" \"again\")")),
+        )]
+    );
+    let missing = failures(&tests[1]);
+    assert_eq!(
+        missing[0],
+        script_failure(
+            "[(post \"u\" \"hi\") 201 (lookup \"k\") nil]",
+            &[],
+            6,
+            script_mismatch(1, Some("(lookup \"k\")"), None),
+        )
+    );
+    assert_eq!(
+        missing.len(),
+        2,
+        "the deftest goes on after the body returns"
+    );
+}
+
+#[test]
+fn given_a_scripted_failing_answer_when_the_body_runs_then_fails_sees_it_and_an_uncaught_one_ends_the_deftest()
+ {
+    let tests = run_one(
+        "script-fail",
+        &scripted_host(),
+        r#"(deftest retries
+  (with-commands [(post "u" "hi") (fail "timeout")
+                  (post "u" "hi") 200
+                  (post "u" "esc") (fail "say \"no\"")]
+    (fails? "timeout" (post "u" "hi"))
+    (is (= 200 (! (post "u" "hi"))))
+    (fails? "say \"no\"" (post "u" "esc"))))
+(deftest uncaught
+  (with-commands [(post "u" "hi") (fail "timeout")]
+    (! (post "u" "hi"))))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        failures(&tests[1]),
+        &[Failure {
+            assertion: "(deftest uncaught)".to_string(),
+            path: vec![],
+            line: 8,
+            kind: FailureKind::Error("uncaught failure \"timeout\"".to_string()),
+        }]
+    );
+}
+
+#[test]
+fn given_runner_commands_inside_the_body_when_run_then_they_never_count_toward_the_script() {
+    let tests = run_one(
+        "script-runner-commands",
+        &scripted_host(),
+        r#"(deftest counted
+  (with-commands [(post "u" "hi") 201]
+    (is (= 1 1))
+    (testing "inner"
+      (is (= 201 (! (post "u" "hi"))))
+      (fails? "boom" (io/fail "boom")))
+    (signature? "(int) -> int" inc)
+    (is true)))
+(def inc (fn [x] (+ x 1)))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_scripted_name_the_host_does_not_declare_or_a_runner_command_when_run_then_it_is_reported_as_unknown()
+ {
+    let tests = run_one(
+        "script-unknown",
+        &scripted_host(),
+        r#"(deftest typo
+  (with-commands [(psot "u" "hi") 201]
+    (! (post "u" "hi")))
+  (is (= 1 2)))
+(deftest runner
+  (with-commands [(spec/leave) unit] 0))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[(psot \"u\" \"hi\") 201]",
+            &[],
+            2,
+            FailureKind::UnknownCommand("psot".to_string()),
+        )]
+    );
+    assert_eq!(
+        failures(&tests[1]),
+        &[script_failure(
+            "[(spec/leave) unit]",
+            &[],
+            6,
+            FailureKind::UnknownCommand("spec/leave".to_string()),
+        )]
+    );
+}
+
+#[test]
+fn given_a_script_that_is_not_command_and_literal_pairs_when_run_then_each_is_rejected_as_not_literal()
+ {
+    let tests = run_one(
+        "script-not-literal",
+        &scripted_host(),
+        r#"(deftest symbol-argument
+  (let [u "u"]
+    (with-commands [(post u "hi") 201] 0)))
+(deftest call-answer
+  (with-commands [(post "u" "hi") (+ 1 2)] 0))
+(deftest odd
+  (with-commands [(post "u" "hi")] 0))
+(deftest not-a-vector
+  (with-commands (post "u" "hi") 0))
+(deftest bare-name
+  (with-commands [post 201] 0))
+(deftest failure-not-text
+  (with-commands [(post "u" "hi") (fail 1)] 0))"#,
+    );
+
+    assert_eq!(tests.len(), 6);
+    for test in &tests {
+        let failed = failures(test);
+        assert_eq!(failed.len(), 1, "{}: {failed:?}", test.name);
+        assert!(
+            matches!(&failed[0].kind, FailureKind::NotLiteral(_)),
+            "{}: {:?}",
+            test.name,
+            failed[0].kind
+        );
+    }
+}
+
+#[test]
+fn given_an_answer_outside_the_declared_result_type_when_run_then_it_is_rejected_before_the_body_runs()
+ {
+    let tests = run_one(
+        "script-answer-type",
+        &scripted_host(),
+        r#"(deftest typed
+  (with-commands [(post "u" "hi") 201
+                  (post "u" "bye") "ok"]
+    (is (= 1 2))))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[(post \"u\" \"hi\") 201 (post \"u\" \"bye\") \"ok\"]",
+            &[],
+            2,
+            FailureKind::AnswerType {
+                index: 1,
+                command: "(post \"u\" \"bye\")".to_string(),
+                answer: "\"ok\"".to_string(),
+            },
+        )]
+    );
+}
+
+#[test]
+fn given_with_commands_in_let_callbacks_and_in_sequence_when_run_then_each_block_has_its_own_script()
+ {
+    let tests = run_one(
+        "script-scopes",
+        &scripted_host(),
+        r#"(deftest scoped
+  (testing "in let"
+    (let [n (with-commands [(post "a" "1") 1] (! (post "a" "1")))]
+      (is (= 1 n))))
+  (testing "in a callback"
+    (is (= '(7 7) (map (fn [x] (with-commands [(post "a" "x") 7] (! (post "a" "x")))) '(1 2))))))
+(deftest sequential
+  (is (= 1 (with-commands [(post "a" "1") 1] (! (post "a" "1")))))
+  (is (= 2 (with-commands [(post "a" "1") 2] (! (post "a" "1"))))))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(tests[1].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_with_commands_nested_in_another_when_run_then_the_deftest_stops_with_an_authoring_error()
+{
+    let tests = run_one(
+        "script-nested",
+        &scripted_host(),
+        r#"(deftest nested
+  (with-commands [(post "a" "1") 1]
+    (with-commands [(post "b" "2") 2]
+      (! (post "b" "2")))))"#,
+    );
+
+    let failed = failures(&tests[0]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(
+        failed[0].assertion,
+        "(with-commands [(post \"b\" \"2\") 2] ...)"
+    );
+    assert_eq!(failed[0].line, 3);
+    assert!(
+        matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("cannot nest")),
+        "{:?}",
+        failed[0].kind
+    );
+}
+
+#[test]
+fn given_a_scripted_failure_caught_outside_the_block_when_commands_are_left_then_the_first_missing_one_fails_the_deftest()
+ {
+    let tests = run_one(
+        "script-escape-missing",
+        &scripted_host(),
+        r#"(deftest caught-outside
+  (fails? "boom"
+    (io/then (io/done 0)
+      (fn [_] (io/done (with-commands [(post "a" "b") (fail "boom") (lookup "k") nil]
+                         (! (post "a" "b"))))))))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[(post \"a\" \"b\") (fail \"boom\") (lookup \"k\") nil]",
+            &[],
+            4,
+            script_mismatch(1, Some("(lookup \"k\")"), None),
+        )]
+    );
+}
+
+#[test]
+fn given_a_block_left_by_a_caught_failure_when_a_later_command_is_issued_then_the_closed_script_never_answers_it()
+ {
+    let tests = run_one(
+        "script-escape-stale",
+        &scripted_host(),
+        r#"(deftest stale
+  (is (= 5 (! (io/catch (io/then (io/done 0)
+                          (fn [_] (io/done (with-commands [(post "a" "b") (fail "boom") (post "c" "d") 9]
+                                             (! (post "a" "b"))))))
+                        (fn [_] (io/done 5))))))
+  (is (= 9 (! (post "c" "d")))))"#,
+    );
+
+    let failed = failures(&tests[0]);
+    assert_eq!(failed.len(), 2, "{failed:?}");
+    assert_eq!(
+        failed[0],
+        script_failure(
+            "[(post \"a\" \"b\") (fail \"boom\") (post \"c\" \"d\") 9]",
+            &[],
+            3,
+            script_mismatch(1, Some("(post \"c\" \"d\")"), None),
+        )
+    );
+    assert!(
+        matches!(&failed[1].kind, FailureKind::Error(message) if message.contains("no runner answers the command `post`")),
+        "{:?}",
+        failed[1].kind
+    );
+}
+
+#[test]
+fn given_a_block_left_by_a_caught_failure_after_its_whole_script_when_another_block_runs_then_both_pass()
+ {
+    let tests = run_one(
+        "script-escape-again",
+        &scripted_host(),
+        r#"(deftest again
+  (fails? "boom" (io/then (io/done 0) (fn [_] (io/done (with-commands [(post "a" "b") (fail "boom")] (! (post "a" "b")))))))
+  (is (= 1 (with-commands [(post "z" "z") 1] (! (post "z" "z"))))))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_script_still_open_when_the_deftest_returns_then_the_deftest_fails_at_the_block() {
+    let tests = run_one(
+        "script-open-at-end",
+        &scripted_host(),
+        "(deftest open\n  (! (spec/with-commands {:script \"[]\" :line 2})))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[script_failure(
+            "[]",
+            &[],
+            2,
+            FailureKind::Error(
+                "the with-commands body was left before the block ended".to_string()
+            ),
+        )]
+    );
+}
+
+#[test]
+fn given_a_command_declared_with_an_option_result_when_scripted_with_a_present_literal_then_the_body_receives_some()
+ {
+    let tests = run_one(
+        "script-option",
+        &scripted_host(),
+        r#"(deftest present
+  (is (= "x" (match (with-commands [(lookup "k") "x"] (! (lookup "k")))
+               nil "none"
+               (some s) s))))
+(deftest wrong-inner-type
+  (with-commands [(lookup "k") 1] 0))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        failures(&tests[1]),
+        &[script_failure(
+            "[(lookup \"k\") 1]",
+            &[],
+            6,
+            FailureKind::AnswerType {
+                index: 0,
+                command: "(lookup \"k\")".to_string(),
+                answer: "1".to_string(),
+            },
+        )]
+    );
+}
+
+#[test]
+fn given_scripted_arguments_outside_the_declared_parameters_when_run_then_the_script_is_rejected_before_the_body_runs()
+ {
+    let tests = run_one(
+        "script-argument-types",
+        &scripted_host(),
+        r#"(deftest arity
+  (with-commands [(post "a") 1] (! (post "a" "b"))))
+(deftest typed-argument
+  (with-commands [(post "a" 2) 1] (! (post "a" "b"))))"#,
+    );
+
+    for test in &tests {
+        let failed = failures(test);
+        assert_eq!(failed.len(), 1, "{}: {failed:?}", test.name);
+        assert!(
+            matches!(&failed[0].kind, FailureKind::NotLiteral(reason) if reason.contains("declared")),
+            "{}: {:?}",
+            test.name,
+            failed[0].kind
+        );
+    }
+}

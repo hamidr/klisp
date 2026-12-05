@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use klisp::Dialect;
+use klisp::{BoundaryType, CommandSig, CommandType, Dialect};
 use klisp_spec::{run, trials};
 use libtest_mimic::Arguments;
 
@@ -185,6 +185,41 @@ fn given_failing_fails_assertions_when_reported_then_each_failure_says_how_the_a
         uncaught
             .contains("fails.spec.klisp:5: (deftest uncaught)\n  error: uncaught failure \"deep\""),
         "{uncaught}"
+    );
+}
+
+#[test]
+fn given_failing_scripted_journals_when_reported_then_each_failure_shows_the_index_and_both_commands()
+ {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-scripts");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("scripts.spec.klisp"),
+        "(deftest reordered\n  (testing \"t\"\n    (with-commands [(post \"a\") 1 (post \"b\") 2]\n      (! (post \"b\")))))\n(deftest missing\n  (with-commands [(post \"a\") 1] 0))\n(deftest extra\n  (with-commands [] (! (post \"a\"))))\n(deftest unknown\n  (with-commands [(psot \"a\") 1] 0))\n(deftest typed\n  (with-commands [(post \"a\") \"one\"] 0))",
+    )
+    .unwrap();
+    let dialect = Dialect::new().command(CommandSig::new(
+        "post",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+
+    let entries = run(&dialect, &dir).unwrap().entries();
+
+    let rendered: Vec<&str> = entries
+        .iter()
+        .map(|entry| entry.failure.as_deref().expect("a failure message"))
+        .collect();
+    assert_eq!(
+        rendered,
+        vec![
+            "scripts.spec.klisp:3: (with-commands [(post \"a\") 1 (post \"b\") 2] ...)\n  testing: t\n  index: 0\n  expected: (post \"a\")\n  actual: (post \"b\")",
+            "scripts.spec.klisp:6: (with-commands [(post \"a\") 1] ...)\n  index: 0\n  expected: (post \"a\")\n  actual: the block ended without issuing it",
+            "scripts.spec.klisp:8: (with-commands [] ...)\n  index: 0\n  expected: no further command\n  actual: (post \"a\")",
+            "scripts.spec.klisp:10: (with-commands [(psot \"a\") 1] ...)\n  the host dialect declares no command `psot`; runner commands (`spec/...`) cannot be scripted",
+            "scripts.spec.klisp:12: (with-commands [(post \"a\") \"one\"] ...)\n  index: 0\n  the answer \"one\" is not of the declared result type of (post \"a\")",
+        ]
     );
 }
 

@@ -10,6 +10,7 @@ mod deftest;
 mod harness;
 mod literal;
 mod placement;
+mod script;
 
 pub use harness::{Entry, harness, trials};
 
@@ -106,6 +107,8 @@ pub enum FailureKind {
     /// when that is not a symbol. The expected side of `fails?` is rejected
     /// here too when it is a literal but not text. Empty expected text in `refused?` or
     /// `runtime-error?` is rejected here too, since it would match any message.
+    /// A `with-commands` script that is not command and literal pairs, or whose
+    /// arguments do not fit the command's declared parameters, is rejected here.
     NotLiteral(String),
     /// `signature?` named no public boundary-typed function of the spec module.
     UnknownFunction(String),
@@ -140,7 +143,38 @@ pub enum FailureKind {
     /// the spec source before anything runs, so code that never runs is
     /// reported too; a `deftest` with this authoring error is not run.
     Misplaced,
-    /// The body stopped (a runtime error or a command no runner answers), or the
+    /// The commands issued inside `with-commands` differ from its script. The
+    /// `deftest` stops at a differing or extra command, since the script holds no
+    /// answer for it, and goes on after a block that ended, by returning or by
+    /// a failure caught outside it, with commands still missing.
+    ScriptMismatch {
+        /// Zero-based position in the script of the first difference, counting
+        /// only host commands: the runner's own `spec/` commands never count.
+        index: usize,
+        /// The scripted command at `index` as klisp call text, or `None` when the
+        /// body issued more commands than scripted.
+        expected: Option<String>,
+        /// The command the body issued at `index` as klisp call text, or `None`
+        /// when the block ended without issuing it.
+        actual: Option<String>,
+    },
+    /// A `with-commands` script names a command the host dialect does not
+    /// declare, or a runner command in the `spec/` namespace, which can never be
+    /// scripted. The `deftest` stops before the body runs.
+    UnknownCommand(String),
+    /// A `with-commands` script answers a command with a literal outside that
+    /// command's declared result type. The `deftest` stops before the body runs.
+    AnswerType {
+        /// Zero-based position of the command in the script.
+        index: usize,
+        /// The scripted command as klisp call text.
+        command: String,
+        /// The scripted answer rendered as a klisp value.
+        answer: String,
+    },
+    /// The body stopped (a runtime error, a command no runner answers, or a
+    /// `with-commands` nested inside another's body), a `with-commands` script
+    /// was still open when the `deftest` returned, or the
     /// `deftest` could not run: written so it compiled to no deftest function, or
     /// produced by a macro instead of written at the top level. As a file-level
     /// failure at an `include`, the runner could not read that fixture to check
@@ -206,6 +240,37 @@ pub struct Report {
 /// the action, or a failure `io/catch` cannot catch (one awaited with `!`
 /// inside a direct-style `^(io T)` function, which runs before the catch is in
 /// place), ends the `deftest` as a [`FailureKind::Error`].
+///
+/// `(with-commands [(post "u" "hi") 200 (lookup "k") nil ...] body ...)` is a
+/// scripted journal: it runs `body` and answers the host commands it issues
+/// from the script, which klisp never evaluates; the runner reads its source
+/// text. The script is a vector of pairs: a call naming a command the host
+/// dialect declares, with literal arguments of its declared parameter count and
+/// types, then the answer, either a literal of the command's declared result
+/// type or `(fail "<text>")`, which fails the command with that text so
+/// `fails?` and `io/catch` see it (text until ADR-022 makes failures typed).
+/// For a command declared with an option result, `nil` answers absent and any
+/// other literal answers it present, as `(some <literal>)`. Literals are built
+/// in Rust as for `(is (= <literal> expr))`, so text escapes stay raw on both
+/// sides. The body must issue exactly the scripted commands in order, compared
+/// by name and argument values; the runner's own `spec/` commands, from
+/// assertions inside the body, never count. The form returns the body's last
+/// value. A different or extra command stops the `deftest` with
+/// [`FailureKind::ScriptMismatch`] at the first differing index, showing both
+/// commands. A script never outlives its block: when the body returns, or is
+/// left by a failure that is caught outside the block, the script closes, and
+/// a scripted command not yet issued is reported the same way as missing while
+/// the `deftest` goes on; a later command is no longer answered by it. A
+/// script that is not command and literal pairs, or whose arguments do not fit
+/// the declared parameters, fails as [`FailureKind::NotLiteral`], a name the
+/// host dialect does not declare (or a `spec/` name) as
+/// [`FailureKind::UnknownCommand`], and an answer outside the declared result
+/// type as [`FailureKind::AnswerType`]; each stops the `deftest` before the
+/// body runs. `with-commands` works anywhere `is` does, including `testing`,
+/// `let` and callbacks, and several may run in sequence; one nested inside
+/// another's body stops the `deftest` with a [`FailureKind::Error`], as does a
+/// script still open when the `deftest` returns. A host command issued outside
+/// any `with-commands` still stops the `deftest` as unanswered.
 ///
 /// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
 /// anything outside it, replacing any loader `dialect` has. Included fixture

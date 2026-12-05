@@ -46,7 +46,7 @@ pub(crate) fn symbol_name(text: &str) -> Result<&str, String> {
     }
 }
 
-fn literal_value(form: &Syntax) -> Result<Value, String> {
+pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
     match &form.kind {
         SyntaxKind::Int(n) => Ok(Value::Int(*n)),
         SyntaxKind::Float(x) => Ok(Value::Float(*x)),

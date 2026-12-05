@@ -154,6 +154,36 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             "  runtime-error? must sit directly in a deftest or testing block, where it runs as its own call"
                 .to_string(),
         ),
+        FailureKind::ScriptMismatch {
+            index,
+            expected,
+            actual,
+        } => {
+            lines.push(format!("  index: {index}"));
+            lines.push(format!(
+                "  expected: {}",
+                expected.as_deref().unwrap_or("no further command")
+            ));
+            lines.push(format!(
+                "  actual: {}",
+                actual
+                    .as_deref()
+                    .unwrap_or("the block ended without issuing it")
+            ));
+        }
+        FailureKind::UnknownCommand(name) => lines.push(format!(
+            "  the host dialect declares no command `{name}`; runner commands (`spec/...`) cannot be scripted"
+        )),
+        FailureKind::AnswerType {
+            index,
+            command,
+            answer,
+        } => {
+            lines.push(format!("  index: {index}"));
+            lines.push(format!(
+                "  the answer {answer} is not of the declared result type of {command}"
+            ));
+        }
         FailureKind::Error(message) => lines.push(format!("  error: {message}")),
     }
     lines.join("\n")

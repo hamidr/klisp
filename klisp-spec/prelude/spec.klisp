@@ -52,6 +52,15 @@
                     :failure (! (io/catch (io/map (fn [_] nil) ?expr)
                                           (fn [failure] (io/done (some failure)))))}))))
 
+(defsyntax with-commands
+  ([?script ?first ?body ...]
+   (let [result (! (io/catch
+                     (io/then (spec/with-commands {:script (syntax/text ?script)
+                                                   :line (syntax/line ?script)})
+                              (fn [_] (io/done (spec/do ?first ?body ...))))
+                     (fn [why] (io/then (spec/left-commands) (fn [_] (io/fail why))))))]
+     (spec/do (! (spec/end-commands)) result))))
+
 (defsyntax refused?
   ([?expected ?source]
    (! (spec/refused? {:expected (syntax/text ?expected)

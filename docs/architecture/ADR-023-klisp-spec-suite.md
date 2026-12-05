@@ -213,7 +213,7 @@ cargo tree --edges dev
 - [x] T4 Add `signature?` and `refused?` assertions (after: T2)
 - [x] T5 Add `runtime-error?`, lifted at `deftest` or `testing` level and run as its own call, with an authoring error naming the form anywhere else (after: T2)
 - [x] T6 Add `fails?` over text failures as `io/catch` produces them today (after: T2)
-- [ ] T7 Add `with-commands` scripted journals: strict order, failure at the first differing index showing both commands (after: T2)
+- [x] T7 Add `with-commands` scripted journals: strict order, failure at the first differing index showing both commands (after: T2)
 - [ ] T8 Add `with-stubs` for pipes and pipe sources (after: T7)
 - [ ] T9 Run each `deftest` under default fuel and memory limits and add `with-fuel` (after: T2)
 - [ ] T10 Add `(requires pipe)` so a runner built without the feature reports the file as skipped (after: T3)
