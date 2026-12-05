@@ -197,7 +197,7 @@ cargo tree --edges dev
 
 ## Tasks
 
-- [ ] T1 Create the `klisp-spec` crate (own workspace like `klisp-lazyflow`, path dependency on `klisp` with `io`, `macros` and `modules`, a forwarded `pipe` feature) with `run(&Dialect, dir)` that finds `**/*.spec.klisp` and declares each as a module; `klisp` gains no dev-dependency on it
+- [x] T1 Create the `klisp-spec` crate (own workspace like `klisp-lazyflow`, path dependency on `klisp` with `io`, `macros` and `modules`, a forwarded `pipe` feature) with `run(&Dialect, dir)` that finds `**/*.spec.klisp` and declares each as a module; `klisp` gains no dev-dependency on it
 - [ ] T2 Add the spec prelude and runner answers for `deftest`, `testing`, `(is expr)` and `(is (= <literal> expr))`: macros expand to assertion commands the runner answers, a non-literal expected side is rejected, values compare with Rust `Value` equality, and runner commands never count toward a scripted journal (after: T1)
 - [ ] T3 Add `klisp_spec::harness()` and `klisp-spec/tests/specs.rs` (`harness = false`) over the repo's `specs/`: one `cargo test` entry per `deftest` named `file::deftest`, failures print `file:line`, the `testing` path and expected versus actual; add the first spec file (after: T2)
 - [ ] T4 Add `signature?` and `refused?` assertions (after: T2)

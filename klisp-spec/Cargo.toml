@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "klisp-spec"
+version = "0.7.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "Runner for klisp spec files (*.spec.klisp) that hosts add as a dev-dependency."
+repository = "https://github.com/hamidr/klisp"
+
+[features]
+pipe = ["klisp/pipe"]
+
+[dependencies]
+klisp = { version = "0.7.1", path = "..", features = ["io", "macros", "modules"] }
