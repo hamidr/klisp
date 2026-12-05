@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use klisp::{Syntax, SyntaxKind};
@@ -9,11 +9,14 @@ use crate::{Failure, FailureKind, FileFailure};
 
 const RUNTIME_ERROR: &str = "runtime-error?";
 const TESTING: &str = "testing";
+const WITH_STUBS: &str = "with-stubs";
+const WITH_COMMANDS: &str = "with-commands";
 
 #[derive(Default)]
 pub(crate) struct Placement {
     pub(crate) deftests: BTreeMap<String, Vec<Failure>>,
     pub(crate) outside: Vec<FileFailure>,
+    pub(crate) direct_stubs: BTreeSet<(u32, String)>,
 }
 
 pub(crate) fn misplaced_forms(closure: &Closure) -> Placement {
@@ -22,7 +25,8 @@ pub(crate) fn misplaced_forms(closure: &Closure) -> Placement {
         let mut walk = Walk::new(form, *line);
         match deftest_parts(form) {
             Some((name, body)) => {
-                body.iter().for_each(|item| walk.direct(item));
+                body.iter().for_each(|item| walk.direct(item, false));
+                placement.direct_stubs.append(&mut walk.direct_stubs);
                 if !walk.found.is_empty() {
                     placement
                         .deftests
@@ -72,6 +76,7 @@ struct Walk {
     line_offset: u32,
     path: Vec<String>,
     found: Vec<Failure>,
+    direct_stubs: BTreeSet<(u32, String)>,
 }
 
 impl Walk {
@@ -80,17 +85,34 @@ impl Walk {
             line_offset: line.saturating_sub(form.pos.line),
             path: Vec::new(),
             found: Vec::new(),
+            direct_stubs: BTreeSet::new(),
         }
     }
 
-    fn direct(&mut self, node: &Syntax) {
+    fn line(&self, node: &Syntax) -> u32 {
+        self.line_offset.saturating_add(node.pos.line)
+    }
+
+    fn direct(&mut self, node: &Syntax, in_block: bool) {
         match call_parts(node) {
-            Some((RUNTIME_ERROR, args)) => args.iter().for_each(|arg| self.nested(arg)),
+            Some((RUNTIME_ERROR, args)) if !in_block => {
+                args.iter().for_each(|arg| self.nested(arg));
+            }
             Some((TESTING, [label, body @ ..])) => {
                 self.nested(label);
                 self.path.push(label_text(label));
-                body.iter().for_each(|item| self.direct(item));
+                body.iter().for_each(|item| self.direct(item, in_block));
                 self.path.pop();
+            }
+            Some((WITH_STUBS, [stubs, body @ ..])) => {
+                self.nested(stubs);
+                self.direct_stubs
+                    .insert((self.line(stubs), syntax_text(stubs)));
+                body.iter().for_each(|item| self.direct(item, true));
+            }
+            Some((WITH_COMMANDS, [script, body @ ..])) => {
+                self.nested(script);
+                body.iter().for_each(|item| self.direct(item, true));
             }
             _ => self.nested(node),
         }
@@ -100,6 +122,10 @@ impl Walk {
         let label = match call_parts(node) {
             Some((RUNTIME_ERROR, args)) => {
                 self.report(node, args);
+                None
+            }
+            Some((WITH_STUBS, [stubs, ..])) => {
+                self.report_stubs(stubs);
                 None
             }
             Some((TESTING, [label, ..])) => Some(label_text(label)),
@@ -138,7 +164,16 @@ impl Walk {
         self.found.push(Failure {
             assertion,
             path: self.path.clone(),
-            line: self.line_offset.saturating_add(checked.pos.line),
+            line: self.line(checked),
+            kind: FailureKind::Misplaced,
+        });
+    }
+
+    fn report_stubs(&mut self, stubs: &Syntax) {
+        self.found.push(Failure {
+            assertion: format!("({WITH_STUBS} {} ...)", syntax_text(stubs)),
+            path: self.path.clone(),
+            line: self.line(stubs),
             kind: FailureKind::Misplaced,
         });
     }

@@ -3,14 +3,14 @@ use std::sync::Arc;
 
 use klisp::{
     BoundaryType, CallError, ChainLimits, Command, CommandSig, CommandType, CompiledFn,
-    DEFAULT_FUEL, Dialect, IoCache, Journal, Module, StepResult, Syntax, SyntaxKind, Value,
-    declare_module,
+    DEFAULT_FUEL, Dialect, IoCache, Journal, StepResult, Syntax, SyntaxKind, Value, declare_module,
 };
 
 use crate::closure::{Closure, collect_symbols, top_level_forms};
 use crate::literal::{expected_value, symbol_name, text_literal};
 use crate::placement::{Placement, deftest_parts, misplaced_forms};
 use crate::script::{Answer, Script};
+use crate::stubs::{Lift, StubFrame, stub_for};
 use crate::{Failure, FailureKind, FileFailure, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
@@ -20,7 +20,7 @@ const REFUSED_MODULE: &str = "refused?";
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
 const MAX_SPEC_STEPS: usize = 65_536;
-const RECORD_COMMANDS: [&str; 8] = [
+const RECORD_COMMANDS: [&str; 9] = [
     "spec/is",
     "spec/is=",
     "spec/signature?",
@@ -28,6 +28,7 @@ const RECORD_COMMANDS: [&str; 8] = [
     "spec/runtime-error?",
     "spec/fails?",
     "spec/with-commands",
+    "spec/with-stubs",
     LIFTED_COMMAND,
 ];
 
@@ -52,6 +53,11 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
             "spec/left-commands",
             vec![],
             CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "spec/end-stubs",
+            vec![],
+            CommandType::unit(),
         ));
     RECORD_COMMANDS.into_iter().fold(dialect, |dialect, name| {
         dialect.command(CommandSig::new(
@@ -65,29 +71,30 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
 pub(crate) fn run_deftests(
     dialect: &Dialect,
     name: &str,
-    module: &Module,
+    functions: &BTreeMap<String, Arc<CompiledFn>>,
     source: &str,
     loader: &dyn Fn(&str) -> Result<String, String>,
 ) -> (Vec<TestReport>, Vec<FileFailure>) {
     let closure = Closure::load(name, source, dialect.source_limits(), loader);
     let taken = taken_names(dialect, &closure);
+    let Placement {
+        deftests: mut misplaced,
+        outside,
+        direct_stubs,
+    } = misplaced_forms(&closure);
     let spec = Spec {
         dialect,
         name,
-        module,
+        functions,
         source,
         taken: &taken,
+        direct_stubs: &direct_stubs,
     };
-    let deftests: BTreeMap<&str, &CompiledFn> = module
-        .functions()
+    let deftests: BTreeMap<&str, &Arc<CompiledFn>> = functions
         .iter()
         .filter(|(_, function)| is_deftest_function(function))
         .map(|(name, function)| (name.as_str(), function))
         .collect();
-    let Placement {
-        deftests: mut misplaced,
-        outside,
-    } = misplaced_forms(&closure);
     let forms = &closure.spec.forms;
     let mut reports = written_deftests(spec, forms, &deftests, &mut misplaced);
     reports.extend(macro_deftests(forms, &deftests, &reports));
@@ -108,15 +115,16 @@ fn taken_names(dialect: &Dialect, closure: &Closure) -> BTreeSet<Arc<str>> {
 struct Spec<'a> {
     dialect: &'a Dialect,
     name: &'a str,
-    module: &'a Module,
+    functions: &'a BTreeMap<String, Arc<CompiledFn>>,
     source: &'a str,
     taken: &'a BTreeSet<Arc<str>>,
+    direct_stubs: &'a BTreeSet<(u32, String)>,
 }
 
 fn written_deftests(
     spec: Spec<'_>,
     forms: &[(Syntax, u32)],
-    deftests: &BTreeMap<&str, &CompiledFn>,
+    deftests: &BTreeMap<&str, &Arc<CompiledFn>>,
     misplaced: &mut BTreeMap<String, Vec<Failure>>,
 ) -> Vec<TestReport> {
     forms
@@ -143,7 +151,7 @@ fn written_deftests(
 
 fn macro_deftests(
     forms: &[(Syntax, u32)],
-    deftests: &BTreeMap<&str, &CompiledFn>,
+    deftests: &BTreeMap<&str, &Arc<CompiledFn>>,
     written: &[TestReport],
 ) -> Vec<TestReport> {
     deftests
@@ -216,6 +224,29 @@ struct ActiveScript {
     script: Script,
     assertion: String,
     line: u32,
+    stubbed: BTreeSet<String>,
+}
+
+impl ActiveScript {
+    fn hinted(&self, kind: FailureKind) -> FailureKind {
+        match kind {
+            FailureKind::ScriptMismatch {
+                index,
+                expected,
+                actual,
+                ..
+            } => FailureKind::ScriptMismatch {
+                stubbed: self
+                    .script
+                    .name_at(index)
+                    .is_some_and(|name| self.stubbed.contains(name)),
+                index,
+                expected,
+                actual,
+            },
+            other => other,
+        }
+    }
 }
 
 struct DeftestRun<'a> {
@@ -225,6 +256,7 @@ struct DeftestRun<'a> {
     path: Vec<String>,
     failures: Vec<Failure>,
     script: Option<ActiveScript>,
+    stubs: Vec<StubFrame>,
 }
 
 impl<'a> DeftestRun<'a> {
@@ -236,10 +268,11 @@ impl<'a> DeftestRun<'a> {
             path: Vec::new(),
             failures: Vec::new(),
             script: None,
+            stubs: Vec::new(),
         }
     }
 
-    fn run(mut self, function: &CompiledFn) -> TestOutcome {
+    fn run(mut self, function: &Arc<CompiledFn>) -> TestOutcome {
         match self.drive(function) {
             Err(Stop::Error { message, line }) => self.failures.push(Failure {
                 assertion: format!("(deftest {})", self.name),
@@ -257,7 +290,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn drive(&mut self, function: &CompiledFn) -> Result<(), Stop> {
+    fn drive(&mut self, function: &Arc<CompiledFn>) -> Result<(), Stop> {
         let limits = spec_limits();
         let mut journal = Journal::new();
         let mut cache = IoCache::new();
@@ -278,10 +311,18 @@ impl<'a> DeftestRun<'a> {
                 },
                 #[cfg(feature = "pipe")]
                 StepResult::Pipe { terminal, .. } => {
-                    return Err(Stop::from(format!(
-                        "no runner answers the pipe `{}`",
-                        terminal.to_journal_command().name
-                    )));
+                    let command = terminal.to_journal_command();
+                    match crate::pipes::run_pipe(
+                        function,
+                        &terminal,
+                        self.spec.dialect,
+                        &self.stubs,
+                    )? {
+                        Answer::Value(value) => journal.push(command.name, command.args, value),
+                        Answer::Fail(reason) => {
+                            journal.push_error(command.name, command.args, reason)
+                        }
+                    }
                 }
             }
         }
@@ -289,7 +330,13 @@ impl<'a> DeftestRun<'a> {
 
     fn answer(&mut self, command: &Command) -> Result<Answer, Stop> {
         let Some(runner) = command.name.strip_prefix(RUNNER_NAMESPACE) else {
-            return self.scripted_answer(command);
+            let Some(stub) = stub_for(&self.stubs, &command.name) else {
+                return self.scripted_answer(command);
+            };
+            if let Some(active) = self.script.as_mut() {
+                active.stubbed.insert(command.name.clone());
+            }
+            return stub.answer(&command.args).map_err(Stop::from);
         };
         match (runner, command.args.as_slice()) {
             ("deftest", []) => {}
@@ -305,6 +352,10 @@ impl<'a> DeftestRun<'a> {
             ("fails?", [Value::Record(fields)]) => self.check_fails(fields)?,
             ("with-commands", [Value::Record(fields)]) => self.start_script(fields)?,
             ("end-commands" | "left-commands", []) => self.end_script(),
+            ("with-stubs", [Value::Record(fields)]) => self.start_stubs(fields)?,
+            ("end-stubs", []) => {
+                self.stubs.pop();
+            }
             _ => return Err(unanswered(command)),
         }
         Ok(Answer::Value(Value::Unit))
@@ -315,6 +366,7 @@ impl<'a> DeftestRun<'a> {
         match active.script.answer(command) {
             Ok(answer) => Ok(answer),
             Err(kind) => {
+                let kind = active.hinted(kind);
                 let (assertion, line) = (active.assertion.clone(), active.line);
                 self.fail(assertion, line, kind);
                 Err(Stop::Reported)
@@ -340,7 +392,40 @@ impl<'a> DeftestRun<'a> {
                     script,
                     assertion,
                     line,
+                    stubbed: BTreeSet::new(),
                 });
+                Ok(())
+            }
+            Err(kind) => {
+                self.fail(assertion, line, kind);
+                Err(Stop::Reported)
+            }
+        }
+    }
+
+    fn start_stubs(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), Stop> {
+        let text = text_field(fields, "stubs")?;
+        let line = line_field(fields)?;
+        let assertion = format!("(with-stubs {text} ...)");
+        if !self.spec.direct_stubs.contains(&(line, text.to_string())) {
+            self.fail(
+                assertion,
+                self.line,
+                FailureKind::Error(format!(
+                    "the stubs `{text}` are not written directly in the spec file's deftest; a macro or a fixture produced this with-stubs, so the runner cannot check its placement"
+                )),
+            );
+            return Err(Stop::Reported);
+        }
+        let lift = Lift {
+            dialect: self.spec.dialect,
+            module: self.spec.name,
+            source: self.spec.source,
+            taken: self.spec.taken,
+        };
+        match lift.frame(text) {
+            Ok(frame) => {
+                self.stubs.push(frame);
                 Ok(())
             }
             Err(kind) => {
@@ -371,6 +456,7 @@ impl<'a> DeftestRun<'a> {
         if let Some(active) = self.script.take()
             && let Some(kind) = active.script.finish()
         {
+            let kind = active.hinted(kind);
             self.fail(active.assertion, active.line, kind);
         }
     }
@@ -484,7 +570,7 @@ impl<'a> DeftestRun<'a> {
     }
 
     fn signature_failure(&self, expected: &str, name: &str) -> Option<FailureKind> {
-        let Some(function) = self.spec.module.get(name) else {
+        let Some(function) = self.spec.functions.get(name) else {
             return Some(FailureKind::UnknownFunction(name.to_string()));
         };
         let actual = function.signature().to_string();
@@ -584,7 +670,7 @@ fn call_stop(error: CallError) -> Stop {
     }
 }
 
-fn spec_limits() -> ChainLimits<'static> {
+pub(crate) fn spec_limits() -> ChainLimits<'static> {
     ChainLimits::unbounded(DEFAULT_FUEL).with_max_steps(MAX_SPEC_STEPS)
 }
 
@@ -646,7 +732,8 @@ fn line_field(fields: &BTreeMap<Arc<str>, Value>) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
 
     use klisp::{
         BoundaryType, CommandSig, CommandType, Dialect, Journal, StepResult, Value, declare_module,
@@ -665,15 +752,21 @@ mod tests {
         ));
         let dialect = spec_dialect(&host);
         let source = "(deftest posts\n  (fails? \"refused\" (post \"a\"))\n  (fails? \"other\" (post \"b\")))";
-        let module = declare_module(&dialect, "one", source).unwrap();
-        let function = &module.functions()["posts"];
+        let functions: BTreeMap<String, Arc<_>> = declare_module(&dialect, "one", source)
+            .unwrap()
+            .into_functions()
+            .into_iter()
+            .map(|(name, function)| (name, Arc::new(function)))
+            .collect();
+        let function = &functions["posts"];
         let taken = BTreeSet::new();
         let spec = Spec {
             dialect: &dialect,
             name: "one",
-            module: &module,
+            functions: &functions,
             source,
             taken: &taken,
+            direct_stubs: &BTreeSet::new(),
         };
         let mut run = DeftestRun::new(spec, "posts", 1);
         let mut journal = Journal::new();

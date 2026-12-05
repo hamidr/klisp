@@ -150,6 +150,10 @@ fn render_failure(file: &str, failure: &Failure) -> String {
         FailureKind::NotLifted(diagnostic) => lines.push(format!(
             "  the expression does not declare as its own function in the spec module: {diagnostic}"
         )),
+        FailureKind::Misplaced if failure.assertion.starts_with("(with-stubs ") => lines.push(
+            "  with-stubs must sit directly in a deftest, or in a testing, with-commands or with-stubs block that is itself direct, so its stubs never see a local binding"
+                .to_string(),
+        ),
         FailureKind::Misplaced => lines.push(
             "  runtime-error? must sit directly in a deftest or testing block, where it runs as its own call"
                 .to_string(),
@@ -158,6 +162,7 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             index,
             expected,
             actual,
+            stubbed,
         } => {
             lines.push(format!("  index: {index}"));
             lines.push(format!(
@@ -170,9 +175,15 @@ fn render_failure(file: &str, failure: &Failure) -> String {
                     .as_deref()
                     .unwrap_or("the block ended without issuing it")
             ));
+            if *stubbed {
+                lines.push(
+                    "  hint: a with-stubs stub answers commands of this name, so the script never sees them"
+                        .to_string(),
+                );
+            }
         }
         FailureKind::UnknownCommand(name) => lines.push(format!(
-            "  the host dialect declares no command `{name}`; runner commands (`spec/...`) cannot be scripted"
+            "  the host dialect declares no command or pipe source `{name}`; runner commands (`spec/...`) cannot be scripted or stubbed"
         )),
         FailureKind::AnswerType {
             index,
@@ -184,6 +195,12 @@ fn render_failure(file: &str, failure: &Failure) -> String {
                 "  the answer {answer} is not of the declared result type of {command}"
             ));
         }
+        FailureKind::StubRefused {
+            command,
+            diagnostic,
+        } => lines.push(format!(
+            "  the stub for `{command}` was refused when lifted into the spec module: {diagnostic}"
+        )),
         FailureKind::Error(message) => lines.push(format!("  error: {message}")),
     }
     lines.join("\n")

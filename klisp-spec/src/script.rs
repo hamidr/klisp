@@ -69,6 +69,7 @@ impl Script {
                 index,
                 expected: step.map(Step::text),
                 actual,
+                stubbed: false,
             }),
         }
     }
@@ -79,7 +80,12 @@ impl Script {
                 index,
                 expected: Some(command),
                 actual: None,
+                stubbed: false,
             })
+    }
+
+    pub(crate) fn name_at(&self, index: usize) -> Option<&str> {
+        self.steps.get(index).map(|step| step.name.as_str())
     }
 
     pub(crate) fn missing(&self) -> Option<(usize, String)> {

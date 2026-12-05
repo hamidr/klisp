@@ -6,6 +6,118 @@ use klisp_spec::{
     Failure, FailureKind, FileFailure, FileReport, Outcome, TestOutcome, TestReport, run,
 };
 
+#[derive(Debug)]
+enum Kind {
+    Mismatch {
+        expected: String,
+        actual: String,
+    },
+    NoRuntimeError {
+        expected: String,
+        actual: String,
+    },
+    NoFailure {
+        expected: String,
+    },
+    Declared {
+        expected: String,
+    },
+    ScriptMismatch {
+        index: usize,
+        expected: Option<String>,
+        actual: Option<String>,
+        stubbed: bool,
+    },
+    AnswerType {
+        index: usize,
+        command: String,
+        answer: String,
+    },
+    Other(FailureKind),
+}
+
+impl From<FailureKind> for Kind {
+    fn from(kind: FailureKind) -> Self {
+        Kind::Other(kind)
+    }
+}
+
+impl PartialEq<Kind> for FailureKind {
+    fn eq(&self, other: &Kind) -> bool {
+        match (self, other) {
+            (
+                FailureKind::Mismatch {
+                    expected, actual, ..
+                },
+                Kind::Mismatch {
+                    expected: e,
+                    actual: a,
+                },
+            )
+            | (
+                FailureKind::NoRuntimeError {
+                    expected, actual, ..
+                },
+                Kind::NoRuntimeError {
+                    expected: e,
+                    actual: a,
+                },
+            ) => expected == e && actual == a,
+            (FailureKind::NoFailure { expected, .. }, Kind::NoFailure { expected: e })
+            | (FailureKind::Declared { expected, .. }, Kind::Declared { expected: e }) => {
+                expected == e
+            }
+            (
+                FailureKind::ScriptMismatch {
+                    index,
+                    expected,
+                    actual,
+                    stubbed,
+                    ..
+                },
+                Kind::ScriptMismatch {
+                    index: i,
+                    expected: e,
+                    actual: a,
+                    stubbed: s,
+                },
+            ) => index == i && expected == e && actual == a && stubbed == s,
+            (
+                FailureKind::AnswerType {
+                    index,
+                    command,
+                    answer,
+                    ..
+                },
+                Kind::AnswerType {
+                    index: i,
+                    command: c,
+                    answer: a,
+                },
+            ) => index == i && command == c && answer == a,
+            (kind, Kind::Other(other)) => kind == other,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Expect {
+    assertion: String,
+    path: Vec<String>,
+    line: u32,
+    kind: Kind,
+}
+
+impl PartialEq<Expect> for Failure {
+    fn eq(&self, other: &Expect) -> bool {
+        self.assertion == other.assertion
+            && self.path == other.path
+            && self.line == other.line
+            && self.kind == other.kind
+    }
+}
+
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join("deftest")
@@ -89,11 +201,11 @@ fn given_a_failing_equality_when_run_then_expected_actual_and_line_are_reported(
 
     assert_eq!(
         failures(&tests[0]),
-        &[Failure {
+        &[Expect {
             assertion: "(is (= 5 (+ 2 2)))".to_string(),
             path: vec![],
             line: 3,
-            kind: FailureKind::Mismatch {
+            kind: Kind::Mismatch {
                 expected: "5".to_string(),
                 actual: "4".to_string(),
             },
@@ -136,11 +248,11 @@ fn given_a_false_predicate_when_run_then_the_assertion_fails() {
 
     assert_eq!(
         failures(&tests[0]),
-        &[Failure {
+        &[Expect {
             assertion: "(is (< 5 1))".to_string(),
             path: vec![],
             line: 2,
-            kind: FailureKind::Mismatch {
+            kind: Kind::Mismatch {
                 expected: "true".to_string(),
                 actual: "false".to_string(),
             },
@@ -184,11 +296,11 @@ fn given_equals_rebound_to_always_true_when_is_equals_runs_then_rust_equality_st
 
     assert_eq!(
         failures(&tests[0]),
-        &[Failure {
+        &[Expect {
             assertion: "(is (= 1 2))".to_string(),
             path: vec![],
             line: 3,
-            kind: FailureKind::Mismatch {
+            kind: Kind::Mismatch {
                 expected: "1".to_string(),
                 actual: "2".to_string(),
             },
@@ -284,20 +396,15 @@ fn given_a_host_command_no_runner_answers_when_run_then_the_deftest_fails_naming
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_a_pipe_terminal_no_runner_answers_when_run_then_the_deftest_fails_naming_the_pipe() {
+fn given_a_pipe_over_pure_sources_when_its_terminal_is_awaited_then_the_runner_runs_it_as_the_pipe_host()
+ {
     let tests = run_one(
         "pipe-terminal",
         &Dialect::new(),
         "(deftest counts\n  (is (= 3 (! (pipe/count (pipe/from_list '(1 2 3)))))))",
     );
 
-    let failed = failures(&tests[0]);
-    assert_eq!(failed.len(), 1);
-    assert!(
-        matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("no runner answers the pipe")),
-        "{:?}",
-        failed[0].kind
-    );
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
 }
 
 #[test]
@@ -346,11 +453,11 @@ fn given_a_different_signature_when_signature_is_asserted_then_both_texts_are_re
 
     assert_eq!(
         failures(&tests[0]),
-        &[Failure {
+        &[Expect {
             assertion: "(signature? \"(int) -> text\" inc)".to_string(),
             path: vec!["inc".to_string()],
             line: 4,
-            kind: FailureKind::Mismatch {
+            kind: Kind::Mismatch {
                 expected: "\"(int) -> text\"".to_string(),
                 actual: "\"(int) -> int\"".to_string(),
             },
@@ -401,11 +508,11 @@ fn given_a_source_that_declares_when_refused_is_asserted_then_it_fails_saying_so
 
     assert_eq!(
         failures(&tests[0]),
-        &[Failure {
+        &[Expect {
             assertion: "(refused? \"found text\" \"(def ok (fn [] (+ 1 2)))\")".to_string(),
             path: vec![],
             line: 2,
-            kind: FailureKind::Declared {
+            kind: Kind::Declared {
                 expected: "found text".to_string(),
             },
         }]
@@ -427,7 +534,7 @@ fn given_a_refusal_with_a_different_message_when_refused_is_asserted_then_both_m
     assert!(
         matches!(
             &failed[0].kind,
-            FailureKind::Mismatch { expected, actual }
+            FailureKind::Mismatch { expected, actual, .. }
                 if expected == "\"unbound symbol\"" && actual.contains("found text")
         ),
         "{:?}",
@@ -471,12 +578,17 @@ fn given_non_literal_text_arguments_when_signature_or_refused_is_asserted_then_t
     );
 }
 
-fn runtime_error_failure(assertion: &str, path: &[&str], line: u32, kind: FailureKind) -> Failure {
-    Failure {
+fn runtime_error_failure(
+    assertion: &str,
+    path: &[&str],
+    line: u32,
+    kind: impl Into<Kind>,
+) -> Expect {
+    Expect {
         assertion: assertion.to_string(),
         path: path.iter().map(|label| label.to_string()).collect(),
         line,
-        kind,
+        kind: kind.into(),
     }
 }
 
@@ -507,7 +619,7 @@ fn given_a_different_runtime_error_when_runtime_error_is_asserted_then_both_mess
             "(runtime-error? \"int overflow\" (/ 1 0))",
             &[],
             3,
-            FailureKind::Mismatch {
+            Kind::Mismatch {
                 expected: "\"int overflow\"".to_string(),
                 actual: "\"division by zero\"".to_string(),
             },
@@ -530,7 +642,7 @@ fn given_an_expression_that_returns_a_value_when_runtime_error_is_asserted_then_
             "(runtime-error? \"division by zero\" (/ 6 2))",
             &[],
             2,
-            FailureKind::NoRuntimeError {
+            Kind::NoRuntimeError {
                 expected: "division by zero".to_string(),
                 actual: "returned 3".to_string(),
             },
@@ -558,7 +670,7 @@ fn given_an_expression_that_calls_a_host_command_when_runtime_error_is_asserted_
             "(runtime-error? \"boom\" (! (post \"hi\")))",
             &[],
             2,
-            FailureKind::NoRuntimeError {
+            Kind::NoRuntimeError {
                 expected: "boom".to_string(),
                 actual: "suspended on the command `post`".to_string(),
             },
@@ -680,7 +792,7 @@ fn given_runtime_error_directly_under_nested_testing_when_it_fails_then_the_fail
                 "(runtime-error? \"division by zero\" (+ 1 1))",
                 &["outer", "inner"],
                 5,
-                FailureKind::NoRuntimeError {
+                Kind::NoRuntimeError {
                     expected: "division by zero".to_string(),
                     actual: "returned 2".to_string(),
                 },
@@ -689,7 +801,7 @@ fn given_runtime_error_directly_under_nested_testing_when_it_fails_then_the_fail
                 "(is (= 1 2))",
                 &["outer"],
                 6,
-                FailureKind::Mismatch {
+                Kind::Mismatch {
                     expected: "1".to_string(),
                     actual: "2".to_string(),
                 },
@@ -780,7 +892,12 @@ fn given_runtime_error_in_an_uncalled_helper_or_a_macro_template_when_run_then_t
 fn misplaced_in(file: &str, assertion: &str, line: u32) -> FileFailure {
     FileFailure {
         file: file.to_string(),
-        failure: runtime_error_failure(assertion, &[], line, FailureKind::Misplaced),
+        failure: Failure {
+            assertion: assertion.to_string(),
+            path: vec![],
+            line,
+            kind: FailureKind::Misplaced,
+        },
     }
 }
 
@@ -987,20 +1104,20 @@ fn given_a_failure_with_different_text_when_fails_is_asserted_then_both_texts_ar
     assert_eq!(
         failures(&tests[0]),
         &[
-            Failure {
+            Expect {
                 assertion: "(fails? \"boom\" (io/fail \"boom!\"))".to_string(),
                 path: vec!["t".to_string()],
                 line: 4,
-                kind: FailureKind::Mismatch {
+                kind: Kind::Mismatch {
                     expected: "\"boom\"".to_string(),
                     actual: "\"boom!\"".to_string(),
                 },
             },
-            Failure {
+            Expect {
                 assertion: "(fails? \"a\" (io/fail why))".to_string(),
                 path: vec![],
                 line: 5,
-                kind: FailureKind::Mismatch {
+                kind: Kind::Mismatch {
                     expected: "\"a\"".to_string(),
                     actual: "\"b\"".to_string(),
                 },
@@ -1022,19 +1139,19 @@ fn given_an_action_that_succeeds_when_fails_is_asserted_then_it_fails_saying_so_
     assert_eq!(
         failed[..2],
         [
-            Failure {
+            Expect {
                 assertion: "(fails? \"boom\" (io/done 42))".to_string(),
                 path: vec![],
                 line: 2,
-                kind: FailureKind::NoFailure {
+                kind: Kind::NoFailure {
                     expected: "\"boom\"".to_string(),
                 },
             },
-            Failure {
+            Expect {
                 assertion: "(fails? \"boom\" (io/done inc))".to_string(),
                 path: vec![],
                 line: 3,
-                kind: FailureKind::NoFailure {
+                kind: Kind::NoFailure {
                     expected: "\"boom\"".to_string(),
                 },
             },
@@ -1103,20 +1220,21 @@ fn scripted_host() -> Dialect {
         ))
 }
 
-fn script_mismatch(index: usize, expected: Option<&str>, actual: Option<&str>) -> FailureKind {
-    FailureKind::ScriptMismatch {
+fn script_mismatch(index: usize, expected: Option<&str>, actual: Option<&str>) -> Kind {
+    Kind::ScriptMismatch {
         index,
         expected: expected.map(str::to_string),
         actual: actual.map(str::to_string),
+        stubbed: false,
     }
 }
 
-fn script_failure(script: &str, path: &[&str], line: u32, kind: FailureKind) -> Failure {
-    Failure {
+fn script_failure(script: &str, path: &[&str], line: u32, kind: impl Into<Kind>) -> Expect {
+    Expect {
         assertion: format!("(with-commands {script} ...)"),
         path: path.iter().map(|label| label.to_string()).collect(),
         line,
-        kind,
+        kind: kind.into(),
     }
 }
 
@@ -1140,13 +1258,13 @@ fn given_a_body_issuing_exactly_the_scripted_commands_when_run_then_it_passes_an
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
     assert_eq!(
         failures(&tests[1]),
-        &[Failure {
+        &[Expect {
             assertion:
                 "(is (= 0 (with-commands [(post \"u\" \"hi\") 201] (! (post \"u\" \"hi\")))))"
                     .to_string(),
             path: vec![],
             line: 9,
-            kind: FailureKind::Mismatch {
+            kind: Kind::Mismatch {
                 expected: "0".to_string(),
                 actual: "201".to_string(),
             },
@@ -1387,7 +1505,7 @@ fn given_an_answer_outside_the_declared_result_type_when_run_then_it_is_rejected
             "[(post \"u\" \"hi\") 201 (post \"u\" \"bye\") \"ok\"]",
             &[],
             2,
-            FailureKind::AnswerType {
+            Kind::AnswerType {
                 index: 1,
                 command: "(post \"u\" \"bye\")".to_string(),
                 answer: "\"ok\"".to_string(),
@@ -1555,7 +1673,7 @@ fn given_a_command_declared_with_an_option_result_when_scripted_with_a_present_l
             "[(lookup \"k\") 1]",
             &[],
             6,
-            FailureKind::AnswerType {
+            Kind::AnswerType {
                 index: 0,
                 command: "(lookup \"k\")".to_string(),
                 answer: "1".to_string(),

@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use klisp::{Dialect, read_confined_file};
 
@@ -9,8 +10,11 @@ mod closure;
 mod deftest;
 mod harness;
 mod literal;
+#[cfg(feature = "pipe")]
+mod pipes;
 mod placement;
 mod script;
+mod stubs;
 
 pub use harness::{Entry, harness, trials};
 
@@ -90,6 +94,7 @@ pub struct Failure {
 #[non_exhaustive]
 pub enum FailureKind {
     /// The actual value differs from the expected one; both rendered as klisp values.
+    #[non_exhaustive]
     Mismatch {
         /// The expected value: the literal of `(is (= <literal> expr))`, `true`,
         /// the signature text of `signature?`, the diagnostic text of `refused?`,
@@ -108,16 +113,19 @@ pub enum FailureKind {
     /// here too when it is a literal but not text. Empty expected text in `refused?` or
     /// `runtime-error?` is rejected here too, since it would match any message.
     /// A `with-commands` script that is not command and literal pairs, or whose
-    /// arguments do not fit the command's declared parameters, is rejected here.
+    /// arguments do not fit the command's declared parameters, is rejected here,
+    /// as are `with-stubs` stubs that are not a map keyed by names.
     NotLiteral(String),
     /// `signature?` named no public boundary-typed function of the spec module.
     UnknownFunction(String),
     /// The source given to `refused?` declared instead of being refused.
+    #[non_exhaustive]
     Declared {
         /// The diagnostic text the refusal was expected to contain.
         expected: String,
     },
     /// The lifted call of `runtime-error?` ended without a runtime error.
+    #[non_exhaustive]
     NoRuntimeError {
         /// The message text the runtime error was expected to contain.
         expected: String,
@@ -128,6 +136,7 @@ pub enum FailureKind {
     /// The action of `fails?` succeeded instead of failing. Its value is not
     /// shown: the action may have any type, and only boundary-typed values
     /// reach the runner.
+    #[non_exhaustive]
     NoFailure {
         /// The failure the action was expected to end with, rendered as a klisp
         /// value.
@@ -138,15 +147,19 @@ pub enum FailureKind {
     /// diagnostic message.
     NotLifted(String),
     /// `runtime-error?` was written somewhere other than directly in a `deftest`
-    /// or in a `testing` block that is itself direct, such as inside `let`,
-    /// `fn`, `if`, `is`, a helper function or a macro template. Found by reading
-    /// the spec source before anything runs, so code that never runs is
-    /// reported too; a `deftest` with this authoring error is not run.
+    /// or in a `testing` block that is itself direct, or `with-stubs` somewhere
+    /// other than directly in a `deftest` or in a `testing`, `with-commands` or
+    /// `with-stubs` block that is itself direct: for example inside `let`,
+    /// `fn`, `match`, `if`, `is`, a user macro call, a helper function, a
+    /// fixture or a macro template. Found by reading the spec source before
+    /// anything runs, so code that never runs is reported too; a `deftest` with
+    /// this authoring error is not run.
     Misplaced,
     /// The commands issued inside `with-commands` differ from its script. The
     /// `deftest` stops at a differing or extra command, since the script holds no
     /// answer for it, and goes on after a block that ended, by returning or by
     /// a failure caught outside it, with commands still missing.
+    #[non_exhaustive]
     ScriptMismatch {
         /// Zero-based position in the script of the first difference, counting
         /// only host commands: the runner's own `spec/` commands never count.
@@ -157,13 +170,19 @@ pub enum FailureKind {
         /// The command the body issued at `index` as klisp call text, or `None`
         /// when the block ended without issuing it.
         actual: Option<String>,
+        /// Whether a `with-stubs` stub answered a command with the expected
+        /// command's name while the script was open, so the script never saw
+        /// it: a stubbed name is always answered by its stub.
+        stubbed: bool,
     },
-    /// A `with-commands` script names a command the host dialect does not
-    /// declare, or a runner command in the `spec/` namespace, which can never be
-    /// scripted. The `deftest` stops before the body runs.
+    /// A `with-commands` script or a `with-stubs` map names a command (or, for
+    /// `with-stubs`, a pipe source) the host dialect does not declare, or a
+    /// runner command in the `spec/` namespace, which can never be scripted or
+    /// stubbed. The `deftest` stops before the body runs.
     UnknownCommand(String),
     /// A `with-commands` script answers a command with a literal outside that
     /// command's declared result type. The `deftest` stops before the body runs.
+    #[non_exhaustive]
     AnswerType {
         /// Zero-based position of the command in the script.
         index: usize,
@@ -172,7 +191,21 @@ pub enum FailureKind {
         /// The scripted answer rendered as a klisp value.
         answer: String,
     },
-    /// The body stopped (a runtime error, a command no runner answers, or a
+    /// A `with-stubs` stub did not declare as the answer to its command or pipe
+    /// source: its result is outside the command's declared result type (a list
+    /// of the declared element type for a pipe source), it takes another number
+    /// of arguments, or it names something the spec module does not define.
+    /// The `deftest` stops before the body runs.
+    #[non_exhaustive]
+    StubRefused {
+        /// The command or pipe source the stub answers.
+        command: String,
+        /// The declaration diagnostic's message.
+        diagnostic: String,
+    },
+    /// The body stopped (a runtime error, a command or pipe source no runner
+    /// answers, a stub that ended without answering for a reason other than a
+    /// runtime error, a `with-stubs` that a macro or a fixture produced, or a
     /// `with-commands` nested inside another's body), a `with-commands` script
     /// was still open when the `deftest` returned, or the
     /// `deftest` could not run: written so it compiled to no deftest function, or
@@ -270,7 +303,48 @@ pub struct Report {
 /// `let` and callbacks, and several may run in sequence; one nested inside
 /// another's body stops the `deftest` with a [`FailureKind::Error`], as does a
 /// script still open when the `deftest` returns. A host command issued outside
-/// any `with-commands` still stops the `deftest` as unanswered.
+/// any `with-commands` or `with-stubs` still stops the `deftest` as unanswered.
+///
+/// `(with-stubs {post (fn [u b] 200) ...} body ...)` runs `body` and answers
+/// every call of each named command, any number of times in any order, by
+/// calling its stub with the command's arguments. The map's keys name commands
+/// the host dialect declares (with the `pipe` feature, also pipe sources); each
+/// value is a function expression the runner lifts into its own function in the
+/// spec module, as for `runtime-error?`, so it sees module definitions but no
+/// `let` locals, and calls under the same limits as a `deftest`. So that a
+/// stub never sees a local binding, which its lifted function would silently
+/// resolve to a module definition of the same name, `with-stubs` may sit only
+/// directly in a `deftest`, or directly in a `testing`, `with-commands` or
+/// `with-stubs` block that is itself direct; these forms bind no names. Written
+/// anywhere else (inside `let`, `fn`, `match`, `loop`, `is`, a user macro call,
+/// a helper function, a fixture or a macro template) it is reported as
+/// [`FailureKind::Misplaced`] before anything runs, as for `runtime-error?`. A
+/// `with-stubs` that a macro or a fixture produces at run time, which the
+/// source walk cannot see, stops the `deftest` with a [`FailureKind::Error`]
+/// at the `deftest`'s line. `runtime-error?` stays misplaced inside a
+/// `with-stubs` or `with-commands` body. A stub returns
+/// the command's declared result type, `nil` or `(some x)` for an option
+/// result, or for a pipe source a list of the declared element type. klisp
+/// type-checks each stub against that type when the block opens; a stub that
+/// does not declare fails as [`FailureKind::StubRefused`], an undeclared or
+/// `spec/` name as [`FailureKind::UnknownCommand`], and stubs that are not a map
+/// keyed by names, or naming one twice, as [`FailureKind::NotLiteral`]; each
+/// stops the `deftest`
+/// before the body runs. A stub that ends in a runtime error fails its command
+/// with that message, so `fails?` and `io/catch` see it. Blocks nest: the
+/// innermost stub for a name answers it. A stubbed name is always answered by
+/// its stub, even inside a `with-commands` that scripts it, where that step is
+/// then reported missing with [`FailureKind::ScriptMismatch`]'s `stubbed` set;
+/// other commands still go to the script. Stubs never outlive their block:
+/// once the body returns, its stubs no longer answer.
+///
+/// With the `pipe` feature the runner is the pipe host: a pipe terminal the
+/// body awaits runs to its result on `klisp-lazyflow` with its default
+/// `PipeLimits`, its pipe sources and the commands its stage callbacks issue
+/// answered by the stubs in effect, and a failed pipe fails the terminal so
+/// `fails?` and `io/catch` see it. A pipe source or a stage command no stub
+/// answers, including assertions inside stage callbacks, stops the `deftest`
+/// with a [`FailureKind::Error`].
 ///
 /// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
 /// anything outside it, replacing any loader `dialect` has. Included fixture
@@ -332,8 +406,13 @@ fn run_spec_file(
     let name = module_name(&relative);
     let (outcome, tests, failures) = match klisp::declare_module(dialect, &name, &source) {
         Ok(module) => {
+            let functions = module
+                .into_functions()
+                .into_iter()
+                .map(|(name, function)| (name, Arc::new(function)))
+                .collect();
             let (tests, failures) =
-                deftest::run_deftests(dialect, &name, &module, &source, fixture);
+                deftest::run_deftests(dialect, &name, &functions, &source, fixture);
             (Outcome::Declared, tests, failures)
         }
         Err(diagnostic) => (
