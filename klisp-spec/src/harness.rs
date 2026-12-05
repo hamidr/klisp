@@ -1,0 +1,119 @@
+use std::io;
+use std::path::Path;
+use std::process::ExitCode;
+
+use klisp::Dialect;
+use libtest_mimic::{Arguments, Failed, Trial};
+
+use crate::{Failure, FailureKind, FileReport, Outcome, Report, TestOutcome, module_name, run};
+
+/// One harness entry: a `deftest`, or a spec file that was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// `file::deftest` with `file` relative to the spec directory and `/`-separated;
+    /// a refused file's entry is named by its path alone.
+    pub name: String,
+    /// The rendered failure, or `None` when the entry passed.
+    ///
+    /// Each failed assertion renders as `file:line: assertion`, then the
+    /// `testing` path joined with ` > `, then `expected:` and `actual:` lines, a
+    /// rejected literal, or the error that stopped the `deftest`.
+    pub failure: Option<String>,
+}
+
+impl Report {
+    /// Flattens the report into one [`Entry`] per `deftest` and one per refused
+    /// spec file, in file and line order.
+    pub fn entries(&self) -> Vec<Entry> {
+        self.files.iter().flat_map(file_entries).collect()
+    }
+}
+
+/// Runs the specs under `dir` with [`run`] and wraps each [`Entry`] as a
+/// libtest-mimic [`Trial`], for hosts that combine spec trials with their own.
+///
+/// # Errors
+///
+/// Returns an IO error when `dir` or a file under it cannot be read.
+pub fn trials(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Vec<Trial>> {
+    Ok(run(dialect, dir)?
+        .entries()
+        .into_iter()
+        .map(|Entry { name, failure }| {
+            Trial::test(name, move || {
+                failure.map_or(Ok(()), |text| Err(Failed::from(text)))
+            })
+        })
+        .collect())
+}
+
+/// Entry point for a `harness = false` test target: runs the specs under `dir`
+/// as one `cargo test` entry per `deftest`, named `file::deftest`, honoring the
+/// libtest command line (name filters, `--exact`, `--list`, `--quiet`).
+///
+/// ```no_run
+/// fn main() -> std::process::ExitCode {
+///     let dialect = klisp::Dialect::new().with_standard_prelude();
+///     klisp_spec::harness(&dialect, concat!(env!("CARGO_MANIFEST_DIR"), "/specs"))
+/// }
+/// ```
+pub fn harness(dialect: &Dialect, dir: impl AsRef<Path>) -> ExitCode {
+    let dir = dir.as_ref();
+    let args = Arguments::from_args();
+    match trials(dialect, dir) {
+        Ok(trials) => libtest_mimic::run(&args, trials).exit_code(),
+        Err(error) => {
+            eprintln!("cannot read spec directory `{}`: {error}", dir.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn file_entries(file: &FileReport) -> Vec<Entry> {
+    let file_name = module_name(&file.path);
+    match &file.outcome {
+        Outcome::Refused(diagnostic) => vec![Entry {
+            name: file_name,
+            failure: Some(diagnostic.clone()),
+        }],
+        Outcome::Declared => file
+            .tests
+            .iter()
+            .map(|test| Entry {
+                name: format!("{file_name}::{}", test.name),
+                failure: render_outcome(&file_name, &test.outcome),
+            })
+            .collect(),
+    }
+}
+
+fn render_outcome(file: &str, outcome: &TestOutcome) -> Option<String> {
+    match outcome {
+        TestOutcome::Passed => None,
+        TestOutcome::Failed(failures) => Some(
+            failures
+                .iter()
+                .map(|failure| render_failure(file, failure))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
+    }
+}
+
+fn render_failure(file: &str, failure: &Failure) -> String {
+    let mut lines = vec![format!("{file}:{}: {}", failure.line, failure.assertion)];
+    if !failure.path.is_empty() {
+        lines.push(format!("  testing: {}", failure.path.join(" > ")));
+    }
+    match &failure.kind {
+        FailureKind::Mismatch { expected, actual } => {
+            lines.push(format!("  expected: {expected}"));
+            lines.push(format!("  actual: {actual}"));
+        }
+        FailureKind::NotLiteral(reason) => {
+            lines.push(format!("  expected side is not a literal: {reason}"));
+        }
+        FailureKind::Error(message) => lines.push(format!("  error: {message}")),
+    }
+    lines.join("\n")
+}

@@ -1,0 +1,2 @@
+(deftest holds
+  (is true))

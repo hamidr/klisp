@@ -29,7 +29,7 @@ fn run_one(name: &str, dialect: &Dialect, source: &str) -> Vec<TestReport> {
 fn failures(test: &TestReport) -> &[Failure] {
     match &test.outcome {
         TestOutcome::Failed(failures) => failures,
-        TestOutcome::Passed => panic!("expected `{}` to fail, it passed", test.name),
+        other => panic!("expected `{}` to fail, got {other:?}", test.name),
     }
 }
 
@@ -189,6 +189,45 @@ fn given_fixtures_and_deftests_when_run_then_only_deftests_are_reported_in_sourc
     let names: Vec<(&str, u32)> = tests.iter().map(|t| (t.name.as_str(), t.line)).collect();
     assert_eq!(names, vec![("second", 4), ("first", 6)]);
     assert!(tests.iter().all(|t| t.outcome == TestOutcome::Passed));
+}
+
+#[test]
+fn given_a_deftest_produced_by_a_user_macro_when_run_then_it_is_reported_as_an_error() {
+    let tests = run_one(
+        "macro-produced",
+        &Dialect::new(),
+        "(defsyntax check\n  ([?name ?expr] (deftest ?name (is ?expr))))\n(deftest direct\n  (is true))\n(check made (= 1 1))",
+    );
+
+    let names: Vec<(&str, u32)> = tests.iter().map(|t| (t.name.as_str(), t.line)).collect();
+    assert_eq!(names, vec![("direct", 3), ("made", 5)]);
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+    let failed = failures(&tests[1]);
+    assert_eq!(failed.len(), 1);
+    assert!(
+        matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("macro")),
+        "{:?}",
+        failed[0].kind
+    );
+}
+
+#[test]
+fn given_a_deftest_form_that_compiles_to_no_deftest_function_when_run_then_it_is_reported_as_an_error()
+ {
+    let tests = run_one(
+        "uncompiled",
+        &Dialect::new(),
+        "(defsyntax deftest\n  ([?name ?body ...] (def helper (fn [] 1))))\n(deftest shadowed\n  (is true))",
+    );
+
+    assert_eq!(tests.len(), 1);
+    assert_eq!((tests[0].name.as_str(), tests[0].line), ("shadowed", 3));
+    let failed = failures(&tests[0]);
+    assert!(
+        matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("no deftest function")),
+        "{:?}",
+        failed[0].kind
+    );
 }
 
 #[test]

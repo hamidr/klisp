@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use klisp::Dialect;
-use klisp_spec::{Outcome, run};
+use klisp_spec::{Outcome, TestOutcome, run};
 
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -104,6 +104,46 @@ fn given_a_refused_nested_spec_when_run_then_the_diagnostic_names_its_relative_p
         panic!("expected a refusal, got {:?}", report.files[0].outcome);
     };
     assert!(rendered.starts_with("fn io/bad.spec.klisp"), "{rendered}");
+}
+
+#[test]
+fn given_a_spec_including_a_fixture_inside_the_spec_dir_when_run_then_it_declares_and_passes() {
+    let dir = fresh_dir("include-inside");
+    write(&dir, "shared/numbers.klisp", "(def twice (fn [x] (* 2 x)))");
+    write(
+        &dir,
+        "math/double.spec.klisp",
+        "(include \"shared/numbers.klisp\")\n(deftest doubles\n  (is (= 6 (twice 3))))",
+    );
+
+    let report = run(&Dialect::new(), &dir).unwrap();
+
+    assert_eq!(
+        report.files.len(),
+        1,
+        "a fixture file must not run as a spec"
+    );
+    assert_eq!(report.files[0].outcome, Outcome::Declared);
+    assert_eq!(report.files[0].tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_spec_including_a_path_outside_the_spec_dir_when_run_then_it_is_refused() {
+    let root = fresh_dir("include-outside");
+    write(&root, "secret.klisp", "(def leaked (fn [x] x))");
+    let dir = root.join("specs");
+    write(
+        &dir,
+        "escape.spec.klisp",
+        "(include \"../secret.klisp\")\n(deftest leaks\n  (is (= 1 (leaked 1))))",
+    );
+
+    let report = run(&Dialect::new(), &dir).unwrap();
+
+    let Outcome::Refused(rendered) = &report.files[0].outcome else {
+        panic!("expected a refusal, got {:?}", report.files[0].outcome);
+    };
+    assert!(rendered.contains("escapes root directory"), "{rendered}");
 }
 
 #[test]

@@ -3,10 +3,13 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use klisp::Dialect;
+use klisp::{Dialect, read_confined_file};
 
 mod deftest;
+mod harness;
 mod literal;
+
+pub use harness::{Entry, harness, trials};
 
 /// Outcome of declaring one spec file as a module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +44,7 @@ pub struct TestReport {
 
 /// Outcome of one `deftest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TestOutcome {
     /// Every assertion held and the body finished.
     Passed,
@@ -63,6 +67,7 @@ pub struct Failure {
 
 /// Why a [`Failure`] was reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FailureKind {
     /// The actual value differs from the expected one; both rendered as klisp values.
     Mismatch {
@@ -73,7 +78,9 @@ pub enum FailureKind {
     },
     /// The expected side of `(is (= <literal> expr))` is not a literal.
     NotLiteral(String),
-    /// The body stopped: a runtime error or a command no runner answers.
+    /// The body stopped (a runtime error or a command no runner answers), or the
+    /// `deftest` could not run: written so it compiled to no deftest function, or
+    /// produced by a macro instead of written at the top level.
     Error(String),
 }
 
@@ -94,6 +101,12 @@ pub struct Report {
 /// runner reads its source text, refuses anything but a literal, builds the
 /// value in Rust and compares it with `Value` equality.
 ///
+/// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
+/// anything outside it, replacing any loader `dialect` has. Included fixture
+/// files that do not end in `.spec.klisp` are not run as specs. A `deftest`
+/// produced by a macro, or one that compiles to no deftest function, is
+/// reported as a [`FailureKind::Error`].
+///
 /// # Errors
 ///
 /// Returns an IO error when `dir` or a file under it cannot be read.
@@ -102,7 +115,10 @@ pub fn run(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Report> {
     let mut paths = Vec::new();
     find_spec_files(dir, &mut paths)?;
     paths.sort();
-    let spec_dialect = deftest::spec_dialect(dialect);
+    let root = dir.to_path_buf();
+    let max_bytes = dialect.source_limits().max_bytes;
+    let spec_dialect = deftest::spec_dialect(dialect)
+        .with_loader(move |name| read_confined_file(&root, name, max_bytes));
     let files = paths
         .into_iter()
         .map(|path| run_spec_file(&spec_dialect, dir, path))
@@ -154,7 +170,7 @@ fn run_spec_file(dialect: &Dialect, dir: &Path, path: PathBuf) -> io::Result<Fil
     })
 }
 
-fn module_name(relative: &Path) -> String {
+pub(crate) fn module_name(relative: &Path) -> String {
     relative
         .components()
         .map(|part| part.as_os_str().to_string_lossy())

@@ -1,0 +1,29 @@
+(include "fixtures/numbers.klisp")
+
+(deftest integer-arithmetic
+  (testing "addition and subtraction"
+    (is (= 3 (+ 1 2)))
+    (is (= -1 (- 2 3))))
+  (testing "multiplication"
+    (is (= 12 (* 3 4))))
+  (testing "division truncates toward zero"
+    (is (= 3 (/ 7 2)))
+    (is (= -3 (/ -7 2))))
+  (testing "remainder keeps the sign of the dividend"
+    (is (= 1 (% 7 2)))
+    (is (= -1 (% -7 2)))))
+
+(deftest float-arithmetic
+  (is (= 3.5 (/ 7.0 2.0)))
+  (is (= 0.5 (* 0.25 2.0))))
+
+(deftest comparison
+  (is (< 1 2))
+  (is (>= 2 2))
+  (is (not (> 1 2)))
+  (is (= false (= 1 2))))
+
+(deftest shared-fixture
+  (testing "functions included from fixtures/numbers.klisp"
+    (is (= 9 (square 3)))
+    (is (= 25 (sum-of-squares 3 4)))))

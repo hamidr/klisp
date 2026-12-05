@@ -12,12 +12,14 @@ use crate::{Failure, FailureKind, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
 const RUNNER_NAMESPACE: &str = "spec/";
+const DEFTEST_MARKER: &str = "spec/deftest";
 const MAX_SPEC_STEPS: usize = 65_536;
 
 pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
     let text = CommandType::Scalar(BoundaryType::Text);
     host.clone()
         .prelude(SPEC_PRELUDE)
+        .command(CommandSig::new(DEFTEST_MARKER, vec![], CommandType::unit()))
         .command(CommandSig::new(
             "spec/enter",
             vec![text],
@@ -37,36 +39,116 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
 }
 
 pub(crate) fn run_deftests(module: &Module, source: &str, limits: SourceLimits) -> Vec<TestReport> {
-    deftest_sites(source, limits)
-        .into_iter()
-        .filter_map(|(name, line)| {
-            let function = module.get(&name)?;
-            let outcome = DeftestRun::new(&name, line).run(function);
-            Some(TestReport {
+    let forms = top_level_forms(source, limits);
+    let deftests: BTreeMap<&str, &CompiledFn> = module
+        .functions()
+        .iter()
+        .filter(|(_, function)| is_deftest_function(function))
+        .map(|(name, function)| (name.as_str(), function))
+        .collect();
+    let mut reports = written_deftests(&forms, &deftests);
+    reports.extend(macro_deftests(&forms, &deftests, &reports));
+    reports.sort_by_key(|report| report.line);
+    reports
+}
+
+fn written_deftests(
+    forms: &[(Syntax, u32)],
+    deftests: &BTreeMap<&str, &CompiledFn>,
+) -> Vec<TestReport> {
+    forms
+        .iter()
+        .filter_map(|(form, line)| Some((deftest_name(form)?, *line)))
+        .map(|(name, line)| {
+            let outcome = match deftests.get(name.as_str()) {
+                Some(function) => DeftestRun::new(&name, line).run(function),
+                None => error_outcome(
+                    &name,
+                    line,
+                    format!("`(deftest {name} ...)` compiled to no deftest function"),
+                ),
+            };
+            TestReport {
                 name,
                 line,
                 outcome,
-            })
+            }
         })
         .collect()
 }
 
-fn deftest_sites(source: &str, limits: SourceLimits) -> Vec<(String, u32)> {
-    let mut sites = Vec::new();
+fn macro_deftests(
+    forms: &[(Syntax, u32)],
+    deftests: &BTreeMap<&str, &CompiledFn>,
+    written: &[TestReport],
+) -> Vec<TestReport> {
+    deftests
+        .keys()
+        .filter(|name| !written.iter().any(|report| report.name == **name))
+        .map(|name| {
+            let line = forms
+                .iter()
+                .find(|(form, _)| mentions(form, name))
+                .map_or(1, |(_, line)| *line);
+            TestReport {
+                name: (*name).to_string(),
+                line,
+                outcome: error_outcome(
+                    name,
+                    line,
+                    format!(
+                        "deftest `{name}` was produced by a macro; write `deftest` at the top level of the spec file"
+                    ),
+                ),
+            }
+        })
+        .collect()
+}
+
+fn error_outcome(name: &str, line: u32, message: String) -> TestOutcome {
+    TestOutcome::Failed(vec![Failure {
+        assertion: format!("(deftest {name})"),
+        path: Vec::new(),
+        line,
+        kind: FailureKind::Error(message),
+    }])
+}
+
+fn is_deftest_function(function: &CompiledFn) -> bool {
+    function
+        .expanded()
+        .contains(&format!("(! ({DEFTEST_MARKER}))"))
+}
+
+fn mentions(form: &Syntax, name: &str) -> bool {
+    match &form.kind {
+        SyntaxKind::Symbol(symbol) => symbol.as_ref() == name,
+        SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+            items.iter().any(|item| mentions(item, name))
+        }
+        SyntaxKind::Map(entries) => entries
+            .iter()
+            .any(|(key, value)| mentions(key, name) || mentions(value, name)),
+        SyntaxKind::Quote(inner) => mentions(inner, name),
+        _ => false,
+    }
+}
+
+fn top_level_forms(source: &str, limits: SourceLimits) -> Vec<(Syntax, u32)> {
+    let mut forms = Vec::new();
     let mut offset = 0;
     let mut lines_before = 0u32;
     while let Ok(len) = scan_balanced_form(&source[offset..], limits) {
         let text = &source[offset..offset + len];
-        if let Ok(form) = parse_form(text, limits)
-            && let Some(name) = deftest_name(&form)
-        {
-            sites.push((name, lines_before.saturating_add(form.pos.line)));
+        if let Ok(form) = parse_form(text, limits) {
+            let line = lines_before.saturating_add(form.pos.line);
+            forms.push((form, line));
         }
         let newlines = u32::try_from(text.matches('\n').count()).unwrap_or(u32::MAX);
         lines_before = lines_before.saturating_add(newlines);
         offset += len;
     }
-    sites
+    forms
 }
 
 fn deftest_name(form: &Syntax) -> Option<String> {
@@ -166,6 +248,7 @@ impl<'a> DeftestRun<'a> {
             command.name.strip_prefix(RUNNER_NAMESPACE),
             command.args.as_slice(),
         ) {
+            (Some("deftest"), []) => {}
             (Some("enter"), [Value::Text(label)]) => self.path.push(label.to_string()),
             (Some("leave"), []) => {
                 self.path.pop();

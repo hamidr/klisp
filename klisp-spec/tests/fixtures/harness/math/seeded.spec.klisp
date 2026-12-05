@@ -1,0 +1,10 @@
+(include "shared/numbers.klisp")
+
+(deftest doubles
+  (is (= 4 (twice 2))))
+
+(deftest seeded-failure
+  (testing "twice"
+    (testing "of two"
+      (is (= 5
+             (twice 2))))))

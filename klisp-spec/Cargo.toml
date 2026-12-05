@@ -13,4 +13,9 @@ repository = "https://github.com/hamidr/klisp"
 pipe = ["klisp/pipe"]
 
 [dependencies]
-klisp = { version = "0.7.1", path = "..", features = ["io", "macros", "modules"] }
+klisp = { version = "0.7.1", path = "..", features = ["io", "macros", "modules", "include", "fs-loader"] }
+libtest-mimic = "0.8.2"
+
+[[test]]
+name = "specs"
+harness = false

@@ -7,7 +7,7 @@
 
 (defsyntax deftest
   ([?name ?body ...]
-   (def ?name (fn ^(io _) [] (spec/do ?body ...)))))
+   (def ?name (fn ^(io _) [] (spec/do (! (spec/deftest)) ?body ...)))))
 
 (defsyntax testing
   ([?label ?body ...]
