@@ -14,8 +14,10 @@ superseded_by: []
 
 ## Context
 
-klisp has about 518 `#[test]` functions (490 tests and 9 doctests pass in
-about 9 seconds warm), 405 of them named `given_..._when_..._then_...`.
+klisp and klisp-lazyflow have 518 `#[test]` functions, 405 of them named
+`given_..._when_..._then_...`; `cargo test --all-features` runs 482 tests
+and 9 doctests in about 9 seconds warm, and klisp-lazyflow runs its 32
+separately.
 Each embeds klisp as a Rust string; `src/io_tests.rs` alone is 5,775
 lines, and helpers such as `ok`, `body_error`, `declared` and `refused`
 are redefined per file (`src/testkit.rs` only builds AST nodes). Nobody
@@ -24,7 +26,8 @@ their own scripts, and ADR-022 would rewrite most IO tests twice: once to
 new syntax inside Rust strings.
 
 There is no CI (no `.github`); every gate in `docs/CONTRIBUTING.md` runs
-by hand. Only `README.md` is doctested (`src/lib.rs:1`); the 15 Rust
+by hand. Of the Markdown docs, only `README.md` is doctested
+(`src/lib.rs:1`); the 15 Rust
 blocks in `docs/guide/` never run, which is how the guide came to document
 an `io/both` pair type the code never had. Properties use proptest in 3
 files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
@@ -35,33 +38,48 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
    `clojure.test` style: `deftest` holds `testing` blocks, which hold
    assertions. A spec file is a module (ADR-003): top-level `def`, `defn`,
    `defdata` and `include` are its fixtures; there is no `use-fixtures`.
-2. **Runner as oracle.** A Rust runner owns every assertion. klisp
-   evaluates the actual side; in `(is (= <literal> expr))` the expected
-   side must be a reader literal, compared with Rust `Value` equality, so
-   a broken `=` or evaluator cannot approve itself. `(is expr)` stays for
-   predicates.
+2. **Runner as oracle, assertions as commands.** A spec prelude defines
+   `deftest`, `testing` and each assertion as macros that expand into
+   commands the runner answers as the host, so assertions work anywhere a
+   command can be called, including inside `let`, loops and callbacks.
+   klisp evaluates the actual side; in `(is (= <literal> expr))` the
+   macro passes the expected side quoted, the runner rejects anything but
+   a literal, and compares with Rust `Value` equality, so a broken `=` or
+   evaluator cannot approve itself. `(is expr)` stays for predicates. The
+   runner's own commands never count toward a scripted journal.
 3. **Vocabulary.** `=`, a predicate, `(signature? "(int) -> text" name)`,
    `(refused? "<diagnostic text>" "<source>")`, `(runtime-error? "<message
    text>" expr)` and `(fails? <literal> expr)`, a text failure until
    ADR-022 and a typed one after. Error kinds are matched as text, never
-   keyword markers. A new form needs an ADR.
+   keyword markers. A new form needs an ADR. Because a runtime error ends
+   the call, `runtime-error?` may appear only directly in a `deftest` or
+   `testing` block: the runner lifts each into its own function in the
+   spec module, calls it separately and checks the error, so the lifted
+   expression sees module definitions but no `let` locals. Anywhere else
+   it is an authoring error naming the form.
 4. **Commands.** `(with-commands [(post "u" "hi") 200 ...] body)` is a
    scripted journal: those commands, in that order, or the spec fails at
    the first differing index. `(with-stubs {post (fn [u b] 200)} body)`
    answers any number of calls in any order, for pipes and pipe sources.
 5. **Limits and features.** Each `deftest` runs under default fuel and
    memory limits; `(with-fuel n body)` lowers fuel for specs about limits.
-   `(requires io pipe)` at the top of a file makes a runner built without
-   those features report the file as skipped.
+   Every spec needs `io`, `macros` and `modules`; `(requires pipe)` at
+   the top of a file makes a runner built without `pipe` report the file
+   as skipped. The zero-feature build runs klisp's remaining Rust tests,
+   including the few that prove ADR-022's `fail`, `recover` and `?` work
+   without features; no other Rust smoke tests duplicate the specs.
 6. **The `klisp-spec` crate.** The runner lives in a new crate in this
    repo, its own workspace like `klisp-lazyflow` (ADR-009), so the core's
-   promise of no dependency beyond `clojure-reader` (ADR-004) holds. It
+   runtime dependencies stay `clojure-reader` and `imbl` (ADR-004 promised
+   `clojure-reader` alone; `imbl` arrived with persistent maps and sets). It
    forwards klisp's features. Hosts add it as a dev-dependency and call
    `run(&dialect, dir)` or its harness. Its forms follow the `klisp`
    version, with no separate format version.
-7. **Harness and reports.** `tests/specs.rs` (`harness = false`) calls
-   `klisp_spec::harness()`; each `deftest` is one `cargo test` entry named
-   `file::deftest`. A failure prints `file:line`, the `testing` path,
+7. **Harness and reports.** `klisp-spec/tests/specs.rs` (`harness =
+   false`) calls `klisp_spec::harness()` on the repo's `specs/`; klisp has
+   no dev-dependency on `klisp-spec`, because Cargo would unify its
+   features into every klisp test build. Each `deftest` is one
+   `cargo test` entry named `file::deftest`. A failure prints `file:line`, the `testing` path,
    expected versus actual and, for a scripted journal, the differing index
    with both commands.
 8. **Docs run.** Each guide page is included into rustdoc as `README.md`
@@ -70,16 +88,18 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
    declare as a module, and `klisp no-run` skips it.
 9. **Migration.** Language-behavior tests (typing, builtins, calls,
    macros, modules, IO) move to specs before ADR-022 phase 1, each Rust
-   test deleted in the change that migrates it. Internals stay in Rust:
+   test deleted in the change that migrates it; ADR-022 lists this ADR in
+   its `depends_on` so planning holds phase 1 back. Internals stay in Rust:
    codecs, the VM snapshot format, lazyflow lowering, limit accounting.
 10. **Coverage map.** The runner scans spec files for every builtin name
     and special form; CI fails on any absent unless `specs/uncovered.txt`
     lists it with a reason.
 11. **CI.** GitHub Actions under Nix on every push and pull request: fmt,
-    clippy, tests on all features and on the default build, specs on both
-    builds, the lazyflow and klisp-spec crates, rustdoc and the coverage
-    map. Nightly: the `cargo hack` feature powerset and a time-boxed fuzz
-    run. Benchmarks never run in CI.
+    clippy, klisp's tests on all features and on the zero-feature build,
+    specs on all features and on the minimal spec build (`io`, `macros`,
+    `modules`), the lazyflow crate, rustdoc and the coverage map. Nightly:
+    the `cargo hack` feature powerset and a time-boxed fuzz run.
+    Benchmarks never run in CI.
 
 ### Rejected alternatives
 
@@ -91,12 +111,33 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
 - klisp's own `=` as the oracle: a bug in it approves itself.
 - A `spec` feature inside `klisp`: breaks the core dependency promise. A
   CLI binary: klisp ships none, and hosts test through cargo.
+- A runner that reads the syntax and declares each assertion's actual
+  side as its own function: no core change and nothing to leak, but
+  assertions could not sit inside `let`, loops or callbacks.
+- A hidden assertion builtin in the core behind a dialect flag: a
+  test-only construct in the production crate that must never leak.
+- `runtime-error?` as a deftest's only form, checked against the
+  deftest's own outcome: one deftest per error case. Lifting it from any
+  position and refusing free locals: a refusal far from its cause.
+- Rust smoke tests mirroring the specs on the zero-feature build: a
+  second test format to keep in step; only ADR-022's core-build promise
+  keeps a few. A runner channel without `io`: a core extension point used
+  only by testing.
+- The harness in klisp's own `tests/`: as a dev-dependency, `klisp-spec`
+  would turn every klisp test build into `io`, `macros` and `modules`,
+  leaving nothing to run on the zero-feature build.
+- Making ADR-022's zero-feature gate compile-only: a bug in failure
+  unwinding on the pure path would ship unseen, while pure-only hosts are
+  a PRD-002 audience.
 - Only a scripted journal: cannot answer pipes over many elements. Only
   stubs: cannot check which commands ran in what order.
 - `use-fixtures`: module definitions and `with-*` forms already cover it.
 - A separate spec format version: a second compatibility promise before
   1.0.
 - Leaving guide snippets untested: they already drifted once.
+- Recording the order in prose only: planning could schedule ADR-022
+  phase 1 first. Making the suite a phase of PRD-002: ties a general
+  testing investment to the effects work.
 - New specs only, or migrating during ADR-022: phase 1 would rewrite Rust
   tests it could have edited as specs.
 - Benchmarks in CI: shared runners are too noisy for a 3% gate.
@@ -107,6 +148,11 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
 ## Consequences
 
 - The spec forms become public API for hosts, under the crate's semver.
+- Every spec needs klisp's `io`, `macros` and `modules` features, and the
+  spec prelude changes when ADR-022 replaces IO values with effects.
+- No spec runs on the zero-feature build; there, only klisp's Rust tests
+  run, and behavior specified only in specs is unchecked without
+  features.
 - Migrating about 300 to 400 tests delays ADR-022 phase 1 by that much
   work, in exchange for one migration instead of two.
 - Spec failures report klisp positions; a runner bug can still hide
@@ -122,17 +168,22 @@ Commands, each run as `nix develop -c <command>`:
 cargo test --all-features
 cargo test
 cargo test --manifest-path klisp-spec/Cargo.toml
-cargo test --all-features --test specs
-cargo test --test specs
+cargo test --manifest-path klisp-spec/Cargo.toml --all-features
+cargo tree --edges dev
 ```
+
+- Zero-feature build: `cargo test` (klisp, no features) passes, including
+  the `fail`, `recover` and `?` tests ADR-022 requires, and
+  `cargo tree --edges dev` lists no `klisp-spec`.
 
 - Harness: the spec runs list one entry per `deftest`; a seeded failing
   spec prints its `file:line`, `testing` path and expected versus actual.
-- Oracle: a klisp-spec test with `=` rigged to return true still fails
-  `(is (= 2 (+ 1 1)))` when the runner compares a wrong value.
+- Oracle: a klisp-spec unit test feeds the comparator a wrong actual
+  value and the assertion fails, and shows that `(is (= <literal> expr))`
+  never calls klisp's `=`.
 - Commands: klisp-spec tests show `with-commands` failing on a reordered
   command with its index, and `with-stubs` answering a pipe source.
-- Features: the default-build spec run reports `(requires io)` files as
+- Features: the minimal spec run reports `(requires pipe)` files as
   skipped, not failed.
 - Docs: `cargo test --doc --all-features` runs every guide Rust block, and
   the spec run covers every `klisp` block not marked `no-run`.
@@ -143,14 +194,3 @@ cargo test --test specs
   only spec makes it exit non-zero naming that builtin.
 - CI: a pull request shows every job above green; the nightly workflow
   runs the powerset and fuzz jobs.
-
-## Open questions
-
-- Assertion mechanics: the runner extracts assertions from the parsed
-  file (`parse_form`, `src/syntax.rs:579`), needing no core change but
-  forbidding assertions inside `let` or `fn`; or assertions are commands
-  the runner answers, which work anywhere but need a command channel in
-  the default build, where ADR-022 keeps `io` behind a feature.
-- Sequencing record: ADR-022 is accepted without a dependency on this
-  ADR; whether to add ADR-023 to its `depends_on` so the tracker shows
-  that phase 1 waits for the migration.

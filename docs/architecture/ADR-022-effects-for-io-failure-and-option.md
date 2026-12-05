@@ -5,7 +5,7 @@ status: accepted
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Replace (io T) values and io combinators with fixed io, fail and option effects tracked in inferred effect rows
-depends_on: [ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021]
+depends_on: [ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021, ADR-023]
 supersedes: []
 superseded_by: []
 ---
