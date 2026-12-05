@@ -8,9 +8,10 @@ use std::sync::Arc;
 
 /// Default maximum byte length of a declaration (or module with includes).
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
-/// Default maximum nesting depth: each open delimiter (`(`, `[`, `{`) and each
-/// quote (`'`) still waiting for its form counts one level. Delimiters inside
-/// strings, character literals, and comments do not count.
+/// Default maximum nesting depth: each open delimiter (`(`, `[`, `{`, `#{`)
+/// and each quote (`'`), tag (`#tag`) or discard (`#_`) still waiting for its
+/// form counts one level. Delimiters inside strings, character literals, and
+/// comments do not count.
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
 /// Bounds on source byte size, nesting depth, and decoded pipe operators.
@@ -18,10 +19,11 @@ pub const DEFAULT_MAX_NESTING: usize = 100;
 pub struct SourceLimits {
     /// Maximum source length in bytes (across all included files combined).
     pub max_bytes: usize,
-    /// Maximum nesting depth: each open delimiter (`(`, `[`, `{`) and each
-    /// quote (`'`) still waiting for its form counts one level. Delimiters
-    /// inside strings, character literals, and comments do not count, and the
-    /// error is placed at the delimiter or quote that crosses the limit.
+    /// Maximum nesting depth: each open delimiter (`(`, `[`, `{`, `#{`) and
+    /// each quote (`'`), tag (`#tag`) or discard (`#_`) still waiting for its
+    /// form counts one level. Delimiters inside strings, character literals,
+    /// and comments do not count, and the error is placed at the delimiter,
+    /// quote, tag or discard that crosses the limit.
     pub max_nesting: usize,
     /// Maximum expanded operator count for pipes decoded from text snapshots.
     pub max_pipe_operators: usize,
@@ -702,17 +704,31 @@ impl<'s> TokenScan<'s> {
     }
 }
 
-/// Nesting of open brackets and of quotes still waiting for their form, where
-/// each waiting quote counts as one level against `max_nesting`.
+/// One level of [`FormDepth`], matching one context on `clojure_reader`'s
+/// parse stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    /// An open `(`, `[`, `{` or `#{`.
+    Bracket,
+    /// A `'` or `#tag` waiting for the form it wraps.
+    Prefix,
+    /// A `#_` waiting for the form it drops; the dropped form satisfies only
+    /// this level, never a prefix below it.
+    Discard,
+}
+
+/// Nesting of open brackets, of quotes and tags still waiting for their form
+/// and of discards still waiting for the form they drop, where each level
+/// counts against `max_nesting`.
 struct FormDepth {
-    open_is_quote: Vec<bool>,
+    levels: Vec<Level>,
     max_nesting: usize,
 }
 
 impl FormDepth {
-    fn open(&mut self, is_quote: bool, pos: Pos) -> Result<(), Diagnostic> {
-        self.open_is_quote.push(is_quote);
-        if self.open_is_quote.len() > self.max_nesting {
+    fn open(&mut self, level: Level, pos: Pos) -> Result<(), Diagnostic> {
+        self.levels.push(level);
+        if self.levels.len() > self.max_nesting {
             return Err(Diagnostic::new(
                 format!(
                     "declaration nests forms more than {} levels deep",
@@ -725,14 +741,20 @@ impl FormDepth {
     }
 
     fn form_done(&mut self) {
-        while self.open_is_quote.last() == Some(&true) {
-            self.open_is_quote.pop();
+        while self.levels.last() == Some(&Level::Prefix) {
+            self.levels.pop();
+        }
+        if self.levels.last() == Some(&Level::Discard) {
+            self.levels.pop();
         }
     }
 
     fn close_bracket(&mut self) {
-        self.form_done();
-        self.open_is_quote.pop();
+        while let Some(level) = self.levels.pop() {
+            if level == Level::Bracket {
+                break;
+            }
+        }
         self.form_done();
     }
 }
@@ -740,7 +762,7 @@ impl FormDepth {
 fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos)>, Diagnostic> {
     let mut scan = TokenScan::new(source);
     let mut depth = FormDepth {
-        open_is_quote: Vec::new(),
+        levels: Vec::new(),
         max_nesting,
     };
     let mut quotes = Vec::new();
@@ -758,23 +780,28 @@ fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos
             }
             '#' if scan.peek() == Some('{') => {
                 scan.bump();
-                depth.open(false, pos)?;
+                depth.open(Level::Bracket, pos)?;
             }
             '#' if scan.peek() == Some('_') => {
                 scan.bump();
+                depth.open(Level::Discard, pos)?;
             }
-            '#' => scan.skip_while(|c| !is_token_boundary(c)),
+            '#' if scan.peek().is_some_and(|c| !is_token_boundary(c)) => {
+                scan.skip_while(|c| !is_token_boundary(c));
+                depth.open(Level::Prefix, pos)?;
+            }
+            '#' => {}
             '\'' => {
                 let run = scan.quote_run((idx, pos));
                 if run.is_empty() {
                     depth.form_done();
                 }
                 for &(_, quote_pos) in &run {
-                    depth.open(true, quote_pos)?;
+                    depth.open(Level::Prefix, quote_pos)?;
                 }
                 quotes.extend(run);
             }
-            '(' | '[' | '{' => depth.open(false, pos)?,
+            '(' | '[' | '{' => depth.open(Level::Bracket, pos)?,
             ')' | ']' | '}' => depth.close_bracket(),
             c if is_token_boundary(c) => {}
             _ => {

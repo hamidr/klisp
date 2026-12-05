@@ -919,6 +919,98 @@ fn given_tens_of_thousands_of_quotes_when_parsed_or_declared_then_they_are_refus
 }
 
 #[test]
+fn given_101_stacked_tags_before_an_atom_when_parsed_then_the_tag_that_crosses_the_limit_is_placed()
+{
+    let limits = crate::SourceLimits::default();
+    let tagged = |tags: usize| format!("{}1", "#a ".repeat(tags));
+    crate::parse_form(&tagged(99), limits).expect("99 tags fit in 100 levels");
+    crate::parse_form(&tagged(100), limits).expect("100 tags fit in 100 levels");
+    let err = crate::parse_form(&tagged(101), limits).unwrap_err();
+    assert_eq!(
+        err.message,
+        "declaration nests forms more than 100 levels deep"
+    );
+    assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 301 }));
+}
+
+#[test]
+fn given_101_stacked_discards_when_parsed_then_the_discard_that_crosses_the_limit_is_placed() {
+    let limits = crate::SourceLimits::default();
+    let discarded =
+        |discards: usize| format!("{}{}2", "#_ ".repeat(discards), "1 ".repeat(discards));
+    let form = crate::parse_form(&discarded(99), limits).expect("99 discards fit in 100 levels");
+    assert_eq!(form.kind, crate::SyntaxKind::Int(2));
+    crate::parse_form(&discarded(100), limits).expect("100 discards fit in 100 levels");
+    let err = crate::parse_form(&discarded(101), limits).unwrap_err();
+    assert_eq!(
+        err.message,
+        "declaration nests forms more than 100 levels deep"
+    );
+    assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 301 }));
+}
+
+#[test]
+fn given_a_discarded_form_when_parsed_then_only_its_own_discard_level_ends() {
+    let limits = crate::SourceLimits::default();
+    let stacked = |after: usize| {
+        format!(
+            "{}1 {}{}2",
+            "#_ ".repeat(60),
+            "#_ ".repeat(after),
+            "1 ".repeat(59 + after)
+        )
+    };
+    crate::parse_form(&stacked(41), limits).expect("59 waiting plus 41 discards fit");
+    let err = crate::parse_form(&stacked(42), limits).unwrap_err();
+    assert_eq!(
+        err.message,
+        "declaration nests forms more than 100 levels deep"
+    );
+    assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 306 }));
+}
+
+#[test]
+fn given_sequential_discards_and_tags_when_parsed_then_they_do_not_accumulate_depth() {
+    let limits = crate::SourceLimits::default();
+    let source = format!("[{}]", "#_ #_ 1 2 #a 3 ".repeat(200));
+    let form = crate::parse_form(&source, limits).expect("siblings are not nesting");
+    let crate::SyntaxKind::Vector(items) = &form.kind else {
+        panic!("expected a vector, got {form:?}");
+    };
+    assert_eq!(items.len(), 200);
+}
+
+#[test]
+fn given_brackets_quotes_tags_and_discards_at_the_limit_when_parsed_then_one_more_is_refused() {
+    let limits = crate::SourceLimits::default();
+    let mixed = |extra: &str| format!("{}{extra}x{}", "(#_ #a ' ".repeat(25), ")".repeat(25));
+    crate::parse_form(&mixed(""), limits).expect("25 of each kind fill exactly 100 levels");
+    for extra in ["#b ", "#_ ", "' ", "("] {
+        let err = crate::parse_form(&mixed(extra), limits).unwrap_err();
+        assert_eq!(
+            err.message, "declaration nests forms more than 100 levels deep",
+            "{extra}"
+        );
+        assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 226 }), "{extra}");
+    }
+}
+
+#[test]
+fn given_tens_of_thousands_of_tags_or_discards_when_declared_then_they_are_refused_without_crashing(
+) {
+    let tags = format!("(fn [] {}1)", "#a ".repeat(21_000));
+    let discards = format!("{}{}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
+    for source in [tags, discards] {
+        let err = crate::parse_form(&source, crate::SourceLimits::default()).unwrap_err();
+        assert!(err.message.contains("levels deep"), "{}", err.message);
+        let Err(err) = crate::declare("deep", &source) else {
+            panic!("expected a chain of tags or discards to be refused");
+        };
+        assert!(err.message.contains("levels deep"), "{}", err.message);
+    }
+}
+
+#[test]
 fn given_crlf_line_ends_around_a_quote_when_parsed_then_positions_match_the_reader() {
     use crate::{Pos, SyntaxKind};
 
