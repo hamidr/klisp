@@ -5,9 +5,19 @@
    (let [_ ?first]
      (spec/do ?rest ...))))
 
+(defsyntax spec/direct
+  ([(runtime-error? ?expected ?expr)]
+   (! (spec/runtime-error? {:expected (syntax/text ?expected)
+                            :form (syntax/text ?expr)
+                            :line (syntax/line ?expr)})))
+  ([(testing ?label ?body ...)]
+   (spec/do (! (spec/enter ?label)) (spec/direct ?body) ... (! (spec/leave))))
+  ([?form]
+   ?form))
+
 (defsyntax deftest
   ([?name ?body ...]
-   (def ?name (fn ^(io _) [] (spec/do (! (spec/deftest)) ?body ...)))))
+   (def ?name (fn ^(io _) [] (spec/do (! (spec/deftest)) (spec/direct ?body) ...)))))
 
 (defsyntax testing
   ([?label ?body ...]
@@ -29,6 +39,10 @@
    (! (spec/signature? {:expected (syntax/text ?expected)
                         :name (syntax/text ?name)
                         :line (syntax/line ?name)}))))
+
+(defsyntax runtime-error?
+  ([?expected ?expr]
+   ?expr))
 
 (defsyntax refused?
   ([?expected ?source]

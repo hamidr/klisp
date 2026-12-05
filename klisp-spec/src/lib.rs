@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 
 use klisp::{Dialect, read_confined_file};
 
+mod closure;
 mod deftest;
 mod harness;
 mod literal;
+mod placement;
 
 pub use harness::{Entry, harness, trials};
 
@@ -20,8 +22,20 @@ pub enum Outcome {
     Refused(String),
 }
 
+/// An authoring error outside any `deftest`, in the spec file or in a fixture
+/// it includes directly or through other fixtures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileFailure {
+    /// The file the error is in: the spec file's path, or the fixture's name as
+    /// written in its `include`, both relative to the spec directory.
+    pub file: String,
+    /// The error; its `line` counts within `file`.
+    pub failure: Failure,
+}
+
 /// One spec file found by [`run`] and its outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FileReport {
     /// Path of the spec file relative to the directory given to [`run`].
     pub path: PathBuf,
@@ -29,6 +43,11 @@ pub struct FileReport {
     pub outcome: Outcome,
     /// Every top-level `deftest` in source order; empty when the file was refused.
     pub tests: Vec<TestReport>,
+    /// Authoring errors outside any `deftest`, such as a `runtime-error?` in a
+    /// helper function or a macro template, in the spec file first and then in
+    /// each included fixture in include order; empty when the file was refused.
+    /// A fixture included by several spec files is reported under each of them.
+    pub failures: Vec<FileFailure>,
 }
 
 /// One `deftest` run by [`run`].
@@ -72,17 +91,18 @@ pub enum FailureKind {
     /// The actual value differs from the expected one; both rendered as klisp values.
     Mismatch {
         /// The expected value: the literal of `(is (= <literal> expr))`, `true`,
-        /// the signature text of `signature?` or the diagnostic text of `refused?`.
+        /// the signature text of `signature?`, the diagnostic text of `refused?`
+        /// or the message text of `runtime-error?`.
         expected: String,
-        /// The value klisp computed, the function's displayed signature, or the
-        /// refusal's diagnostic message.
+        /// The value klisp computed, the function's displayed signature, the
+        /// refusal's diagnostic message, or the runtime error's message.
         actual: String,
     },
     /// An argument that must be a literal is not one: the expected side of
-    /// `(is (= <literal> expr))`, either text of `refused?`, the signature text
-    /// of `signature?`, or its name side when that is not a symbol. Empty
-    /// diagnostic text in `refused?` is rejected here too, since it would
-    /// match any refusal.
+    /// `(is (= <literal> expr))`, either text of `refused?`, the message text of
+    /// `runtime-error?`, the signature text of `signature?`, or its name side
+    /// when that is not a symbol. Empty expected text in `refused?` or
+    /// `runtime-error?` is rejected here too, since it would match any message.
     NotLiteral(String),
     /// `signature?` named no public boundary-typed function of the spec module.
     UnknownFunction(String),
@@ -91,9 +111,29 @@ pub enum FailureKind {
         /// The diagnostic text the refusal was expected to contain.
         expected: String,
     },
+    /// The lifted call of `runtime-error?` ended without a runtime error.
+    NoRuntimeError {
+        /// The message text the runtime error was expected to contain.
+        expected: String,
+        /// How the call ended instead: `returned <value>`, a suspension naming
+        /// the command, or the non-runtime error that stopped it.
+        actual: String,
+    },
+    /// The expression of `runtime-error?` did not declare as its own function in
+    /// the spec module, for example because it names a `let` local; holds the
+    /// diagnostic message.
+    NotLifted(String),
+    /// `runtime-error?` was written somewhere other than directly in a `deftest`
+    /// or in a `testing` block that is itself direct, such as inside `let`,
+    /// `fn`, `if`, `is`, a helper function or a macro template. Found by reading
+    /// the spec source before anything runs, so code that never runs is
+    /// reported too; a `deftest` with this authoring error is not run.
+    Misplaced,
     /// The body stopped (a runtime error or a command no runner answers), or the
     /// `deftest` could not run: written so it compiled to no deftest function, or
-    /// produced by a macro instead of written at the top level.
+    /// produced by a macro instead of written at the top level. As a file-level
+    /// failure at an `include`, the runner could not read that fixture to check
+    /// it for misplaced forms although klisp declared the spec file.
     Error(String),
 }
 
@@ -124,6 +164,25 @@ pub struct Report {
 /// decodes their `\"`, `\\`, `\n`, `\r` and `\t` escapes and rejects anything
 /// else, and empty diagnostic text, as [`FailureKind::NotLiteral`].
 ///
+/// `(runtime-error? "<message text>" expr)` may appear only directly in a
+/// `deftest`, or directly in a `testing` block that is itself direct, with no
+/// `let`, `fn`, branch, call or other macro in between. The runner lifts `expr`
+/// into its own function, declared after the spec module's own definitions
+/// under a generated name that no symbol in the spec file, its included
+/// fixtures or the dialect's preludes uses, so it sees them but no `let`
+/// locals, and calls it under the same limits as a `deftest`. It passes
+/// when the call ends in a runtime error (a `CallError::Body`) whose message
+/// contains the expected text. Returning a value, suspending on any command, or
+/// stopping for another reason (fuel, memory, an IO failure) fails it as
+/// [`FailureKind::NoRuntimeError`]; an expression that does not declare there
+/// fails as [`FailureKind::NotLifted`]. Every `runtime-error?` written anywhere
+/// else, including code that never runs, helpers and macro templates, in the
+/// spec file or any fixture it includes directly or through other fixtures,
+/// is reported as [`FailureKind::Misplaced`] from the source before anything
+/// runs: inside a `deftest` it fails that `deftest` without running it,
+/// outside one it goes to [`FileReport::failures`] with the file it is in.
+/// Such a form evaluates `expr` in place and never lifts it.
+///
 /// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
 /// anything outside it, replacing any loader `dialect` has. Included fixture
 /// files that do not end in `.spec.klisp` are not run as specs. A `deftest`
@@ -142,9 +201,10 @@ pub fn run(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Report> {
     let max_bytes = dialect.source_limits().max_bytes;
     let spec_dialect = deftest::spec_dialect(dialect)
         .with_loader(move |name| read_confined_file(&root, name, max_bytes));
+    let fixture = |name: &str| read_confined_file(dir, name, max_bytes);
     let files = paths
         .into_iter()
-        .map(|path| run_spec_file(&spec_dialect, dir, path))
+        .map(|path| run_spec_file(&spec_dialect, dir, path, &fixture))
         .collect::<io::Result<_>>()?;
     Ok(Report { files })
 }
@@ -172,17 +232,24 @@ fn is_spec_file(path: &Path) -> bool {
             .is_some_and(|name| name.len() > SPEC_SUFFIX.len() && name.ends_with(SPEC_SUFFIX))
 }
 
-fn run_spec_file(dialect: &Dialect, dir: &Path, path: PathBuf) -> io::Result<FileReport> {
+fn run_spec_file(
+    dialect: &Dialect,
+    dir: &Path,
+    path: PathBuf,
+    fixture: &dyn Fn(&str) -> Result<String, String>,
+) -> io::Result<FileReport> {
     let source = std::fs::read_to_string(&path)?;
     let relative = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
     let name = module_name(&relative);
-    let (outcome, tests) = match klisp::declare_module(dialect, &name, &source) {
-        Ok(module) => (
-            Outcome::Declared,
-            deftest::run_deftests(dialect, &module, &source),
-        ),
+    let (outcome, tests, failures) = match klisp::declare_module(dialect, &name, &source) {
+        Ok(module) => {
+            let (tests, failures) =
+                deftest::run_deftests(dialect, &name, &module, &source, fixture);
+            (Outcome::Declared, tests, failures)
+        }
         Err(diagnostic) => (
             Outcome::Refused(diagnostic.render(&name, &source)),
+            Vec::new(),
             Vec::new(),
         ),
     };
@@ -190,6 +257,7 @@ fn run_spec_file(dialect: &Dialect, dir: &Path, path: PathBuf) -> io::Result<Fil
         path: relative,
         outcome,
         tests,
+        failures,
     })
 }
 

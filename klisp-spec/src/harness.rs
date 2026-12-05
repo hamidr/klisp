@@ -11,7 +11,8 @@ use crate::{Failure, FailureKind, FileReport, Outcome, Report, TestOutcome, modu
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// `file::deftest` with `file` relative to the spec directory and `/`-separated;
-    /// a refused file's entry is named by its path alone.
+    /// a refused file's entry, and the entry holding a file's authoring errors
+    /// outside any `deftest`, are named by its path alone.
     pub name: String,
     /// The rendered failure, or `None` when the entry passed.
     ///
@@ -22,8 +23,9 @@ pub struct Entry {
 }
 
 impl Report {
-    /// Flattens the report into one [`Entry`] per `deftest` and one per refused
-    /// spec file, in file and line order.
+    /// Flattens the report into one [`Entry`] per `deftest`, one per refused
+    /// spec file, and one per file with authoring errors outside any `deftest`
+    /// (before that file's `deftest` entries), in file and line order.
     pub fn entries(&self) -> Vec<Entry> {
         self.files.iter().flat_map(file_entries).collect()
     }
@@ -76,14 +78,25 @@ fn file_entries(file: &FileReport) -> Vec<Entry> {
             name: file_name,
             failure: Some(diagnostic.clone()),
         }],
-        Outcome::Declared => file
-            .tests
-            .iter()
-            .map(|test| Entry {
-                name: format!("{file_name}::{}", test.name),
-                failure: render_outcome(&file_name, &test.outcome),
-            })
-            .collect(),
+        Outcome::Declared => {
+            let authoring = (!file.failures.is_empty()).then(|| Entry {
+                name: file_name.clone(),
+                failure: Some(
+                    file.failures
+                        .iter()
+                        .map(|located| render_failure(&located.file, &located.failure))
+                        .collect::<Vec<_>>()
+                        .join("\n\n"),
+                ),
+            });
+            authoring
+                .into_iter()
+                .chain(file.tests.iter().map(|test| Entry {
+                    name: format!("{file_name}::{}", test.name),
+                    failure: render_outcome(&file_name, &test.outcome),
+                }))
+                .collect()
+        }
     }
 }
 
@@ -123,6 +136,20 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             ));
             lines.push("  actual: the source declared".to_string());
         }
+        FailureKind::NoRuntimeError { expected, actual } => {
+            lines.push(format!(
+                "  expected: a runtime error containing {}",
+                Value::text(expected)
+            ));
+            lines.push(format!("  actual: {actual}"));
+        }
+        FailureKind::NotLifted(diagnostic) => lines.push(format!(
+            "  the expression does not declare as its own function in the spec module: {diagnostic}"
+        )),
+        FailureKind::Misplaced => lines.push(
+            "  runtime-error? must sit directly in a deftest or testing block, where it runs as its own call"
+                .to_string(),
+        ),
         FailureKind::Error(message) => lines.push(format!("  error: {message}")),
     }
     lines.join("\n")

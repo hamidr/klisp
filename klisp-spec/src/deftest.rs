@@ -1,24 +1,37 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use klisp::{
     BoundaryType, CallError, ChainLimits, Command, CommandSig, CommandType, CompiledFn,
-    DEFAULT_FUEL, Dialect, IoCache, Journal, Module, SourceLimits, StepResult, Syntax, SyntaxKind,
-    Value, declare_module, parse_form, scan_balanced_form,
+    DEFAULT_FUEL, Dialect, IoCache, Journal, Module, StepResult, Syntax, SyntaxKind, Value,
+    declare_module,
 };
 
+use crate::closure::{Closure, collect_symbols, top_level_forms};
 use crate::literal::{expected_value, symbol_name, text_literal};
-use crate::{Failure, FailureKind, TestOutcome, TestReport};
+use crate::placement::{Placement, deftest_parts, misplaced_forms};
+use crate::{Failure, FailureKind, FileFailure, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
 const RUNNER_NAMESPACE: &str = "spec/";
 const DEFTEST_MARKER: &str = "spec/deftest";
 const REFUSED_MODULE: &str = "refused?";
+const LIFTED_COMMAND: &str = "spec/lifted";
+const LIFTED_NAME: &str = "spec-lifted";
 const MAX_SPEC_STEPS: usize = 65_536;
+const RECORD_COMMANDS: [&str; 6] = [
+    "spec/is",
+    "spec/is=",
+    "spec/signature?",
+    "spec/refused?",
+    "spec/runtime-error?",
+    LIFTED_COMMAND,
+];
 
 pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
     let text = CommandType::Scalar(BoundaryType::Text);
-    host.clone()
+    let dialect = host
+        .clone()
         .prelude(SPEC_PRELUDE)
         .command(CommandSig::new(DEFTEST_MARKER, vec![], CommandType::unit()))
         .command(CommandSig::new(
@@ -26,62 +39,81 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
             vec![text],
             CommandType::unit(),
         ))
-        .command(CommandSig::new("spec/leave", vec![], CommandType::unit()))
-        .command(CommandSig::new(
-            "spec/is",
+        .command(CommandSig::new("spec/leave", vec![], CommandType::unit()));
+    RECORD_COMMANDS.into_iter().fold(dialect, |dialect, name| {
+        dialect.command(CommandSig::new(
+            name,
             vec![CommandType::any_record()],
             CommandType::unit(),
         ))
-        .command(CommandSig::new(
-            "spec/is=",
-            vec![CommandType::any_record()],
-            CommandType::unit(),
-        ))
-        .command(CommandSig::new(
-            "spec/signature?",
-            vec![CommandType::any_record()],
-            CommandType::unit(),
-        ))
-        .command(CommandSig::new(
-            "spec/refused?",
-            vec![CommandType::any_record()],
-            CommandType::unit(),
-        ))
+    })
 }
 
-pub(crate) fn run_deftests(dialect: &Dialect, module: &Module, source: &str) -> Vec<TestReport> {
-    let forms = top_level_forms(source, dialect.source_limits());
-    let spec = Spec { dialect, module };
+pub(crate) fn run_deftests(
+    dialect: &Dialect,
+    name: &str,
+    module: &Module,
+    source: &str,
+    loader: &dyn Fn(&str) -> Result<String, String>,
+) -> (Vec<TestReport>, Vec<FileFailure>) {
+    let closure = Closure::load(name, source, dialect.source_limits(), loader);
+    let taken = taken_names(dialect, &closure);
+    let spec = Spec {
+        dialect,
+        name,
+        module,
+        source,
+        taken: &taken,
+    };
     let deftests: BTreeMap<&str, &CompiledFn> = module
         .functions()
         .iter()
         .filter(|(_, function)| is_deftest_function(function))
         .map(|(name, function)| (name.as_str(), function))
         .collect();
-    let mut reports = written_deftests(spec, &forms, &deftests);
-    reports.extend(macro_deftests(&forms, &deftests, &reports));
+    let Placement {
+        deftests: mut misplaced,
+        outside,
+    } = misplaced_forms(&closure);
+    let forms = &closure.spec.forms;
+    let mut reports = written_deftests(spec, forms, &deftests, &mut misplaced);
+    reports.extend(macro_deftests(forms, &deftests, &reports));
     reports.sort_by_key(|report| report.line);
-    reports
+    (reports, outside)
+}
+
+fn taken_names(dialect: &Dialect, closure: &Closure) -> BTreeSet<Arc<str>> {
+    let mut taken = closure.symbols();
+    for prelude in dialect.preludes() {
+        let forms = top_level_forms(prelude, dialect.source_limits());
+        collect_symbols(forms.iter().map(|(form, _)| form), &mut taken);
+    }
+    taken
 }
 
 #[derive(Clone, Copy)]
 struct Spec<'a> {
     dialect: &'a Dialect,
+    name: &'a str,
     module: &'a Module,
+    source: &'a str,
+    taken: &'a BTreeSet<Arc<str>>,
 }
 
 fn written_deftests(
     spec: Spec<'_>,
     forms: &[(Syntax, u32)],
     deftests: &BTreeMap<&str, &CompiledFn>,
+    misplaced: &mut BTreeMap<String, Vec<Failure>>,
 ) -> Vec<TestReport> {
     forms
         .iter()
-        .filter_map(|(form, line)| Some((deftest_name(form)?, *line)))
+        .filter_map(|(form, line)| Some((deftest_parts(form)?.0, *line)))
         .map(|(name, line)| {
-            let outcome = match deftests.get(name.as_str()) {
-                Some(function) => DeftestRun::new(spec, &name, line).run(function),
-                None => error_outcome(
+            let outcome = match (misplaced.remove(&name), deftests.get(name.as_str())) {
+                (Some(failures), _) => TestOutcome::Failed(failures),
+                (None, Some(function)) => DeftestRun::new(spec, &name, line).run(function),
+                (None, None) => error_outcome(
                     &name,
                     line,
                     format!("`(deftest {name} ...)` compiled to no deftest function"),
@@ -153,45 +185,13 @@ fn mentions(form: &Syntax, name: &str) -> bool {
     }
 }
 
-fn top_level_forms(source: &str, limits: SourceLimits) -> Vec<(Syntax, u32)> {
-    let mut forms = Vec::new();
-    let mut offset = 0;
-    let mut lines_before = 0u32;
-    while let Ok(len) = scan_balanced_form(&source[offset..], limits) {
-        let text = &source[offset..offset + len];
-        if let Ok(form) = parse_form(text, limits) {
-            let line = lines_before.saturating_add(form.pos.line);
-            forms.push((form, line));
-        }
-        let newlines = u32::try_from(text.matches('\n').count()).unwrap_or(u32::MAX);
-        lines_before = lines_before.saturating_add(newlines);
-        offset += len;
-    }
-    forms
-}
-
-fn deftest_name(form: &Syntax) -> Option<String> {
-    let SyntaxKind::List(items) = &form.kind else {
-        return None;
-    };
-    match items.as_slice() {
-        [head, name, ..] => match (&head.kind, &name.kind) {
-            (SyntaxKind::Symbol(head), SyntaxKind::Symbol(name)) if head.as_ref() == "deftest" => {
-                Some(name.to_string())
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
 struct Stop {
     message: String,
     line: Option<u32>,
 }
 
-impl Stop {
-    fn message(message: String) -> Self {
+impl From<String> for Stop {
+    fn from(message: String) -> Self {
         Stop {
             message,
             line: None,
@@ -219,12 +219,12 @@ impl<'a> DeftestRun<'a> {
     }
 
     fn run(mut self, function: &CompiledFn) -> TestOutcome {
-        if let Err(stop) = self.drive(function) {
+        if let Err(Stop { message, line }) = self.drive(function) {
             self.failures.push(Failure {
                 assertion: format!("(deftest {})", self.name),
                 path: self.path.clone(),
-                line: stop.line.unwrap_or(self.line),
-                kind: FailureKind::Error(stop.message),
+                line: line.unwrap_or(self.line),
+                kind: FailureKind::Error(message),
             });
         }
         if self.failures.is_empty() {
@@ -235,7 +235,7 @@ impl<'a> DeftestRun<'a> {
     }
 
     fn drive(&mut self, function: &CompiledFn) -> Result<(), Stop> {
-        let limits = ChainLimits::unbounded(DEFAULT_FUEL).with_max_steps(MAX_SPEC_STEPS);
+        let limits = spec_limits();
         let mut journal = Journal::new();
         let mut cache = IoCache::new();
         let mut fuel_spent = 0;
@@ -250,12 +250,12 @@ impl<'a> DeftestRun<'a> {
             match step.result.map_err(call_stop)? {
                 StepResult::Done(_) => return Ok(()),
                 StepResult::Command { command, .. } => {
-                    self.answer(&command).map_err(Stop::message)?;
+                    self.answer(&command)?;
                     journal.push(command.name, command.args, Value::Unit);
                 }
                 #[cfg(feature = "pipe")]
                 StepResult::Pipe { terminal, .. } => {
-                    return Err(Stop::message(format!(
+                    return Err(Stop::from(format!(
                         "no runner answers the pipe `{}`",
                         terminal.to_journal_command().name
                     )));
@@ -264,7 +264,7 @@ impl<'a> DeftestRun<'a> {
         }
     }
 
-    fn answer(&mut self, command: &Command) -> Result<(), String> {
+    fn answer(&mut self, command: &Command) -> Result<(), Stop> {
         match (
             command.name.strip_prefix(RUNNER_NAMESPACE),
             command.args.as_slice(),
@@ -278,9 +278,87 @@ impl<'a> DeftestRun<'a> {
             (Some("is="), [Value::Record(fields)]) => self.check_equal(fields)?,
             (Some("signature?"), [Value::Record(fields)]) => self.check_signature(fields)?,
             (Some("refused?"), [Value::Record(fields)]) => self.check_refused(fields)?,
-            _ => return Err(format!("no runner answers the command `{}`", command.name)),
+            (Some("runtime-error?"), [Value::Record(fields)]) => {
+                self.check_runtime_error(fields)?;
+            }
+            _ => {
+                return Err(Stop::from(format!(
+                    "no runner answers the command `{}`",
+                    command.name
+                )));
+            }
         }
         Ok(())
+    }
+
+    fn check_runtime_error(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+        let assertion = format!(
+            "(runtime-error? {} {})",
+            text_field(fields, "expected")?,
+            text_field(fields, "form")?
+        );
+        let line = line_field(fields)?;
+        let failure = match contained_text(text_field(fields, "expected")?) {
+            Err(reason) => Some(FailureKind::NotLiteral(reason)),
+            Ok(expected) => self.runtime_error_failure(&expected, text_field(fields, "form")?),
+        };
+        if let Some(kind) = failure {
+            self.fail(assertion, line, kind);
+        }
+        Ok(())
+    }
+
+    fn runtime_error_failure(&self, expected: &str, form: &str) -> Option<FailureKind> {
+        let ended = match self.lifted_call(form) {
+            Err(diagnostic) => return Some(FailureKind::NotLifted(diagnostic)),
+            Ok(ended) => ended,
+        };
+        let actual = match ended {
+            Err(CallError::Body { reason, .. }) if reason.contains(expected) => return None,
+            Err(CallError::Body { reason, .. }) => {
+                return Some(FailureKind::Mismatch {
+                    expected: Value::text(expected).to_string(),
+                    actual: Value::text(&reason).to_string(),
+                });
+            }
+            Err(other) => format!("stopped with {other:?}"),
+            Ok(StepResult::Command { command, .. }) if command.name == LIFTED_COMMAND => {
+                lifted_value(&command.args)
+            }
+            Ok(StepResult::Command { command, .. }) => {
+                format!("suspended on the command `{}`", command.name)
+            }
+            Ok(StepResult::Done(value)) => format!("returned {value}"),
+            #[cfg(feature = "pipe")]
+            Ok(StepResult::Pipe { terminal, .. }) => format!(
+                "suspended on the pipe `{}`",
+                terminal.to_journal_command().name
+            ),
+        };
+        Some(FailureKind::NoRuntimeError {
+            expected: expected.to_string(),
+            actual,
+        })
+    }
+
+    fn lifted_call(&self, form: &str) -> Result<Result<StepResult, CallError>, String> {
+        let Spec {
+            dialect,
+            name,
+            source,
+            taken,
+            ..
+        } = self.spec;
+        let lifted = lifted_name(taken);
+        let lifted_source = format!(
+            "{source}\n(def {lifted} (fn ^(io _) [] (! ({LIFTED_COMMAND} {{:value {form}}}))))"
+        );
+        let module = declare_module(dialect, name, &lifted_source)
+            .map_err(|diagnostic| diagnostic.message)?;
+        let function = module
+            .get(&lifted)
+            .ok_or_else(|| format!("`{form}` compiled to no function"))?;
+        Ok(function.step(&[], &Journal::new(), &spec_limits()).result)
     }
 
     fn check_signature(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
@@ -314,7 +392,7 @@ impl<'a> DeftestRun<'a> {
         let source_text = text_field(fields, "source")?;
         let assertion = format!("(refused? {expected_text} {source_text})");
         let line = line_field(fields)?;
-        let failure = match (diagnostic_text(expected_text), text_literal(source_text)) {
+        let failure = match (contained_text(expected_text), text_literal(source_text)) {
             (Err(reason), _) | (_, Err(reason)) => Some(FailureKind::NotLiteral(reason)),
             (Ok(expected), Ok(source)) => self.refusal_failure(&expected, &source),
         };
@@ -388,16 +466,35 @@ fn call_stop(error: CallError) -> Stop {
             message: reason,
             line: Some(pos.line),
         },
-        other => Stop::message(format!("{other:?}")),
+        other => Stop::from(format!("{other:?}")),
     }
 }
 
-fn diagnostic_text(text: &str) -> Result<String, String> {
+fn spec_limits() -> ChainLimits<'static> {
+    ChainLimits::unbounded(DEFAULT_FUEL).with_max_steps(MAX_SPEC_STEPS)
+}
+
+fn lifted_name(taken: &BTreeSet<Arc<str>>) -> String {
+    (0..)
+        .map(|n| format!("{LIFTED_NAME}-{n}"))
+        .find(|name| !taken.contains(name.as_str()))
+        .unwrap_or_else(|| LIFTED_NAME.to_string())
+}
+
+fn lifted_value(args: &[Value]) -> String {
+    match args {
+        [Value::Record(fields)] => fields.get("value").map_or_else(
+            || "returned".to_string(),
+            |value| format!("returned {value}"),
+        ),
+        _ => "returned".to_string(),
+    }
+}
+
+fn contained_text(text: &str) -> Result<String, String> {
     let expected = text_literal(text)?;
     if expected.trim().is_empty() {
-        return Err(
-            "the expected diagnostic text is empty and would match any refusal".to_string(),
-        );
+        return Err("the expected text is empty and would match any message".to_string());
     }
     Ok(expected)
 }

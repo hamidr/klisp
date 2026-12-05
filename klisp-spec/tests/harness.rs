@@ -114,6 +114,80 @@ fn given_failing_signature_and_refused_assertions_when_reported_then_each_failur
 }
 
 #[test]
+fn given_failing_runtime_error_assertions_when_reported_then_each_failure_says_how_the_call_ended()
+{
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-runtime-error");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("raises.spec.klisp"),
+        "(deftest raises\n  (runtime-error? \"division by zero\" (+ 1 2))\n  (runtime-error? \"division by zero\" (/ 1 nope)))\n(deftest misplaced\n  (let [zero 0]\n    (runtime-error? \"division by zero\" (/ 1 zero))))\n(def helper (fn [x] (runtime-error? \"overflow\" (+ x 1))))",
+    )
+    .unwrap();
+
+    let entries = run(&Dialect::new(), &dir).unwrap().entries();
+
+    let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "raises.spec.klisp",
+            "raises.spec.klisp::raises",
+            "raises.spec.klisp::misplaced",
+        ]
+    );
+    let outside = entries[0].failure.as_deref().expect("a file-level failure");
+    assert!(
+        outside.contains("raises.spec.klisp:7: (runtime-error? \"overflow\" (+ x 1))\n  runtime-error? must sit directly in a deftest or testing block"),
+        "{outside}"
+    );
+    let message = entries[1].failure.as_deref().expect("a failure message");
+    assert!(
+        message.contains("raises.spec.klisp:2: (runtime-error? \"division by zero\" (+ 1 2))\n  expected: a runtime error containing \"division by zero\"\n  actual: returned 3"),
+        "{message}"
+    );
+    assert!(
+        message.contains("raises.spec.klisp:3: (runtime-error? \"division by zero\" (/ 1 nope))\n  the expression does not declare as its own function in the spec module: "),
+        "{message}"
+    );
+    assert!(message.contains("nope"), "{message}");
+    let misplaced = entries[2].failure.as_deref().expect("a failure message");
+    assert!(
+        misplaced.contains("raises.spec.klisp:6: (runtime-error? \"division by zero\" (/ 1 zero))\n  runtime-error? must sit directly in a deftest or testing block"),
+        "{misplaced}"
+    );
+}
+
+#[test]
+fn given_a_misplaced_runtime_error_in_a_fixture_when_reported_then_the_spec_entry_names_the_fixture_and_line()
+ {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-fixture-misplaced");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(
+        dir.join("shared/helper.klisp"),
+        "\n(def helper (fn [] (runtime-error? \"division by zero\" (/ 1 1))))\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("uses.spec.klisp"),
+        "(include \"shared/helper.klisp\")\n(deftest t\n  (is (= 1 (helper))))",
+    )
+    .unwrap();
+
+    let entries = run(&Dialect::new(), &dir).unwrap().entries();
+
+    assert_eq!(entries[0].name, "uses.spec.klisp");
+    let message = entries[0].failure.as_deref().expect("a file-level failure");
+    assert!(
+        message.starts_with("shared/helper.klisp:2: (runtime-error? \"division by zero\" (/ 1 1))\n  runtime-error? must sit directly"),
+        "{message}"
+    );
+    assert_eq!(entries[1].name, "uses.spec.klisp::t");
+    assert_eq!(entries[1].failure, None);
+}
+
+#[test]
 fn given_a_refused_spec_file_when_reported_then_it_is_one_failing_entry_named_by_its_path() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-refused");
     let _ = fs::remove_dir_all(&dir);

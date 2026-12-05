@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use klisp::{BoundaryType, CommandSig, CommandType, Dialect};
-use klisp_spec::{Failure, FailureKind, Outcome, TestOutcome, TestReport, run};
+use klisp_spec::{
+    Failure, FailureKind, FileFailure, FileReport, Outcome, TestOutcome, TestReport, run,
+};
 
 fn fresh_dir(name: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
@@ -23,6 +25,10 @@ fn run_with_fixtures(
     source: &str,
     fixtures: &[(&str, &str)],
 ) -> Vec<TestReport> {
+    run_file(name, dialect, source, fixtures).tests
+}
+
+fn run_file(name: &str, dialect: &Dialect, source: &str, fixtures: &[(&str, &str)]) -> FileReport {
     let dir = fresh_dir(name);
     fs::write(dir.join("one.spec.klisp"), source).unwrap();
     for (path, text) in fixtures {
@@ -35,7 +41,7 @@ fn run_with_fixtures(
         Outcome::Declared,
         "spec file was refused"
     );
-    report.files[0].tests.clone()
+    report.files[0].clone()
 }
 
 fn failures(test: &TestReport) -> &[Failure] {
@@ -463,4 +469,465 @@ fn given_non_literal_text_arguments_when_signature_or_refused_is_asserted_then_t
             .all(|failure| matches!(failure.kind, FailureKind::NotLiteral(_))),
         "{failed:?}"
     );
+}
+
+fn runtime_error_failure(assertion: &str, path: &[&str], line: u32, kind: FailureKind) -> Failure {
+    Failure {
+        assertion: assertion.to_string(),
+        path: path.iter().map(|label| label.to_string()).collect(),
+        line,
+        kind,
+    }
+}
+
+#[test]
+fn given_division_by_zero_or_overflow_when_runtime_error_is_asserted_with_its_message_then_it_passes()
+ {
+    let tests = run_one(
+        "runtime-error-match",
+        &Dialect::new(),
+        "(deftest raises\n  (runtime-error? \"division by zero\" (/ 1 0))\n  (is (= 1 1))\n  (runtime-error? \"overflow\" (+ 9223372036854775807 1)))",
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_different_runtime_error_when_runtime_error_is_asserted_then_both_messages_are_reported()
+{
+    let tests = run_one(
+        "runtime-error-differs",
+        &Dialect::new(),
+        "(deftest raises\n  (runtime-error? \"int overflow\"\n    (/ 1 0)))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[runtime_error_failure(
+            "(runtime-error? \"int overflow\" (/ 1 0))",
+            &[],
+            3,
+            FailureKind::Mismatch {
+                expected: "\"int overflow\"".to_string(),
+                actual: "\"division by zero\"".to_string(),
+            },
+        )]
+    );
+}
+
+#[test]
+fn given_an_expression_that_returns_a_value_when_runtime_error_is_asserted_then_it_fails_showing_the_value()
+ {
+    let tests = run_one(
+        "runtime-error-returns",
+        &Dialect::new(),
+        "(deftest raises\n  (runtime-error? \"division by zero\" (/ 6 2)))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[runtime_error_failure(
+            "(runtime-error? \"division by zero\" (/ 6 2))",
+            &[],
+            2,
+            FailureKind::NoRuntimeError {
+                expected: "division by zero".to_string(),
+                actual: "returned 3".to_string(),
+            },
+        )]
+    );
+}
+
+#[test]
+fn given_an_expression_that_calls_a_host_command_when_runtime_error_is_asserted_then_it_fails_saying_it_suspended()
+ {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "post",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let tests = run_one(
+        "runtime-error-suspends",
+        &dialect,
+        "(deftest raises\n  (runtime-error? \"boom\" (! (post \"hi\"))))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[runtime_error_failure(
+            "(runtime-error? \"boom\" (! (post \"hi\")))",
+            &[],
+            2,
+            FailureKind::NoRuntimeError {
+                expected: "boom".to_string(),
+                actual: "suspended on the command `post`".to_string(),
+            },
+        )]
+    );
+}
+
+#[test]
+fn given_a_module_definition_when_the_lifted_expression_uses_it_then_it_is_visible() {
+    let tests = run_with_fixtures(
+        "runtime-error-module-def",
+        &Dialect::new(),
+        "(include \"inc.klisp\")\n(def divide (fn [x y] (/ x y)))\n(deftest raises\n  (runtime-error? \"division by zero\" (divide (inc 0) 0)))",
+        &[("inc.klisp", INC)],
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_let_local_when_a_later_runtime_error_names_it_then_the_lifted_expression_does_not_declare()
+ {
+    let tests = run_one(
+        "runtime-error-let-local",
+        &Dialect::new(),
+        "(deftest raises\n  (let [zero 0]\n    (is (= 0 zero)))\n  (runtime-error? \"division by zero\" (/ 1 zero)))",
+    );
+
+    let failed = failures(&tests[0]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].line, 4);
+    assert!(
+        matches!(&failed[0].kind, FailureKind::NotLifted(message) if message.contains("zero")),
+        "{:?}",
+        failed[0].kind
+    );
+}
+
+#[test]
+fn given_runtime_error_inside_let_is_fn_or_a_user_macro_when_run_then_each_is_an_authoring_error_naming_the_form_and_line()
+ {
+    let file = run_file(
+        "runtime-error-misplaced",
+        &Dialect::new(),
+        r#"(defsyntax raises-zero-division
+  ([?expr] (runtime-error? "division by zero" ?expr)))
+(deftest in-let
+  (let [zero 0]
+    (runtime-error? "division by zero" (/ 1 zero)))
+  (is (= 1 2)))
+(deftest in-is
+  (testing "wrapped"
+    (is (= 0 (runtime-error? "division by zero" (/ 1 0))))))
+(deftest in-fn
+  (is (= '(1) (map (fn [x] (runtime-error? "division by zero" (/ 1 x))) '(0)))))
+(deftest in-user-macro
+  (raises-zero-division (/ 1 0)))"#,
+        &[],
+    );
+
+    assert_eq!(
+        file.failures,
+        vec![misplaced_in(
+            "one.spec.klisp",
+            "(runtime-error? \"division by zero\" ?expr)",
+            2,
+        )]
+    );
+    let reported: Vec<&[Failure]> = file.tests.iter().map(failures).collect();
+    assert_eq!(
+        reported,
+        vec![
+            &[runtime_error_failure(
+                "(runtime-error? \"division by zero\" (/ 1 zero))",
+                &[],
+                5,
+                FailureKind::Misplaced,
+            )][..],
+            &[runtime_error_failure(
+                "(runtime-error? \"division by zero\" (/ 1 0))",
+                &["wrapped"],
+                9,
+                FailureKind::Misplaced,
+            )][..],
+            &[runtime_error_failure(
+                "(runtime-error? \"division by zero\" (/ 1 x))",
+                &[],
+                11,
+                FailureKind::Misplaced,
+            )][..],
+            &[runtime_error_failure(
+                "(deftest in-user-macro)",
+                &[],
+                13,
+                FailureKind::Error("division by zero".to_string()),
+            )][..],
+        ]
+    );
+}
+
+#[test]
+fn given_runtime_error_directly_under_nested_testing_when_it_fails_then_the_failure_reports_the_path_and_the_deftest_goes_on()
+ {
+    let tests = run_one(
+        "runtime-error-testing",
+        &Dialect::new(),
+        r#"(deftest raises
+  (testing "outer"
+    (testing "inner"
+      (runtime-error? "division by zero" (/ 1 0))
+      (runtime-error? "division by zero" (+ 1 1)))
+    (is (= 1 2))))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[
+            runtime_error_failure(
+                "(runtime-error? \"division by zero\" (+ 1 1))",
+                &["outer", "inner"],
+                5,
+                FailureKind::NoRuntimeError {
+                    expected: "division by zero".to_string(),
+                    actual: "returned 2".to_string(),
+                },
+            ),
+            runtime_error_failure(
+                "(is (= 1 2))",
+                &["outer"],
+                6,
+                FailureKind::Mismatch {
+                    expected: "1".to_string(),
+                    actual: "2".to_string(),
+                },
+            ),
+        ]
+    );
+}
+
+#[test]
+fn given_non_literal_or_empty_expected_text_when_runtime_error_is_asserted_then_it_is_rejected() {
+    let tests = run_one(
+        "runtime-error-non-literal",
+        &Dialect::new(),
+        "(deftest raises\n  (runtime-error? message (/ 1 0))\n  (runtime-error? \"\" (/ 1 0)))",
+    );
+
+    let failed = failures(&tests[0]);
+    let lines: Vec<u32> = failed.iter().map(|failure| failure.line).collect();
+    assert_eq!(lines, vec![2, 3]);
+    assert!(
+        failed
+            .iter()
+            .all(|failure| matches!(failure.kind, FailureKind::NotLiteral(_))),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn given_runtime_error_in_code_that_never_runs_when_run_then_each_form_is_reported_misplaced_before_running()
+ {
+    let tests = run_one(
+        "runtime-error-dead-code",
+        &Dialect::new(),
+        r#"(deftest dead-misplaced
+  (map (fn [x] (runtime-error? "division by zero" (/ 1 x))) '())
+  (if false (runtime-error? "division by zero" (/ 1 0)) 1)
+  (is true))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[
+            runtime_error_failure(
+                "(runtime-error? \"division by zero\" (/ 1 x))",
+                &[],
+                2,
+                FailureKind::Misplaced,
+            ),
+            runtime_error_failure(
+                "(runtime-error? \"division by zero\" (/ 1 0))",
+                &[],
+                3,
+                FailureKind::Misplaced,
+            ),
+        ]
+    );
+}
+
+#[test]
+fn given_runtime_error_in_an_uncalled_helper_or_a_macro_template_when_run_then_the_file_reports_each_as_misplaced()
+ {
+    let file = run_file(
+        "runtime-error-helper",
+        &Dialect::new(),
+        r#"(def helper (fn [x]
+  (runtime-error? "division by zero" (/ 1 x))))
+(defsyntax raises
+  ([?expr] (runtime-error? "overflow" ?expr)))
+(deftest passes
+  (is true))"#,
+        &[],
+    );
+
+    assert_eq!(file.tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        file.failures,
+        vec![
+            misplaced_in(
+                "one.spec.klisp",
+                "(runtime-error? \"division by zero\" (/ 1 x))",
+                2,
+            ),
+            misplaced_in("one.spec.klisp", "(runtime-error? \"overflow\" ?expr)", 4),
+        ]
+    );
+}
+
+fn misplaced_in(file: &str, assertion: &str, line: u32) -> FileFailure {
+    FileFailure {
+        file: file.to_string(),
+        failure: runtime_error_failure(assertion, &[], line, FailureKind::Misplaced),
+    }
+}
+
+const HELPER_FIXTURE: &str = "(def helper (fn [] (runtime-error? \"division by zero\" (/ 1 1))))\n";
+
+#[test]
+fn given_runtime_error_in_an_included_fixture_helper_when_run_then_the_file_reports_it_naming_the_fixture()
+ {
+    let file = run_file(
+        "runtime-error-fixture-helper",
+        &Dialect::new(),
+        "(include \"helper.klisp\")\n(deftest t\n  (is (= 1 (helper))))",
+        &[("helper.klisp", HELPER_FIXTURE)],
+    );
+
+    assert_eq!(file.tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        file.failures,
+        vec![misplaced_in(
+            "helper.klisp",
+            "(runtime-error? \"division by zero\" (/ 1 1))",
+            1,
+        )]
+    );
+}
+
+#[test]
+fn given_runtime_error_under_let_in_a_fixture_macro_template_when_run_then_the_file_reports_it_naming_the_fixture()
+ {
+    let file = run_file(
+        "runtime-error-fixture-macro",
+        &Dialect::new(),
+        "(include \"macros.klisp\")\n(deftest t\n  (is (= 2 (checked 2))))",
+        &[(
+            "macros.klisp",
+            "(defsyntax checked\n  ([?x] (let [y 1]\n          (runtime-error? \"division by zero\" (/ ?x y)))))\n",
+        )],
+    );
+
+    assert_eq!(
+        file.failures,
+        vec![misplaced_in(
+            "macros.klisp",
+            "(runtime-error? \"division by zero\" (/ ?x y))",
+            3,
+        )]
+    );
+}
+
+#[test]
+fn given_an_include_name_with_an_escape_sequence_when_run_then_the_walk_reads_the_raw_name_as_klisp_does()
+ {
+    let file = run_file(
+        "runtime-error-raw-include",
+        &Dialect::new(),
+        "(include \"a\\\\b.klisp\")\n(deftest t\n  (is (= 2 (w))))",
+        &[(
+            "a\\\\b.klisp",
+            "(def w (fn [] (runtime-error? \"x\" (+ 1 1))))\n",
+        )],
+    );
+
+    assert_eq!(file.tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        file.failures,
+        vec![misplaced_in(
+            "a\\\\b.klisp",
+            "(runtime-error? \"x\" (+ 1 1))",
+            1
+        )]
+    );
+}
+
+#[test]
+fn given_a_fixture_that_includes_another_when_run_then_the_nested_fixture_is_walked_once() {
+    let file = run_file(
+        "runtime-error-nested-include",
+        &Dialect::new(),
+        "(include \"outer.klisp\")\n(include \"helper.klisp\")\n(deftest t\n  (is (= 1 (helper))))",
+        &[
+            ("outer.klisp", "(include \"helper.klisp\")\n"),
+            ("helper.klisp", HELPER_FIXTURE),
+        ],
+    );
+
+    assert_eq!(
+        file.failures,
+        vec![misplaced_in(
+            "helper.klisp",
+            "(runtime-error? \"division by zero\" (/ 1 1))",
+            1,
+        )]
+    );
+}
+
+#[test]
+fn given_private_fixture_defs_taking_many_generated_names_when_runtime_error_is_asserted_then_the_lift_picks_a_free_name()
+ {
+    let fixture: String = (0..20)
+        .map(|n| format!("(def spec-lifted-{n} (fn [] (fn [x] (+ x {n}))))\n"))
+        .collect();
+    let tests = run_with_fixtures(
+        "runtime-error-private-names",
+        &Dialect::new(),
+        "(include \"lifted.klisp\")\n(deftest raises\n  (runtime-error? \"division by zero\" (/ 1 0)))",
+        &[("lifted.klisp", &fixture)],
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_testing_under_a_let_that_shadows_a_module_def_when_run_then_runtime_error_is_misplaced_not_lifted()
+ {
+    let tests = run_one(
+        "runtime-error-shadowed",
+        &Dialect::new(),
+        r#"(def d (fn [] 0))
+(deftest shadowed
+  (let [d (fn [] 1)]
+    (testing "t"
+      (runtime-error? "division by zero" (/ 1 (d))))))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[runtime_error_failure(
+            "(runtime-error? \"division by zero\" (/ 1 (d)))",
+            &["t"],
+            5,
+            FailureKind::Misplaced,
+        )]
+    );
+}
+
+#[test]
+fn given_a_fixture_that_defines_the_generated_lift_names_when_runtime_error_is_asserted_then_the_lift_still_declares()
+ {
+    let tests = run_with_fixtures(
+        "runtime-error-name-clash",
+        &Dialect::new(),
+        "(include \"lifted.klisp\")\n(deftest raises\n  (runtime-error? \"division by zero\" (/ 1 0)))",
+        &[(
+            "lifted.klisp",
+            "(def spec-lifted-0 (fn [x] (+ x 0)))\n(def spec-lifted-1 (fn [] (fn [x] (+ x 0))))\n",
+        )],
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
 }

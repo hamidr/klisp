@@ -19,7 +19,7 @@ pub(crate) fn text_literal(text: &str) -> Result<String, String> {
     }
 }
 
-fn unescape(raw: &str) -> Result<String, String> {
+pub(crate) fn unescape(raw: &str) -> Result<String, String> {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {

@@ -1,0 +1,18 @@
+(include "fixtures/numbers.klisp")
+
+(defn halve-all [xs] (map (fn [x] (/ x 0)) xs))
+
+(deftest division-by-zero
+  (testing "integer division and remainder"
+    (runtime-error? "division by zero" (/ 1 0))
+    (runtime-error? "division by zero" (% 7 0)))
+  (testing "float division"
+    (runtime-error? "division by zero" (/ 1.0 0.0)))
+  (testing "inside a callback of a module function"
+    (runtime-error? "division by zero" (halve-all '(1 2)))))
+
+(deftest integer-overflow
+  (runtime-error? "int overflow" (+ 9223372036854775807 1))
+  (testing "through an included fixture"
+    (runtime-error? "int overflow" (square 3037000500))
+    (is (= 9 (square 3)))))
