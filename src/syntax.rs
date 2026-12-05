@@ -296,17 +296,11 @@ pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Di
 /// declaration's leading head symbol, its position, and whether any top-level
 /// or nested list is headed by `defsyntax`.
 pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diagnostic> {
-    check_limits_with(source, limits)?;
-    let mut reader = SourceReader::new(source);
+    let input = ReaderInput::new(source, limits)?;
+    let mut forms = input.forms();
     let mut defs = Vec::new();
     let mut body: Option<(Syntax, usize)> = None;
-    loop {
-        let node = parse(&mut reader).map_err(|e| read_error(&e))?;
-        if is_eof_node(&node, source) {
-            break;
-        }
-        let end_byte = node.span.1.ptr;
-        let form = from_node(&node);
+    while let Some((form, end_byte)) = forms.next_form()? {
         if body.is_none() && form.is_defsyntax() {
             defs.push((form, end_byte));
         } else if body.is_none() {
@@ -530,25 +524,293 @@ fn is_eof_node(node: &Node<'_>, source: &str) -> bool {
     matches!(node.kind, NodeKind::Nil) && is_blank(&source[node.span.0.ptr..node.span.1.ptr])
 }
 
-fn from_nodes(nodes: &[Node<'_>]) -> Vec<Syntax> {
-    let mut out = Vec::with_capacity(nodes.len());
-    let mut idx = 0usize;
-    while idx < nodes.len() {
-        let node = &nodes[idx];
-        if matches!(node.kind, NodeKind::Symbol("'")) && idx + 1 < nodes.len() {
-            let pos = pos_of(node.span);
-            let inner = from_node(&nodes[idx + 1]);
-            out.push(Syntax::new(SyntaxKind::Quote(Box::new(inner)), pos));
-            idx += 2;
-            continue;
-        }
-        out.push(from_node(node));
-        idx += 1;
-    }
-    out
+const READER_DELIMITERS: [char; 8] = [',', ']', '}', ')', ';', '(', '[', '{'];
+
+fn is_token_boundary(c: char) -> bool {
+    c.is_whitespace() || READER_DELIMITERS.contains(&c) || c == '"'
 }
 
-fn from_node(node: &Node<'_>) -> Syntax {
+/// A standalone `'` reader prefix: its own position and the byte offset of
+/// the form it quotes.
+#[derive(Clone, Copy, Debug)]
+struct QuotePrefix {
+    target: usize,
+    pos: Pos,
+}
+
+/// Source text prepared for `clojure_reader`, which reads a standalone `'` as
+/// a separate symbol node. Each standalone quote becomes a space, which keeps
+/// every byte offset, line, and column, so the reader sees whole forms (a map
+/// pairs its real keys and values, and a top-level quote is one form). The
+/// quote is then re-attached to the node that starts at its target offset.
+struct ReaderInput<'s> {
+    text: std::borrow::Cow<'s, str>,
+    quotes: Vec<QuotePrefix>,
+}
+
+impl<'s> ReaderInput<'s> {
+    fn new(source: &'s str, limits: SourceLimits) -> Result<Self, Diagnostic> {
+        check_limits_with(source, limits)?;
+        let marks = standalone_quotes(source, limits.max_nesting)?;
+        if marks.is_empty() {
+            return Ok(Self {
+                text: std::borrow::Cow::Borrowed(source),
+                quotes: Vec::new(),
+            });
+        }
+        let quotes = quote_targets(source, &marks)?;
+        Ok(Self {
+            text: std::borrow::Cow::Owned(blank_offsets(source, &marks)),
+            quotes,
+        })
+    }
+
+    fn forms(&self) -> Forms<'_> {
+        Forms {
+            reader: SourceReader::new(&self.text),
+            text: &self.text,
+            quotes: &self.quotes,
+        }
+    }
+}
+
+struct Forms<'s> {
+    reader: SourceReader<'s>,
+    text: &'s str,
+    quotes: &'s [QuotePrefix],
+}
+
+impl Forms<'_> {
+    fn next_form(&mut self) -> Result<Option<(Syntax, usize)>, Diagnostic> {
+        let node = parse(&mut self.reader).map_err(|e| read_error(&e))?;
+        if is_eof_node(&node, self.text) {
+            return Ok(None);
+        }
+        Ok(Some((from_node(&node, self.quotes), node.span.1.ptr)))
+    }
+}
+
+fn blank_offsets(source: &str, marks: &[(usize, Pos)]) -> String {
+    let mut text = String::with_capacity(source.len());
+    let mut copied = 0;
+    for &(offset, _) in marks {
+        text.push_str(&source[copied..offset]);
+        text.push(' ');
+        copied = offset + 1;
+    }
+    text.push_str(&source[copied..]);
+    text
+}
+
+fn quote_targets(source: &str, marks: &[(usize, Pos)]) -> Result<Vec<QuotePrefix>, Diagnostic> {
+    let mut quotes = Vec::with_capacity(marks.len());
+    let mut later: Option<(usize, usize)> = None;
+    for &(offset, pos) in marks.iter().rev() {
+        let start = next_form_start(source, offset + 1);
+        let target = match later {
+            Some((later_offset, later_target)) if later_offset == start => later_target,
+            _ => start,
+        };
+        quotes.push(QuotePrefix { target, pos });
+        later = Some((offset, target));
+    }
+    quotes.reverse();
+    if let Some(dangling) = quotes.iter().find(|q| {
+        let rest = &source[q.target..];
+        rest.is_empty() || rest.starts_with([')', ']', '}']) || rest.starts_with("#_")
+    }) {
+        return Err(Diagnostic::new(
+            "a quote has nothing to quote",
+            dangling.pos,
+        ));
+    }
+    Ok(quotes)
+}
+
+fn next_form_start(text: &str, from: usize) -> usize {
+    let mut in_comment = false;
+    for (idx, c) in text[from..].char_indices() {
+        if in_comment {
+            in_comment = !matches!(c, '\n' | '\r');
+        } else if c == ';' {
+            in_comment = true;
+        } else if c != ',' && !c.is_whitespace() {
+            return from + idx;
+        }
+    }
+    text.len()
+}
+
+/// Walks source text the way `clojure_reader` tokenizes it, tracking the
+/// reader's line and column.
+struct TokenScan<'s> {
+    chars: std::iter::Peekable<std::str::CharIndices<'s>>,
+    line: u32,
+    col: u32,
+    after_cr: bool,
+}
+
+impl<'s> TokenScan<'s> {
+    fn new(source: &'s str) -> Self {
+        Self {
+            chars: source.char_indices().peekable(),
+            line: 1,
+            col: 1,
+            after_cr: false,
+        }
+    }
+
+    fn peek(&mut self) -> Option<char> {
+        self.chars.peek().map(|&(_, c)| c)
+    }
+
+    fn bump(&mut self) -> Option<(usize, char, Pos)> {
+        let (idx, c) = self.chars.next()?;
+        let pos = Pos {
+            line: self.line,
+            col: self.col,
+        };
+        if c == '\r' || (c == '\n' && !self.after_cr) {
+            self.line = self.line.saturating_add(1);
+            self.col = 1;
+        } else if c != '\n' {
+            self.col = self.col.saturating_add(1);
+        }
+        self.after_cr = c == '\r';
+        Some((idx, c, pos))
+    }
+
+    fn skip_while(&mut self, keep: impl Fn(char) -> bool) {
+        while self.peek().is_some_and(&keep) {
+            self.bump();
+        }
+    }
+
+    fn skip_string(&mut self) {
+        let mut escape = false;
+        while let Some((_, c, _)) = self.bump() {
+            if escape {
+                escape = false;
+            } else if c == '"' {
+                return;
+            } else {
+                escape = c == '\\';
+            }
+        }
+    }
+
+    fn quote_run(&mut self, first: (usize, Pos)) -> Vec<(usize, Pos)> {
+        let mut run = vec![first];
+        while self.peek() == Some('\'') {
+            if let Some((idx, _, pos)) = self.bump() {
+                run.push((idx, pos));
+            }
+        }
+        if self.peek().is_none_or(is_token_boundary) {
+            return run;
+        }
+        self.skip_while(|c| !is_token_boundary(c));
+        Vec::new()
+    }
+}
+
+/// Nesting of open brackets and of quotes still waiting for their form, where
+/// each waiting quote counts as one level against `max_nesting`.
+struct FormDepth {
+    open_is_quote: Vec<bool>,
+    max_nesting: usize,
+}
+
+impl FormDepth {
+    fn open(&mut self, is_quote: bool, pos: Pos) -> Result<(), Diagnostic> {
+        self.open_is_quote.push(is_quote);
+        if self.open_is_quote.len() > self.max_nesting {
+            return Err(Diagnostic::new(
+                format!(
+                    "declaration nests forms more than {} levels deep",
+                    self.max_nesting
+                ),
+                pos,
+            ));
+        }
+        Ok(())
+    }
+
+    fn form_done(&mut self) {
+        while self.open_is_quote.last() == Some(&true) {
+            self.open_is_quote.pop();
+        }
+    }
+
+    fn close_bracket(&mut self) {
+        self.form_done();
+        self.open_is_quote.pop();
+        self.form_done();
+    }
+}
+
+fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos)>, Diagnostic> {
+    let mut scan = TokenScan::new(source);
+    let mut depth = FormDepth {
+        open_is_quote: Vec::new(),
+        max_nesting,
+    };
+    let mut quotes = Vec::new();
+    while let Some((idx, c, pos)) = scan.bump() {
+        match c {
+            '"' => {
+                scan.skip_string();
+                depth.form_done();
+            }
+            ';' => scan.skip_while(|c| !matches!(c, '\n' | '\r')),
+            '\\' => {
+                scan.bump();
+                scan.skip_while(|c| !c.is_whitespace() && !READER_DELIMITERS.contains(&c));
+                depth.form_done();
+            }
+            '#' if scan.peek() == Some('{') => {
+                scan.bump();
+                depth.open(false, pos)?;
+            }
+            '#' if scan.peek() == Some('_') => {
+                scan.bump();
+            }
+            '#' => scan.skip_while(|c| !is_token_boundary(c)),
+            '\'' => {
+                let run = scan.quote_run((idx, pos));
+                if run.is_empty() {
+                    depth.form_done();
+                }
+                for &(_, quote_pos) in &run {
+                    depth.open(true, quote_pos)?;
+                }
+                quotes.extend(run);
+            }
+            '(' | '[' | '{' => depth.open(false, pos)?,
+            ')' | ']' | '}' => depth.close_bracket(),
+            c if is_token_boundary(c) => {}
+            _ => {
+                scan.skip_while(|c| !is_token_boundary(c));
+                depth.form_done();
+            }
+        }
+    }
+    Ok(quotes)
+}
+
+fn quote_wrapped(form: Syntax, start: usize, quotes: &[QuotePrefix]) -> Syntax {
+    let first = quotes.partition_point(|q| q.target < start);
+    let last = quotes.partition_point(|q| q.target <= start);
+    quotes[first..last].iter().rev().fold(form, |inner, q| {
+        Syntax::new(SyntaxKind::Quote(Box::new(inner)), q.pos)
+    })
+}
+
+fn from_nodes(nodes: &[Node<'_>], quotes: &[QuotePrefix]) -> Vec<Syntax> {
+    nodes.iter().map(|node| from_node(node, quotes)).collect()
+}
+
+fn from_node(node: &Node<'_>, quotes: &[QuotePrefix]) -> Syntax {
     let pos = pos_of(node.span);
     let kind = match &node.kind {
         NodeKind::Int(n) => SyntaxKind::Int(*n),
@@ -560,37 +822,35 @@ fn from_node(node: &Node<'_>) -> Syntax {
         NodeKind::Symbol(s) => SyntaxKind::Symbol(Arc::from(*s)),
         NodeKind::Key(k) => SyntaxKind::Key(Arc::from(*k)),
         NodeKind::Nil => SyntaxKind::Nil,
-        NodeKind::List(children, _) => SyntaxKind::List(from_nodes(children)),
-        NodeKind::Vector(children, _) => SyntaxKind::Vector(from_nodes(children)),
-        NodeKind::Set(children, _) => SyntaxKind::Set(from_nodes(children)),
+        NodeKind::List(children, _) => SyntaxKind::List(from_nodes(children, quotes)),
+        NodeKind::Vector(children, _) => SyntaxKind::Vector(from_nodes(children, quotes)),
+        NodeKind::Set(children, _) => SyntaxKind::Set(from_nodes(children, quotes)),
         NodeKind::Map(entries, _) => SyntaxKind::Map(
             entries
                 .iter()
-                .map(|(k, v)| (from_node(k), from_node(v)))
+                .map(|(k, v)| (from_node(k, quotes), from_node(v, quotes)))
                 .collect(),
         ),
         _ => SyntaxKind::Unsupported,
     };
-    Syntax::new(kind, pos)
+    quote_wrapped(Syntax::new(kind, pos), node.span.0.ptr, quotes)
 }
 
 /// Parses exactly one klisp s-expression form from `source` under `limits`
 /// without macro expansion or evaluation.
 pub fn parse_form(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnostic> {
-    check_limits_with(source, limits)?;
-    let mut reader = SourceReader::new(source);
-    let node = parse(&mut reader).map_err(|e| read_error(&e))?;
-    if is_eof_node(&node, source) {
+    let input = ReaderInput::new(source, limits)?;
+    let mut forms = input.forms();
+    let Some((form, _)) = forms.next_form()? else {
         return Err(Diagnostic::unplaced("the declaration is empty"));
-    }
-    let next = parse(&mut reader).map_err(|e| read_error(&e))?;
-    if !is_eof_node(&next, source) {
+    };
+    if let Some((next, _)) = forms.next_form()? {
         return Err(Diagnostic::new(
             "a declaration is exactly one form; this starts a second one",
-            pos_of(next.span),
+            next.pos,
         ));
     }
-    Ok(from_node(&node))
+    Ok(form)
 }
 
 #[cfg(feature = "macros")]
@@ -603,17 +863,13 @@ pub(crate) fn parse_prelude_forms_with(
     source: &str,
     limits: SourceLimits,
 ) -> Result<Vec<Syntax>, Diagnostic> {
-    check_limits_with(source, limits)?;
-    let mut reader = SourceReader::new(source);
-    let mut forms = Vec::new();
-    loop {
-        let node = parse(&mut reader).map_err(|e| read_error(&e))?;
-        if is_eof_node(&node, source) {
-            break;
-        }
-        forms.push(from_node(&node));
+    let input = ReaderInput::new(source, limits)?;
+    let mut forms = input.forms();
+    let mut out = Vec::new();
+    while let Some((form, _)) = forms.next_form()? {
+        out.push(form);
     }
-    Ok(forms)
+    Ok(out)
 }
 
 #[cfg(all(feature = "macros", not(feature = "include")))]
@@ -622,20 +878,18 @@ pub(crate) fn parse_declaration_forms_with(
     limits: SourceLimits,
     forbid_user_macros: bool,
 ) -> Result<(Vec<Syntax>, Syntax), Diagnostic> {
-    check_limits_with(source, limits)?;
-    let mut reader = SourceReader::new(source);
+    let input = ReaderInput::new(source, limits)?;
+    let mut forms = input.forms();
     let mut defs = Vec::new();
     let body = loop {
-        let node = parse(&mut reader).map_err(|e| read_error(&e))?;
-        if is_eof_node(&node, source) {
+        let Some((form, _)) = forms.next_form()? else {
             if defs.is_empty() {
                 return Err(Diagnostic::unplaced("the declaration is empty"));
             }
             return Err(Diagnostic::unplaced(
                 "the declaration has no function form after defsyntax",
             ));
-        }
-        let form = from_node(&node);
+        };
         if form.is_defsyntax() {
             if forbid_user_macros {
                 return Err(Diagnostic::new(
@@ -648,11 +902,10 @@ pub(crate) fn parse_declaration_forms_with(
             break form;
         }
     };
-    let next = parse(&mut reader).map_err(|e| read_error(&e))?;
-    if !is_eof_node(&next, source) {
+    if let Some((next, _)) = forms.next_form()? {
         return Err(Diagnostic::new(
             "a declaration is exactly one form; this starts a second one",
-            pos_of(next.span),
+            next.pos,
         ));
     }
     Ok((defs, body))

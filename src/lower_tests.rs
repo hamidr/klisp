@@ -739,3 +739,190 @@ fn given_syntax_text_and_syntax_line_when_typed_then_the_results_are_text_and_in
     let line = crate::declare("g", "(fn [] (syntax/line (+ 1 2)))").expect("declare");
     assert_eq!(line.signature().to_string(), "() -> int");
 }
+
+fn parsed(source: &str) -> crate::Syntax {
+    crate::parse_form(source, crate::SourceLimits::default())
+        .unwrap_or_else(|d| panic!("{}", d.render("parse", source)))
+}
+
+fn canonical(source: &str) -> String {
+    crate::syntax::format_syntax(&parsed(source))
+}
+
+#[test]
+fn given_a_quoted_list_as_a_map_value_when_parsed_then_the_value_is_a_quote() {
+    use crate::SyntaxKind;
+
+    let form = parsed("(a {:b '(1)})");
+    let SyntaxKind::List(items) = &form.kind else {
+        panic!("expected a list, got {form:?}");
+    };
+    let SyntaxKind::Map(entries) = &items[1].kind else {
+        panic!("expected a map, got {:?}", items[1]);
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(
+        matches!(&entries[0].1.kind, SyntaxKind::Quote(inner) if matches!(inner.kind, SyntaxKind::List(_))),
+        "{entries:?}"
+    );
+    assert_eq!(entries[0].1.pos, crate::Pos { line: 1, col: 8 });
+}
+
+#[test]
+fn given_a_top_level_quoted_list_when_parsed_then_it_is_one_quote_form() {
+    use crate::SyntaxKind;
+
+    let form = parsed("'(1 2)");
+    assert!(
+        matches!(&form.kind, SyntaxKind::Quote(inner) if matches!(inner.kind, SyntaxKind::List(_))),
+        "{form:?}"
+    );
+    assert_eq!(form.pos, crate::Pos { line: 1, col: 1 });
+}
+
+#[test]
+fn given_quotes_in_every_container_when_parsed_then_each_quote_wraps_the_next_form() {
+    for source in [
+        "{:a '(1) :b '(2)}",
+        "{'(1) 2}",
+        "[1 '(2)]",
+        "#{'(1)}",
+        "'(1 '(2))",
+        "{:a {:b '(1 '(2))}}",
+        "(f '(1) {:k '()})",
+        "''(1)",
+    ] {
+        assert_eq!(canonical(source), source);
+    }
+    assert_eq!(canonical("{:a ' (1) :b '\n(2)}"), "{:a '(1) :b '(2)}");
+}
+
+#[test]
+fn given_quote_characters_inside_strings_chars_and_comments_when_parsed_then_they_stay_text() {
+    assert_eq!(
+        canonical("[\"it's\" \\' '(1) ; don't\n]"),
+        "[\"it's\" \\' '(1)]"
+    );
+}
+
+#[test]
+fn given_a_quote_with_no_form_after_it_when_parsed_then_it_is_a_placed_diagnostic() {
+    for (source, col) in [("(a ')", 4), ("{:a '}", 5), ("'", 1), ("(a) '", 5)] {
+        let err = crate::parse_form(source, crate::SourceLimits::default()).unwrap_err();
+        assert_eq!(err.message, "a quote has nothing to quote", "{source}");
+        assert_eq!(err.pos, Some(crate::Pos { line: 1, col }), "{source}");
+    }
+}
+
+#[test]
+fn given_a_quoted_map_value_when_formatted_then_the_text_parses_back_to_the_same_form() {
+    let first = canonical("(a {:b '(1) :c '(2 3)})");
+    assert_eq!(first, "(a {:b '(1) :c '(2 3)})");
+    assert_eq!(canonical(&first), first);
+}
+
+#[test]
+fn given_quoted_lists_as_record_fields_when_declared_then_they_lower_to_list_values() {
+    let c = compiled(
+        "f",
+        "(fn [] (let [r {:a '(1 2) :b '(3 4)}] (+ (fold + 0 (:a r)) (fold + 0 (:b r)))))",
+    );
+    assert_eq!(call(&c, vec![]), Value::Int(10));
+    let declared = crate::declare("g", "(fn [] (fold + 0 (:b {:b '(1 2 3)})))").expect("declare");
+    assert_eq!(declared.signature().to_string(), "() -> int");
+}
+
+#[test]
+fn given_syntax_text_of_a_map_with_a_quoted_value_when_called_then_the_quote_is_kept() {
+    let c = compiled("f", "(fn [] (syntax/text {:b '(1)}))");
+    assert_eq!(call(&c, vec![]), Value::text("{:b '(1)}"));
+}
+
+#[test]
+fn given_more_quotes_in_a_run_than_the_nesting_limit_when_parsed_then_it_is_the_nesting_diagnostic()
+{
+    let source = format!("{}(1)", "'".repeat(101));
+    let err = crate::parse_form(&source, crate::SourceLimits::default()).unwrap_err();
+    assert_eq!(
+        err.message,
+        "declaration nests forms more than 100 levels deep"
+    );
+    assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 101 }));
+}
+
+#[test]
+fn given_tens_of_thousands_of_quotes_when_parsed_or_declared_then_they_are_refused_without_crashing(
+) {
+    let limits = crate::SourceLimits::default();
+    for quotes in ["'".repeat(60_000), vec!["'"; 30_000].join(" ")] {
+        let err = crate::parse_form(&format!("{quotes}(1)"), limits).unwrap_err();
+        assert!(err.message.contains("levels deep"), "{}", err.message);
+        let source = format!("(fn [] {quotes}(1))");
+        let Err(err) = crate::declare("deep", &source) else {
+            panic!("expected a run of quotes to be refused");
+        };
+        assert!(err.message.contains("levels deep"), "{}", err.message);
+    }
+}
+
+#[test]
+fn given_crlf_line_ends_around_a_quote_when_parsed_then_positions_match_the_reader() {
+    use crate::{Pos, SyntaxKind};
+
+    let form = parsed("(a\r\n '(1)\r\n b)");
+    let SyntaxKind::List(items) = &form.kind else {
+        panic!("expected a list, got {form:?}");
+    };
+    let SyntaxKind::Quote(inner) = &items[1].kind else {
+        panic!("expected a quote, got {:?}", items[1]);
+    };
+    assert_eq!(items[1].pos, Pos { line: 2, col: 2 });
+    assert_eq!(inner.pos, Pos { line: 2, col: 3 });
+    assert_eq!(items[2].pos, Pos { line: 3, col: 2 });
+}
+
+#[test]
+fn given_quotes_around_a_discard_when_parsed_then_the_discard_drops_its_quoted_form() {
+    assert_eq!(canonical("(a #_ '(1) b)"), "(a b)");
+    let err = crate::parse_form("(a ' #_x y)", crate::SourceLimits::default()).unwrap_err();
+    assert_eq!(err.message, "a quote has nothing to quote");
+    assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 4 }));
+}
+
+#[test]
+fn given_a_defsyntax_followed_by_a_quoted_form_when_inspected_then_the_quote_is_the_main_form() {
+    use crate::{inspect_form, Pos, SourceLimits};
+
+    let source = "(defsyntax m ([?x] ?x))\n'(1)";
+    let info = inspect_form(source, SourceLimits::default()).expect("inspect");
+    assert_eq!(info.head, None);
+    assert_eq!(info.form_pos, Pos { line: 2, col: 1 });
+    assert_eq!(info.head_pos, Pos { line: 2, col: 1 });
+    assert!(info.has_defsyntax);
+    assert_eq!(info.byte_len, source.len());
+}
+
+#[cfg(all(feature = "macros", not(feature = "include")))]
+#[test]
+fn given_a_defsyntax_template_with_a_quoted_map_value_when_read_as_a_declaration_then_the_quote_is_kept(
+) {
+    let source = "(defsyntax wrap ([?x] {:v '(1 2) :w ?x}))\n(fn [] (wrap 3))";
+    let (defs, body) =
+        crate::syntax::parse_declaration_forms_with(source, crate::SourceLimits::default(), false)
+            .expect("declaration forms");
+    assert_eq!(
+        crate::syntax::format_syntax(&defs[0]),
+        "(defsyntax wrap ([?x] {:v '(1 2) :w ?x}))"
+    );
+    assert_eq!(crate::syntax::format_syntax(&body), "(fn [] (wrap 3))");
+}
+
+#[cfg(feature = "macros")]
+#[test]
+fn given_a_defsyntax_template_with_a_quoted_map_value_when_declared_then_it_expands_and_runs() {
+    let c = compiled(
+        "f",
+        "(defsyntax wrap ([?x] {:v '(1 2) :w ?x}))\n(fn [] (+ (fold + 0 (:v (wrap 3))) (:w (wrap 4))))",
+    );
+    assert_eq!(call(&c, vec![]), Value::Int(7));
+}

@@ -37,6 +37,19 @@ fn module_defs_supports_cross_calls_and_mutual_recursion() {
 
 #[cfg(feature = "modules")]
 #[test]
+fn given_a_module_def_with_a_quoted_map_value_when_declared_then_it_runs() {
+    let source = "(def total (fn [] (fold + 0 (:xs {:xs '(1 2 3)}))))";
+    let m = declare_module(&Dialect::new(), "quoted", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("quoted", source)));
+    let out = m
+        .get("total")
+        .unwrap()
+        .call(&[], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out.result.unwrap(), Value::Int(6));
+}
+
+#[cfg(feature = "modules")]
+#[test]
 fn module_visibility_exposes_boundary_defs_and_hides_non_boundary_helpers() {
     let source = r#"
 (def sum_list (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs)))
