@@ -297,7 +297,7 @@ fn given_a_misplaced_with_stubs_when_reported_then_the_entry_states_the_with_stu
     assert_eq!(
         entries,
         vec![
-            "one.spec.klisp:2: (with-stubs {post (fn [u b] 1)} ...)\n  with-stubs must sit directly in a deftest, or in a testing, with-commands or with-stubs block that is itself direct, so its stubs never see a local binding"
+            "one.spec.klisp:2: (with-stubs {post (fn [u b] 1)} ...)\n  with-stubs must sit directly in a deftest, or in a testing, with-commands, with-stubs or with-fuel block that is itself direct, so its stubs never see a local binding"
                 .to_string()
         ]
     );

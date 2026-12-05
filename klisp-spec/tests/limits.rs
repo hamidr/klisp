@@ -245,6 +245,89 @@ fn given_runtime_error_directly_in_with_fuel_when_the_lift_runs_out_of_that_budg
 }
 
 #[test]
+fn given_runtime_error_in_with_fuel_whose_text_contains_out_of_fuel_when_the_lift_runs_that_budget_out_then_it_passes()
+ {
+    let tests = run_one(
+        "runtime-error-fuel-named",
+        &format!(
+            "{SPIN}(deftest prefix\n  (with-fuel 1000\n    (runtime-error? \"out of fuel\" (spin-to 100000))))\n(deftest full\n  (with-fuel 1000\n    (runtime-error? \"out of fuel: the budget of 1000 ran out\" (spin-to 100000))))"
+        ),
+    );
+
+    assert_passed(&tests);
+}
+
+#[test]
+fn given_runtime_error_in_with_fuel_whose_text_lacks_out_of_fuel_when_the_lift_runs_that_budget_out_then_it_fails_as_no_runtime_error_and_the_deftest_goes_on()
+ {
+    let tests = run_one(
+        "runtime-error-fuel-unnamed",
+        &format!(
+            "{SPIN}(deftest of\n  (with-fuel 1000\n    (runtime-error? \"of\" (spin-to 100000))\n    (is (= 10 (spin-to 10))))\n  (is (= 1 2)))\n(deftest budget\n  (with-fuel 1000\n    (runtime-error? \"budget\" (spin-to 100000))))"
+        ),
+    );
+
+    for (test, (expected, line)) in tests.iter().zip([("of", 4), ("budget", 9)]) {
+        let failed = &failures(test)[0];
+        assert_eq!(
+            (failed.assertion.as_str(), failed.line),
+            (
+                format!("(runtime-error? \"{expected}\" (spin-to 100000))").as_str(),
+                line
+            ),
+            "{}",
+            test.name
+        );
+        assert!(
+            matches!(
+                &failed.kind,
+                FailureKind::NoRuntimeError { expected: text, actual, .. }
+                    if text == expected
+                        && actual == "stopped with out of fuel: the budget of 1000 ran out"
+            ),
+            "{}: {:?}",
+            test.name,
+            failed.kind
+        );
+    }
+    assert_eq!(failures(&tests[0]).len(), 2, "{:?}", failures(&tests[0]));
+    assert_eq!(failures(&tests[0])[1].line, 6);
+}
+
+#[test]
+fn given_runtime_error_in_a_with_fuel_as_large_as_the_deftest_budget_when_the_lift_runs_the_deftest_budget_out_then_the_deftest_stops()
+ {
+    let tests = run_one(
+        "runtime-error-fuel-deftest-owns",
+        &format!(
+            "(defn forever [i] (if (< i 0) i (forever (+ i 1))))\n(deftest limits\n  (with-fuel {DEFAULT_SPEC_FUEL}\n    (runtime-error? \"out of fuel\" (forever 0))))"
+        ),
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[exceeded(
+            "(deftest limits)",
+            &[],
+            2,
+            Limit::Fuel {
+                budget: DEFAULT_SPEC_FUEL
+            }
+        )]
+    );
+}
+
+#[test]
+fn given_with_stubs_directly_inside_a_direct_with_fuel_when_run_then_its_stub_answers() {
+    let tests = run_one(
+        "stubs-in-with-fuel",
+        "(deftest stubbed\n  (with-fuel 1000\n    (with-stubs {post (fn [u b] 7)}\n      (is (= 7 (! (post \"a\" \"b\")))))))",
+    );
+
+    assert_passed(&tests);
+}
+
+#[test]
 fn given_runtime_error_whose_lift_exhausts_the_deftest_budget_when_run_then_the_deftest_stops_instead_of_passing()
  {
     let tests = run_one(
@@ -271,7 +354,7 @@ fn given_with_fuel_inside_a_let_or_left_by_a_caught_failure_when_the_block_ends_
     let tests = run_one(
         "with-fuel-restored",
         &format!(
-            "{SPIN}(deftest in-let\n  (let [x (with-fuel 500 (spin-to 10))]\n    (is (= 10 x)))\n  (is (= 20000 (spin-to 20000))))\n(deftest caught\n  (fails? \"boom\" (with-fuel 500 (io/fail \"boom\")))\n  (is (= 20000 (spin-to 20000))))"
+            "{SPIN}(deftest in-let\n  (let [x (with-fuel 500 (spin-to 10))]\n    (is (= 10 x)))\n  (is (= 20000 (spin-to 20000))))\n(deftest caught\n  (fails? \"boom\" (io/then (io/done 0) (fn [_] (with-fuel 500 (! (io/fail \"boom\"))))))\n  (is (= 20000 (spin-to 20000))))"
         ),
     );
 
@@ -292,25 +375,34 @@ fn given_runtime_error_in_with_fuel_under_a_let_when_run_then_it_is_misplaced() 
 }
 
 #[test]
-fn given_more_commands_than_the_runner_keeps_when_run_then_the_deftest_stops_naming_the_command_cap()
- {
+fn given_more_commands_than_the_cap_of_8192_when_run_then_the_deftest_stops_naming_the_command_cap()
+{
     let tests = run_one(
         "command-cap",
-        &format!(
-            "(defn post-many [n] (if (= n 0) (io/done 0) (io/then (post \"a\" \"b\") (fn [_] (post-many (- n 1))))))\n(deftest floods\n  (with-stubs {{post (fn [u b] 1)}}\n    (is (= 0 (! (post-many {}))))))",
-            MAX_COMMANDS + 1
-        ),
+        "(defn post-many [n] (if (= n 0) (io/done 0) (io/then (post \"a\" \"b\") (fn [_] (post-many (- n 1))))))\n(deftest floods\n  (with-stubs {post (fn [u b] 1)}\n    (is (= 0 (! (post-many 8193))))))",
     );
 
+    assert_eq!(MAX_COMMANDS, 8_192);
     assert_eq!(
         failures(&tests[0]),
         &[exceeded(
             "(deftest floods)",
             &[],
             2,
-            Limit::Commands { max: MAX_COMMANDS }
+            Limit::Commands { max: 8_192 }
         )]
     );
+}
+
+#[test]
+fn given_more_commands_than_the_old_cap_of_2048_but_fewer_than_the_cap_when_run_then_the_deftest_passes()
+ {
+    let tests = run_one(
+        "command-cap-raised",
+        "(defn post-many [n] (if (= n 0) (io/done 0) (io/then (post \"a\" \"b\") (fn [_] (post-many (- n 1))))))\n(deftest floods\n  (with-stubs {post (fn [u b] 1)}\n    (is (= 0 (! (post-many 4096))))))",
+    );
+
+    assert_passed(&tests);
 }
 
 #[cfg(feature = "pipe")]

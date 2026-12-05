@@ -151,7 +151,7 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             "  the expression does not declare as its own function in the spec module: {diagnostic}"
         )),
         FailureKind::Misplaced if failure.assertion.starts_with("(with-stubs ") => lines.push(
-            "  with-stubs must sit directly in a deftest, or in a testing, with-commands or with-stubs block that is itself direct, so its stubs never see a local binding"
+            "  with-stubs must sit directly in a deftest, or in a testing, with-commands, with-stubs or with-fuel block that is itself direct, so its stubs never see a local binding"
                 .to_string(),
         ),
         FailureKind::Misplaced => lines.push(

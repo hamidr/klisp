@@ -12,7 +12,7 @@ use crate::meter::{Exhausted, Grant, Halt, Meter, Owner};
 use crate::placement::{Placement, deftest_parts, misplaced_forms};
 use crate::script::{Answer, Script};
 use crate::stubs::{Lift, StubFrame, stub_for};
-use crate::{Failure, FailureKind, FileFailure, Limit, TestOutcome, TestReport};
+use crate::{Failure, FailureKind, FileFailure, Limit, OUT_OF_FUEL, TestOutcome, TestReport};
 
 const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
 pub(crate) const RUNNER_NAMESPACE: &str = "spec/";
@@ -544,7 +544,16 @@ impl<'a> DeftestRun<'a> {
                 Some(Exhausted {
                     limit: limit @ Limit::Fuel { .. },
                     owner: Owner::WithFuel(_),
-                }) => limit.to_string(),
+                }) if expected.contains(OUT_OF_FUEL) => limit.to_string(),
+                Some(Exhausted {
+                    limit: limit @ Limit::Fuel { .. },
+                    owner: Owner::WithFuel(_),
+                }) => {
+                    return Ok(Some(FailureKind::NoRuntimeError {
+                        expected: expected.to_string(),
+                        actual: format!("stopped with {limit}"),
+                    }));
+                }
                 Some(exhausted) => return Err(Stop::Exhausted(exhausted)),
                 None => return Ok(Some(no_runtime_error(expected, Err(error)))),
             },

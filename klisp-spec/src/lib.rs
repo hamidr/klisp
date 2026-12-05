@@ -132,7 +132,9 @@ pub enum FailureKind {
         /// The message text the runtime error was expected to contain.
         expected: String,
         /// How the call ended instead: `returned <value>`, a suspension naming
-        /// the command, or the non-runtime error that stopped it.
+        /// the command, the non-runtime error that stopped it, or
+        /// `stopped with out of fuel: ...` when it ran out an enclosing
+        /// `with-fuel` budget and the expected text lacks `out of fuel`.
         actual: String,
     },
     /// The action of `fails?` succeeded instead of failing. Its value is not
@@ -150,9 +152,9 @@ pub enum FailureKind {
     NotLifted(String),
     /// `runtime-error?` was written somewhere other than directly in a `deftest`
     /// or in a `testing` or `with-fuel` block that is itself direct, or
-    /// `with-stubs` somewhere
-    /// other than directly in a `deftest` or in a `testing`, `with-commands` or
-    /// `with-stubs` block that is itself direct: for example inside `let`,
+    /// `with-stubs` somewhere other than directly in a `deftest` or in a
+    /// `testing`, `with-commands`, `with-stubs` or `with-fuel` block that is
+    /// itself direct: for example inside `let`,
     /// `fn`, `match`, `if`, `is`, a user macro call, a helper function, a
     /// fixture or a macro template. Found by reading the spec source before
     /// anything runs, so code that never runs is reported too; a `deftest` with
@@ -237,8 +239,13 @@ pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Host commands, the runner's own `spec/` commands included, a `deftest` may
 /// issue. Each one adds an entry to the journal the runner keeps in Rust, which
-/// neither fuel nor the memory budget sees, so this cap bounds it.
-pub const MAX_COMMANDS: usize = 2_048;
+/// neither fuel nor the memory budget sees, so this cap bounds it. Each step
+/// also compares the journal with the one cached at the previous step, so a
+/// step costs time that grows with the journal's length; the cap may rise once
+/// that cost is linear.
+pub const MAX_COMMANDS: usize = 8_192;
+
+const OUT_OF_FUEL: &str = "out of fuel";
 
 /// A limit a `deftest` ran out of.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -265,7 +272,7 @@ pub enum Limit {
 impl std::fmt::Display for Limit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Limit::Fuel { budget } => write!(f, "out of fuel: the budget of {budget} ran out"),
+            Limit::Fuel { budget } => write!(f, "{OUT_OF_FUEL}: the budget of {budget} ran out"),
             Limit::Memory { bytes } => {
                 write!(f, "out of memory: the cap of {bytes} bytes was reached")
             }
@@ -316,11 +323,13 @@ pub struct Report {
 /// locals, and calls it with what is left of the `deftest`'s budget (see
 /// Limits below). It passes
 /// when the call ends in a runtime error (a `CallError::Body`) whose message
-/// contains the expected text. Running out of the fuel of an enclosing
-/// `with-fuel` counts as a runtime error with the message
-/// `out of fuel: the budget of <n> ran out`, so
+/// contains the expected text. When the expected text contains `out of fuel`,
+/// running out of the fuel of an enclosing `with-fuel` counts as a runtime
+/// error with the message `out of fuel: the budget of <n> ran out`, so
 /// `(with-fuel 1000 (runtime-error? "out of fuel" expr))` asserts that `expr`
-/// needs more than what is left of 1000. Running out of the `deftest`'s own
+/// needs more than what is left of 1000; with any other expected text, such as
+/// `"budget"`, running that budget out fails it as
+/// [`FailureKind::NoRuntimeError`]. Running out of the `deftest`'s own
 /// fuel or memory stops the `deftest` with [`FailureKind::LimitExceeded`]
 /// instead, never a pass. Returning a value, suspending on any command, or
 /// stopping for another reason (an IO failure) fails it as
@@ -389,8 +398,9 @@ pub struct Report {
 /// [`FailureKind::LimitExceeded`] naming that budget. So that a
 /// stub never sees a local binding, which its lifted function would silently
 /// resolve to a module definition of the same name, `with-stubs` may sit only
-/// directly in a `deftest`, or directly in a `testing`, `with-commands` or
-/// `with-stubs` block that is itself direct; these forms bind no names. Written
+/// directly in a `deftest`, or directly in a `testing`, `with-commands`,
+/// `with-stubs` or `with-fuel` block that is itself direct; these forms bind no
+/// names. Written
 /// anywhere else (inside `let`, `fn`, `match`, `loop`, `is`, a user macro call,
 /// a helper function, a fixture or a macro template) it is reported as
 /// [`FailureKind::Misplaced`] before anything runs, as for `runtime-error?`. A
@@ -432,7 +442,9 @@ pub struct Report {
 /// calls and its `runtime-error?` lifts, and may issue at most
 /// [`MAX_COMMANDS`] commands. Fuel bounds klisp's work; the command cap bounds
 /// the runner's, since every command grows the journal the runner keeps in
-/// Rust and checks again at each step, which fuel does not see. A `deftest`
+/// Rust and checks again at each step, which fuel does not see: a step costs
+/// time that grows with the journal's length, and the cap may rise once that
+/// cost is linear. A `deftest`
 /// that runs out of any of them stops with [`FailureKind::LimitExceeded`] and
 /// never passes. `(with-fuel n body ...)` runs `body` with at most `n` more
 /// fuel, counted from where the block opens and still within every enclosing
@@ -441,7 +453,9 @@ pub struct Report {
 /// `deftest` stops before the body runs with [`FailureKind::NotLiteral`] or
 /// [`FailureKind::Error`]. Running a `with-fuel` budget out stops the
 /// `deftest` with [`FailureKind::LimitExceeded`] at the `with-fuel`'s line,
-/// except inside a `runtime-error?` directly in it, which matches it as text.
+/// except inside a `runtime-error?` directly in it, which matches it as text
+/// when its expected text contains `out of fuel` and fails as
+/// [`FailureKind::NoRuntimeError`] otherwise.
 /// A lift is charged to the `deftest`'s budget only, so a lift that runs a
 /// `with-fuel` out leaves the rest of that block its fuel. `with-fuel` binds no
 /// names and works anywhere `is` does, including `let` and callbacks; the

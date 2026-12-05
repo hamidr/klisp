@@ -59,17 +59,21 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
    text>" expr)` and `(fails? <literal> expr)`, a text failure until
    ADR-022 and a typed one after. Error kinds are matched as text, never
    keyword markers. A new form needs an ADR. Because a runtime error ends
-   the call, `runtime-error?` may appear only directly in a `deftest` or
-   `testing` block: the runner lifts each into its own function in the
-   spec module, calls it separately and checks the error, so the lifted
-   expression sees module definitions but no `let` locals. Anywhere else
-   it is an authoring error naming the form.
+   the call, `runtime-error?` may appear only directly in a `deftest`,
+   `testing` or `with-fuel` block: the runner lifts each into its own
+   function in the spec module, calls it separately and checks the error,
+   so the lifted expression sees module definitions but no `let` locals.
+   Anywhere else it is an authoring error naming the form. Exhausting the
+   enclosing `with-fuel` budget matches as text only when the expected
+   text contains `out of fuel`; otherwise the assertion fails.
 4. **Commands.** `(with-commands [(post "u" "hi") 200 ...] body)` is a
    scripted journal: those commands, in that order, or the spec fails at
    the first differing index. `(with-stubs {post (fn [u b] 200)} body)`
    answers any number of calls in any order, for pipes and pipe sources.
 5. **Limits and features.** Each `deftest` runs under default fuel and
    memory limits; `(with-fuel n body)` lowers fuel for specs about limits.
+   Running out of a limit fails the `deftest`, except a `with-fuel` budget
+   exhausted inside a `runtime-error?` directly in it (decision 3).
    Every spec needs `io`, `macros` and `modules`; `(requires pipe)` at
    the top of a file makes a runner built without `pipe` report the file
    as skipped. The zero-feature build runs klisp's remaining Rust tests,
