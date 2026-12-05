@@ -103,9 +103,9 @@ model would let scripts use plain values throughout.
   type of every failure it may raise.
 - Every effect or failure-type mismatch in the test suite's diagnostics
   names the effect and the call that introduced it.
-- Declare time and step time on the existing `function_cost` and
-  `step_replay` benchmarks stay within a budget recorded in the umbrella
-  ADR before phase 1 starts.
+- Every benchmark in `function_cost` (pure calls and declare time) and
+  `step_replay` stays within 3% of a 0.7.1 baseline saved with criterion
+  before phase 1 starts.
 - The upgrade guide shows a before and after for every removed or renamed
   form and host API change, and each "after" snippet runs as a doc test.
 
@@ -178,8 +178,10 @@ the first release.
   breaking change in one guide, including commands that ran only when
   awaited before and run when called now, and no unmigrated script changes
   behavior without a diagnostic.
-- **R10** A host bounds a whole call, parallel branches and failure
-  recovery included, with one fuel budget and the same limits as today.
+- **R10** A host bounds a call, parallel branches and failure recovery
+  included, with one fuel budget and the same limits as today; each pipe
+  terminal, effectful stage callbacks included, stays bounded by its own
+  `PipeLimits` budget.
 - **R11** An author who misuses an effect gets a diagnostic naming the
   effect and the call that introduced it.
 
@@ -202,8 +204,9 @@ supersede the affected parts of ADR-001, ADR-005, ADR-008 and ADR-009.
 
 ## Decisions from the brainstorm
 
-Settled on 2026-12-05, narrowed the same day to the three hurts above, and
-adjusted after review; the ADRs record their rationale.
+Settled on 2026-12-05, narrowed the same day to the three hurts above,
+adjusted after review, and completed by answering every open question;
+the ADRs record their rationale.
 
 - Effects replace `(io T)` values and every `io/*` combinator, `!`,
   `io/await`, `io/do`, `action` and the `^(io _)` hint.
@@ -211,6 +214,13 @@ adjusted after review; the ADRs record their rationale.
   `defdata` payload of boundary types, recovered in the script) and
   `option` (`?`, always stopping at the enclosing function, so it never
   appears in a signature).
+- Failures are recovered with a dedicated `match`-shaped form,
+  `(recover expr pattern body ...)`: success passes through, unmatched
+  failures keep propagating, and recovered failure types leave the row.
+  Script-declared effects, if they come later, get their own form.
+- `fail`, `recover`, `?`, effect rows and `CallError::Failed` are in the
+  core, available in the default build; the `io` feature adds only the
+  `io` effect, commands, journals and caches.
 - Runtime errors stay `CallError` variants outside effect rows; a script
   cannot recover from them.
 - Inferred effect rows on ADR-018's row machinery, row-polymorphic
@@ -231,6 +241,16 @@ adjusted after review; the ADRs record their rationale.
 - List `fold` becomes `reduce` with an `(acc x)` callback and `pipe/fold`
   becomes `pipe/reduce`, with no aliases; the type checker's hint now
   steers `fold` to `reduce`.
+- Journals from the previous release still resume. The journal format
+  moves to version 2 with typed failures and the reader keeps accepting
+  version 1: success entries replay unchanged, and a version 1 text error
+  replays as a failure whose payload is that text. If the command's
+  declared failure type is not text, or the migrated function issues
+  different commands, replay stops with a typed error at that index
+  naming the old format. `IoCache` snapshots and compiled artifacts from
+  the previous release miss or fail with the existing typed version
+  error, since resumption already checks the program digest. `par`
+  journals its branches in the order `io/all` and `io/both` did.
 - `docs/guide/upgrading.md` documents every breaking change to scripts
   and host code.
 
@@ -241,17 +261,6 @@ travelling with a pipe into klisp-lazyflow.
 
 ## Open questions
 
-- Failure recovery form: a `match`-shaped `(handle expr (fail [e] body)
-  (return [x] body))` that leaves room for script-declared effects later,
-  or a dedicated form that only recovers failures.
-- Journal and cache compatibility: whether journals and `IoCache`
-  snapshots written by the previous release resume under this one, or the
-  release rejects them with a typed error (PRD-001 promises resumption
-  only within a major version).
-- Builds without the `io` feature: whether `fail`, its recovery form and
-  `?` are available there, and what `CallError::Failed` looks like when
-  `IoError` never existed.
-- Fuel ownership for stage callbacks that perform effects inside
-  klisp-lazyflow: whose budget they draw from, and how a host bounds them.
-- Performance budget: the numbers the benchmark metric holds declare time
-  and step time to.
+None. Recovery form, journal compatibility, the default build, pipe fuel
+and the performance budget were settled on 2026-12-05 and are recorded
+under Decisions and Success metrics.
