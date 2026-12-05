@@ -38,6 +38,10 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
    `clojure.test` style: `deftest` holds `testing` blocks, which hold
    assertions. A spec file is a module (ADR-003): top-level `def`, `defn`,
    `defdata` and `include` are its fixtures; there is no `use-fixtures`.
+   `klisp-spec` enables klisp's `include` and `fs-loader` features, and
+   `run` installs a loader confined to the spec directory through
+   `read_confined_file`, so spec files share fixture files and read
+   nothing outside that directory.
 2. **Runner as oracle, assertions as commands.** A spec prelude defines
    `deftest`, `testing` and each assertion as macros that expand into
    commands the runner answers as the host, so assertions work anywhere a
@@ -119,6 +123,9 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
 - `runtime-error?` as a deftest's only form, checked against the
   deftest's own outcome: one deftest per error case. Lifting it from any
   position and refusing free locals: a refusal far from its cause.
+- Self-contained spec files without `include`: shared fixtures would be
+  copied and drift. Using only a loader the host supplies: klisp's own
+  specs could not share fixtures, and repo and hosts would differ.
 - Rust smoke tests mirroring the specs on the zero-feature build: a
   second test format to keep in step; only ADR-022's core-build promise
   keeps a few. A runner channel without `io`: a core extension point used
@@ -199,7 +206,7 @@ cargo tree --edges dev
 
 - [x] T1 Create the `klisp-spec` crate (own workspace like `klisp-lazyflow`, path dependency on `klisp` with `io`, `macros` and `modules`, a forwarded `pipe` feature) with `run(&Dialect, dir)` that finds `**/*.spec.klisp` and declares each as a module; `klisp` gains no dev-dependency on it
 - [ ] T2 Add the spec prelude and runner answers for `deftest`, `testing`, `(is expr)` and `(is (= <literal> expr))`: macros expand to assertion commands the runner answers, a non-literal expected side is rejected, values compare with Rust `Value` equality, and runner commands never count toward a scripted journal (after: T1)
-- [ ] T3 Add `klisp_spec::harness()` and `klisp-spec/tests/specs.rs` (`harness = false`) over the repo's `specs/`: one `cargo test` entry per `deftest` named `file::deftest`, failures print `file:line`, the `testing` path and expected versus actual; add the first spec file (after: T2)
+- [ ] T3 Enable `include` and `fs-loader` in `klisp-spec` with a loader confined to the spec directory, and add `klisp_spec::harness()` and `klisp-spec/tests/specs.rs` (`harness = false`) over the repo's `specs/`: one `cargo test` entry per `deftest` named `file::deftest`, failures print `file:line`, the `testing` path and expected versus actual; add the first spec file (after: T2)
 - [ ] T4 Add `signature?` and `refused?` assertions (after: T2)
 - [ ] T5 Add `runtime-error?`, lifted at `deftest` or `testing` level and run as its own call, with an authoring error naming the form anywhere else (after: T2)
 - [ ] T6 Add `fails?` over text failures as `io/catch` produces them today (after: T2)
