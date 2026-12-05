@@ -19,6 +19,20 @@ _Avoid_: interceptor, catcher
 An io operation answered by the host rather than by a handler.
 _Avoid_: call, request, action
 
+**Spec**:
+An executable statement of klisp behavior, written in klisp: the definitions and host
+answers given, the call made, and the outcome that must follow.
+_Avoid_: test case, scenario, example
+
+**Scripted journal**:
+The commands a spec expects a script to issue, in order, each with the answer the host
+gives; a different command or order fails the spec.
+_Avoid_: mock, fake, recording
+
+**Stub**:
+A function a spec supplies to answer a command any number of times, in any order.
+_Avoid_: mock, fake
+
 **Subject**:
 The pipe or IO action a combinator transforms; the value a chain carries from
 one step to the next. Plain lists have no subject.
