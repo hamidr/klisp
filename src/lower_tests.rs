@@ -1011,6 +1011,83 @@ fn given_tens_of_thousands_of_tags_or_discards_when_declared_then_they_are_refus
 }
 
 #[test]
+fn given_101_stacked_tags_or_discards_in_an_artifact_when_loaded_then_it_is_too_deep() {
+    use crate::{artifact_expanded_text, ArtifactError, CompiledFn};
+
+    let artifact = crate::declare("one", "(fn [] 1)")
+        .expect("declare one")
+        .to_artifact_text();
+    let tagged = format!("{}{artifact}", "#a ".repeat(101));
+    let discarded = format!("{}{}{artifact}", "#_ ".repeat(101), "1 ".repeat(101));
+    for text in [tagged, discarded] {
+        assert_eq!(artifact_expanded_text(&text), Err(ArtifactError::TooDeep));
+        assert_eq!(
+            CompiledFn::from_artifact_text(&text).err(),
+            Some(ArtifactError::TooDeep)
+        );
+    }
+}
+
+#[test]
+fn given_100_levels_of_nested_vectors_in_an_artifact_when_its_expanded_text_is_read_then_it_loads_and_one_more_is_too_deep(
+) {
+    use crate::{artifact_expanded_text, ArtifactError};
+
+    let padded = |depth: usize| {
+        format!(
+            r#"{{:version 1 :expanded "x" :pad {}1{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth)
+        )
+    };
+    assert_eq!(
+        artifact_expanded_text(&padded(99)).expect("the root map plus 99 vectors fit"),
+        "x"
+    );
+    assert_eq!(
+        artifact_expanded_text(&padded(100)),
+        Err(ArtifactError::TooDeep)
+    );
+}
+
+#[test]
+fn given_brackets_inside_an_artifact_string_when_loaded_then_they_do_not_count_toward_depth() {
+    use crate::{artifact_expanded_text, CompiledFn, Limits, Value, DEFAULT_FUEL};
+
+    let opens = "([{".repeat(50);
+    let source = format!(r#"(fn [] "{opens}")"#);
+    let f = crate::declare("opens", &source).expect("brackets in a string literal are not nesting");
+    let artifact = f.to_artifact_text();
+    let restored =
+        CompiledFn::from_artifact_text(&artifact).expect("brackets in strings are not nesting");
+    let lim = Limits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        restored.call(&[], &lim).result.unwrap(),
+        Value::text(opens.as_str())
+    );
+    assert_eq!(
+        artifact_expanded_text(&artifact).expect("expanded text loads"),
+        f.expanded()
+    );
+}
+
+#[test]
+fn given_tens_of_thousands_of_tags_or_discards_when_an_artifact_is_loaded_then_it_is_refused_without_crashing(
+) {
+    use crate::{artifact_expanded_text, ArtifactError, CompiledFn};
+
+    let tags = format!("{}{{}}", "#a ".repeat(21_000));
+    let discards = format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
+    for text in [tags, discards] {
+        assert_eq!(artifact_expanded_text(&text), Err(ArtifactError::TooDeep));
+        assert_eq!(
+            CompiledFn::from_artifact_text(&text).err(),
+            Some(ArtifactError::TooDeep)
+        );
+    }
+}
+
+#[test]
 fn given_crlf_line_ends_around_a_quote_when_parsed_then_positions_match_the_reader() {
     use crate::{Pos, SyntaxKind};
 

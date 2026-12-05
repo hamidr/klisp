@@ -23,7 +23,8 @@ pub struct SourceLimits {
     /// each quote (`'`), tag (`#tag`) or discard (`#_`) still waiting for its
     /// form counts one level. Delimiters inside strings, character literals,
     /// and comments do not count, and the error is placed at the delimiter,
-    /// quote, tag or discard that crosses the limit.
+    /// quote, tag or discard that crosses the limit. Stored journal, artifact
+    /// and IO cache text is bounded by the same count and reports `TooDeep`.
     pub max_nesting: usize,
     /// Maximum expanded operator count for pipes decoded from text snapshots.
     pub max_pipe_operators: usize,
@@ -759,13 +760,33 @@ impl FormDepth {
     }
 }
 
+/// Checks that `text` nests forms at most `max_nesting` levels deep, counting
+/// levels as [`SourceLimits::max_nesting`] describes, and places the error at
+/// the delimiter, quote, tag or discard that crosses the limit.
+///
+/// `clojure_reader` reads a standalone `'` as a symbol, so for text read
+/// without `ReaderInput` a quote counts one level more than the reader
+/// nests, never fewer.
+pub(crate) fn check_nesting(text: &str, max_nesting: usize) -> Result<(), Diagnostic> {
+    scan_levels(text, max_nesting, |_| {})
+}
+
 fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos)>, Diagnostic> {
+    let mut quotes = Vec::new();
+    scan_levels(source, max_nesting, |run| quotes.extend_from_slice(run))?;
+    Ok(quotes)
+}
+
+fn scan_levels(
+    source: &str,
+    max_nesting: usize,
+    mut on_quotes: impl FnMut(&[(usize, Pos)]),
+) -> Result<(), Diagnostic> {
     let mut scan = TokenScan::new(source);
     let mut depth = FormDepth {
         levels: Vec::new(),
         max_nesting,
     };
-    let mut quotes = Vec::new();
     while let Some((idx, c, pos)) = scan.bump() {
         match c {
             '"' => {
@@ -799,7 +820,7 @@ fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos
                 for &(_, quote_pos) in &run {
                     depth.open(Level::Prefix, quote_pos)?;
                 }
-                quotes.extend(run);
+                on_quotes(&run);
             }
             '(' | '[' | '{' => depth.open(Level::Bracket, pos)?,
             ')' | ']' | '}' => depth.close_bracket(),
@@ -810,7 +831,7 @@ fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos
             }
         }
     }
-    Ok(quotes)
+    Ok(())
 }
 
 fn quote_wrapped(form: Syntax, start: usize, quotes: &[QuotePrefix]) -> Syntax {

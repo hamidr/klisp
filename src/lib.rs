@@ -177,7 +177,7 @@ impl Dialect {
     }
 
     /// Returns the active source byte length and nesting bounds (open delimiters
-    /// plus quotes awaiting their form).
+    /// plus quotes, tags and discards awaiting their form).
     pub fn source_limits(&self) -> SourceLimits {
         self.source_limits
     }

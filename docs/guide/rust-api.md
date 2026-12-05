@@ -84,6 +84,12 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   decoding bytecode, allowing hosts to recompile stored artifacts across
   bytecode format upgrades.
 
+Artifact, `Journal` and `IoCache` text loaders (the `from_text`,
+`from_artifact_text` and `artifact_expanded_text` families) apply the same
+`SourceLimits` as source: each open delimiter, quote, tag and discard counts
+one nesting level, brackets inside strings do not, and text past the limit
+is refused as `TooDeep` before it is read.
+
 ## Host parser composition
 
 For hosts that embed klisp forms inside a larger grammar (for example a schema

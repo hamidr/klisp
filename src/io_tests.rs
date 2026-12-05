@@ -1044,6 +1044,63 @@ fn journal_corpus_v1_resumes_and_checks_version() {
     );
 }
 
+fn journal_with_arg(arg: &str) -> String {
+    format!(r#"{{:version 1 :entries [{{:command "c" :args [{arg}] :result 1}}]}}"#)
+}
+
+#[test]
+fn given_101_stacked_tags_or_discards_in_a_journal_when_loaded_then_it_is_too_deep() {
+    let empty = "{:version 1 :entries []}";
+    let tagged = format!("{}{empty}", "#a ".repeat(101));
+    let discarded = format!("{}{}{empty}", "#_ ".repeat(101), "1 ".repeat(101));
+    let tagged_arg = journal_with_arg(&format!("{}1", "#a ".repeat(101)));
+    let discarded_arg = journal_with_arg(&format!("{}{}1", "#_ ".repeat(101), "1 ".repeat(101)));
+    for text in [tagged, discarded, tagged_arg, discarded_arg] {
+        assert_eq!(
+            Journal::from_text(&text),
+            Err(JournalError::TooDeep),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn given_100_levels_of_nested_vectors_in_a_journal_when_loaded_then_it_loads_and_one_more_is_too_deep(
+) {
+    let nested =
+        |depth: usize| journal_with_arg(&format!("{}1{}", "[".repeat(depth), "]".repeat(depth)));
+    let journal = Journal::from_text(&nested(96)).expect("4 frame levels plus 96 vectors fit");
+    assert_eq!(journal.entries().len(), 1);
+    assert_eq!(Journal::from_text(&nested(97)), Err(JournalError::TooDeep));
+}
+
+#[test]
+fn given_brackets_inside_journal_strings_when_loaded_then_they_do_not_count_toward_depth() {
+    let opens = "([{".repeat(50);
+    let text = format!(
+        r#"{{:version 1 :entries [{{:command "{opens}" :args ["{opens}"] :result "{opens}"}}]}}"#
+    );
+    let journal = Journal::from_text(&text).expect("brackets in strings are not nesting");
+    let entry = &journal.entries()[0];
+    assert_eq!(entry.command, opens);
+    assert_eq!(entry.args, vec![Value::text(opens.as_str())]);
+    assert_eq!(entry.result, Value::text(opens.as_str()));
+}
+
+#[test]
+fn given_tens_of_thousands_of_tags_or_discards_when_a_journal_or_cache_is_loaded_then_it_is_refused_without_crashing(
+) {
+    let tags = format!("{}{{}}", "#a ".repeat(21_000));
+    let discards = format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
+    for text in [tags, discards] {
+        assert_eq!(Journal::from_text(&text), Err(JournalError::TooDeep));
+        assert_eq!(
+            IoCache::from_text(&text).err(),
+            Some(crate::ArtifactError::TooDeep)
+        );
+    }
+}
+
 #[test]
 fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch_and_catch() {
     let dialect = Dialect::new()

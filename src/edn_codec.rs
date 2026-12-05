@@ -1,3 +1,4 @@
+use crate::syntax::check_nesting;
 #[cfg(feature = "io")]
 use crate::value::Key;
 use clojure_reader::parse::{Node, NodeKind};
@@ -180,20 +181,7 @@ pub(crate) fn check_text_limits(
     if text.len() > max_bytes {
         return Err(false);
     }
-    let mut depth = 0usize;
-    for b in text.bytes() {
-        match b {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
-                if depth > max_nesting {
-                    return Err(true);
-                }
-            }
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    Ok(())
+    check_nesting(text, max_nesting).map_err(|_| true)
 }
 
 pub(crate) fn is_eof_blank(node: &Node<'_>, source: &str) -> bool {
