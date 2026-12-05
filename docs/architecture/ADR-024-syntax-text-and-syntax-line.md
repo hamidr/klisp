@@ -1,7 +1,7 @@
 ---
 id: ADR-024
 title: syntax/text and syntax/line turn a form into its source text and line
-status: accepted
+status: implementing
 date: 2026-12-05
 status_date: 2026-12-05
 summary: Two compile-time special forms give a form's canonical source text and start line without evaluating it
@@ -113,3 +113,16 @@ cargo test --doc --all-features
   `defsyntax` named `syntax/x` is refused (`def` needs `modules`).
 - Docs: the guide's language and macro pages describe both forms, and the
   doctest run passes.
+
+## Tasks
+
+- [ ] T1 Add the `syntax/text` and `syntax/line` special forms to lowering (`src/lower.rs`, beside `fn`, `let` and `if`): one form each and any other arity a diagnostic, the form replaced by a `text` or `int` literal built from `format_syntax` and the node's position, never evaluated or type-checked, in the core build
+- [ ] T2 Stop the macro expander descending into the argument of `syntax/text` and `syntax/line` (`expand_node` and `expand_compound`, `src/macros.rs`), with tests that a call-site form reports its own line and a template-built form the macro call's line (after: T1)
+- [ ] T3 Refuse `def`, `defsyntax` and `let`, `fn` or pattern bindings named with the reserved `syntax/` prefix (after: T1)
+- [ ] T4 Add a property test that `parse_form` of `(syntax/text X)` reproduces X for generated literals: numbers, strings, chars, keywords, lists, vectors, sets and maps (after: T1)
+- [ ] T5 Document both forms in `docs/guide/language.md`, `docs/guide/macros.md` and rustdoc, with doctested examples (after: T2, T3)
+- [ ] G1 `cargo fmt --all -- --check` and `cargo clippy --all-targets --all-features -- -D warnings` exit 0 (after: T5)
+- [ ] G2 `cargo test` on the zero-feature build passes, including tests for the text of `(+ 1 2)`, the start line, an unknown symbol inside X, a wrong-arity diagnostic and a refused `let` binding named `syntax/x` (after: T1, T3)
+- [ ] G3 The round-trip property test passes under `cargo test` (after: T4)
+- [ ] G4 `cargo test --all-features` passes, including a macro call inside X left unexpanded, a call-site `?x` reporting its own line, a template-built form reporting the macro call's line, and a refused `def` or `defsyntax` named `syntax/x` (after: T2, T3)
+- [ ] G5 `cargo test --doc --all-features` passes with the guide pages describing both forms (after: T5)
