@@ -46,7 +46,7 @@ the host.
    adds no reference to the module's dependency analysis, which runs on
    lowered code (`collect_free_refs`, `src/typer.rs:451`).
 3. **No expansion inside.** The macro expander does not expand macro calls
-   inside X (`expand_node`/`expand_compound`, `src/macros.rs:932`), so the
+   inside X (`expand_list`, which every expansion path reaches through `expand_node` and `expand_compound` in `src/macros.rs`), so the
    text shows what the author wrote.
 4. **Reserved prefix.** Names starting `syntax/` are reserved: a `def`,
    `defsyntax` or binding with that prefix is refused.
