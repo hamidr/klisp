@@ -19,12 +19,13 @@ const REFUSED_MODULE: &str = "refused?";
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
 const MAX_SPEC_STEPS: usize = 65_536;
-const RECORD_COMMANDS: [&str; 6] = [
+const RECORD_COMMANDS: [&str; 7] = [
     "spec/is",
     "spec/is=",
     "spec/signature?",
     "spec/refused?",
     "spec/runtime-error?",
+    "spec/fails?",
     LIFTED_COMMAND,
 ];
 
@@ -281,6 +282,7 @@ impl<'a> DeftestRun<'a> {
             (Some("runtime-error?"), [Value::Record(fields)]) => {
                 self.check_runtime_error(fields)?;
             }
+            (Some("fails?"), [Value::Record(fields)]) => self.check_fails(fields)?,
             _ => {
                 return Err(Stop::from(format!(
                     "no runner answers the command `{}`",
@@ -359,6 +361,29 @@ impl<'a> DeftestRun<'a> {
             .get(&lifted)
             .ok_or_else(|| format!("`{form}` compiled to no function"))?;
         Ok(function.step(&[], &Journal::new(), &spec_limits()).result)
+    }
+
+    fn check_fails(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
+        let expected_text = text_field(fields, "expected")?;
+        let assertion = format!("(fails? {expected_text} {})", text_field(fields, "form")?);
+        let line = line_field(fields)?;
+        let failure = match (expected_failure(expected_text), field(fields, "failure")?) {
+            (Err(reason), _) => Some(FailureKind::NotLiteral(reason)),
+            (Ok(expected), Value::Option(None)) => Some(FailureKind::NoFailure {
+                expected: expected.to_string(),
+            }),
+            (Ok(expected), Value::Option(Some(actual))) => {
+                (expected != **actual).then(|| FailureKind::Mismatch {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                })
+            }
+            (Ok(_), other) => return Err(format!("`:failure` is not an option: {other}")),
+        };
+        if let Some(kind) = failure {
+            self.fail(assertion, line, kind);
+        }
+        Ok(())
     }
 
     fn check_signature(&mut self, fields: &BTreeMap<Arc<str>, Value>) -> Result<(), String> {
@@ -466,6 +491,9 @@ fn call_stop(error: CallError) -> Stop {
             message: reason,
             line: Some(pos.line),
         },
+        CallError::IoError(failure) => {
+            Stop::from(format!("uncaught failure {}", Value::text(&failure)))
+        }
         other => Stop::from(format!("{other:?}")),
     }
 }
@@ -488,6 +516,15 @@ fn lifted_value(args: &[Value]) -> String {
             |value| format!("returned {value}"),
         ),
         _ => "returned".to_string(),
+    }
+}
+
+fn expected_failure(text: &str) -> Result<Value, String> {
+    match expected_value(text)? {
+        expected @ Value::Text(_) => Ok(expected),
+        _ => Err(format!(
+            "`{text}` is not a text literal; failures are text until ADR-022 makes them typed"
+        )),
     }
 }
 
@@ -518,5 +555,69 @@ fn line_field(fields: &BTreeMap<Arc<str>, Value>) -> Result<u32, String> {
             u32::try_from(*line).map_err(|_| format!("line {line} is out of range"))
         }
         other => Err(format!("assertion field `:line` is not an int: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use klisp::{
+        BoundaryType, CommandSig, CommandType, Dialect, Journal, StepResult, Value, declare_module,
+    };
+
+    use super::{DeftestRun, Spec, spec_dialect, spec_limits};
+    use crate::{Failure, FailureKind};
+
+    #[test]
+    fn given_a_host_command_journaled_as_failed_when_fails_is_asserted_then_its_error_text_is_the_failure()
+     {
+        let host = Dialect::new().command(CommandSig::new(
+            "post",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+        let dialect = spec_dialect(&host);
+        let source = "(deftest posts\n  (fails? \"refused\" (post \"a\"))\n  (fails? \"other\" (post \"b\")))";
+        let module = declare_module(&dialect, "one", source).unwrap();
+        let function = &module.functions()["posts"];
+        let taken = BTreeSet::new();
+        let spec = Spec {
+            dialect: &dialect,
+            name: "one",
+            module: &module,
+            source,
+            taken: &taken,
+        };
+        let mut run = DeftestRun::new(spec, "posts", 1);
+        let mut journal = Journal::new();
+
+        loop {
+            match function.step(&[], &journal, &spec_limits()).result.unwrap() {
+                StepResult::Done(_) => break,
+                StepResult::Command { command, .. } if command.name == "post" => {
+                    journal.push_error(command.name, command.args, "refused");
+                }
+                StepResult::Command { command, .. } => {
+                    assert!(run.answer(&command).is_ok(), "{}", command.name);
+                    journal.push(command.name, command.args, Value::Unit);
+                }
+                #[cfg(feature = "pipe")]
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        assert_eq!(
+            run.failures,
+            vec![Failure {
+                assertion: "(fails? \"other\" (post \"b\"))".to_string(),
+                path: vec![],
+                line: 3,
+                kind: FailureKind::Mismatch {
+                    expected: "\"other\"".to_string(),
+                    actual: "\"refused\"".to_string(),
+                },
+            }]
+        );
     }
 }

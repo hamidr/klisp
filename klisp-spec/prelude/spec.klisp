@@ -44,6 +44,14 @@
   ([?expected ?expr]
    ?expr))
 
+(defsyntax fails?
+  ([?expected ?expr]
+   (! (spec/fails? {:expected (syntax/text ?expected)
+                    :form (syntax/text ?expr)
+                    :line (syntax/line ?expr)
+                    :failure (! (io/catch (io/map (fn [_] nil) ?expr)
+                                          (fn [failure] (io/done (some failure)))))}))))
+
 (defsyntax refused?
   ([?expected ?source]
    (! (spec/refused? {:expected (syntax/text ?expected)

@@ -931,3 +931,159 @@ fn given_a_fixture_that_defines_the_generated_lift_names_when_runtime_error_is_a
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
 }
+
+#[test]
+fn given_failures_raised_directly_in_helpers_in_io_then_and_under_let_when_fails_is_asserted_with_their_text_then_it_passes()
+ {
+    let tests = run_one(
+        "fails-match",
+        &Dialect::new(),
+        r#"(def boom (fn [why] (io/fail why)))
+(def deep (fn [why] (io/then (io/done 1) (fn [n] (boom why)))))
+(deftest fails
+  (fails? "boom" (io/fail "boom"))
+  (fails? "helper" (boom "helper"))
+  (fails? "deep" (deep "deep"))
+  (fails? "late" (io/then (io/done 1) (fn [n] (io/fail "late"))))
+  (fails? "say \"hi\"\n" (io/fail "say \"hi\"\n"))
+  (fails? "" (io/fail ""))
+  (let [why "local"]
+    (fails? "local" (io/fail why)))
+  (testing "in a callback"
+    (! (io/then (io/done 2) (fn [n] (io/done (fails? "cb" (io/fail "cb"))))))))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_failure_awaited_inside_a_direct_style_helper_when_fails_is_asserted_then_the_deftest_reports_it_uncaught()
+ {
+    let tests = run_one(
+        "fails-direct-style",
+        &Dialect::new(),
+        "(def deep (fn ^(io int) [] (! (io/fail \"deep\"))))\n(deftest fails\n  (fails? \"deep\" (deep)))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[Failure {
+            assertion: "(deftest fails)".to_string(),
+            path: vec![],
+            line: 2,
+            kind: FailureKind::Error("uncaught failure \"deep\"".to_string()),
+        }]
+    );
+}
+
+#[test]
+fn given_a_failure_with_different_text_when_fails_is_asserted_then_both_texts_are_reported() {
+    let tests = run_one(
+        "fails-differs",
+        &Dialect::new(),
+        "(deftest fails\n  (testing \"t\"\n    (fails? \"boom\"\n      (io/fail \"boom!\")))\n  (map (fn [why] (fails? \"a\" (io/fail why))) '(\"b\")))",
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[
+            Failure {
+                assertion: "(fails? \"boom\" (io/fail \"boom!\"))".to_string(),
+                path: vec!["t".to_string()],
+                line: 4,
+                kind: FailureKind::Mismatch {
+                    expected: "\"boom\"".to_string(),
+                    actual: "\"boom!\"".to_string(),
+                },
+            },
+            Failure {
+                assertion: "(fails? \"a\" (io/fail why))".to_string(),
+                path: vec![],
+                line: 5,
+                kind: FailureKind::Mismatch {
+                    expected: "\"a\"".to_string(),
+                    actual: "\"b\"".to_string(),
+                },
+            },
+        ]
+    );
+}
+
+#[test]
+fn given_an_action_that_succeeds_when_fails_is_asserted_then_it_fails_saying_so_and_the_deftest_goes_on()
+ {
+    let tests = run_one(
+        "fails-succeeds",
+        &Dialect::new(),
+        "(deftest fails\n  (fails? \"boom\" (io/done 42))\n  (fails? \"boom\" (io/done inc))\n  (is (= 1 2)))\n(def inc (fn [x] (+ x 1)))",
+    );
+
+    let failed = failures(&tests[0]);
+    assert_eq!(
+        failed[..2],
+        [
+            Failure {
+                assertion: "(fails? \"boom\" (io/done 42))".to_string(),
+                path: vec![],
+                line: 2,
+                kind: FailureKind::NoFailure {
+                    expected: "\"boom\"".to_string(),
+                },
+            },
+            Failure {
+                assertion: "(fails? \"boom\" (io/done inc))".to_string(),
+                path: vec![],
+                line: 3,
+                kind: FailureKind::NoFailure {
+                    expected: "\"boom\"".to_string(),
+                },
+            },
+        ]
+    );
+    assert_eq!(failed.len(), 3);
+}
+
+#[test]
+fn given_a_non_literal_or_non_text_expected_side_when_fails_is_asserted_then_it_is_rejected() {
+    let tests = run_one(
+        "fails-non-literal",
+        &Dialect::new(),
+        "(deftest fails\n  (let [why \"boom\"]\n    (fails? why (io/fail \"boom\")))\n  (fails? 1 (io/fail \"boom\"))\n  (fails? {:why \"boom\"} (io/fail \"boom\")))",
+    );
+
+    let failed = failures(&tests[0]);
+    let lines: Vec<u32> = failed.iter().map(|failure| failure.line).collect();
+    assert_eq!(lines, vec![3, 4, 5]);
+    assert!(
+        matches!(&failed[0].kind, FailureKind::NotLiteral(reason) if reason.contains("why")),
+        "{:?}",
+        failed[0].kind
+    );
+    assert!(
+        failed[1..].iter().all(|failure| matches!(
+            &failure.kind,
+            FailureKind::NotLiteral(reason) if reason.contains("not a text literal")
+        )),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn given_a_runtime_error_inside_the_action_when_fails_is_asserted_then_the_deftest_reports_the_error()
+ {
+    let tests = run_one(
+        "fails-runtime-error",
+        &Dialect::new(),
+        "(deftest fails\n  (testing \"t\"\n    (fails? \"division by zero\"\n      (io/then (io/done 0) (fn [n] (io/done (/ 1 n)))))))",
+    );
+
+    let failed = failures(&tests[0]);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].assertion, "(deftest fails)");
+    assert_eq!(failed[0].path, vec!["t".to_string()]);
+    assert!(
+        matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("division by zero")),
+        "{:?}",
+        failed[0].kind
+    );
+}

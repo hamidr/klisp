@@ -1,0 +1,38 @@
+(defn reject [why] (io/fail why))
+
+(defn checked-div [a b]
+  (if (= b 0)
+    (reject "division by zero")
+    (io/done (/ a b))))
+
+(defn recover-with [fallback action]
+  (io/catch action (fn [_] (io/done fallback))))
+
+(deftest io-fail
+  (testing "raised directly"
+    (fails? "boom" (io/fail "boom")))
+  (testing "raised by a helper"
+    (fails? "division by zero" (checked-div 1 0))
+    (is (= 3 (! (checked-div 6 2)))))
+  (testing "raised inside io/then"
+    (fails? "division by zero"
+      (io/then (checked-div 8 2) (fn [n] (checked-div n 0)))))
+  (testing "the first failure wins"
+    (fails? "first"
+      (io/then (io/fail "first") (fn [_] (io/fail "second"))))))
+
+(deftest io-catch
+  (testing "a caught failure no longer fails"
+    (is (= 7 (! (recover-with 7 (reject "boom"))))))
+  (testing "a failure raised by the handler escapes"
+    (fails? "again"
+      (io/catch (io/fail "boom") (fn [why] (io/fail "again")))))
+  (testing "the handler sees the failure text"
+    (fails? "wrapped: boom"
+      (io/catch (io/fail "boom") (fn [why] (io/fail (str "wrapped: " why)))))))
+
+(deftest fails-in-local-scope
+  (let [why "from a local"]
+    (fails? "from a local" (reject why)))
+  (testing "inside a callback"
+    (map (fn [why] (fails? "listed" (reject why))) '("listed" "listed"))))

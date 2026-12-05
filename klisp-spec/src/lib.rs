@@ -91,17 +91,20 @@ pub enum FailureKind {
     /// The actual value differs from the expected one; both rendered as klisp values.
     Mismatch {
         /// The expected value: the literal of `(is (= <literal> expr))`, `true`,
-        /// the signature text of `signature?`, the diagnostic text of `refused?`
-        /// or the message text of `runtime-error?`.
+        /// the signature text of `signature?`, the diagnostic text of `refused?`,
+        /// the message text of `runtime-error?` or the failure literal of
+        /// `fails?`.
         expected: String,
         /// The value klisp computed, the function's displayed signature, the
-        /// refusal's diagnostic message, or the runtime error's message.
+        /// refusal's diagnostic message, the runtime error's message, or the
+        /// failure the action of `fails?` ended with.
         actual: String,
     },
     /// An argument that must be a literal is not one: the expected side of
     /// `(is (= <literal> expr))`, either text of `refused?`, the message text of
     /// `runtime-error?`, the signature text of `signature?`, or its name side
-    /// when that is not a symbol. Empty expected text in `refused?` or
+    /// when that is not a symbol. The expected side of `fails?` is rejected
+    /// here too when it is a literal but not text. Empty expected text in `refused?` or
     /// `runtime-error?` is rejected here too, since it would match any message.
     NotLiteral(String),
     /// `signature?` named no public boundary-typed function of the spec module.
@@ -118,6 +121,14 @@ pub enum FailureKind {
         /// How the call ended instead: `returned <value>`, a suspension naming
         /// the command, or the non-runtime error that stopped it.
         actual: String,
+    },
+    /// The action of `fails?` succeeded instead of failing. Its value is not
+    /// shown: the action may have any type, and only boundary-typed values
+    /// reach the runner.
+    NoFailure {
+        /// The failure the action was expected to end with, rendered as a klisp
+        /// value.
+        expected: String,
     },
     /// The expression of `runtime-error?` did not declare as its own function in
     /// the spec module, for example because it names a `let` local; holds the
@@ -182,6 +193,19 @@ pub struct Report {
 /// runs: inside a `deftest` it fails that `deftest` without running it,
 /// outside one it goes to [`FileReport::failures`] with the file it is in.
 /// Such a form evaluates `expr` in place and never lifts it.
+///
+/// `(fails? "<failure text>" expr)` runs the action `expr`, an `(io T)` value,
+/// under `io/catch` where it is written, so it works anywhere `is` does,
+/// including `let` bodies and callbacks. It passes when the action fails with
+/// a failure equal to the expected text literal, which the runner builds in
+/// Rust as for `(is (= <literal> expr))`, escapes included. The failure may
+/// come from `io/fail` anywhere in the action, including helpers and `io/then`
+/// callbacks, or from a host command journaled as failed. A different failure
+/// fails it as [`FailureKind::Mismatch`], success as [`FailureKind::NoFailure`],
+/// and a non-text literal as [`FailureKind::NotLiteral`]. A runtime error in
+/// the action, or a failure `io/catch` cannot catch (one awaited with `!`
+/// inside a direct-style `^(io T)` function, which runs before the catch is in
+/// place), ends the `deftest` as a [`FailureKind::Error`].
 ///
 /// `(include "path")` in a spec file reads `path` relative to `dir` and refuses
 /// anything outside it, replacing any loader `dialect` has. Included fixture

@@ -143,6 +143,10 @@ fn render_failure(file: &str, failure: &Failure) -> String {
             ));
             lines.push(format!("  actual: {actual}"));
         }
+        FailureKind::NoFailure { expected } => {
+            lines.push(format!("  expected: a failure equal to {expected}"));
+            lines.push("  actual: the action succeeded".to_string());
+        }
         FailureKind::NotLifted(diagnostic) => lines.push(format!(
             "  the expression does not declare as its own function in the spec module: {diagnostic}"
         )),

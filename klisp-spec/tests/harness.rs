@@ -159,6 +159,36 @@ fn given_failing_runtime_error_assertions_when_reported_then_each_failure_says_h
 }
 
 #[test]
+fn given_failing_fails_assertions_when_reported_then_each_failure_says_how_the_action_ended() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-fails");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("fails.spec.klisp"),
+        "(deftest fails\n  (fails? \"boom\" (io/done 1))\n  (fails? \"boom\" (io/fail \"bang\")))\n(def deep (fn ^(io int) [] (! (io/fail \"deep\"))))\n(deftest uncaught\n  (fails? \"deep\" (deep)))",
+    )
+    .unwrap();
+
+    let entries = run(&Dialect::new(), &dir).unwrap().entries();
+
+    let message = entries[0].failure.as_deref().expect("a failure message");
+    assert!(
+        message.contains("fails.spec.klisp:2: (fails? \"boom\" (io/done 1))\n  expected: a failure equal to \"boom\"\n  actual: the action succeeded"),
+        "{message}"
+    );
+    assert!(
+        message.contains("fails.spec.klisp:3: (fails? \"boom\" (io/fail \"bang\"))\n  expected: \"boom\"\n  actual: \"bang\""),
+        "{message}"
+    );
+    let uncaught = entries[1].failure.as_deref().expect("a failure message");
+    assert!(
+        uncaught
+            .contains("fails.spec.klisp:5: (deftest uncaught)\n  error: uncaught failure \"deep\""),
+        "{uncaught}"
+    );
+}
+
+#[test]
 fn given_a_misplaced_runtime_error_in_a_fixture_when_reported_then_the_spec_entry_names_the_fixture_and_line()
  {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-fixture-misplaced");
