@@ -1856,3 +1856,63 @@ fn given_match_arm_with_qualified_variant_payload_binding_shadowing_macro_when_e
         "payload binding `ping` inside qualified variant pattern must shadow macro `ping`: {rendered}"
     );
 }
+
+fn call_nullary(source: &str) -> Value {
+    let f = declared(&Dialect::new(), "f", source);
+    f.call(&[], &Limits::unbounded(1_000)).result.unwrap()
+}
+
+#[test]
+fn given_a_macro_call_inside_syntax_text_when_compiled_then_the_text_is_the_unexpanded_call() {
+    let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n(fn [] (syntax/text (inc1   1)))";
+    assert_eq!(call_nullary(source), Value::text("(inc1 1)"));
+}
+
+#[test]
+fn given_a_template_passing_a_call_site_macro_call_to_syntax_text_when_compiled_then_the_text_is_what_the_caller_wrote(
+) {
+    let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n\
+                  (defsyntax show ([?x] (syntax/text ?x)))\n\
+                  (fn [] (show (inc1   2)))";
+    assert_eq!(call_nullary(source), Value::text("(inc1 2)"));
+}
+
+#[test]
+fn given_a_template_passing_a_call_site_form_to_syntax_line_when_called_then_it_is_the_form_own_line(
+) {
+    let source =
+        "(defsyntax where\n  ([?x] (syntax/line ?x)))\n\n(fn []\n  (where\n    (+ 1\n       2)))";
+    assert_eq!(call_nullary(source), Value::Int(6));
+}
+
+#[test]
+fn given_a_template_built_form_in_syntax_line_when_called_then_it_is_the_macro_call_line() {
+    let source =
+        "(defsyntax built\n  ([?x]\n   (syntax/line (+ ?x 1))))\n\n(fn []\n\n  (built\n    5))";
+    assert_eq!(call_nullary(source), Value::Int(7));
+}
+
+#[test]
+fn given_a_macro_call_outside_syntax_text_in_the_same_declaration_when_called_then_it_is_still_expanded(
+) {
+    let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n\
+                  (fn [] (if (= (syntax/text (inc1 1)) \"(inc1 1)\") (inc1 1) 0))";
+    assert_eq!(call_nullary(source), Value::Int(2));
+}
+
+#[test]
+fn given_syntax_text_of_a_macro_call_inside_a_vector_literal_when_called_then_the_text_is_the_unexpanded_call(
+) {
+    let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n(fn [] [(syntax/text (inc1 1)) (inc1 1)])";
+    assert_eq!(
+        call_nullary(source),
+        Value::tuple(vec![Value::text("(inc1 1)"), Value::Int(2)])
+    );
+}
+
+#[test]
+fn given_syntax_text_of_a_macro_call_as_a_let_binding_value_when_called_then_the_text_is_the_unexpanded_call(
+) {
+    let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n(fn [] (let [t (syntax/text (inc1 1))] t))";
+    assert_eq!(call_nullary(source), Value::text("(inc1 1)"));
+}

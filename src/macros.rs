@@ -1014,6 +1014,9 @@ fn expand_list(
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
     if let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) {
+        if matches!(head.as_ref(), "syntax/text" | "syntax/line") {
+            return Ok(Syntax::new(SyntaxKind::List(items), pos));
+        }
         let head = Arc::clone(head);
         if !locals.contains(&head) && state.macros.contains_key(&head) {
             return expand_macro_call(&head, &items[1..], pos, locals, depth, state);
