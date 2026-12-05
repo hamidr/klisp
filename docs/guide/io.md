@@ -79,8 +79,8 @@ assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
   - `io/map`: transform the result of an `(io T)`.
   - `io/all`: evaluate a list of `(io T)` actions and collect results; exposes
     independent commands for parallel execution under `step_batch`.
-  - `io/both`: evaluate two `(io A)` and `(io B)` actions into `(io [A B])`,
-    also batchable via `step_batch`.
+  - `io/both`: evaluate two `(io A)` actions of the same inner type into
+    `(io (list A))`, also batchable via `step_batch`.
   - `io/fail` and `io/catch`: raise and recover from domain errors inside an IO
     workflow, with failure outcomes recorded in the `Journal`.
 - **Prelude sugar**: With `macros` enabled and `STANDARD_PRELUDE` loaded,

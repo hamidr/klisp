@@ -8,6 +8,8 @@ mod bytecode;
 mod diag;
 mod edn_codec;
 mod eval;
+#[cfg(doctest)]
+mod guide_doctests;
 #[cfg(feature = "io")]
 mod io;
 #[cfg(feature = "io")]
