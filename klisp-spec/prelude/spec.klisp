@@ -1,0 +1,25 @@
+(defsyntax spec/do
+  ([?last]
+   ?last)
+  ([?first ?rest ...]
+   (let [_ ?first]
+     (spec/do ?rest ...))))
+
+(defsyntax deftest
+  ([?name ?body ...]
+   (def ?name (fn ^(io _) [] (spec/do ?body ...)))))
+
+(defsyntax testing
+  ([?label ?body ...]
+   (spec/do (! (spec/enter ?label)) ?body ... (! (spec/leave)))))
+
+(defsyntax is
+  ([(= ?expected ?actual)]
+   (! (spec/is= {:expected (syntax/text ?expected)
+                 :line (syntax/line ?expected)
+                 :form (syntax/text ?actual)
+                 :actual ?actual})))
+  ([?expr]
+   (! (spec/is {:form (syntax/text ?expr)
+                :line (syntax/line ?expr)
+                :actual ?expr}))))

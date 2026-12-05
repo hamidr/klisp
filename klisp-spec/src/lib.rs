@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 
 use klisp::Dialect;
 
+mod deftest;
+mod literal;
+
 /// Outcome of declaring one spec file as a module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -21,6 +24,57 @@ pub struct FileReport {
     pub path: PathBuf,
     /// Whether the file declared, or the diagnostic it was refused with.
     pub outcome: Outcome,
+    /// Every top-level `deftest` in source order; empty when the file was refused.
+    pub tests: Vec<TestReport>,
+}
+
+/// One `deftest` run by [`run`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestReport {
+    /// The name given to `deftest`.
+    pub name: String,
+    /// Line where the `deftest` form starts.
+    pub line: u32,
+    /// Whether every assertion held.
+    pub outcome: TestOutcome,
+}
+
+/// Outcome of one `deftest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestOutcome {
+    /// Every assertion held and the body finished.
+    Passed,
+    /// At least one assertion failed or the body stopped with an error.
+    Failed(Vec<Failure>),
+}
+
+/// One failed assertion, or the error that ended a `deftest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The assertion as canonical klisp text, or the `deftest` head for errors.
+    pub assertion: String,
+    /// Labels of the enclosing `testing` blocks, outermost first.
+    pub path: Vec<String>,
+    /// Line of the assertion's checked form, or of the `deftest` for errors.
+    pub line: u32,
+    /// What went wrong.
+    pub kind: FailureKind,
+}
+
+/// Why a [`Failure`] was reported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The actual value differs from the expected one; both rendered as klisp values.
+    Mismatch {
+        /// The expected value: the literal of `(is (= <literal> expr))`, or `true`.
+        expected: String,
+        /// The value klisp computed.
+        actual: String,
+    },
+    /// The expected side of `(is (= <literal> expr))` is not a literal.
+    NotLiteral(String),
+    /// The body stopped: a runtime error or a command no runner answers.
+    Error(String),
 }
 
 /// Result of [`run`]: every spec file found, sorted by path.
@@ -30,8 +84,15 @@ pub struct Report {
     pub files: Vec<FileReport>,
 }
 
-/// Finds every `*.spec.klisp` file under `dir`, recursively, and declares each
-/// as a module with `dialect`.
+/// Finds every `*.spec.klisp` file under `dir`, recursively, declares each as a
+/// module with `dialect` plus the spec prelude, and runs each top-level `deftest`.
+///
+/// The spec prelude defines `deftest`, `testing`, `(is expr)` and
+/// `(is (= <literal> expr))`. Assertions expand to `spec/` commands the runner
+/// answers: `(is expr)` passes when `expr` is `true`, and in
+/// `(is (= <literal> expr))` the expected side is never evaluated by klisp; the
+/// runner reads its source text, refuses anything but a literal, builds the
+/// value in Rust and compares it with `Value` equality.
 ///
 /// # Errors
 ///
@@ -41,9 +102,10 @@ pub fn run(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Report> {
     let mut paths = Vec::new();
     find_spec_files(dir, &mut paths)?;
     paths.sort();
+    let spec_dialect = deftest::spec_dialect(dialect);
     let files = paths
         .into_iter()
-        .map(|path| declare_spec_file(dialect, dir, path))
+        .map(|path| run_spec_file(&spec_dialect, dir, path))
         .collect::<io::Result<_>>()?;
     Ok(Report { files })
 }
@@ -71,17 +133,24 @@ fn is_spec_file(path: &Path) -> bool {
             .is_some_and(|name| name.len() > SPEC_SUFFIX.len() && name.ends_with(SPEC_SUFFIX))
 }
 
-fn declare_spec_file(dialect: &Dialect, dir: &Path, path: PathBuf) -> io::Result<FileReport> {
+fn run_spec_file(dialect: &Dialect, dir: &Path, path: PathBuf) -> io::Result<FileReport> {
     let source = std::fs::read_to_string(&path)?;
     let relative = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
     let name = module_name(&relative);
-    let outcome = match klisp::declare_module(dialect, &name, &source) {
-        Ok(_) => Outcome::Declared,
-        Err(diagnostic) => Outcome::Refused(diagnostic.render(&name, &source)),
+    let (outcome, tests) = match klisp::declare_module(dialect, &name, &source) {
+        Ok(module) => (
+            Outcome::Declared,
+            deftest::run_deftests(&module, &source, dialect.source_limits()),
+        ),
+        Err(diagnostic) => (
+            Outcome::Refused(diagnostic.render(&name, &source)),
+            Vec::new(),
+        ),
     };
     Ok(FileReport {
         path: relative,
         outcome,
+        tests,
     })
 }
 
