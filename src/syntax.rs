@@ -8,15 +8,17 @@ use std::sync::Arc;
 
 /// Default maximum byte length of a declaration (or module with includes).
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
-/// Default maximum delimiter nesting depth (`(`, `[`, `{`).
+/// Default maximum nesting depth: each open delimiter (`(`, `[`, `{`) and each
+/// quote (`'`) still waiting for its form counts one level.
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
-/// Bounds on source byte size, delimiter nesting depth, and decoded pipe operators.
+/// Bounds on source byte size, nesting depth, and decoded pipe operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceLimits {
     /// Maximum source length in bytes (across all included files combined).
     pub max_bytes: usize,
-    /// Maximum delimiter nesting depth (`(`, `[`, `{`).
+    /// Maximum nesting depth: each open delimiter (`(`, `[`, `{`) and each
+    /// quote (`'`) still waiting for its form counts one level.
     pub max_nesting: usize,
     /// Maximum expanded operator count for pipes decoded from text snapshots.
     pub max_pipe_operators: usize,

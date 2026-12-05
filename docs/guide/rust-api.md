@@ -20,7 +20,9 @@ application. For full type signatures and rustdoc comments, run
 limits. Builder methods:
 
 - `with_source_limits(SourceLimits)`: cap source byte size and nesting depth
-  (`DEFAULT_MAX_SOURCE_BYTES`, `DEFAULT_MAX_NESTING`).
+  (`DEFAULT_MAX_SOURCE_BYTES`, `DEFAULT_MAX_NESTING`). Each open `(`, `[`, `{`
+  and each `'` still waiting for its form counts one nesting level, so `''(1)`
+  is three levels deep.
 - `command(CommandSig)` (`io`): register an IO command callable from `^(io T)`
   / `^(io _)` functions.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.

@@ -167,13 +167,15 @@ impl Dialect {
         Self::default()
     }
 
-    /// Sets the maximum source byte length and delimiter nesting depth for declarations.
+    /// Sets the maximum source byte length and nesting depth for declarations,
+    /// where each open delimiter and each quote awaiting its form counts one level.
     pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
         self.source_limits = limits;
         self
     }
 
-    /// Returns the active source byte length and delimiter nesting bounds.
+    /// Returns the active source byte length and nesting bounds (open delimiters
+    /// plus quotes awaiting their form).
     pub fn source_limits(&self) -> SourceLimits {
         self.source_limits
     }

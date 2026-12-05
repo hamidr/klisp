@@ -851,6 +851,20 @@ fn given_more_quotes_in_a_run_than_the_nesting_limit_when_parsed_then_it_is_the_
 }
 
 #[test]
+fn given_quoted_lists_whose_brackets_fit_but_brackets_plus_quotes_do_not_when_parsed_then_it_is_the_nesting_diagnostic(
+) {
+    let limits = crate::SourceLimits::default();
+    let nested = |levels: usize| format!("{}x{}", "('".repeat(levels), ")".repeat(levels));
+    crate::parse_form(&nested(50), limits).expect("50 brackets plus 50 quotes fit in 100 levels");
+    let err = crate::parse_form(&nested(51), limits).unwrap_err();
+    assert_eq!(
+        err.message,
+        "declaration nests forms more than 100 levels deep"
+    );
+    assert_eq!(err.pos, Some(crate::Pos { line: 1, col: 101 }));
+}
+
+#[test]
 fn given_tens_of_thousands_of_quotes_when_parsed_or_declared_then_they_are_refused_without_crashing(
 ) {
     let limits = crate::SourceLimits::default();
