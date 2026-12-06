@@ -1,5 +1,5 @@
 #[cfg(feature = "modules")]
-use crate::ast::{DefSig, SigType};
+use crate::ast::{DefSig, SigEffectRow, SigType};
 use crate::ast::{Expr, Hint, Kind, Lambda, Param, Pat, PatKind, Pos, E};
 use crate::diag::Diagnostic;
 use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
@@ -554,11 +554,28 @@ pub(crate) fn parse_defsig(
         ));
     };
     let items = items(children, aliases)?;
-    let [_, name_item, params_item, arrow_item, ret_item] = items.as_slice() else {
-        return Err(Diagnostic::new(
-            "defsig expects `(defsig name [P...] -> R)`",
-            node.pos,
-        ));
+    let (name_item, params_item, arrow_item, ret_item, eff_clause) = match items.as_slice() {
+        [_, name_item, params_item, arrow_item, ret_item] => {
+            (name_item, params_item, arrow_item, ret_item, None)
+        }
+        [_, name_item, params_item, arrow_item, ret_item, bang_item, eff_item] => (
+            name_item,
+            params_item,
+            arrow_item,
+            ret_item,
+            Some((bang_item, eff_item)),
+        ),
+        _ => {
+            let msg = if items
+                .get(5)
+                .is_some_and(|i| matches!(&i.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!"))
+            {
+                "defsig effect clause expects `! #{...}` or `! e`"
+            } else {
+                "defsig expects `(defsig name [P...] -> R)` or `(defsig name [P...] -> R ! E)`"
+            };
+            return Err(Diagnostic::new(msg, node.pos));
+        }
     };
     for item in [name_item, params_item, arrow_item, ret_item] {
         forbid_hint(item)?;
@@ -599,12 +616,223 @@ pub(crate) fn parse_defsig(
             ret_item.node.pos,
         ));
     }
+    let effects = match eff_clause {
+        None => SigEffectRow::default(),
+        Some((bang_item, eff_item)) => {
+            for item in [bang_item, eff_item] {
+                forbid_hint(item)?;
+                if item.quoted {
+                    return Err(Diagnostic::new(
+                        "defsig effect clause cannot be quoted",
+                        item.node.pos,
+                    ));
+                }
+            }
+            if !matches!(&bang_item.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!") {
+                return Err(Diagnostic::new(
+                    "defsig effect clause must start with `!`",
+                    bang_item.node.pos,
+                ));
+            }
+            #[cfg(feature = "io")]
+            if matches!(ret, SigType::Io(_)) {
+                return Err(Diagnostic::new(
+                    "cannot combine `(io ...)` return type with `!` effect clause in defsig",
+                    ret_item.node.pos,
+                ));
+            }
+            parse_sig_effect_row(eff_item.node, aliases)?
+        }
+    };
+    check_defsig_var_disjoint(&params, &ret, &effects, node.pos)?;
     Ok(DefSig {
         name: Arc::clone(name),
         params,
         ret,
+        effects,
         pos: node.pos,
     })
+}
+
+#[cfg(feature = "modules")]
+fn check_defsig_var_disjoint(
+    params: &[SigType],
+    ret: &SigType,
+    effects: &SigEffectRow,
+    pos: Pos,
+) -> Res<()> {
+    let mut type_vars = BTreeSet::new();
+    let mut eff_vars = BTreeSet::new();
+    for p in params {
+        p.collect_type_vars(&mut type_vars);
+        p.collect_effect_vars(&mut eff_vars);
+    }
+    ret.collect_type_vars(&mut type_vars);
+    ret.collect_effect_vars(&mut eff_vars);
+    effects.collect_effect_vars(&mut eff_vars);
+    if let Some(dup) = type_vars.intersection(&eff_vars).next() {
+        return Err(Diagnostic::new(
+            format!(
+                "`{dup}` cannot be used as both a type variable and an effect row variable in the same defsig"
+            ),
+            pos,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "modules")]
+fn parse_sig_effect_var(name: &Arc<str>, pos: Pos, aliases: &TypeAliases) -> Res<Arc<str>> {
+    if name.as_ref() == "io" {
+        return Err(Diagnostic::new(
+            "`io` is an effect name, not a row variable; write `! #{io}`",
+            pos,
+        ));
+    }
+    if matches!(
+        name.as_ref(),
+        "int"
+            | "float"
+            | "text"
+            | "bool"
+            | "char"
+            | "unit"
+            | "_"
+            | "option"
+            | "list"
+            | "map"
+            | "set"
+            | "pipe"
+            | "open"
+            | "fn"
+            | "fail"
+            | "|"
+    ) || aliases.contains_key(name.as_ref())
+    {
+        return Err(Diagnostic::new(
+            format!("`{name}` cannot be used as an effect row variable"),
+            pos,
+        ));
+    }
+    if !name.contains('/') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return Ok(Arc::clone(name));
+    }
+    Err(Diagnostic::new(
+        format!("effect row variable `{name}` must be a lowercase symbol"),
+        pos,
+    ))
+}
+
+#[cfg(feature = "modules")]
+fn parse_sig_effect_item(
+    elem: &Syntax,
+    aliases: &TypeAliases,
+    io: &mut bool,
+    fails: &mut Vec<SigType>,
+) -> Res<()> {
+    match &elem.kind {
+        SyntaxKind::Symbol(s) if s.as_ref() == "io" => {
+            #[cfg(not(feature = "io"))]
+            {
+                let _ = io;
+                Err(Diagnostic::new(
+                    "`io` effect in defsig requires the `io` feature",
+                    elem.pos,
+                ))
+            }
+            #[cfg(feature = "io")]
+            {
+                if *io {
+                    return Err(Diagnostic::new(
+                        "duplicate `io` effect in defsig effect row",
+                        elem.pos,
+                    ));
+                }
+                *io = true;
+                Ok(())
+            }
+        }
+        SyntaxKind::List(list_elems) => {
+            let [head, ty_node] = list_elems.as_slice() else {
+                return Err(Diagnostic::new(
+                    "effect item in defsig must be `io` or `(fail T)`",
+                    elem.pos,
+                ));
+            };
+            if !matches!(&head.kind, SyntaxKind::Symbol(s) if s.as_ref() == "fail") {
+                return Err(Diagnostic::new(
+                    "effect item in defsig must be `io` or `(fail T)`",
+                    head.pos,
+                ));
+            }
+            let ty = parse_sig_type(ty_node, false, aliases)?;
+            if !ty.is_concrete_boundary() {
+                return Err(Diagnostic::new(
+                    "`(fail T)` in defsig effect row requires a concrete boundary type",
+                    ty_node.pos,
+                ));
+            }
+            if fails.contains(&ty) {
+                return Err(Diagnostic::new(
+                    "duplicate `fail` effect in defsig effect row",
+                    elem.pos,
+                ));
+            }
+            fails.push(ty);
+            Ok(())
+        }
+        _ => Err(Diagnostic::new(
+            "expected `io`, `(fail T)`, or `| e` in defsig effect row",
+            elem.pos,
+        )),
+    }
+}
+
+#[cfg(feature = "modules")]
+fn parse_sig_effect_row(node: &Syntax, aliases: &TypeAliases) -> Res<SigEffectRow> {
+    match &node.kind {
+        SyntaxKind::Symbol(name) => {
+            let tail = parse_sig_effect_var(name, node.pos, aliases)?;
+            Ok(SigEffectRow {
+                io: false,
+                fails: Vec::new(),
+                tail: Some(tail),
+            })
+        }
+        SyntaxKind::Set(elems) => {
+            let mut io = false;
+            let mut fails = Vec::new();
+            let mut tail = None;
+            let mut i = 0;
+            while i < elems.len() {
+                let elem = &elems[i];
+                if matches!(&elem.kind, SyntaxKind::Symbol(s) if s.as_ref() == "|") {
+                    if i + 2 != elems.len() {
+                        return Err(Diagnostic::new(
+                            "`|` in defsig effect row must be followed by a single row variable",
+                            elem.pos,
+                        ));
+                    }
+                    let var_node = &elems[i + 1];
+                    let SyntaxKind::Symbol(var_name) = &var_node.kind else {
+                        return Err(Diagnostic::new(
+                            "`|` in defsig effect row must be followed by a lowercase row variable symbol",
+                            var_node.pos,
+                        ));
+                    };
+                    tail = Some(parse_sig_effect_var(var_name, var_node.pos, aliases)?);
+                    break;
+                }
+                parse_sig_effect_item(elem, aliases, &mut io, &mut fails)?;
+                i += 1;
+            }
+            Ok(SigEffectRow { io, fails, tail })
+        }
+        _ => Err(Diagnostic::new(
+            "defsig effect row must be a set literal `#{...}` or a lowercase row variable",
+            node.pos,
+        )),
+    }
 }
 
 #[cfg(feature = "modules")]
@@ -775,11 +1003,21 @@ fn parse_sig_list(
             parse_sig_record(entries, rec_node.pos, true, aliases)
         }
         "fn" => {
-            let [_, params_node, ret_node] = elems else {
-                return Err(Diagnostic::new(
-                    "`fn` type in defsig expects `(fn [A...] R)`",
-                    pos,
-                ));
+            let (params_node, ret_node, eff_clause) = match elems {
+                [_, params_node, ret_node] => (params_node, ret_node, None),
+                [_, params_node, ret_node, bang_node, eff_node] => {
+                    (params_node, ret_node, Some((bang_node, eff_node)))
+                }
+                _ => {
+                    let msg = if elems.get(3).is_some_and(
+                        |n| matches!(&n.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!"),
+                    ) {
+                        "`fn` type effect clause in defsig expects `! #{...}` or `! e`"
+                    } else {
+                        "`fn` type in defsig expects `(fn [A...] R)` or `(fn [A...] R ! E)`"
+                    };
+                    return Err(Diagnostic::new(msg, pos));
+                }
             };
             let SyntaxKind::Vector(param_nodes) = &params_node.kind else {
                 return Err(Diagnostic::new(
@@ -798,7 +1036,19 @@ fn parse_sig_list(
                     ret_node.pos,
                 ));
             }
-            Ok(SigType::Fn(args, Box::new(ret)))
+            let effects = match eff_clause {
+                None => SigEffectRow::default(),
+                Some((bang_node, eff_node)) => {
+                    if !matches!(&bang_node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!") {
+                        return Err(Diagnostic::new(
+                            "`fn` type effect clause in defsig must start with `!`",
+                            bang_node.pos,
+                        ));
+                    }
+                    parse_sig_effect_row(eff_node, aliases)?
+                }
+            };
+            Ok(SigType::Fn(args, Box::new(ret), effects))
         }
         "pipe" => {
             #[cfg(feature = "pipe")]

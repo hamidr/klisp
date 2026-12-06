@@ -1,5 +1,7 @@
 use crate::syntax::SymbolOrigin;
 use std::collections::BTreeMap;
+#[cfg(feature = "modules")]
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// 1-based line and column position in a klisp source.
@@ -138,6 +140,40 @@ impl Hint {
             Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Char | Hint::Unit => false,
         }
     }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn is_concrete_boundary(&self) -> bool {
+        match self {
+            Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Unit => true,
+            Hint::Char | Hint::OpenRecord(_) => false,
+            #[cfg(feature = "pipe")]
+            Hint::Pipe(_) => false,
+            #[cfg(feature = "io")]
+            Hint::Io(_) => false,
+            Hint::Option(h) | Hint::List(h) | Hint::Set(h) => h.is_concrete_boundary(),
+            Hint::Map(k, v) => k.is_concrete_boundary() && v.is_concrete_boundary(),
+            Hint::Tuple(hs) => hs.iter().all(Hint::is_concrete_boundary),
+            Hint::Record(fields) => fields.values().all(Hint::is_concrete_boundary),
+            Hint::Enum(_, variants) => variants.values().flatten().all(Hint::is_concrete_boundary),
+        }
+    }
+}
+
+#[cfg(feature = "modules")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SigEffectRow {
+    pub io: bool,
+    pub fails: Vec<SigType>,
+    pub tail: Option<Arc<str>>,
+}
+
+#[cfg(feature = "modules")]
+impl SigEffectRow {
+    pub(crate) fn collect_effect_vars(&self, out: &mut BTreeSet<Arc<str>>) {
+        if let Some(t) = &self.tail {
+            out.insert(Arc::clone(t));
+        }
+    }
 }
 
 #[cfg(feature = "modules")]
@@ -162,7 +198,7 @@ pub enum SigType {
     Pipe(Box<SigType>),
     #[cfg(feature = "io")]
     Io(Option<Box<SigType>>),
-    Fn(Vec<SigType>, Box<SigType>),
+    Fn(Vec<SigType>, Box<SigType>, SigEffectRow),
 }
 
 #[cfg(feature = "modules")]
@@ -222,7 +258,7 @@ impl SigType {
             SigType::Io(Some(h)) => h.contains_open_record(),
             #[cfg(feature = "io")]
             SigType::Io(None) => false,
-            SigType::Fn(args, ret) => {
+            SigType::Fn(args, ret, _) => {
                 args.iter().any(SigType::contains_open_record) || ret.contains_open_record()
             }
             SigType::Int
@@ -234,6 +270,107 @@ impl SigType {
             | SigType::Var(_) => false,
         }
     }
+
+    pub(crate) fn is_concrete_boundary(&self) -> bool {
+        match self {
+            SigType::Int | SigType::Float | SigType::Text | SigType::Bool | SigType::Unit => true,
+            SigType::Char | SigType::Var(_) | SigType::OpenRecord(_) | SigType::Fn(..) => false,
+            #[cfg(feature = "pipe")]
+            SigType::Pipe(_) => false,
+            #[cfg(feature = "io")]
+            SigType::Io(_) => false,
+            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.is_concrete_boundary(),
+            SigType::Map(k, v) => k.is_concrete_boundary() && v.is_concrete_boundary(),
+            SigType::Tuple(hs) => hs.iter().all(SigType::is_concrete_boundary),
+            SigType::Record(fields) => fields.values().all(SigType::is_concrete_boundary),
+            SigType::Enum(_, variants) => {
+                variants.values().flatten().all(Hint::is_concrete_boundary)
+            }
+        }
+    }
+
+    pub(crate) fn collect_type_vars(&self, out: &mut BTreeSet<Arc<str>>) {
+        match self {
+            SigType::Var(name) => {
+                out.insert(Arc::clone(name));
+            }
+            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.collect_type_vars(out),
+            SigType::Map(k, v) => {
+                k.collect_type_vars(out);
+                v.collect_type_vars(out);
+            }
+            SigType::Tuple(hs) => {
+                for h in hs {
+                    h.collect_type_vars(out);
+                }
+            }
+            SigType::Record(fields) | SigType::OpenRecord(fields) => {
+                for v in fields.values() {
+                    v.collect_type_vars(out);
+                }
+            }
+            #[cfg(feature = "pipe")]
+            SigType::Pipe(h) => h.collect_type_vars(out),
+            #[cfg(feature = "io")]
+            SigType::Io(Some(h)) => h.collect_type_vars(out),
+            SigType::Fn(args, ret, _) => {
+                for a in args {
+                    a.collect_type_vars(out);
+                }
+                ret.collect_type_vars(out);
+            }
+            SigType::Int
+            | SigType::Float
+            | SigType::Text
+            | SigType::Bool
+            | SigType::Char
+            | SigType::Unit
+            | SigType::Enum(..) => {}
+            #[cfg(feature = "io")]
+            SigType::Io(None) => {}
+        }
+    }
+
+    pub(crate) fn collect_effect_vars(&self, out: &mut BTreeSet<Arc<str>>) {
+        match self {
+            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.collect_effect_vars(out),
+            SigType::Map(k, v) => {
+                k.collect_effect_vars(out);
+                v.collect_effect_vars(out);
+            }
+            SigType::Tuple(hs) => {
+                for h in hs {
+                    h.collect_effect_vars(out);
+                }
+            }
+            SigType::Record(fields) | SigType::OpenRecord(fields) => {
+                for v in fields.values() {
+                    v.collect_effect_vars(out);
+                }
+            }
+            #[cfg(feature = "pipe")]
+            SigType::Pipe(h) => h.collect_effect_vars(out),
+            #[cfg(feature = "io")]
+            SigType::Io(Some(h)) => h.collect_effect_vars(out),
+            SigType::Fn(args, ret, eff) => {
+                for a in args {
+                    a.collect_effect_vars(out);
+                }
+                ret.collect_effect_vars(out);
+                eff.collect_effect_vars(out);
+            }
+            SigType::Int
+            | SigType::Float
+            | SigType::Text
+            | SigType::Bool
+            | SigType::Char
+            | SigType::Unit
+            | SigType::Var(_)
+            | SigType::Enum(..) => {}
+            #[cfg(feature = "io")]
+            SigType::Io(None) => {}
+        }
+    }
 }
 
 #[cfg(feature = "modules")]
@@ -242,6 +379,7 @@ pub struct DefSig {
     pub name: Arc<str>,
     pub params: Vec<SigType>,
     pub ret: SigType,
+    pub effects: SigEffectRow,
     pub pos: Pos,
 }
 

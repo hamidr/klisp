@@ -29,6 +29,7 @@ pub(crate) struct EffectRow {
     pub(crate) io_origin: Option<EffectOrigin>,
     pub(crate) fails: Vec<FailEffect>,
     pub(crate) tail: Option<u32>,
+    pub(crate) tail_origin: Option<EffectOrigin>,
 }
 
 impl PartialEq for EffectRow {
@@ -51,6 +52,7 @@ impl EffectRow {
             io_origin: origin,
             fails: Vec::new(),
             tail: None,
+            tail_origin: None,
         }
     }
 
@@ -60,6 +62,7 @@ impl EffectRow {
             io_origin: None,
             fails: vec![FailEffect { ty, origin }],
             tail: None,
+            tail_origin: None,
         }
     }
 
@@ -69,6 +72,7 @@ impl EffectRow {
             io_origin: None,
             fails: Vec::new(),
             tail: Some(tail),
+            tail_origin: None,
         }
     }
 
@@ -102,6 +106,7 @@ impl EffectRow {
         }
         if self.tail.is_none() {
             self.tail = other.tail;
+            self.tail_origin = other.tail_origin.clone();
         }
     }
 
@@ -112,6 +117,9 @@ impl EffectRow {
         }
         for f in &mut self.fails {
             f.origin = Some(origin.clone());
+        }
+        if self.tail.is_some() {
+            self.tail_origin = Some(origin);
         }
         self
     }
@@ -462,6 +470,7 @@ pub(crate) fn replace_skolems(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
                     })
                     .collect(),
                 tail: eff.tail,
+                tail_origin: eff.tail_origin.clone(),
             }),
         ),
         Type::Var(_)
@@ -535,6 +544,7 @@ pub(crate) fn substitute_vars_and_effects(
                     })
                     .collect(),
                 tail: eff.tail.map(|id| *eff_map.get(&id).unwrap_or(&id)),
+                tail_origin: eff.tail_origin.clone(),
             }),
         ),
         #[cfg(feature = "modules")]
@@ -556,6 +566,8 @@ pub(crate) struct Infer {
     next_skolem: u32,
     #[cfg(feature = "modules")]
     rigid_rows: BTreeSet<u32>,
+    #[cfg(feature = "modules")]
+    rigid_effect_rows: BTreeMap<u32, Arc<str>>,
 }
 
 impl Infer {
@@ -588,6 +600,13 @@ impl Infer {
     }
 
     #[cfg(feature = "modules")]
+    pub(crate) fn fresh_rigid_effect_var(&mut self, name: Arc<str>) -> u32 {
+        let id = self.fresh_effect_var();
+        self.rigid_effect_rows.insert(id, name);
+        id
+    }
+
+    #[cfg(feature = "modules")]
     pub(crate) fn contains_rigid_row(&self, t: &Type) -> bool {
         match self.shallow(t) {
             Type::List(e) | Type::Set(e) | Type::Option(e) => self.contains_rigid_row(&e),
@@ -607,9 +626,14 @@ impl Infer {
                 .flatten()
                 .any(|ty| self.contains_rigid_row(ty)),
             Type::Fn(args, ret, eff) => {
+                let flat_eff = self.flatten_effect_row(&eff);
                 args.iter().any(|a| self.contains_rigid_row(a))
                     || self.contains_rigid_row(&ret)
-                    || eff.fails.iter().any(|fe| self.contains_rigid_row(&fe.ty))
+                    || flat_eff.tail.is_some_and(|id| self.is_rigid_effect_row(id))
+                    || flat_eff
+                        .fails
+                        .iter()
+                        .any(|fe| self.contains_rigid_row(&fe.ty))
             }
             Type::Var(_)
             | Type::Skolem(..)
@@ -631,6 +655,32 @@ impl Infer {
         {
             let _ = id;
             false
+        }
+    }
+
+    fn is_rigid_effect_row(&self, id: u32) -> bool {
+        #[cfg(feature = "modules")]
+        {
+            self.rigid_effect_rows.contains_key(&id)
+        }
+        #[cfg(not(feature = "modules"))]
+        {
+            let _ = id;
+            false
+        }
+    }
+
+    fn rigid_effect_row_name(&self, id: u32) -> String {
+        #[cfg(feature = "modules")]
+        {
+            self.rigid_effect_rows
+                .get(&id)
+                .map_or_else(|| "effect row".to_string(), |n| n.to_string())
+        }
+        #[cfg(not(feature = "modules"))]
+        {
+            let _ = id;
+            "effect row".to_string()
         }
     }
 
@@ -709,6 +759,7 @@ impl Infer {
             io_origin: row.io_origin.clone(),
             fails: Vec::new(),
             tail: None,
+            tail_origin: row.tail_origin.clone(),
         };
         for fe in &row.fails {
             let resolved = self.resolve(&fe.ty);
@@ -756,14 +807,24 @@ impl Infer {
                             });
                         }
                     }
+                    if out.tail_origin.is_none() {
+                        out.tail_origin = bound.tail_origin.clone();
+                    }
                     cur_tail = bound.tail;
                 }
             }
         }
+        if out.tail.is_none() {
+            out.tail_origin = None;
+        }
         out
     }
 
-    pub(crate) fn union_effect_rows(&mut self, a: &EffectRow, b: &EffectRow) -> EffectRow {
+    pub(crate) fn union_effect_rows(
+        &mut self,
+        a: &EffectRow,
+        b: &EffectRow,
+    ) -> Result<EffectRow, UnifyError> {
         let a = self.flatten_effect_row(a);
         let b = self.flatten_effect_row(b);
         let mut out = EffectRow {
@@ -771,26 +832,48 @@ impl Infer {
             io_origin: a.io_origin,
             fails: a.fails,
             tail: None,
+            tail_origin: None,
         };
         out.union_concrete_in_place(&EffectRow {
             io: b.io,
             io_origin: b.io_origin,
             fails: b.fails,
             tail: None,
+            tail_origin: None,
         });
-        out.tail = match (a.tail, b.tail) {
-            (None, None) => None,
-            (Some(ra), None) => Some(ra),
-            (None, Some(rb)) => Some(rb),
-            (Some(ra), Some(rb)) if ra == rb => Some(ra),
+        let (tail, tail_origin) = match (a.tail, b.tail) {
+            (None, None) => (None, None),
+            (Some(ra), None) => (Some(ra), a.tail_origin),
+            (None, Some(rb)) => (Some(rb), b.tail_origin),
+            (Some(ra), Some(rb)) if ra == rb => (Some(ra), a.tail_origin.or(b.tail_origin)),
             (Some(ra), Some(rb)) => {
-                let shared = self.fresh_effect_var();
-                self.eff_subst[ra as usize] = Some(EffectRow::open(shared));
-                self.eff_subst[rb as usize] = Some(EffectRow::open(shared));
-                Some(shared)
+                match (self.is_rigid_effect_row(ra), self.is_rigid_effect_row(rb)) {
+                    (true, true) => {
+                        return Err(UnifyError::EffectMismatch {
+                            effect: self.rigid_effect_row_name(rb),
+                            origin: b.tail_origin.or(a.tail_origin),
+                        });
+                    }
+                    (true, false) => {
+                        self.eff_subst[rb as usize] = Some(EffectRow::open(ra));
+                        (Some(ra), a.tail_origin.or(b.tail_origin))
+                    }
+                    (false, true) => {
+                        self.eff_subst[ra as usize] = Some(EffectRow::open(rb));
+                        (Some(rb), b.tail_origin.or(a.tail_origin))
+                    }
+                    (false, false) => {
+                        let shared = self.fresh_effect_var();
+                        self.eff_subst[ra as usize] = Some(EffectRow::open(shared));
+                        self.eff_subst[rb as usize] = Some(EffectRow::open(shared));
+                        (Some(shared), a.tail_origin.or(b.tail_origin))
+                    }
+                }
             }
         };
-        out
+        out.tail = tail;
+        out.tail_origin = tail_origin;
+        Ok(out)
     }
 
     pub(crate) fn resolve_effect_row(&self, row: &EffectRow) -> EffectRow {
@@ -958,12 +1041,14 @@ impl Infer {
             io_origin: if only_a_io { a.io_origin.clone() } else { None },
             fails: only_a_fails,
             tail: None,
+            tail_origin: None,
         };
         let only_b = EffectRow {
             io: only_b_io,
             io_origin: if only_b_io { b.io_origin.clone() } else { None },
             fails: only_b_fails,
             tail: None,
+            tail_origin: None,
         };
 
         match (a.tail, b.tail) {
@@ -983,6 +1068,14 @@ impl Infer {
                     let (effect, origin) = self.first_effect_of(&only_a);
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
+                if self.is_rigid_effect_row(ra) {
+                    let (effect, origin) = if !only_b.is_pure() {
+                        self.first_effect_of(&only_b)
+                    } else {
+                        (self.rigid_effect_row_name(ra), a.tail_origin)
+                    };
+                    return Err(UnifyError::EffectMismatch { effect, origin });
+                }
                 self.eff_subst[ra as usize] = Some(only_b);
                 Ok(())
             }
@@ -991,11 +1084,27 @@ impl Infer {
                     let (effect, origin) = self.first_effect_of(&only_b);
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
+                if self.is_rigid_effect_row(rb) {
+                    let (effect, origin) = if !only_a.is_pure() {
+                        self.first_effect_of(&only_a)
+                    } else {
+                        (self.rigid_effect_row_name(rb), b.tail_origin)
+                    };
+                    return Err(UnifyError::EffectMismatch { effect, origin });
+                }
                 self.eff_subst[rb as usize] = Some(only_a);
                 Ok(())
             }
             (Some(ra), Some(rb)) if ra == rb => {
                 if !only_a.is_pure() || !only_b.is_pure() {
+                    if self.is_rigid_effect_row(ra) {
+                        let (effect, origin) = if !only_a.is_pure() {
+                            self.first_effect_of(&only_a)
+                        } else {
+                            self.first_effect_of(&only_b)
+                        };
+                        return Err(UnifyError::EffectMismatch { effect, origin });
+                    }
                     let rest = self.fresh_effect_var();
                     let mut bound = only_a.union_concrete(&only_b);
                     bound.tail = Some(rest);
@@ -1004,6 +1113,42 @@ impl Infer {
                 Ok(())
             }
             (Some(ra), Some(rb)) => {
+                match (self.is_rigid_effect_row(ra), self.is_rigid_effect_row(rb)) {
+                    (true, true) => {
+                        let (effect, origin) = if !only_a.is_pure() {
+                            self.first_effect_of(&only_a)
+                        } else if !only_b.is_pure() {
+                            self.first_effect_of(&only_b)
+                        } else {
+                            (
+                                self.rigid_effect_row_name(rb),
+                                b.tail_origin.or(a.tail_origin),
+                            )
+                        };
+                        return Err(UnifyError::EffectMismatch { effect, origin });
+                    }
+                    (true, false) => {
+                        if !only_b.is_pure() {
+                            let (effect, origin) = self.first_effect_of(&only_b);
+                            return Err(UnifyError::EffectMismatch { effect, origin });
+                        }
+                        let mut bound = only_a;
+                        bound.tail = Some(ra);
+                        self.eff_subst[rb as usize] = Some(bound);
+                        return Ok(());
+                    }
+                    (false, true) => {
+                        if !only_a.is_pure() {
+                            let (effect, origin) = self.first_effect_of(&only_a);
+                            return Err(UnifyError::EffectMismatch { effect, origin });
+                        }
+                        let mut bound = only_b;
+                        bound.tail = Some(rb);
+                        self.eff_subst[ra as usize] = Some(bound);
+                        return Ok(());
+                    }
+                    (false, false) => {}
+                }
                 if only_a.is_pure() && only_b.is_pure() {
                     self.eff_subst[ra as usize] = Some(EffectRow::open(rb));
                 } else if only_a.is_pure() {
@@ -1023,6 +1168,59 @@ impl Infer {
                     self.eff_subst[ra as usize] = Some(ba);
                     self.eff_subst[rb as usize] = Some(bb);
                 }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn check_effect_subset(
+        &mut self,
+        found: &EffectRow,
+        allowed: &EffectRow,
+    ) -> Result<(), UnifyError> {
+        let found = self.flatten_effect_row(found);
+        let allowed = self.flatten_effect_row(allowed);
+        if found.io && !allowed.io {
+            return Err(UnifyError::EffectMismatch {
+                effect: "io".to_string(),
+                origin: found.io_origin,
+            });
+        }
+        for ff in &found.fails {
+            if allowed.fails.iter().any(|af| af.ty == ff.ty) {
+                continue;
+            }
+            if matches!(ff.ty, Type::Var(_)) && allowed.fails.len() == 1 {
+                self.unify(&ff.ty, &allowed.fails[0].ty)?;
+                continue;
+            }
+            return Err(UnifyError::EffectMismatch {
+                effect: format!("fail {}", self.resolve(&ff.ty)),
+                origin: ff.origin.clone(),
+            });
+        }
+        match (found.tail, allowed.tail) {
+            (None, _) => Ok(()),
+            (Some(rf), Some(ra)) if rf == ra => Ok(()),
+            (Some(rf), Some(ra)) => {
+                if self.is_rigid_effect_row(rf) {
+                    return Err(UnifyError::EffectMismatch {
+                        effect: self.rigid_effect_row_name(rf),
+                        origin: found.tail_origin,
+                    });
+                }
+                self.eff_subst[rf as usize] = Some(EffectRow::open(ra));
+                Ok(())
+            }
+            (Some(rf), None) => {
+                if self.is_rigid_effect_row(rf) {
+                    return Err(UnifyError::EffectMismatch {
+                        effect: self.rigid_effect_row_name(rf),
+                        origin: found.tail_origin,
+                    });
+                }
+                self.eff_subst[rf as usize] = Some(EffectRow::pure());
                 Ok(())
             }
         }

@@ -1,5 +1,5 @@
 #[cfg(feature = "modules")]
-use crate::ast::{DefSig, SigType};
+use crate::ast::{DefSig, SigEffectRow, SigType};
 use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
 use crate::syntax::SymbolOrigin;
@@ -421,6 +421,7 @@ struct IoWildDef {
     rigid_ret: Type,
     skolems: BTreeMap<Arc<str>, (u32, Type)>,
     rigid_rows: Vec<u32>,
+    rigid_effs: BTreeMap<Arc<str>, u32>,
 }
 
 #[cfg(all(feature = "modules", feature = "io"))]
@@ -429,16 +430,50 @@ struct ResolvedIoWild {
     ret: Type,
     skolem_to_var: BTreeMap<u32, u32>,
     row_to_var: BTreeMap<u32, u32>,
+    eff_to_var: BTreeMap<u32, u32>,
 }
 
 #[cfg(feature = "modules")]
-fn sig_type_for_scheme(
+struct SigSchemeCtx<'a> {
+    var_map: &'a mut BTreeMap<Arc<str>, u32>,
+    quantified: &'a mut BTreeSet<u32>,
+    row_vars: &'a mut Vec<u32>,
+    eff_var_map: &'a mut BTreeMap<Arc<str>, u32>,
+    quantified_effects: &'a mut BTreeSet<u32>,
+}
+
+#[cfg(feature = "modules")]
+fn sig_effect_for_scheme(
     infer: &mut Infer,
-    st: &SigType,
-    var_map: &mut BTreeMap<Arc<str>, u32>,
-    quantified: &mut BTreeSet<u32>,
-    row_vars: &mut Vec<u32>,
-) -> Type {
+    eff: &SigEffectRow,
+    ctx: &mut SigSchemeCtx<'_>,
+) -> EffectRow {
+    let fails = eff
+        .fails
+        .iter()
+        .map(|ft| FailEffect {
+            ty: sig_type_for_scheme(infer, ft, ctx),
+            origin: None,
+        })
+        .collect();
+    let tail = eff.tail.as_ref().map(|name| {
+        *ctx.eff_var_map.entry(Arc::clone(name)).or_insert_with(|| {
+            let v = infer.fresh_effect_var();
+            ctx.quantified_effects.insert(v);
+            v
+        })
+    });
+    EffectRow {
+        io: eff.io,
+        io_origin: None,
+        fails,
+        tail,
+        tail_origin: None,
+    }
+}
+
+#[cfg(feature = "modules")]
+fn sig_type_for_scheme(infer: &mut Infer, st: &SigType, ctx: &mut SigSchemeCtx<'_>) -> Type {
     match st {
         SigType::Int => Type::Int,
         SigType::Float => Type::Float,
@@ -447,57 +482,41 @@ fn sig_type_for_scheme(
         SigType::Char => Type::Char,
         SigType::Unit => Type::Unit,
         SigType::Var(name) => {
-            let id = *var_map.entry(Arc::clone(name)).or_insert_with(|| {
+            let id = *ctx.var_map.entry(Arc::clone(name)).or_insert_with(|| {
                 let v = infer.fresh_var();
-                quantified.insert(v);
+                ctx.quantified.insert(v);
                 v
             });
             Type::Var(id)
         }
-        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_scheme(
-            infer, inner, var_map, quantified, row_vars,
-        ))),
-        SigType::List(inner) => Type::List(Box::new(sig_type_for_scheme(
-            infer, inner, var_map, quantified, row_vars,
-        ))),
+        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_scheme(infer, inner, ctx))),
+        SigType::List(inner) => Type::List(Box::new(sig_type_for_scheme(infer, inner, ctx))),
         SigType::Map(k, v) => Type::Map(
-            Box::new(sig_type_for_scheme(infer, k, var_map, quantified, row_vars)),
-            Box::new(sig_type_for_scheme(infer, v, var_map, quantified, row_vars)),
+            Box::new(sig_type_for_scheme(infer, k, ctx)),
+            Box::new(sig_type_for_scheme(infer, v, ctx)),
         ),
-        SigType::Set(k) => Type::Set(Box::new(sig_type_for_scheme(
-            infer, k, var_map, quantified, row_vars,
-        ))),
+        SigType::Set(k) => Type::Set(Box::new(sig_type_for_scheme(infer, k, ctx))),
         SigType::Tuple(items) => Type::Tuple(
             items
                 .iter()
-                .map(|i| sig_type_for_scheme(infer, i, var_map, quantified, row_vars))
+                .map(|i| sig_type_for_scheme(infer, i, ctx))
                 .collect(),
         ),
         SigType::Record(fields) => Type::Record(
             fields
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        Arc::clone(k),
-                        sig_type_for_scheme(infer, v, var_map, quantified, row_vars),
-                    )
-                })
+                .map(|(k, v)| (Arc::clone(k), sig_type_for_scheme(infer, v, ctx)))
                 .collect(),
             None,
         ),
         SigType::OpenRecord(fields) => {
             let map = fields
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        Arc::clone(k),
-                        sig_type_for_scheme(infer, v, var_map, quantified, row_vars),
-                    )
-                })
+                .map(|(k, v)| (Arc::clone(k), sig_type_for_scheme(infer, v, ctx)))
                 .collect();
             let row = infer.fresh_var();
-            quantified.insert(row);
-            row_vars.push(row);
+            ctx.quantified.insert(row);
+            ctx.row_vars.push(row);
             Type::Record(map, Some(row))
         }
         SigType::Enum(name, variants) => {
@@ -505,23 +524,17 @@ fn sig_type_for_scheme(
             Type::Enum(Arc::clone(name), map)
         }
         #[cfg(feature = "pipe")]
-        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_scheme(
-            infer, inner, var_map, quantified, row_vars,
-        ))),
+        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_scheme(infer, inner, ctx))),
         #[cfg(feature = "io")]
         SigType::Io(None) => Type::Io(Box::new(infer.fresh())),
         #[cfg(feature = "io")]
-        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_scheme(
-            infer, inner, var_map, quantified, row_vars,
-        ))),
-        SigType::Fn(args, ret) => Type::Fn(
+        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_scheme(infer, inner, ctx))),
+        SigType::Fn(args, ret, eff) => Type::Fn(
             args.iter()
-                .map(|a| sig_type_for_scheme(infer, a, var_map, quantified, row_vars))
+                .map(|a| sig_type_for_scheme(infer, a, ctx))
                 .collect(),
-            Box::new(sig_type_for_scheme(
-                infer, ret, var_map, quantified, row_vars,
-            )),
-            Box::new(EffectRow::pure()),
+            Box::new(sig_type_for_scheme(infer, ret, ctx)),
+            Box::new(sig_effect_for_scheme(infer, eff, ctx)),
         ),
     }
 }
@@ -531,36 +544,70 @@ fn sig_to_scheme(infer: &mut Infer, sig: &DefSig) -> SigSchemeBuild {
     let mut var_map = BTreeMap::new();
     let mut quantified = BTreeSet::new();
     let mut row_vars = Vec::new();
+    let mut eff_var_map = BTreeMap::new();
+    let mut quantified_effects = BTreeSet::new();
+    let mut ctx = SigSchemeCtx {
+        var_map: &mut var_map,
+        quantified: &mut quantified,
+        row_vars: &mut row_vars,
+        eff_var_map: &mut eff_var_map,
+        quantified_effects: &mut quantified_effects,
+    };
     let params = sig
         .params
         .iter()
-        .map(|p| sig_type_for_scheme(infer, p, &mut var_map, &mut quantified, &mut row_vars))
+        .map(|p| sig_type_for_scheme(infer, p, &mut ctx))
         .collect();
-    let ret = sig_type_for_scheme(
-        infer,
-        &sig.ret,
-        &mut var_map,
-        &mut quantified,
-        &mut row_vars,
-    );
+    let ret = sig_type_for_scheme(infer, &sig.ret, &mut ctx);
+    let effects = sig_effect_for_scheme(infer, &sig.effects, &mut ctx);
     SigSchemeBuild {
         scheme: Scheme {
             quantified,
-            quantified_effects: BTreeSet::new(),
+            quantified_effects,
             constraints: Vec::new(),
-            ty: Type::Fn(params, Box::new(ret), Box::new(EffectRow::pure())),
+            ty: Type::Fn(params, Box::new(ret), Box::new(effects)),
         },
         row_vars,
     }
 }
 
 #[cfg(feature = "modules")]
-fn sig_type_for_rigid(
+struct SigRigidCtx<'a> {
+    skolems: &'a mut BTreeMap<Arc<str>, (u32, Type)>,
+    rigid_rows: &'a mut Vec<u32>,
+    rigid_effs: &'a mut BTreeMap<Arc<str>, u32>,
+}
+
+#[cfg(feature = "modules")]
+fn sig_effect_for_rigid(
     infer: &mut Infer,
-    st: &SigType,
-    skolems: &mut BTreeMap<Arc<str>, (u32, Type)>,
-    rigid_rows: &mut Vec<u32>,
-) -> Type {
+    eff: &SigEffectRow,
+    ctx: &mut SigRigidCtx<'_>,
+) -> EffectRow {
+    let fails = eff
+        .fails
+        .iter()
+        .map(|ft| FailEffect {
+            ty: sig_type_for_rigid(infer, ft, ctx),
+            origin: None,
+        })
+        .collect();
+    let tail = eff.tail.as_ref().map(|name| {
+        *ctx.rigid_effs
+            .entry(Arc::clone(name))
+            .or_insert_with(|| infer.fresh_rigid_effect_var(Arc::clone(name)))
+    });
+    EffectRow {
+        io: eff.io,
+        io_origin: None,
+        fails,
+        tail,
+        tail_origin: None,
+    }
+}
+
+#[cfg(feature = "modules")]
+fn sig_type_for_rigid(infer: &mut Infer, st: &SigType, ctx: &mut SigRigidCtx<'_>) -> Type {
     match st {
         SigType::Int => Type::Int,
         SigType::Float => Type::Float,
@@ -568,52 +615,39 @@ fn sig_type_for_rigid(
         SigType::Bool => Type::Bool,
         SigType::Char => Type::Char,
         SigType::Unit => Type::Unit,
-        SigType::Var(name) => skolems
+        SigType::Var(name) => ctx
+            .skolems
             .entry(Arc::clone(name))
             .or_insert_with(|| infer.fresh_skolem(Arc::clone(name)))
             .1
             .clone(),
-        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_rigid(
-            infer, inner, skolems, rigid_rows,
-        ))),
-        SigType::List(inner) => Type::List(Box::new(sig_type_for_rigid(
-            infer, inner, skolems, rigid_rows,
-        ))),
+        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_rigid(infer, inner, ctx))),
+        SigType::List(inner) => Type::List(Box::new(sig_type_for_rigid(infer, inner, ctx))),
         SigType::Map(k, v) => Type::Map(
-            Box::new(sig_type_for_rigid(infer, k, skolems, rigid_rows)),
-            Box::new(sig_type_for_rigid(infer, v, skolems, rigid_rows)),
+            Box::new(sig_type_for_rigid(infer, k, ctx)),
+            Box::new(sig_type_for_rigid(infer, v, ctx)),
         ),
-        SigType::Set(k) => Type::Set(Box::new(sig_type_for_rigid(infer, k, skolems, rigid_rows))),
+        SigType::Set(k) => Type::Set(Box::new(sig_type_for_rigid(infer, k, ctx))),
         SigType::Tuple(items) => Type::Tuple(
             items
                 .iter()
-                .map(|i| sig_type_for_rigid(infer, i, skolems, rigid_rows))
+                .map(|i| sig_type_for_rigid(infer, i, ctx))
                 .collect(),
         ),
         SigType::Record(fields) => Type::Record(
             fields
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        Arc::clone(k),
-                        sig_type_for_rigid(infer, v, skolems, rigid_rows),
-                    )
-                })
+                .map(|(k, v)| (Arc::clone(k), sig_type_for_rigid(infer, v, ctx)))
                 .collect(),
             None,
         ),
         SigType::OpenRecord(fields) => {
             let map = fields
                 .iter()
-                .map(|(k, v)| {
-                    (
-                        Arc::clone(k),
-                        sig_type_for_rigid(infer, v, skolems, rigid_rows),
-                    )
-                })
+                .map(|(k, v)| (Arc::clone(k), sig_type_for_rigid(infer, v, ctx)))
                 .collect();
             let row = infer.fresh_rigid_row();
-            rigid_rows.push(row);
+            ctx.rigid_rows.push(row);
             Type::Record(map, Some(row))
         }
         SigType::Enum(name, variants) => {
@@ -621,21 +655,17 @@ fn sig_type_for_rigid(
             Type::Enum(Arc::clone(name), map)
         }
         #[cfg(feature = "pipe")]
-        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_rigid(
-            infer, inner, skolems, rigid_rows,
-        ))),
+        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_rigid(infer, inner, ctx))),
         #[cfg(feature = "io")]
         SigType::Io(None) => Type::Io(Box::new(infer.fresh())),
         #[cfg(feature = "io")]
-        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_rigid(
-            infer, inner, skolems, rigid_rows,
-        ))),
-        SigType::Fn(args, ret) => Type::Fn(
+        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_rigid(infer, inner, ctx))),
+        SigType::Fn(args, ret, eff) => Type::Fn(
             args.iter()
-                .map(|a| sig_type_for_rigid(infer, a, skolems, rigid_rows))
+                .map(|a| sig_type_for_rigid(infer, a, ctx))
                 .collect(),
-            Box::new(sig_type_for_rigid(infer, ret, skolems, rigid_rows)),
-            Box::new(EffectRow::pure()),
+            Box::new(sig_type_for_rigid(infer, ret, ctx)),
+            Box::new(sig_effect_for_rigid(infer, eff, ctx)),
         ),
     }
 }
@@ -706,10 +736,16 @@ pub(crate) fn check_module_defs(
             if let Some(defsig) = sigs.get(name).filter(|s| is_io_wildcard(s)) {
                 let mut skolems = BTreeMap::new();
                 let mut rigid_rows = Vec::new();
+                let mut rigid_effs = BTreeMap::new();
+                let mut ctx = SigRigidCtx {
+                    skolems: &mut skolems,
+                    rigid_rows: &mut rigid_rows,
+                    rigid_effs: &mut rigid_effs,
+                };
                 let rigid_params: Vec<Type> = defsig
                     .params
                     .iter()
-                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut skolems, &mut rigid_rows))
+                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut ctx))
                     .collect();
                 let rigid_ret = Type::Io(Box::new(c.infer.fresh()));
                 c.defs.insert(
@@ -726,6 +762,7 @@ pub(crate) fn check_module_defs(
                     rigid_ret,
                     skolems,
                     rigid_rows,
+                    rigid_effs,
                 });
                 continue;
             }
@@ -743,13 +780,19 @@ pub(crate) fn check_module_defs(
                 let defsig = &sigs[name];
                 let mut skolems = BTreeMap::new();
                 let mut rigid_rows = Vec::new();
+                let mut rigid_effs = BTreeMap::new();
+                let mut ctx = SigRigidCtx {
+                    skolems: &mut skolems,
+                    rigid_rows: &mut rigid_rows,
+                    rigid_effs: &mut rigid_effs,
+                };
                 let rigid_params: Vec<Type> = defsig
                     .params
                     .iter()
-                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut skolems, &mut rigid_rows))
+                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut ctx))
                     .collect();
-                let rigid_ret =
-                    sig_type_for_rigid(&mut c.infer, &defsig.ret, &mut skolems, &mut rigid_rows);
+                let rigid_ret = sig_type_for_rigid(&mut c.infer, &defsig.ret, &mut ctx);
+                let rigid_eff = sig_effect_for_rigid(&mut c.infer, &defsig.effects, &mut ctx);
                 #[cfg(feature = "io")]
                 if !rigid_rows.is_empty() {
                     let row_map: BTreeMap<u32, u32> = rigid_rows
@@ -760,13 +803,13 @@ pub(crate) fn check_module_defs(
                 }
                 #[cfg(not(feature = "io"))]
                 let _ = built;
-                c.lambda_with_sig(lambda, &rigid_params, &rigid_ret)?;
+                c.lambda_with_sig(lambda, &rigid_params, &rigid_ret, &rigid_eff)?;
             } else {
                 #[cfg(feature = "io")]
                 if let Some(wild) = io_wild_defs.iter().find(|w| w.idx == idx) {
                     let rp = wild.rigid_params.clone();
                     let rr = wild.rigid_ret.clone();
-                    c.lambda_with_sig(lambda, &rp, &rr)?;
+                    c.lambda_with_sig(lambda, &rp, &rr, &EffectRow::pure())?;
                     continue;
                 }
                 let tv = group_tys
@@ -1377,8 +1420,60 @@ impl Checker<'_> {
         out
     }
 
-    fn add_effect(&mut self, eff: &EffectRow) {
-        self.cur_eff = self.infer.union_effect_rows(&self.cur_eff, eff);
+    fn format_effect_mismatch(effect: String, origin: Option<EffectOrigin>, pos: Pos) -> TypeError {
+        let (msg, err_pos) = match origin {
+            Some(o) => (
+                format!(
+                    "effect mismatch: unexpected effect `{effect}` introduced by `{}`",
+                    o.call
+                ),
+                o.pos,
+            ),
+            None => (
+                format!("effect mismatch: unexpected effect `{effect}`"),
+                pos,
+            ),
+        };
+        TypeError { msg, pos: err_pos }
+    }
+
+    #[cfg(feature = "modules")]
+    fn expect_effects(
+        &mut self,
+        allowed: &EffectRow,
+        found: &EffectRow,
+        pos: Pos,
+    ) -> Result<(), TypeError> {
+        match self.infer.check_effect_subset(found, allowed) {
+            Ok(()) => Ok(()),
+            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                Err(Self::format_effect_mismatch(effect, origin, pos))
+            }
+            Err(_) => Err(TypeError {
+                msg: format!(
+                    "effect mismatch: expected {}, found {}",
+                    self.infer.resolve_effect_row(allowed),
+                    self.infer.resolve_effect_row(found)
+                ),
+                pos,
+            }),
+        }
+    }
+
+    fn add_effect(&mut self, eff: &EffectRow, pos: Pos) -> Result<(), TypeError> {
+        match self.infer.union_effect_rows(&self.cur_eff, eff) {
+            Ok(merged) => {
+                self.cur_eff = merged;
+                Ok(())
+            }
+            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                Err(Self::format_effect_mismatch(effect, origin, pos))
+            }
+            Err(_) => Err(TypeError {
+                msg: "effect mismatch".to_string(),
+                pos,
+            }),
+        }
     }
 
     fn instantiate(&mut self, scheme: &Scheme, pos: Pos) -> Type {
@@ -1521,11 +1616,16 @@ impl Checker<'_> {
             for &r in &wild.rigid_rows {
                 row_to_var.insert(r, self.infer.fresh_var());
             }
+            let mut eff_to_var = BTreeMap::new();
+            for &er in wild.rigid_effs.values() {
+                eff_to_var.insert(er, self.infer.fresh_effect_var());
+            }
             io_wild_resolved.push(ResolvedIoWild {
                 idx: wild.idx,
                 ret: resolved_ret,
                 skolem_to_var,
                 row_to_var,
+                eff_to_var,
             });
         }
 
@@ -1657,7 +1757,7 @@ impl Checker<'_> {
             let cleaned = substitute_vars_and_effects(
                 &replace_skolems(&raw_fn, &res.skolem_to_var),
                 &res.row_to_var,
-                &BTreeMap::new(),
+                &res.eff_to_var,
             );
             if contains_skolem(&cleaned) || self.infer.contains_rigid_row(&cleaned) {
                 return Err(TypeError {
@@ -2040,7 +2140,7 @@ impl Checker<'_> {
                     Box::new(eff.clone()),
                 );
                 self.expect(&expected_fn, &func_ty, func.pos)?;
-                self.add_effect(&eff);
+                self.add_effect(&eff, func.pos)?;
                 Ok((rec_ty, true))
             }
             Kind::Tuple(items) => {
@@ -3180,7 +3280,7 @@ impl Checker<'_> {
                     Some(name) => eff.with_origin(name, pos),
                     None => eff,
                 };
-                self.add_effect(&eff);
+                self.add_effect(&eff, pos)?;
                 Ok(*ret)
             }
             _ => {
@@ -3188,7 +3288,7 @@ impl Checker<'_> {
                 let eff = EffectRow::open(self.infer.fresh_effect_var());
                 let want = Type::Fn(arg_types, Box::new(ret.clone()), Box::new(eff.clone()));
                 self.expect(&callee, &want, pos)?;
-                self.add_effect(&eff);
+                self.add_effect(&eff, pos)?;
                 Ok(ret)
             }
         }
@@ -3200,7 +3300,7 @@ impl Checker<'_> {
             call: Arc::from("fail"),
             pos,
         };
-        self.add_effect(&EffectRow::fail(err_ty, Some(origin)));
+        self.add_effect(&EffectRow::fail(err_ty, Some(origin)), pos)?;
         Ok((self.infer.fresh(), true))
     }
 
@@ -3283,7 +3383,20 @@ impl Checker<'_> {
             }
             result_ty = self.infer.resolve(&result_ty);
             can_exit = can_exit || arm_exit;
-            handler_eff = self.infer.union_effect_rows(&handler_eff, &arm_eff);
+            handler_eff = match self.infer.union_effect_rows(&handler_eff, &arm_eff) {
+                Ok(merged) => merged,
+                Err(UnifyError::EffectMismatch { effect, origin }) => {
+                    self.cur_eff = outer_eff;
+                    return Err(Self::format_effect_mismatch(effect, origin, body.pos));
+                }
+                Err(_) => {
+                    self.cur_eff = outer_eff;
+                    return Err(TypeError {
+                        msg: "effect mismatch".to_string(),
+                        pos: body.pos,
+                    });
+                }
+            };
             let mut resolved_pat_ty = self.infer.resolve(&pat_ty);
             if !single_closed_fail && pat_needs_type_check(pat) {
                 if expr_eff.tail.is_none() {
@@ -3360,10 +3473,11 @@ impl Checker<'_> {
             io_origin: expr_eff.io_origin,
             fails: remaining_fails,
             tail: expr_eff.tail,
+            tail_origin: expr_eff.tail_origin,
         };
         self.cur_eff = outer_eff;
-        self.add_effect(&remaining_eff);
-        self.add_effect(&handler_eff);
+        self.add_effect(&remaining_eff, pos)?;
+        self.add_effect(&handler_eff, pos)?;
         Ok((result_ty, can_exit))
     }
 
@@ -3373,6 +3487,7 @@ impl Checker<'_> {
         def: &Lambda,
         sig_params: &[Type],
         sig_ret: &Type,
+        sig_eff: &EffectRow,
     ) -> Result<(), TypeError> {
         let mark = self.vars.len();
         let mut params = Vec::with_capacity(def.params.len());
@@ -3399,7 +3514,7 @@ impl Checker<'_> {
         {
             self.in_io_scope = prev_io;
         }
-        let _body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
+        let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
         let used_try = self.fn_try_used.pop().expect("fn try stack");
         let target = self.recur_targets.pop().expect("fn recur target");
         self.vars.truncate(mark);
@@ -3422,6 +3537,7 @@ impl Checker<'_> {
             ret = Type::Io(Box::new(ret));
         }
         self.expect(sig_ret, &ret, def.body.pos)?;
+        self.expect_effects(sig_eff, &body_eff, def.body.pos)?;
         Ok(())
     }
 

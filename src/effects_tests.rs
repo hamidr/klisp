@@ -108,6 +108,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
         }),
         fails: Vec::new(),
         tail: Some(e1),
+        tail_origin: None,
     };
     let b = EffectRow {
         io: false,
@@ -120,6 +121,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
             }),
         }],
         tail: Some(e2),
+        tail_origin: None,
     };
     inf.unify_effect_rows(&a, &b)
         .expect("two open rows unify by sharing fresh tail");
@@ -149,6 +151,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
         io_origin: None,
         fails: Vec::new(),
         tail: Some(e3),
+        tail_origin: None,
     };
     let closed = EffectRow {
         io: true,
@@ -158,6 +161,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
             origin: None,
         }],
         tail: None,
+        tail_origin: None,
     };
     inf2.unify_effect_rows(&open, &closed)
         .expect("open subset unifies with closed superset");
@@ -174,6 +178,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
         io_origin: None,
         fails: Vec::new(),
         tail: Some(shared),
+        tail_origin: None,
     };
     let s2 = EffectRow {
         io: false,
@@ -183,6 +188,7 @@ fn effect_row_unification_merges_open_rows_and_reports_mismatch_with_origin() {
             origin: None,
         }],
         tail: Some(shared),
+        tail_origin: None,
     };
     inf3.unify_effect_rows(&s1, &s2)
         .expect("shared-tail rows unify by extending shared tail");
@@ -976,4 +982,456 @@ fn io_cache_v2_round_trips_recover_and_finally_frames_and_rejects_v1() {
     journal.push("ping", vec![Value::Int(5)], Value::Int(-1));
     let s1 = f.step_cached(&args, &journal, &mut restored, &limits);
     assert_eq!(s1.result, Ok(StepResult::Done(Value::Int(99))));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_pure_defsig_when_body_fails_then_rejected_with_effect_and_call() {
+    use crate::{declare_module, Dialect};
+
+    let src = r#"
+(defdata Err Bad)
+(defsig id [a] -> a)
+(def id (fn [x] (fail Err/Bad)))
+"#;
+    let err = declare_module(&Dialect::new(), "test", src).unwrap_err();
+    assert!(
+        err.message.contains("fail Err"),
+        "expected effect name `fail Err` in diagnostic, got: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("fail"),
+        "expected introducing call in diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+#[test]
+fn given_pure_defsig_when_body_calls_io_defsig_then_rejected_with_effect_and_call() {
+    use crate::{declare_module, Dialect};
+
+    let src = r#"
+(defsig do-io [int] -> int ! #{io})
+(def do-io (fn [x] x))
+
+(defsig pure-fn [int] -> int)
+(def pure-fn (fn [x] (do-io x)))
+"#;
+    let err = declare_module(&Dialect::new(), "test", src).unwrap_err();
+    assert!(
+        err.message.contains("io"),
+        "expected effect name `io` in diagnostic, got: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("do-io"),
+        "expected introducing call `do-io` in diagnostic, got: {}",
+        err.message
+    );
+
+    let ok_src = r#"
+(defsig do-io [int] -> int ! #{io})
+(def do-io (fn [x] x))
+
+(defsig io-caller [int] -> int ! #{io})
+(def io-caller (fn [x] (do-io x)))
+"#;
+    let m = declare_module(&Dialect::new(), "test", ok_src).expect("matching ! #{io} declares");
+    let f = m.functions().get("io-caller").expect("io-caller exported");
+    assert!(f.signature().effects.io);
+    assert_eq!(f.signature().effects.to_string(), "! {io}");
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_closed_fail_defsig_when_checked_then_accepts_listed_and_rejects_unlisted() {
+    use crate::{declare_module, Dialect};
+
+    let ok_src = r#"
+(defdata ErrA A)
+(defdata ErrB (B text))
+
+(defsig only-a [int] -> int ! #{(fail ErrA)})
+(def only-a (fn [x] (if (> x 0) x (fail ErrA/A))))
+
+(defsig either [int] -> int ! #{(fail ErrB) (fail ErrA)})
+(def either (fn [x] (if (> x 0) (only-a x) (fail (ErrB/B "neg")))))
+
+(defsig subset-only [int] -> int ! #{(fail ErrA) (fail ErrB)})
+(def subset-only (fn [x] (only-a x)))
+"#;
+    let m = declare_module(&Dialect::new(), "test", ok_src).expect("closed fail defsigs declare");
+    let only_a = m.functions().get("only-a").expect("only-a exported");
+    assert_eq!(only_a.signature().effects.to_string(), "! {fail ErrA}");
+    let either = m.functions().get("either").expect("either exported");
+    assert_eq!(
+        either.signature().effects.to_string(),
+        "! {fail ErrA, fail ErrB}"
+    );
+    let r = either
+        .call(&[Value::Int(-1)], &Limits::unbounded(DEFAULT_FUEL))
+        .result
+        .unwrap_err();
+    assert_eq!(
+        r,
+        CallError::Failed(Value::variant("ErrB", "B", Some(Value::text("neg"))))
+    );
+
+    let bad_src = r#"
+(defdata ErrA A)
+(defdata ErrB B)
+
+(defsig only-a [int] -> int ! #{(fail ErrA)})
+(def only-a (fn [x] (if (> x 0) x (fail ErrB/B))))
+"#;
+    let err = declare_module(&Dialect::new(), "test", bad_src).unwrap_err();
+    assert!(
+        err.message.contains("fail ErrB"),
+        "expected `fail ErrB` in diagnostic, got: {}",
+        err.message
+    );
+    assert!(
+        err.message.contains("fail"),
+        "expected introducing call in diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_rigid_effect_row_defsig_when_checked_then_allows_polymorphic_and_rejects_secret_effects() {
+    use crate::{declare_module, Dialect};
+
+    let ok_src = r#"
+(defdata Err Bad)
+
+(defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)
+(def opt-map
+  (fn [f opt]
+    (match opt
+      nil nil
+      (some x) (some (f x)))))
+
+(defsig with-err [(fn [a] b ! e) (option a)] -> (option b) ! #{(fail Err) | e})
+(def with-err
+  (fn [f opt]
+    (match opt
+      nil (fail Err/Bad)
+      (some x) (some (f x)))))
+
+(defsig pure-use [(option int)] -> (option int))
+(def pure-use (fn [opt] (opt-map (fn [x] (+ x 1)) opt)))
+
+(defsig fail-use [(option int)] -> (option int) ! #{(fail text)})
+(def fail-use
+  (fn [opt]
+    (opt-map (fn [x] (if (> x 0) x (fail "non-pos"))) opt)))
+
+(defsig combined-use [(option int)] -> (option int) ! #{(fail Err) (fail text)})
+(def combined-use
+  (fn [opt]
+    (with-err (fn [x] (if (> x 0) x (fail "non-pos"))) opt)))
+"#;
+    let m =
+        declare_module(&Dialect::new(), "test", ok_src).expect("row-polymorphic defsigs declare");
+    let pure_use = m.functions().get("pure-use").expect("pure-use exported");
+    assert!(pure_use.signature().effects.is_pure());
+    assert_eq!(
+        pure_use
+            .call(
+                &[Value::Option(Some(Arc::new(Value::Int(2))))],
+                &Limits::unbounded(DEFAULT_FUEL)
+            )
+            .result,
+        Ok(Value::Option(Some(Arc::new(Value::Int(3)))))
+    );
+
+    let fail_use = m.functions().get("fail-use").expect("fail-use exported");
+    assert_eq!(fail_use.signature().effects.to_string(), "! {fail text}");
+
+    let combined = m
+        .functions()
+        .get("combined-use")
+        .expect("combined-use exported");
+    assert_eq!(
+        combined.signature().effects.to_string(),
+        "! {fail Err, fail text}"
+    );
+
+    let secret_fail_src = r#"
+(defdata OtherErr Oops)
+(defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)
+(def opt-map
+  (fn [f opt]
+    (match opt
+      nil (fail OtherErr/Oops)
+      (some x) (some (f x)))))
+"#;
+    let err = declare_module(&Dialect::new(), "test", secret_fail_src).unwrap_err();
+    assert!(
+        err.message.contains("fail OtherErr"),
+        "expected `fail OtherErr` in diagnostic, got: {}",
+        err.message
+    );
+
+    let distinct_rigid_src = r#"
+(defsig bad-two [(fn [int] int ! e1) (fn [int] int ! e2) int] -> int ! e1)
+(def bad-two (fn [f g x] (g (f x))))
+"#;
+    assert!(
+        declare_module(&Dialect::new(), "test", distinct_rigid_src).is_err(),
+        "two distinct rigid effect row variables must not unify"
+    );
+
+    let leak_rigid_src = r#"
+(defsig leak [(fn [int] int ! e) int] -> int)
+(def leak (fn [f x] (f x)))
+"#;
+    let leak_err = declare_module(&Dialect::new(), "test", leak_rigid_src).unwrap_err();
+    assert!(
+        leak_err.message.contains("effect mismatch"),
+        "expected effect mismatch when rigid row leaks into pure defsig, got: {}",
+        leak_err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_polymorphic_recursion_with_defsig_effect_rows_when_checked_then_succeeds() {
+    use crate::{declare_module, Dialect};
+
+    let src = r#"
+(defsig nest [int (fn [a] a ! e) a] -> a ! e)
+(def nest
+  (fn [n f x]
+    (if (<= n 0)
+      (f x)
+      (let [[r _] (nest (- n 1) (fn [p] (let [[u v] p] [(f u) (f v)])) [x x])]
+        r))))
+
+(defsig run-pure [int] -> int)
+(def run-pure (fn [x] (nest 2 (fn [v] (+ v 1)) x)))
+
+(defsig run-fail [int] -> int ! #{(fail text)})
+(def run-fail (fn [x] (nest 2 (fn [v] (if (> v 0) v (fail "neg"))) x)))
+"#;
+    let m = declare_module(&Dialect::new(), "test", src)
+        .expect("polymorphic recursion with effect rows declares");
+    let run_pure = m.functions().get("run-pure").expect("run-pure exported");
+    assert!(run_pure.signature().effects.is_pure());
+    assert_eq!(
+        run_pure
+            .call(&[Value::Int(10)], &Limits::unbounded(DEFAULT_FUEL))
+            .result,
+        Ok(Value::Int(11))
+    );
+    let run_fail = m.functions().get("run-fail").expect("run-fail exported");
+    assert_eq!(run_fail.signature().effects.to_string(), "! {fail text}");
+    assert_eq!(
+        run_fail
+            .call(&[Value::Int(-1)], &Limits::unbounded(DEFAULT_FUEL))
+            .result,
+        Err(CallError::Failed(Value::text("neg")))
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_malformed_defsig_effect_clauses_when_declared_then_refused_with_diagnostics() {
+    use crate::{declare_module, Dialect};
+
+    let cases = [
+        (
+            "value and effect var collision at top level",
+            "(defsig f [e] -> e ! e)\n(def f (fn [x] x))",
+        ),
+        (
+            "value and effect var collision in nested fn",
+            "(defsig f [(fn [e] e ! e)] -> int)\n(def f (fn [g] 1))",
+        ),
+        (
+            "type variable in fail",
+            "(defsig f [a] -> a ! #{(fail a)})\n(def f (fn [x] x))",
+        ),
+        (
+            "char in fail",
+            "(defsig f [int] -> int ! #{(fail char)})\n(def f (fn [x] x))",
+        ),
+        (
+            "fn in fail",
+            "(defsig f [int] -> int ! #{(fail (fn [int] int))})\n(def f (fn [x] x))",
+        ),
+        (
+            "open record in fail",
+            "(defsig f [int] -> int ! #{(fail (open {:a int}))})\n(def f (fn [x] x))",
+        ),
+        (
+            "bare ! io",
+            "(defsig f [int] -> int ! io)\n(def f (fn [x] x))",
+        ),
+        (
+            "duplicate fail",
+            "(defsig f [int] -> int ! #{(fail text) (fail text)})\n(def f (fn [x] x))",
+        ),
+        (
+            "multiple pipe separators",
+            "(defsig f [int] -> int ! #{(fail text) | e | e2})\n(def f (fn [x] x))",
+        ),
+        (
+            "non-lowercase row var after pipe",
+            "(defsig f [int] -> int ! #{(fail text) | E})\n(def f (fn [x] x))",
+        ),
+        (
+            "pipe not followed by symbol",
+            "(defsig f [int] -> int ! #{(fail text) |})\n(def f (fn [x] x))",
+        ),
+        (
+            "pipe followed by non-symbol",
+            "(defsig f [int] -> int ! #{(fail text) | (fail int)})\n(def f (fn [x] x))",
+        ),
+        (
+            "trailing bang with no row",
+            "(defsig f [int] -> int !)\n(def f (fn [x] x))",
+        ),
+        (
+            "list instead of set after bang",
+            "(defsig f [int] -> int ! (fail text))\n(def f (fn [x] x))",
+        ),
+    ];
+    for (label, src) in cases {
+        assert!(
+            declare_module(&Dialect::new(), "test", src).is_err(),
+            "expected `{label}` to be refused"
+        );
+    }
+
+    #[cfg(feature = "io")]
+    {
+        let io_cases = [
+            (
+                "duplicate io",
+                "(defsig f [int] -> int ! #{io io})\n(def f (fn [x] x))",
+            ),
+            (
+                "combine (io T) with !",
+                "(defsig f [int] -> (io int) ! #{io})\n(def f (fn [x] x))",
+            ),
+            (
+                "io inside fail",
+                "(defsig f [int] -> int ! #{(fail (io int))})\n(def f (fn [x] x))",
+            ),
+        ];
+        for (label, src) in io_cases {
+            assert!(
+                declare_module(&Dialect::new(), "test", src).is_err(),
+                "expected `{label}` to be refused"
+            );
+        }
+    }
+
+    #[cfg(feature = "pipe")]
+    {
+        let pipe_fail = "(defsig f [int] -> int ! #{(fail (pipe int))})\n(def f (fn [x] x))";
+        assert!(
+            declare_module(&Dialect::new(), "test", pipe_fail).is_err(),
+            "expected pipe in fail to be refused"
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", not(feature = "io")))]
+#[test]
+fn given_no_io_feature_when_defsig_uses_io_effect_then_refused() {
+    use crate::{declare_module, Dialect};
+
+    let src = "(defsig f [int] -> int ! #{io})\n(def f (fn [x] x))";
+    let err = declare_module(&Dialect::new(), "test", src).unwrap_err();
+    assert!(
+        err.message.contains("io"),
+        "expected diagnostic mentioning `io` feature, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_rigid_effect_row_in_infer_when_unified_with_flexible_then_rigidity_propagates_and_cannot_escape(
+) {
+    let mut inf = Infer::default();
+    let rigid_e = inf.fresh_rigid_effect_var(Arc::from("e"));
+    let rigid_e2 = inf.fresh_rigid_effect_var(Arc::from("e2"));
+    let flex_v = inf.fresh_effect_var();
+
+    inf.unify_effect_rows(&EffectRow::open(flex_v), &EffectRow::open(rigid_e))
+        .expect("flexible effect var unifies with rigid effect var");
+
+    let fn_with_flex = Type::Fn(
+        vec![Type::Int],
+        Box::new(Type::Int),
+        Box::new(EffectRow::open(flex_v)),
+    );
+    assert!(
+        inf.contains_rigid_row(&fn_with_flex),
+        "rigidity must propagate through flexible effect var"
+    );
+
+    assert!(
+        inf.unify_effect_rows(&EffectRow::open(flex_v), &EffectRow::fail(Type::Text, None))
+            .is_err(),
+        "flexible var bound to rigid row must reject concrete effects"
+    );
+    assert!(
+        inf.unify_effect_rows(&EffectRow::open(rigid_e), &EffectRow::open(rigid_e2))
+            .is_err(),
+        "two distinct rigid effect rows must not unify"
+    );
+    assert!(
+        inf.unify_effect_rows(
+            &EffectRow::open(rigid_e),
+            &EffectRow {
+                io: false,
+                io_origin: None,
+                fails: vec![FailEffect {
+                    ty: Type::Text,
+                    origin: None,
+                }],
+                tail: Some(rigid_e),
+                tail_origin: None,
+            }
+        )
+        .is_err(),
+        "rigid effect row must not unify with itself plus extra concrete effect"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_explicit_empty_set_and_pipe_tail_and_deftype_fail_when_declared_then_accepted() {
+    use crate::{declare_module, Dialect};
+
+    let src = r#"
+(deftype Msg text)
+(defsig pure-set [int] -> int ! #{})
+(def pure-set (fn [x] (+ x 1)))
+
+(defsig tail-set [(fn [a] b ! #{| e}) a] -> b ! #{| e})
+(def tail-set (fn [f x] (f x)))
+
+(defsig alias-fail [int] -> int ! #{(fail Msg)})
+(def alias-fail (fn [x] (if (> x 0) x (fail "bad"))))
+
+(defsig run [int] -> int ! #{(fail Msg)})
+(def run (fn [x] (tail-set alias-fail (pure-set x))))
+"#;
+    let m = declare_module(&Dialect::new(), "test", src)
+        .expect("empty set, #{| e}, and deftype fail alias declare");
+    let run = m.functions().get("run").expect("run exported");
+    assert_eq!(run.signature().effects.to_string(), "! {fail text}");
+    assert_eq!(
+        run.call(&[Value::Int(-5)], &Limits::unbounded(DEFAULT_FUEL))
+            .result,
+        Err(CallError::Failed(Value::text("bad")))
+    );
 }

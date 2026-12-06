@@ -175,6 +175,8 @@ mod drift {
         ),
         ("defn-", "refused as a head with a hint to use fn"),
         ("->", "the return arrow separator in defsig"),
+        ("io", "the io effect name in defsig effect rows"),
+        ("|", "the open row tail separator in defsig effect rows"),
     ];
 
     fn quoted(text: &str) -> impl Iterator<Item = &str> {
