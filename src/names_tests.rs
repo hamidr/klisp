@@ -192,12 +192,31 @@ mod drift {
     }
 
     fn arm_heads(body: &str) -> Vec<&str> {
-        body.lines()
-            .map(str::trim_start)
-            .filter(|line| line.starts_with('"'))
-            .filter_map(|line| line.split_once("=>").map(|(pattern, _)| pattern))
-            .flat_map(|pattern| quoted(pattern.split(" if ").next().unwrap_or(pattern)))
-            .collect()
+        let lines: Vec<&str> = body.lines().map(str::trim_start).collect();
+        let mut names = Vec::new();
+        for (i, &line) in lines.iter().enumerate() {
+            let is_arm_line = line.starts_with('|')
+                || (line.starts_with('"')
+                    && (line.contains("=>")
+                        || lines.get(i + 1).is_some_and(|next| next.starts_with('|'))));
+            if !is_arm_line {
+                continue;
+            }
+            let pattern = line.split_once("=>").map_or(line, |(pat, _)| pat);
+            let pattern = pattern.split(" if ").next().unwrap_or(pattern);
+            names.extend(quoted(pattern));
+        }
+        names
+    }
+
+    #[test]
+    fn given_rustfmt_wrapped_alternation_arms_when_scanned_then_all_heads_are_collected() {
+        let snippet = r#"
+            "alpha"
+            | "beta"
+            | "gamma" if guard => handle(),
+        "#;
+        assert_eq!(arm_heads(snippet), vec!["alpha", "beta", "gamma"]);
     }
 
     fn compared_names(source: &str) -> Vec<&str> {
