@@ -1,9 +1,6 @@
 # Names no spec writes yet: one per line, the name, then the reason.
 # The klisp-spec coverage check fails on any name that is neither
 # written in a spec nor listed here, and on stale entries.
-io/all not yet migrated: tested in Rust (src/io_tests.rs, T19)
-io/await not yet migrated: tested in Rust (src/io_tests.rs, T19)
-io/both not yet migrated: tested in Rust (src/io_tests.rs, T19)
 pipe/chunks not yet migrated: tested in Rust (src/io_tests.rs (pipe), T20)
 pipe/chunks_timeout not yet migrated: tested in Rust (src/io_tests.rs (pipe), T20)
 pipe/count not yet migrated: tested in Rust (src/io_tests.rs (pipe), T20)

@@ -1,0 +1,33 @@
+(defn send-post ^(io _) [^text url ^text body]
+  (post url body))
+
+(defn direct-lookup ^(io _) [^text key]
+  (let [v (io/await (lookup key))]
+    (match v
+      nil "missing"
+      (some s) s)))
+
+(deftest io-type-rules
+  (signature? "(text, text) -> (io int)" send-post)
+  (signature? "(text) -> (io text)" direct-lookup)
+  (refused? "hinted ^int" "(def f (fn ^int [u b] (post u b)))")
+  (refused? "expected (io" "(def f (fn ^(io _) [] (io/then (+ 1 2) (fn [x] (io/done x)))))")
+  (refused? "io/await" "(def f (fn [u] (! (post u \"hi\"))))"))
+
+(deftest io-combinators-and-direct-style
+  (testing "io/map, io/then, io/done"
+    (with-commands [(post "u1" "a") 200]
+      (is (= 201 (! (io/map (fn [c] (+ c 1)) (post "u1" "a")))))))
+  (testing "io/all sequences a list of io values"
+    (with-commands [(post "u1" "a") 10
+                    (post "u2" "b") 20]
+      (is (= '(10 20) (! (io/all (cons (post "u1" "a") (cons (post "u2" "b") '()))))))))
+  (testing "io/both combines two io values into a list"
+    (with-commands [(post "u1" "a") 10
+                    (post "u2" "b") 20]
+      (is (= '(10 20) (! (io/both (post "u1" "a") (post "u2" "b")))))))
+  (testing "io/await in direct-style helper"
+    (with-commands [(lookup "k1") (some "found")
+                    (lookup "k2") nil]
+      (is (= "found" (! (direct-lookup "k1"))))
+      (is (= "missing" (! (direct-lookup "k2")))))))
