@@ -551,6 +551,7 @@ pub enum CallError {
     Body {
         reason: String,
         pos: Pos,
+        source: Option<String>,
     },
 }
 
@@ -814,11 +815,13 @@ impl CompiledFn {
                 Ok(StepResult::Command { .. }) => Err(CallError::Body {
                     reason: "IO function must be run with step".to_string(),
                     pos: Pos::default(),
+                    source: None,
                 }),
                 #[cfg(feature = "pipe")]
                 Ok(StepResult::Pipe { .. }) => Err(CallError::Body {
                     reason: "IO function must be run with step".to_string(),
                     pos: Pos::default(),
+                    source: None,
                 }),
                 Err(e) => Err(e),
             };
@@ -844,7 +847,11 @@ impl CompiledFn {
                 Err(Stop::Fuel) => Err(CallError::Fuel),
                 Err(Stop::Cancelled) => Err(CallError::Cancelled),
                 Err(Stop::Memory) => Err(CallError::Memory),
-                Err(Stop::Body(reason, pos)) => Err(CallError::Body { reason, pos }),
+                Err(Stop::Body(reason, pos, source)) => Err(CallError::Body {
+                    reason,
+                    pos,
+                    source: source.map(|s| s.to_string()),
+                }),
             };
             CallOutcome { result, fuel_used }
         }
@@ -862,7 +869,11 @@ impl CompiledFn {
             Err(eval::Stop::Fuel) => Err(CallError::Fuel),
             Err(eval::Stop::Cancelled) => Err(CallError::Cancelled),
             Err(eval::Stop::Memory) => Err(CallError::Memory),
-            Err(eval::Stop::Body(reason, pos)) => Err(CallError::Body { reason, pos }),
+            Err(eval::Stop::Body(reason, pos, source)) => Err(CallError::Body {
+                reason,
+                pos,
+                source: source.map(|s| s.to_string()),
+            }),
         };
         CallOutcome { result, fuel_used }
     }

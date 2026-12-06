@@ -459,6 +459,7 @@ fn given_an_unknown_name_when_signature_is_asserted_then_the_failure_names_it() 
         &[Failure {
             assertion: "(signature? \"(int) -> int\" missing)".to_string(),
             path: vec![],
+            file: None,
             line: 3,
             kind: FailureKind::UnknownFunction("missing".to_string()),
         }]
@@ -876,6 +877,7 @@ fn misplaced_in(file: &str, assertion: &str, line: u32) -> FileFailure {
         failure: Failure {
             assertion: assertion.to_string(),
             path: vec![],
+            file: None,
             line,
             kind: FailureKind::Misplaced,
         },
@@ -1068,6 +1070,7 @@ fn given_a_failure_awaited_inside_a_direct_style_helper_when_fails_is_asserted_t
         &[Failure {
             assertion: "(deftest fails)".to_string(),
             path: vec![],
+            file: None,
             line: 2,
             kind: FailureKind::Error("uncaught failure \"deep\"".to_string()),
         }]
@@ -1375,6 +1378,7 @@ fn given_a_scripted_failing_answer_when_the_body_runs_then_fails_sees_it_and_an_
         &[Failure {
             assertion: "(deftest uncaught)".to_string(),
             path: vec![],
+            file: None,
             line: 8,
             kind: FailureKind::Error("uncaught failure \"timeout\"".to_string()),
         }]
@@ -1675,6 +1679,7 @@ fn given_a_deftest_that_records_no_assertion_when_run_then_it_fails_at_its_line_
             TestOutcome::Failed(vec![Failure {
                 assertion: format!("(deftest {})", test.name),
                 path: vec![],
+                file: None,
                 line,
                 kind: FailureKind::NoAssertion,
             }]),
@@ -1987,5 +1992,33 @@ fn given_a_deftest_reached_through_include_when_run_then_it_reports_include_or_m
     assert!(
         msg.contains("came from an include or a macro"),
         "unexpected error: {msg}"
+    );
+}
+
+#[test]
+fn given_a_runtime_error_in_a_fixture_when_run_then_the_entry_reports_the_fixture_file() {
+    let dir = fresh_dir("s118_fixture_runtime_error");
+    fs::create_dir_all(dir.join("fixtures")).unwrap();
+    fs::write(
+        dir.join("fixtures/helper.klisp"),
+        "; line 1\n(defn boom [x]\n  (/ 1 x))\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.spec.klisp"),
+        "(include \"fixtures/helper.klisp\")\n(deftest calls-fixture\n  (is (= 1 (boom 0))))\n",
+    )
+    .unwrap();
+
+    let report = run(&Dialect::new().with_standard_prelude(), &dir).unwrap();
+    let entry = report
+        .entries()
+        .into_iter()
+        .find(|e| e.name == "main.spec.klisp::calls-fixture")
+        .expect("entry for calls-fixture");
+    let failure = entry.failure.expect("expected failure");
+    assert!(
+        failure.starts_with("fixtures/helper.klisp:3:"),
+        "expected fixture file and line, got:\n{failure}"
     );
 }

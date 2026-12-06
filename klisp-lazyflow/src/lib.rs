@@ -297,7 +297,7 @@ fn call_error_to_pipe_error(err: CallError, limits: &PipeLimits) -> PipeError {
             PipeError::from("pipe budget exceeded: max_steps_per_element exceeded")
         }
         CallError::IoError(msg) => PipeError::from(format!("pipe io error: {msg}")),
-        CallError::Body { reason, pos } => PipeError::from(format!(
+        CallError::Body { reason, pos, .. } => PipeError::from(format!(
             "pipe body error at {}:{}: {reason}",
             pos.line, pos.col
         )),

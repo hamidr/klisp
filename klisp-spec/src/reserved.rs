@@ -202,6 +202,7 @@ impl Scan {
         self.found.push(Failure {
             assertion,
             path: Vec::new(),
+            file: None,
             line: self.line_offset.saturating_add(node.pos.line),
             kind: FailureKind::Reserved { name },
         });

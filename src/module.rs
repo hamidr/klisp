@@ -584,6 +584,7 @@ fn compile_collected(
     };
 
     let mut lowered_defs = Vec::with_capacity(raw_forms.len());
+    let mut def_sources = Vec::with_capacity(raw_forms.len());
     let mut expanded_texts = BTreeMap::new();
     for raw in raw_forms {
         let written_at = raw.form.pos;
@@ -609,6 +610,7 @@ fn compile_collected(
         let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
         lowered_defs.push((def_name, lambda));
+        def_sources.push(Some(Arc::from(raw.source_name.as_str())));
     }
 
     let module_inferred = typer::check_module_defs(
@@ -621,8 +623,9 @@ fn compile_collected(
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
     let inferred_map = module_inferred.defs;
 
-    let shared_chunks = Arc::new(crate::bytecode::compile_functions(
+    let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
         &lowered_defs,
+        &def_sources,
         &module_inferred.partial_arities,
         #[cfg(feature = "io")]
         &dialect.commands,

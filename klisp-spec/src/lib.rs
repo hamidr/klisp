@@ -110,6 +110,9 @@ pub struct Failure {
     pub assertion: String,
     /// Labels of the enclosing `testing` blocks, outermost first.
     pub path: Vec<String>,
+    /// Source file where the failure occurred when it differs from the spec
+    /// file (for example an included fixture), or `None` for the spec file.
+    pub file: Option<String>,
     /// Line of the assertion's checked form, or of the `deftest` for errors.
     pub line: u32,
     /// What went wrong.

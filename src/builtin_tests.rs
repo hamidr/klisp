@@ -13,7 +13,7 @@ fn eval(source: &str, args: Vec<Value>) -> Result<Value, Stop> {
 fn ok(source: &str, args: Vec<Value>) -> Value {
     match eval(source, args) {
         Ok(v) => v,
-        Err(Stop::Body(msg, _)) => panic!("body error: {msg}"),
+        Err(Stop::Body(msg, _, _)) => panic!("body error: {msg}"),
         Err(_) => panic!("evaluation stopped"),
     }
 }

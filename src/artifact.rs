@@ -1910,6 +1910,7 @@ fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
         locals_count,
         code,
         positions,
+        source: None,
     })
 }
 
@@ -3982,6 +3983,7 @@ mod record_artifact_tests {
             locals_count,
             positions: vec![Pos::default(); code.len()],
             code,
+            source: None,
         }
     }
 

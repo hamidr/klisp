@@ -153,7 +153,11 @@ fn render_outcome(file: &str, outcome: &TestOutcome) -> Option<String> {
 }
 
 fn render_failure(file: &str, failure: &Failure) -> String {
-    let mut lines = vec![format!("{file}:{}: {}", failure.line, failure.assertion)];
+    let location = failure.file.as_deref().unwrap_or(file);
+    let mut lines = vec![format!(
+        "{location}:{}: {}",
+        failure.line, failure.assertion
+    )];
     if !failure.path.is_empty() {
         lines.push(format!("  testing: {}", failure.path.join(" > ")));
     }

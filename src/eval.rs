@@ -105,11 +105,11 @@ pub(crate) enum Stop {
     Fuel,
     Cancelled,
     Memory,
-    Body(String, Pos),
+    Body(String, Pos, Option<Arc<str>>),
 }
 
 pub(crate) fn body_error<T>(msg: impl Into<String>, pos: Pos) -> Result<T, Stop> {
-    Err(Stop::Body(msg.into(), pos))
+    Err(Stop::Body(msg.into(), pos, None))
 }
 
 #[derive(Debug)]
@@ -605,7 +605,9 @@ impl<'p, 'l> Machine<'p, 'l> {
         let base_depth = self.depth;
         self.depth += 1;
         scratch.frames.push(first_frame);
-        let res = self.exec_frames(&mut scratch.frames, &mut scratch.stack, base_depth);
+        let res = self
+            .exec_frames(&mut scratch.frames, &mut scratch.stack, base_depth)
+            .map_err(|stop| self.attach_source(&scratch.frames, stop));
         for f in scratch.frames.drain(..) {
             self.release_frame_owned(f);
         }
@@ -614,6 +616,23 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
         self.depth = base_depth;
         res
+    }
+
+    fn attach_source(&self, frames: &[CallFrame], stop: Stop) -> Stop {
+        match stop {
+            Stop::Body(reason, pos, None) => {
+                let source = frames.iter().rev().find_map(|frame| match frame {
+                    CallFrame::Bytecode { chunk_id, .. } => self
+                        .program
+                        .chunks
+                        .get(*chunk_id as usize)
+                        .and_then(|chunk| chunk.source.clone()),
+                    _ => None,
+                });
+                Stop::Body(reason, pos, source)
+            }
+            other => other,
+        }
     }
 
     #[cfg(feature = "io")]
@@ -648,6 +667,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 })
             }
             Err(stop) => {
+                let stop = self.attach_source(&frames, stop);
                 for f in &frames {
                     self.release_frame(f);
                 }
@@ -1738,6 +1758,7 @@ mod record_vm_tests {
             locals_count,
             code,
             positions,
+            source: None,
         }
     }
 
@@ -1805,7 +1826,7 @@ mod record_vm_tests {
             ],
         )]);
         let (res, _) = run(&prog, vec![], 1000);
-        assert!(matches!(res, Err(Stop::Body(msg, _)) if msg.contains("nmae")));
+        assert!(matches!(res, Err(Stop::Body(msg, _, _)) if msg.contains("nmae")));
     }
 
     #[test]

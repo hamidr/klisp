@@ -77,6 +77,7 @@ impl IncludeWalk<'_> {
                         failure: Failure {
                             assertion: format!("(include \"{target}\")"),
                             path: Vec::new(),
+                            file: None,
                             line,
                             kind: FailureKind::Error(format!(
                                 "the runner cannot read this fixture to check it: {reason}"

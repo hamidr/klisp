@@ -59,6 +59,7 @@ fn exceeded(assertion: &str, path: &[&str], line: u32, limit: Limit) -> Failure 
     Failure {
         assertion: assertion.to_string(),
         path: path.iter().map(|label| label.to_string()).collect(),
+        file: None,
         line,
         kind: FailureKind::LimitExceeded(limit),
     }

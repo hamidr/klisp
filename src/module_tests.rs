@@ -691,3 +691,29 @@ fn given_defdata_module_when_serialized_to_artifact_then_deserialized_module_run
         Value::text("fail:timeout")
     );
 }
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn runtime_error_in_included_function_carries_included_source_name() {
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "helper.klisp" => Ok("; line 1\n(def boom (fn [x]\n  (/ 1 x)))\n".to_string()),
+        other => Err(format!("not found: {other}")),
+    });
+    let src = "(include \"helper.klisp\")\n(def main (fn [x] (boom x)))\n";
+    let m = declare_module(&dialect, "app.klisp", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("app.klisp", src)));
+    let main_fn = m.get("main").unwrap();
+    let out = main_fn.call(&[Value::Int(0)], &Limits::unbounded(DEFAULT_FUEL));
+    match out.result {
+        Err(crate::CallError::Body {
+            reason,
+            pos,
+            source,
+        }) => {
+            assert_eq!(reason, "division by zero");
+            assert_eq!(pos.line, 3);
+            assert_eq!(source.as_deref(), Some("helper.klisp"));
+        }
+        other => panic!("expected body error from helper.klisp, got {other:?}"),
+    }
+}

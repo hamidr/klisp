@@ -728,6 +728,7 @@ pub(crate) fn drive_step_cached(
             Ok(VmStep::Done(_)) => Err(CallError::Body {
                 reason: "IO function did not return an io value".to_string(),
                 pos: Pos::default(),
+                source: None,
             }),
             Ok(VmStep::Await {
                 io, frames, stack, ..
@@ -852,6 +853,7 @@ fn resolve_vm_step_batch(
                     return Err(CallError::Body {
                         reason: not_io_reason.to_string(),
                         pos: Pos::default(),
+                        source: None,
                     });
                 };
                 return reduce_batch(
@@ -1211,7 +1213,11 @@ fn map_stop(stop: Stop) -> CallError {
         Stop::Fuel => CallError::Fuel,
         Stop::Cancelled => CallError::Cancelled,
         Stop::Memory => CallError::Memory,
-        Stop::Body(reason, pos) => CallError::Body { reason, pos },
+        Stop::Body(reason, pos, source) => CallError::Body {
+            reason,
+            pos,
+            source: source.map(|s| s.to_string()),
+        },
     }
 }
 
@@ -1230,6 +1236,7 @@ fn step_to_io(
                 return Err(CallError::Body {
                     reason: not_io_reason.to_string(),
                     pos: Pos::default(),
+                    source: None,
                 });
             };
             Ok(next_io.0)
@@ -1544,6 +1551,7 @@ pub(crate) fn drive_step_func(
         Ok(VmStep::Done(_)) => Err(CallError::Body {
             reason: "IO function did not return an io value".to_string(),
             pos: Pos::default(),
+            source: None,
         }),
         Ok(VmStep::Await {
             io, frames, stack, ..

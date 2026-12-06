@@ -87,10 +87,29 @@ pub(crate) struct Chunk {
     pub(crate) locals_count: u16,
     pub(crate) code: Vec<Op>,
     pub(crate) positions: Vec<Pos>,
+    pub(crate) source: Option<Arc<str>>,
 }
 
 pub(crate) fn compile_functions(
     defs: &[(Arc<str>, Arc<Lambda>)],
+    partial_arities: &PartialArities,
+    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+) -> Vec<Chunk> {
+    compile_functions_with_sources(
+        defs,
+        &[],
+        partial_arities,
+        #[cfg(feature = "io")]
+        commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
+    )
+}
+
+pub(crate) fn compile_functions_with_sources(
+    defs: &[(Arc<str>, Arc<Lambda>)],
+    sources: &[Option<Arc<str>>],
     partial_arities: &PartialArities,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
@@ -120,12 +139,14 @@ pub(crate) fn compile_functions(
             locals_count: 0,
             code: Vec::new(),
             positions: Vec::new(),
+            source: None,
         };
         defs.len()
     ];
 
     for (idx, (_, lambda)) in defs.iter().enumerate() {
-        let chunk = compile_lambda(
+        let nested_start = chunks.len();
+        let mut chunk = compile_lambda(
             lambda,
             &[],
             &globals,
@@ -134,7 +155,12 @@ pub(crate) fn compile_functions(
             &pipe_src_names,
             &mut chunks,
         );
+        let source = sources.get(idx).and_then(Clone::clone);
+        chunk.source = source.clone();
         chunks[idx] = chunk;
+        for nested in &mut chunks[nested_start..] {
+            nested.source = source.clone();
+        }
     }
     for chunk in &mut chunks {
         optimize_last_use_moves(chunk);
@@ -430,6 +456,7 @@ fn compile_lambda(
         locals_count: c.max_slot,
         code: c.code,
         positions: c.positions,
+        source: None,
     }
 }
 
@@ -937,6 +964,7 @@ impl Compiler<'_> {
             locals_count,
             code,
             positions,
+            source: None,
         });
         let move_captures = vec![false; capture_slots.len()];
         self.emit(

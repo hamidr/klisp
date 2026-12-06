@@ -91,6 +91,7 @@ fn misplaced(assertion: &str, path: &[&str], line: u32) -> Failure {
     Failure {
         assertion: assertion.to_string(),
         path: path.iter().map(|label| label.to_string()).collect(),
+        file: None,
         line,
         kind: FailureKind::Misplaced,
     }
@@ -568,6 +569,7 @@ fn given_a_stub_that_issues_a_command_or_never_returns_when_called_then_the_stop
         &[Failure {
             assertion: "(deftest spins)".to_string(),
             path: vec![],
+            file: None,
             line: 4,
             kind: FailureKind::LimitExceeded(Limit::Fuel {
                 budget: DEFAULT_SPEC_FUEL

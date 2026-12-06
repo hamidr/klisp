@@ -259,6 +259,7 @@ fn error_outcome(name: &str, line: u32, message: String) -> TestOutcome {
     TestOutcome::Failed(vec![Failure {
         assertion: format!("(deftest {name})"),
         path: Vec::new(),
+        file: None,
         line,
         kind: FailureKind::Error(message),
     }])
@@ -323,7 +324,11 @@ fn contains_deftest_marker(form: &Syntax) -> bool {
 }
 
 enum Stop {
-    Error { message: String, line: Option<u32> },
+    Error {
+        message: String,
+        file: Option<String>,
+        line: Option<u32>,
+    },
     Exhausted(Exhausted),
     Reported,
 }
@@ -332,6 +337,7 @@ impl From<String> for Stop {
     fn from(message: String) -> Self {
         Stop::Error {
             message,
+            file: None,
             line: None,
         }
     }
@@ -406,9 +412,14 @@ impl<'a> DeftestRun<'a> {
 
     fn run(mut self, function: &Arc<CompiledFn>) -> TestOutcome {
         match self.drive(function) {
-            Err(Stop::Error { message, line }) => self.failures.push(Failure {
+            Err(Stop::Error {
+                message,
+                file,
+                line,
+            }) => self.failures.push(Failure {
                 assertion: format!("(deftest {})", self.name),
                 path: self.path.clone(),
+                file: file.filter(|f| f != self.spec.name),
                 line: line.unwrap_or(self.line),
                 kind: FailureKind::Error(message),
             }),
@@ -420,6 +431,7 @@ impl<'a> DeftestRun<'a> {
             self.failures.push(Failure {
                 assertion: format!("(deftest {})", self.name),
                 path: Vec::new(),
+                file: None,
                 line: self.line,
                 kind: FailureKind::NoAssertion,
             });
@@ -837,6 +849,7 @@ impl<'a> DeftestRun<'a> {
         self.failures.push(Failure {
             assertion,
             path: self.path.clone(),
+            file: None,
             line,
             kind,
         });
@@ -883,8 +896,13 @@ fn call_stop(error: CallError, grant: Grant) -> Stop {
         return Stop::Exhausted(exhausted);
     }
     match error {
-        CallError::Body { reason, pos } => Stop::Error {
+        CallError::Body {
+            reason,
+            pos,
+            source,
+        } => Stop::Error {
             message: reason,
+            file: source,
             line: Some(pos.line),
         },
         CallError::IoError(failure) => {
@@ -1017,6 +1035,7 @@ mod tests {
             TestOutcome::Failed(vec![Failure {
                 assertion: "(with-commands [] ...)".to_string(),
                 path: vec![],
+                file: None,
                 line: 2,
                 kind: FailureKind::Error(
                     "the with-commands body was left before the block ended".to_string()
@@ -1074,6 +1093,7 @@ mod tests {
             vec![Failure {
                 assertion: "(fails? \"other\" (post \"b\"))".to_string(),
                 path: vec![],
+                file: None,
                 line: 3,
                 kind: FailureKind::Mismatch {
                     expected: "\"other\"".to_string(),

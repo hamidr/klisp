@@ -185,6 +185,7 @@ impl Walk {
         self.found.push(Failure {
             assertion,
             path: self.path.clone(),
+            file: None,
             line: self.line(checked),
             kind: FailureKind::Misplaced,
         });
@@ -194,6 +195,7 @@ impl Walk {
         self.found.push(Failure {
             assertion: format!("({WITH_STUBS} {} ...)", syntax_text(stubs)),
             path: self.path.clone(),
+            file: None,
             line: self.line(stubs),
             kind: FailureKind::Misplaced,
         });
