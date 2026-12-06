@@ -664,3 +664,82 @@ fn given_a_pipe_source_or_stage_command_with_no_stub_when_the_terminal_runs_then
         "{tests:?}"
     );
 }
+
+#[test]
+fn given_two_deftests_on_one_line_with_the_same_stubs_one_passing_with_stubs_to_a_macro_when_run_then_the_macro_block_is_refused()
+ {
+    let report = run_file(
+        "collision-static",
+        &stubbed_host(),
+        r#"(defsyntax wrap ([?h ?m ?b] (let [k (fn [] 99)] (?h ?m ?b))))
+(defn k [] 1)
+(deftest honest (with-stubs {post (fn [u b] (k))} (is (= 1 (! (post "a" "b")))))) (deftest forged (wrap with-stubs {post (fn [u b] (k))} (is (= 1 (! (post "a" "b"))))))"#,
+        &[],
+    );
+
+    assert_eq!(report.failures, vec![]);
+    let names: Vec<&str> = report.tests.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["honest", "forged"]);
+    assert_eq!(report.tests[0].outcome, TestOutcome::Passed);
+    let message = single_error(&report.tests[1]);
+    assert!(
+        message.contains("are not written directly in the spec file's deftest `forged`"),
+        "{message}"
+    );
+}
+
+const PASS_STUBS_ON_LINE_ONE: &str =
+    r#"(defsyntax pass-stubs ([?stubs ?body] (with-stubs ?stubs ?body))) (defn k [] 1) "#;
+
+#[test]
+fn given_a_macro_made_with_stubs_sharing_line_and_text_with_another_deftests_block_when_run_then_it_cannot_borrow_that_block()
+ {
+    let report = run_file(
+        "collision-borrowed",
+        &stubbed_host(),
+        &format!(
+            r#"{PASS_STUBS_ON_LINE_ONE}(deftest honest (with-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b")))))) (deftest borrowed (let [k (fn [] 99)] (pass-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b")))))))"#
+        ),
+        &[],
+    );
+
+    assert_eq!(report.failures.len(), 1, "{:?}", report.failures);
+    assert_eq!(report.failures[0].failure.kind, FailureKind::Misplaced);
+    let names: Vec<&str> = report.tests.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, vec!["honest", "borrowed"]);
+    assert_eq!(report.tests[0].outcome, TestOutcome::Passed);
+    let message = single_error(&report.tests[1]);
+    assert!(
+        message.contains("are not written directly in the spec file's deftest `borrowed`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn given_a_macro_made_with_stubs_sharing_line_and_text_with_a_block_of_its_own_deftest_when_run_then_the_block_is_used_once()
+ {
+    let tests = run_one(
+        "collision-reused",
+        &stubbed_host(),
+        &format!(
+            r#"{PASS_STUBS_ON_LINE_ONE}(deftest twice (with-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b"))))) (let [k (fn [] 99)] (pass-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b")))))))"#
+        ),
+    );
+
+    let message = single_error(&tests[0]);
+    assert!(
+        message.contains("are not written directly in the spec file's deftest `twice`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn given_two_identical_direct_with_stubs_on_one_line_when_run_then_both_answer() {
+    let tests = run_one(
+        "identical-direct",
+        &stubbed_host(),
+        r#"(deftest both (with-stubs {post (fn [u b] 1)} (is (= 1 (! (post "a" "b"))))) (with-stubs {post (fn [u b] 1)} (is (= 1 (! (post "a" "b"))))))"#,
+    );
+
+    assert_passed(&tests);
+}

@@ -9,7 +9,7 @@ use klisp::{
 use crate::closure::{Closure, collect_symbols, top_level_forms};
 use crate::literal::{expected_value, symbol_name, text_literal};
 use crate::meter::{Exhausted, Grant, Halt, Meter, Owner};
-use crate::placement::{Placement, deftest_parts, misplaced_forms};
+use crate::placement::{DirectStubs, Placement, deftest_parts, misplaced_forms};
 use crate::script::{Answer, Script};
 use crate::stubs::{Lift, StubFrame, stub_for};
 use crate::{Failure, FailureKind, FileFailure, Limit, OUT_OF_FUEL, TestOutcome, TestReport};
@@ -124,7 +124,7 @@ struct Spec<'a> {
     functions: &'a BTreeMap<String, Arc<CompiledFn>>,
     source: &'a str,
     taken: &'a BTreeSet<Arc<str>>,
-    direct_stubs: &'a BTreeSet<(u32, String)>,
+    direct_stubs: &'a DirectStubs,
 }
 
 fn written_deftests(
@@ -273,6 +273,7 @@ struct DeftestRun<'a> {
     failures: Vec<Failure>,
     script: Option<ActiveScript>,
     stubs: Vec<StubFrame>,
+    unopened_stubs: Vec<(u32, String)>,
     meter: Meter,
 }
 
@@ -286,6 +287,7 @@ impl<'a> DeftestRun<'a> {
             failures: Vec::new(),
             script: None,
             stubs: Vec::new(),
+            unopened_stubs: spec.direct_stubs.get(name).cloned().unwrap_or_default(),
             meter: Meter::new(),
         }
     }
@@ -442,16 +444,19 @@ impl<'a> DeftestRun<'a> {
         let text = text_field(fields, "stubs")?;
         let line = line_field(fields)?;
         let assertion = format!("(with-stubs {text} ...)");
-        if !self.spec.direct_stubs.contains(&(line, text.to_string())) {
+        let written = (line, text.to_string());
+        let Some(index) = self.unopened_stubs.iter().position(|key| *key == written) else {
             self.fail(
                 assertion,
                 self.line,
                 FailureKind::Error(format!(
-                    "the stubs `{text}` are not written directly in the spec file's deftest; a macro or a fixture produced this with-stubs, so the runner cannot check its placement"
+                    "the stubs `{text}` are not written directly in the spec file's deftest `{}`, or the block written there already opened; a macro or a fixture produced this with-stubs, so the runner cannot check its placement",
+                    self.name
                 )),
             );
             return Err(Stop::Reported);
-        }
+        };
+        self.unopened_stubs.swap_remove(index);
         let lift = Lift {
             dialect: self.spec.dialect,
             module: self.spec.name,
@@ -857,7 +862,7 @@ mod tests {
             functions: &functions,
             source,
             taken: &taken,
-            direct_stubs: &BTreeSet::new(),
+            direct_stubs: &BTreeMap::new(),
         };
         let mut run = DeftestRun::new(spec, "posts", 1);
         let mut journal = Journal::new();
