@@ -127,6 +127,13 @@ fn file_entries(file: &FileReport) -> Vec<Entry> {
                 ),
                 skipped: None,
             });
+            if authoring.is_none() && file.tests.is_empty() {
+                return vec![Entry {
+                    name: file_name,
+                    failure: None,
+                    skipped: None,
+                }];
+            }
             authoring
                 .into_iter()
                 .chain(file.tests.iter().map(|test| Entry {

@@ -613,10 +613,11 @@ const SPEC_SUFFIX: &str = ".spec.klisp";
 fn find_spec_files(dir: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if entry.file_type()?.is_dir() {
+        if file_type.is_dir() {
             find_spec_files(&path, found)?;
-        } else if is_spec_file(&path) {
+        } else if file_type.is_file() && is_spec_file(&path) {
             found.push(path);
         }
     }
@@ -624,11 +625,9 @@ fn find_spec_files(dir: &Path, found: &mut Vec<PathBuf>) -> io::Result<()> {
 }
 
 fn is_spec_file(path: &Path) -> bool {
-    path.is_file()
-        && path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.len() > SPEC_SUFFIX.len() && name.ends_with(SPEC_SUFFIX))
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.len() > SPEC_SUFFIX.len() && name.ends_with(SPEC_SUFFIX))
 }
 
 fn run_spec_file(

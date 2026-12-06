@@ -165,7 +165,7 @@ fn given_failing_fails_assertions_when_reported_then_each_failure_says_how_the_a
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("fails.spec.klisp"),
-        "(deftest fails\n  (fails? \"boom\" (io/done 1))\n  (fails? \"boom\" (io/fail \"bang\")))\n(def deep (fn ^(io int) [] (! (io/fail \"deep\"))))\n(deftest uncaught\n  (fails? \"deep\" (deep)))",
+        "(deftest fails\n  (fails? \"boom\" (io/done 1))\n  (fails? \"boom\" (io/fail \"bang\")))\n(deftest uncaught\n  (let [_ (! (io/fail \"deep\"))] unit))",
     )
     .unwrap();
 
@@ -183,7 +183,7 @@ fn given_failing_fails_assertions_when_reported_then_each_failure_says_how_the_a
     let uncaught = entries[1].failure.as_deref().expect("a failure message");
     assert!(
         uncaught
-            .contains("fails.spec.klisp:5: (deftest uncaught)\n  error: uncaught failure \"deep\""),
+            .contains("fails.spec.klisp:4: (deftest uncaught)\n  error: uncaught failure \"deep\""),
         "{uncaught}"
     );
 }
@@ -265,4 +265,98 @@ fn given_a_refused_spec_file_when_reported_then_it_is_one_failing_entry_named_by
     assert_eq!(entries[0].name, "bad.spec.klisp");
     let message = entries[0].failure.as_deref().expect("a failure message");
     assert!(message.contains("bad.spec.klisp"), "{message}");
+}
+
+#[test]
+fn given_a_spec_file_with_no_deftests_when_reported_then_it_gets_a_visible_entry() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-empty-spec");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("defs_only.spec.klisp"), "(def x (fn [] 1))\n").unwrap();
+
+    let entries = run(&Dialect::new(), &dir).unwrap().entries();
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].name, "defs_only.spec.klisp");
+    assert_eq!(entries[0].failure, None);
+    assert_eq!(entries[0].skipped, None);
+}
+
+#[test]
+fn given_includes_escaping_the_spec_dir_when_run_then_absolute_nested_and_symlink_escapes_are_refused()
+ {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-include-confinement");
+    let _ = fs::remove_dir_all(&base);
+    let specs = base.join("specs");
+    fs::create_dir_all(specs.join("sub")).unwrap();
+    let secret = base.join("secret.klisp");
+    fs::write(&secret, "(def secret (fn [] 42))\n").unwrap();
+
+    fs::write(
+        specs.join("abs.spec.klisp"),
+        format!(
+            "(include \"{}\")\n(deftest t (is (= 42 (secret))))\n",
+            secret.display().to_string().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        specs.join("sub/helper.klisp"),
+        "(include \"../secret.klisp\")\n",
+    )
+    .unwrap();
+    fs::write(
+        specs.join("nested.spec.klisp"),
+        "(include \"sub/helper.klisp\")\n(deftest t (is (= 42 (secret))))\n",
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, specs.join("link.klisp")).unwrap();
+        fs::write(
+            specs.join("symlink_inc.spec.klisp"),
+            "(include \"link.klisp\")\n(deftest t (is (= 42 (secret))))\n",
+        )
+        .unwrap();
+        let outside_spec = base.join("outside.spec.klisp");
+        fs::write(&outside_spec, "(deftest escaped (is true))\n").unwrap();
+        std::os::unix::fs::symlink(&outside_spec, specs.join("outside.spec.klisp")).unwrap();
+    }
+
+    let report = run(&Dialect::new(), &specs).unwrap();
+    let names: Vec<String> = report
+        .files
+        .iter()
+        .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "outside.spec.klisp"),
+        "discovery must not follow symlinked spec files: {names:?}"
+    );
+
+    for name in ["abs.spec.klisp", "nested.spec.klisp"] {
+        let entry = report
+            .entries()
+            .into_iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("expected refused entry for {name}"));
+        assert!(
+            entry.failure.is_some(),
+            "{name} should be refused, got {entry:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let entry = report
+            .entries()
+            .into_iter()
+            .find(|e| e.name == "symlink_inc.spec.klisp")
+            .expect("expected refused entry for symlink_inc.spec.klisp");
+        assert!(
+            entry.failure.is_some(),
+            "symlink_inc.spec.klisp should be refused, got {entry:?}"
+        );
+    }
 }

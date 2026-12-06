@@ -114,16 +114,7 @@ fn doc_file_entries(file: &FileReport) -> Vec<Entry> {
     let single = Report {
         files: vec![file.clone()],
     };
-    let entries = single.entries();
-    if entries.is_empty() && matches!(file.outcome, Outcome::Declared) {
-        vec![Entry {
-            name: module_name(&file.path),
-            failure: None,
-            skipped: None,
-        }]
-    } else {
-        entries
-    }
+    single.entries()
 }
 
 fn run_doc_block(
