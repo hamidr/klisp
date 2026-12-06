@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-klisp = { path = "..", features = ["io"] }
+klisp = { path = "..", features = ["io", "macros", "modules"] }
 
 [[bin]]
 name = "declare_and_step"
