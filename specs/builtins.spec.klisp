@@ -1,0 +1,222 @@
+(defn bmi [kg cm]
+  (let [m (/ cm 100.0)]
+    (/ kg (* m m))))
+
+(defn ratio ^float [^int a ^int b]
+  (/ (to_float a) (to_float b)))
+
+(defn nick [first last]
+  (if (= last "") nil (str first "." last)))
+
+(defn grade [score]
+  (get_or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))
+
+(defn stopword [w]
+  (contains #{"a" "an" "the"} w))
+
+(defn dashify [s]
+  (str (map (fn [c] (if (= c \space) \- c)) (chars s))))
+
+(deftest float-and-int-arithmetic
+  (testing "bmi and ratio"
+    (let [v (bmi 70.0 175.0)]
+      (testing "bmi range"
+        (is (> v 22.857))
+        (is (< v 22.858))))
+    (is (= 0.25 (ratio 1 4))))
+  (testing "int division truncates toward zero"
+    (is (= -3 (/ -7 2))))
+  (testing "float comparison"
+    (is (= true (>= 2.5 2.5)))
+    (is (= false (>= 1.0 2.5)))))
+
+(deftest arithmetic-runtime-errors
+  (testing "division by zero"
+    (runtime-error? "division by zero" (/ 1 0))
+    (runtime-error? "division by zero" (/ 1.0 0.0))
+    (runtime-error? "division by zero" (% 1 0)))
+  (testing "int overflow"
+    (runtime-error? "int overflow" (* 9223372036854775807 9223372036854775807))
+    (runtime-error? "int overflow" (- (- 0 9223372036854775807) 2))
+    (runtime-error? "int overflow" (/ (- (- 0 9223372036854775807) 1) -1)))
+  (testing "non-finite float"
+    (runtime-error? "float result is not finite" (* 1e200 1e200))
+    (runtime-error? "float result is not finite" (+ 1e308 1e308))))
+
+(deftest boolean-or
+  (is (= true (or true false)))
+  (is (= true (or false true)))
+  (is (= false (or false false)))
+  (is (= true (or true (= 1 (/ 1 0))))))
+
+(deftest text-chars-and-options
+  (testing "nick returns nil or joined text"
+    (is (= nil (nick "ada" "")))
+    (is (= "ada.lovelace" (nick "ada" "lovelace"))))
+  (testing "chars and str"
+    (is (= '(\a \b) (chars "ab")))
+    (is (= "a-b-c" (dashify "a b c")))
+    (is (= "<x>x" (str "<" "x" ">" "x")))
+    (is (= "" (str))))
+  (testing "some, is_nil, and option match"
+    (is (= true (is_nil (car (chars "")))))
+    (is (= false (is_nil (car (chars "x")))))
+    (is (= false (is_nil (some 1))))
+    (let [check (fn [s] (match (car (chars s)) nil 0 (some c) (if (= c \a) 1 2)))]
+      (testing "option match arms"
+        (is (= 0 (check "")))
+        (is (= 1 (check "abc")))
+        (is (= 2 (check "xbc")))))))
+
+(deftest lists-and-folds
+  (is (= 5 (fold + 0 (cdr '(1 2 3)))))
+  (is (= '(3 2 1) (reverse '(1 2 3))))
+  (is (= '() (reverse '())))
+  (is (= nil (car '())))
+  (is (= '() (cdr '()))))
+
+(deftest map-lookups-and-membership
+  (testing "get_or and contains"
+    (is (= "A" (grade 95)))
+    (is (= "C" (grade 71)))
+    (is (= "F" (grade 12)))
+    (is (= true (stopword "the")))
+    (is (= false (stopword "cat")))
+    (is (= 2 (get_or {"x" 1 "y" 2} "y" 0))))
+  (testing "get returns some on hit and nil on miss"
+    (is (= (some 10) (get {"a" 10 "b" 20} "a")))
+    (is (= nil (get {"a" 10 "b" 20} "z")))
+    (is (= true (is_nil (get {} "a")))))
+  (testing "has_key and map_len"
+    (is (= true (has_key {"a" 1 "b" 2} "a")))
+    (is (= false (has_key {"a" 1 "b" 2} "c")))
+    (is (= false (has_key {} "a")))
+    (let [m0 {}
+          m1 (assoc m0 "a" 1)
+          m2 (assoc m1 "a" 2)
+          m3 (dissoc m2 "missing")
+          m4 (dissoc m3 "a")]
+      (testing "map sizes across updates"
+        (is (= 0 (map_len m0)))
+        (is (= 1 (map_len m1)))
+        (is (= 1 (map_len m2)))
+        (is (= 1 (map_len m3)))
+        (is (= 0 (map_len m4)))))))
+
+(deftest map-updates-and-merges
+  (testing "assoc variadic and first-class"
+    (let [m {"a" 1}
+          m2 (assoc m "b" 2 "a" 10 "c" 3 "b" 20)
+          f assoc]
+      (testing "assoc results"
+        (is (= {"a" 1} m))
+        (is (= {"a" 10 "b" 20 "c" 3} m2))
+        (is (= (some 2) (get (f {"a" 1} "b" 2) "b"))))))
+  (testing "dissoc variadic and first-class"
+    (let [m {"a" 1 "b" 2 "c" 3}
+          m2 (dissoc m "a" "missing" "c")
+          f dissoc]
+      (testing "dissoc results"
+        (is (= 3 (map_len m)))
+        (is (= {"b" 2} m2))
+        (is (= 0 (map_len (dissoc {} "x"))))
+        (is (= 1 (map_len (f {"a" 1 "b" 2} "a")))))))
+  (testing "merge right-biased, variadic, and first-class"
+    (let [m (merge {"a" 1 "b" 2} {"b" 20 "c" 3} {"c" 30 "d" 4})
+          folded (fold merge {} '({"a" 1 "b" 2} {"a" 10} {"c" 3}))]
+      (testing "merge results"
+        (is (= {"a" 1 "b" 20 "c" 30 "d" 4} m))
+        (is (= {"a" 1 "b" 2 "c" 3} folded)))))
+  (testing "update and update_or"
+    (let [m {"a" 10 "b" 20}
+          m2 (update m "a" (fn [v] (+ v 5)))
+          m3 (update {"a" 10} "missing" (fn [v] (/ v 0)))
+          u update]
+      (testing "update results"
+        (is (= 10 (get_or m "a" 0)))
+        (is (= {"a" 15 "b" 20} m2))
+        (is (= {"a" 10} m3))
+        (is (= (some false) (get (update {"a" true "b" false} "a" not) "a")))
+        (is (= (some true) (get (update {"a" true "b" false} "z" not) "a")))
+        (is (= 12 (get_or (u {"a" 3} "a" (fn [v] (* v 4))) "a" 0)))))
+    (let [m {"a" 10}
+          present (update_or m "a" 100 (fn [v] (+ v 1)))
+          absent (update_or m "b" 5 (fn [v] (* v 3)))
+          u update_or
+          counts (fold (fn [k acc] (u acc k 0 (fn [n] (+ n 1))))
+                       {}
+                       '("a" "b" "a" "c" "a"))]
+      (testing "update_or results"
+        (is (= 10 (get_or m "a" 0)))
+        (is (= {"a" 11} present))
+        (is (= {"a" 10 "b" 15} absent))
+        (is (= {"k" 9} (update_or {} "k" 7 (fn [v] (+ v 2)))))
+        (is (= {"a" 3 "b" 1 "c" 1} counts))))))
+
+(deftest map-keys-vals-entries
+  (is (= '("a" "b" "c") (keys {"c" 3 "a" 1 "b" 2})))
+  (is (= '(1 2 3) (vals {"c" 3 "a" 1 "b" 2})))
+  (is (= "abc" (fold (fn [p acc] (str acc (fst p))) "" (entries {"c" 3 "a" 1 "b" 2}))))
+  (is (= true (is_nil (car (keys {})))))
+  (is (= true (is_nil (car (vals {})))))
+  (is (= true (is_nil (car (entries {})))))
+  (is (= {"a" 9 "b" 2} (from_entries '(["a" 1] ["b" 2] ["a" 9]))))
+  (is (= {"z" 26 "a" 1 "m" 13} (from_entries (entries {"z" 26 "a" 1 "m" 13}))))
+  (is (= {} (from_entries '()))))
+
+(deftest set-builtins
+  (testing "set/conj and set/disj"
+    (let [s0 #{}
+          s1 (set/conj s0 10)
+          s2 (set/conj s1 20)
+          s3 (set/conj s2 10)]
+      (testing "conj results"
+        (is (= #{} s0))
+        (is (= #{10} s1))
+        (is (= #{10 20} s2))
+        (is (= #{10 20} s3))))
+    (let [s0 #{1 2 3}
+          s1 (set/disj s0 2)
+          s2 (set/disj s1 99)]
+      (testing "disj results"
+        (is (= #{1 2 3} s0))
+        (is (= #{1 3} s1))
+        (is (= #{1 3} s2))
+        (is (= #{} (set/disj #{} 1))))))
+  (testing "set/union, set/intersection, set/difference"
+    (let [a #{1 2 3}
+          b #{2 3 4}]
+      (testing "overlap"
+        (is (= #{1 2 3 4} (set/union a b)))
+        (is (= #{2 3} (set/intersection a b)))
+        (is (= #{1} (set/difference a b)))
+        (is (= #{4} (set/difference b a)))))
+    (is (= #{1 2 3 4} (set/union #{1 2} #{3 4})))
+    (is (= #{} (set/intersection #{1 2} #{3 4})))
+    (is (= #{1 2} (set/difference #{1 2} #{3 4})))
+    (is (= #{"a" "b"} (set/union #{} #{"a" "b"})))
+    (is (= #{"a" "b"} (set/union #{"a" "b"} #{})))
+    (is (= #{} (set/intersection #{} #{"a" "b"})))
+    (is (= #{} (set/difference #{} #{"a" "b"})))
+    (is (= #{"a" "b"} (set/difference #{"a" "b"} #{})))
+    (is (= #{} (set/difference #{"a" "b"} #{"a" "b"}))))
+  (testing "set/to_list, set/from_list, set/len"
+    (is (= '(10 20 30) (set/to_list #{30 10 20})))
+    (is (= '("a" "b" "c") (set/to_list #{"c" "a" "b"})))
+    (is (= '(false true) (set/to_list #{true false})))
+    (is (= #{1 2 3} (set/from_list '(3 1 2 1 3 2))))
+    (is (= #{} (set/from_list '())))
+    (is (= 3 (set/len (set/from_list '(3 1 2 1 3 2)))))
+    (is (= 0 (set/len (set/from_list '()))))
+    (is (= '(1 2 3) (set/to_list (fold (fn [x acc] (set/conj acc x)) #{} '(3 1 2 1)))))
+    (let [s0 #{}
+          s1 (set/conj s0 "a")
+          s2 (set/conj s1 "a")
+          s3 (set/disj s2 "missing")
+          s4 (set/disj s3 "a")]
+      (testing "set sizes across updates"
+        (is (= 0 (set/len s0)))
+        (is (= 1 (set/len s1)))
+        (is (= 1 (set/len s2)))
+        (is (= 1 (set/len s3)))
+        (is (= 0 (set/len s4)))))))

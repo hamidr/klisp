@@ -227,7 +227,7 @@ cargo tree --edges dev
 - [x] T11 Add the coverage map: scan spec files for every builtin and special form, read the names from `klisp` (a minimal public accessor if none exists; stop and ask if that is judged too wide), fail unless listed with a reason in `specs/uncovered.txt`, and seed that file with every name not yet specified (after: T3)
 - [x] T12 Include each `docs/guide/` page into rustdoc as `README.md` is and fix any Rust block that no longer compiles or passes
 - [x] T13 Run `klisp` fenced blocks in the docs through the runner: a `deftest` block runs, any other block must declare as a module, `klisp no-run` skips (after: T3, T12)
-- [ ] T14 Migrate `src/builtin_tests.rs` behavior to specs, deleting each migrated Rust test in the same commit and naming what stays in Rust (after: T4, T5, T6, T9)
+- [x] T14 Migrate `src/builtin_tests.rs` behavior to specs, deleting each migrated Rust test in the same commit and naming what stays in Rust (after: T4, T5, T6, T9)
 - [ ] T15 Migrate `src/typing_tests.rs` behavior to specs, same rules (after: T4)
 - [ ] T16 Migrate `src/call_tests.rs` behavior to specs, same rules (after: T5, T6)
 - [ ] T17 Migrate `src/macro_tests.rs` behavior to specs, same rules (after: T4)
