@@ -234,7 +234,7 @@ cargo tree --edges dev
 - [x] T18 Migrate `src/module_tests.rs` behavior to specs, same rules (after: T4)
 - [x] T19 Migrate the non-pipe behavior of `src/io_tests.rs` to specs, leaving codecs and snapshot formats in Rust, same rules (after: T7, T8)
 - [x] T20 Migrate the pipe behavior of `src/io_tests.rs` to `(requires pipe)` specs, same rules (after: T10, T19)
-- [ ] T21 Add the GitHub Actions workflow for push and pull request under Nix: fmt, clippy, `klisp` tests on all features and on the zero-feature build, specs on all features and on `io`, `macros`, `modules`, the lazyflow crate, rustdoc and the coverage map (after: T11, T13)
+- [x] T21 Add the GitHub Actions workflow for push and pull request under Nix: fmt, clippy, `klisp` tests on all features and on the zero-feature build, specs on all features and on `io`, `macros`, `modules`, the lazyflow crate, rustdoc and the coverage map (after: T11, T13)
 - [ ] T22 Add the nightly workflow: the `cargo hack` feature powerset and a time-boxed fuzz run in the nightly shell (after: T21)
 - [ ] T23 Update user-facing docs: `docs/CONTRIBUTING.md` testing and CI sections, a `klisp-spec` section for hosts in `docs/guide/rust-api.md`, and the dependency claim that now omits `imbl` (after: T20, T22)
 - [ ] G1 `cargo test` in the klisp crate passes with no features, and `cargo tree --edges dev` lists no `klisp-spec` (after: T20)
