@@ -95,3 +95,46 @@
   (is (= "(my-add 1 2)" (syntax/text (my-add 1 2))))
   (is (= "(my-add 1 2)" (show-text (my-add 1 2))))
   (is (= 97 (show-line (+ 1 2)))))
+
+(defdata LookupErr Missing)
+
+(defn safe-div [a b]
+  (if (= b 0) (fail "div0") (/ a b)))
+
+(defn chain-try-opt [a b c]
+  (let [x (? (try-opt (safe-div a b)))
+        y (? (try-opt (safe-div x c)))]
+    (some y)))
+
+(deftest effect-ergonomic-prelude-macros
+  (testing "do sequences single and multiple expressions"
+    (is (= 42 (do 42)))
+    (with-commands [(post "u1" "step1") 200
+                    (post "u2" "step2") 201]
+      (is (= 201 (do (post "u1" "step1") (post "u2" "step2")))))
+    (fails? "stop"
+      (do (fail "stop") 99)))
+  (testing "or-fail converts option to typed fail and composes with ->"
+    (is (= 10 (or-fail (some 10) LookupErr/Missing)))
+    (fails? LookupErr/Missing (or-fail nil LookupErr/Missing))
+    (is (= 15 (-> (get {"a" 10} "a") (or-fail "not-found") (+ 5))))
+    (fails? "not-found" (-> (get {"a" 10} "b") (or-fail "not-found") (+ 5))))
+  (testing "try-opt bridges single-fail expressions into option and ?"
+    (is (= (some 5) (try-opt (safe-div 10 2))))
+    (is (= nil (try-opt (safe-div 10 0))))
+    (is (= (some 2) (chain-try-opt 12 2 3)))
+    (is (= nil (chain-try-opt 12 0 3)))
+    (is (= nil (chain-try-opt 12 2 0))))
+  (testing "definition-site hygiene isolates prelude templates from caller shadowing"
+    (let [v 999
+          opt (get {"a" 7} "a")
+          some (fn [x] (+ x 100))]
+      (do
+        (is (= 7 (or-fail opt "err")))
+        (is (= 107 (some 7)))))
+    (let [some (fn [x] 0)]
+      (do
+        (is (= (some 42) (try-opt (+ 40 2))))
+        (is (= 0 (some 42)))))
+    (let [v 1]
+      (is (= 2 (do (+ v 10) (+ v 1)))))))

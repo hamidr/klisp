@@ -1,7 +1,3 @@
 # Names no spec writes yet: one per line, the name, then the reason.
 # The klisp-spec coverage check fails on any name that is neither
 # written in a spec nor listed here, and on stale entries.
-finally ADR-022 T4
-? ADR-022 T4
-or-fail ADR-022 T4
-try-opt ADR-022 T4

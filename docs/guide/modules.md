@@ -15,10 +15,9 @@ parameter-position open records) are exported on the returned `Module`
 polymorphic parameters, open-record returns, or closures) stay private to the
 module.
 
-The core prefixes `syntax/`, `io/`, and `pipe/` are reserved by `klisp`:
-modules and local bindings cannot define or bind names starting with them
-(such as `pipe/` and `syntax/`). Unqualified
-names remain shadowable unless reserved by the host via
+The core prefixes `syntax/` and `pipe/` are reserved by `klisp`:
+modules and local bindings cannot define or bind names starting with them.
+Unqualified names remain shadowable unless reserved by the host via
 `Dialect::reserve_names`.
 
 ## Sharing code with `include` and `fs-loader`
@@ -212,8 +211,22 @@ or `! e`) attaches a Haskell-style type signature to a top-level `def` (or
     return position) and uses a **rigid row**, so the function body may only
     read fields promised in the signature while callers may still pass wider
     records.
-  - Omitting `! ...` denotes a pure function; `! #{io}` / `! #{(fail E)}`
-    declare effects, and `! e` quantifies a rigid effect row variable.
+  - Top-level `(defsig name [P...] -> R)` and nested `(fn [A...] R)` accept an
+    optional trailing effect clause `! E`, where `E` is a set literal
+    `#{eff...}` / `#{eff... | e}` or a single lowercase row variable `! e`
+    (shorthand for `! #{| e}`). Each `eff` is `io` (gated behind the `io`
+    feature) or `(fail T)` where `T` is a concrete boundary type.
+  - **Pure by default**: omitting `! ...` on `defsig` or `(fn [A...] R)`
+    declares a pure (empty closed) effect row, so `(defsig id [a] -> a)`
+    rejects a body performing `io` or `fail`.
+  - **Rigid effect row variables**: a lowercase row variable `e` is
+    instantiated as a rigid effect row variable that cannot unify with concrete
+    unlisted effects, and a name cannot be used as both a value type variable
+    and an effect row variable in the same `defsig`. Higher-order functions
+    such as `(defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)`
+    stay row-polymorphic across pure and effectful callbacks, and `! #{io | e}`
+    adds `io` on top of a callback's row `e`.
+  - `Signature::Display` formats rows as `! {io, fail Err}` / `! {io | e}`.
 - **Rigid type variables vs named types**:
   - Any lowercase-initial symbol that is not a builtin type (`int`, `float`,
     `text`, `bool`, `char`, `unit`, `_`) or an in-scope `deftype` / `defdata`
@@ -239,6 +252,7 @@ or `! e`) attaches a Haskell-style type signature to a top-level `def` (or
 
 ```klisp
 (deftype User {:email text :age int})
+(defdata SigErr Invalid)
 
 (defsig no-user [] -> (option int))
 (defn no-user [] nil)
@@ -246,11 +260,15 @@ or `! e`) attaches a Haskell-style type signature to a top-level `def` (or
 (defsig same-char [char char] -> bool)
 (defn same-char [a b] (= a b))
 
-(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)
 (defn opt-map [f opt]
   (match opt
     nil nil
     (some x) (some (f x))))
+
+(defsig require-pos [int] -> int ! #{(fail SigErr)})
+(defn require-pos [n]
+  (if (<= n 0) (fail SigErr/Invalid) n))
 
 (defsig get-email [(open {:email text})] -> text)
 (defn get-email [u] (:email u))
@@ -272,14 +290,23 @@ or `! e`) attaches a Haskell-style type signature to a top-level `def` (or
 
 (defsig bump-opt [(option int)] -> (option int))
 (defn bump-opt [opt] (opt-map (fn [n] (+ n 1)) opt))
+
+(defsig check-opt [(option int)] -> (option int) ! #{(fail SigErr)})
+(defn check-opt [opt] (opt-map require-pos opt))
 ```
 
 ```klisp
-(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(defdata SigErr Invalid)
+
+(defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)
 (defn opt-map [f opt]
   (match opt
     nil nil
     (some x) (some (f x))))
+
+(defsig require-pos [int] -> int ! #{(fail SigErr)})
+(defn require-pos [n]
+  (if (<= n 0) (fail SigErr/Invalid) n))
 
 (defsig nest [int a] -> int)
 (defn nest [n x]
@@ -289,9 +316,13 @@ or `! e`) attaches a Haskell-style type signature to a top-level `def` (or
 
 (deftest defsig-behaviour
   (is (= (some 2) (opt-map (fn [n] (+ n 1)) (some 1))))
+  (is (= (some 5) (opt-map require-pos (some 5))))
+  (fails? SigErr/Invalid (opt-map require-pos (some 0)))
   (is (= 3 (nest 3 "seed")))
   (refused? "a" "(defsig id [a] -> a)\n(defn id [x] (+ x 1))")
   (refused? "age" "(defsig f [(open {:email text})] -> text)\n(defn f [u] (:age u))")
+  (refused? "effect" "(defsig pure-f [int] -> int)\n(defn pure-f [x] (fail \"err\"))")
+  (refused? "effect" "(defsig rigid-e [(fn [a] b ! e) a] -> b ! e)\n(defn rigid-e [f x] (do (fail \"extra\") (f x)))")
   (refused? "hint" "(defsig f [int] -> int)\n(defn f [^int x] x)"))
 ```
 
@@ -304,7 +335,7 @@ let dialect = Dialect::new()
     .with_standard_prelude()
     .with_loader(|name| match name {
         "helpers.klisp" => Ok(r#"
-            (defsig opt-map [(fn [a] b) (option a)] -> (option b))
+            (defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)
             (defn opt-map [f opt]
               (match opt
                 nil nil
@@ -318,11 +349,17 @@ let module = declare_module(
     &dialect,
     "sigs",
     r#"(include "helpers.klisp")
+       (defdata SigErr Invalid)
+
        (defsig no-user [] -> (option int))
        (defn no-user [] nil)
 
        (defsig inc-opt [(option int)] -> (option int))
        (defn inc-opt [opt] (opt-map (fn [n] (+ n 1)) opt))
+
+       (defsig check-opt [(option int)] -> (option int) ! #{(fail SigErr)})
+       (defn check-opt [opt]
+         (opt-map (fn [n] (if (<= n 0) (fail SigErr/Invalid) n)) opt))
 
        (defsig get-email [(open {:email text})] -> text)
        (defn get-email [u] (:email u))
@@ -337,6 +374,10 @@ let module = declare_module(
 .expect("valid defsig module");
 
 assert_eq!(module.get("no-user").unwrap().signature().to_string(), "() -> int?");
+assert_eq!(
+    module.get("check-opt").unwrap().signature().to_string(),
+    "((option int)) -> int? ! {fail SigErr}",
+);
 assert_eq!(
     module.get("get-email").unwrap().signature().to_string(),
     "({:email text, ...}) -> text",
@@ -358,7 +399,7 @@ let depth = module
     .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL));
 assert_eq!(depth.result.unwrap(), Value::Int(3));
 
-// Rigid type variables, rigid open rows, and mixed ^ hints are rejected.
+// Rigid type variables, rigid open rows, unlisted effects, and mixed ^ hints are rejected.
 assert!(declare_module(
     &dialect,
     "bad_poly",
@@ -369,6 +410,12 @@ assert!(declare_module(
     &dialect,
     "bad_row",
     "(defsig get-email [(open {:email text})] -> text)\n(defn get-email [u] (:age u))",
+)
+.is_err());
+assert!(declare_module(
+    &dialect,
+    "bad_effect",
+    "(defsig pure-fn [int] -> int)\n(defn pure-fn [x] (fail \"unlisted\"))",
 )
 .is_err());
 assert!(declare_module(

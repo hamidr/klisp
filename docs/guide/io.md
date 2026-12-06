@@ -62,19 +62,101 @@ let step1 = notify.step_cached(
 assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
 ```
 
-## Direct-style IO and failure recovery
+## Direct-style IO, effect rows, and failure recovery
 
-- **Direct style**: Calling any registered host command introduces the `io`
-  effect, suspends the VM, captures the call frames and operand stack in
-  `IoCache`, and resumes when the host records the command outcome in the
-  `Journal`. Return type annotations (`^unit`, `^(option text)`) check the
-  returned value directly; effect rows are inferred or checked via `defsig`.
-- **Failures and cleanup**: `fail` raises a typed failure value, `recover`
-  catches and recovers from failures (including failed host commands recorded in
-  the `Journal`), and `finally` runs cleanup on both normal return and failure.
+- **Direct style and inferred effect rows**: Calling any registered host command
+  introduces the `io` effect, suspends the VM, captures the call frames and
+  operand stack in `IoCache`, and resumes when the host records the command
+  outcome in the `Journal`. Effect rows are inferred automatically without
+  annotations: pure functions display without a row, `io` and `fail` display as
+  `! {io, fail Err}` (with distinct failure types sorted canonically by type
+  name), and row-polymorphic higher-order functions display open rows such as
+  `! {io | e}`. Return type annotations (`^unit`, `^(option text)`) check the
+  returned value directly; use `defsig` in modules to declare explicit effect
+  contracts.
+- **Failures and cleanup**: `(fail expr)` raises any boundary-typed failure
+  value (`defdata` tagged unions or `text`); `(recover expr pat body ...)`
+  handles matching failures (including failed host commands recorded in the
+  `Journal` via `Journal::push_failed` or `Journal::push_error`) and removes
+  exhaustively handled failure types from the effect row; `(finally expr
+  cleanup)` runs `cleanup` on normal return, `fail`, and `(? nil)` (never on
+  runtime errors), discards `cleanup`'s result, and preserves `expr`'s value or
+  failure.
+- **Escaped failures**: An unhandled failure reaches the host as
+  `CallError::Failed(Value)`.
 - **Prelude sugar**: With `macros` enabled and `STANDARD_PRELUDE` loaded, `do`
   sequences expressions, `or-fail` bridges `option` into `fail`, and `try-opt`
-  bridges a single-`fail` expression into `option`.
+  bridges a single-`fail` expression into `option` (usable with `(? ...)`).
+
+```rust
+use klisp::{
+    declare_module, BoundaryType, CallError, ChainLimits, CommandSig, CommandType, Dialect,
+    IoCache, Journal, StepResult, Value, DEFAULT_FUEL,
+};
+
+let dialect = Dialect::new()
+    .with_standard_prelude()
+    .command(CommandSig::new(
+        "lookup",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Option(BoundaryType::Text),
+    ))
+    .command(CommandSig::new(
+        "audit/log",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::unit(),
+    ));
+
+let module = declare_module(
+    &dialect,
+    "fetch",
+    r#"(defdata FetchErr Missing)
+       (defn load_strict [key]
+         (finally
+           (-> (lookup key) (or-fail FetchErr/Missing))
+           (audit/log key)))
+       (defn load_or_default [key fallback]
+         (recover (load_strict key)
+           FetchErr/Missing fallback))"#,
+)
+.expect("valid effectful IO module");
+
+let strict = module.get("load_strict").unwrap();
+assert_eq!(
+    strict.signature().to_string(),
+    "(text) -> text ! {io, fail FetchErr}"
+);
+assert!(strict.signature().effects.io);
+assert_eq!(strict.signature().effects.fails.len(), 1);
+
+let safe = module.get("load_or_default").unwrap();
+assert_eq!(safe.signature().to_string(), "(text, text) -> text ! {io}");
+
+// Drive load_strict when lookup returns nil: cleanup runs, then FetchErr/Missing escapes.
+let args = [Value::text("k1")];
+let mut journal = Journal::new();
+let mut cache = IoCache::new();
+let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+let step0 = strict.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 0, command } = step0.result.unwrap() else {
+    panic!("expected lookup");
+};
+journal.push(command.name, command.args, Value::nil());
+
+let step1 = strict.step_cached(&args, &journal, &mut cache, &limits);
+let StepResult::Command { index: 1, command } = step1.result.unwrap() else {
+    panic!("expected audit/log cleanup");
+};
+assert_eq!(command.name, "audit/log");
+journal.push(command.name, command.args, Value::Unit);
+
+let step2 = strict.step_cached(&args, &journal, &mut cache, &limits);
+assert_eq!(
+    step2.result,
+    Err(CallError::Failed(Value::variant("FetchErr", "Missing", None)))
+);
+```
 
 ## Stepping modes
 

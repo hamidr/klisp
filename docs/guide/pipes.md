@@ -39,14 +39,52 @@ Terminals perform the `io` effect and yield `StepResult::Pipe` when driven:
 - `pipe/count`
 - `pipe/for_each`
 
-## Blueprints and stage fusion
+## Effectful stages, fusion, and recoverable stage failures
+
+Every stage callback (`pipe/map`, `pipe/filter`, `pipe/filter_map`,
+`pipe/flat_map`, `pipe/scan`, `pipe/take_while`, and so on) may perform `io`
+and `fail`. The stream driver picks the execution path from the callback's
+inferred effect row:
+
+- **Pure stages (empty effect row)**: adjacent stateless stages (`map`,
+  `filter`, `filter_map`) fuse into a single per-element pass via
+  `FusableStage` and execute through `CompiledFn::apply_func`.
+- **Effectful stages (non-empty effect row)**: stages whose callbacks perform
+  `io` or `fail` run sequentially through `CompiledFn::step_func`, with host
+  commands answered by the driver.
+- **Stage failures**: a `fail` raised inside any stage callback fails the
+  terminal, is recoverable around the terminal call via `recover`, and is
+  journaled as the terminal's single outcome (supporting both `text` and
+  `defdata` failures via `Journal::push_failed`). Terminals stay atomic and
+  bounded by `PipeLimits`.
 
 Linear pipe chains are stored flat (`PipeVal` with a `PipeHead` and a `Vec` of
-`PipeStage`s) rather than deeply nested trees, and `FusableStage` lets an
-external driver fuse adjacent stateless stages (`map`, `filter`, `filter_map`)
-into a single per-element pass. `CompiledFn::apply_func` and
+`PipeStage`s) rather than deeply nested trees, and `CompiledFn::apply_func` and
 `CompiledFn::step_func` expose bounded closure invocation so drivers can invoke
 klisp callbacks per element under explicit fuel, depth, and memory limits.
+
+```klisp
+(defdata ItemErr Negative)
+
+(defn double_positive [xs]
+  (pipe/collect
+    (pipe/map (pipe/from_list xs)
+              (fn [x]
+                (if (< x 0)
+                  (fail ItemErr/Negative)
+                  (* x 2))))))
+
+(defn safe_double [xs]
+  (recover (double_positive xs)
+    ItemErr/Negative '()))
+
+(deftest pipe-stage-failure-behaviour
+  (signature? "((list int)) -> (list int) ! {io, fail ItemErr}" double_positive)
+  (signature? "((list int)) -> (list int) ! {io}" safe_double)
+  (is (= '(2 4 6) (double_positive '(1 2 3))))
+  (fails? ItemErr/Negative (double_positive '(1 -2 3)))
+  (is (= '() (safe_double '(1 -2 3)))))
+```
 
 ## Driving pipes with `klisp-lazyflow`
 

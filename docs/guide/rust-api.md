@@ -17,7 +17,7 @@ application. For full type signatures and rustdoc comments, run
 ## Language names
 
 - `builtin_names()`: every builtin function name this build resolves; the
-  `io/` and `pipe/` names appear only with their features.
+  `pipe/` names appear only with the `pipe` feature.
 - `special_forms()`: every special form this build reads by name (`fn`,
   `let`, `if`, `match`, ... and, per feature, `def`, `deftype`, `defdata`,
   `include`, `defsyntax`).
@@ -40,9 +40,9 @@ limits. Builder methods:
   functions, introducing the `io` effect.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
 - `prelude(source)` / `with_core_prelude()` / `with_standard_prelude()`
-  (`macros`), plus `with_io_prelude()` (`io`) and `with_module_prelude()`
-  (`modules`): register `defsyntax` preludes. `with_standard_prelude()`
-  registers only the slices matching enabled Cargo features.
+  (`macros`) and `with_module_prelude()` (`modules`): register `defsyntax`
+  preludes. `with_standard_prelude()` registers only the slices matching
+  enabled Cargo features.
 - `with_expansion_limits(ExpansionLimits)` (`macros`): bound macro expansion
   depth and node count (`DEFAULT_MAX_EXPANSION_DEPTH`,
   `DEFAULT_MAX_EXPANSION_NODES`).
@@ -69,12 +69,22 @@ limits. Builder methods:
 
 `CompiledFn` exposes:
 
-- `name() -> &str` and `signature() -> &Signature`
-- `call(args: &[Value], limits: &Limits) -> CallOutcome`: run a pure function
-  under fuel, recursion depth, memory, and cooperative cancellation (`Budget` /
-  `Unlimited`).
+- `name() -> &str` and `signature() -> &Signature` (where `Signature::effects`
+  is an `Effects { io: bool, fails: Vec<BoundaryType> }` with
+  `Effects::is_pure()` and `Signature::effects_text()`)
+- `call(args: &[Value], limits: &Limits) -> CallOutcome`: run a function without
+  `io` under fuel, recursion depth, memory, and cooperative cancellation
+  (`Budget` / `Unlimited`). An unhandled `fail` value returns
+  `Err(CallError::Failed(Value))`; runtime errors (`Arity`, `ArgType`, `Fuel`,
+  `Cancelled`, `Memory`, `Steps`, `ResultType`, `Journal`, `Body`) stay
+  separate `CallError` variants outside effect rows and cannot be caught by
+  `recover` or intercepted by `finally`.
 - `step`, `step_cached`, `step_batch` (`io`): drive `io`-effect workflows under
-  `ChainLimits` with `Journal` and `IoCache`.
+  `ChainLimits` with `Journal` and `IoCache`. Hosts record successful command
+  results with `Journal::push(command, args, value)`, typed failures (such as
+  `defdata` `Value::Variant` values or pipe-stage failures) with
+  `Journal::push_failed(command, args, value)`, and `text` failures with
+  `Journal::push_error(command, args, message)`.
 - `apply_func` and `step_func` (`pipe`): invoke first-class `Func` callbacks
   captured inside `(pipe T)` blueprints under explicit limits.
 

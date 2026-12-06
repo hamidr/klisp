@@ -55,6 +55,8 @@ Inside functions and across internal helpers, klisp supports:
   `(cons h t)`, tuples, structural records, and `defdata` `Enum/Variant`
   constructors (with type-directed exhaustiveness checking and refutable nested
   sub-patterns).
+- `fail`, `recover`, `finally`, `?`: typed failure raising, pattern-based
+  recovery, cleanup on normal/failure/option exit, and early `option` return.
 - Feature-gated top-level forms: `defsyntax` (`macros`), `def` and `defsig`
   (`modules`), `deftype` and `defdata` (`modules` and `include`d files), and
   `include` (`include`).
@@ -494,6 +496,163 @@ let out = scaled_sum.call(
     &Limits::unbounded(DEFAULT_FUEL),
 );
 assert_eq!(out.result.unwrap(), Value::Int(63));
+```
+
+## Effects (`fail`, `recover`, `finally`, `?`)
+
+klisp tracks three fixed effects in inferred effect rows (built into the
+zero-feature core for `fail` and `option`, with `io` added by the `io`
+feature):
+
+- **`io`**: performed by calling registered host commands (`io` feature) and
+  answered only by the host.
+- **`fail E`**: raised by `(fail expr)` for any boundary-typed value `E`
+  (`defdata` tagged unions are recommended for structured domain errors, and
+  `text` is also valid). Unhandled failures reach the host as
+  `CallError::Failed(Value)`.
+- **`option` via `(? expr)`**: evaluates to `x` when `expr` is `(some x)` and
+  returns `nil` from the **nearest enclosing `fn`** when `expr` is `nil`.
+  Because `option` is always handled at the enclosing `fn` boundary, it never
+  appears in a function's effect row (the function simply returns `T?`).
+
+### Inferred effect rows
+
+Effect rows are inferred without annotations for `def`, anonymous `fn`, and
+`declare`, and are row-polymorphic through higher-order functions, pipe stage
+callbacks, and `partial`:
+
+- Pure functions display with no effect clause: `(int) -> int`.
+- Concrete effects display as `! {io, fail ErrA, fail ErrB}`, with distinct
+  `fail` types ordered canonically by type name.
+- Open rows in polymorphic higher-order functions display as `! {io | e}`.
+
+### Core forms and `STANDARD_PRELUDE` macros
+
+- **`(recover expr pat1 body1 pat2 body2 ...)`**: matches the failure value
+  against `(pattern body)` clauses like `match`. Success passes through
+  unchanged, unmatched failures propagate, and any `fail E` whose type is
+  exhaustively handled leaves the effect row (partial variant matching on a
+  `defdata` leaves `fail E` in the row). `recover` never resumes the failing
+  expression.
+- **`(finally expr cleanup)`**: evaluates `expr`, runs `cleanup` on normal
+  return, `fail`, and `(? nil)` (never on runtime errors such as division by
+  zero or fuel exhaustion), discards `cleanup`'s result, and returns `expr`'s
+  value or re-raises `expr`'s failure unchanged. Its effect row is the union of
+  `expr`'s and `cleanup`'s rows.
+- **`(? expr)` inside lambdas**: `?` always returns `nil` from the **nearest
+  enclosing `fn`**. When written inside a nested lambda (such as a callback to
+  `map` or a helper closure), `(? nil)` returns `nil` from that inner lambda
+  only, not from the outer function.
+- **Prelude ergonomics (`macros` + `STANDARD_PRELUDE`)**:
+  - `(do e1 e2 ...)`: sequences expressions left-to-right and returns the last
+    value (expands to nested `let`).
+  - `(or-fail opt err)`: unwraps `(some v)` to `v` or raises `(fail err)` on
+    `nil` (composes cleanly in `->` pipelines).
+  - `(try-opt expr)`: evaluates a single-`fail` expression to `(some val)` on
+    success or `nil` on failure, bridging `fail` into `(? ...)`.
+
+```rust
+use klisp::{declare_module, CallError, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new().with_standard_prelude();
+let module = declare_module(
+    &dialect,
+    "effects_demo",
+    r#"(defdata ParseErr Empty (Bad text))
+
+       (defn parse_pos [s]
+         (cond
+           (= s "") (fail ParseErr/Empty)
+           (= s "x") (fail (ParseErr/Bad s))
+           :else 42))
+
+       (defn parse_partial [s]
+         (recover (parse_pos s)
+           ParseErr/Empty 0))
+
+       (defn parse_all [s]
+         (recover (parse_pos s)
+           ParseErr/Empty 0
+           (ParseErr/Bad _) -1))
+
+       (defn add_opts [a b]
+         (let [x (? a)
+               y (? b)]
+           (some (+ x y))))
+
+       (defn inner_lambda_q [outer inner]
+         (let [x (? outer)
+               f (fn [o] (some (+ (? o) 1)))]
+           (match (f inner)
+             nil (some x)
+             (some y) (some (+ x y)))))
+
+       (defn lookup_or_fail [m k]
+         (-> (get m k) (or-fail ParseErr/Empty)))
+
+       (defn parse_as_opt [s]
+         (let [n (? (try-opt (parse_pos s)))]
+           (some (+ n 1))))"#,
+)
+.expect("valid effects module");
+
+assert_eq!(
+    module.get("parse_pos").unwrap().signature().to_string(),
+    "(text) -> int ! {fail ParseErr}"
+);
+assert_eq!(
+    module.get("parse_partial").unwrap().signature().to_string(),
+    "(text) -> int ! {fail ParseErr}"
+);
+assert_eq!(
+    module.get("parse_all").unwrap().signature().to_string(),
+    "(text) -> int"
+);
+assert_eq!(
+    module.get("add_opts").unwrap().signature().to_string(),
+    "((option int), (option int)) -> int?"
+);
+
+let limits = Limits::unbounded(DEFAULT_FUEL);
+assert_eq!(
+    module
+        .get("parse_partial")
+        .unwrap()
+        .call(&[Value::text("x")], &limits)
+        .result,
+    Err(CallError::Failed(Value::variant(
+        "ParseErr",
+        "Bad",
+        Some(Value::text("x"))
+    )))
+);
+assert_eq!(
+    module
+        .get("parse_all")
+        .unwrap()
+        .call(&[Value::text("x")], &limits)
+        .result
+        .unwrap(),
+    Value::Int(-1)
+);
+assert_eq!(
+    module
+        .get("inner_lambda_q")
+        .unwrap()
+        .call(&[Value::some(Value::Int(10)), Value::nil()], &limits)
+        .result
+        .unwrap(),
+    Value::some(Value::Int(10))
+);
+assert_eq!(
+    module
+        .get("parse_as_opt")
+        .unwrap()
+        .call(&[Value::text("")], &limits)
+        .result
+        .unwrap(),
+    Value::nil()
+);
 ```
 
 ## Compile-time syntax literals (`syntax/text`, `syntax/line`)

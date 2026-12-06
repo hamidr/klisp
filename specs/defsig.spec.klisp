@@ -105,6 +105,91 @@
     (is (= 0 (run-nest 0)))
     (is (= 3 (run-nest 3)))))
 
+(defdata SigErr Missing (Invalid text))
+
+(defsig require-pos [int] -> int ! #{(fail SigErr)})
+(defn require-pos [n]
+  (if (<= n 0) (fail (SigErr/Invalid "non-positive")) n))
+
+(defsig fetch-required [text] -> text ! #{io (fail SigErr)})
+(defn fetch-required [k]
+  (match (lookup k)
+    nil (fail SigErr/Missing)
+    (some v) v))
+
+(defsig opt-map-eff [(fn [a] b ! e) (option a)] -> (option b) ! e)
+(defn opt-map-eff [f opt]
+  (match opt
+    nil nil
+    (some x) (some (f x))))
+
+(defsig tap-and-apply [(fn [a] b ! e) text a] -> b ! #{io | e})
+(defn tap-and-apply [f url x]
+  (do
+    (post url "tap")
+    (f x)))
+
+(defsig run-opt-pure [(option int)] -> (option int))
+(defn run-opt-pure [opt] (opt-map-eff (fn [n] (+ n 1)) opt))
+
+(defsig run-opt-fail [(option int)] -> (option int) ! #{(fail SigErr)})
+(defn run-opt-fail [opt] (opt-map-eff require-pos opt))
+
+(defsig run-opt-io [(option text)] -> (option text) ! #{io (fail SigErr)})
+(defn run-opt-io [opt] (opt-map-eff fetch-required opt))
+
+(defsig run-tap-fail [text int] -> int ! #{io (fail SigErr)})
+(defn run-tap-fail [url n] (tap-and-apply require-pos url n))
+
+(defsig nest-fail [int a] -> int ! #{(fail SigErr)})
+(defn nest-fail [n x]
+  (cond
+    (< n 0) (fail (SigErr/Invalid "negative"))
+    (= n 0) 0
+    :else (+ 1 (nest-fail (- n 1) [x x]))))
+
+(defsig run-nest-fail [int] -> int ! #{(fail SigErr)})
+(defn run-nest-fail [n] (nest-fail n "seed"))
+
+(deftest defsig-effect-rows
+  (testing "fail and io + fail closed rows"
+    (signature? "(int) -> int ! {fail SigErr}" require-pos)
+    (signature? "(text) -> text ! {io, fail SigErr}" fetch-required)
+    (is (= 5 (require-pos 5)))
+    (fails? (SigErr/Invalid "non-positive") (require-pos 0))
+    (with-commands [(lookup "k1") (some "v1")
+                    (lookup "k2") nil]
+      (is (= "v1" (fetch-required "k1")))
+      (fails? SigErr/Missing (fetch-required "k2"))))
+  (testing "nested (fn [a] b ! e) row polymorphism and ! #{io | e}"
+    (signature? "((option int)) -> int?" run-opt-pure)
+    (signature? "((option int)) -> int? ! {fail SigErr}" run-opt-fail)
+    (signature? "((option text)) -> text? ! {io, fail SigErr}" run-opt-io)
+    (signature? "(text, int) -> int ! {io, fail SigErr}" run-tap-fail)
+    (is (= (some 2) (run-opt-pure (some 1))))
+    (is (= (some 3) (run-opt-fail (some 3))))
+    (fails? (SigErr/Invalid "non-positive") (run-opt-fail (some -1)))
+    (with-commands [(lookup "ok") (some "yes")
+                    (lookup "no") nil]
+      (is (= (some "yes") (run-opt-io (some "ok"))))
+      (fails? SigErr/Missing (run-opt-io (some "no"))))
+    (with-commands [(post "u1" "tap") 200
+                    (post "u2" "tap") 200]
+      (is (= 9 (run-tap-fail "u1" 9)))
+      (fails? (SigErr/Invalid "non-positive") (run-tap-fail "u2" 0))))
+  (testing "polymorphic recursion with effect rows"
+    (signature? "(int) -> int ! {fail SigErr}" run-nest-fail)
+    (is (= 2 (run-nest-fail 2)))
+    (fails? (SigErr/Invalid "negative") (run-nest-fail -1)))
+  (testing "effect row refusals"
+    (refused? "effect" "(defsig pure-io [text] -> (option text))\n(defn pure-io [k] (lookup k))")
+    (refused? "effect" "(defsig pure-fail [int] -> int)\n(defn pure-fail [n] (fail \"nope\"))")
+    (refused? "effect" "(defsig io-only [text] -> text ! #{io})\n(defn io-only [k] (do (lookup k) (fail \"nope\")))")
+    (refused? "effect" "(defsig poly-rigid [(fn [a] b ! e) a] -> b ! e)\n(defn poly-rigid [f x] (do (fail \"extra\") (f x)))")
+    (refused? "effect" "(defsig poly-rigid-io [(fn [a] b ! e) a] -> b ! e)\n(defn poly-rigid-io [f x] (do (lookup \"k\") (f x)))")
+    (refused? "both a type variable and an effect row variable"
+      "(defsig clash [e] -> e ! e)\n(defn clash [x] x)")))
+
 (deftest defsig-refusals
   (testing "rigid polymorphism rejects over-specialization"
     (refused? "a" "(defsig id [a] -> a)\n(defn id [x] (+ x 1))")

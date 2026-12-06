@@ -1,3 +1,6 @@
+(defdata ParseErr Empty (BadInt text) (Range {:min int :max int}))
+(defdata AuthErr Denied Expired)
+
 (defn reject [why] (fail why))
 
 (defn checked-div [a b]
@@ -8,9 +11,65 @@
 (defn recover-with [fallback f]
   (recover (f) _ fallback))
 
+(defn parse-positive [s]
+  (cond
+    (= s "") (fail ParseErr/Empty)
+    (= s "bad") (fail (ParseErr/BadInt s))
+    (= s "big") (fail (ParseErr/Range {:min 1 :max 10}))
+    :else 5))
+
+(defn parse-exhaustive [s]
+  (recover (parse-positive s)
+    ParseErr/Empty 0
+    (ParseErr/BadInt _) -1
+    (ParseErr/Range {:min lo :max hi}) (+ lo hi)))
+
+(defn parse-partial [s]
+  (recover (parse-positive s)
+    ParseErr/Empty 0))
+
+(defn multi-fail [code]
+  (cond
+    (= code 0) (fail ParseErr/Empty)
+    (= code 1) (fail AuthErr/Denied)
+    :else code))
+
+(defn narrow-parse [code]
+  (recover (multi-fail code)
+    ParseErr/Empty 100
+    (ParseErr/BadInt _) 101
+    (ParseErr/Range _) 102))
+
+(defn finally-normal [key]
+  (finally (+ 1 2) (post key "cleanup")))
+
+(defn finally-on-fail ^int [key]
+  (finally (fail AuthErr/Denied) (post key "cleanup")))
+
+(defn finally-on-option [key opt]
+  (finally (some (+ (? opt) 10)) (post key "cleanup")))
+
+(defn opt-chain [a b]
+  (let [x (? a)
+        y (? b)]
+    (some (+ x y))))
+
+(defn opt-nested-lambda [outer inner]
+  (let [x (? outer)
+        f (fn [o] (some (+ (? o) 1)))
+        res (f inner)]
+    (match res
+      nil (some x)
+      (some y) (some (+ x y)))))
+
 (deftest fail-effect
   (testing "raised directly"
     (fails? "boom" (fail "boom")))
+  (testing "raised with defdata variants"
+    (fails? ParseErr/Empty (parse-positive ""))
+    (fails? (ParseErr/BadInt "bad") (parse-positive "bad"))
+    (fails? (ParseErr/Range {:min 1 :max 10}) (parse-positive "big"))
+    (is (= 5 (parse-positive "ok"))))
   (testing "raised by a helper"
     (fails? "division by zero" (checked-div 1 0))
     (is (= 3 (checked-div 6 2))))
@@ -26,12 +85,63 @@
 (deftest recover-effect
   (testing "a recovered failure no longer fails"
     (is (= 7 (recover-with 7 (fn [] (reject "boom"))))))
+  (testing "success passes through unchanged"
+    (is (= 5 (parse-exhaustive "ok")))
+    (is (= 5 (parse-partial "ok"))))
+  (testing "exhaustive defdata match removes fail from row"
+    (signature? "(text) -> int" parse-exhaustive)
+    (is (= 0 (parse-exhaustive "")))
+    (is (= -1 (parse-exhaustive "bad")))
+    (is (= 11 (parse-exhaustive "big"))))
+  (testing "partial defdata match leaves fail in row and propagates unmatched variants"
+    (signature? "(text) -> int ! {fail ParseErr}" parse-partial)
+    (is (= 0 (parse-partial "")))
+    (fails? (ParseErr/BadInt "bad") (parse-partial "bad")))
+  (testing "multi-fail canonical ordering and narrowing"
+    (signature? "(int) -> int ! {fail AuthErr, fail ParseErr}" multi-fail)
+    (signature? "(int) -> int ! {fail AuthErr}" narrow-parse)
+    (is (= 100 (narrow-parse 0)))
+    (fails? AuthErr/Denied (narrow-parse 1))
+    (is (= 42 (narrow-parse 42))))
   (testing "a failure raised by the handler escapes"
     (fails? "again"
       (recover (fail "boom") why (fail "again"))))
   (testing "the handler sees the failure text"
     (fails? "wrapped: boom"
       (recover (fail "boom") why (fail (str "wrapped: " why))))))
+
+(deftest finally-effect
+  (testing "effect row is union of body and cleanup"
+    (signature? "(text) -> int ! {io}" finally-normal)
+    (signature? "(text) -> int ! {io, fail AuthErr}"
+      finally-on-fail)
+    (signature? "(text, (option int)) -> int? ! {io}" finally-on-option))
+  (testing "runs on normal return, discards cleanup result, preserves value"
+    (with-commands [(post "k1" "cleanup") 200]
+      (is (= 3 (finally-normal "k1")))))
+  (testing "runs on fail, discards cleanup result, re-raises original failure"
+    (with-commands [(post "k2" "cleanup") 200]
+      (fails? AuthErr/Denied (finally-on-fail "k2"))))
+  (testing "runs on (? nil), discards cleanup result, preserves nil"
+    (with-commands [(post "k3" "cleanup") 200
+                    (post "k4" "cleanup") 200]
+      (is (= nil (finally-on-option "k3" nil)))
+      (is (= (some 15) (finally-on-option "k4" (some 5))))))
+  (testing "never runs on runtime errors"
+    (runtime-error? "division by zero"
+      (finally (/ 1 0) (post "never" "called")))))
+
+(deftest option-question-mark-effect
+  (testing "returns nil from enclosing fn without adding an effect to signature"
+    (signature? "((option int), (option int)) -> int?" opt-chain)
+    (is (= (some 7) (opt-chain (some 3) (some 4))))
+    (is (= nil (opt-chain nil (some 4))))
+    (is (= nil (opt-chain (some 3) nil))))
+  (testing "stops at the nearest enclosing fn when used inside a nested lambda"
+    (signature? "((option int), (option int)) -> int?" opt-nested-lambda)
+    (is (= (some 10) (opt-nested-lambda (some 10) nil)))
+    (is (= (some 15) (opt-nested-lambda (some 10) (some 4))))
+    (is (= nil (opt-nested-lambda nil (some 4))))))
 
 (deftest fails-in-local-scope
   (let [why "from a local"]
