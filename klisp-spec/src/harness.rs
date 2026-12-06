@@ -203,6 +203,9 @@ fn render_failure(file: &str, failure: &Failure) -> String {
         )),
         FailureKind::Error(message) => lines.push(format!("  error: {message}")),
         FailureKind::LimitExceeded(limit) => lines.push(format!("  limit: {limit}")),
+        FailureKind::Reserved { name } => lines.push(format!(
+            "  `{name}` is reserved by the spec runner: `spec/` names are its own commands and macros, which only its prelude may write"
+        )),
     }
     lines.join("\n")
 }

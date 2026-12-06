@@ -416,24 +416,17 @@ fn given_a_block_that_returned_when_its_command_is_issued_later_then_no_stub_ans
 }
 
 #[test]
-fn given_names_the_host_does_not_declare_or_runner_names_when_stubbed_then_each_is_an_unknown_command()
- {
+fn given_a_name_the_host_does_not_declare_when_stubbed_then_it_is_an_unknown_command() {
     let tests = run_one(
         "unknown",
         &stubbed_host(),
         r#"(deftest missing
-  (with-stubs {missing (fn [] 1)} 0))
-(deftest runner
-  (with-stubs {spec/is (fn [r] unit)} 0))"#,
+  (with-stubs {missing (fn [] 1)} 0))"#,
     );
 
     assert_eq!(
         failures(&tests[0])[0].kind,
         FailureKind::UnknownCommand("missing".to_string())
-    );
-    assert_eq!(
-        failures(&tests[1])[0].kind,
-        FailureKind::UnknownCommand("spec/is".to_string())
     );
 }
 

@@ -202,3 +202,23 @@ fn call_text(name: &str, args: &[Value]) -> String {
     let args: String = args.iter().map(|arg| format!(" {arg}")).collect();
     format!("({name}{args})")
 }
+
+#[cfg(test)]
+mod tests {
+    use klisp::Dialect;
+
+    use super::Script;
+    use crate::FailureKind;
+    use crate::deftest::spec_dialect;
+
+    #[test]
+    fn given_a_runner_command_the_spec_dialect_declares_when_scripted_then_it_is_an_unknown_command()
+     {
+        let dialect = spec_dialect(&Dialect::new());
+
+        assert_eq!(
+            Script::parse("[(spec/leave) unit]", dialect.commands()).err(),
+            Some(FailureKind::UnknownCommand("spec/leave".to_string()))
+        );
+    }
+}

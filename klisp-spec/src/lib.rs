@@ -14,6 +14,7 @@ mod meter;
 #[cfg(feature = "pipe")]
 mod pipes;
 mod placement;
+mod reserved;
 mod script;
 mod stubs;
 
@@ -50,7 +51,8 @@ pub struct FileReport {
     /// Every top-level `deftest` in source order; empty when the file was refused.
     pub tests: Vec<TestReport>,
     /// Authoring errors outside any `deftest`, such as a `runtime-error?` in a
-    /// helper function or a macro template, in the spec file first and then in
+    /// helper function or a macro template, and every `spec/` name written
+    /// anywhere ([`FailureKind::Reserved`]), in the spec file first and then in
     /// each included fixture in include order; empty when the file was refused.
     /// A fixture included by several spec files is reported under each of them.
     pub failures: Vec<FileFailure>,
@@ -183,7 +185,9 @@ pub enum FailureKind {
     /// A `with-commands` script or a `with-stubs` map names a command (or, for
     /// `with-stubs`, a pipe source) the host dialect does not declare, or a
     /// runner command in the `spec/` namespace, which can never be scripted or
-    /// stubbed. The `deftest` stops before the body runs.
+    /// stubbed (a `spec/` name written in the spec is refused before anything
+    /// runs as [`FailureKind::Reserved`]). The `deftest` stops before the body
+    /// runs.
     UnknownCommand(String),
     /// A `with-commands` script answers a command with a literal outside that
     /// command's declared result type. The `deftest` stops before the body runs.
@@ -218,13 +222,30 @@ pub enum FailureKind {
     /// failure at an `include`, the runner could not read that fixture to check
     /// it for misplaced forms although klisp declared the spec file. A
     /// `with-fuel` amount larger than its enclosing budget, which would not
-    /// lower it, stops the `deftest` here too before the body runs.
+    /// lower it, stops the `deftest` here too before the body runs. Every
+    /// `deftest` of a spec file that, or whose fixtures, write a
+    /// [`FailureKind::Reserved`] name fails here without running, with a
+    /// message starting `not run: `.
     Error(String),
     /// The `deftest` ran out of a limit and stopped there; it never passes. The
     /// failure's assertion and line name the budget that ran out: the `deftest`
     /// for its own fuel, memory or command cap, or the `(with-fuel n ...)` block
     /// whose fuel ran out.
     LimitExceeded(Limit),
+    /// The spec file or a fixture it includes writes a `spec/` name, which
+    /// only the spec prelude may write, or a `defdata` whose constructors
+    /// land in `spec/`, found by reading the source before anything runs.
+    /// Reported as a file-level failure at the file and line where the name
+    /// is written; while any exists, no `deftest` in the spec file runs, and
+    /// each fails with a [`FailureKind::Error`] saying so. Defining or
+    /// binding any other name the runner reserves is refused by klisp
+    /// itself, see [`run`].
+    #[non_exhaustive]
+    Reserved {
+        /// The `spec/` name as written, or a `defdata` constructor's
+        /// qualified name.
+        name: String,
+    },
 }
 
 /// Fuel a `deftest` may spend in all, across its own steps, its `with-stubs`
@@ -309,7 +330,10 @@ pub struct Report {
 /// `(refused? "<diagnostic text>" "<source>")` declares `<source>` as a fresh
 /// module with the spec dialect, its confined `include` loader included, and
 /// passes when declaration fails with a diagnostic message containing the
-/// expected text. Both arguments of each must be text literals; the runner
+/// expected text. The spec dialect reserves the runner's names (see
+/// Reserved names below), so a `<source>` that defines or binds one is
+/// refused for that reason, with a diagnostic saying the name is reserved.
+/// Both arguments of each must be text literals; the runner
 /// decodes their `\"`, `\\`, `\n`, `\r` and `\t` escapes and rejects anything
 /// else, and empty diagnostic text, as [`FailureKind::NotLiteral`].
 ///
@@ -377,8 +401,9 @@ pub struct Report {
 /// the `deftest` goes on; a later command is no longer answered by it. A
 /// script that is not command and literal pairs, or whose arguments do not fit
 /// the declared parameters, fails as [`FailureKind::NotLiteral`], a name the
-/// host dialect does not declare (or a `spec/` name) as
-/// [`FailureKind::UnknownCommand`], and an answer outside the declared result
+/// host dialect does not declare as [`FailureKind::UnknownCommand`] (a `spec/`
+/// name is refused before anything runs, see Reserved names below), and an
+/// answer outside the declared result
 /// type as [`FailureKind::AnswerType`]; each stops the `deftest` before the
 /// body runs. `with-commands` works anywhere `is` does, including `testing`,
 /// `let` and callbacks, and several may run in sequence; one nested inside
@@ -406,13 +431,17 @@ pub struct Report {
 /// [`FailureKind::Misplaced`] before anything runs, as for `runtime-error?`. A
 /// `with-stubs` that a macro or a fixture produces at run time, which the
 /// source walk cannot see, stops the `deftest` with a [`FailureKind::Error`]
-/// at the `deftest`'s line. `runtime-error?` stays misplaced inside a
+/// at the `deftest`'s line: the runner opens a block only when it matches,
+/// by line and stubs text, a block written directly in that same `deftest`,
+/// and each written block opens once, so a macro-made block cannot borrow
+/// the identity of a written one, in its own `deftest` or another.
+/// `runtime-error?` stays misplaced inside a
 /// `with-stubs` or `with-commands` body. A stub returns
 /// the command's declared result type, `nil` or `(some x)` for an option
 /// result, or for a pipe source a list of the declared element type. klisp
 /// type-checks each stub against that type when the block opens; a stub that
-/// does not declare fails as [`FailureKind::StubRefused`], an undeclared or
-/// `spec/` name as [`FailureKind::UnknownCommand`], and stubs that are not a map
+/// does not declare fails as [`FailureKind::StubRefused`], an undeclared name
+/// as [`FailureKind::UnknownCommand`], and stubs that are not a map
 /// keyed by names, or naming one twice, as [`FailureKind::NotLiteral`]; each
 /// stops the `deftest`
 /// before the body runs. A stub that ends in a runtime error fails its command
@@ -467,6 +496,40 @@ pub struct Report {
 /// files that do not end in `.spec.klisp` are not run as specs. A `deftest`
 /// produced by a macro, or one that compiles to no deftest function, is
 /// reported as a [`FailureKind::Error`].
+///
+/// Reserved names: the runner is the oracle only while the assertions it
+/// answers are its own. Its dialect therefore reserves, through
+/// [`klisp::Dialect::reserve_names`], every name the spec prelude
+/// defines or its templates call (`deftest`, `testing`, `is`, `signature?`,
+/// `refused?`, `runtime-error?`, `fails?`, `with-commands`, `with-stubs`,
+/// `with-fuel`, and `let`, `fn`, `def`, `!`, `some`, `io/catch`, `io/then`,
+/// `io/done`, `io/fail`, `io/map`, `syntax/text`, `syntax/line`) together
+/// with the `spec/` names its templates call. klisp itself then refuses a
+/// spec file whose source, or a fixture it includes, defines or binds one,
+/// written or produced by a macro: as the name of a `defsyntax`, `def`,
+/// `defn` or `deftest`, a `deftype` or `defdata` type or constructor, a
+/// `let` or `loop` local, a `fn` parameter or a `match` pattern variable,
+/// wherever klisp lowers that form as code. That includes a binder a user
+/// macro's template introduces itself, which hygiene would otherwise
+/// rename out of sight: it is refused at the template's line when the
+/// macro is used. Only the spec prelude's own templates are exempt. The
+/// file is
+/// [`Outcome::Refused`] with klisp's diagnostic, which names the reserved
+/// name, the file and the line, and none of its `deftest`s runs. Calling a
+/// reserved name, or passing it as a value as in `(io/then a io/done)`,
+/// stays allowed: no definition or binding can give it another meaning. The
+/// list is read from the spec prelude itself. Names that only contain a
+/// reserved word, such as `is-even`, are not reserved.
+///
+/// Any `spec/` name written anywhere in a spec file or a fixture it
+/// includes (the runner's own commands and macros, which only the spec
+/// prelude may write) is refused as well, read from the source before
+/// anything runs, as is a `defdata` whose constructors land in `spec/`.
+/// Macros cannot make a new `spec/` name, so a `spec/` call the module
+/// makes is always written somewhere. Each goes to [`FileReport::failures`]
+/// as [`FailureKind::Reserved`] with the file and line it is written at,
+/// and no `deftest` of that spec file runs: each fails with a
+/// [`FailureKind::Error`] starting `not run: `.
 ///
 /// # Errors
 ///

@@ -5,6 +5,7 @@ use klisp::{Syntax, SyntaxKind};
 
 use crate::closure::{Closure, SourceFile, call_parts};
 use crate::literal::unescape;
+use crate::reserved::runner_names_written;
 use crate::{Failure, FailureKind, FileFailure};
 
 const RUNTIME_ERROR: &str = "runtime-error?";
@@ -20,10 +21,12 @@ pub(crate) struct Placement {
     pub(crate) deftests: BTreeMap<String, Vec<Failure>>,
     pub(crate) outside: Vec<FileFailure>,
     pub(crate) direct_stubs: DirectStubs,
+    pub(crate) reserved_written: bool,
 }
 
 pub(crate) fn misplaced_forms(closure: &Closure) -> Placement {
     let mut placement = Placement::default();
+    placement.add_reserved(&closure.spec);
     for (form, line) in &closure.spec.forms {
         let mut walk = Walk::new(form, *line);
         match deftest_parts(form) {
@@ -49,6 +52,7 @@ pub(crate) fn misplaced_forms(closure: &Closure) -> Placement {
         }
     }
     for fixture in &closure.fixtures {
+        placement.add_reserved(fixture);
         for (form, line) in &fixture.forms {
             let mut walk = Walk::new(form, *line);
             walk.nested(form);
@@ -60,6 +64,12 @@ pub(crate) fn misplaced_forms(closure: &Closure) -> Placement {
 }
 
 impl Placement {
+    fn add_reserved(&mut self, file: &SourceFile) {
+        let found = runner_names_written(file);
+        self.reserved_written |= !found.is_empty();
+        self.add_outside(file, found);
+    }
+
     fn add_outside(&mut self, file: &SourceFile, found: Vec<Failure>) {
         self.outside
             .extend(found.into_iter().map(|failure| FileFailure {

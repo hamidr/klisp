@@ -166,3 +166,23 @@ fn fresh_names(taken: &BTreeSet<Arc<str>>, count: usize) -> Vec<String> {
         .take(count)
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use klisp::Dialect;
+
+    use super::answered;
+    use crate::FailureKind;
+    use crate::deftest::spec_dialect;
+
+    #[test]
+    fn given_a_runner_command_the_spec_dialect_declares_when_stubbed_then_it_is_an_unknown_command()
+    {
+        let dialect = spec_dialect(&Dialect::new());
+
+        assert_eq!(
+            answered(&dialect, "spec/is").err(),
+            Some(FailureKind::UnknownCommand("spec/is".to_string()))
+        );
+    }
+}

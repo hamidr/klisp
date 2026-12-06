@@ -342,25 +342,6 @@ fn given_a_deftest_produced_by_a_user_macro_when_run_then_it_is_reported_as_an_e
 }
 
 #[test]
-fn given_a_deftest_form_that_compiles_to_no_deftest_function_when_run_then_it_is_reported_as_an_error()
- {
-    let tests = run_one(
-        "uncompiled",
-        &Dialect::new(),
-        "(defsyntax deftest\n  ([?name ?body ...] (def helper (fn [] 1))))\n(deftest shadowed\n  (is true))",
-    );
-
-    assert_eq!(tests.len(), 1);
-    assert_eq!((tests[0].name.as_str(), tests[0].line), ("shadowed", 3));
-    let failed = failures(&tests[0]);
-    assert!(
-        matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("no deftest function")),
-        "{:?}",
-        failed[0].kind
-    );
-}
-
-#[test]
 fn given_more_assertions_than_the_default_step_limit_when_run_then_all_are_answered() {
     let body: String = (0..40).map(|i| format!("\n  (is (= {i} {i}))")).collect();
     let tests = run_one(
@@ -1420,17 +1401,14 @@ fn given_runner_commands_inside_the_body_when_run_then_they_never_count_toward_t
 }
 
 #[test]
-fn given_a_scripted_name_the_host_does_not_declare_or_a_runner_command_when_run_then_it_is_reported_as_unknown()
- {
+fn given_a_scripted_name_the_host_does_not_declare_when_run_then_it_is_reported_as_unknown() {
     let tests = run_one(
         "script-unknown",
         &scripted_host(),
         r#"(deftest typo
   (with-commands [(psot "u" "hi") 201]
     (! (post "u" "hi")))
-  (is (= 1 2)))
-(deftest runner
-  (with-commands [(spec/leave) unit] 0))"#,
+  (is (= 1 2)))"#,
     );
 
     assert_eq!(
@@ -1440,15 +1418,6 @@ fn given_a_scripted_name_the_host_does_not_declare_or_a_runner_command_when_run_
             &[],
             2,
             FailureKind::UnknownCommand("psot".to_string()),
-        )]
-    );
-    assert_eq!(
-        failures(&tests[1]),
-        &[script_failure(
-            "[(spec/leave) unit]",
-            &[],
-            6,
-            FailureKind::UnknownCommand("spec/leave".to_string()),
         )]
     );
 }
@@ -1629,27 +1598,6 @@ fn given_a_block_left_by_a_caught_failure_after_its_whole_script_when_another_bl
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
-}
-
-#[test]
-fn given_a_script_still_open_when_the_deftest_returns_then_the_deftest_fails_at_the_block() {
-    let tests = run_one(
-        "script-open-at-end",
-        &scripted_host(),
-        "(deftest open\n  (! (spec/with-commands {:script \"[]\" :line 2})))",
-    );
-
-    assert_eq!(
-        failures(&tests[0]),
-        &[script_failure(
-            "[]",
-            &[],
-            2,
-            FailureKind::Error(
-                "the with-commands body was left before the block ended".to_string()
-            ),
-        )]
-    );
 }
 
 #[test]

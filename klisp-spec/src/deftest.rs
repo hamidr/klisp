@@ -10,11 +10,14 @@ use crate::closure::{Closure, collect_symbols, top_level_forms};
 use crate::literal::{expected_value, symbol_name, text_literal};
 use crate::meter::{Exhausted, Grant, Halt, Meter, Owner};
 use crate::placement::{DirectStubs, Placement, deftest_parts, misplaced_forms};
+use crate::reserved::prelude_names;
 use crate::script::{Answer, Script};
 use crate::stubs::{Lift, StubFrame, stub_for};
 use crate::{Failure, FailureKind, FileFailure, Limit, OUT_OF_FUEL, TestOutcome, TestReport};
 
-const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
+pub(crate) const SPEC_PRELUDE: &str = include_str!("../prelude/spec.klisp");
+const NOT_RUN: &str =
+    "not run: the spec file or a fixture it includes writes a name reserved by the spec runner";
 pub(crate) const RUNNER_NAMESPACE: &str = "spec/";
 const DEFTEST_MARKER: &str = "spec/deftest";
 const REFUSED_MODULE: &str = "refused?";
@@ -38,6 +41,7 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
     let dialect = host
         .clone()
         .prelude(SPEC_PRELUDE)
+        .reserve_names(prelude_names(SPEC_PRELUDE))
         .command(CommandSig::new(DEFTEST_MARKER, vec![], CommandType::unit()))
         .command(CommandSig::new(
             "spec/enter",
@@ -87,6 +91,7 @@ pub(crate) fn run_deftests(
         deftests: mut misplaced,
         outside,
         direct_stubs,
+        reserved_written,
     } = misplaced_forms(&closure);
     let spec = Spec {
         dialect,
@@ -102,7 +107,11 @@ pub(crate) fn run_deftests(
         .map(|(name, function)| (name.as_str(), function))
         .collect();
     let forms = &closure.spec.forms;
-    let mut reports = written_deftests(spec, forms, &deftests, &mut misplaced);
+    let mut reports = if reserved_written {
+        not_run(forms)
+    } else {
+        written_deftests(spec, forms, &deftests, &mut misplaced)
+    };
     reports.extend(macro_deftests(forms, &deftests, &reports));
     reports.sort_by_key(|report| report.line);
     (reports, outside)
@@ -125,6 +134,18 @@ struct Spec<'a> {
     source: &'a str,
     taken: &'a BTreeSet<Arc<str>>,
     direct_stubs: &'a DirectStubs,
+}
+
+fn not_run(forms: &[(Syntax, u32)]) -> Vec<TestReport> {
+    forms
+        .iter()
+        .filter_map(|(form, line)| Some((deftest_parts(form)?.0, *line)))
+        .map(|(name, line)| TestReport {
+            outcome: error_outcome(&name, line, NOT_RUN.to_string()),
+            name,
+            line,
+        })
+        .collect()
 }
 
 fn written_deftests(
@@ -192,12 +213,6 @@ fn error_outcome(name: &str, line: u32, message: String) -> TestOutcome {
     }])
 }
 
-fn is_deftest_function(function: &CompiledFn) -> bool {
-    function
-        .expanded()
-        .contains(&format!("(! ({DEFTEST_MARKER}))"))
-}
-
 fn mentions(form: &Syntax, name: &str) -> bool {
     match &form.kind {
         SyntaxKind::Symbol(symbol) => symbol.as_ref() == name,
@@ -210,6 +225,12 @@ fn mentions(form: &Syntax, name: &str) -> bool {
         SyntaxKind::Quote(inner) => mentions(inner, name),
         _ => false,
     }
+}
+
+fn is_deftest_function(function: &CompiledFn) -> bool {
+    function
+        .expanded()
+        .contains(&format!("(! ({DEFTEST_MARKER}))"))
 }
 
 enum Stop {
@@ -834,9 +855,73 @@ mod tests {
         BoundaryType, CommandSig, CommandType, Dialect, Journal, StepResult, Value, declare_module,
     };
 
-    use super::{DeftestRun, Spec, spec_dialect};
+    use super::{DeftestRun, Spec, run_deftests, spec_dialect};
     use crate::meter::Meter;
-    use crate::{Failure, FailureKind};
+    use crate::{Failure, FailureKind, TestOutcome};
+
+    fn declared(dialect: &Dialect, source: &str) -> BTreeMap<String, Arc<klisp::CompiledFn>> {
+        declare_module(dialect, "one", source)
+            .unwrap()
+            .into_functions()
+            .into_iter()
+            .map(|(name, function)| (name, Arc::new(function)))
+            .collect()
+    }
+
+    #[test]
+    fn given_a_written_deftest_that_compiled_to_no_deftest_function_when_run_then_it_is_reported_as_an_error()
+     {
+        let dialect = spec_dialect(&Dialect::new());
+        let no_fixtures =
+            |name: &str| -> Result<String, String> { Err(format!("`{name}` not found")) };
+
+        let (reports, failures) = run_deftests(
+            &dialect,
+            "one",
+            &BTreeMap::new(),
+            "(deftest shadowed\n  (is true))",
+            &no_fixtures,
+        );
+
+        assert_eq!(failures, vec![]);
+        assert_eq!(reports.len(), 1);
+        assert_eq!((reports[0].name.as_str(), reports[0].line), ("shadowed", 1));
+        assert!(
+            matches!(&reports[0].outcome, TestOutcome::Failed(failed) if matches!(&failed[0].kind, FailureKind::Error(message) if message.contains("no deftest function"))),
+            "{:?}",
+            reports[0].outcome
+        );
+    }
+
+    #[test]
+    fn given_a_script_still_open_when_the_deftest_returns_then_the_deftest_fails_at_the_block() {
+        let dialect = spec_dialect(&Dialect::new());
+        let source = "(deftest open\n  (! (spec/with-commands {:script \"[]\" :line 2})))";
+        let functions = declared(&dialect, source);
+        let taken = BTreeSet::new();
+        let spec = Spec {
+            dialect: &dialect,
+            name: "one",
+            functions: &functions,
+            source,
+            taken: &taken,
+            direct_stubs: &BTreeMap::new(),
+        };
+
+        let outcome = DeftestRun::new(spec, "open", 1).run(&functions["open"]);
+
+        assert_eq!(
+            outcome,
+            TestOutcome::Failed(vec![Failure {
+                assertion: "(with-commands [] ...)".to_string(),
+                path: vec![],
+                line: 2,
+                kind: FailureKind::Error(
+                    "the with-commands body was left before the block ended".to_string()
+                ),
+            }])
+        );
+    }
 
     #[test]
     fn given_a_host_command_journaled_as_failed_when_fails_is_asserted_then_its_error_text_is_the_failure()
@@ -848,12 +933,7 @@ mod tests {
         ));
         let dialect = spec_dialect(&host);
         let source = "(deftest posts\n  (fails? \"refused\" (post \"a\"))\n  (fails? \"other\" (post \"b\")))";
-        let functions: BTreeMap<String, Arc<_>> = declare_module(&dialect, "one", source)
-            .unwrap()
-            .into_functions()
-            .into_iter()
-            .map(|(name, function)| (name, Arc::new(function)))
-            .collect();
+        let functions = declared(&dialect, source);
         let function = &functions["posts"];
         let taken = BTreeSet::new();
         let spec = Spec {
