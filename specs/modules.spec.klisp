@@ -1,0 +1,82 @@
+(deftype UserId int)
+(deftype Email text)
+(deftype User {:id UserId :email Email})
+(deftype Named (open {:email Email}))
+
+(defdata Color Red Green Blue)
+(defdata Shape (Circle float) (Rect [float float]))
+(defdata Box (Wrap int))
+
+(defsyntax mk-const
+  ([?name ?val]
+   (def ?name (fn [] ?val))))
+
+(defsyntax match-color
+  ([?c ?r ?g ?b]
+   (let [x ?c]
+     (match x
+       Color/Red ?r
+       Color/Green ?g
+       Color/Blue ?b))))
+
+(mk-const forty-two 42)
+
+(defn is-even ^bool [^int n]
+  (if (= n 0) true (is-odd (- n 1))))
+
+(defn is-odd ^bool [^int n]
+  (if (= n 0) false (is-even (- n 1))))
+
+(defn user-email ^Email [^User u] (:email u))
+(defn named-email [^Named r] (:email r))
+(defn quoted-map-val [] {:xs '(1 2 3)})
+
+(defn shape-area ^float [^Shape s]
+  (match s
+    (Shape/Circle r) (* 3.0 (* r r))
+    (Shape/Rect [w h]) (* w h)))
+
+(defn color-code ^int [^Color c]
+  (match-color c 1 2 3))
+
+(defn unbox ^int [^Box b]
+  (match b (Box/Wrap n) n))
+
+(deftest module-cross-calls-and-top-level-macros
+  (is (= true (is-even 6)))
+  (is (= false (is-even 5)))
+  (is (= true (is-odd 5)))
+  (is (= 42 (forty-two)))
+  (is (= {:xs '(1 2 3)} (quoted-map-val)))
+  (let [add5 (partial + 5)]
+    (is (= 9 (add5 4))))
+  (refused? "unknown module form" "(+ 1 2)"))
+
+(deftest deftype-aliases-and-row-polymorphism
+  (signature? "({:email text :id int}) -> text" user-email)
+  (signature? "({:email text, ...}) -> text" named-email)
+  (is (= "a@b.test" (user-email {:id 1 :email "a@b.test"})))
+  (is (= "c@d.test" (named-email {:email "c@d.test" :extra 1})))
+  (refused? "cyclic type definition" "(deftype Loop Loop) (def f (fn [^Loop x] x))")
+  (refused? "duplicate" "(deftype Id int) (deftype Id text) (def f (fn [^Id x] x))")
+  (refused? "unknown" "(deftype User {:id Missing}) (def f (fn [^User x] x))")
+  (refused? "open" "(deftype Ev (open {:email text})) (def f (fn ^Ev [e] e))"))
+
+(deftest defdata-variants-match-and-hygiene
+  (signature? "(Shape) -> float" shape-area)
+  (signature? "(Color) -> int" color-code)
+  (signature? "(Box) -> int" unbox)
+  (is (= 12.0 (shape-area (Shape/Circle 2.0))))
+  (is (= 6.0 (shape-area (Shape/Rect [2.0 3.0]))))
+  (is (= 1 (color-code Color/Red)))
+  (is (= 2 (color-code Color/Green)))
+  (is (= 3 (color-code Color/Blue)))
+  (is (= 9 (unbox (Box/Wrap 9))))
+  (let [wrap Box/Wrap]
+    (is (= 7 (unbox (wrap 7)))))
+  (is (= true (= Color/Red Color/Red)))
+  (is (= false (= Color/Red Color/Blue)))
+  (refused? "duplicate" "(defdata E A A) (def f (fn [^E x] x))")
+  (refused? "at least one" "(defdata Empty) (def f (fn [x] x))")
+  (refused? "not exhaustive" "(defdata C R G B) (def f (fn [^C c] (match c C/R 1 C/G 2)))")
+  (refused? "unreachable" "(defdata C R G) (def f (fn [^C c] (match c _ 1 C/R 2)))"))
