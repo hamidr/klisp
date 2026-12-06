@@ -5,9 +5,10 @@ Requires the `modules`, `include`, and/or `fs-loader` Cargo features.
 ## Multi-function modules (`modules`)
 
 `declare_module` compiles a source containing `(def name (fn ...))`
-definitions (with mutual recursion), `(deftype Name TypeExpr)` structural type
-aliases, `(defdata Name Variant...)` nominal tagged unions and newtypes, and
-optional `defsyntax` / `include` forms. Functions whose inferred signatures are
+definitions (with mutual recursion), `(defsig name [P...] -> R)` top-level
+function signatures, `(deftype Name TypeExpr)` structural type aliases,
+`(defdata Name Variant...)` nominal tagged unions and newtypes, and optional
+`defsyntax` / `include` forms. Functions whose inferred signatures are
 valid boundary types (including `unit`, nominal `defdata` enums, and
 parameter-position open records) are exported on the returned `Module`
 (`module.get(name)`); helpers with non-boundary signatures (such as unresolved
@@ -67,7 +68,7 @@ single-function `declare_with` declarations with the `include` feature):
 - Aliases may reference earlier or later `deftype` definitions as long as there
   are no cycles. Cyclic aliases, duplicate type names, unknown type names, and
   names shadowing builtin type constructors (`int`, `float`, `text`, `bool`,
-  `unit`, `option`, `list`, `map`, `set`, `io`, `pipe`, `open`, `_`) are
+  `char`, `unit`, `option`, `list`, `map`, `set`, `io`, `pipe`, `open`, `_`) are
   compile-time `Diagnostic` errors. Aliases are monomorphic in v1.
 - A `deftype` may alias a top-level `(io T)` or `(io _)` (valid only in
   top-level return position; still rejected in parameter or nested container
@@ -191,4 +192,190 @@ assert_eq!(
     module.get("echo").unwrap().signature().to_string(),
     "(int) -> (io int)",
 );
+```
+
+## Top-level function signatures (`defsig`)
+
+`(defsig name [P1 P2 ...] -> R)` attaches a Haskell-style type signature to a
+top-level `def` (or `defn`) inside a module (`modules` feature only; refused in
+single-function `declare_with` and non-module `include`d files):
+
+- **Supported types**: every `^` hint type (`int`, `float`, `text`, `bool`,
+  `char`, `unit`, `(option T)`, `(list T)`, `(map K V)`, `(set K)`,
+  `[T1 T2 ...]`, `{:k T ...}`, `(open {:k T ...})`, `(pipe T)`, `(io T)`,
+  `(io _)`, `deftype` aliases, and `defdata` enums), plus nested higher-order
+  function types `(fn [A B ...] R)` and implicit polymorphic type variables.
+- **Concrete map and set keys**: in `(map K V)` and `(set K)`, `K` must resolve
+  to a concrete key type (`int`, `bool`, or `text`); type variables in key
+  position are rejected.
+- **Rigid open rows and IO returns**:
+  - `(open {:k T ...})` is allowed only in parameter positions (refused in
+    return position) and uses a **rigid row**, so the function body may only
+    read fields promised in the signature while callers may still pass wider
+    records.
+  - `(io T)` and `(io _)` are allowed only at the top level of the return type,
+    enabling direct-style `!` / `io/await` just like `^(io T)` and `^(io _)`.
+- **Rigid type variables vs named types**:
+  - Any lowercase-initial symbol that is not a builtin type (`int`, `float`,
+    `text`, `bool`, `char`, `unit`, `_`) or an in-scope `deftype` / `defdata`
+    name is implicitly quantified as a rigid (skolem) type variable (`a`, `b`,
+    `elem`). Because rigid variables unify only with themselves,
+    `(defsig id [a] -> a)` rejects `(defn id [x] (+ x 1))`, while concrete
+    signatures specialize polymorphic bodies (`(defsig id-int [int] -> int)`)
+    or disambiguate `nil` (`(defsig no-user [] -> (option int))`).
+  - Any uppercase-initial symbol must resolve to an in-scope `deftype` or
+    `defdata` (typos such as `Usre` are compile-time diagnostics).
+- **Order-independence, `include`, and `^` hints**:
+  - A `defsig` may appear before or after its `def`, and inside `include`d
+    module files alongside its `def`.
+  - Orphan `defsig` (no matching `def`), duplicate `defsig`, arity mismatch,
+    and signatures naming reserved symbols (`Dialect::reserve_names`) are
+    compile-time `Diagnostic` errors.
+  - Mixing `defsig` with inline parameter or return `^` hints on the same `def`
+    is refused so each function has a single source of truth.
+- **Polymorphic recursion**: every `defsig` is entered into the type
+  environment as a polymorphic scheme before checking module SCCs, allowing
+  recursive and mutually recursive functions to call themselves at different
+  type instantiations.
+
+```klisp
+(deftype User {:email text :age int})
+
+(defsig no-user [] -> (option int))
+(defn no-user [] nil)
+
+(defsig same-char [char char] -> bool)
+(defn same-char [a b] (= a b))
+
+(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(defn opt-map [f opt]
+  (match opt
+    nil nil
+    (some x) (some (f x))))
+
+(defsig get-email [(open {:email text})] -> text)
+(defn get-email [u] (:email u))
+
+(defsig ping [text] -> (io unit))
+(defn ping [_] (io/done unit))
+
+(defn after-sig [x] x)
+(defsig after-sig [text] -> text)
+
+(defsig nest [int a] -> int)
+(defn nest [n x]
+  (if (<= n 0)
+    0
+    (+ 1 (nest (- n 1) [x x]))))
+
+(defsig run-nest [int] -> int)
+(defn run-nest [n] (nest n "seed"))
+
+(defsig bump-opt [(option int)] -> (option int))
+(defn bump-opt [opt] (opt-map (fn [n] (+ n 1)) opt))
+```
+
+```klisp
+(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(defn opt-map [f opt]
+  (match opt
+    nil nil
+    (some x) (some (f x))))
+
+(defsig nest [int a] -> int)
+(defn nest [n x]
+  (if (<= n 0)
+    0
+    (+ 1 (nest (- n 1) [x x]))))
+
+(deftest defsig-behaviour
+  (is (= (some 2) (opt-map (fn [n] (+ n 1)) (some 1))))
+  (is (= 3 (nest 3 "seed")))
+  (refused? "a" "(defsig id [a] -> a)\n(defn id [x] (+ x 1))")
+  (refused? "age" "(defsig f [(open {:email text})] -> text)\n(defn f [u] (:age u))")
+  (refused? "hint" "(defsig f [int] -> int)\n(defn f [^int x] x)"))
+```
+
+```rust
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+let dialect = Dialect::new()
+    .with_standard_prelude()
+    .with_loader(|name| match name {
+        "helpers.klisp" => Ok(r#"
+            (defsig opt-map [(fn [a] b) (option a)] -> (option b))
+            (defn opt-map [f opt]
+              (match opt
+                nil nil
+                (some x) (some (f x))))
+        "#
+        .to_string()),
+        other => Err(format!("unknown include: {other}")),
+    });
+
+let module = declare_module(
+    &dialect,
+    "sigs",
+    r#"(include "helpers.klisp")
+       (defsig no-user [] -> (option int))
+       (defn no-user [] nil)
+
+       (defsig inc-opt [(option int)] -> (option int))
+       (defn inc-opt [opt] (opt-map (fn [n] (+ n 1)) opt))
+
+       (defsig get-email [(open {:email text})] -> text)
+       (defn get-email [u] (:email u))
+
+       (defsig nest [int a] -> int)
+       (defn nest [n x]
+         (if (<= n 0) 0 (+ 1 (nest (- n 1) [x x]))))
+
+       (defsig run-nest [int] -> int)
+       (defn run-nest [n] (nest n "seed"))"#,
+)
+.expect("valid defsig module");
+
+assert_eq!(module.get("no-user").unwrap().signature().to_string(), "() -> int?");
+assert_eq!(
+    module.get("get-email").unwrap().signature().to_string(),
+    "({:email text, ...}) -> text",
+);
+
+let ev = Value::record(BTreeMap::from([
+    (Arc::from("email"), Value::text("ada@example.test")),
+    (Arc::from("age"), Value::Int(30)),
+]));
+let email = module
+    .get("get-email")
+    .unwrap()
+    .call(&[ev], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(email.result.unwrap(), Value::text("ada@example.test"));
+
+let depth = module
+    .get("run-nest")
+    .unwrap()
+    .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(depth.result.unwrap(), Value::Int(3));
+
+// Rigid type variables, rigid open rows, and mixed ^ hints are rejected.
+assert!(declare_module(
+    &dialect,
+    "bad_poly",
+    "(defsig id [a] -> a)\n(defn id [x] (+ x 1))",
+)
+.is_err());
+assert!(declare_module(
+    &dialect,
+    "bad_row",
+    "(defsig get-email [(open {:email text})] -> text)\n(defn get-email [u] (:age u))",
+)
+.is_err());
+assert!(declare_module(
+    &dialect,
+    "bad_mix",
+    "(defsig id-int [int] -> int)\n(defn id-int [^int x] x)",
+)
+.is_err());
 ```

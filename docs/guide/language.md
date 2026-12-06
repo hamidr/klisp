@@ -55,9 +55,9 @@ Inside functions and across internal helpers, klisp supports:
   `(cons h t)`, tuples, structural records, and `defdata` `Enum/Variant`
   constructors (with type-directed exhaustiveness checking and refutable nested
   sub-patterns).
-- Feature-gated top-level forms: `defsyntax` (`macros`), `def` (`modules`),
-  `deftype` and `defdata` (`modules` and `include`d files), and `include`
-  (`include`).
+- Feature-gated top-level forms: `defsyntax` (`macros`), `def` and `defsig`
+  (`modules`), `deftype` and `defdata` (`modules` and `include`d files), and
+  `include` (`include`).
 
 ## Type annotations and `deftype` aliases
 
@@ -68,7 +68,7 @@ mismatches directly on the offending expression.
 
 Surface syntax after `^` matches `Signature::Display`:
 
-- **Scalars**: `^int`, `^float`, `^text`, `^bool`, `^unit`.
+- **Scalars**: `^int`, `^float`, `^text`, `^bool`, `^char`, `^unit`.
 - **Containers**:
   - `^(option T)`
   - `^(list T)`
@@ -96,7 +96,10 @@ Surface syntax after `^` matches `Signature::Display`:
 - **Named types and aliases**: any `deftype` alias or `defdata` enum name in
   scope works at top level (`^User`, `^Event`) and nested inside compound
   annotations (`^(io (option User))`, `^(list Event)`).
-- Higher-order function type annotations (`^(fn [...] ...)`) are not supported.
+- Higher-order function type annotations (`^(fn [...] ...)`) and polymorphic
+  type variables are not supported in inline `^` hints; use top-level
+  `(defsig name [P...] -> R)` in modules instead (see
+  [Modules and Includes](modules.md#top-level-function-signatures-defsig)).
 
 ### Structural `(deftype Name TypeExpr)` aliases
 
@@ -114,7 +117,7 @@ single-function `declare_with` scripts):
   positions after expansion.
 - **Monomorphic and non-recursive**: cyclic aliases, duplicate type names,
   unknown type names, and names shadowing builtin type constructors (`int`,
-  `float`, `text`, `bool`, `unit`, `option`, `list`, `map`, `set`, `io`,
+  `float`, `text`, `bool`, `char`, `unit`, `option`, `list`, `map`, `set`, `io`,
   `pipe`, `open`, `_`) are rejected at compile time with a `Diagnostic`.
 
 See [Modules and Includes](modules.md#structural-type-aliases-deftype) for
