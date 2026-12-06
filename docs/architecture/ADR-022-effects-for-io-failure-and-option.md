@@ -55,7 +55,8 @@ that cross the host boundary.
    distinct `fail E` entries, ordered canonically by type name. Signatures
    display `(text) -> int ! {io, fail ErrA, fail ErrB}`, and an open row as
    `! {io | e}`; a pure function displays as today.
-3. **Recovery and cleanup.**
+3. **Minimal core recovery and cleanup.** Keep core special forms minimal
+   with single-expression bodies (matching `let`, `if`, and `match`):
    - `(recover expr pat1 body1 pat2 body2 ...)` matches the failure value
      against one or more `(pattern body)` clauses like `match`: success passes
      through, unmatched failures propagate, and any `fail E` whose type is
@@ -67,12 +68,23 @@ that cross the host boundary.
      and returns `expr`'s value or re-raises `expr`'s failure unchanged. Its
      effect row is the union of `expr`'s and `cleanup`'s rows without needing
      polymorphic failure matching.
-4. **IO values removed.** `(io T)`, every `io/*` combinator, `!`,
+4. **Effect ergonomics as `STANDARD_PRELUDE` macros (ADR-026).** Delegate
+   sequencing and `option`/`fail` bridging to three hygienic `defsyntax`
+   macros in `prelude/standard.klisp` instead of new core forms:
+   - `(do e1 e2 ...)` expands to nested `(let [_ e1] (do e2 ...))` for
+     direct-style sequencing in `fn`, `let`, `recover`, and `finally` bodies.
+   - `(or-fail opt err)` expands to `(match opt (some v) v nil (fail err))`
+     for converting `option` to a typed `fail` inside `->` pipelines.
+   - `(try-opt expr)` expands to `(recover (some expr) _ nil)` for bridging
+     a single-`fail` expression into `(? ...)`.
+   Definition-site hygiene (ADR-026) keeps `let`, `match`, `some`, `fail`,
+   and `recover` inside these templates isolated from caller shadowing.
+5. **IO values removed.** `(io T)`, every `io/*` combinator, `!`,
    `io/await`, the `io/do` and `action` prelude macros, the `^(io T)` and
    `^(io _)` annotations, and the core `io/` prefix reservation (keeping
    `pipe/` and `syntax/`) are removed; a command runs when called. Suspension
    reuses ADR-008's continuation snapshots at each command call.
-5. **Pipes.** Every stage callback may perform `io` and `fail`. The
+6. **Pipes.** Every stage callback may perform `io` and `fail`. The
    driver picks the path from the callback's row: an empty row runs
    through `apply_func` and fuses, a non-empty row runs sequentially
    through `step_func`. `pipe/eval_map` becomes redundant with `pipe/map`
@@ -80,7 +92,7 @@ that cross the host boundary.
    the terminal call, and is journaled as the terminal's one outcome.
    Terminals stay atomic, stages with an empty row stay fusible, and each
    terminal stays bounded by its `PipeLimits`.
-6. **Host boundary.** Only `io` and `fail E` reach the host; an escaped
+7. **Host boundary.** Only `io` and `fail E` reach the host; an escaped
    failure is `CallError::Failed(Value)`. A failure type must consist of
    boundary types (ADR-021) or the function fails to declare, and a
    failure value counts against the call's memory limit. `Journal` gains
@@ -90,7 +102,7 @@ that cross the host boundary.
    Runtime errors (`Arity`, `ArgType`, `Fuel`, `Cancelled`, `Memory`,
    `Steps`, `ResultType`, `Journal`, `Body`) stay `CallError` variants
    outside the rows and cannot be recovered or intercepted by `finally`.
-7. **Artifact, `IoCache`, and `Journal` versions (ADR-025).** Bump
+8. **Artifact, `IoCache`, and `Journal` versions (ADR-025).** Bump
    `ARTIFACT_VERSION` from `2` to `3` (compiled-function artifacts now carry
    effect rows in `Type::Fn` and omit `Type::Io`), bump `CACHE_VERSION` from
    `1` to `2` (`IoCache` snapshots carry `recover`/`finally` frames and omit
@@ -99,18 +111,19 @@ that cross the host boundary.
    errors as `Value::Text`. Stored v2 artifacts and v1 `IoCache` snapshots
    fail with `ArtifactError::UnsupportedVersion`; `artifact_expanded_text`
    continues to read older artifacts.
-8. **`klisp-spec` migration (ADR-023).** Update `klisp-spec/prelude/spec.klisp`,
+9. **`klisp-spec` migration (ADR-023).** Update `klisp-spec/prelude/spec.klisp`,
    the runner, and `specs/**/*.spec.klisp` in the same phase: `deftest` drops
    `^(io _)`, runner commands drop `!`, `testing` / `with-commands` /
-   `with-stubs` / `with-fuel` use `finally` for cleanup, `fails?` uses
-   `recover` on a single-`fail` expression (multi-`fail` expressions narrow
-   other failure types with `recover` first) and `literal.rs` accepts
+   `with-stubs` / `with-fuel` use `finally` and `do` for cleanup, `fails?`
+   uses `recover` on a single-`fail` expression (multi-`fail` expressions
+   narrow other failure types with `recover` first) and `literal.rs` accepts
    `defdata` variant literals alongside `text`, and `specs/pipe/` migrates
    `pipe/eval_map` to `pipe/map`.
-9. **Core build.** `fail`, `recover`, `finally`, `?`, effect rows and
-   `CallError::Failed` compile without features; `io` adds only the `io`
-   effect, commands, journals and caches.
-10. **Diagnostics.** An effect mismatch names the effect and the call that
+10. **Core build.** `fail`, `recover`, `finally`, `?`, effect rows and
+    `CallError::Failed` compile without features; `io` adds only the `io`
+    effect, commands, journals and caches; `do`, `or-fail`, and `try-opt`
+    live in `STANDARD_PRELUDE` behind `macros`.
+11. **Diagnostics.** An effect mismatch names the effect and the call that
     introduced it.
 
 Follow-ups: `par` and `par/map` (phase 2 ADR); `CommandSig::fails`, the
@@ -209,8 +222,9 @@ KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_r
   `artifact_expanded_text` still reads v2 artifacts; v2 journals round-trip
   typed `Value` failures (including pipe-stage `defdata` failures) and the
   v1 journal reader decodes v1 string errors as `Value::Text`.
-- Spec suite and docs: `klisp-spec` all-features tests (including coverage and
-  `fails?` on `defdata` and `text`) and `cargo test --doc --all-features` pass.
+- Spec suite and docs: `klisp-spec` all-features tests (including coverage of
+  `do`, `or-fail`, `try-opt`, and `fails?` on `defdata` and `text`) and
+  `cargo test --doc --all-features` pass.
 - Removal: `rg -n 'io/(then|map|all|both|done|fail|catch|await|do)\b|\(! |\^\(io|defsyntax action|pipe/eval_map' src prelude klisp-lazyflow/src klisp-spec specs docs/guide -g '!upgrading.md'`
   prints nothing.
 - Replay determinism: the `declare_and_step` fuzz target, extended to
