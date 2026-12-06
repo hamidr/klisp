@@ -5,7 +5,7 @@ status: accepted
 date: 2026-12-05
 status_date: 2026-12-06
 summary: Replace (io T) values and io combinators with fixed io, fail and option effects tracked in inferred effect rows
-depends_on: [ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021, ADR-023, ADR-025, ADR-026]
+depends_on: [ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021, ADR-023, ADR-025, ADR-026, ADR-027]
 supersedes: []
 superseded_by: []
 ---
@@ -36,7 +36,9 @@ only (`CallError::IoError(String)`, `src/lib.rs:552`; `JournalEntry.error:
 Option<String>`, `src/io.rs:431`), pure code has no failure model, and
 optional values have no bind. ADR-018 gave the typer row variables for
 records (`Type::Record(_, Option<u32>)`); ADR-021 gave `defdata` variants
-that cross the host boundary.
+that cross the host boundary; ADR-027 added top-level `(defsig name [P...] -> R)`
+module signatures with rigid type variables, rigid open record rows, nested
+`(fn [A...] R)` types, and top-level `(io T)` / `(io _)` return types.
 
 ## Decision
 
@@ -49,12 +51,13 @@ that cross the host boundary.
    is always handled at that boundary and never appears in a signature.
    Scripts cannot declare effects.
 2. **Inferred effect rows.** `Type::Fn` gains an effect row built on
-   ADR-018's row variables, inferred without annotations and
-   row-polymorphic through higher-order functions, pipe stage callbacks
-   and partial application (ADR-017). A row may hold `io` and a set of
-   distinct `fail E` entries, ordered canonically by type name. Signatures
-   display `(text) -> int ! {io, fail ErrA, fail ErrB}`, and an open row as
-   `! {io | e}`; a pure function displays as today.
+   ADR-018's row variables, inferred without annotations for unannotated
+   `def`s, anonymous `fn`s and `declare` (and optionally declared in
+   `defsig`, Decision 12), and row-polymorphic through higher-order
+   functions, pipe stage callbacks and partial application (ADR-017). A row
+   may hold `io` and a set of distinct `fail E` entries, ordered canonically
+   by type name. Signatures display `(text) -> int ! {io, fail ErrA, fail ErrB}`,
+   and an open row as `! {io | e}`; a pure function displays as today.
 3. **Minimal core recovery and cleanup.** Keep core special forms minimal
    with single-expression bodies (matching `let`, `if`, and `match`):
    - `(recover expr pat1 body1 pat2 body2 ...)` matches the failure value
@@ -81,9 +84,10 @@ that cross the host boundary.
    and `recover` inside these templates isolated from caller shadowing.
 5. **IO values removed.** `(io T)`, every `io/*` combinator, `!`,
    `io/await`, the `io/do` and `action` prelude macros, the `^(io T)` and
-   `^(io _)` annotations, and the core `io/` prefix reservation (keeping
-   `pipe/` and `syntax/`) are removed; a command runs when called. Suspension
-   reuses ADR-008's continuation snapshots at each command call.
+   `^(io _)` annotations, `(io T)` / `(io _)` in `defsig` and `deftype`,
+   and the core `io/` prefix reservation (keeping `pipe/` and `syntax/`) are
+   removed; a command runs when called. Suspension reuses ADR-008's
+   continuation snapshots at each command call.
 6. **Pipes.** Every stage callback may perform `io` and `fail`. The
    driver picks the path from the callback's row: an empty row runs
    through `apply_func` and fuses, a non-empty row runs sequentially
@@ -117,14 +121,35 @@ that cross the host boundary.
    `with-stubs` / `with-fuel` use `finally` and `do` for cleanup, `fails?`
    uses `recover` on a single-`fail` expression (multi-`fail` expressions
    narrow other failure types with `recover` first) and `literal.rs` accepts
-   `defdata` variant literals alongside `text`, and `specs/pipe/` migrates
-   `pipe/eval_map` to `pipe/map`.
-10. **Core build.** `fail`, `recover`, `finally`, `?`, effect rows and
+   `defdata` variant literals alongside `text`, `specs/pipe/` migrates
+   `pipe/eval_map` to `pipe/map`, and `defsig` specs migrate `-> (io T)` to
+   `-> T ! #{io}` and cover `defsig` effect rows.
+10. **Core build.** `fail`, `recover`, `finally`, `?`, effect rows (including
+    `defsig` effect rows with `(fail E)` and row variables) and
     `CallError::Failed` compile without features; `io` adds only the `io`
-    effect, commands, journals and caches; `do`, `or-fail`, and `try-opt`
-    live in `STANDARD_PRELUDE` behind `macros`.
+    effect (including `io` in `defsig` rows), commands, journals and caches;
+    `do`, `or-fail`, and `try-opt` live in `STANDARD_PRELUDE` behind `macros`.
 11. **Diagnostics.** An effect mismatch names the effect and the call that
     introduced it.
+12. **`defsig` effect rows (ADR-027).** Top-level `(defsig name [P...] -> R)`
+    and nested `(fn [A...] R)` accept an optional trailing effect clause `! E`,
+    where `E` is either a set literal `#{eff...}` / `#{eff... | e}` (using
+    `clojure_reader`'s set syntax, since `{...}` requires map key/value pairs)
+    or a single lowercase row variable `! e` (shorthand for `! #{| e}`). Each
+    `eff` is `io` (behind the `io` feature) or `(fail T)` where `T` is a
+    concrete boundary type. Omitting `! ...` on `defsig` or `(fn [A...] R)`
+    denotes a pure (empty closed) effect row, so `(defsig id [a] -> a)`
+    rejects a body performing `io` or `fail`, while
+    `(defsig opt-map [(fn [a] b ! e) (option a)] -> (option b) ! e)` stays
+    row-polymorphic over pure and effectful callbacks. While checking an
+    annotated `def`'s body, a closed row rejects unlisted effects, and each
+    lowercase row variable `e` is instantiated as a rigid effect row variable
+    (mirroring ADR-027's rigid `Type::Skolem` and rigid open record rows) that
+    cannot unify with concrete effects; a name cannot serve as both a value
+    type variable and an effect row variable in the same `defsig`. Pre-SCC
+    `Scheme` registration carries the declared effect row for polymorphic
+    recursion. `Signature::Display` keeps the human-readable
+    `! {io, fail Err}` / `! {io | e}` format from Decision 2.
 
 Follow-ups: `par` and `par/map` (phase 2 ADR); `CommandSig::fails`, the
 `reduce` rename and the upgrade guide (phase 3 host-API ADR). Phase 1
@@ -173,6 +198,12 @@ main.
 - Type-directed matching in `klisp-spec` `fails?` for multi-`fail`
   expressions: adds macro/runner complexity when specs can narrow extra
   failure types with `recover`.
+- Using `{io, fail Err}` in `defsig` source syntax: `clojure_reader` parses
+  `{...}` as maps requiring even key/value pairs; `#{...}` already parses as
+  `SyntaxKind::Set` with no reader change.
+- Treating omitted `! ...` in `defsig` or `(fn [A...] R)` as an implicit open
+  effect row: hides effects in explicit contracts and contradicts ADR-027's
+  rigid signature semantics.
 
 ## Consequences
 
@@ -216,16 +247,20 @@ KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_r
   shows no row; an effectful higher-order call shows `! {io | e}`; multiple
   `fail` types sort canonically and `recover` removes exhaustively handled ones;
   a stage failure fails its terminal; a non-boundary failure type fails to
-  declare; an escaped failure is `CallError::Failed`.
+  declare; an escaped failure is `CallError::Failed`; and `defsig` enforces pure
+  rows, closed `! #{...}` rows, rigid effect row variables (`! e`, `! #{io | e}`),
+  row-polymorphic higher-order `(fn [a] b ! e)` callbacks, polymorphic recursion
+  with effect rows, and `io` refusal in `defsig` without the `io` feature.
 - Artifacts, caches, and journals: v2 compiled-function artifacts and v1
   `IoCache` snapshots fail with `ArtifactError::UnsupportedVersion`;
   `artifact_expanded_text` still reads v2 artifacts; v2 journals round-trip
   typed `Value` failures (including pipe-stage `defdata` failures) and the
   v1 journal reader decodes v1 string errors as `Value::Text`.
 - Spec suite and docs: `klisp-spec` all-features tests (including coverage of
-  `do`, `or-fail`, `try-opt`, and `fails?` on `defdata` and `text`) and
-  `cargo test --doc --all-features` pass.
-- Removal: `rg -n 'io/(then|map|all|both|done|fail|catch|await|do)\b|\(! |\^\(io|defsyntax action|pipe/eval_map' src prelude klisp-lazyflow/src klisp-spec specs docs/guide -g '!upgrading.md'`
+  `do`, `or-fail`, `try-opt`, `fails?` on `defdata` and `text`, and `defsig`
+  effect rows) and `cargo test --doc --all-features` (including updated
+  `docs/guide/modules.md` `defsig` examples) pass.
+- Removal: `rg -n 'io/(then|map|all|both|done|fail|catch|await|do)\b|\(! |\(io |defsyntax action|pipe/eval_map' src prelude klisp-lazyflow/src klisp-spec specs docs/guide -g '!upgrading.md'`
   prints nothing.
 - Replay determinism: the `declare_and_step` fuzz target, extended to
   generate `fail`, `recover`, `finally` and `?`, runs clean under `scripts/fuzz.sh`
