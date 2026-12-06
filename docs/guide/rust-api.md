@@ -91,7 +91,7 @@ limits. Builder methods:
 - `CommandType` (`io`): command parameter and return types (`Scalar`,
   `CommandType::unit()`, `CommandType::enum_type(name, variants)`, closed
   `Record`, parameter-position `OpenRecord` / `CommandType::any_record()`,
-  lists, maps, options, tuples).
+  parameter-position `Any`, lists, maps, options, tuples).
 
 ## Artifacts and version-agnostic fallback
 

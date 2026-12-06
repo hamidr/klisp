@@ -33,6 +33,13 @@ pub enum CommandType {
     /// field types (no closures, pipes, IO handles, or unresolved polymorphic
     /// values).
     OpenRecord(BTreeMap<String, CommandType>),
+    /// Any serializable runtime value (parameter position only).
+    ///
+    /// Accepts every boundary value plus `char` (and containers of `char`) and
+    /// unresolved polymorphic empty values (`nil`, `'()`, `{}`, `#{}`). Rejects
+    /// function values, `io` handles, and `pipe` handles, and is rejected
+    /// anywhere in return position.
+    Any,
 }
 
 impl CommandType {
@@ -184,12 +191,13 @@ impl CommandType {
             CommandType::Record(fields) | CommandType::OpenRecord(fields) => fields
                 .values()
                 .any(CommandType::contains_boundary_open_record),
+            CommandType::Any => false,
         }
     }
 
     pub(crate) fn contains_command_open_record(&self) -> bool {
         match self {
-            CommandType::Scalar(_) | CommandType::Option(_) => false,
+            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => false,
             CommandType::List(inner) | CommandType::Map(_, inner) => {
                 inner.contains_command_open_record()
             }
@@ -203,34 +211,68 @@ impl CommandType {
         }
     }
 
-    pub(crate) fn to_param_type(&self, infer: &mut Infer, open_records: &mut Vec<Type>) -> Type {
+    pub(crate) fn contains_command_any(&self) -> bool {
+        match self {
+            CommandType::Scalar(_) | CommandType::Option(_) => false,
+            CommandType::List(inner) | CommandType::Map(_, inner) => inner.contains_command_any(),
+            CommandType::Tuple(items) => items.iter().any(CommandType::contains_command_any),
+            CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                fields.values().any(CommandType::contains_command_any)
+            }
+            CommandType::Any => true,
+        }
+    }
+
+    pub(crate) fn to_param_type(
+        &self,
+        infer: &mut Infer,
+        open_records: &mut Vec<Type>,
+        any_values: &mut Vec<Type>,
+    ) -> Type {
         match self {
             CommandType::Scalar(b) => b.to_type(),
             CommandType::Option(b) => Type::Option(Box::new(b.to_type())),
-            CommandType::List(e) => Type::List(Box::new(e.to_param_type(infer, open_records))),
+            CommandType::List(e) => {
+                Type::List(Box::new(e.to_param_type(infer, open_records, any_values)))
+            }
             CommandType::Map(k, v) => Type::Map(
                 Box::new(k.to_type()),
-                Box::new(v.to_param_type(infer, open_records)),
+                Box::new(v.to_param_type(infer, open_records, any_values)),
             ),
             CommandType::Tuple(ts) => Type::Tuple(
                 ts.iter()
-                    .map(|t| t.to_param_type(infer, open_records))
+                    .map(|t| t.to_param_type(infer, open_records, any_values))
                     .collect(),
             ),
             CommandType::Record(fields) => Type::Record(
                 fields
                     .iter()
-                    .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_param_type(infer, open_records)))
+                    .map(|(k, ty)| {
+                        (
+                            Arc::from(k.as_str()),
+                            ty.to_param_type(infer, open_records, any_values),
+                        )
+                    })
                     .collect(),
                 None,
             ),
             CommandType::OpenRecord(fields) => {
                 let req = fields
                     .iter()
-                    .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_param_type(infer, open_records)))
+                    .map(|(k, ty)| {
+                        (
+                            Arc::from(k.as_str()),
+                            ty.to_param_type(infer, open_records, any_values),
+                        )
+                    })
                     .collect();
                 let ty = Type::Record(req, Some(infer.fresh_var()));
                 open_records.push(ty.clone());
+                ty
+            }
+            CommandType::Any => {
+                let ty = infer.fresh();
+                any_values.push(ty.clone());
                 ty
             }
         }
@@ -250,6 +292,7 @@ impl CommandType {
                     .collect(),
                 None,
             ),
+            CommandType::Any => Type::Unit,
         }
     }
 
@@ -289,8 +332,37 @@ impl CommandType {
                         .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
                         .all(|(_, val)| is_boundary_value(val))
             }
+            (CommandType::Any, val) => is_any_command_value(val),
             _ => false,
         }
+    }
+}
+
+fn is_any_command_value(v: &Value) -> bool {
+    match v {
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::Text(_)
+        | Value::Char(_)
+        | Value::Unit => true,
+        Value::Option(None) => true,
+        Value::Option(Some(inner)) => is_any_command_value(inner),
+        Value::List(list) => list.as_slice().iter().all(is_any_command_value),
+        Value::Tuple(vals) => vals.len() >= 2 && vals.iter().all(is_any_command_value),
+        Value::Map(map) => map.values().all(is_any_command_value),
+        Value::Set(_) => true,
+        Value::Record(rec) => !rec.is_empty() && rec.values().all(is_any_command_value),
+        Value::Variant(variant) => {
+            !variant.enum_name.is_empty()
+                && !variant.tag.is_empty()
+                && variant.payload.as_ref().is_none_or(is_any_command_value)
+        }
+        Value::Func(_) => false,
+        #[cfg(feature = "io")]
+        Value::Io(_) => false,
+        #[cfg(feature = "pipe")]
+        Value::Pipe(_) => false,
     }
 }
 
@@ -329,6 +401,12 @@ impl CommandSig {
         if self.ret.contains_command_open_record() {
             return Err(format!(
                 "{kind} `{}` return type contains CommandType::OpenRecord; open records are only allowed in parameter position",
+                self.name
+            ));
+        }
+        if self.ret.contains_command_any() {
+            return Err(format!(
+                "{kind} `{}` return type contains CommandType::Any; CommandType::Any is only allowed in parameter position",
                 self.name
             ));
         }

@@ -263,6 +263,7 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
         }
         CommandType::Record(fields) => write_cmd_record(out, "record", fields),
         CommandType::OpenRecord(fields) => write_cmd_record(out, "open_record", fields),
+        CommandType::Any => out.push_str("[\"any\"]"),
     }
 }
 
@@ -1805,6 +1806,7 @@ fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
         "open_record" if items.len() == 2 => Ok(CommandType::OpenRecord(decode_cmd_record_fields(
             &items[1], true,
         )?)),
+        "any" if items.len() == 1 => Ok(CommandType::Any),
         _ => Err(ArtifactError::InvalidFormat(
             "invalid command type".to_string(),
         )),

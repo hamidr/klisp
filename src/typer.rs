@@ -34,6 +34,8 @@ enum Want {
     Key(&'static str),
     #[cfg(feature = "io")]
     BoundaryRecord,
+    #[cfg(feature = "io")]
+    AnyCommandValue,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +250,72 @@ fn check_boundary_record_type(
         other => Err(format!(
             "open-record command parameter expects a record, found {other}"
         )),
+    }
+}
+
+#[cfg(feature = "io")]
+fn check_any_command_value_type(t: &Type) -> Result<(), String> {
+    match t {
+        Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Text
+        | Type::Char
+        | Type::Unit
+        | Type::Var(_) => Ok(()),
+        Type::Option(inner) | Type::List(inner) => check_any_command_value_type(inner),
+        Type::Tuple(items) => {
+            if items.len() < 2 {
+                return Err(format!(
+                    "tuple `{t}` in `any` command argument must have at least 2 elements"
+                ));
+            }
+            for item in items {
+                check_any_command_value_type(item)?;
+            }
+            Ok(())
+        }
+        Type::Map(k, v) => {
+            match k.as_ref() {
+                Type::Int | Type::Bool | Type::Text | Type::Char | Type::Var(_) => {}
+                other => {
+                    return Err(format!(
+                        "map key `{other}` in `any` command argument is not serializable"
+                    ))
+                }
+            }
+            check_any_command_value_type(v)
+        }
+        Type::Set(k) => match k.as_ref() {
+            Type::Int | Type::Bool | Type::Text | Type::Char | Type::Var(_) => Ok(()),
+            other => Err(format!(
+                "set element `{other}` in `any` command argument is not serializable"
+            )),
+        },
+        Type::Record(fields, _) => {
+            for (name, v) in fields {
+                check_any_command_value_type(v).map_err(|e| format!("field `:{name}`: {e}"))?;
+            }
+            Ok(())
+        }
+        Type::Enum(name, variants) => {
+            if variants.is_empty() {
+                return Err(format!(
+                    "enum `{name}` in `any` command argument must have at least one variant"
+                ));
+            }
+            for (tag, payload) in variants {
+                if let Some(ty) = payload {
+                    check_any_command_value_type(ty)
+                        .map_err(|e| format!("variant `{name}/{tag}`: {e}"))?;
+                }
+            }
+            Ok(())
+        }
+        Type::Fn(..) => Err("function values are not allowed in `any` command arguments".into()),
+        Type::Io(_) => Err("`io` handles are not allowed in `any` command arguments".into()),
+        #[cfg(feature = "pipe")]
+        Type::Pipe(_) => Err("`pipe` handles are not allowed in `any` command arguments".into()),
     }
 }
 
@@ -843,6 +911,11 @@ impl Checker<'_> {
                 Ok(()) => (true, String::new()),
                 Err(msg) => (false, msg),
             },
+            #[cfg(feature = "io")]
+            (Want::AnyCommandValue, _) => match check_any_command_value_type(t) {
+                Ok(()) => (true, String::new()),
+                Err(msg) => (false, msg),
+            },
         };
         if !ok {
             return Err(TypeError { msg, pos });
@@ -1012,11 +1085,20 @@ impl Checker<'_> {
             let mut export_vars = BTreeSet::new();
             free_vars(&resolved, &mut export_vars);
             for sc in &scheme.constraints {
-                if matches!(sc.want, Want::BoundaryRecord) {
-                    let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
-                    if let Err(msg) = check_boundary_record_type(&ct, Some(&export_vars)) {
-                        return Err(TypeError { msg, pos });
+                match sc.want {
+                    Want::BoundaryRecord => {
+                        let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                        if let Err(msg) = check_boundary_record_type(&ct, Some(&export_vars)) {
+                            return Err(TypeError { msg, pos });
+                        }
                     }
+                    Want::AnyCommandValue => {
+                        let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                        if let Err(msg) = check_any_command_value_type(&ct) {
+                            return Err(TypeError { msg, pos });
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1042,7 +1124,7 @@ impl Checker<'_> {
         let mut deferred = Vec::new();
         for c in classes {
             #[cfg(feature = "io")]
-            if matches!(c.want, Want::BoundaryRecord) {
+            if matches!(c.want, Want::BoundaryRecord | Want::AnyCommandValue) {
                 deferred.push(c);
                 continue;
             }
@@ -1159,6 +1241,11 @@ impl Checker<'_> {
             ),
             #[cfg(feature = "io")]
             (Want::BoundaryRecord, _) => match check_boundary_record_type(&t, None) {
+                Ok(()) => (true, String::new()),
+                Err(msg) => (false, msg),
+            },
+            #[cfg(feature = "io")]
+            (Want::AnyCommandValue, _) => match check_any_command_value_type(&t) {
                 Ok(()) => (true, String::new()),
                 Err(msg) => (false, msg),
             },
@@ -1346,13 +1433,17 @@ impl Checker<'_> {
         #[cfg(feature = "io")]
         if let Some(cmd) = self.commands.iter().find(|c| c.name == name.as_ref()) {
             let mut open_records = Vec::new();
+            let mut any_values = Vec::new();
             let params = cmd
                 .params
                 .iter()
-                .map(|p| p.to_param_type(&mut self.infer, &mut open_records))
+                .map(|p| p.to_param_type(&mut self.infer, &mut open_records, &mut any_values))
                 .collect();
             for rec_ty in open_records {
                 self.require(&rec_ty, pos, Want::BoundaryRecord);
+            }
+            for any_ty in any_values {
+                self.require(&any_ty, pos, Want::AnyCommandValue);
             }
             let ret = Type::Io(Box::new(cmd.ret.to_type()));
             return Ok(Type::Fn(params, Box::new(ret)));
@@ -1360,13 +1451,17 @@ impl Checker<'_> {
         #[cfg(feature = "pipe")]
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name.as_ref()) {
             let mut open_records = Vec::new();
+            let mut any_values = Vec::new();
             let params = src
                 .params
                 .iter()
-                .map(|p| p.to_param_type(&mut self.infer, &mut open_records))
+                .map(|p| p.to_param_type(&mut self.infer, &mut open_records, &mut any_values))
                 .collect();
             for rec_ty in open_records {
                 self.require(&rec_ty, pos, Want::BoundaryRecord);
+            }
+            for any_ty in any_values {
+                self.require(&any_ty, pos, Want::AnyCommandValue);
             }
             let ret = Type::Pipe(Box::new(src.ret.to_type()));
             return Ok(Type::Fn(params, Box::new(ret)));

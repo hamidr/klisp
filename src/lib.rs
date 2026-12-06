@@ -193,8 +193,8 @@ impl Dialect {
     /// Registers a host IO command with its typed signature.
     ///
     /// Signatures are validated at compile/declare time: [`CommandType::OpenRecord`]
-    /// is allowed in parameter positions (including [`CommandType::any_record`])
-    /// and rejected in return position.
+    /// (including [`CommandType::any_record`]) and [`CommandType::Any`] are
+    /// allowed in parameter positions and rejected in return position.
     #[cfg(feature = "io")]
     pub fn command(mut self, sig: CommandSig) -> Self {
         self.commands.push(sig);
@@ -210,7 +210,8 @@ impl Dialect {
     /// Registers a host stream source with its parameter types and stream element type.
     ///
     /// Signatures are validated at compile/declare time: [`CommandType::OpenRecord`]
-    /// is allowed in parameter positions and rejected in the stream element return type.
+    /// and [`CommandType::Any`] are allowed in parameter positions and rejected
+    /// in the stream element return type.
     #[cfg(feature = "pipe")]
     pub fn pipe_source(mut self, sig: CommandSig) -> Self {
         self.pipe_sources.push(sig);

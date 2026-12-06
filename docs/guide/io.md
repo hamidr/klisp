@@ -114,6 +114,11 @@ parameter positions, commands can also accept open records:
 - **`CommandType::open_record(req)` / `CommandType::OpenRecord(req)`**:
   partially typed open record requiring specific fields (`req`) plus any
   boundary-valid extra fields.
+- **`CommandType::Any`**: parameter-position only; accepts any serializable
+  runtime value, including `char` (and containers of `char`) and unresolved
+  polymorphic empty values (`nil`, `'()`, `{}`, `#{}`), while still rejecting
+  functions, `io` handles, and `pipe` handles. Useful for inspection, logging,
+  or test-runner commands.
 
 Open-record command rules:
 

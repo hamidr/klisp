@@ -5830,3 +5830,246 @@ fn given_pipe_source_with_command_type_enum_when_compiled_and_stepped_then_varia
         }
     }
 }
+
+#[test]
+fn given_command_type_any_when_called_with_char_and_polymorphic_empties_then_steps_and_round_trips()
+{
+    let record_ty = CommandType::record(BTreeMap::from([
+        ("label".to_string(), CommandType::Scalar(BoundaryType::Text)),
+        ("actual".to_string(), CommandType::Any),
+    ]));
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "inspect",
+            vec![CommandType::Any],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "inspect/rec",
+            vec![record_ty],
+            CommandType::unit(),
+        ));
+
+    let src = r#"(fn ^(io _) []
+      (let [_ (! (inspect \a))
+            _ (! (inspect (chars "ab")))
+            _ (! (inspect {\a 1}))
+            _ (! (inspect #{\a \b}))
+            _ (! (inspect nil))
+            _ (! (inspect '()))
+            _ (! (inspect {}))
+            _ (! (inspect #{}))
+            _ (! (inspect/rec {:label "nil" :actual (car '())}))]
+        unit))"#;
+
+    let f = declare_with(&dialect, "any_cmd", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("any_cmd", src)));
+    let restored = crate::CompiledFn::from_artifact_text(&f.to_artifact_text())
+        .expect("CommandType::Any artifact round-trip");
+
+    let expected = [
+        ("inspect", vec![Value::Char('a')]),
+        (
+            "inspect",
+            vec![Value::list(vec![Value::Char('a'), Value::Char('b')])],
+        ),
+        (
+            "inspect",
+            vec![Value::map([(Key::Char('a'), Value::Int(1))])],
+        ),
+        (
+            "inspect",
+            vec![Value::set([Key::Char('a'), Key::Char('b')])],
+        ),
+        ("inspect", vec![Value::nil()]),
+        ("inspect", vec![Value::list(vec![])]),
+        ("inspect", vec![Value::map([])]),
+        ("inspect", vec![Value::set([])]),
+        (
+            "inspect/rec",
+            vec![Value::record(BTreeMap::from([
+                (Arc::from("actual"), Value::nil()),
+                (Arc::from("label"), Value::text("nil")),
+            ]))],
+        ),
+    ];
+
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    for func in [&f, &restored] {
+        let mut journal = Journal::new();
+        for (idx, (name, args)) in expected.iter().enumerate() {
+            let step = func.step(&[], &journal, &limits);
+            let StepResult::Command { index, command } = step.result.unwrap() else {
+                panic!("expected command at step {idx}");
+            };
+            assert_eq!(index, idx);
+            assert_eq!(command.name, *name);
+            assert_eq!(command.args, *args);
+            journal.push(command.name, command.args, Value::Unit);
+            journal = Journal::from_text(&journal.to_text()).expect("journal round-trip");
+        }
+        let done = func.step(&[], &journal, &limits);
+        assert_eq!(done.result.unwrap(), StepResult::Done(Value::Unit));
+    }
+}
+
+#[test]
+fn given_command_type_any_when_passed_function_or_io_handle_then_declare_refuses() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "inspect",
+        vec![CommandType::Any],
+        CommandType::unit(),
+    ));
+
+    let fn_err = declare_with(
+        &dialect,
+        "bad_fn",
+        "(fn ^(io _) [] (! (inspect (fn [x] (+ x 1)))))",
+    )
+    .unwrap_err();
+    assert!(
+        fn_err.message.contains("function"),
+        "expected function rejection, got: {}",
+        fn_err.message
+    );
+
+    let nested_fn_err = declare_with(
+        &dialect,
+        "bad_nested_fn",
+        "(fn ^(io _) [] (! (inspect {:f (fn [x] (+ x 1))})))",
+    )
+    .unwrap_err();
+    assert!(
+        nested_fn_err.message.contains("function"),
+        "expected nested function rejection, got: {}",
+        nested_fn_err.message
+    );
+
+    let io_err = declare_with(
+        &dialect,
+        "bad_io",
+        "(fn ^(io _) [] (! (inspect (io/done 1))))",
+    )
+    .unwrap_err();
+    assert!(
+        io_err.message.contains("`io`"),
+        "expected io handle rejection, got: {}",
+        io_err.message
+    );
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_command_type_any_when_passed_pipe_handle_then_declare_refuses() {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "inspect",
+        vec![CommandType::Any],
+        CommandType::unit(),
+    ));
+
+    let pipe_err = declare_with(
+        &dialect,
+        "bad_pipe",
+        "(fn ^(io _) [] (! (inspect (pipe/from_list '(1 2)))))",
+    )
+    .unwrap_err();
+    assert!(
+        pipe_err.message.contains("`pipe`"),
+        "expected pipe handle rejection, got: {}",
+        pipe_err.message
+    );
+}
+
+#[test]
+fn given_command_type_any_in_return_position_then_validate_and_artifact_decode_refuse() {
+    let ret_cases = [
+        ("direct", CommandType::Any),
+        ("list", CommandType::list(CommandType::Any)),
+        (
+            "tuple",
+            CommandType::tuple(vec![
+                CommandType::Scalar(BoundaryType::Int),
+                CommandType::Any,
+            ]),
+        ),
+        ("map", CommandType::map(KeyType::Text, CommandType::Any)),
+        (
+            "record",
+            CommandType::record(BTreeMap::from([("v".to_string(), CommandType::Any)])),
+        ),
+    ];
+
+    for (label, ret) in ret_cases {
+        let dialect = Dialect::new().command(CommandSig::new("bad_ret", vec![], ret));
+        let err = declare_with(&dialect, "f", "(fn ^(io _) [] (! (bad_ret)))").unwrap_err();
+        assert!(
+            err.message.contains("CommandType::Any"),
+            "case `{label}` expected CommandType::Any error, got: {}",
+            err.message
+        );
+    }
+
+    let ok_dialect = Dialect::new().command(CommandSig::new(
+        "ping",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::unit(),
+    ));
+    let f = declare_with(&ok_dialect, "f", "(fn ^(io _) [] (! (ping 1)))").unwrap();
+    let tampered = f
+        .to_artifact_text()
+        .replace(r#"["scalar" "unit"]"#, r#"["any"]"#);
+    assert!(
+        crate::CompiledFn::from_artifact_text(&tampered).is_err(),
+        "artifact decoder must reject CommandType::Any in return position"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_polymorphic_module_helper_forwarding_to_command_type_any_then_values_pass_and_handles_fail(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "inspect",
+        vec![CommandType::Any],
+        CommandType::unit(),
+    ));
+
+    let ok_src = r#"
+(def send (fn ^(io _) [x] (! (inspect x))))
+(def run (fn ^(io _) [] (let [_ (! (send \a)) _ (! (send nil))] unit)))
+"#;
+    crate::declare_module(&dialect, "m_ok", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("m_ok", ok_src)));
+
+    let bad_src = r#"
+(def send (fn ^(io _) [x] (! (inspect x))))
+(def run (fn ^(io _) [] (! (send (fn [n] (+ n 1))))))
+"#;
+    let err = crate::declare_module(&dialect, "m_bad", bad_src).unwrap_err();
+    assert!(
+        err.message.contains("function"),
+        "expected function rejection through polymorphic helper, got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn given_command_type_any_when_matching_values_then_accepts_chars_and_rejects_handles() {
+    let any = CommandType::Any;
+    assert!(any.matches_value(&Value::Int(1)));
+    assert!(any.matches_value(&Value::Char('z')));
+    assert!(any.matches_value(&Value::nil()));
+    assert!(any.matches_value(&Value::list(vec![Value::Char('a')])));
+    assert!(any.matches_value(&Value::map([(Key::Char('k'), Value::Char('v'))])));
+    assert!(any.matches_value(&Value::set([Key::Char('s')])));
+    assert!(any.matches_value(&Value::record(BTreeMap::from([(
+        Arc::from("c"),
+        Value::Char('c'),
+    )]))));
+    assert!(!any.matches_value(&Value::record(BTreeMap::new())));
+
+    let io_val = Value::Io(crate::value::Io(Arc::new(crate::value::IoVal::Done(
+        Value::Int(1),
+    ))));
+    assert!(!any.matches_value(&io_val));
+}
