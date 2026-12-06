@@ -13,12 +13,12 @@ use crate::eval::Program;
 #[cfg(feature = "io")]
 use crate::eval::{CallFrame, FinallyPending, HandlerFrame};
 #[cfg(feature = "io")]
-use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal};
+use crate::io::{CachedSnapshot, CommandSig, CommandType, IoCache, Journal};
 use crate::signature::{BoundaryType, Effects, KeyType, Signature};
 use crate::syntax::SourceLimits;
 use crate::value::Value;
 #[cfg(feature = "io")]
-use crate::value::{Callable, Func, IoVal};
+use crate::value::{Callable, Func};
 #[cfg(feature = "pipe")]
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
@@ -82,11 +82,6 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     } else {
         "false"
     });
-    #[cfg(feature = "io")]
-    {
-        out.push_str(" :ret_io ");
-        out.push_str(if f.signature.ret_io { "true" } else { "false" });
-    }
     out.push_str(" :effects {:io ");
     out.push_str(if f.signature.effects.io {
         "true"
@@ -333,6 +328,9 @@ fn write_chunk(out: &mut String, chunk: &Chunk) {
     out.push_str(&chunk.params_count.to_string());
     out.push_str(" :locals ");
     out.push_str(&chunk.locals_count.to_string());
+    if chunk.has_effects {
+        out.push_str(" :has_effects true");
+    }
     out.push_str(" :code [");
     for (i, (op, pos)) in chunk.code.iter().zip(&chunk.positions).enumerate() {
         if i > 0 {
@@ -570,8 +568,6 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
-        #[cfg(feature = "io")]
-        Op::WrapIoDone => out.push_str("[\"wrap_io_done\"]"),
         Op::Return => out.push_str("[\"ret\"]"),
     }
 }
@@ -698,12 +694,19 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
             }
             #[cfg(not(feature = "pipe"))]
             write_pending_command(&mut out, snap);
-            out.push_str(" :conts [");
-            for (i, c) in snap.conts.iter().enumerate() {
+            out.push_str(" :frames [");
+            for (i, f) in snap.frames.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_cont_frame(&mut out, c);
+                write_call_frame(&mut out, f);
+            }
+            out.push_str("] :stack [");
+            for (i, v) in snap.stack.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value(&mut out, v);
             }
             out.push_str("]}");
         }
@@ -724,67 +727,6 @@ fn write_pending_command(out: &mut String, snap: &CachedSnapshot) {
         write_rt_value(out, a);
     }
     out.push(']');
-}
-
-#[cfg(feature = "io")]
-fn write_cont_frame(out: &mut String, frame: &ContFrame) {
-    match frame {
-        ContFrame::Then(func) => {
-            out.push_str("[\"then\" ");
-            write_func(out, func);
-            out.push(']');
-        }
-        ContFrame::Map(func) => {
-            out.push_str("[\"map\" ");
-            write_func(out, func);
-            out.push(']');
-        }
-        ContFrame::Catch(func) => {
-            out.push_str("[\"catch\" ");
-            write_func(out, func);
-            out.push(']');
-        }
-        ContFrame::All { done, remaining } => {
-            out.push_str("[\"all\" [");
-            for (i, v) in done.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_rt_value(out, v);
-            }
-            out.push_str("] [");
-            for (i, io) in remaining.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_io_val(out, io);
-            }
-            out.push_str("]]");
-        }
-        ContFrame::ResumeVm {
-            frames,
-            stack,
-            wrap_done,
-        } => {
-            out.push_str("[\"resume_vm\" [");
-            for (i, f) in frames.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_call_frame(out, f);
-            }
-            out.push_str("] [");
-            for (i, v) in stack.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_rt_value(out, v);
-            }
-            out.push_str("] ");
-            out.push_str(if *wrap_done { "true" } else { "false" });
-            out.push(']');
-        }
-    }
 }
 
 #[cfg(feature = "io")]
@@ -1240,71 +1182,6 @@ fn write_pipe_terminal(out: &mut String, term: &PipeTerminal) {
 }
 
 #[cfg(feature = "io")]
-fn write_io_val(out: &mut String, io: &IoVal) {
-    match io {
-        IoVal::Done(v) => {
-            out.push_str("[\"done\" ");
-            write_rt_value(out, v);
-            out.push(']');
-        }
-        IoVal::Fail(s) => {
-            out.push_str("[\"fail\" ");
-            write_str(out, s);
-            out.push(']');
-        }
-        IoVal::Command { name, args } => {
-            out.push_str("[\"cmd\" ");
-            write_str(out, name);
-            out.push_str(" [");
-            for (i, a) in args.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_rt_value(out, a);
-            }
-            out.push_str("]]");
-        }
-        IoVal::Then(inner, k) => {
-            out.push_str("[\"then\" ");
-            write_io_val(out, inner);
-            out.push(' ');
-            write_func(out, k);
-            out.push(']');
-        }
-        IoVal::Map(inner, f) => {
-            out.push_str("[\"map\" ");
-            write_io_val(out, inner);
-            out.push(' ');
-            write_func(out, f);
-            out.push(']');
-        }
-        IoVal::Catch(inner, h) => {
-            out.push_str("[\"catch\" ");
-            write_io_val(out, inner);
-            out.push(' ');
-            write_func(out, h);
-            out.push(']');
-        }
-        IoVal::All(items) => {
-            out.push_str("[\"all\" [");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_io_val(out, item);
-            }
-            out.push_str("]]");
-        }
-        #[cfg(feature = "pipe")]
-        IoVal::Pipe(term) => {
-            out.push_str("[\"pipe\" ");
-            write_pipe_terminal(out, term);
-            out.push(']');
-        }
-    }
-}
-
-#[cfg(feature = "io")]
 fn write_rt_value(out: &mut String, v: &Value) {
     match v {
         Value::Int(n) => out.push_str(&n.to_string()),
@@ -1374,12 +1251,6 @@ fn write_rt_value(out: &mut String, v: &Value) {
         Value::Func(func) => {
             out.push_str("(func ");
             write_func(out, func);
-            out.push(')');
-        }
-        #[cfg(feature = "io")]
-        Value::Io(io) => {
-            out.push_str("(io ");
-            write_io_val(out, &io.0);
             out.push(')');
         }
         #[cfg(feature = "pipe")]
@@ -1743,13 +1614,6 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         ));
     }
     let ret_optional = decode_bool_field(sig_pairs, "ret_optional")?;
-    #[cfg(feature = "io")]
-    let ret_io = find_field(sig_pairs, "ret_io")
-        .and_then(|n| match n.kind {
-            NodeKind::Bool(b) => Some(b),
-            _ => None,
-        })
-        .unwrap_or(false);
     let effects = match find_field(sig_pairs, "effects") {
         Some(Node {
             kind: NodeKind::Map(eff_pairs, _),
@@ -1848,8 +1712,6 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         params,
         ret,
         ret_optional,
-        #[cfg(feature = "io")]
-        ret_io,
         effects,
     };
     Ok(CompiledFn {
@@ -2049,12 +1911,19 @@ fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
         });
         code.push(decode_op(op_node)?);
     }
+    let has_effects = find_field(pairs, "has_effects")
+        .and_then(|n| match n.kind {
+            NodeKind::Bool(b) => Some(b),
+            _ => None,
+        })
+        .unwrap_or(false);
     Ok(Chunk {
         params_count,
         locals_count,
         code,
         positions,
         source: None,
+        has_effects,
     })
 }
 
@@ -2636,8 +2505,6 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             };
             Ok(Op::TailCallBuiltin(b, decode_u16(n)?))
         }
-        #[cfg(feature = "io")]
-        ("wrap_io_done", [_]) => Ok(Op::WrapIoDone),
         ("ret", [_]) => Ok(Op::Return),
         _ => Err(ArtifactError::InvalidFormat(format!("invalid op `{tag}`"))),
     }
@@ -3002,14 +2869,6 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                     ));
                 }
             }
-            #[cfg(feature = "io")]
-            Op::WrapIoDone => {
-                if height < 1 {
-                    return Err(ArtifactError::InvalidFormat(
-                        "bytecode stack underflow".to_string(),
-                    ));
-                }
-            }
             Op::PopFinallyNormal => {
                 if height < 1 {
                     return Err(ArtifactError::InvalidFormat(
@@ -3161,17 +3020,30 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         _ => decoder.decode_pending_command(spairs)?,
     };
     let Some(Node {
-        kind: NodeKind::Vector(c_nodes, _),
+        kind: NodeKind::Vector(f_nodes, _),
         ..
-    }) = find_field(spairs, "conts")
+    }) = find_field(spairs, "frames")
     else {
         return Err(ArtifactError::InvalidFormat(
-            "snapshot missing :conts".to_string(),
+            "snapshot missing :frames".to_string(),
         ));
     };
-    let mut conts = Vec::with_capacity(c_nodes.len());
-    for cn in c_nodes {
-        conts.push(decoder.decode_cont_frame(cn)?);
+    let mut frames = Vec::with_capacity(f_nodes.len());
+    for fn_node in f_nodes {
+        frames.push(decoder.decode_call_frame(fn_node)?);
+    }
+    let Some(Node {
+        kind: NodeKind::Vector(s_nodes, _),
+        ..
+    }) = find_field(spairs, "stack")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "snapshot missing :stack".to_string(),
+        ));
+    };
+    let mut stack = Vec::with_capacity(s_nodes.len());
+    for sn in s_nodes {
+        stack.push(decoder.decode_rt_value(sn)?);
     }
     Ok(IoCache {
         snapshot: Some(CachedSnapshot {
@@ -3179,7 +3051,8 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
             args,
             journal,
             journal_lineage: None,
-            conts,
+            frames,
+            stack,
             pending_name,
             pending_args,
             #[cfg(feature = "pipe")]
@@ -3209,78 +3082,6 @@ impl SnapshotDecoder {
             pending_args.push(self.decode_rt_value(a)?);
         }
         Ok((pending_name, pending_args))
-    }
-
-    fn decode_cont_frame(self, node: &Node) -> Result<ContFrame, ArtifactError> {
-        let NodeKind::Vector(items, _) = &node.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "cont frame must be vector".to_string(),
-            ));
-        };
-        let Some(Node {
-            kind: NodeKind::Str(tag),
-            ..
-        }) = items.first()
-        else {
-            return Err(ArtifactError::InvalidFormat(
-                "cont frame missing tag".to_string(),
-            ));
-        };
-        match (*tag, items.as_slice()) {
-            ("then", [_, f]) => Ok(ContFrame::Then(self.decode_func(f)?)),
-            ("map", [_, f]) => Ok(ContFrame::Map(self.decode_func(f)?)),
-            ("catch", [_, f]) => Ok(ContFrame::Catch(self.decode_func(f)?)),
-            (
-                "all",
-                [_, Node {
-                    kind: NodeKind::Vector(dnodes, _),
-                    ..
-                }, Node {
-                    kind: NodeKind::Vector(rnodes, _),
-                    ..
-                }],
-            ) => {
-                let mut done = Vec::with_capacity(dnodes.len());
-                for dn in dnodes {
-                    done.push(self.decode_rt_value(dn)?);
-                }
-                let mut remaining = Vec::with_capacity(rnodes.len());
-                for rn in rnodes {
-                    remaining.push(Arc::new(self.decode_io_val(rn)?));
-                }
-                Ok(ContFrame::All { done, remaining })
-            }
-            (
-                "resume_vm",
-                [_, Node {
-                    kind: NodeKind::Vector(fnodes, _),
-                    ..
-                }, Node {
-                    kind: NodeKind::Vector(snodes, _),
-                    ..
-                }, Node {
-                    kind: NodeKind::Bool(wrap_done),
-                    ..
-                }],
-            ) => {
-                let mut frames = Vec::with_capacity(fnodes.len());
-                for fn_node in fnodes {
-                    frames.push(self.decode_call_frame(fn_node)?);
-                }
-                let mut stack = Vec::with_capacity(snodes.len());
-                for sn in snodes {
-                    stack.push(self.decode_rt_value(sn)?);
-                }
-                Ok(ContFrame::ResumeVm {
-                    frames,
-                    stack,
-                    wrap_done: *wrap_done,
-                })
-            }
-            _ => Err(ArtifactError::InvalidFormat(
-                "invalid cont frame".to_string(),
-            )),
-        }
     }
 
     fn decode_handler_frame(self, node: &Node) -> Result<HandlerFrame, ArtifactError> {
@@ -4036,80 +3837,6 @@ fn tagged_pipe_form<'n, 'e>(
 
 #[cfg(feature = "io")]
 impl SnapshotDecoder {
-    fn decode_io_val(self, node: &Node) -> Result<IoVal, ArtifactError> {
-        let NodeKind::Vector(items, _) = &node.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "io_val must be vector".to_string(),
-            ));
-        };
-        let Some(Node {
-            kind: NodeKind::Str(tag),
-            ..
-        }) = items.first()
-        else {
-            return Err(ArtifactError::InvalidFormat(
-                "io_val missing tag".to_string(),
-            ));
-        };
-        match (*tag, items.as_slice()) {
-            ("done", [_, v]) => Ok(IoVal::Done(self.decode_rt_value(v)?)),
-            (
-                "fail",
-                [_, Node {
-                    kind: NodeKind::Str(s),
-                    ..
-                }],
-            ) => Ok(IoVal::Fail(Arc::from(decode_esc(s)?))),
-            (
-                "cmd",
-                [_, Node {
-                    kind: NodeKind::Str(s),
-                    ..
-                }, Node {
-                    kind: NodeKind::Vector(anodes, _),
-                    ..
-                }],
-            ) => {
-                let mut args = Vec::with_capacity(anodes.len());
-                for a in anodes {
-                    args.push(self.decode_rt_value(a)?);
-                }
-                Ok(IoVal::Command {
-                    name: Arc::from(decode_esc(s)?),
-                    args,
-                })
-            }
-            ("then", [_, inner, k]) => Ok(IoVal::Then(
-                Arc::new(self.decode_io_val(inner)?),
-                self.decode_func(k)?,
-            )),
-            ("map", [_, inner, f]) => Ok(IoVal::Map(
-                Arc::new(self.decode_io_val(inner)?),
-                self.decode_func(f)?,
-            )),
-            ("catch", [_, inner, h]) => Ok(IoVal::Catch(
-                Arc::new(self.decode_io_val(inner)?),
-                self.decode_func(h)?,
-            )),
-            (
-                "all",
-                [_, Node {
-                    kind: NodeKind::Vector(inodes, _),
-                    ..
-                }],
-            ) => {
-                let mut out = Vec::with_capacity(inodes.len());
-                for item in inodes {
-                    out.push(Arc::new(self.decode_io_val(item)?));
-                }
-                Ok(IoVal::All(out))
-            }
-            #[cfg(feature = "pipe")]
-            ("pipe", [_, term]) => Ok(IoVal::Pipe(self.decode_pipe_terminal(term)?)),
-            _ => Err(ArtifactError::InvalidFormat("invalid io_val".to_string())),
-        }
-    }
-
     fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
         match &node.kind {
             NodeKind::Int(n) => Ok(Value::Int(*n)),
@@ -4133,10 +3860,6 @@ impl SnapshotDecoder {
                 [head, inner] if matches!(head.kind, NodeKind::Symbol("func")) => {
                     Ok(Value::Func(self.decode_func(inner)?))
                 }
-                #[cfg(feature = "io")]
-                [head, inner] if matches!(head.kind, NodeKind::Symbol("io")) => Ok(Value::Io(
-                    crate::value::Io(Arc::new(self.decode_io_val(inner)?)),
-                )),
                 #[cfg(feature = "pipe")]
                 [head, inner] if matches!(head.kind, NodeKind::Symbol("pipe")) => Ok(Value::Pipe(
                     Pipe(Arc::new(self.decode_top_pipe_val(inner)?)),
@@ -4236,6 +3959,7 @@ mod record_artifact_tests {
             positions: vec![Pos::default(); code.len()],
             code,
             source: None,
+            has_effects: false,
         }
     }
 
@@ -4285,8 +4009,6 @@ mod record_artifact_tests {
                 params: vec![],
                 ret: BoundaryType::Int,
                 ret_optional: false,
-                #[cfg(feature = "io")]
-                ret_io: false,
                 effects: Effects::default(),
             },
             expanded: "(fn [] 0)".to_string(),
@@ -4408,8 +4130,6 @@ mod record_artifact_tests {
                 params: vec![],
                 ret: BoundaryType::Text,
                 ret_optional: false,
-                #[cfg(feature = "io")]
-                ret_io: false,
                 effects: Effects::default(),
             },
             expanded: "(fn [] \"ok\")".to_string(),
@@ -4526,19 +4246,16 @@ mod record_artifact_tests {
                 args: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
                 journal: Journal::new(),
                 journal_lineage: None,
-                conts: vec![ContFrame::ResumeVm {
-                    frames: vec![CallFrame::UpdateRecord {
-                        record: Arc::clone(&rec),
-                        field: Arc::from("age"),
-                        pending: Some((
-                            Value::Func(Func(Callable::Builtin(Builtin::Add))),
-                            Value::Int(30),
-                        )),
-                        pos: Pos { line: 3, col: 5 },
-                    }],
-                    stack: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
-                    wrap_done: false,
+                frames: vec![CallFrame::UpdateRecord {
+                    record: Arc::clone(&rec),
+                    field: Arc::from("age"),
+                    pending: Some((
+                        Value::Func(Func(Callable::Builtin(Builtin::Add))),
+                        Value::Int(30),
+                    )),
+                    pos: Pos { line: 3, col: 5 },
                 }],
+                stack: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
                 pending_name: Arc::from("bump"),
                 pending_args: vec![Value::Record(Arc::clone(&rec))],
                 #[cfg(feature = "pipe")]
@@ -4555,14 +4272,11 @@ mod record_artifact_tests {
         );
         assert_eq!(snap.pending_args, vec![Value::Record(Arc::clone(&rec))]);
         assert!(matches!(
-            &snap.conts[0],
-            ContFrame::ResumeVm { frames, stack, wrap_done: false }
-            if matches!(
-                &frames[0],
-                CallFrame::UpdateRecord { record, field, pending: Some((_, Value::Int(30))), pos }
-                if record == &rec && field.as_ref() == "age" && *pos == Pos { line: 3, col: 5 }
-            ) && stack == &[Value::Record(Arc::clone(&rec)), empty_map]
+            &snap.frames[0],
+            CallFrame::UpdateRecord { record, field, pending: Some((_, Value::Int(30))), pos }
+            if record == &rec && field.as_ref() == "age" && *pos == Pos { line: 3, col: 5 }
         ));
+        assert_eq!(snap.stack, vec![Value::Record(Arc::clone(&rec)), empty_map]);
     }
 
     #[test]
@@ -4614,8 +4328,6 @@ mod record_artifact_tests {
                 params: vec![event_ty.clone()],
                 ret: event_ty.clone(),
                 ret_optional: false,
-                #[cfg(feature = "io")]
-                ret_io: false,
                 effects: Effects::default(),
             },
             expanded: "(fn [x] x)".to_string(),
@@ -4672,11 +4384,8 @@ mod record_artifact_tests {
                 args: vec![pending.clone(), signup.clone()],
                 journal,
                 journal_lineage: None,
-                conts: vec![ContFrame::ResumeVm {
-                    frames: vec![],
-                    stack: vec![pending.clone(), signup.clone()],
-                    wrap_done: false,
-                }],
+                frames: vec![],
+                stack: vec![pending.clone(), signup.clone()],
                 pending_name: Arc::from("next"),
                 pending_args: vec![signup.clone()],
                 #[cfg(feature = "pipe")]
@@ -4692,9 +4401,6 @@ mod record_artifact_tests {
         assert_eq!(snap.journal.entries().len(), 1);
         assert_eq!(snap.journal.entries()[0].args, vec![pending.clone()]);
         assert_eq!(snap.journal.entries()[0].result, signup.clone());
-        assert!(matches!(
-            &snap.conts[0],
-            ContFrame::ResumeVm { stack, .. } if stack == &[pending, signup]
-        ));
+        assert_eq!(snap.stack, vec![pending, signup]);
     }
 }

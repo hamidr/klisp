@@ -184,8 +184,7 @@ fn detach_pipe_stage_children(stage: &mut PipeStage, out: &mut Vec<Value>) {
         | PipeStage::Filter(func)
         | PipeStage::FilterMap(func)
         | PipeStage::FlatMap(func)
-        | PipeStage::TakeWhile(func)
-        | PipeStage::EvalMap(func) => detach_func_captures(func, out),
+        | PipeStage::TakeWhile(func) => detach_func_captures(func, out),
         PipeStage::Scan { init, step } => {
             push_if_nested(init, out);
             detach_func_captures(step, out);
@@ -355,7 +354,6 @@ pub enum PipeStage {
     TakeWhile(Func),
     Chunks(i64),
     Enumerate,
-    EvalMap(Func),
     ChunksTimeout { size: i64, timeout_ms: i64 },
     Throttle { ms: i64 },
     Debounce { ms: i64 },
@@ -434,7 +432,6 @@ impl PipeStage {
             | PipeStage::TakeWhile(_)
             | PipeStage::Chunks(_)
             | PipeStage::Enumerate
-            | PipeStage::EvalMap(_)
             | PipeStage::ChunksTimeout { .. }
             | PipeStage::Throttle { .. }
             | PipeStage::Debounce { .. }
@@ -460,7 +457,6 @@ impl PipeStage {
             PipeStage::TakeWhile(_) => "take_while",
             PipeStage::Chunks(_) => "chunks",
             PipeStage::Enumerate => "enumerate",
-            PipeStage::EvalMap(_) => "eval_map",
             PipeStage::ChunksTimeout { .. } => "chunks_timeout",
             PipeStage::Throttle { .. } => "throttle",
             PipeStage::Debounce { .. } => "debounce",
@@ -475,8 +471,7 @@ impl PipeStage {
             | PipeStage::Filter(f)
             | PipeStage::FilterMap(f)
             | PipeStage::FlatMap(f)
-            | PipeStage::TakeWhile(f)
-            | PipeStage::EvalMap(f) => StageArgs::One(StageArg::Func(f)),
+            | PipeStage::TakeWhile(f) => StageArgs::One(StageArg::Func(f)),
             PipeStage::Scan { init, step } => {
                 StageArgs::Two([StageArg::Value(init), StageArg::Func(step)])
             }
@@ -512,7 +507,6 @@ impl PipeStage {
             "take_while" => PipeStage::TakeWhile(reader.next_func()?),
             "chunks" => PipeStage::Chunks(reader.next_int()?),
             "enumerate" => PipeStage::Enumerate,
-            "eval_map" => PipeStage::EvalMap(reader.next_func()?),
             "chunks_timeout" => PipeStage::ChunksTimeout {
                 size: reader.next_int()?,
                 timeout_ms: reader.next_int()?,
@@ -1098,7 +1092,7 @@ impl PipeHead {
     }
 }
 
-/// Stream terminal operation returning `(io R)` and yielded via [`crate::StepResult::Pipe`].
+/// Stream terminal operation performing the `io` effect and yielded via [`crate::StepResult::Pipe`].
 #[cfg(feature = "pipe")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PipeTerminal {
@@ -1114,34 +1108,6 @@ pub enum PipeTerminal {
         pipe: Arc<PipeVal>,
         action: Func,
     },
-}
-
-#[cfg(feature = "io")]
-#[derive(Clone)]
-pub struct Io(pub(crate) Arc<IoVal>);
-
-#[cfg(feature = "io")]
-impl fmt::Debug for Io {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("#<io>")
-    }
-}
-
-#[cfg(feature = "io")]
-#[derive(Clone, Debug)]
-pub(crate) enum IoVal {
-    Done(Value),
-    Fail(Arc<str>),
-    Command {
-        name: Arc<str>,
-        args: Vec<Value>,
-    },
-    Then(Arc<IoVal>, Func),
-    Map(Arc<IoVal>, Func),
-    Catch(Arc<IoVal>, Func),
-    All(Vec<Arc<IoVal>>),
-    #[cfg(feature = "pipe")]
-    Pipe(PipeTerminal),
 }
 
 /// Payload of a nominal [`Value::Variant`] (`Enum/Variant` or `(Enum/Variant payload)`).
@@ -1180,8 +1146,6 @@ pub enum Value {
     /// structurally; cloning is O(1) via a single `Arc`.
     Variant(Arc<VariantVal>),
     Func(Func),
-    #[cfg(feature = "io")]
-    Io(Io),
     #[cfg(feature = "pipe")]
     Pipe(Pipe),
 }
@@ -1281,8 +1245,6 @@ impl Value {
             Value::Option(_) => "option",
             Value::Variant(_) => "variant",
             Value::Func(_) => "function",
-            #[cfg(feature = "io")]
-            Value::Io(_) => "io",
             #[cfg(feature = "pipe")]
             Value::Pipe(_) => "pipe",
         }
@@ -1328,8 +1290,6 @@ impl Value {
                     None => base,
                 }
             }
-            #[cfg(feature = "io")]
-            Value::Io(io) => io_heap_bytes(&io.0, word),
             #[cfg(feature = "pipe")]
             Value::Pipe(pipe) => pipe.0.heap_bytes(),
             _ => 0,
@@ -1365,7 +1325,6 @@ fn stage_heap_bytes(stage: &PipeStage) -> usize {
         | PipeStage::FilterMap(_)
         | PipeStage::FlatMap(_)
         | PipeStage::TakeWhile(_)
-        | PipeStage::EvalMap(_)
         | PipeStage::Take(_)
         | PipeStage::Drop(_)
         | PipeStage::Chunks(_)
@@ -1374,40 +1333,6 @@ fn stage_heap_bytes(stage: &PipeStage) -> usize {
         | PipeStage::Debounce { .. }
         | PipeStage::Timeout { .. }
         | PipeStage::DelayBy { .. } => WORD * 2,
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn pipe_terminal_heap_bytes(term: &PipeTerminal, word: usize) -> usize {
-    match term {
-        PipeTerminal::Fold { pipe, init, .. } => {
-            saturating_sum([word * 3, init.heap_bytes(), pipe.heap_bytes()])
-        }
-        PipeTerminal::Collect(p) | PipeTerminal::First(p) | PipeTerminal::Count(p) => {
-            word.saturating_add(p.heap_bytes())
-        }
-        PipeTerminal::ForEach { pipe, .. } => (word * 2).saturating_add(pipe.heap_bytes()),
-    }
-}
-
-#[cfg(feature = "io")]
-fn io_heap_bytes(io: &IoVal, word: usize) -> usize {
-    match io {
-        IoVal::Done(v) => word.saturating_add(v.heap_bytes()),
-        IoVal::Fail(s) => word + s.len(),
-        IoVal::Command { name, args } => (word + name.len()).saturating_add(saturating_sum(
-            args.iter().map(|v| word.saturating_add(v.heap_bytes())),
-        )),
-        IoVal::Then(inner, _) | IoVal::Map(inner, _) | IoVal::Catch(inner, _) => {
-            (word * 2).saturating_add(io_heap_bytes(inner, word))
-        }
-        IoVal::All(items) => word.saturating_add(saturating_sum(
-            items
-                .iter()
-                .map(|item| word.saturating_add(io_heap_bytes(item, word))),
-        )),
-        #[cfg(feature = "pipe")]
-        IoVal::Pipe(term) => pipe_terminal_heap_bytes(term, word),
     }
 }
 
@@ -1554,8 +1479,6 @@ impl fmt::Display for Value {
                 Some(v) => write!(f, "({}/{} {v})", variant.enum_name, variant.tag),
             },
             Value::Func(func) => write!(f, "{func:?}"),
-            #[cfg(feature = "io")]
-            Value::Io(_) => f.write_str("#<io>"),
             #[cfg(feature = "pipe")]
             Value::Pipe(_) => f.write_str("#<pipe>"),
         }

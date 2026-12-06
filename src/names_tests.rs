@@ -53,11 +53,8 @@ fn given_any_build_when_listing_builtin_names_then_the_core_builtins_are_listed(
 }
 
 #[test]
-fn given_the_enabled_features_when_listing_builtin_names_then_io_and_pipe_names_follow_them() {
+fn given_the_enabled_features_when_listing_builtin_names_then_pipe_names_follow_them() {
     let names: BTreeSet<&str> = builtin_names().collect();
-    for name in ["io/done", "io/catch", "!"] {
-        assert_eq!(names.contains(name), cfg!(feature = "io"), "{name}");
-    }
     for name in ["pipe/map", "pipe/collect"] {
         assert_eq!(names.contains(name), cfg!(feature = "pipe"), "{name}");
     }
@@ -175,6 +172,7 @@ mod drift {
         ),
         ("defn-", "refused as a head with a hint to use fn"),
         ("->", "the return arrow separator in defsig"),
+        ("!", "the effect row separator in defsig"),
         ("io", "the io effect name in defsig effect rows"),
         ("|", "the open row tail separator in defsig effect rows"),
     ];

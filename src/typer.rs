@@ -5,8 +5,6 @@ use crate::builtins::Builtin;
 use crate::syntax::SymbolOrigin;
 #[cfg(feature = "modules")]
 use crate::types::contains_skolem;
-#[cfg(all(feature = "modules", feature = "io"))]
-use crate::types::{contains_open_record_type, replace_skolems};
 use crate::types::{
     free_effect_vars, free_vars, substitute_vars_and_effects, EffectOrigin, EffectRow, FailEffect,
     Infer, Type, UnifyError,
@@ -16,6 +14,7 @@ use std::sync::Arc;
 
 pub(crate) type PartialArities = BTreeMap<usize, u16>;
 pub(crate) type RecoverPatTypes = BTreeMap<usize, crate::signature::BoundaryType>;
+pub(crate) type EffectfulLambdas = BTreeSet<usize>;
 
 #[derive(Debug)]
 pub(crate) struct TypeError {
@@ -30,6 +29,7 @@ pub(crate) struct Inferred {
     pub(crate) effects: EffectRow,
     pub(crate) partial_arities: PartialArities,
     pub(crate) recover_pat_types: RecoverPatTypes,
+    pub(crate) effectful_lambdas: EffectfulLambdas,
 }
 
 #[cfg(feature = "modules")]
@@ -38,6 +38,7 @@ pub(crate) struct ModuleInferred {
     pub(crate) defs: BTreeMap<Arc<str>, Inferred>,
     pub(crate) partial_arities: PartialArities,
     pub(crate) recover_pat_types: RecoverPatTypes,
+    pub(crate) effectful_lambdas: EffectfulLambdas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,10 +96,8 @@ fn is_equatable(t: &Type) -> bool {
         #[cfg(feature = "modules")]
         Type::Skolem(..) => false,
         Type::Fn(..) => false,
-        #[cfg(feature = "io")]
-        Type::Io(_) => false,
         #[cfg(feature = "pipe")]
-        Type::Pipe(_) => false,
+        Type::Pipe(_, _) => false,
     }
 }
 
@@ -119,10 +118,8 @@ fn is_equatable_open(t: &Type) -> bool {
         #[cfg(feature = "modules")]
         Type::Skolem(..) => false,
         Type::Fn(..) => false,
-        #[cfg(feature = "io")]
-        Type::Io(_) => false,
         #[cfg(feature = "pipe")]
-        Type::Pipe(_) => false,
+        Type::Pipe(_, _) => false,
     }
 }
 
@@ -251,12 +248,8 @@ fn check_boundary_value_type(t: &Type, allowed_open: Option<&BTreeSet<u32>>) -> 
             "function values are not boundary-serializable in open-record command arguments"
                 .to_string(),
         ),
-        Type::Io(_) => Err(
-            "`io` handles are not boundary-serializable in open-record command arguments"
-                .to_string(),
-        ),
         #[cfg(feature = "pipe")]
-        Type::Pipe(_) => Err(
+        Type::Pipe(_, _) => Err(
             "`pipe` handles are not boundary-serializable in open-record command arguments"
                 .to_string(),
         ),
@@ -341,9 +334,8 @@ fn check_any_command_value_type(t: &Type) -> Result<(), String> {
             "type variable `{name}` is not allowed in `any` command arguments"
         )),
         Type::Fn(..) => Err("function values are not allowed in `any` command arguments".into()),
-        Type::Io(_) => Err("`io` handles are not allowed in `any` command arguments".into()),
         #[cfg(feature = "pipe")]
-        Type::Pipe(_) => Err("`pipe` handles are not allowed in `any` command arguments".into()),
+        Type::Pipe(_, _) => Err("`pipe` handles are not allowed in `any` command arguments".into()),
     }
 }
 
@@ -369,8 +361,6 @@ pub(crate) fn check_lambda(
         commands,
         #[cfg(feature = "pipe")]
         pipe_sources,
-        #[cfg(feature = "io")]
-        in_io_scope: false,
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
         #[cfg(all(feature = "modules", feature = "io"))]
@@ -381,12 +371,14 @@ pub(crate) fn check_lambda(
         cur_eff: EffectRow::pure(),
         fn_try_used: Vec::new(),
         recover_pat_types: RecoverPatTypes::new(),
+        lambda_effs: Vec::new(),
     };
     c.self_ty = c.infer.fresh();
     let ty = c.lambda(lambda)?;
     let self_ty = c.self_ty.clone();
     c.expect(&self_ty, &ty, lambda.pos)?;
     c.settle()?;
+    let effectful_lambdas = c.resolve_effectful_lambdas();
     match c.infer.resolve(&ty) {
         Type::Fn(params, ret, effects) => Ok(Inferred {
             params,
@@ -394,6 +386,7 @@ pub(crate) fn check_lambda(
             effects: *effects,
             partial_arities: c.partial_arities,
             recover_pat_types: c.recover_pat_types,
+            effectful_lambdas,
         }),
         _ => Err(TypeError {
             msg: "declaration is not a function".to_string(),
@@ -407,30 +400,6 @@ struct SigSchemeBuild {
     scheme: Scheme,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
     row_vars: Vec<u32>,
-}
-
-#[cfg(all(feature = "modules", feature = "io"))]
-fn is_io_wildcard(sig: &DefSig) -> bool {
-    matches!(sig.ret, SigType::Io(None))
-}
-
-#[cfg(all(feature = "modules", feature = "io"))]
-struct IoWildDef {
-    idx: usize,
-    rigid_params: Vec<Type>,
-    rigid_ret: Type,
-    skolems: BTreeMap<Arc<str>, (u32, Type)>,
-    rigid_rows: Vec<u32>,
-    rigid_effs: BTreeMap<Arc<str>, u32>,
-}
-
-#[cfg(all(feature = "modules", feature = "io"))]
-struct ResolvedIoWild {
-    idx: usize,
-    ret: Type,
-    skolem_to_var: BTreeMap<u32, u32>,
-    row_to_var: BTreeMap<u32, u32>,
-    eff_to_var: BTreeMap<u32, u32>,
 }
 
 #[cfg(feature = "modules")]
@@ -524,11 +493,10 @@ fn sig_type_for_scheme(infer: &mut Infer, st: &SigType, ctx: &mut SigSchemeCtx<'
             Type::Enum(Arc::clone(name), map)
         }
         #[cfg(feature = "pipe")]
-        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_scheme(infer, inner, ctx))),
-        #[cfg(feature = "io")]
-        SigType::Io(None) => Type::Io(Box::new(infer.fresh())),
-        #[cfg(feature = "io")]
-        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_scheme(infer, inner, ctx))),
+        SigType::Pipe(inner) => Type::Pipe(
+            Box::new(sig_type_for_scheme(infer, inner, ctx)),
+            Box::new(EffectRow::pure()),
+        ),
         SigType::Fn(args, ret, eff) => Type::Fn(
             args.iter()
                 .map(|a| sig_type_for_scheme(infer, a, ctx))
@@ -655,11 +623,10 @@ fn sig_type_for_rigid(infer: &mut Infer, st: &SigType, ctx: &mut SigRigidCtx<'_>
             Type::Enum(Arc::clone(name), map)
         }
         #[cfg(feature = "pipe")]
-        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_rigid(infer, inner, ctx))),
-        #[cfg(feature = "io")]
-        SigType::Io(None) => Type::Io(Box::new(infer.fresh())),
-        #[cfg(feature = "io")]
-        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_rigid(infer, inner, ctx))),
+        SigType::Pipe(inner) => Type::Pipe(
+            Box::new(sig_type_for_rigid(infer, inner, ctx)),
+            Box::new(EffectRow::pure()),
+        ),
         SigType::Fn(args, ret, eff) => Type::Fn(
             args.iter()
                 .map(|a| sig_type_for_rigid(infer, a, ctx))
@@ -694,8 +661,6 @@ pub(crate) fn check_module_defs(
         commands,
         #[cfg(feature = "pipe")]
         pipe_sources,
-        #[cfg(feature = "io")]
-        in_io_scope: false,
         defs: BTreeMap::new(),
         #[cfg(feature = "io")]
         sig_insts: Vec::new(),
@@ -705,14 +670,11 @@ pub(crate) fn check_module_defs(
         cur_eff: EffectRow::pure(),
         fn_try_used: Vec::new(),
         recover_pat_types: RecoverPatTypes::new(),
+        lambda_effs: Vec::new(),
     };
     let mut sig_builds: BTreeMap<usize, SigSchemeBuild> = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
         if let Some(defsig) = sigs.get(name) {
-            #[cfg(feature = "io")]
-            if is_io_wildcard(defsig) {
-                continue;
-            }
             let built = sig_to_scheme(&mut c.infer, defsig);
             c.defs.insert(Arc::clone(name), built.scheme.clone());
             sig_builds.insert(idx, built);
@@ -724,58 +686,18 @@ pub(crate) fn check_module_defs(
         c.sig_insts.clear();
         let mut group_tys = Vec::with_capacity(group.len());
         #[cfg(feature = "io")]
-        let mut io_wild_defs: Vec<IoWildDef> = Vec::new();
-        #[cfg(feature = "io")]
         let mut rigid_row_maps: Vec<(Arc<str>, BTreeMap<u32, u32>)> = Vec::new();
         for &idx in &group {
             if sig_builds.contains_key(&idx) {
                 continue;
             }
             let (name, _) = &defs[idx];
-            #[cfg(feature = "io")]
-            if let Some(defsig) = sigs.get(name).filter(|s| is_io_wildcard(s)) {
-                let mut skolems = BTreeMap::new();
-                let mut rigid_rows = Vec::new();
-                let mut rigid_effs = BTreeMap::new();
-                let mut ctx = SigRigidCtx {
-                    skolems: &mut skolems,
-                    rigid_rows: &mut rigid_rows,
-                    rigid_effs: &mut rigid_effs,
-                };
-                let rigid_params: Vec<Type> = defsig
-                    .params
-                    .iter()
-                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut ctx))
-                    .collect();
-                let rigid_ret = Type::Io(Box::new(c.infer.fresh()));
-                c.defs.insert(
-                    Arc::clone(name),
-                    Scheme::mono(Type::Fn(
-                        rigid_params.clone(),
-                        Box::new(rigid_ret.clone()),
-                        Box::new(EffectRow::pure()),
-                    )),
-                );
-                io_wild_defs.push(IoWildDef {
-                    idx,
-                    rigid_params,
-                    rigid_ret,
-                    skolems,
-                    rigid_rows,
-                    rigid_effs,
-                });
-                continue;
-            }
             let tv = c.infer.fresh();
             c.defs.insert(Arc::clone(name), Scheme::mono(tv.clone()));
             group_tys.push((idx, tv));
         }
         for &idx in &group {
             let (name, lambda) = &defs[idx];
-            #[cfg(feature = "io")]
-            {
-                c.in_io_scope = false;
-            }
             if let Some(built) = sig_builds.get(&idx) {
                 let defsig = &sigs[name];
                 let mut skolems = BTreeMap::new();
@@ -805,13 +727,6 @@ pub(crate) fn check_module_defs(
                 let _ = built;
                 c.lambda_with_sig(lambda, &rigid_params, &rigid_ret, &rigid_eff)?;
             } else {
-                #[cfg(feature = "io")]
-                if let Some(wild) = io_wild_defs.iter().find(|w| w.idx == idx) {
-                    let rp = wild.rigid_params.clone();
-                    let rr = wild.rigid_ret.clone();
-                    c.lambda_with_sig(lambda, &rp, &rr, &EffectRow::pure())?;
-                    continue;
-                }
                 let tv = group_tys
                     .iter()
                     .find_map(|(i, t)| (*i == idx).then(|| t.clone()))
@@ -825,11 +740,10 @@ pub(crate) fn check_module_defs(
             &group_tys,
             #[cfg(feature = "io")]
             &rigid_row_maps,
-            #[cfg(feature = "io")]
-            &io_wild_defs,
             c_mark,
         )?;
     }
+    let effectful_lambdas = c.resolve_effectful_lambdas();
     let mut out = BTreeMap::new();
     for (name, lambda) in defs {
         let scheme = c.defs.get(name).expect("def typed").clone();
@@ -844,6 +758,7 @@ pub(crate) fn check_module_defs(
                         effects: *effects,
                         partial_arities: PartialArities::new(),
                         recover_pat_types: RecoverPatTypes::new(),
+                        effectful_lambdas: EffectfulLambdas::new(),
                     },
                 );
             }
@@ -859,6 +774,7 @@ pub(crate) fn check_module_defs(
         defs: out,
         partial_arities: c.partial_arities,
         recover_pat_types: c.recover_pat_types,
+        effectful_lambdas,
     })
 }
 
@@ -1104,8 +1020,6 @@ struct Checker<'a> {
     commands: &'a [crate::io::CommandSig],
     #[cfg(feature = "pipe")]
     pipe_sources: &'a [crate::io::CommandSig],
-    #[cfg(feature = "io")]
-    in_io_scope: bool,
     #[cfg(feature = "modules")]
     defs: BTreeMap<Arc<str>, Scheme>,
     #[cfg(all(feature = "modules", feature = "io"))]
@@ -1116,6 +1030,7 @@ struct Checker<'a> {
     cur_eff: EffectRow,
     fn_try_used: Vec<bool>,
     recover_pat_types: RecoverPatTypes,
+    lambda_effs: Vec<(usize, EffectRow)>,
 }
 
 fn hint_enum_variants(
@@ -1198,14 +1113,10 @@ fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
         #[cfg(feature = "pipe")]
         Hint::Pipe(inner) => {
             let (t, s) = hint_type(infer, inner);
-            (Type::Pipe(Box::new(t)), format!("(pipe {s})"))
-        }
-        #[cfg(feature = "io")]
-        Hint::Io(None) => (Type::Io(Box::new(infer.fresh())), "(io _)".to_string()),
-        #[cfg(feature = "io")]
-        Hint::Io(Some(inner)) => {
-            let (t, s) = hint_type(infer, inner);
-            (Type::Io(Box::new(t)), format!("(io {s})"))
+            (
+                Type::Pipe(Box::new(t), Box::new(EffectRow::pure())),
+                format!("(pipe {s})"),
+            )
         }
     }
 }
@@ -1567,13 +1478,23 @@ impl Checker<'_> {
         })
     }
 
+    fn resolve_effectful_lambdas(&self) -> EffectfulLambdas {
+        let mut out = EffectfulLambdas::new();
+        for (ptr, eff) in &self.lambda_effs {
+            let resolved = self.infer.resolve_effect_row(eff);
+            if resolved.io || !resolved.fails.is_empty() {
+                out.insert(*ptr);
+            }
+        }
+        out
+    }
+
     #[cfg(feature = "modules")]
     fn generalize_scc(
         &mut self,
         defs: &[(Arc<str>, Arc<Lambda>)],
         group_tys: &[(usize, Type)],
         #[cfg(feature = "io")] rigid_row_maps: &[(Arc<str>, BTreeMap<u32, u32>)],
-        #[cfg(feature = "io")] io_wild_defs: &[IoWildDef],
         c_mark: usize,
     ) -> Result<(), TypeError> {
         let tail = self.constraints.split_off(c_mark);
@@ -1595,42 +1516,6 @@ impl Checker<'_> {
             resolved_tys.push((*idx, rt));
         }
 
-        #[cfg(feature = "io")]
-        let mut io_wild_resolved: Vec<ResolvedIoWild> = Vec::with_capacity(io_wild_defs.len());
-        #[cfg(feature = "io")]
-        for wild in io_wild_defs {
-            let (_, lambda) = &defs[wild.idx];
-            let resolved_ret = self.infer.resolve(&wild.rigid_ret);
-            if contains_open_record_type(&resolved_ret) {
-                return Err(TypeError {
-                    msg: "defsig `(io _)` return type cannot contain an open record".to_string(),
-                    pos: lambda.body.pos,
-                });
-            }
-            free_vars(&resolved_ret, &mut scc_vars);
-            let mut skolem_to_var = BTreeMap::new();
-            for (sid, _) in wild.skolems.values() {
-                skolem_to_var.insert(*sid, self.infer.fresh_var());
-            }
-            let mut row_to_var = BTreeMap::new();
-            for &r in &wild.rigid_rows {
-                row_to_var.insert(r, self.infer.fresh_var());
-            }
-            let mut eff_to_var = BTreeMap::new();
-            for &er in wild.rigid_effs.values() {
-                eff_to_var.insert(er, self.infer.fresh_effect_var());
-            }
-            io_wild_resolved.push(ResolvedIoWild {
-                idx: wild.idx,
-                ret: resolved_ret,
-                skolem_to_var,
-                row_to_var,
-                eff_to_var,
-            });
-        }
-
-        #[cfg(feature = "io")]
-        let mut io_wild_boundary: BTreeMap<usize, Vec<SchemeConstraint>> = BTreeMap::new();
         #[cfg(feature = "io")]
         let mut remaining_classes = Vec::new();
         #[cfg(feature = "io")]
@@ -1689,31 +1574,6 @@ impl Checker<'_> {
                                 }
                             }
                         }
-                        if !handled {
-                            for res in &io_wild_resolved {
-                                if c_vars.iter().any(|v| res.row_to_var.contains_key(v)) {
-                                    let allowed: BTreeSet<u32> =
-                                        res.row_to_var.keys().copied().collect();
-                                    self.check_open_class(&rt, cl.want, cl.pos, &allowed)?;
-                                    let mapped = substitute_vars_and_effects(
-                                        &replace_skolems(&rt, &res.skolem_to_var),
-                                        &res.row_to_var,
-                                        &BTreeMap::new(),
-                                    );
-                                    if !contains_skolem(&mapped)
-                                        && !self.infer.contains_rigid_row(&mapped)
-                                    {
-                                        io_wild_boundary.entry(res.idx).or_default().push(
-                                            SchemeConstraint {
-                                                ty: mapped,
-                                                want: cl.want,
-                                            },
-                                        );
-                                        handled = true;
-                                    }
-                                }
-                            }
-                        }
                         if handled {
                             continue;
                         }
@@ -1741,62 +1601,23 @@ impl Checker<'_> {
         }
         self.settle_classes(closed_classes)?;
 
-        #[cfg(feature = "io")]
-        for (res, wild) in io_wild_resolved.into_iter().zip(io_wild_defs.iter()) {
-            let (name, lambda) = &defs[res.idx];
-            let resolved_params: Vec<Type> = wild
-                .rigid_params
-                .iter()
-                .map(|p| self.infer.resolve(p))
-                .collect();
-            let raw_fn = Type::Fn(
-                resolved_params,
-                Box::new(res.ret),
-                Box::new(EffectRow::pure()),
-            );
-            let cleaned = substitute_vars_and_effects(
-                &replace_skolems(&raw_fn, &res.skolem_to_var),
-                &res.row_to_var,
-                &res.eff_to_var,
-            );
-            if contains_skolem(&cleaned) || self.infer.contains_rigid_row(&cleaned) {
-                return Err(TypeError {
-                    msg: format!("rigid type variable escaped signature of `{name}`"),
-                    pos: lambda.pos,
-                });
-            }
-            let mut q = BTreeSet::new();
-            free_vars(&cleaned, &mut q);
-            let mut qe = BTreeSet::new();
-            free_effect_vars(&cleaned, &mut qe);
-            let mut my_constraints = io_wild_boundary.remove(&res.idx).unwrap_or_default();
-            for (cty, want, c_vars) in &open_classes {
-                if c_vars.iter().any(|v| q.contains(v)) {
-                    let mapped = substitute_vars_and_effects(
-                        &replace_skolems(cty, &res.skolem_to_var),
-                        &res.row_to_var,
-                        &BTreeMap::new(),
-                    );
-                    free_vars(&mapped, &mut q);
-                    my_constraints.push(SchemeConstraint {
-                        ty: mapped,
-                        want: *want,
-                    });
-                }
-            }
-            self.defs.insert(
-                Arc::clone(name),
-                Scheme {
-                    quantified: q,
-                    quantified_effects: qe,
-                    constraints: my_constraints,
-                    ty: cleaned,
-                },
-            );
-        }
-
         for (idx, rt) in resolved_tys {
             let (name, lambda) = &defs[idx];
+            if let Type::Fn(params, ret, eff) = &rt {
+                if let Some(tail) = eff.tail {
+                    if !self.infer.is_rigid_effect_row(tail) {
+                        let mut param_ret_effs = BTreeSet::new();
+                        for p in params {
+                            free_effect_vars(p, &mut param_ret_effs);
+                        }
+                        free_effect_vars(ret, &mut param_ret_effs);
+                        if !param_ret_effs.contains(&tail) {
+                            self.infer.close_effect_var(tail);
+                        }
+                    }
+                }
+            }
+            let rt = self.infer.resolve(&rt);
             if contains_skolem(&rt) || self.infer.contains_rigid_row(&rt) {
                 return Err(TypeError {
                     msg: format!(
@@ -2233,13 +2054,6 @@ impl Checker<'_> {
             });
         }
         if let Some(b) = Builtin::from_name(name) {
-            #[cfg(feature = "io")]
-            if b == Builtin::IoAwait && !self.in_io_scope {
-                return Err(TypeError {
-                    msg: "`!` / `io/await` requires a function hinted `^(io _)`".to_string(),
-                    pos,
-                });
-            }
             return Ok(self.scheme(b, pos));
         }
         #[cfg(feature = "io")]
@@ -2257,8 +2071,12 @@ impl Checker<'_> {
             for any_ty in any_values {
                 self.require(&any_ty, pos, Want::AnyCommandValue);
             }
-            let ret = Type::Io(Box::new(cmd.ret.to_type()));
-            return Ok(Type::Fn(params, Box::new(ret), Box::new(EffectRow::pure())));
+            let ret = cmd.ret.to_type();
+            let eff = EffectRow::io(Some(EffectOrigin {
+                call: Arc::clone(name),
+                pos,
+            }));
+            return Ok(Type::Fn(params, Box::new(ret), Box::new(eff)));
         }
         #[cfg(feature = "pipe")]
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name.as_ref()) {
@@ -2275,7 +2093,7 @@ impl Checker<'_> {
             for any_ty in any_values {
                 self.require(&any_ty, pos, Want::AnyCommandValue);
             }
-            let ret = Type::Pipe(Box::new(src.ret.to_type()));
+            let ret = Type::Pipe(Box::new(src.ret.to_type()), Box::new(EffectRow::pure()));
             return Ok(Type::Fn(params, Box::new(ret), Box::new(EffectRow::pure())));
         }
         let msg = match clojure_hint(name) {
@@ -2516,123 +2334,94 @@ impl Checker<'_> {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
                 func(vec![Type::Tuple(vec![a, b.clone()])], b)
             }
-            #[cfg(feature = "io")]
-            Builtin::IoDone => {
-                let a = self.infer.fresh();
-                func(vec![a.clone()], Type::Io(Box::new(a)))
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoThen => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let io_a = Type::Io(Box::new(a.clone()));
-                let io_b = Type::Io(Box::new(b));
-                func(vec![io_a, func(vec![a], io_b.clone())], io_b)
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoMap => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let io_a = Type::Io(Box::new(a.clone()));
-                let io_b = Type::Io(Box::new(b.clone()));
-                func(vec![func(vec![a], b), io_a], io_b)
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoAll => {
-                let a = self.infer.fresh();
-                let io_a = Type::Io(Box::new(a.clone()));
-                func(vec![list(&io_a)], Type::Io(Box::new(list(&a))))
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoFail => {
-                let a = self.infer.fresh();
-                func(vec![Type::Text], Type::Io(Box::new(a)))
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoCatch => {
-                let a = self.infer.fresh();
-                let io_a = Type::Io(Box::new(a));
-                func(
-                    vec![io_a.clone(), func(vec![Type::Text], io_a.clone())],
-                    io_a,
-                )
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoBoth => {
-                let a = self.infer.fresh();
-                let io_a = Type::Io(Box::new(a.clone()));
-                func(vec![io_a.clone(), io_a], Type::Io(Box::new(list(&a))))
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoAwait => {
-                let a = self.infer.fresh();
-                func(vec![Type::Io(Box::new(a.clone()))], a)
-            }
             #[cfg(feature = "pipe")]
             Builtin::PipeFromList => {
                 let a = self.infer.fresh();
-                func(vec![list(&a)], Type::Pipe(Box::new(a)))
+                func(
+                    vec![list(&a)],
+                    Type::Pipe(Box::new(a), Box::new(EffectRow::pure())),
+                )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeEmpty => {
                 let a = self.infer.fresh();
-                func(Vec::new(), Type::Pipe(Box::new(a)))
+                func(
+                    Vec::new(),
+                    Type::Pipe(Box::new(a), Box::new(EffectRow::pure())),
+                )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeOnce => {
                 let a = self.infer.fresh();
-                func(vec![a.clone()], Type::Pipe(Box::new(a)))
+                func(
+                    vec![a.clone()],
+                    Type::Pipe(Box::new(a), Box::new(EffectRow::pure())),
+                )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeIterate => {
                 let a = self.infer.fresh();
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
-                    vec![a.clone(), func(vec![a.clone()], a.clone())],
-                    Type::Pipe(Box::new(a)),
+                    vec![a.clone(), func_eff(vec![a.clone()], a.clone(), eff.clone())],
+                    Type::Pipe(Box::new(a), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeUnfold => {
                 let (s, a) = (self.infer.fresh(), self.infer.fresh());
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 let step_ret = option(&Type::Tuple(vec![a.clone(), s.clone()]));
                 func(
-                    vec![s.clone(), func(vec![s], step_ret)],
-                    Type::Pipe(Box::new(a)),
+                    vec![s.clone(), func_eff(vec![s], step_ret, eff.clone())],
+                    Type::Pipe(Box::new(a), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeMap => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
-                    vec![Type::Pipe(Box::new(a.clone())), func(vec![a], b.clone())],
-                    Type::Pipe(Box::new(b)),
+                    vec![
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        func_eff(vec![a], b.clone(), eff.clone()),
+                    ],
+                    Type::Pipe(Box::new(b), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFilter | Builtin::PipeTakeWhile => {
                 let a = self.infer.fresh();
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
                     vec![
-                        Type::Pipe(Box::new(a.clone())),
-                        func(vec![a.clone()], Type::Bool),
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        func_eff(vec![a.clone()], Type::Bool, eff.clone()),
                     ],
-                    Type::Pipe(Box::new(a)),
+                    Type::Pipe(Box::new(a), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFilterMap => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
-                    vec![Type::Pipe(Box::new(a.clone())), func(vec![a], option(&b))],
-                    Type::Pipe(Box::new(b)),
+                    vec![
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        func_eff(vec![a], option(&b), eff.clone()),
+                    ],
+                    Type::Pipe(Box::new(b), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFlatMap => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let pipe_b = Type::Pipe(Box::new(b));
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                let pipe_b = Type::Pipe(Box::new(b), Box::new(eff.clone()));
                 func(
                     vec![
-                        Type::Pipe(Box::new(a.clone())),
-                        func(vec![a], pipe_b.clone()),
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        func_eff(vec![a], pipe_b.clone(), eff),
                     ],
                     pipe_b,
                 )
@@ -2640,13 +2429,14 @@ impl Checker<'_> {
             #[cfg(feature = "pipe")]
             Builtin::PipeScan => {
                 let (a, s) = (self.infer.fresh(), self.infer.fresh());
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
                     vec![
-                        Type::Pipe(Box::new(a.clone())),
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
                         s.clone(),
-                        func(vec![s.clone(), a], s.clone()),
+                        func_eff(vec![s.clone(), a], s.clone(), eff.clone()),
                     ],
-                    Type::Pipe(Box::new(s)),
+                    Type::Pipe(Box::new(s), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
@@ -2657,103 +2447,173 @@ impl Checker<'_> {
             | Builtin::PipeTimeout
             | Builtin::PipeDelayBy => {
                 let a = self.infer.fresh();
-                let pipe_a = Type::Pipe(Box::new(a));
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                let pipe_a = Type::Pipe(Box::new(a), Box::new(eff));
                 func(vec![pipe_a.clone(), Type::Int], pipe_a)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeChunks => {
                 let a = self.infer.fresh();
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
-                    vec![Type::Pipe(Box::new(a.clone())), Type::Int],
-                    Type::Pipe(Box::new(list(&a))),
+                    vec![
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        Type::Int,
+                    ],
+                    Type::Pipe(Box::new(list(&a)), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeChunksTimeout => {
                 let a = self.infer.fresh();
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
-                    vec![Type::Pipe(Box::new(a.clone())), Type::Int, Type::Int],
-                    Type::Pipe(Box::new(list(&a))),
+                    vec![
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        Type::Int,
+                        Type::Int,
+                    ],
+                    Type::Pipe(Box::new(list(&a)), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeMerge => {
                 let a = self.infer.fresh();
-                let pipe_a = Type::Pipe(Box::new(a));
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                let pipe_a = Type::Pipe(Box::new(a), Box::new(eff));
                 func(vec![list(&pipe_a)], pipe_a)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeZip => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
                     vec![
-                        Type::Pipe(Box::new(a.clone())),
-                        Type::Pipe(Box::new(b.clone())),
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        Type::Pipe(Box::new(b.clone()), Box::new(eff.clone())),
                     ],
-                    Type::Pipe(Box::new(Type::Tuple(vec![a, b]))),
+                    Type::Pipe(Box::new(Type::Tuple(vec![a, b])), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeEnumerate => {
                 let a = self.infer.fresh();
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
                 func(
-                    vec![Type::Pipe(Box::new(a.clone()))],
-                    Type::Pipe(Box::new(Type::Tuple(vec![Type::Int, a]))),
-                )
-            }
-            #[cfg(feature = "pipe")]
-            Builtin::PipeEvalMap => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone())),
-                        func(vec![a], Type::Io(Box::new(b.clone()))),
-                    ],
-                    Type::Pipe(Box::new(b)),
+                    vec![Type::Pipe(Box::new(a.clone()), Box::new(eff.clone()))],
+                    Type::Pipe(Box::new(Type::Tuple(vec![Type::Int, a])), Box::new(eff)),
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFold => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                func(
+                let tail = self.infer.fresh_effect_var();
+                let eff = EffectRow::open(tail);
+                let term_eff = EffectRow {
+                    io: true,
+                    io_origin: Some(EffectOrigin {
+                        call: Arc::from("pipe/fold"),
+                        pos,
+                    }),
+                    fails: Vec::new(),
+                    tail: Some(tail),
+                    tail_origin: None,
+                };
+                func_eff(
                     vec![
-                        Type::Pipe(Box::new(a.clone())),
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
                         b.clone(),
-                        func(vec![b.clone(), a], b.clone()),
+                        func_eff(vec![b.clone(), a], b.clone(), eff),
                     ],
-                    Type::Io(Box::new(b)),
+                    b,
+                    term_eff,
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeCollect => {
                 let a = self.infer.fresh();
-                func(
-                    vec![Type::Pipe(Box::new(a.clone()))],
-                    Type::Io(Box::new(list(&a))),
+                let tail = self.infer.fresh_effect_var();
+                let eff = EffectRow::open(tail);
+                let term_eff = EffectRow {
+                    io: true,
+                    io_origin: Some(EffectOrigin {
+                        call: Arc::from("pipe/collect"),
+                        pos,
+                    }),
+                    fails: Vec::new(),
+                    tail: Some(tail),
+                    tail_origin: None,
+                };
+                func_eff(
+                    vec![Type::Pipe(Box::new(a.clone()), Box::new(eff))],
+                    list(&a),
+                    term_eff,
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFirst => {
                 let a = self.infer.fresh();
-                func(
-                    vec![Type::Pipe(Box::new(a.clone()))],
-                    Type::Io(Box::new(option(&a))),
+                let tail = self.infer.fresh_effect_var();
+                let eff = EffectRow::open(tail);
+                let term_eff = EffectRow {
+                    io: true,
+                    io_origin: Some(EffectOrigin {
+                        call: Arc::from("pipe/first"),
+                        pos,
+                    }),
+                    fails: Vec::new(),
+                    tail: Some(tail),
+                    tail_origin: None,
+                };
+                func_eff(
+                    vec![Type::Pipe(Box::new(a.clone()), Box::new(eff))],
+                    option(&a),
+                    term_eff,
                 )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeCount => {
                 let a = self.infer.fresh();
-                func(vec![Type::Pipe(Box::new(a))], Type::Io(Box::new(Type::Int)))
+                let tail = self.infer.fresh_effect_var();
+                let eff = EffectRow::open(tail);
+                let term_eff = EffectRow {
+                    io: true,
+                    io_origin: Some(EffectOrigin {
+                        call: Arc::from("pipe/count"),
+                        pos,
+                    }),
+                    fails: Vec::new(),
+                    tail: Some(tail),
+                    tail_origin: None,
+                };
+                func_eff(
+                    vec![Type::Pipe(Box::new(a), Box::new(eff))],
+                    Type::Int,
+                    term_eff,
+                )
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeForEach => {
                 let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                func(
+                let tail = self.infer.fresh_effect_var();
+                let eff = EffectRow::open(tail);
+                let term_eff = EffectRow {
+                    io: true,
+                    io_origin: Some(EffectOrigin {
+                        call: Arc::from("pipe/for_each"),
+                        pos,
+                    }),
+                    fails: Vec::new(),
+                    tail: Some(tail),
+                    tail_origin: None,
+                };
+                func_eff(
                     vec![
-                        Type::Pipe(Box::new(a.clone())),
-                        func(vec![a], Type::Io(Box::new(b))),
+                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+                        func_eff(vec![a], b, eff),
                     ],
-                    Type::Io(Box::new(Type::Int)),
+                    Type::Int,
+                    term_eff,
                 )
             }
         }
@@ -2770,6 +2630,12 @@ impl Checker<'_> {
             (other, Type::Option(y)) if plain(other) => {
                 self.expect(y, other, pos)?;
                 Ok(sb.clone())
+            }
+            #[cfg(feature = "pipe")]
+            (Type::Pipe(x, ex), Type::Pipe(y, ey)) => {
+                let elem = self.join(x, y, pos)?;
+                let merged = self.union_effects(ex, ey, pos)?;
+                Ok(Type::Pipe(Box::new(elem), Box::new(merged)))
             }
             _ => {
                 self.expect(&sa, &sb, pos)?;
@@ -3091,6 +2957,7 @@ impl Checker<'_> {
             pos,
         })?;
         self.partial_arities.insert(call_id, remaining);
+        self.lambda_effs.push((call_id, eff.clone()));
         Ok(Type::Fn(params[k..].to_vec(), Box::new(ret), Box::new(eff)))
     }
 
@@ -3212,22 +3079,201 @@ impl Checker<'_> {
     }
 
     #[cfg(feature = "pipe")]
-    fn is_pure_pipe_callback_arg(&self, head: &Expr, arg_idx: usize) -> bool {
-        matches!(
-            (self.direct_builtin(head), arg_idx),
-            (
-                Some(
-                    Builtin::PipeIterate
-                        | Builtin::PipeUnfold
-                        | Builtin::PipeMap
-                        | Builtin::PipeFilter
-                        | Builtin::PipeFilterMap
-                        | Builtin::PipeFlatMap
-                        | Builtin::PipeTakeWhile
-                ),
-                1
-            ) | (Some(Builtin::PipeScan | Builtin::PipeFold), 2)
-        )
+    fn union_effects(
+        &mut self,
+        a: &EffectRow,
+        b: &EffectRow,
+        pos: Pos,
+    ) -> Result<EffectRow, TypeError> {
+        match self.infer.union_effect_rows(a, b) {
+            Ok(merged) => Ok(merged),
+            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                Err(Self::format_effect_mismatch(effect, origin, pos))
+            }
+            Err(_) => Err(TypeError {
+                msg: "effect mismatch".to_string(),
+                pos,
+            }),
+        }
+    }
+
+    #[cfg(feature = "pipe")]
+    fn expect_pipe(&mut self, found: &Type, pos: Pos) -> Result<(Type, EffectRow), TypeError> {
+        let a = self.infer.fresh();
+        let eff = EffectRow::open(self.infer.fresh_effect_var());
+        self.expect(
+            &Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
+            found,
+            pos,
+        )?;
+        Ok((self.infer.resolve(&a), self.infer.resolve_effect_row(&eff)))
+    }
+
+    #[cfg(feature = "pipe")]
+    fn pipe_call(&mut self, b: Builtin, args: &[E], pos: Pos) -> Result<Type, TypeError> {
+        let check_arity = |expected: usize| -> Result<(), TypeError> {
+            if args.len() != expected {
+                return Err(TypeError {
+                    msg: format!("expected {expected} arguments, found {}", args.len()),
+                    pos,
+                });
+            }
+            Ok(())
+        };
+        let fn_ty = |params: Vec<Type>, ret: Type, eff: EffectRow| {
+            Type::Fn(params, Box::new(ret), Box::new(eff))
+        };
+        match b {
+            Builtin::PipeMap => {
+                check_arity(2)?;
+                let p_ty = self.expr(&args[0])?;
+                let f_ty = self.expr(&args[1])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let out_elem = self.infer.fresh();
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                self.expect(
+                    &fn_ty(vec![a], out_elem.clone(), f_eff.clone()),
+                    &f_ty,
+                    args[1].pos,
+                )?;
+                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
+                Ok(Type::Pipe(Box::new(out_elem), Box::new(merged)))
+            }
+            Builtin::PipeFilter | Builtin::PipeTakeWhile => {
+                check_arity(2)?;
+                let p_ty = self.expr(&args[0])?;
+                let f_ty = self.expr(&args[1])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                self.expect(
+                    &fn_ty(vec![a.clone()], Type::Bool, f_eff.clone()),
+                    &f_ty,
+                    args[1].pos,
+                )?;
+                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
+                Ok(Type::Pipe(Box::new(a), Box::new(merged)))
+            }
+            Builtin::PipeFilterMap => {
+                check_arity(2)?;
+                let p_ty = self.expr(&args[0])?;
+                let f_ty = self.expr(&args[1])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let out_elem = self.infer.fresh();
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                self.expect(
+                    &fn_ty(
+                        vec![a],
+                        Type::Option(Box::new(out_elem.clone())),
+                        f_eff.clone(),
+                    ),
+                    &f_ty,
+                    args[1].pos,
+                )?;
+                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
+                Ok(Type::Pipe(Box::new(out_elem), Box::new(merged)))
+            }
+            Builtin::PipeFlatMap => {
+                check_arity(2)?;
+                let p_ty = self.expr(&args[0])?;
+                let f_ty = self.expr(&args[1])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let out_elem = self.infer.fresh();
+                let inner_eff = EffectRow::open(self.infer.fresh_effect_var());
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                let ret_pipe = Type::Pipe(Box::new(out_elem.clone()), Box::new(inner_eff.clone()));
+                self.expect(&fn_ty(vec![a], ret_pipe, f_eff.clone()), &f_ty, args[1].pos)?;
+                let merged1 = self.union_effects(&p_eff, &f_eff, pos)?;
+                let merged = self.union_effects(&merged1, &inner_eff, pos)?;
+                Ok(Type::Pipe(Box::new(out_elem), Box::new(merged)))
+            }
+            Builtin::PipeScan => {
+                check_arity(3)?;
+                let p_ty = self.expr(&args[0])?;
+                let init_ty = self.expr(&args[1])?;
+                let f_ty = self.expr(&args[2])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                self.expect(
+                    &fn_ty(vec![init_ty.clone(), a], init_ty.clone(), f_eff.clone()),
+                    &f_ty,
+                    args[2].pos,
+                )?;
+                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
+                Ok(Type::Pipe(Box::new(init_ty), Box::new(merged)))
+            }
+            Builtin::PipeZip => {
+                check_arity(2)?;
+                let p1_ty = self.expr(&args[0])?;
+                let p2_ty = self.expr(&args[1])?;
+                let (a, e1) = self.expect_pipe(&p1_ty, args[0].pos)?;
+                let (b_ty, e2) = self.expect_pipe(&p2_ty, args[1].pos)?;
+                let merged = self.union_effects(&e1, &e2, pos)?;
+                Ok(Type::Pipe(
+                    Box::new(Type::Tuple(vec![a, b_ty])),
+                    Box::new(merged),
+                ))
+            }
+            Builtin::PipeFold => {
+                check_arity(3)?;
+                let p_ty = self.expr(&args[0])?;
+                let init_ty = self.expr(&args[1])?;
+                let f_ty = self.expr(&args[2])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                self.expect(
+                    &fn_ty(vec![init_ty.clone(), a], init_ty.clone(), f_eff.clone()),
+                    &f_ty,
+                    args[2].pos,
+                )?;
+                let io_eff = EffectRow::io(Some(EffectOrigin {
+                    call: Arc::from("pipe/fold"),
+                    pos,
+                }));
+                let merged1 = self.union_effects(&io_eff, &p_eff, pos)?;
+                let merged = self.union_effects(&merged1, &f_eff, pos)?;
+                self.add_effect(&merged, pos)?;
+                Ok(init_ty)
+            }
+            Builtin::PipeForEach => {
+                check_arity(2)?;
+                let p_ty = self.expr(&args[0])?;
+                let f_ty = self.expr(&args[1])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let ret_ignored = self.infer.fresh();
+                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
+                self.expect(
+                    &fn_ty(vec![a], ret_ignored, f_eff.clone()),
+                    &f_ty,
+                    args[1].pos,
+                )?;
+                let io_eff = EffectRow::io(Some(EffectOrigin {
+                    call: Arc::from("pipe/for_each"),
+                    pos,
+                }));
+                let merged1 = self.union_effects(&io_eff, &p_eff, pos)?;
+                let merged = self.union_effects(&merged1, &f_eff, pos)?;
+                self.add_effect(&merged, pos)?;
+                Ok(Type::Int)
+            }
+            Builtin::PipeCollect | Builtin::PipeFirst | Builtin::PipeCount => {
+                check_arity(1)?;
+                let p_ty = self.expr(&args[0])?;
+                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
+                let io_eff = EffectRow::io(Some(EffectOrigin {
+                    call: Arc::from(b.name()),
+                    pos,
+                }));
+                let merged = self.union_effects(&io_eff, &p_eff, pos)?;
+                self.add_effect(&merged, pos)?;
+                Ok(match b {
+                    Builtin::PipeCollect => Type::List(Box::new(a)),
+                    Builtin::PipeFirst => Type::Option(Box::new(a)),
+                    Builtin::PipeCount => Type::Int,
+                    _ => unreachable!(),
+                })
+            }
+            _ => unreachable!("non-pipe builtin passed to pipe_call"),
+        }
     }
 
     fn call(&mut self, call_expr: &Expr, items: &[E], pos: Pos) -> Result<Type, TypeError> {
@@ -3239,21 +3285,26 @@ impl Checker<'_> {
             Some(Builtin::Assoc) => return self.assoc_call(&items[1..], pos),
             Some(Builtin::Dissoc) => return self.dissoc_call(&items[1..], pos),
             Some(Builtin::Merge) => return self.merge_call(&items[1..], pos),
+            #[cfg(feature = "pipe")]
+            Some(
+                b @ (Builtin::PipeMap
+                | Builtin::PipeFilter
+                | Builtin::PipeTakeWhile
+                | Builtin::PipeFilterMap
+                | Builtin::PipeFlatMap
+                | Builtin::PipeScan
+                | Builtin::PipeZip
+                | Builtin::PipeFold
+                | Builtin::PipeForEach
+                | Builtin::PipeCollect
+                | Builtin::PipeFirst
+                | Builtin::PipeCount),
+            ) => return self.pipe_call(b, &items[1..], pos),
             _ => {}
         }
         let callee = self.expr(&items[0])?;
         let mut arg_types = Vec::with_capacity(items.len() - 1);
-        for (idx, a) in items[1..].iter().enumerate() {
-            #[cfg(feature = "pipe")]
-            if self.is_pure_pipe_callback_arg(&items[0], idx) {
-                let prev = self.in_io_scope;
-                self.in_io_scope = false;
-                let res = self.expr(a);
-                self.in_io_scope = prev;
-                arg_types.push(res?);
-                continue;
-            }
-            let _ = idx;
+        for a in &items[1..] {
             arg_types.push(self.expr(a)?);
         }
         let call_name: Option<Arc<str>> = match &items[0].kind {
@@ -3412,9 +3463,23 @@ impl Checker<'_> {
                             return Err(e);
                         }
                         resolved_pat_ty = self.infer.resolve(&pat_ty);
+                    } else if expr_eff.io
+                        && expr_eff.fails.is_empty()
+                        && matches!(pat.kind, PatKind::Var(_, _))
+                        && matches!(resolved_pat_ty, Type::Var(_))
+                    {
+                        if let Err(e) = self.expect(&Type::Text, &pat_ty, pat.pos) {
+                            self.cur_eff = outer_eff;
+                            return Err(e);
+                        }
+                        resolved_pat_ty = self.infer.resolve(&pat_ty);
                     }
                 }
-                if matches!(pat.kind, PatKind::Var(_, _)) && matches!(resolved_pat_ty, Type::Var(_))
+                let has_possible_fail =
+                    !expr_eff.fails.is_empty() || expr_eff.tail.is_some() || expr_eff.io;
+                if matches!(pat.kind, PatKind::Var(_, _))
+                    && matches!(resolved_pat_ty, Type::Var(_))
+                    && has_possible_fail
                 {
                     self.cur_eff = outer_eff;
                     return Err(TypeError {
@@ -3427,7 +3492,7 @@ impl Checker<'_> {
                         self.recover_pat_types
                             .insert(std::ptr::from_ref(pat) as usize, bt);
                     }
-                    Err(_) if pat_binds_vars(pat) => {
+                    Err(_) if pat_binds_vars(pat) && has_possible_fail => {
                         self.cur_eff = outer_eff;
                         return Err(TypeError {
                             msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(),
@@ -3503,23 +3568,12 @@ impl Checker<'_> {
         });
         self.fn_try_used.push(false);
         let prev_eff = std::mem::replace(&mut self.cur_eff, EffectRow::pure());
-        #[cfg(feature = "io")]
-        let prev_io = self.in_io_scope;
-        #[cfg(feature = "io")]
-        if matches!(def.ret_hint, Some(Hint::Io(_))) {
-            self.in_io_scope = true;
-        }
         let body_res = self.expr_in(&def.body, true);
-        #[cfg(feature = "io")]
-        {
-            self.in_io_scope = prev_io;
-        }
         let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
         let used_try = self.fn_try_used.pop().expect("fn try stack");
         let target = self.recur_targets.pop().expect("fn recur target");
         self.vars.truncate(mark);
-        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-        let (mut ret, can_exit) = body_res?;
+        let (ret, can_exit) = body_res?;
         if target.used && !can_exit {
             return Err(TypeError {
                 msg: "fn has no exit path: every branch ends in `recur`".to_string(),
@@ -3530,14 +3584,10 @@ impl Checker<'_> {
             let opt_inner = self.infer.fresh();
             self.expect(&Type::Option(Box::new(opt_inner)), &ret, def.body.pos)?;
         }
-        #[cfg(feature = "io")]
-        if matches!(def.ret_hint, Some(Hint::Io(_)))
-            && !matches!(self.infer.shallow(&ret), Type::Io(_))
-        {
-            ret = Type::Io(Box::new(ret));
-        }
         self.expect(sig_ret, &ret, def.body.pos)?;
         self.expect_effects(sig_eff, &body_eff, def.body.pos)?;
+        self.lambda_effs
+            .push((std::ptr::from_ref(def) as usize, body_eff));
         Ok(())
     }
 
@@ -3557,23 +3607,12 @@ impl Checker<'_> {
         });
         self.fn_try_used.push(false);
         let prev_eff = std::mem::replace(&mut self.cur_eff, EffectRow::pure());
-        #[cfg(feature = "io")]
-        let prev_io = self.in_io_scope;
-        #[cfg(feature = "io")]
-        if matches!(def.ret_hint, Some(Hint::Io(_))) {
-            self.in_io_scope = true;
-        }
         let body_res = self.expr_in(&def.body, true);
-        #[cfg(feature = "io")]
-        {
-            self.in_io_scope = prev_io;
-        }
         let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
         let used_try = self.fn_try_used.pop().expect("fn try stack");
         let target = self.recur_targets.pop().expect("fn recur target");
         self.vars.truncate(mark);
-        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-        let (mut ret, can_exit) = body_res?;
+        let (ret, can_exit) = body_res?;
         if target.used && !can_exit {
             return Err(TypeError {
                 msg: "fn has no exit path: every branch ends in `recur`".to_string(),
@@ -3600,10 +3639,6 @@ impl Checker<'_> {
             }
         }
         if let Some(h) = &def.ret_hint {
-            #[cfg(feature = "io")]
-            if matches!(h, Hint::Io(_)) && !matches!(self.infer.shallow(&ret), Type::Io(_)) {
-                ret = Type::Io(Box::new(ret));
-            }
             let (ht, name) = hint_type(&mut self.infer, h);
             if self.infer.unify(&ret, &ht).is_err() {
                 return Err(TypeError {
@@ -3616,6 +3651,8 @@ impl Checker<'_> {
             }
         }
         let resolved_eff = self.infer.resolve_effect_row(&body_eff);
+        self.lambda_effs
+            .push((std::ptr::from_ref(def) as usize, resolved_eff.clone()));
         Ok(Type::Fn(params, Box::new(ret), Box::new(resolved_eff)))
     }
 }
@@ -4080,8 +4117,6 @@ mod tests {
             commands: &[],
             #[cfg(feature = "pipe")]
             pipe_sources: &[],
-            #[cfg(feature = "io")]
-            in_io_scope: false,
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
             #[cfg(all(feature = "modules", feature = "io"))]
@@ -4092,6 +4127,7 @@ mod tests {
             cur_eff: EffectRow::pure(),
             fn_try_used: Vec::new(),
             recover_pat_types: RecoverPatTypes::new(),
+            lambda_effs: Vec::new(),
         }
     }
 
@@ -4394,6 +4430,7 @@ mod tests {
             partial_arities: PartialArities::new(),
             effects: EffectRow::pure(),
             recover_pat_types: RecoverPatTypes::new(),
+            effectful_lambdas: EffectfulLambdas::new(),
         };
         let sig = crate::signature::from_inferred(&inf, &lambda).unwrap();
         assert_eq!(sig.to_string(), "({:age int}) -> int");
@@ -4404,6 +4441,7 @@ mod tests {
             partial_arities: PartialArities::new(),
             effects: EffectRow::pure(),
             recover_pat_types: RecoverPatTypes::new(),
+            effectful_lambdas: EffectfulLambdas::new(),
         };
         let open_sig = crate::signature::from_inferred(&open_inf, &lambda).unwrap();
         assert_eq!(open_sig.to_string(), "({:age int, ...}) -> int");
@@ -4414,6 +4452,7 @@ mod tests {
             partial_arities: PartialArities::new(),
             effects: EffectRow::pure(),
             recover_pat_types: RecoverPatTypes::new(),
+            effectful_lambdas: EffectfulLambdas::new(),
         };
         let err = crate::signature::from_inferred(&open_ret_inf, &lambda).unwrap_err();
         assert!(
@@ -4428,6 +4467,7 @@ mod tests {
             partial_arities: PartialArities::new(),
             effects: EffectRow::pure(),
             recover_pat_types: RecoverPatTypes::new(),
+            effectful_lambdas: EffectfulLambdas::new(),
         };
         let empty_err = crate::signature::from_inferred(&empty_open_inf, &lambda).unwrap_err();
         assert!(

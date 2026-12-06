@@ -17,7 +17,7 @@ resource limits.
   unions with exhaustive `match` are there when you want them.
 - **Sandboxed by default.** No ambient IO, no mutation. Every call runs on a
   bytecode VM under fuel, depth, and memory budgets.
-- **Resumable IO, owned by the host.** Scripts return inert `(io T)` values;
+- **Resumable IO, owned by the host.** Commands carry the `io` effect;
   your host runs the typed commands, batches them, and journals results so a
   workflow can resume after a restart.
 - **Compile once, ship as text.** Compiled functions round-trip through a
@@ -57,7 +57,7 @@ klisp = "0.7"
 
 | Feature     | Adds                                             |
 | ----------- | ------------------------------------------------ |
-| `io`        | `(io T)` effects, host commands, journal, cache  |
+| `io`        | `io` effect, host commands, journal, cache      |
 | `pipe`      | lazy stream blueprints (implies `io`)            |
 | `macros`    | hygienic pattern macros                          |
 | `modules`   | multi-function modules                           |

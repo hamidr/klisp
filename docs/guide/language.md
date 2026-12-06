@@ -23,7 +23,7 @@ boundary types:
   (`BoundaryType::Enum`, formatted by enum name such as `Event`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
   and `(some x)`)
-- `(io T)` actions (with the `io` feature), including fire-and-forget `(io unit)`
+- Effect rows (`! {io}`, `! {fail E}`) on function signatures (with `io` behind the `io` feature)
 - `(pipe T)` stream blueprints (with the `pipe` feature)
 
 ### Internal types
@@ -43,7 +43,7 @@ Inside functions and across internal helpers, klisp supports:
 
 - `fn`: anonymous functions with optional parameter and return `^` type
   annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
-  `^(open {:email text})`, `^(io unit)`, `^(io _)`, `^User`) and tuple/record
+  `^(open {:email text})`, `^User`) and tuple/record
   parameter destructuring.
 - `let`: sequential local bindings with irrefutable pattern destructuring.
 - `loop` and `recur`: O(1)-stack tail-recursive iteration.
@@ -84,18 +84,9 @@ Surface syntax after `^` matches `Signature::Display`:
     fields"). Permitted in parameter positions (including nested inside
     `option`, `list`, tuples, or outer records) and rejected anywhere in return
     position after alias expansion.
-- **IO returns (`io` feature)**:
-  - `^(io T)` enables direct-style `!` / `io/await` and unifies the body's
-    inner type with `T` at compile time (for example `(fn ^(io text) [x] 42)`
-    fails at compile time with a return type mismatch between `^(io text)` and
-    `(io int)`).
-  - `^(io _)` enables direct-style `!` / `io/await` while inferring the inner
-    type.
-  - `(io ...)` is valid only in top-level return position; it is rejected in
-    parameter positions and nested inside containers or records.
 - **Named types and aliases**: any `deftype` alias or `defdata` enum name in
   scope works at top level (`^User`, `^Event`) and nested inside compound
-  annotations (`^(io (option User))`, `^(list Event)`).
+  annotations (`^(option User)`, `^(list Event)`).
 - Higher-order function type annotations (`^(fn [...] ...)`) and polymorphic
   type variables are not supported in inline `^` hints; use top-level
   `(defsig name [P...] -> R)` in modules instead (see
@@ -111,13 +102,9 @@ single-function `declare_with` scripts):
 - **Purely structural**: aliases expand during lowering before type checking,
   so a `User` alias stays compatible with row-polymorphic open-record functions
   and host `Value::Record`s with zero runtime overhead.
-- **IO aliases**: a `deftype` may alias a top-level `(io T)` or `(io _)` (for
-  example `(deftype TriggerResult (io unit))`); it is valid only when used as a
-  top-level return annotation and still rejected in parameter or nested
-  positions after expansion.
 - **Monomorphic and non-recursive**: cyclic aliases, duplicate type names,
   unknown type names, and names shadowing builtin type constructors (`int`,
-  `float`, `text`, `bool`, `char`, `unit`, `option`, `list`, `map`, `set`, `io`,
+  `float`, `text`, `bool`, `char`, `unit`, `option`, `list`, `map`, `set`,
   `pipe`, `open`, `_`) are rejected at compile time with a `Diagnostic`.
 
 See [Modules and Includes](modules.md#structural-type-aliases-deftype) for
@@ -142,9 +129,9 @@ single-function `declare_with` scripts):
   types or `deftype` aliases, and cyclic definitions (including mutual cycles
   between `deftype` and `defdata`) are rejected at compile time with a
   `Diagnostic`.
-- **Forbidden payload types**: `(io ...)`, `(open ...)`, and `(pipe ...)` are
+- **Forbidden payload types**: `(open ...)` and `(pipe ...)` are
   forbidden in variant payloads (both directly and through a `deftype` alias),
-  ensuring IO handles, open records, and pipes cannot be smuggled into enum
+  ensuring open records and pipes cannot be smuggled into enum
   values, return positions, or journals.
 - **Namespaced `Enum/Variant` constructors**:
   - Unit variants evaluate to values of type `Enum` (for example
@@ -258,7 +245,7 @@ memory accounting:
 - **Same-type updates**: `(assoc u :age 31)` (with one or more `:k v` pairs)
   and `(update u :age f)` require every updated field to exist in the record's
   type and preserve its type, catching field-name typos at compile time. With
-  `io`, `!` / `io/await` works inside `(update u :age f)` with full `IoCache`
+  `io`, host commands work inside `(update u :age f)` with full `IoCache`
   snapshot and resume support.
 
 ```rust
@@ -320,8 +307,8 @@ with bare literal `unit` and type hint `^unit`:
 - **Restrictions**: `unit` is not numeric, not ordered (`<`, `<=`, `>`, `>=`
   are rejected), and cannot be used as a map key or set element.
 - **IO workflows**: Side-effect-only host commands return `CommandType::unit()`
-  so `^(io unit)` and `^(io _)` functions can end with `(! (log/info ...))` and
-  return `(io unit)` without dummy return values.
+  so functions can end with `(log/info ...)` and
+  return `unit` with the `io` effect without dummy return values.
 
 ## Text literals
 
@@ -374,8 +361,8 @@ zero-feature core with deterministic key order and bounded memory accounting:
   - `keys`, `vals`, and `entries` return lists in deterministic key order;
     `from_entries` keeps the last value on duplicate keys; `map_len` is O(1).
   - `update` (no-op if the key is absent) and `update_or` (always runs the
-    callback on `(get_or m k default)`) support `!` / `io/await` callbacks
-    inside `^(io T)` and `^(io _)` functions, including `IoCache` snapshot and
+    callback on `(get_or m k default)`) support `io`-effect callbacks
+    including `IoCache` snapshot and
     resume.
 - **Sets**: `contains`, `set/conj`, `set/disj`, `set/union`,
   `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`,
@@ -423,7 +410,7 @@ stack space by compiling to VM `StoreLocal` and `Jump` opcodes:
 - **Runtime guarantees**: Every iteration charges fuel and polls cancellation
   via `Jump`. Closures created inside a `loop` capture local slots by value, so
   subsequent `recur` rebindings never mutate captured values.
-- **Feature integration**: With `io`, `!` / `io/await` works inside `loop` and
+- **Feature integration**: With `io`, host commands work inside `loop` and
   `fn`-targeted `recur` with full `IoCache` snapshot and resume support. With
   `macros`, `defsyntax` templates emitting `loop` rename template-introduced
   bindings hygienically, and `CompiledFn::expanded()` preserves `loop` and
@@ -485,7 +472,7 @@ compile time into a standard closure with tail-call dispatch, preserving full
 - **Local shadowing**: `partial` can be shadowed by parameters, `let` bindings,
   or module `def`s (for example `(fn [partial] (partial 1))` calls the
   parameter).
-- **Feature integration**: Works across `io` (including `!` / `io/await` in
+- **Feature integration**: Works across `io` (including commands in
   bound arguments and `IoCache` resume), `pipe` callbacks, `modules`, and
   `macros`; `CompiledFn::expanded()` preserves `(partial ...)` directly as a
   core form.

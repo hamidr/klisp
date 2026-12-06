@@ -303,7 +303,7 @@ struct CollectState {
 /// Function parameters and returns accept full compound `^` type annotations
 /// (scalars, `(option T)`, `(list T)`, `(map K V)`, `(set K)`, `[T1 T2]`,
 /// `(pipe T)`, `{:k T}`, parameter-position `(open {:k T})`, return-position
-/// `(io T)` / `(io _)`, `deftype` aliases, and `defdata` enum names).
+/// `deftype` aliases, and `defdata` enum names).
 ///
 /// When the `macros` feature is enabled, top-level macros (such as `defn` from
 /// `STANDARD_PRELUDE`, supporting plain `[params]` and any `^` return
@@ -630,8 +630,7 @@ fn compile_collected(
             ));
         }
         #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-        let mut lambda =
-            lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
+        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
         if let Some(sig) = sig_map.get(&def_name) {
             if sig.params.len() != lambda.params.len() {
                 return Err(Diagnostic::new(
@@ -648,10 +647,6 @@ fn compile_collected(
                     format!("cannot mix `defsig` with inline `^` type hints on `{def_name}`"),
                     lambda.pos,
                 ));
-            }
-            #[cfg(feature = "io")]
-            if matches!(sig.ret, crate::ast::SigType::Io(_)) {
-                Arc::make_mut(&mut lambda).ret_hint = Some(crate::ast::Hint::Io(None));
             }
         }
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
@@ -684,6 +679,7 @@ fn compile_collected(
         &def_sources,
         &module_inferred.partial_arities,
         &module_inferred.recover_pat_types,
+        &module_inferred.effectful_lambdas,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]

@@ -21,15 +21,15 @@
 
 (defn char-hint ^char [^char c] c)
 
-(defsig fetch-or [text text] -> (io text))
+(defsig fetch-or [text text] -> text ! #{io})
 (defn fetch-or [k fallback]
-  (match (! (lookup k))
+  (match (lookup k)
     nil fallback
     (some v) v))
 
-(defsig post-wild [text text] -> (io _))
+(defsig post-wild [text text] -> int ! #{io})
 (defn post-wild [u b]
-  (! (post u b)))
+  (post u b))
 
 (defsig poly-id [a] -> a)
 (defn poly-id [x] x)
@@ -80,14 +80,14 @@
     (refused? "char" "(defsig bad-char [char] -> char)\n(defn bad-char [c] (+ c 1))")))
 
 (deftest defsig-io-returns
-  (signature? "(text, text) -> (io text)" fetch-or)
-  (signature? "(text, text) -> (io int)" post-wild)
+  (signature? "(text, text) -> text ! {io}" fetch-or)
+  (signature? "(text, text) -> int ! {io}" post-wild)
   (with-commands [(lookup "k1") (some "v1")
                   (lookup "k2") nil]
-    (is (= "v1" (! (fetch-or "k1" "none"))))
-    (is (= "none" (! (fetch-or "k2" "none")))))
+    (is (= "v1" (fetch-or "k1" "none")))
+    (is (= "none" (fetch-or "k2" "none"))))
   (with-commands [(post "u" "b") 201]
-    (is (= 201 (! (post-wild "u" "b"))))))
+    (is (= 201 (post-wild "u" "b")))))
 
 (deftest defsig-polymorphism-higher-order-open-rows-and-poly-recursion
   (testing "polymorphic identity and higher-order opt-map"

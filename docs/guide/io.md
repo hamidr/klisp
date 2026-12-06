@@ -2,12 +2,11 @@
 
 Requires the `io` Cargo feature.
 
-In klisp, scripts never perform ambient IO. Functions annotated with `^(io T)`
-(explicit inner type, checked at compile time) or `^(io _)` (inferred inner
-type) return inert `(io T)` values describing host commands. The Rust host
-drives execution step by step, executes commands, batches independent effects,
-and can persist both the replay `Journal` and VM continuation `IoCache`
-snapshots across restarts.
+In klisp, scripts never perform ambient IO. Calling a registered host command
+introduces the `io` effect into the function's effect row and suspends the VM
+so the Rust host can drive execution step by step, execute commands, and persist
+both the replay `Journal` and VM continuation `IoCache` snapshots across
+restarts.
 
 ## Declaring commands and IO functions
 
@@ -32,12 +31,12 @@ let dialect = Dialect::new().command(CommandSig::new(
 let notify = declare_with(
     &dialect,
     "notify",
-    r#"(fn ^(io _) [url]
-         (= (! (post url "hi")) 200))"#,
+    r#"(fn [url]
+         (= (post url "hi") 200))"#,
 )
 .expect("valid IO function");
 
-assert_eq!(notify.signature().to_string(), "(text) -> (io bool)");
+assert_eq!(notify.signature().to_string(), "(text) -> bool ! {io}");
 
 let args = [Value::text("https://example.test")];
 let mut journal = Journal::new();
@@ -63,34 +62,19 @@ let step1 = notify.step_cached(
 assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
 ```
 
-## Direct-style IO vs combinators
+## Direct-style IO and failure recovery
 
-- **Direct style (`!` / `io/await`)**: Inside a `^(io T)` or `^(io _)`
-  function, `!` (an alias for `io/await`) suspends the VM at an `(io T)` value,
-  captures the call frames and operand stack in `IoCache`, and resumes when the
-  host records the command outcome in the `Journal`. Writing `^(io T)` (for
-  example `^(io unit)` or `^(io (option text))`) unifies the body's inner type
-  with `T` at compile time, while `^(io _)` infers it. `(io ...)` annotations
-  are permitted only in top-level return position (or via a `deftype` alias
-  used in top-level return position).
-- **Combinators**:
-  - `io/done`: lift a pure value into `(io T)`.
-  - `io/then`: sequence two IO actions (`(io/then m (fn [x] ...))`).
-  - `io/map`: transform the result of an `(io T)`.
-  - `io/all`: evaluate a list of `(io T)` actions and collect results; exposes
-    independent commands for parallel execution under `step_batch`.
-  - `io/both`: evaluate two `(io A)` actions of the same inner type into
-    `(io (list A))`, also batchable via `step_batch`.
-  - `io/fail` and `io/catch`: raise and recover from domain errors inside an IO
-    workflow, with failure outcomes recorded in the `Journal`. Because
-    `io/catch` is a regular call-by-value function, its first argument evaluates
-    before the catch frame exists: to catch a failure awaited with `!` inside a
-    direct-style `^(io T)` helper `(d1)`, defer the call with
-    `(io/catch (io/then (io/done unit) (fn [_] (d1))) handler)`. (ADR-022
-    replaces `io/catch` with a `recover` form.)
-- **Prelude sugar**: With `macros` enabled and `STANDARD_PRELUDE` loaded,
-  `action` is shorthand for `(fn ^(io _) ...)` and `io/do` provides monadic
-  do-notation over `io/then`.
+- **Direct style**: Calling any registered host command introduces the `io`
+  effect, suspends the VM, captures the call frames and operand stack in
+  `IoCache`, and resumes when the host records the command outcome in the
+  `Journal`. Return type annotations (`^unit`, `^(option text)`) check the
+  returned value directly; effect rows are inferred or checked via `defsig`.
+- **Failures and cleanup**: `fail` raises a typed failure value, `recover`
+  catches and recovers from failures (including failed host commands recorded in
+  the `Journal`), and `finally` runs cleanup on both normal return and failure.
+- **Prelude sugar**: With `macros` enabled and `STANDARD_PRELUDE` loaded, `do`
+  sequences expressions, `or-fail` bridges `option` into `fail`, and `try-opt`
+  bridges a single-`fail` expression into `option`.
 
 ## Stepping modes
 
@@ -100,8 +84,7 @@ assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
 - `step_cached(&args, &journal, &mut cache, &limits)`: resumes directly from
   VM continuation snapshots in `IoCache`, avoiding full replay.
 - `step_batch(&args, &journal, &limits)`: returns `BatchStepResult::Commands`
-  with all ready independent commands (from `io/all` / `io/both`) so the host
-  can execute them concurrently.
+  with ready commands so the host can drive execution.
 
 Both `Journal::to_text` and `IoCache::to_text` emit plain, inspectable text.
 Hosts storing large snapshots can compress them (for example with gzip or zstd)
@@ -162,8 +145,8 @@ let dialect = Dialect::new().command(CommandSig::new(
 let greet = declare_with(
     &dialect,
     "greet",
-    r#"(fn ^(io _) [id]
-         (let [{:keys [name age]} (! (fetch_user id))]
+    r#"(fn [id]
+         (let [{:keys [name age]} (fetch_user id)]
            (if (>= age 18)
              (str "adult:" name)
              (str "minor:" name))))"#,
@@ -195,9 +178,9 @@ assert_eq!(
 ## Fire-and-forget commands (`unit`)
 
 Side-effect-only host commands can return `CommandType::unit()` (a helper for
-`CommandType::Scalar(BoundaryType::Unit)`), so direct-style `^(io unit)` and
-`^(io _)` functions and `io/do` workflows can end with `(! (log/info ...))` and
-return `(io unit)` without returning dummy `int` or `text` values:
+`CommandType::Scalar(BoundaryType::Unit)`), so functions and `do` workflows can
+end with `(log/info ...)` and return `unit` with the `io` effect without
+returning dummy `int` or `text` values:
 
 ```rust
 use klisp::{
@@ -219,14 +202,14 @@ let dialect = Dialect::new().command(CommandSig::new(
 let on_signup = declare_with(
     &dialect,
     "on_signup",
-    r#"(fn ^(io unit) [^(open {:email text}) ev]
-         (! (audit/write "signup" {:email (:email ev) :ok true})))"#,
+    r#"(fn ^unit [^(open {:email text}) ev]
+         (audit/write "signup" {:email (:email ev) :ok true}))"#,
 )
 .expect("valid open-record unit IO function");
 
 assert_eq!(
     on_signup.signature().to_string(),
-    "({:email text, ...}) -> (io unit)"
+    "({:email text, ...}) -> unit ! {io}"
 );
 
 let args = [Value::record(BTreeMap::from([
@@ -294,9 +277,9 @@ let module = declare_module(
     "event_io",
     r#"(defdata Event Pending (Deleted int))
        (defdata Outcome Ok (Err text))
-       (def handle (fn ^(io text) [^Event ev]
-         (let [_ (! (audit/record {:kind "event" :payload ev}))
-               res (! (events/dispatch ev))]
+       (def handle (fn ^text [^Event ev]
+         (let [_ (audit/record {:kind "event" :payload ev})
+               res (events/dispatch ev)]
            (match res
              Outcome/Ok "ok"
              (Outcome/Err reason) (str "err:" reason)))))"#,
@@ -304,7 +287,7 @@ let module = declare_module(
 .expect("valid enum IO module");
 
 let handle = module.get("handle").expect("exported handle");
-assert_eq!(handle.signature().to_string(), "(Event) -> (io text)");
+assert_eq!(handle.signature().to_string(), "(Event) -> text ! {io}");
 
 let args = [Value::variant("Event", "Deleted", Some(Value::Int(9)))];
 let mut journal = Journal::new();

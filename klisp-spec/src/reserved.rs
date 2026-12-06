@@ -180,7 +180,7 @@ mod tests {
      {
         assert_eq!(
             derived(
-                "(defsyntax spec/helper ([?x] (let [k ?x] (some k))))\n(defsyntax check ([?x] (io/then ?x (fn [y] (some y)))))"
+                "(defsyntax spec/helper ([?x] (let [k ?x] (some k))))\n(defsyntax check ([?x] (let [y ?x] (some y))))"
             ),
             vec!["check"]
         );

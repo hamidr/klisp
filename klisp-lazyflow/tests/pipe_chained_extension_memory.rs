@@ -37,8 +37,8 @@ unsafe impl GlobalAlloc for PeakCounting {
 #[global_allocator]
 static ALLOCATOR: PeakCounting = PeakCounting;
 
-const MAP_SRC: &str = r#"(fn ^(io _) []
-  (fold + 0 (! (pipe/collect (pipe/map (pipe/once 1) (fn [x] x))))))"#;
+const MAP_SRC: &str = r#"(fn []
+  (fold + 0 (pipe/collect (pipe/map (pipe/once 1) (fn [x] x)))))"#;
 
 const CHAINED_EXTENSIONS_AT_THE_CAP: usize = 8_191;
 const PEAK_BUDGET_BYTES: usize = 16 << 20;

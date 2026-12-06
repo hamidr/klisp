@@ -54,22 +54,6 @@ pub(crate) enum Builtin {
     SetLen,
     Fst,
     Snd,
-    #[cfg(feature = "io")]
-    IoDone,
-    #[cfg(feature = "io")]
-    IoThen,
-    #[cfg(feature = "io")]
-    IoMap,
-    #[cfg(feature = "io")]
-    IoAll,
-    #[cfg(feature = "io")]
-    IoFail,
-    #[cfg(feature = "io")]
-    IoCatch,
-    #[cfg(feature = "io")]
-    IoBoth,
-    #[cfg(feature = "io")]
-    IoAwait,
     #[cfg(feature = "pipe")]
     PipeFromList,
     #[cfg(feature = "pipe")]
@@ -104,8 +88,6 @@ pub(crate) enum Builtin {
     PipeZip,
     #[cfg(feature = "pipe")]
     PipeEnumerate,
-    #[cfg(feature = "pipe")]
-    PipeEvalMap,
     #[cfg(feature = "pipe")]
     PipeChunksTimeout,
     #[cfg(feature = "pipe")]
@@ -159,24 +141,6 @@ const TABLE: &[(&str, Builtin)] = &[
     ("set/len", Builtin::SetLen),
     ("fst", Builtin::Fst),
     ("snd", Builtin::Snd),
-    #[cfg(feature = "io")]
-    ("io/done", Builtin::IoDone),
-    #[cfg(feature = "io")]
-    ("io/then", Builtin::IoThen),
-    #[cfg(feature = "io")]
-    ("io/map", Builtin::IoMap),
-    #[cfg(feature = "io")]
-    ("io/all", Builtin::IoAll),
-    #[cfg(feature = "io")]
-    ("io/fail", Builtin::IoFail),
-    #[cfg(feature = "io")]
-    ("io/catch", Builtin::IoCatch),
-    #[cfg(feature = "io")]
-    ("io/both", Builtin::IoBoth),
-    #[cfg(feature = "io")]
-    ("io/await", Builtin::IoAwait),
-    #[cfg(feature = "io")]
-    ("!", Builtin::IoAwait),
     #[cfg(feature = "pipe")]
     ("pipe/from_list", Builtin::PipeFromList),
     #[cfg(feature = "pipe")]
@@ -211,8 +175,6 @@ const TABLE: &[(&str, Builtin)] = &[
     ("pipe/zip", Builtin::PipeZip),
     #[cfg(feature = "pipe")]
     ("pipe/enumerate", Builtin::PipeEnumerate),
-    #[cfg(feature = "pipe")]
-    ("pipe/eval_map", Builtin::PipeEvalMap),
     #[cfg(feature = "pipe")]
     ("pipe/chunks_timeout", Builtin::PipeChunksTimeout),
     #[cfg(feature = "pipe")]
@@ -267,6 +229,18 @@ impl Builtin {
             .iter()
             .find(|(_, b)| *b == self)
             .map_or("?", |(n, _)| n)
+    }
+
+    #[cfg(feature = "pipe")]
+    pub(crate) fn is_pipe_terminal(self) -> bool {
+        matches!(
+            self,
+            Builtin::PipeFold
+                | Builtin::PipeCollect
+                | Builtin::PipeFirst
+                | Builtin::PipeCount
+                | Builtin::PipeForEach
+        )
     }
 }
 
@@ -596,88 +570,6 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a set", pos),
             },
             Builtin::SetFromList => self.set_from_list(&args, pos),
-            #[cfg(feature = "io")]
-            Builtin::IoDone => {
-                self.alloc_values(1)?;
-                Ok(Value::Io(crate::value::Io(Arc::new(
-                    crate::value::IoVal::Done(args[0].clone()),
-                ))))
-            }
-            #[cfg(feature = "io")]
-            Builtin::IoThen => match args.as_slice() {
-                [Value::Io(m), Value::Func(k)] => {
-                    self.alloc_values(2)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Then(m.0.clone(), k.clone()),
-                    ))))
-                }
-                _ => body_error("arguments are not an io value and a function", pos),
-            },
-            #[cfg(feature = "io")]
-            Builtin::IoMap => match args.as_slice() {
-                [Value::Func(f), Value::Io(m)] => {
-                    self.alloc_values(2)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Map(m.0.clone(), f.clone()),
-                    ))))
-                }
-                _ => body_error("arguments are not a function and an io value", pos),
-            },
-            #[cfg(feature = "io")]
-            Builtin::IoAll => match args.as_slice() {
-                [Value::List(l)] => {
-                    self.alloc_values(l.len())?;
-                    let mut items = Vec::with_capacity(l.len());
-                    for v in l.as_slice() {
-                        let Value::Io(io) = v else {
-                            return body_error("list element is not an io value", pos);
-                        };
-                        items.push(io.0.clone());
-                    }
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::All(items),
-                    ))))
-                }
-                _ => body_error("argument is not a list of io values", pos),
-            },
-            #[cfg(feature = "io")]
-            Builtin::IoFail => match args.as_slice() {
-                [Value::Text(msg)] => {
-                    self.alloc_values(1)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Fail(msg.clone()),
-                    ))))
-                }
-                _ => body_error("argument is not text", pos),
-            },
-            #[cfg(feature = "io")]
-            Builtin::IoCatch => match args.as_slice() {
-                [Value::Io(m), Value::Func(h)] => {
-                    self.alloc_values(2)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Catch(m.0.clone(), h.clone()),
-                    ))))
-                }
-                _ => body_error("arguments are not an io value and a handler function", pos),
-            },
-            #[cfg(feature = "io")]
-            Builtin::IoBoth => match args.as_slice() {
-                [Value::Io(a), Value::Io(b)] => {
-                    self.alloc_values(2)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::All(vec![a.0.clone(), b.0.clone()]),
-                    ))))
-                }
-                _ => body_error("arguments are not two io values", pos),
-            },
-            #[cfg(feature = "io")]
-            Builtin::IoAwait => match args.as_slice() {
-                [Value::Io(io)] => match io.0.as_ref() {
-                    crate::value::IoVal::Done(v) => Ok(v.clone()),
-                    _ => body_error("io/await requires step driver", pos),
-                },
-                _ => body_error("argument is not an io value", pos),
-            },
             #[cfg(feature = "pipe")]
             Builtin::PipeFromList => match args.as_slice() {
                 [Value::List(l)] => {
@@ -864,14 +756,6 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a pipe", pos),
             },
             #[cfg(feature = "pipe")]
-            Builtin::PipeEvalMap => match args.as_slice() {
-                [Value::Pipe(p), Value::Func(f)] => {
-                    self.alloc_values(2)?;
-                    self.pipe_stage(p.0.append(crate::value::PipeStage::EvalMap(f.clone())), pos)
-                }
-                _ => body_error("arguments are not a pipe and a function", pos),
-            },
-            #[cfg(feature = "pipe")]
             Builtin::PipeChunksTimeout => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(size), Value::Int(timeout_ms)] => {
                     self.alloc_values(3)?;
@@ -930,65 +814,68 @@ impl Machine<'_, '_> {
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
             #[cfg(feature = "pipe")]
+            Builtin::PipeFold
+            | Builtin::PipeCollect
+            | Builtin::PipeFirst
+            | Builtin::PipeCount
+            | Builtin::PipeForEach => body_error("pipe terminal requires step driver", pos),
+        }
+    }
+
+    #[cfg(feature = "pipe")]
+    pub(crate) fn build_pipe_terminal(
+        &mut self,
+        b: Builtin,
+        args: Vec<Value>,
+        pos: Pos,
+    ) -> Result<crate::value::PipeTerminal, Stop> {
+        match b {
             Builtin::PipeFold => match args.as_slice() {
                 [Value::Pipe(p), init, Value::Func(step)] => {
                     self.alloc_values(3)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Pipe(crate::value::PipeTerminal::Fold {
-                            pipe: p.0.clone(),
-                            init: init.clone(),
-                            step: step.clone(),
-                        }),
-                    ))))
+                    Ok(crate::value::PipeTerminal::Fold {
+                        pipe: p.0.clone(),
+                        init: init.clone(),
+                        step: step.clone(),
+                    })
                 }
                 _ => body_error(
                     "arguments are not a pipe, an initial value and a function",
                     pos,
                 ),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeCollect => match args.as_slice() {
                 [Value::Pipe(p)] => {
                     self.alloc_values(1)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Pipe(crate::value::PipeTerminal::Collect(p.0.clone())),
-                    ))))
+                    Ok(crate::value::PipeTerminal::Collect(p.0.clone()))
                 }
                 _ => body_error("argument is not a pipe", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeFirst => match args.as_slice() {
                 [Value::Pipe(p)] => {
                     self.alloc_values(1)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Pipe(crate::value::PipeTerminal::First(p.0.clone())),
-                    ))))
+                    Ok(crate::value::PipeTerminal::First(p.0.clone()))
                 }
                 _ => body_error("argument is not a pipe", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeCount => match args.as_slice() {
                 [Value::Pipe(p)] => {
                     self.alloc_values(1)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Pipe(crate::value::PipeTerminal::Count(p.0.clone())),
-                    ))))
+                    Ok(crate::value::PipeTerminal::Count(p.0.clone()))
                 }
                 _ => body_error("argument is not a pipe", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeForEach => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(action)] => {
                     self.alloc_values(2)?;
-                    Ok(Value::Io(crate::value::Io(Arc::new(
-                        crate::value::IoVal::Pipe(crate::value::PipeTerminal::ForEach {
-                            pipe: p.0.clone(),
-                            action: action.clone(),
-                        }),
-                    ))))
+                    Ok(crate::value::PipeTerminal::ForEach {
+                        pipe: p.0.clone(),
+                        action: action.clone(),
+                    })
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
+            _ => unreachable!("non-terminal builtin passed to build_pipe_terminal"),
         }
     }
 

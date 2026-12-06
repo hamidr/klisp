@@ -1,35 +1,37 @@
-(defn reject [why] (io/fail why))
+(defn reject [why] (fail why))
 
 (defn checked-div [a b]
   (if (= b 0)
     (reject "division by zero")
-    (io/done (/ a b))))
+    (/ a b)))
 
-(defn recover-with [fallback action]
-  (io/catch action (fn [_] (io/done fallback))))
+(defn recover-with [fallback f]
+  (recover (f) _ fallback))
 
-(deftest io-fail
+(deftest fail-effect
   (testing "raised directly"
-    (fails? "boom" (io/fail "boom")))
+    (fails? "boom" (fail "boom")))
   (testing "raised by a helper"
     (fails? "division by zero" (checked-div 1 0))
-    (is (= 3 (! (checked-div 6 2)))))
-  (testing "raised inside io/then"
+    (is (= 3 (checked-div 6 2))))
+  (testing "raised inside a sequence"
     (fails? "division by zero"
-      (io/then (checked-div 8 2) (fn [n] (checked-div n 0)))))
+      (let [n (checked-div 8 2)]
+        (checked-div n 0))))
   (testing "the first failure wins"
     (fails? "first"
-      (io/then (io/fail "first") (fn [_] (io/fail "second"))))))
+      (let [_ (fail "first")]
+        (fail "second")))))
 
-(deftest io-catch
-  (testing "a caught failure no longer fails"
-    (is (= 7 (! (recover-with 7 (reject "boom"))))))
+(deftest recover-effect
+  (testing "a recovered failure no longer fails"
+    (is (= 7 (recover-with 7 (fn [] (reject "boom"))))))
   (testing "a failure raised by the handler escapes"
     (fails? "again"
-      (io/catch (io/fail "boom") (fn [why] (io/fail "again")))))
+      (recover (fail "boom") why (fail "again"))))
   (testing "the handler sees the failure text"
     (fails? "wrapped: boom"
-      (io/catch (io/fail "boom") (fn [why] (io/fail (str "wrapped: " why)))))))
+      (recover (fail "boom") why (fail (str "wrapped: " why))))))
 
 (deftest fails-in-local-scope
   (let [why "from a local"]

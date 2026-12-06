@@ -196,8 +196,7 @@ fn show_error(e: &CallError, name: &str, source: &str) -> String {
         CallError::Journal { index, reason } => {
             format!("journal mismatch at step {index}: {reason}")
         }
-        #[cfg(feature = "io")]
-        CallError::IoError(msg) => format!("IO error: {msg}"),
+        CallError::Failed(val) => format!("failed: {val}"),
         other => format!("{other:?}"),
     }
 }
@@ -324,7 +323,7 @@ impl Repl {
             }
         };
         #[cfg(feature = "io")]
-        if f.signature().ret_io {
+        if f.signature().effects.io {
             self.start_io(name.to_string(), args);
             return;
         }
@@ -641,7 +640,7 @@ mod tests {
     ) {
         let mut repl = new_repl();
         repl.line(":cmd post [text text] -> int");
-        repl.line(r#":def notify (action [url] (io/do [status (post url "hi")] (io/done (= status 200))))"#);
+        repl.line(r#":def notify (fn [url] (= (post url "hi") 200))"#);
         repl.line(r#"notify "https://example.test""#);
         assert_eq!(
             repl.pending_command_summary().as_deref(),
@@ -651,7 +650,7 @@ mod tests {
         assert_eq!(repl.pending_command_summary(), None);
         assert_eq!(
             repl.journal_text(),
-            r#"{:version 1 :entries [{:command "post" :args ["https://example.test" "hi"] :result 200}]}"#
+            r#"{:version 2 :entries [{:command "post" :args ["https://example.test" "hi"] :result 200}]}"#
         );
     }
 
@@ -660,7 +659,7 @@ mod tests {
     {
         let mut repl = new_repl();
         repl.line(":cmd lookup [text] -> int?");
-        repl.line(r#":def check (action [k] (io/do [v (lookup k)] (io/done (is_nil v))))"#);
+        repl.line(r#":def check (fn [k] (is_nil (lookup k)))"#);
         repl.line(r#"check "a""#);
         assert!(repl.pending_command_summary().is_some());
         repl.line(r#":reply "wrong""#);
@@ -671,7 +670,7 @@ mod tests {
         assert_eq!(repl.pending_command_summary(), None);
         assert_eq!(
             repl.journal_text(),
-            r#"{:version 1 :entries [{:command "lookup" :args ["a"] :result nil}]}"#
+            r#"{:version 2 :entries [{:command "lookup" :args ["a"] :result nil}]}"#
         );
     }
 

@@ -48,7 +48,13 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
                 .collect::<Result<Vec<_>, _>>()?,
         )),
         SyntaxKind::Map(entries) => map_value(entries),
-        SyntaxKind::Symbol(name) => Err(format!("`{name}` is a symbol, not a literal")),
+        SyntaxKind::Symbol(name) => {
+            if let Some((enum_name, tag)) = split_variant_name(name) {
+                Ok(Value::variant(enum_name, tag, None))
+            } else {
+                Err(format!("`{name}` is a symbol, not a literal"))
+            }
+        }
         SyntaxKind::Key(raw) => Err(format!(
             "`{raw}` is a field accessor, not a literal; keywords are literal only as record keys"
         )),
@@ -67,10 +73,46 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
                 },
                 ..,
             ] if head.as_ref() == "some" => Err("`some` takes one literal argument".to_string()),
+            [
+                Syntax {
+                    kind: SyntaxKind::Symbol(head),
+                    ..
+                },
+                payload,
+            ] if split_variant_name(head).is_some() => {
+                let (enum_name, tag) = split_variant_name(head).unwrap();
+                Ok(Value::variant(
+                    enum_name,
+                    tag,
+                    Some(literal_value(payload)?),
+                ))
+            }
+            [
+                Syntax {
+                    kind: SyntaxKind::Symbol(head),
+                    ..
+                },
+                ..,
+            ] if split_variant_name(head).is_some() => {
+                Err(format!("`{head}` takes one literal payload argument"))
+            }
             _ => Err("a call is not a literal".to_string()),
         },
         SyntaxKind::Unsupported => Err("this form is not a klisp literal".to_string()),
     }
+}
+
+fn split_variant_name(name: &str) -> Option<(&str, &str)> {
+    let (enum_name, tag) = name.split_once('/')?;
+    if enum_name.is_empty() || tag.is_empty() || tag.contains('/') {
+        return None;
+    }
+    if !enum_name.starts_with(|c: char| c.is_ascii_uppercase())
+        || !tag.starts_with(|c: char| c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some((enum_name, tag))
 }
 
 fn literal_values(items: &[Syntax]) -> Result<Vec<Value>, String> {
@@ -211,12 +253,24 @@ mod tests {
             "'x",
             "[1]",
             "{:a 1 2 3}",
-            "Color/Red",
             "1 2",
             "1] [2",
         ] {
             assert!(expected_value(text).is_err(), "`{text}` was accepted");
         }
+    }
+
+    #[test]
+    fn given_defdata_variant_literals_when_decoded_then_variant_values_are_built_in_rust() {
+        assert_eq!(
+            expected_value("Color/Red").unwrap(),
+            Value::variant("Color", "Red", None)
+        );
+        assert_eq!(
+            expected_value("(Shape/Circle 3)").unwrap(),
+            Value::variant("Shape", "Circle", Some(Value::Int(3)))
+        );
+        assert!(expected_value("(Shape/Circle 1 2)").is_err());
     }
 
     #[test]

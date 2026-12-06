@@ -2,10 +2,8 @@ use crate::ast::{Lambda, Pos};
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
 use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule};
-use crate::typer::{PartialArities, RecoverPatTypes};
+use crate::typer::{EffectfulLambdas, PartialArities, RecoverPatTypes};
 use crate::value::{Callable, Func, Key, Value};
-#[cfg(feature = "io")]
-use crate::value::{Io, IoVal};
 use imbl::{OrdMap, OrdSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -132,6 +130,7 @@ impl Program {
         lambda: &Arc<Lambda>,
         partial_arities: &PartialArities,
         recover_pat_types: &RecoverPatTypes,
+        effectful_lambdas: &EffectfulLambdas,
         #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
         #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
     ) -> Self {
@@ -140,6 +139,7 @@ impl Program {
             &defs,
             partial_arities,
             recover_pat_types,
+            effectful_lambdas,
             #[cfg(feature = "io")]
             &commands,
             #[cfg(feature = "pipe")]
@@ -263,16 +263,69 @@ impl CallFrame {
     }
 }
 
+#[cfg(feature = "io")]
+#[derive(Clone, Debug)]
+pub(crate) enum PendingIo {
+    Command {
+        name: Arc<str>,
+        args: Vec<Value>,
+    },
+    #[cfg(feature = "pipe")]
+    Pipe(crate::value::PipeTerminal),
+}
+
 #[derive(Debug)]
 pub(crate) enum VmStep {
     Done(Value),
     #[cfg(feature = "io")]
-    Await {
-        io: Arc<IoVal>,
+    Suspend {
+        pending: PendingIo,
         frames: Vec<CallFrame>,
         stack: Vec<Value>,
+        #[allow(dead_code)]
         pos: Pos,
     },
+}
+
+#[cfg(feature = "pipe")]
+pub(crate) fn func_has_effects(program: &Program, func: &Func) -> bool {
+    match &func.0 {
+        Callable::Command(_) => true,
+        Callable::PipeSource(_) => false,
+        Callable::Builtin(b) => b.is_pipe_terminal(),
+        Callable::Closure { chunk_id, captures } => {
+            if program
+                .chunks
+                .get(*chunk_id as usize)
+                .is_some_and(|c| c.has_effects)
+            {
+                return true;
+            }
+            captures
+                .iter()
+                .any(|v| value_has_effectful_func(program, v))
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn value_has_effectful_func(program: &Program, val: &Value) -> bool {
+    match val {
+        Value::Func(f) => func_has_effects(program, f),
+        Value::List(l) => l
+            .as_slice()
+            .iter()
+            .any(|v| value_has_effectful_func(program, v)),
+        Value::Tuple(items) => items.iter().any(|v| value_has_effectful_func(program, v)),
+        Value::Map(m) => m.values().any(|v| value_has_effectful_func(program, v)),
+        Value::Record(r) => r.values().any(|v| value_has_effectful_func(program, v)),
+        Value::Option(Some(v)) => value_has_effectful_func(program, v),
+        Value::Variant(v) => v
+            .payload
+            .as_ref()
+            .is_some_and(|p| value_has_effectful_func(program, p)),
+        _ => false,
+    }
 }
 
 pub(crate) struct Machine<'p, 'l> {
@@ -387,10 +440,15 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
             Value::Func(Func(Callable::Command(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
-                Ok(VmStep::Done(Value::Io(Io(Arc::new(IoVal::Command {
-                    name: name.clone(),
-                    args,
-                })))))
+                Ok(VmStep::Suspend {
+                    pending: PendingIo::Command {
+                        name: Arc::clone(name),
+                        args,
+                    },
+                    frames: Vec::new(),
+                    stack: Vec::new(),
+                    pos,
+                })
             }
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
@@ -426,6 +484,17 @@ impl<'p, 'l> Machine<'p, 'l> {
             return Ok(VmStep::Done(resumed_val));
         }
         stack.push(resumed_val);
+        self.run_frames_step(frames, stack, 0)
+    }
+
+    #[cfg(feature = "io")]
+    pub(crate) fn resume_frames_fail(
+        &mut self,
+        mut frames: Vec<CallFrame>,
+        mut stack: Vec<Value>,
+        fail_val: Value,
+    ) -> Result<VmStep, Stop> {
+        self.unwind_fail(fail_val, &mut frames, &mut stack, 0)?;
         self.run_frames_step(frames, stack, 0)
     }
 
@@ -507,14 +576,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         match f {
             Value::Func(Func(Callable::Builtin(b))) => self.builtin(*b, args, pos),
             #[cfg(feature = "io")]
-            Value::Func(Func(Callable::Command(ref name))) => {
-                self.alloc_values(args.len() + 1)?;
-                Ok(Value::Io(crate::value::Io(Arc::new(
-                    crate::value::IoVal::Command {
-                        name: name.clone(),
-                        args,
-                    },
-                ))))
+            Value::Func(Func(Callable::Command(_))) => {
+                body_error("IO command requires step driver", pos)
             }
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
@@ -772,15 +835,15 @@ impl<'p, 'l> Machine<'p, 'l> {
                 self.depth = base_depth;
                 Ok(VmStep::Done(val))
             }
-            Ok(VmStep::Await {
-                io,
+            Ok(VmStep::Suspend {
+                pending,
                 frames: suspended_frames,
                 stack: suspended_stack,
                 pos,
             }) => {
                 self.depth = base_depth;
-                Ok(VmStep::Await {
-                    io,
+                Ok(VmStep::Suspend {
+                    pending,
                     frames: suspended_frames,
                     stack: suspended_stack,
                     pos,
@@ -807,7 +870,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut Vec<Value>,
         base_depth: usize,
         is_tail: bool,
-        #[cfg(feature = "io")] can_await: bool,
+        #[cfg(feature = "io")] _can_await: bool,
     ) -> Result<Option<Value>, Stop> {
         match callee {
             Value::Func(Func(Callable::Builtin(b))) => match b {
@@ -958,10 +1021,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Ok(None)
                 }
                 _ => {
-                    #[cfg(feature = "io")]
-                    if b == Builtin::IoAwait && can_await {
-                        unreachable!("handled by invoke_builtin_in_vm");
-                    }
                     if is_tail {
                         if let Some(popped) = frames.pop() {
                             self.release_frame(&popped);
@@ -977,23 +1036,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
             },
             #[cfg(feature = "io")]
-            Value::Func(Func(Callable::Command(ref name))) => {
-                self.alloc_values(args.len() + 1)?;
-                let res = Value::Io(Io(Arc::new(IoVal::Command {
-                    name: Arc::clone(name),
-                    args,
-                })));
-                if is_tail {
-                    if let Some(popped) = frames.pop() {
-                        self.release_frame(&popped);
-                    }
-                    self.depth = base_depth + frames.len();
-                    if frames.is_empty() {
-                        return Ok(Some(res));
-                    }
-                }
-                stack.push(res);
-                Ok(None)
+            Value::Func(Func(Callable::Command(_))) => {
+                body_error("IO command requires step driver", pos)
             }
             #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
@@ -1113,6 +1157,20 @@ impl<'p, 'l> Machine<'p, 'l> {
                 self.depth = base_depth + frames.len();
                 Ok(None)
             }
+            #[cfg(feature = "io")]
+            Value::Func(Func(Callable::Command(ref name))) if can_await => {
+                let name = Arc::clone(name);
+                self.alloc_values(N + 1)?;
+                Ok(Some(VmStep::Suspend {
+                    pending: PendingIo::Command {
+                        name,
+                        args: args.into_iter().collect(),
+                    },
+                    frames: std::mem::take(frames),
+                    stack: std::mem::take(stack),
+                    pos,
+                }))
+            }
             other => {
                 if let Some(res) = self.push_call(
                     other,
@@ -1144,18 +1202,17 @@ impl<'p, 'l> Machine<'p, 'l> {
         base_depth: usize,
         is_tail: bool,
     ) -> Result<Option<VmStep>, Stop> {
-        if b == Builtin::IoAwait {
-            let [Value::Io(io)] = args.as_slice() else {
-                return body_error("argument is not an io value", pos);
-            };
+        #[cfg(feature = "pipe")]
+        if b.is_pipe_terminal() {
+            let terminal = self.build_pipe_terminal(b, args, pos)?;
             if is_tail {
                 if let Some(popped) = frames.pop() {
                     self.release_frame(&popped);
                 }
                 self.depth = base_depth + frames.len();
             }
-            return Ok(Some(VmStep::Await {
-                io: io.0.clone(),
+            return Ok(Some(VmStep::Suspend {
+                pending: PendingIo::Pipe(terminal),
                 frames: std::mem::take(frames),
                 stack: std::mem::take(stack),
                 pos,
@@ -1195,8 +1252,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                 match res {
                     VmStep::Done(v) => return Ok(v),
                     #[cfg(feature = "io")]
-                    VmStep::Await { .. } => {
-                        unreachable!("pure exec_frames cannot suspend on Await")
+                    VmStep::Suspend { .. } => {
+                        unreachable!("pure exec_frames cannot suspend on IO")
                     }
                 }
             }
@@ -1824,10 +1881,29 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let callee = stack.pop().expect("callee on stack");
                             #[cfg(feature = "io")]
                             if can_await {
-                                if let Value::Func(Func(Callable::Builtin(b))) = &callee {
-                                    return self.invoke_builtin_in_vm(
-                                        *b, args, pos, frames, stack, base_depth, is_tail,
-                                    );
+                                match &callee {
+                                    Value::Func(Func(Callable::Builtin(b))) => {
+                                        return self.invoke_builtin_in_vm(
+                                            *b, args, pos, frames, stack, base_depth, is_tail,
+                                        );
+                                    }
+                                    Value::Func(Func(Callable::Command(name))) => {
+                                        let name = Arc::clone(name);
+                                        self.alloc_values(args.len() + 1)?;
+                                        if is_tail {
+                                            if let Some(popped) = frames.pop() {
+                                                self.release_frame(&popped);
+                                            }
+                                            self.depth = base_depth + frames.len();
+                                        }
+                                        return Ok(Some(VmStep::Suspend {
+                                            pending: PendingIo::Command { name, args },
+                                            frames: std::mem::take(frames),
+                                            stack: std::mem::take(stack),
+                                            pos,
+                                        }));
+                                    }
+                                    _ => {}
                                 }
                             }
                             if let Some(res) = self.push_call(
@@ -1844,17 +1920,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 return Ok(Some(VmStep::Done(res)));
                             }
                             return Ok(None);
-                        }
-                        #[cfg(feature = "io")]
-                        Op::WrapIoDone => {
-                            let top = stack.pop().expect("return value on stack");
-                            match top {
-                                v @ Value::Io(_) => stack.push(v),
-                                v => {
-                                    self.alloc_values(1)?;
-                                    stack.push(Value::Io(Io(Arc::new(IoVal::Done(v)))));
-                                }
-                            }
                         }
                         Op::Return => {
                             let res = stack.pop().expect("return value on stack");
@@ -2016,6 +2081,7 @@ mod record_vm_tests {
             code,
             positions,
             source: None,
+            has_effects: false,
         }
     }
 
@@ -2161,16 +2227,14 @@ mod record_vm_tests {
 
     #[cfg(feature = "io")]
     #[test]
-    fn given_update_field_with_io_await_callback_when_stepped_and_resumed_then_suspends_update_record_frame_and_completes(
+    fn given_update_field_with_io_command_callback_when_stepped_and_resumed_then_suspends_update_record_frame_and_completes(
     ) {
         let cb_chunk = make_chunk(
             1,
             1,
             vec![
-                Op::LoadBuiltin(Builtin::IoAwait),
                 Op::LoadCommand(Arc::from("bump")),
                 Op::LoadLocal(0),
-                Op::Call(1),
                 Op::Call(1),
                 Op::Return,
             ],
@@ -2191,15 +2255,18 @@ mod record_vm_tests {
         let limits = Limits::unbounded(1000);
         let mut m = Machine::with_used(&prog, &limits, 0);
         let step = m.call_top_step(vec![]).unwrap();
-        let VmStep::Await {
-            io, frames, stack, ..
+        let VmStep::Suspend {
+            pending,
+            frames,
+            stack,
+            ..
         } = step
         else {
-            panic!("expected VmStep::Await");
+            panic!("expected VmStep::Suspend");
         };
         assert!(matches!(
-            &*io,
-            IoVal::Command { name, args } if name.as_ref() == "bump" && args == &[Value::Int(30)]
+            pending,
+            PendingIo::Command { name, args } if name.as_ref() == "bump" && args == [Value::Int(30)]
         ));
         assert!(frames
             .iter()

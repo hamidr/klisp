@@ -26,12 +26,12 @@ resource limits.
 - Slicing and batching: `pipe/take`, `pipe/drop`, `pipe/take_while`,
   `pipe/chunks`, `pipe/chunks_timeout`
 - Combining streams: `pipe/merge`, `pipe/zip`
-- Effectful and time-based stages: `pipe/eval_map`, `pipe/throttle`,
+- Time-based stages: `pipe/throttle`,
   `pipe/debounce`, `pipe/timeout`, `pipe/delay_by`
 
 ### Terminals
 
-Terminals return `(io R)` and yield `StepResult::Pipe` when driven:
+Terminals perform the `io` effect and yield `StepResult::Pipe` when driven:
 
 - `pipe/fold`
 - `pipe/collect`

@@ -36,7 +36,7 @@ fn pipe_chain_with_cap(
 ) -> Result<klisp::PipeVal, klisp::CallError> {
     on_host_thread(move || {
         let src = format!(
-            "(fn ^(io _) [s] (let [p (fold (fn [c p] {grow}) (pipe/from_list '(0)) (chars s))] (! (pipe/count p))))"
+            "(fn [s] (let [p (fold (fn [c p] {grow}) (pipe/from_list '(0)) (chars s))] (pipe/count p)))"
         );
         let f = declare("stages", &src).expect("declares");
         let text = "a".repeat(rounds);
@@ -168,7 +168,6 @@ fn expected_to_fuse(stage: &klisp::PipeStage) -> bool {
         | PipeStage::TakeWhile(_)
         | PipeStage::Chunks(_)
         | PipeStage::Enumerate
-        | PipeStage::EvalMap(_)
         | PipeStage::ChunksTimeout { .. }
         | PipeStage::Throttle { .. }
         | PipeStage::Debounce { .. }
@@ -187,7 +186,6 @@ fn one_stage_of_every_kind() -> Vec<klisp::PipeStage> {
         "(pipe/flat_map p (fn [x] (pipe/once x)))",
         "(pipe/scan p 0 (fn [acc x] (+ acc x)))",
         "(pipe/take_while p (fn [x] (> x 0)))",
-        "(pipe/eval_map p (fn ^(io _) [x] (io/done x)))",
     ];
     let mut stages: Vec<PipeStage> = scripted.into_iter().map(script_stage).collect();
     stages.extend([
@@ -213,7 +211,7 @@ fn given_each_stage_kind_when_asked_if_fusable_then_only_map_filter_and_filter_m
     use klisp::{FusableStage, PipeStage};
     let stages = one_stage_of_every_kind();
     let kinds: std::collections::HashSet<_> = stages.iter().map(std::mem::discriminant).collect();
-    assert_eq!(kinds.len(), 16, "one stage of each of the 16 kinds");
+    assert_eq!(kinds.len(), 15, "one stage of each of the 15 kinds");
     for stage in &stages {
         let fuses = expected_to_fuse(stage);
         assert_eq!(stage.is_fusable(), fuses, "{stage:?} is_fusable");
@@ -319,7 +317,7 @@ fn given_a_merge_of_4000_once_pipes_and_4000_fused_maps_built_in_script_when_ste
     let (pipe, elapsed) = on_host_thread(move || {
         let f = declare(
             "wide_merge",
-            "(fn ^(io _) [s] (let [m (pipe/merge (map (fn [c] (pipe/once 1)) (chars s))) p (fold (fn [c p] (pipe/map p (fn [x] (+ x 1)))) m (chars s))] (! (pipe/count p))))",
+            "(fn [s] (let [m (pipe/merge (map (fn [c] (pipe/once 1)) (chars s))) p (fold (fn [c p] (pipe/map p (fn [x] (+ x 1)))) m (chars s))] (pipe/count p)))",
         )
         .expect("declares");
         let text = "a".repeat(rounds);

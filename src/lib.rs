@@ -98,13 +98,6 @@ pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");
 #[cfg(feature = "macros")]
 pub const CORE_PRELUDE: &str = include_str!("../prelude/core.klisp");
 
-/// Opt-in IO macros (`action`, `io/do`) requiring the `io` feature.
-///
-/// Register it on a [`Dialect`] with [`Dialect::with_io_prelude`] or
-/// [`Dialect::prelude`].
-#[cfg(all(feature = "macros", feature = "io"))]
-pub const IO_PRELUDE: &str = include_str!("../prelude/io.klisp");
-
 /// Opt-in module definition macro (`defn`) requiring the `modules` feature.
 ///
 /// Register it on a [`Dialect`] with [`Dialect::with_module_prelude`] or
@@ -112,12 +105,12 @@ pub const IO_PRELUDE: &str = include_str!("../prelude/io.klisp");
 #[cfg(all(feature = "macros", feature = "modules"))]
 pub const MODULE_PRELUDE: &str = include_str!("../prelude/module.klisp");
 
-/// Full standard prelude source combining `PRED_PRELUDE`, `IO_PRELUDE`,
-/// `CORE_PRELUDE`, and `MODULE_PRELUDE`.
+/// Full standard prelude source combining `PRED_PRELUDE`, `CORE_PRELUDE`,
+/// and `MODULE_PRELUDE`.
 ///
 /// Prefer [`Dialect::with_standard_prelude`] (which registers only the slices
 /// matching enabled Cargo features) or [`Dialect::with_core_prelude`] for pure
-/// body macros without role, IO, or module macros.
+/// body macros without role or module macros.
 #[cfg(feature = "macros")]
 pub const STANDARD_PRELUDE: &str = include_str!("../prelude/standard.klisp");
 
@@ -240,12 +233,6 @@ impl Dialect {
         self.prelude(CORE_PRELUDE)
     }
 
-    /// Registers [`IO_PRELUDE`] (`action`, `io/do`).
-    #[cfg(all(feature = "macros", feature = "io"))]
-    pub fn with_io_prelude(self) -> Self {
-        self.prelude(IO_PRELUDE)
-    }
-
     /// Registers [`MODULE_PRELUDE`] (`defn`).
     #[cfg(all(feature = "macros", feature = "modules"))]
     pub fn with_module_prelude(self) -> Self {
@@ -254,16 +241,13 @@ impl Dialect {
 
     /// Registers the opt-in standard prelude slices matching the enabled Cargo
     /// features: [`PRED_PRELUDE`] (`pred`) and [`CORE_PRELUDE`] (`->`, `->>`,
-    /// `as->`, `some->`, `some->>`, `if_let`, `when_let`), plus `IO_PRELUDE`
-    /// (`action`, `io/do`) when `io` is enabled and `MODULE_PRELUDE` (`defn`)
-    /// when `modules` is enabled.
+    /// `as->`, `some->`, `some->>`, `if_let`, `when_let`, `do`, `or-fail`,
+    /// `try-opt`), plus `MODULE_PRELUDE` (`defn`) when `modules` is enabled.
     ///
     /// The standard prelude is never loaded by default.
     #[cfg(feature = "macros")]
     pub fn with_standard_prelude(self) -> Self {
         let dialect = self.prelude(PRED_PRELUDE).with_core_prelude();
-        #[cfg(feature = "io")]
-        let dialect = dialect.with_io_prelude();
         #[cfg(feature = "modules")]
         let dialect = dialect.with_module_prelude();
         dialect
@@ -483,6 +467,7 @@ pub(crate) fn compile_core_with(
         &lambda,
         &inferred.partial_arities,
         &inferred.recover_pat_types,
+        &inferred.effectful_lambdas,
         #[cfg(feature = "io")]
         dialect.commands.clone(),
         #[cfg(feature = "pipe")]
@@ -552,8 +537,6 @@ pub enum CallError {
         index: usize,
         reason: String,
     },
-    #[cfg(feature = "io")]
-    IoError(String),
     Body {
         reason: String,
         pos: Pos,
@@ -569,7 +552,7 @@ pub struct CallOutcome {
 }
 
 /// Every builtin function name this build resolves, such as `+`, `car`,
-/// `set/conj`, `io/done` (`io`) or `pipe/map` (`pipe`): only the names the
+/// `set/conj` or `pipe/map` (`pipe`): only the names the
 /// enabled Cargo features compile in. Prelude macros and host commands are
 /// not builtins; read a dialect's macros from `Dialect::preludes` (`macros`)
 /// and its commands from `Dialect::commands` (`io`).
@@ -604,8 +587,7 @@ pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
 ///
 /// Functions may carry optional compound `^` parameter and return annotations
 /// (`^int`, `^unit`, `^(option T)`, `^(list T)`, `^(map K V)`, `^(set K)`,
-/// `^[T1 T2]`, `^{:k T}`, parameter-position `^(open {:k T})`, and
-/// return-position `^(io T)` / `^(io _)` with the `io` feature). When the
+/// `^[T1 T2]`, `^{:k T}`, and parameter-position `^(open {:k T})`). When the
 /// `include` feature is enabled, single-function declarations can also import
 /// shared `(deftype Name TypeExpr)` structural aliases via `(include ...)`.
 ///
@@ -627,7 +609,7 @@ pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
 /// ```
 ///
 /// With the `io` and `include` features enabled, `declare_with` can combine
-/// `^(io T)`, `^(open {:k T})`, and shared `(deftype ...)` aliases:
+/// `io`-effect commands, `^(open {:k T})`, and shared `(deftype ...)` aliases:
 ///
 /// ```
 /// # #[cfg(all(feature = "io", feature = "include"))]
@@ -646,7 +628,7 @@ pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
 ///     .with_loader(|name| match name {
 ///         "types.klisp" => Ok(r#"
 ///             (deftype SignupEvent (open {:email text}))
-///             (deftype AuditResult (io unit))
+///             (deftype AuditResult unit)
 ///         "#
 ///         .to_string()),
 ///         other => Err(format!("unknown include: {other}")),
@@ -657,13 +639,13 @@ pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
 ///     "on_signup",
 ///     r#"(include "types.klisp")
 ///        (fn ^AuditResult [^SignupEvent ev]
-///          (! (audit/write "signup" {:email (:email ev) :ok true})))"#,
+///          (audit/write "signup" {:email (:email ev) :ok true}))"#,
 /// )
 /// .expect("valid io + deftype declaration");
 ///
 /// assert_eq!(
 ///     on_signup.signature().to_string(),
-///     "({:email text, ...}) -> (io unit)"
+///     "({:email text, ...}) -> unit ! {io}"
 /// );
 /// # }
 /// ```
@@ -756,7 +738,7 @@ impl CompiledFn {
             &self.program,
             args.to_vec(),
             self.signature.ret_optional,
-            self.signature.ret_io,
+            self.signature.effects.io,
             journal,
             limits,
         )
@@ -782,7 +764,7 @@ impl CompiledFn {
             &self.program,
             args.to_vec(),
             self.signature.ret_optional,
-            self.signature.ret_io,
+            self.signature.effects.io,
             journal,
             cache,
             limits,
@@ -790,8 +772,7 @@ impl CompiledFn {
     }
 
     /// Evaluates an IO function by replaying `journal` and collecting the batch
-    /// of all unrecorded frontier IO commands across ready `io/both` and
-    /// `io/all` branches.
+    /// of all unrecorded frontier IO commands.
     #[cfg(feature = "io")]
     pub fn step_batch(
         &self,
@@ -809,7 +790,7 @@ impl CompiledFn {
             &self.program,
             args.to_vec(),
             self.signature.ret_optional,
-            self.signature.ret_io,
+            self.signature.effects.io,
             journal,
             limits,
         )
@@ -891,7 +872,14 @@ impl CompiledFn {
         CallOutcome { result, fuel_used }
     }
 
-    /// Steps a captured `^(io T)` / `^(io _)` [`Func`] with `args` against `journal` under `limits`.
+    /// Returns `true` when `func` has a non-empty effect row (`io` or `fail`),
+    /// either directly or via captured effectful callables.
+    #[cfg(feature = "pipe")]
+    pub fn func_has_effects(&self, func: &Func) -> bool {
+        eval::func_has_effects(&self.program, func)
+    }
+
+    /// Steps a captured effectful [`Func`] with `args` against `journal` under `limits`.
     #[cfg(feature = "pipe")]
     pub fn step_func(
         &self,

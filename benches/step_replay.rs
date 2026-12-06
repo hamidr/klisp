@@ -5,11 +5,11 @@ use klisp::{
 };
 use std::hint::black_box;
 
-const CHAIN_SRC: &str = "(fn ^(io _) [n]
+const CHAIN_SRC: &str = "(fn [n]
   (if (<= n 0)
-    (io/done 0)
-    (io/then (step_cmd n)
-             (fn [v] (chain (- v 1))))))";
+    0
+    (let [v (step_cmd n)]
+      (chain (- v 1)))))";
 
 fn run_chain(n: i64) -> u64 {
     let dialect = Dialect::new().command(CommandSig::new(

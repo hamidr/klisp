@@ -1,40 +1,40 @@
 (defn delivered? [user body]
-  (io/map (fn [status] (= status 200)) (post user body)))
+  (= (post user body) 200))
 
 (defn post-with-retry [user body]
-  (io/catch (post user body) (fn [_] (post user body))))
+  (recover (post user body) _ (post user body)))
 
 (deftest scripted-commands
   (testing "answers become the command results"
     (is (= 201
            (with-commands [(post "ada" "hi") 201]
-             (! (post "ada" "hi"))))))
+             (post "ada" "hi")))))
   (testing "helpers issue the scripted commands in order"
     (is (= [true false]
            (with-commands [(post "ada" "hi") 200
                            (post "bob" "hi") 503]
-             [(! (delivered? "ada" "hi")) (! (delivered? "bob" "hi"))]))))
+             [(delivered? "ada" "hi") (delivered? "bob" "hi")]))))
   (testing "an absent entry answers nil"
     (is (= nil
            (with-commands [(lookup "ada") nil]
-             (! (lookup "ada"))))))
+             (lookup "ada")))))
   (testing "a present entry answers some"
     (is (= "ada@example.test"
            (match (with-commands [(lookup "ada") "ada@example.test"]
-                    (! (lookup "ada")))
+                    (lookup "ada"))
              nil "absent"
              (some email) email))))
   (testing "assertions inside the body never count as commands"
     (with-commands [(post "ada" "hi") 200]
-      (is (= 200 (! (post "ada" "hi"))))
+      (is (= 200 (post "ada" "hi")))
       (is true))))
 
 (deftest scripted-failures
   (testing "a failing answer reaches fails?"
     (with-commands [(post "ada" "hi") (fail "timeout")]
       (fails? "timeout" (post "ada" "hi"))))
-  (testing "a caught failure lets the body retry"
+  (testing "a recovered failure lets the body retry"
     (is (= 200
            (with-commands [(post "ada" "hi") (fail "timeout")
                            (post "ada" "hi") 200]
-             (! (post-with-retry "ada" "hi")))))))
+             (post-with-retry "ada" "hi"))))))

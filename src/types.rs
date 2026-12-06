@@ -45,7 +45,7 @@ impl EffectRow {
         Self::default()
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(feature = "io", test))]
     pub(crate) fn io(origin: Option<EffectOrigin>) -> Self {
         EffectRow {
             io: true,
@@ -179,10 +179,8 @@ pub(crate) enum Type {
     Record(BTreeMap<Arc<str>, Type>, Option<u32>),
     Option(Box<Type>),
     Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>),
-    #[cfg(feature = "io")]
-    Io(Box<Type>),
     #[cfg(feature = "pipe")]
-    Pipe(Box<Type>),
+    Pipe(Box<Type>, Box<EffectRow>),
     Fn(Vec<Type>, Box<Type>, Box<EffectRow>),
 }
 
@@ -240,10 +238,8 @@ impl fmt::Display for Type {
             }
             Type::Option(t) => write!(f, "(option {t})"),
             Type::Enum(name, _) => f.write_str(name),
-            #[cfg(feature = "io")]
-            Type::Io(t) => write!(f, "(io {t})"),
             #[cfg(feature = "pipe")]
-            Type::Pipe(t) => write!(f, "(pipe {t})"),
+            Type::Pipe(t, _) => write!(f, "(pipe {t})"),
             Type::Fn(args, ret, eff) => {
                 f.write_str("(fn (")?;
                 for (i, a) in args.iter().enumerate() {
@@ -268,10 +264,13 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
             out.insert(*id);
         }
         Type::List(e) | Type::Set(e) | Type::Option(e) => free_vars(e, out),
-        #[cfg(feature = "io")]
-        Type::Io(e) => free_vars(e, out),
         #[cfg(feature = "pipe")]
-        Type::Pipe(e) => free_vars(e, out),
+        Type::Pipe(e, eff) => {
+            free_vars(e, out);
+            for fe in &eff.fails {
+                free_vars(&fe.ty, out);
+            }
+        }
         Type::Map(k, v) => {
             free_vars(k, out);
             free_vars(v, out);
@@ -312,10 +311,16 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
 pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
     match t {
         Type::List(e) | Type::Set(e) | Type::Option(e) => free_effect_vars(e, out),
-        #[cfg(feature = "io")]
-        Type::Io(e) => free_effect_vars(e, out),
         #[cfg(feature = "pipe")]
-        Type::Pipe(e) => free_effect_vars(e, out),
+        Type::Pipe(e, eff) => {
+            free_effect_vars(e, out);
+            for fe in &eff.fails {
+                free_effect_vars(&fe.ty, out);
+            }
+            if let Some(id) = eff.tail {
+                out.insert(id);
+            }
+        }
         Type::Map(k, v) => {
             free_effect_vars(k, out);
             free_effect_vars(v, out);
@@ -364,10 +369,10 @@ pub(crate) fn contains_skolem(t: &Type) -> bool {
     match t {
         Type::Skolem(..) => true,
         Type::List(e) | Type::Set(e) | Type::Option(e) => contains_skolem(e),
-        #[cfg(feature = "io")]
-        Type::Io(e) => contains_skolem(e),
         #[cfg(feature = "pipe")]
-        Type::Pipe(e) => contains_skolem(e),
+        Type::Pipe(e, eff) => {
+            contains_skolem(e) || eff.fails.iter().any(|fe| contains_skolem(&fe.ty))
+        }
         Type::Map(k, v) => contains_skolem(k) || contains_skolem(v),
         Type::Tuple(ts) => ts.iter().any(contains_skolem),
         Type::Record(fields, _) => fields.values().any(contains_skolem),
@@ -384,102 +389,6 @@ pub(crate) fn contains_skolem(t: &Type) -> bool {
         | Type::Text
         | Type::Char
         | Type::Unit => false,
-    }
-}
-
-#[cfg(all(feature = "modules", feature = "io"))]
-pub(crate) fn contains_open_record_type(t: &Type) -> bool {
-    match t {
-        Type::Record(fields, tail) => {
-            tail.is_some() || fields.values().any(contains_open_record_type)
-        }
-        Type::List(e) | Type::Set(e) | Type::Option(e) | Type::Io(e) => {
-            contains_open_record_type(e)
-        }
-        #[cfg(feature = "pipe")]
-        Type::Pipe(e) => contains_open_record_type(e),
-        Type::Map(k, v) => contains_open_record_type(k) || contains_open_record_type(v),
-        Type::Tuple(ts) => ts.iter().any(contains_open_record_type),
-        Type::Enum(_, variants) => variants.values().flatten().any(contains_open_record_type),
-        Type::Fn(args, ret, eff) => {
-            args.iter().any(contains_open_record_type)
-                || contains_open_record_type(ret)
-                || eff.fails.iter().any(|fe| contains_open_record_type(&fe.ty))
-        }
-        Type::Var(_)
-        | Type::Skolem(..)
-        | Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit => false,
-    }
-}
-
-#[cfg(all(feature = "modules", feature = "io"))]
-pub(crate) fn replace_skolems(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
-    match t {
-        Type::Skolem(id, _) => match map.get(id) {
-            Some(&var_id) => Type::Var(var_id),
-            None => t.clone(),
-        },
-        Type::List(e) => Type::List(Box::new(replace_skolems(e, map))),
-        Type::Map(k, v) => Type::Map(
-            Box::new(replace_skolems(k, map)),
-            Box::new(replace_skolems(v, map)),
-        ),
-        Type::Set(e) => Type::Set(Box::new(replace_skolems(e, map))),
-        Type::Tuple(ts) => Type::Tuple(ts.iter().map(|e| replace_skolems(e, map)).collect()),
-        Type::Record(fields, tail) => Type::Record(
-            fields
-                .iter()
-                .map(|(k, v)| (Arc::clone(k), replace_skolems(v, map)))
-                .collect(),
-            *tail,
-        ),
-        Type::Option(e) => Type::Option(Box::new(replace_skolems(e, map))),
-        Type::Enum(name, variants) => Type::Enum(
-            Arc::clone(name),
-            variants
-                .iter()
-                .map(|(tag, payload)| {
-                    (
-                        Arc::clone(tag),
-                        payload.as_ref().map(|ty| replace_skolems(ty, map)),
-                    )
-                })
-                .collect(),
-        ),
-        #[cfg(feature = "io")]
-        Type::Io(e) => Type::Io(Box::new(replace_skolems(e, map))),
-        #[cfg(feature = "pipe")]
-        Type::Pipe(e) => Type::Pipe(Box::new(replace_skolems(e, map))),
-        Type::Fn(args, ret, eff) => Type::Fn(
-            args.iter().map(|a| replace_skolems(a, map)).collect(),
-            Box::new(replace_skolems(ret, map)),
-            Box::new(EffectRow {
-                io: eff.io,
-                io_origin: eff.io_origin.clone(),
-                fails: eff
-                    .fails
-                    .iter()
-                    .map(|fe| FailEffect {
-                        ty: replace_skolems(&fe.ty, map),
-                        origin: fe.origin.clone(),
-                    })
-                    .collect(),
-                tail: eff.tail,
-                tail_origin: eff.tail_origin.clone(),
-            }),
-        ),
-        Type::Var(_)
-        | Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit => t.clone(),
     }
 }
 
@@ -523,10 +432,24 @@ pub(crate) fn substitute_vars_and_effects(
                 })
                 .collect(),
         ),
-        #[cfg(feature = "io")]
-        Type::Io(e) => Type::Io(Box::new(substitute_vars_and_effects(e, map, eff_map))),
         #[cfg(feature = "pipe")]
-        Type::Pipe(e) => Type::Pipe(Box::new(substitute_vars_and_effects(e, map, eff_map))),
+        Type::Pipe(e, eff) => Type::Pipe(
+            Box::new(substitute_vars_and_effects(e, map, eff_map)),
+            Box::new(EffectRow {
+                io: eff.io,
+                io_origin: eff.io_origin.clone(),
+                fails: eff
+                    .fails
+                    .iter()
+                    .map(|fe| FailEffect {
+                        ty: substitute_vars_and_effects(&fe.ty, map, eff_map),
+                        origin: fe.origin.clone(),
+                    })
+                    .collect(),
+                tail: eff.tail.map(|id| *eff_map.get(&id).unwrap_or(&id)),
+                tail_origin: eff.tail_origin.clone(),
+            }),
+        ),
         Type::Fn(args, ret, eff) => Type::Fn(
             args.iter()
                 .map(|a| substitute_vars_and_effects(a, map, eff_map))
@@ -610,10 +533,16 @@ impl Infer {
     pub(crate) fn contains_rigid_row(&self, t: &Type) -> bool {
         match self.shallow(t) {
             Type::List(e) | Type::Set(e) | Type::Option(e) => self.contains_rigid_row(&e),
-            #[cfg(feature = "io")]
-            Type::Io(e) => self.contains_rigid_row(&e),
             #[cfg(feature = "pipe")]
-            Type::Pipe(e) => self.contains_rigid_row(&e),
+            Type::Pipe(e, eff) => {
+                let flat_eff = self.flatten_effect_row(&eff);
+                self.contains_rigid_row(&e)
+                    || flat_eff.tail.is_some_and(|id| self.is_rigid_effect_row(id))
+                    || flat_eff
+                        .fails
+                        .iter()
+                        .any(|fe| self.contains_rigid_row(&fe.ty))
+            }
             Type::Map(k, v) => self.contains_rigid_row(&k) || self.contains_rigid_row(&v),
             Type::Tuple(ts) => ts.iter().any(|e| self.contains_rigid_row(e)),
             Type::Record(fields, tail) => {
@@ -658,7 +587,7 @@ impl Infer {
         }
     }
 
-    fn is_rigid_effect_row(&self, id: u32) -> bool {
+    pub(crate) fn is_rigid_effect_row(&self, id: u32) -> bool {
         #[cfg(feature = "modules")]
         {
             self.rigid_effect_rows.contains_key(&id)
@@ -667,6 +596,16 @@ impl Infer {
         {
             let _ = id;
             false
+        }
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn close_effect_var(&mut self, id: u32) {
+        let flat = self.flatten_effect_row(&EffectRow::open(id));
+        if let Some(root) = flat.tail {
+            if !self.is_rigid_effect_row(root) && self.eff_subst[root as usize].is_none() {
+                self.eff_subst[root as usize] = Some(EffectRow::pure());
+            }
         }
     }
 
@@ -740,10 +679,11 @@ impl Infer {
                     .map(|(tag, payload)| (tag, payload.map(|ty| self.resolve(&ty))))
                     .collect(),
             ),
-            #[cfg(feature = "io")]
-            Type::Io(e) => Type::Io(Box::new(self.resolve(&e))),
             #[cfg(feature = "pipe")]
-            Type::Pipe(e) => Type::Pipe(Box::new(self.resolve(&e))),
+            Type::Pipe(e, eff) => Type::Pipe(
+                Box::new(self.resolve(&e)),
+                Box::new(self.resolve_effect_row(&eff)),
+            ),
             Type::Fn(args, ret, eff) => Type::Fn(
                 args.iter().map(|a| self.resolve(a)).collect(),
                 Box::new(self.resolve(&ret)),
@@ -886,10 +826,11 @@ impl Infer {
         match self.shallow(t) {
             Type::Var(other) => other == id,
             Type::List(e) | Type::Set(e) | Type::Option(e) => self.occurs(id, &e),
-            #[cfg(feature = "io")]
-            Type::Io(e) => self.occurs(id, &e),
             #[cfg(feature = "pipe")]
-            Type::Pipe(e) => self.occurs(id, &e),
+            Type::Pipe(e, eff) => {
+                let flat_eff = self.flatten_effect_row(&eff);
+                self.occurs(id, &e) || flat_eff.fails.iter().any(|fe| self.occurs(id, &fe.ty))
+            }
             Type::Map(k, v) => self.occurs(id, &k) || self.occurs(id, &v),
             Type::Tuple(ts) => ts.iter().any(|e| self.occurs(id, e)),
             Type::Record(fields, tail) => {
@@ -934,10 +875,11 @@ impl Infer {
             (Type::List(x), Type::List(y))
             | (Type::Set(x), Type::Set(y))
             | (Type::Option(x), Type::Option(y)) => self.unify(x, y),
-            #[cfg(feature = "io")]
-            (Type::Io(x), Type::Io(y)) => self.unify(x, y),
             #[cfg(feature = "pipe")]
-            (Type::Pipe(x), Type::Pipe(y)) => self.unify(x, y),
+            (Type::Pipe(x, ex), Type::Pipe(y, ey)) => {
+                self.unify(x, y)?;
+                self.unify_effect_rows(ex, ey)
+            }
             (Type::Map(k1, v1), Type::Map(k2, v2)) => {
                 self.unify(k1, k2)?;
                 self.unify(v1, v2)

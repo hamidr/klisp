@@ -48,7 +48,7 @@ impl Stub {
                     ))
                 })
             }
-            Err(CallError::Body { reason, .. }) => Ok(Answer::Fail(reason)),
+            Err(CallError::Body { reason, .. }) => Ok(Answer::Fail(Value::text(&reason))),
             Err(error) => match grant.exhausted(&error) {
                 Some(exhausted) => Err(Halt::Exhausted(exhausted)),
                 None => Err(self.ended(Err(error))),
@@ -71,8 +71,8 @@ fn ended(outcome: Result<StepResult, CallError>) -> String {
         Ok(StepResult::Done(_)) => "returned without answering".to_string(),
         #[cfg(feature = "pipe")]
         Ok(StepResult::Pipe { .. }) => "awaited a pipe instead of answering".to_string(),
-        Err(CallError::IoError(failure)) => {
-            format!("failed with {} instead of answering", Value::text(&failure))
+        Err(CallError::Failed(failure)) => {
+            format!("failed with {failure} instead of answering")
         }
         Err(other) => format!("stopped with {other:?} before answering"),
         Ok(other) => format!("stopped with {other:?} before answering"),
@@ -122,7 +122,7 @@ impl Lift<'_> {
         let function = names.remove(0);
         let args = names.join(" ");
         let lifted = format!(
-            "{}\n(def {function} (fn ^(io _) [{args}] (! ({ANSWER_COMMAND} {args} ({stub} {args})))))",
+            "{}\n(def {function} (fn [{args}] ({ANSWER_COMMAND} {args} ({stub} {args}))))",
             self.source
         );
         let mut answer_params = params;

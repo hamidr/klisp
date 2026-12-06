@@ -363,7 +363,7 @@ fn given_a_host_command_no_runner_answers_when_run_then_the_deftest_fails_naming
     let tests = run_one(
         "host-command",
         &dialect,
-        "(deftest posts\n  (is (= 200 (! (post \"hi\")))))",
+        "(deftest posts\n  (is (= 200 (post \"hi\"))))",
     );
 
     let failed = failures(&tests[0]);
@@ -382,7 +382,7 @@ fn given_a_pipe_over_pure_sources_when_its_terminal_is_awaited_then_the_runner_r
     let tests = run_one(
         "pipe-terminal",
         &Dialect::new(),
-        "(deftest counts\n  (is (= 3 (! (pipe/count (pipe/from_list '(1 2 3)))))))",
+        "(deftest counts\n  (is (= 3 (pipe/count (pipe/from_list '(1 2 3))))))",
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -643,13 +643,13 @@ fn given_an_expression_that_calls_a_host_command_when_runtime_error_is_asserted_
     let tests = run_one(
         "runtime-error-suspends",
         &dialect,
-        "(deftest raises\n  (runtime-error? \"boom\" (! (post \"hi\"))))",
+        "(deftest raises\n  (runtime-error? \"boom\" (post \"hi\")))",
     );
 
     assert_eq!(
         failures(&tests[0]),
         &[runtime_error_failure(
-            "(runtime-error? \"boom\" (! (post \"hi\")))",
+            "(runtime-error? \"boom\" (post \"hi\"))",
             &[],
             2,
             Kind::NoRuntimeError {
@@ -1038,19 +1038,19 @@ fn given_failures_raised_directly_in_helpers_in_io_then_and_under_let_when_fails
     let tests = run_one(
         "fails-match",
         &Dialect::new(),
-        r#"(def boom (fn [why] (io/fail why)))
-(def deep (fn [why] (io/then (io/done 1) (fn [n] (boom why)))))
+        r#"(def boom (fn [why] (fail why)))
+(def deep (fn [why] (let [_ 1] (boom why))))
 (deftest fails
-  (fails? "boom" (io/fail "boom"))
+  (fails? "boom" (fail "boom"))
   (fails? "helper" (boom "helper"))
   (fails? "deep" (deep "deep"))
-  (fails? "late" (io/then (io/done 1) (fn [n] (io/fail "late"))))
-  (fails? "say \"hi\"\n" (io/fail "say \"hi\"\n"))
-  (fails? "" (io/fail ""))
+  (fails? "late" (let [_ 1] (fail "late")))
+  (fails? "say \"hi\"\n" (fail "say \"hi\"\n"))
+  (fails? "" (fail ""))
   (let [why "local"]
-    (fails? "local" (io/fail why)))
+    (fails? "local" (fail why)))
   (testing "in a callback"
-    (! (io/then (io/done 2) (fn [n] (io/done (fails? "cb" (io/fail "cb"))))))))"#,
+    ((fn [n] (fails? "cb" (fail "cb"))) 2)))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -1062,16 +1062,15 @@ fn given_a_failure_awaited_inside_a_direct_style_helper_when_fails_is_asserted_t
     let tests = run_one(
         "fails-direct-style",
         &Dialect::new(),
-        r#"(def deep (fn ^(io int) [] (! (io/fail "deep"))))
+        r#"(def deep (fn ^int [] (fail "deep")))
 (deftest catches-direct-style
   (fails? "deep" (deep)))
 (deftest wrong-expected-cannot-vanish-under-outer-catch
-  (! (io/catch
-       (io/then (io/done 1)
-                (fn [_]
-                  (let [_ (fails? "WRONG" (deep))]
-                    (io/done 1))))
-       (fn [_] (io/done 0)))))"#,
+  (recover
+    (let [_ 1
+          _ (fails? "WRONG" (deep))]
+      1)
+    _ 0))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -1080,7 +1079,7 @@ fn given_a_failure_awaited_inside_a_direct_style_helper_when_fails_is_asserted_t
         &[Expect {
             assertion: r#"(fails? "WRONG" (deep))"#.to_string(),
             path: vec![],
-            line: 8,
+            line: 7,
             kind: Kind::Mismatch {
                 expected: r#""WRONG""#.to_string(),
                 actual: r#""deep""#.to_string(),
@@ -1094,14 +1093,14 @@ fn given_a_failure_with_different_text_when_fails_is_asserted_then_both_texts_ar
     let tests = run_one(
         "fails-differs",
         &Dialect::new(),
-        "(deftest fails\n  (testing \"t\"\n    (fails? \"boom\"\n      (io/fail \"boom!\")))\n  (map (fn [why] (fails? \"a\" (io/fail why))) '(\"b\")))",
+        "(deftest fails\n  (testing \"t\"\n    (fails? \"boom\"\n      (fail \"boom!\")))\n  (map (fn [why] (fails? \"a\" (fail why))) '(\"b\")))",
     );
 
     assert_eq!(
         failures(&tests[0]),
         &[
             Expect {
-                assertion: "(fails? \"boom\" (io/fail \"boom!\"))".to_string(),
+                assertion: "(fails? \"boom\" (fail \"boom!\"))".to_string(),
                 path: vec!["t".to_string()],
                 line: 4,
                 kind: Kind::Mismatch {
@@ -1110,7 +1109,7 @@ fn given_a_failure_with_different_text_when_fails_is_asserted_then_both_texts_ar
                 },
             },
             Expect {
-                assertion: "(fails? \"a\" (io/fail why))".to_string(),
+                assertion: "(fails? \"a\" (fail why))".to_string(),
                 path: vec![],
                 line: 5,
                 kind: Kind::Mismatch {
@@ -1128,7 +1127,7 @@ fn given_an_action_that_succeeds_when_fails_is_asserted_then_it_fails_saying_so_
     let tests = run_one(
         "fails-succeeds",
         &Dialect::new(),
-        "(deftest fails\n  (fails? \"boom\" (io/done 42))\n  (fails? \"boom\" (io/done inc))\n  (is (= 1 2)))\n(def inc (fn [x] (+ x 1)))",
+        "(deftest fails\n  (fails? \"boom\" 42)\n  (fails? \"boom\" inc)\n  (is (= 1 2)))\n(def inc (fn [x] (+ x 1)))",
     );
 
     let failed = failures(&tests[0]);
@@ -1136,7 +1135,7 @@ fn given_an_action_that_succeeds_when_fails_is_asserted_then_it_fails_saying_so_
         failed[..2],
         [
             Expect {
-                assertion: "(fails? \"boom\" (io/done 42))".to_string(),
+                assertion: "(fails? \"boom\" 42)".to_string(),
                 path: vec![],
                 line: 2,
                 kind: Kind::NoFailure {
@@ -1144,7 +1143,7 @@ fn given_an_action_that_succeeds_when_fails_is_asserted_then_it_fails_saying_so_
                 },
             },
             Expect {
-                assertion: "(fails? \"boom\" (io/done inc))".to_string(),
+                assertion: "(fails? \"boom\" inc)".to_string(),
                 path: vec![],
                 line: 3,
                 kind: Kind::NoFailure {
@@ -1157,27 +1156,25 @@ fn given_an_action_that_succeeds_when_fails_is_asserted_then_it_fails_saying_so_
 }
 
 #[test]
-fn given_a_non_literal_or_non_text_expected_side_when_fails_is_asserted_then_it_is_rejected() {
+fn given_a_non_literal_expected_side_when_fails_is_asserted_then_it_is_rejected() {
     let tests = run_one(
         "fails-non-literal",
         &Dialect::new(),
-        "(deftest fails\n  (let [why \"boom\"]\n    (fails? why (io/fail \"boom\")))\n  (fails? 1 (io/fail \"boom\"))\n  (fails? {:why \"boom\"} (io/fail \"boom\")))",
+        "(deftest fails\n  (let [why \"boom\"]\n    (fails? why (fail \"boom\")))\n  (fails? (+ 1 2) (fail \"boom\")))",
     );
 
     let failed = failures(&tests[0]);
     let lines: Vec<u32> = failed.iter().map(|failure| failure.line).collect();
-    assert_eq!(lines, vec![3, 4, 5]);
+    assert_eq!(lines, vec![3, 4]);
     assert!(
         matches!(&failed[0].kind, FailureKind::NotLiteral(reason) if reason.contains("why")),
         "{:?}",
         failed[0].kind
     );
     assert!(
-        failed[1..].iter().all(|failure| matches!(
-            &failure.kind,
-            FailureKind::NotLiteral(reason) if reason.contains("not a text literal")
-        )),
-        "{failed:?}"
+        matches!(&failed[1].kind, FailureKind::NotLiteral(reason) if reason.contains("not a literal")),
+        "{:?}",
+        failed[1].kind
     );
 }
 
@@ -1187,7 +1184,7 @@ fn given_a_runtime_error_inside_the_action_when_fails_is_asserted_then_the_defte
     let tests = run_one(
         "fails-runtime-error",
         &Dialect::new(),
-        "(deftest fails\n  (testing \"t\"\n    (fails? \"division by zero\"\n      (io/then (io/done 0) (fn [n] (io/done (/ 1 n)))))))",
+        "(deftest fails\n  (testing \"t\"\n    (fails? \"division by zero\"\n      (let [n 0] (/ 1 n)))))",
     );
 
     let failed = failures(&tests[0]);
@@ -1243,21 +1240,20 @@ fn given_a_body_issuing_exactly_the_scripted_commands_when_run_then_it_passes_an
         r#"(deftest posts
   (let [total (with-commands [(post "u" "hi") 201
                               (post "u" "bye") 202]
-                (+ (! (post "u" "hi")) (! (post "u" "bye"))))]
+                (+ (post "u" "hi") (post "u" "bye")))]
     (is (= 403 total)))
-  (is (= nil (with-commands [(lookup "k") nil] (! (lookup "k")))))
+  (is (= nil (with-commands [(lookup "k") nil] (lookup "k"))))
   (is (= 0 (with-commands [] 0))))
 (deftest sees-answers
-  (is (= 0 (with-commands [(post "u" "hi") 201] (! (post "u" "hi"))))))"#,
+  (is (= 0 (with-commands [(post "u" "hi") 201] (post "u" "hi")))))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
     assert_eq!(
         failures(&tests[1]),
         &[Expect {
-            assertion:
-                "(is (= 0 (with-commands [(post \"u\" \"hi\") 201] (! (post \"u\" \"hi\")))))"
-                    .to_string(),
+            assertion: "(is (= 0 (with-commands [(post \"u\" \"hi\") 201] (post \"u\" \"hi\"))))"
+                .to_string(),
             path: vec![],
             line: 9,
             kind: Kind::Mismatch {
@@ -1278,8 +1274,8 @@ fn given_a_wrong_argument_at_index_1_when_run_then_the_deftest_stops_showing_bot
   (testing "t"
     (with-commands [(post "u" "hi") 201
                     (post "u" "bye") 202]
-      (! (post "u" "hi"))
-      (! (post "u" "BYE"))))
+      (post "u" "hi")
+      (post "u" "BYE")))
   (is (= 1 2)))"#,
     );
 
@@ -1307,9 +1303,9 @@ fn given_commands_in_another_order_when_run_then_it_fails_at_the_first_differing
   (with-commands [(post "a" "1") 1
                   (lookup "k") nil
                   (post "b" "2") 2]
-    (! (post "a" "1"))
-    (! (post "b" "2"))
-    (! (lookup "k"))))"#,
+    (post "a" "1")
+    (post "b" "2")
+    (lookup "k")))"#,
     );
 
     assert_eq!(
@@ -1331,12 +1327,12 @@ fn given_more_or_fewer_commands_than_scripted_when_run_then_the_extra_or_the_mis
         &scripted_host(),
         r#"(deftest extra
   (with-commands [(post "u" "hi") 201]
-    (! (post "u" "hi"))
-    (! (post "u" "again"))))
+    (post "u" "hi")
+    (post "u" "again")))
 (deftest missing
   (with-commands [(post "u" "hi") 201
                   (lookup "k") nil]
-    (! (post "u" "hi")))
+    (post "u" "hi"))
   (is (= 1 2)))"#,
     );
 
@@ -1377,11 +1373,11 @@ fn given_a_scripted_failing_answer_when_the_body_runs_then_fails_sees_it_and_an_
                   (post "u" "hi") 200
                   (post "u" "esc") (fail "say \"no\"")]
     (fails? "timeout" (post "u" "hi"))
-    (is (= 200 (! (post "u" "hi"))))
+    (is (= 200 (post "u" "hi")))
     (fails? "say \"no\"" (post "u" "esc"))))
 (deftest uncaught
   (with-commands [(post "u" "hi") (fail "timeout")]
-    (! (post "u" "hi"))))"#,
+    (post "u" "hi")))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -1406,8 +1402,8 @@ fn given_runner_commands_inside_the_body_when_run_then_they_never_count_toward_t
   (with-commands [(post "u" "hi") 201]
     (is (= 1 1))
     (testing "inner"
-      (is (= 201 (! (post "u" "hi"))))
-      (fails? "boom" (io/fail "boom")))
+      (is (= 201 (post "u" "hi")))
+      (fails? "boom" (fail "boom")))
     (signature? "(int) -> int" inc)
     (is true)))
 (def inc (fn [x] (+ x 1)))"#,
@@ -1423,7 +1419,7 @@ fn given_a_scripted_name_the_host_does_not_declare_when_run_then_it_is_reported_
         &scripted_host(),
         r#"(deftest typo
   (with-commands [(psot "u" "hi") 201]
-    (! (post "u" "hi")))
+    (post "u" "hi"))
   (is (= 1 2)))"#,
     );
 
@@ -1455,8 +1451,8 @@ fn given_a_script_that_is_not_command_and_literal_pairs_when_run_then_each_is_re
   (with-commands (post "u" "hi") 0))
 (deftest bare-name
   (with-commands [post 201] 0))
-(deftest failure-not-text
-  (with-commands [(post "u" "hi") (fail 1)] 0))"#,
+(deftest failure-not-literal
+  (with-commands [(post "u" "hi") (fail (+ 1 2))] 0))"#,
     );
 
     assert_eq!(tests.len(), 6);
@@ -1507,13 +1503,13 @@ fn given_with_commands_in_let_callbacks_and_in_sequence_when_run_then_each_block
         &scripted_host(),
         r#"(deftest scoped
   (testing "in let"
-    (let [n (with-commands [(post "a" "1") 1] (! (post "a" "1")))]
+    (let [n (with-commands [(post "a" "1") 1] (post "a" "1"))]
       (is (= 1 n))))
   (testing "in a callback"
-    (is (= '(7 7) (map (fn [x] (with-commands [(post "a" "x") 7] (! (post "a" "x")))) '(1 2))))))
+    (is (= '(7 7) (map (fn [x] (with-commands [(post "a" "x") 7] (post "a" "x"))) '(1 2))))))
 (deftest sequential
-  (is (= 1 (with-commands [(post "a" "1") 1] (! (post "a" "1")))))
-  (is (= 2 (with-commands [(post "a" "1") 2] (! (post "a" "1"))))))"#,
+  (is (= 1 (with-commands [(post "a" "1") 1] (post "a" "1"))))
+  (is (= 2 (with-commands [(post "a" "1") 2] (post "a" "1")))))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -1529,7 +1525,7 @@ fn given_a_with_commands_nested_in_another_when_run_then_the_deftest_stops_with_
         r#"(deftest nested
   (with-commands [(post "a" "1") 1]
     (with-commands [(post "b" "2") 2]
-      (! (post "b" "2")))))"#,
+      (post "b" "2"))))"#,
     );
 
     let failed = failures(&tests[0]);
@@ -1554,9 +1550,8 @@ fn given_a_scripted_failure_caught_outside_the_block_when_commands_are_left_then
         &scripted_host(),
         r#"(deftest caught-outside
   (fails? "boom"
-    (io/then (io/done 0)
-      (fn [_] (io/done (with-commands [(post "a" "b") (fail "boom") (lookup "k") nil]
-                         (! (post "a" "b"))))))))"#,
+    (with-commands [(post "a" "b") (fail "boom") (lookup "k") nil]
+      (post "a" "b"))))"#,
     );
 
     assert_eq!(
@@ -1564,7 +1559,7 @@ fn given_a_scripted_failure_caught_outside_the_block_when_commands_are_left_then
         &[script_failure(
             "[(post \"a\" \"b\") (fail \"boom\") (lookup \"k\") nil]",
             &[],
-            4,
+            3,
             script_mismatch(1, Some("(lookup \"k\")"), None),
         )]
     );
@@ -1577,11 +1572,11 @@ fn given_a_block_left_by_a_caught_failure_when_a_later_command_is_issued_then_th
         "script-escape-stale",
         &scripted_host(),
         r#"(deftest stale
-  (is (= 5 (! (io/catch (io/then (io/done 0)
-                          (fn [_] (io/done (with-commands [(post "a" "b") (fail "boom") (post "c" "d") 9]
-                                             (! (post "a" "b"))))))
-                        (fn [_] (io/done 5))))))
-  (is (= 9 (! (post "c" "d")))))"#,
+  (is (= 5 (recover
+             (with-commands [(post "a" "b") (fail "boom") (post "c" "d") 9]
+               (post "a" "b"))
+             _ 5)))
+  (is (= 9 (post "c" "d"))))"#,
     );
 
     let failed = failures(&tests[0]);
@@ -1609,8 +1604,8 @@ fn given_a_block_left_by_a_caught_failure_after_its_whole_script_when_another_bl
         "script-escape-again",
         &scripted_host(),
         r#"(deftest again
-  (fails? "boom" (io/then (io/done 0) (fn [_] (io/done (with-commands [(post "a" "b") (fail "boom")] (! (post "a" "b")))))))
-  (is (= 1 (with-commands [(post "z" "z") 1] (! (post "z" "z"))))))"#,
+  (fails? "boom" (with-commands [(post "a" "b") (fail "boom")] (post "a" "b")))
+  (is (= 1 (with-commands [(post "z" "z") 1] (post "z" "z")))))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -1623,7 +1618,7 @@ fn given_a_command_declared_with_an_option_result_when_scripted_with_a_present_l
         "script-option",
         &scripted_host(),
         r#"(deftest present
-  (is (= "x" (match (with-commands [(lookup "k") "x"] (! (lookup "k")))
+  (is (= "x" (match (with-commands [(lookup "k") "x"] (lookup "k"))
                nil "none"
                (some s) s))))
 (deftest wrong-inner-type
@@ -1653,9 +1648,9 @@ fn given_scripted_arguments_outside_the_declared_parameters_when_run_then_the_sc
         "script-argument-types",
         &scripted_host(),
         r#"(deftest arity
-  (with-commands [(post "a") 1] (! (post "a" "b"))))
+  (with-commands [(post "a") 1] (post "a" "b")))
 (deftest typed-argument
-  (with-commands [(post "a" 2) 1] (! (post "a" "b"))))"#,
+  (with-commands [(post "a" 2) 1] (post "a" "b")))"#,
     );
 
     for test in &tests {
@@ -1677,12 +1672,12 @@ fn given_a_deftest_that_records_no_assertion_when_run_then_it_fails_at_its_line_
         "no-assertion",
         &scripted_host(),
         r#"(deftest zero
-  (! (io/done 1)))
+  1)
 (deftest blocks-only
   (testing "looks real"
     (with-fuel 1000
       (with-stubs {post (fn [u b] 1)}
-        (! (post "a" "b"))))))"#,
+        (post "a" "b")))))"#,
     );
 
     for (test, line) in tests.iter().zip([1, 3]) {
@@ -1718,15 +1713,15 @@ fn given_a_deftest_whose_only_check_is_one_assertion_or_one_ended_script_when_ru
 (deftest runtime-error
   (runtime-error? "division by zero" (/ 1 0)))
 (deftest fails
-  (fails? "boom" (io/fail "boom")))
+  (fails? "boom" (fail "boom")))
 (deftest script
   (with-commands [(post "u" "hi") 201]
-    (! (post "u" "hi"))))
+    (post "u" "hi")))
 (deftest empty-script
   (with-commands []
-    (! (io/done 1))))
+    1))
 (deftest in-callback
-  (! (io/done (map (fn [x] (is (= 1 x))) '(1)))))"#,
+  (map (fn [x] (is (= 1 x))) '(1)))"#,
     );
 
     assert_eq!(tests.len(), 9);
@@ -1738,11 +1733,7 @@ fn given_a_deftest_whose_only_check_is_one_assertion_or_one_ended_script_when_ru
 #[test]
 fn given_a_deftest_with_no_assertion_when_reported_then_its_entry_says_it_checked_nothing() {
     let dir = fresh_dir("no-assertion-rendered");
-    fs::write(
-        dir.join("one.spec.klisp"),
-        "(deftest zero\n  (! (io/done 1)))",
-    )
-    .unwrap();
+    fs::write(dir.join("one.spec.klisp"), "(deftest zero\n  1)").unwrap();
     let entries: Vec<(String, Option<String>)> = run(&Dialect::new(), &dir)
         .unwrap()
         .entries()
@@ -1881,10 +1872,10 @@ fn given_some_literals_in_is_equals_and_with_commands_then_present_and_nested_op
                   (lookup2 "b") (some nil)
                   (lookup2 "c") (some (some "deep"))
                   (fetch_rec "d") {:v (some "in-rec")}]
-    (is (= (some "v") (! (lookup "a"))))
-    (is (= (some nil) (! (lookup2 "b"))))
-    (is (= (some (some "deep")) (! (lookup2 "c"))))
-    (is (= {:v (some "in-rec")} (! (fetch_rec "d"))))))"#,
+    (is (= (some "v") (lookup "a")))
+    (is (= (some nil) (lookup2 "b")))
+    (is (= (some (some "deep")) (lookup2 "c")))
+    (is (= {:v (some "in-rec")} (fetch_rec "d")))))"#,
     );
 
     assert_eq!(tests.len(), 2);
@@ -1910,14 +1901,11 @@ fn given_a_caught_failure_inside_testing_when_a_later_assertion_fails_then_the_t
         "testing-path-catch",
         &Dialect::new(),
         r#"(deftest path-restored
-  (! (io/catch
-       (io/then (io/done 1)
-                (fn [_]
-                  (io/done
-                    (testing "inner"
-                      (! (io/fail "boom"))
-                      1))))
-       (fn [_] (io/done unit))))
+  (recover
+    (testing "inner"
+      (fail "boom")
+      1)
+    _ 0)
   (is (= 1 2)))"#,
     );
 
@@ -1926,7 +1914,7 @@ fn given_a_caught_failure_inside_testing_when_a_later_assertion_fails_then_the_t
         &[Expect {
             assertion: "(is (= 1 2))".to_string(),
             path: vec![],
-            line: 10,
+            line: 7,
             kind: Kind::Mismatch {
                 expected: "1".to_string(),
                 actual: "2".to_string(),
@@ -1940,9 +1928,9 @@ fn given_a_helper_returning_the_marker_as_a_string_when_run_then_it_is_not_treat
     let tests = run_one(
         "marker-string-not-deftest",
         &Dialect::new(),
-        r#"(def helper (fn [] "(! (spec/deftest))"))
+        r#"(def helper (fn [] "(spec/deftest)"))
 (deftest ok
-  (is (= "(! (spec/deftest))" (helper))))"#,
+  (is (= "(spec/deftest)" (helper))))"#,
     );
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0].name, "ok");

@@ -114,8 +114,6 @@ pub enum Hint {
     Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
     #[cfg(feature = "pipe")]
     Pipe(Box<Hint>),
-    #[cfg(feature = "io")]
-    Io(Option<Box<Hint>>),
 }
 
 impl Hint {
@@ -133,10 +131,6 @@ impl Hint {
             Hint::Enum(_, variants) => variants.values().flatten().any(Hint::contains_open_record),
             #[cfg(feature = "pipe")]
             Hint::Pipe(h) => h.contains_open_record(),
-            #[cfg(feature = "io")]
-            Hint::Io(Some(h)) => h.contains_open_record(),
-            #[cfg(feature = "io")]
-            Hint::Io(None) => false,
             Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Char | Hint::Unit => false,
         }
     }
@@ -148,8 +142,6 @@ impl Hint {
             Hint::Char | Hint::OpenRecord(_) => false,
             #[cfg(feature = "pipe")]
             Hint::Pipe(_) => false,
-            #[cfg(feature = "io")]
-            Hint::Io(_) => false,
             Hint::Option(h) | Hint::List(h) | Hint::Set(h) => h.is_concrete_boundary(),
             Hint::Map(k, v) => k.is_concrete_boundary() && v.is_concrete_boundary(),
             Hint::Tuple(hs) => hs.iter().all(Hint::is_concrete_boundary),
@@ -196,8 +188,6 @@ pub enum SigType {
     Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
     #[cfg(feature = "pipe")]
     Pipe(Box<SigType>),
-    #[cfg(feature = "io")]
-    Io(Option<Box<SigType>>),
     Fn(Vec<SigType>, Box<SigType>, SigEffectRow),
 }
 
@@ -233,8 +223,6 @@ impl SigType {
             Hint::Enum(name, variants) => SigType::Enum(Arc::clone(name), Arc::clone(variants)),
             #[cfg(feature = "pipe")]
             Hint::Pipe(inner) => SigType::Pipe(Box::new(Self::from_hint(inner))),
-            #[cfg(feature = "io")]
-            Hint::Io(inner) => SigType::Io(inner.as_deref().map(|h| Box::new(Self::from_hint(h)))),
         }
     }
 
@@ -254,10 +242,6 @@ impl SigType {
             }
             #[cfg(feature = "pipe")]
             SigType::Pipe(h) => h.contains_open_record(),
-            #[cfg(feature = "io")]
-            SigType::Io(Some(h)) => h.contains_open_record(),
-            #[cfg(feature = "io")]
-            SigType::Io(None) => false,
             SigType::Fn(args, ret, _) => {
                 args.iter().any(SigType::contains_open_record) || ret.contains_open_record()
             }
@@ -277,8 +261,6 @@ impl SigType {
             SigType::Char | SigType::Var(_) | SigType::OpenRecord(_) | SigType::Fn(..) => false,
             #[cfg(feature = "pipe")]
             SigType::Pipe(_) => false,
-            #[cfg(feature = "io")]
-            SigType::Io(_) => false,
             SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.is_concrete_boundary(),
             SigType::Map(k, v) => k.is_concrete_boundary() && v.is_concrete_boundary(),
             SigType::Tuple(hs) => hs.iter().all(SigType::is_concrete_boundary),
@@ -311,8 +293,6 @@ impl SigType {
             }
             #[cfg(feature = "pipe")]
             SigType::Pipe(h) => h.collect_type_vars(out),
-            #[cfg(feature = "io")]
-            SigType::Io(Some(h)) => h.collect_type_vars(out),
             SigType::Fn(args, ret, _) => {
                 for a in args {
                     a.collect_type_vars(out);
@@ -326,8 +306,6 @@ impl SigType {
             | SigType::Char
             | SigType::Unit
             | SigType::Enum(..) => {}
-            #[cfg(feature = "io")]
-            SigType::Io(None) => {}
         }
     }
 
@@ -350,8 +328,6 @@ impl SigType {
             }
             #[cfg(feature = "pipe")]
             SigType::Pipe(h) => h.collect_effect_vars(out),
-            #[cfg(feature = "io")]
-            SigType::Io(Some(h)) => h.collect_effect_vars(out),
             SigType::Fn(args, ret, eff) => {
                 for a in args {
                     a.collect_effect_vars(out);
@@ -367,8 +343,6 @@ impl SigType {
             | SigType::Unit
             | SigType::Var(_)
             | SigType::Enum(..) => {}
-            #[cfg(feature = "io")]
-            SigType::Io(None) => {}
         }
     }
 }

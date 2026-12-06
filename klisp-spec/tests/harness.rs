@@ -167,7 +167,7 @@ fn given_failing_fails_assertions_when_reported_then_each_failure_says_how_the_a
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("fails.spec.klisp"),
-        "(deftest fails\n  (fails? \"boom\" (io/done 1))\n  (fails? \"boom\" (io/fail \"bang\")))\n(deftest uncaught\n  (let [_ (! (io/fail \"deep\"))] unit))",
+        "(deftest fails\n  (fails? \"boom\" 1)\n  (fails? \"boom\" (fail \"bang\")))\n(deftest uncaught\n  (let [_ (fail \"deep\")] unit))",
     )
     .unwrap();
 
@@ -175,11 +175,11 @@ fn given_failing_fails_assertions_when_reported_then_each_failure_says_how_the_a
 
     let message = entries[0].failure.as_deref().expect("a failure message");
     assert!(
-        message.contains("fails.spec.klisp:2: (fails? \"boom\" (io/done 1))\n  expected: a failure equal to \"boom\"\n  actual: the action succeeded"),
+        message.contains("fails.spec.klisp:2: (fails? \"boom\" 1)\n  expected: a failure equal to \"boom\"\n  actual: the action succeeded"),
         "{message}"
     );
     assert!(
-        message.contains("fails.spec.klisp:3: (fails? \"boom\" (io/fail \"bang\"))\n  expected: \"boom\"\n  actual: \"bang\""),
+        message.contains("fails.spec.klisp:3: (fails? \"boom\" (fail \"bang\"))\n  expected: \"boom\"\n  actual: \"bang\""),
         "{message}"
     );
     let uncaught = entries[1].failure.as_deref().expect("a failure message");
@@ -198,7 +198,7 @@ fn given_failing_scripted_journals_when_reported_then_each_failure_shows_the_ind
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("scripts.spec.klisp"),
-        "(deftest reordered\n  (testing \"t\"\n    (with-commands [(post \"a\") 1 (post \"b\") 2]\n      (! (post \"b\")))))\n(deftest missing\n  (with-commands [(post \"a\") 1] 0))\n(deftest extra\n  (with-commands [] (! (post \"a\"))))\n(deftest unknown\n  (with-commands [(psot \"a\") 1] 0))\n(deftest typed\n  (with-commands [(post \"a\") \"one\"] 0))",
+        "(deftest reordered\n  (testing \"t\"\n    (with-commands [(post \"a\") 1 (post \"b\") 2]\n      (post \"b\"))))\n(deftest missing\n  (with-commands [(post \"a\") 1] 0))\n(deftest extra\n  (with-commands [] (post \"a\")))\n(deftest unknown\n  (with-commands [(psot \"a\") 1] 0))\n(deftest typed\n  (with-commands [(post \"a\") \"one\"] 0))",
     )
     .unwrap();
     let dialect = Dialect::new().command(CommandSig::new(

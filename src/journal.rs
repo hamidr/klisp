@@ -137,7 +137,7 @@ fn write_value(out: &mut String, v: &Value) {
             }
             out.push('}');
         }
-        Value::Func(_) | Value::Io(_) => out.push_str("nil"),
+        Value::Func(_) => out.push_str("nil"),
         #[cfg(feature = "pipe")]
         Value::Pipe(_) => out.push_str("nil"),
     }

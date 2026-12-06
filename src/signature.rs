@@ -135,8 +135,6 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
                 && variant.payload.as_ref().is_none_or(is_boundary_value)
         }
         Value::Char(_) | Value::Func(_) => false,
-        #[cfg(feature = "io")]
-        Value::Io(_) => false,
         #[cfg(feature = "pipe")]
         Value::Pipe(_) => false,
     }
@@ -410,7 +408,10 @@ impl BoundaryType {
                     .collect(),
             ),
             #[cfg(feature = "pipe")]
-            BoundaryType::Pipe(elem) => Type::Pipe(Box::new(elem.to_type())),
+            BoundaryType::Pipe(elem) => Type::Pipe(
+                Box::new(elem.to_type()),
+                Box::new(crate::types::EffectRow::pure()),
+            ),
         }
     }
 
@@ -482,7 +483,7 @@ impl BoundaryType {
                 })
             }
             #[cfg(feature = "pipe")]
-            Type::Pipe(elem) => Ok(BoundaryType::pipe(Self::from_type(elem, pos)?)),
+            Type::Pipe(elem, _) => Ok(BoundaryType::pipe(Self::from_type(elem, pos)?)),
             Type::Var(_) => Err(BoundaryReject::Open),
             _ => Err(BoundaryReject::Unsupported),
         }
@@ -579,8 +580,6 @@ pub struct Signature {
     pub params: Vec<BoundaryType>,
     pub ret: BoundaryType,
     pub ret_optional: bool,
-    #[cfg(feature = "io")]
-    pub ret_io: bool,
     pub effects: Effects,
 }
 
@@ -591,18 +590,13 @@ impl Signature {
         format!("({})", names.join(", "))
     }
 
-    /// Formats the return type (`T`, `T?`, `(io T)`, or `(io T?)`).
+    /// Formats the return type (`T` or `T?`).
     pub fn ret_text(&self) -> String {
-        let base = if self.ret_optional {
+        if self.ret_optional {
             format!("{}?", self.ret)
         } else {
             self.ret.to_string()
-        };
-        #[cfg(feature = "io")]
-        if self.ret_io {
-            return format!("(io {base})");
         }
-        base
     }
 
     /// Formats the effect row (`""` when pure, or `"! {io, fail Err}"`).
@@ -659,23 +653,6 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
         }
     }
     let pos = lambda.body.pos;
-    #[cfg(feature = "io")]
-    let (ret_ty, ret_io) = match &inferred.ret {
-        Type::Io(inner) => {
-            if !matches!(lambda.ret_hint, Some(crate::ast::Hint::Io(_))) {
-                return Err(Diagnostic::new(
-                    format!(
-                        "the result has type {}, which is not a boundary type; add a ^(io _) return hint for IO functions",
-                        inferred.ret
-                    ),
-                    pos,
-                ));
-            }
-            (inner.as_ref(), true)
-        }
-        other => (other, false),
-    };
-    #[cfg(not(feature = "io"))]
     let ret_ty = &inferred.ret;
     let (inner, ret_optional) = match ret_ty {
         Type::Option(inner) => (inner.as_ref(), true),
@@ -710,8 +687,6 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
             params,
             ret,
             ret_optional,
-            #[cfg(feature = "io")]
-            ret_io,
             effects,
         }),
         Err(BoundaryReject::Open) => Err(Diagnostic::new(
@@ -1156,7 +1131,7 @@ mod tests {
             f_stream.signature().to_string(),
             "((pipe int)) -> (pipe int)"
         );
-        assert!(!f_stream.signature().ret_io);
+        assert!(!f_stream.signature().effects.io);
         assert!(f_stream.signature().has_pipe());
         let restored = CompiledFn::from_artifact_text(&f_stream.to_artifact_text())
             .expect("pipe signature artifact should round-trip");
@@ -1164,11 +1139,11 @@ mod tests {
 
         let f_agg = declare(
             "sum_pipe",
-            "(fn ^(io _) [s] (! (pipe/fold s 0 (fn [acc x] (+ acc x)))))",
+            "(fn [s] (pipe/fold s 0 (fn [acc x] (+ acc x))))",
         )
         .expect("pipe -> io boundary should declare");
-        assert_eq!(f_agg.signature().to_string(), "((pipe int)) -> (io int)");
-        assert!(f_agg.signature().ret_io);
+        assert_eq!(f_agg.signature().to_string(), "((pipe int)) -> int ! {io}");
+        assert!(f_agg.signature().effects.io);
         assert!(f_agg.signature().has_pipe());
         let restored_agg = CompiledFn::from_artifact_text(&f_agg.to_artifact_text())
             .expect("pipe -> io signature artifact should round-trip");

@@ -15,7 +15,7 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
 pub(crate) const SYNTAX_PREFIX: &str = "syntax/";
-pub(crate) const RESERVED_CORE_PREFIXES: &[&str] = &[SYNTAX_PREFIX, "io/", "pipe/"];
+pub(crate) const RESERVED_CORE_PREFIXES: &[&str] = &[SYNTAX_PREFIX, "pipe/"];
 
 pub(crate) fn reserved_core_prefix(name: &str) -> Option<&'static str> {
     RESERVED_CORE_PREFIXES
@@ -125,7 +125,7 @@ impl<'a> CharCursor<'a> {
 ///
 /// Leading whitespace, commas, and `;` line comments are skipped. String
 /// escapes (`\"`, `\\`), character literals (`\(`, `\)`, `\.`, `\space`), quote
-/// prefixes (`'`), and metadata prefixes (`^type`, `^(io _)`) are respected.
+/// prefixes (`'`), and metadata prefixes (`^type`, `^(list int)`) are respected.
 /// Unclosed openers, unmatched/mismatched closers, and unterminated string
 /// literals return a [`Diagnostic`] with their 1-based [`Pos`].
 pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Diagnostic> {

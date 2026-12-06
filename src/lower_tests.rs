@@ -217,9 +217,9 @@ fn host_parser_composition() {
     let quoted_end = scan_balanced_form(quoted_slice, limits).expect("balanced quote");
     assert_eq!(&quoted_slice[..quoted_end], "'(1 2 3)");
 
-    let meta_slice = "^(io _) (fn [x] x).";
+    let meta_slice = "^(list int) (fn [x] x).";
     let meta_end = scan_balanced_form(meta_slice, limits).expect("balanced meta form");
-    assert_eq!(&meta_slice[..meta_end], "^(io _) (fn [x] x)");
+    assert_eq!(&meta_slice[..meta_end], "^(list int) (fn [x] x)");
 
     // Unclosed opener reports exact 1-based line and column of the opener
     let unclosed = "(fn [x]\n  (+ x 1)";

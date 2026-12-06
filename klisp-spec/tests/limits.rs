@@ -149,7 +149,7 @@ fn given_a_stub_that_burns_fuel_when_called_many_times_then_its_calls_exhaust_th
     let tests = run_one(
         "stub-charged",
         &format!(
-            "{SPIN}(def post-many (fn ^(io int) [n] (if (= n 0) 0 (let [_ (! (post \"a\" \"b\"))] (! (post-many (- n 1)))))))\n(deftest burns\n  (with-stubs {{post (fn [u b] (spin-to 60000))}}\n    (is (= 0 (! (post-many 40))))))"
+            "{SPIN}(def post-many (fn ^int [n] (if (= n 0) 0 (let [_ (post \"a\" \"b\")] (post-many (- n 1))))))\n(deftest burns\n  (with-stubs {{post (fn [u b] (spin-to 60000))}}\n    (is (= 0 (post-many 40)))))"
         ),
     );
 
@@ -172,7 +172,7 @@ fn given_a_stub_inside_with_fuel_when_it_burns_more_than_the_block_allows_then_t
     let tests = run_one(
         "stub-in-with-fuel",
         &format!(
-            "{SPIN}(deftest burns\n  (with-stubs {{post (fn [u b] (spin-to 5000))}}\n    (with-fuel 2000\n      (is (= 5000 (! (post \"a\" \"b\")))))))"
+            "{SPIN}(deftest burns\n  (with-stubs {{post (fn [u b] (spin-to 5000))}}\n    (with-fuel 2000\n      (is (= 5000 (post \"a\" \"b\"))))))"
         ),
     );
 
@@ -322,7 +322,7 @@ fn given_runtime_error_in_a_with_fuel_as_large_as_the_deftest_budget_when_the_li
 fn given_with_stubs_directly_inside_a_direct_with_fuel_when_run_then_its_stub_answers() {
     let tests = run_one(
         "stubs-in-with-fuel",
-        "(deftest stubbed\n  (with-fuel 1000\n    (with-stubs {post (fn [u b] 7)}\n      (is (= 7 (! (post \"a\" \"b\")))))))",
+        "(deftest stubbed\n  (with-fuel 1000\n    (with-stubs {post (fn [u b] 7)}\n      (is (= 7 (post \"a\" \"b\"))))))",
     );
 
     assert_passed(&tests);
@@ -355,7 +355,7 @@ fn given_with_fuel_inside_a_let_or_left_by_a_caught_failure_when_the_block_ends_
     let tests = run_one(
         "with-fuel-restored",
         &format!(
-            "{SPIN}(deftest in-let\n  (let [x (with-fuel 500 (spin-to 10))]\n    (is (= 10 x)))\n  (is (= 20000 (spin-to 20000))))\n(deftest caught\n  (fails? \"boom\" (io/then (io/done 0) (fn [_] (with-fuel 500 (! (io/fail \"boom\"))))))\n  (is (= 20000 (spin-to 20000))))"
+            "{SPIN}(deftest in-let\n  (let [x (with-fuel 500 (spin-to 10))]\n    (is (= 10 x)))\n  (is (= 20000 (spin-to 20000))))\n(deftest caught\n  (fails? \"boom\" (with-fuel 500 (fail \"boom\")))\n  (is (= 20000 (spin-to 20000))))"
         ),
     );
 
@@ -380,7 +380,7 @@ fn given_more_commands_than_the_cap_of_8192_when_run_then_the_deftest_stops_nami
 {
     let tests = run_one(
         "command-cap",
-        "(defn post-many [n] (if (= n 0) (io/done 0) (io/then (post \"a\" \"b\") (fn [_] (post-many (- n 1))))))\n(deftest floods\n  (with-stubs {post (fn [u b] 1)}\n    (is (= 0 (! (post-many 8193))))))",
+        "(defn post-many [n] (if (= n 0) 0 (let [_ (post \"a\" \"b\")] (post-many (- n 1)))))\n(deftest floods\n  (with-stubs {post (fn [u b] 1)}\n    (is (= 0 (post-many 8193)))))",
     );
 
     assert_eq!(MAX_COMMANDS, 8_192);
@@ -400,7 +400,7 @@ fn given_more_commands_than_the_old_cap_of_2048_but_fewer_than_the_cap_when_run_
  {
     let tests = run_one(
         "command-cap-raised",
-        "(defn post-many [n] (if (= n 0) (io/done 0) (io/then (post \"a\" \"b\") (fn [_] (post-many (- n 1))))))\n(deftest floods\n  (with-stubs {post (fn [u b] 1)}\n    (is (= 0 (! (post-many 4096))))))",
+        "(defn post-many [n] (if (= n 0) 0 (let [_ (post \"a\" \"b\")] (post-many (- n 1)))))\n(deftest floods\n  (with-stubs {post (fn [u b] 1)}\n    (is (= 0 (post-many 4096)))))",
     );
 
     assert_passed(&tests);
@@ -431,7 +431,7 @@ fn given_a_pipe_source_stub_inside_with_fuel_when_it_burns_more_than_the_block_a
     let tests = run_piped(
         "pipe-stub-charged",
         &format!(
-            "{SPIN}(deftest sums\n  (with-stubs {{numbers (fn [n] (cons (spin-to 5000) '()))}}\n    (with-fuel 2000\n      (is (= '(5000) (! (pipe/collect (numbers 1))))))))"
+            "{SPIN}(deftest sums\n  (with-stubs {{numbers (fn [n] (cons (spin-to 5000) '()))}}\n    (with-fuel 2000\n      (is (= '(5000) (pipe/collect (numbers 1)))))))"
         ),
     );
 

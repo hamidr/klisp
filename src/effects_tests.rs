@@ -949,14 +949,14 @@ fn io_cache_v2_round_trips_recover_and_finally_frames_and_rejects_v1() {
     let f = declare_with(
         &dialect,
         "suspend_in_recover_finally",
-        r#"(fn ^(io _) [x]
+        r#"(fn [x]
              (finally
-               (recover (let [v (! (ping x))]
+               (recover (let [v (ping x)]
                           (if (> v 0) v (fail "bad")))
                  "bad" 99)
                (+ x 1)))"#,
     )
-    .expect("fn with recover and finally around ! declares");
+    .expect("fn with recover and finally around command call declares");
 
     let args = [Value::Int(5)];
     let mut journal = Journal::new();
@@ -1309,20 +1309,10 @@ fn given_malformed_defsig_effect_clauses_when_declared_then_refused_with_diagnos
 
     #[cfg(feature = "io")]
     {
-        let io_cases = [
-            (
-                "duplicate io",
-                "(defsig f [int] -> int ! #{io io})\n(def f (fn [x] x))",
-            ),
-            (
-                "combine (io T) with !",
-                "(defsig f [int] -> (io int) ! #{io})\n(def f (fn [x] x))",
-            ),
-            (
-                "io inside fail",
-                "(defsig f [int] -> int ! #{(fail (io int))})\n(def f (fn [x] x))",
-            ),
-        ];
+        let io_cases = [(
+            "duplicate io",
+            "(defsig f [int] -> int ! #{io io})\n(def f (fn [x] x))",
+        )];
         for (label, src) in io_cases {
             assert!(
                 declare_module(&Dialect::new(), "test", src).is_err(),
@@ -1433,5 +1423,63 @@ fn given_explicit_empty_set_and_pipe_tail_and_deftype_fail_when_declared_then_ac
         run.call(&[Value::Int(-5)], &Limits::unbounded(DEFAULT_FUEL))
             .result,
         Err(CallError::Failed(Value::text("bad")))
+    );
+}
+
+#[test]
+fn given_flexible_effect_tail_in_recover_when_var_pattern_is_unconstrained_then_rejected_at_compile_time(
+) {
+    let err = declare(
+        "unsound_hof",
+        r#"(fn []
+             (let [h (fn [f] (recover (let [_ (f)] nil) e (some e)))]
+               (match (h (fn [] (fail "oops")))
+                 (some n) (+ n 1)
+                 nil 0)))"#,
+    )
+    .expect_err("unconstrained recover var on flexible effect tail must be rejected");
+    assert!(
+        err.message.contains("ambiguous failure variable pattern"),
+        "expected ambiguity diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn given_io_only_command_in_recover_when_var_pattern_is_used_then_type_checked_and_never_unsound() {
+    use crate::{declare_with, ChainLimits, CommandSig, CommandType, Dialect, Journal};
+
+    let dialect = Dialect::new().command(CommandSig::new("cmd", vec![], CommandType::unit()));
+
+    let err = declare_with(
+        &dialect,
+        "unsound_io_var",
+        r#"(fn []
+             (match (recover (let [_ (cmd)] nil) e (some e))
+               (some n) (+ n 1)
+               nil 0))"#,
+    )
+    .expect_err("io-only recover var defaults to text and must not unify with int");
+    assert!(
+        err.message.contains("text") || err.message.contains("int"),
+        "expected text/int type mismatch, got: {}",
+        err.message
+    );
+
+    let int_rec = declare_with(
+        &dialect,
+        "typed_io_int_recover",
+        r#"(fn []
+             (recover (let [_ (cmd)] 0) e (+ e 1)))"#,
+    )
+    .expect("concrete int recover var on io-only command declares with runtime type guard");
+    let mut journal = Journal::new();
+    journal.push_error("cmd", vec![], "boom");
+    let step = int_rec.step(&[], &journal, &ChainLimits::unbounded(DEFAULT_FUEL));
+    assert_eq!(
+        step.result,
+        Err(CallError::Failed(Value::text("boom"))),
+        "runtime type check must prevent text failure from binding as int"
     );
 }

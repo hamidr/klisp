@@ -25,12 +25,12 @@ const GRAPH_SRC: &str = r#"
       (deep_zip (- n 1) (pipe/map (pipe/zip p (pipe/once n)) (fn [pair] (fst pair)))))))
 
 (def collect_deep_merge
-  (fn ^(io _) [^int n]
-    (fold + 0 (! (pipe/collect (deep_merge n (pipe/once 0)))))))
+  (fn [^int n]
+    (fold + 0 (pipe/collect (deep_merge n (pipe/once 0))))))
 
 (def collect_deep_zip
-  (fn ^(io _) [^int n]
-    (fold + 0 (! (pipe/collect (deep_zip n (pipe/once 7)))))))
+  (fn [^int n]
+    (fold + 0 (pipe/collect (deep_zip n (pipe/once 7))))))
 "#;
 
 const RUNTIME_NESTING_SRC: &str = r#"
@@ -43,48 +43,48 @@ const RUNTIME_NESTING_SRC: &str = r#"
         (fn [x] (+ x 1))))))
 
 (def run_flat
-  (fn ^(io _) [^int n]
-    (fold + 0 (! (pipe/collect (nest_flat n))))))
+  (fn [^int n]
+    (fold + 0 (pipe/collect (nest_flat n)))))
 
 (def nest_eval
-  (fn ^(io _) [^int n]
+  (fn [^int n]
     (if (<= n 0)
       0
-      (fold + 0 (! (pipe/collect
-        (pipe/eval_map (pipe/once n)
-          (fn ^(io _) [x] (+ 1 (! (nest_eval (- n 1))))))))))))
+      (fold + 0 (pipe/collect
+        (pipe/map (pipe/once n)
+          (fn [x] (+ 1 (nest_eval (- n 1))))))))))
 
 (def nest_for_each
-  (fn ^(io _) [^int n]
+  (fn [^int n]
     (if (<= n 0)
-      (! (hit 1))
-      (! (pipe/for_each (pipe/once n)
-        (fn ^(io _) [x] (! (nest_for_each (- n 1)))))))))
+      (hit 1)
+      (pipe/for_each (pipe/once n)
+        (fn [x] (nest_for_each (- n 1)))))))
 
 (def inf_flat
   (fn [n]
     (pipe/flat_map (pipe/once n) (fn [x] (inf_flat (+ x 1))))))
 
 (def run_inf_flat
-  (fn ^(io _) [^int n]
-    (fold + 0 (! (pipe/collect (inf_flat n))))))
+  (fn [^int n]
+    (fold + 0 (pipe/collect (inf_flat n)))))
 
 (def inf_eval
-  (fn ^(io _) [^int n]
-    (fold + 0 (! (pipe/collect
-      (pipe/eval_map (pipe/once n)
-        (fn ^(io _) [x] (! (inf_eval (+ x 1))))))))))
+  (fn [^int n]
+    (fold + 0 (pipe/collect
+      (pipe/map (pipe/once n)
+        (fn [x] (inf_eval (+ x 1))))))))
 
 (def inf_for_each
-  (fn ^(io _) [^int n]
-    (! (pipe/for_each (pipe/once n)
-      (fn ^(io _) [x] (! (inf_for_each (+ x 1))))))))
+  (fn [^int n]
+    (pipe/for_each (pipe/once n)
+      (fn [x] (inf_for_each (+ x 1))))))
 
 (def dynamic_inner
-  (fn ^(io _) [^int n]
-    (fold + 0 (! (pipe/collect
+  (fn [^int n]
+    (fold + 0 (pipe/collect
       (pipe/flat_map (pipe/once n)
-        (fn [x] (pipe/take (pipe/take (pipe/take (pipe/once x) 1) 1) 1))))))))
+        (fn [x] (pipe/take (pipe/take (pipe/take (pipe/once x) 1) 1) 1)))))))
 "#;
 
 fn module_fn(dialect: &Dialect, name: &str, src: &str, fn_name: &str) -> Arc<CompiledFn> {

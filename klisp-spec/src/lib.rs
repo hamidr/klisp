@@ -406,18 +406,16 @@ pub struct Report {
 /// outside one it goes to [`FileReport::failures`] with the file it is in.
 /// Such a form evaluates `expr` in place and never lifts it.
 ///
-/// `(fails? "<failure text>" expr)` runs the action `expr`, an `(io T)` value,
-/// under `io/catch` where it is written, so it works anywhere `is` does,
-/// including `let` bodies and callbacks. It passes when the action fails with
-/// a failure equal to the expected text literal, which the runner builds in
+/// `(fails? <literal> expr)` evaluates `expr` under `recover` where it is
+/// written, so it works anywhere `is` does, including `let` bodies and
+/// callbacks. It passes when `expr` fails with a value equal to the expected
+/// literal (text, `defdata` variant, int, etc.), which the runner builds in
 /// Rust as for `(is (= <literal> expr))`, escapes included. The failure may
-/// come from `io/fail` anywhere in the action, including helpers and `io/then`
-/// callbacks, or from a host command journaled as failed. A different failure
-/// fails it as [`FailureKind::Mismatch`], success as [`FailureKind::NoFailure`],
-/// and a non-text literal as [`FailureKind::NotLiteral`]. A runtime error in
-/// the action ends the `deftest` as a [`FailureKind::Error`]. Because `fails?`
-/// defers `expr` inside `io/then` under its own `io/catch`, failures awaited
-/// with `!` inside a direct-style `^(io T)` helper are caught as expected.
+/// come from `fail` anywhere in `expr`, including helpers, or from a host
+/// command journaled as failed. A different failure fails it as
+/// [`FailureKind::Mismatch`], success as [`FailureKind::NoFailure`], and a
+/// non-literal expected side as [`FailureKind::NotLiteral`]. A runtime error
+/// in `expr` ends the `deftest` as a [`FailureKind::Error`].
 ///
 /// `(with-commands [(post "u" "hi") 200 (lookup "k") nil ...] body ...)` is a
 /// scripted journal: it runs `body` and answers the host commands it issues
@@ -425,8 +423,8 @@ pub struct Report {
 /// text. The script is a vector of pairs: a call naming a command the host
 /// dialect declares, with literal arguments of its declared parameter count and
 /// types, then the answer, either a literal of the command's declared result
-/// type or `(fail "<text>")`, which fails the command with that text so
-/// `fails?` and `io/catch` see it (text until ADR-022 makes failures typed).
+/// type or `(fail <literal>)`, which fails the command with that value so
+/// `fails?` and `recover` see it.
 /// For a command declared with an option result, `nil` answers absent,
 /// `(some <literal>)` answers present (and nests for option-of-option or
 /// options inside tuples and records), and any other literal is wrapped as
@@ -486,7 +484,7 @@ pub struct Report {
 /// keyed by names, or naming one twice, as [`FailureKind::NotLiteral`]; each
 /// stops the `deftest`
 /// before the body runs. A stub that ends in a runtime error fails its command
-/// with that message, so `fails?` and `io/catch` see it. Blocks nest: the
+/// with that message, so `fails?` and `recover` see it. Blocks nest: the
 /// innermost stub for a name answers it. A stubbed name is always answered by
 /// its stub, even inside a `with-commands` that scripts it, where that step is
 /// then reported missing with [`FailureKind::ScriptMismatch`]'s `stubbed` set;
@@ -494,18 +492,18 @@ pub struct Report {
 /// once the body returns, its stubs no longer answer.
 ///
 /// With the `pipe` feature the runner is the pipe host: a pipe terminal the
-/// body awaits runs to its result on `klisp-lazyflow` with its default
+/// body calls runs to its result on `klisp-lazyflow` with its default
 /// `PipeLimits`, [`DEFAULT_MEMORY_BYTES`] as their memory cap, and the active
 /// `deftest` or `with-fuel` fuel grant as their total pipe fuel cap. Its pipe
-/// sources and the commands its stage callbacks issue
+/// sources and the commands its stage callbacks issue are
 /// answered by the stubs in effect, and a failed pipe fails the terminal so
-/// `fails?` and `io/catch` see it. A pipe source or a stage command no stub
+/// `fails?` and `recover` see it. A pipe source or a stage command no stub
 /// answers, including assertions inside stage callbacks, stops the `deftest`
 /// with a [`FailureKind::Error`]. Stage callbacks are bounded by the active
 /// fuel grant (so `with-fuel` caps stage work), though lazyflow does not
 /// report what a terminal spent back to the `deftest` meter: a pipe limit
 /// (`pipe budget exceeded: ...`) fails the terminal, which `fails?` and
-/// `io/catch` can catch. The stubs answering a pipe's sources and
+/// `recover` can catch. The stubs answering a pipe's sources and
 /// stage commands spend the `deftest`'s fuel as anywhere else, and running
 /// that out stops the `deftest`.
 ///

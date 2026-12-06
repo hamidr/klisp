@@ -117,11 +117,11 @@ fn given_stubbed_commands_when_the_body_calls_them_many_times_in_any_order_then_
         r#"(deftest posts
   (with-stubs {post (fn [u b] (if (= u "ada") 200 503))
                lookup (fn [k] (if (= k "ada") (some "ada@example.test") nil))}
-    (is (= 503 (! (post "bob" "hi"))))
-    (is (= 200 (! (post "ada" "hi"))))
-    (is (= nil (! (lookup "bob"))))
-    (is (= 200 (! (post "ada" "again"))))
-    (is (= "ada@example.test" (match (! (lookup "ada")) nil "none" (some e) e)))))"#,
+    (is (= 503 (post "bob" "hi")))
+    (is (= 200 (post "ada" "hi")))
+    (is (= nil (lookup "bob")))
+    (is (= 200 (post "ada" "again")))
+    (is (= "ada@example.test" (match (lookup "ada") nil "none" (some e) e)))))"#,
     );
 
     assert_passed(&tests);
@@ -134,21 +134,21 @@ fn given_with_stubs_directly_in_a_deftest_a_direct_testing_or_a_direct_with_comm
         "direct-positions",
         &stubbed_host(),
         r#"(deftest in-deftest
-  (with-stubs {post (fn [u b] 1)} (is (= 1 (! (post "a" "b"))))))
+  (with-stubs {post (fn [u b] 1)} (is (= 1 (post "a" "b")))))
 (deftest in-testing
   (testing "outer"
     (testing "inner"
-      (with-stubs {post (fn [u b] 2)} (is (= 2 (! (post "a" "b"))))))))
+      (with-stubs {post (fn [u b] 2)} (is (= 2 (post "a" "b")))))))
 (deftest in-with-commands
   (with-commands [(lookup "a") nil]
     (testing "t"
       (with-stubs {post (fn [u b] 3)}
-        (is (= 3 (! (post "a" "b"))))
-        (is (= nil (! (lookup "a"))))))))
+        (is (= 3 (post "a" "b")))
+        (is (= nil (lookup "a")))))))
 (deftest in-with-stubs
   (with-stubs {post (fn [u b] 1)}
-    (with-stubs {post (fn [u b] 2)} (is (= 2 (! (post "a" "b")))))
-    (is (= 1 (! (post "a" "b"))))))"#,
+    (with-stubs {post (fn [u b] 2)} (is (= 2 (post "a" "b"))))
+    (is (= 1 (post "a" "b")))))"#,
     );
 
     assert_eq!(tests.len(), 4);
@@ -170,11 +170,11 @@ fn given_with_stubs_under_let_fn_match_is_or_user_macros_when_run_then_each_is_m
 (deftest local-shadows-module-def
   (let [code (fn [] 200)]
     (with-stubs {post (fn [u b] (code))}
-      (is (= 200 (! (post "a" "b")))))))
+      (is (= 200 (post "a" "b"))))))
 (deftest via-user-macro
   (my-let (code (fn [] 200))
     (with-stubs {post (fn [u b] (code))}
-      (is (= 200 (! (post "a" "b")))))))
+      (is (= 200 (post "a" "b"))))))
 (deftest via-binderless-macro
   (ctl (with-stubs {post (fn [u b] (code))} 0)))
 (deftest via-callback
@@ -185,7 +185,7 @@ fn given_with_stubs_under_let_fn_match_is_or_user_macros_when_run_then_each_is_m
       nil 0
       (some code) (with-stubs {post (fn [u b] code)} 0))))
 (deftest via-is
-  (is (= 7 (with-stubs {post (fn [u b] 7)} (! (post "a" "b"))))))"#,
+  (is (= 7 (with-stubs {post (fn [u b] 7)} (post "a" "b")))))"#,
     );
 
     let expected = [
@@ -214,13 +214,13 @@ fn given_with_stubs_in_an_uncalled_helper_or_a_fixture_when_run_then_the_file_re
         "misplaced-outside",
         &stubbed_host(),
         r#"(include "helpers.klisp")
-(defn helper ^(io _) []
-  (with-stubs {post (fn [u b] 1)} (! (post "a" "b"))))
+(defn helper []
+  (with-stubs {post (fn [u b] 1)} (post "a" "b")))
 (deftest unrelated
   (is (= 1 1)))"#,
         &[(
             "helpers.klisp",
-            "(defn fixture-helper ^(io _) []\n  (with-stubs {post (fn [u b] 2)} 0))",
+            "(defn fixture-helper []\n  (with-stubs {post (fn [u b] 2)} 0))",
         )],
     );
 
@@ -253,7 +253,7 @@ fn given_with_stubs_in_a_macro_template_when_a_deftest_uses_the_macro_then_the_t
         &stubbed_host(),
         r#"(defsyntax stub-post ([?status ?body] (with-stubs {post (fn [u b] ?status)} ?body)))
 (deftest via-template
-  (stub-post 7 (! (post "a" "b"))))"#,
+  (stub-post 7 (post "a" "b")))"#,
         &[],
     );
 
@@ -307,7 +307,7 @@ fn given_with_stubs_directly_inside_with_fuel_when_run_then_it_answers() {
         r#"(deftest in-fuel
   (with-fuel 10000
     (with-stubs {post (fn [u b] 201)}
-      (is (= 201 (! (post "u" "b")))))))"#,
+      (is (= 201 (post "u" "b"))))))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -317,7 +317,7 @@ fn given_with_stubs_directly_inside_with_fuel_when_run_then_it_answers() {
 fn given_a_misplaced_with_stubs_when_reported_then_the_entry_states_the_with_stubs_rule() {
     let entries = rendered(
         "misplaced-rendered",
-        "(deftest nested\n  (is (= 1 (with-stubs {post (fn [u b] 1)} (! (post \"a\" \"b\"))))))",
+        "(deftest nested\n  (is (= 1 (with-stubs {post (fn [u b] 1)} (post \"a\" \"b\")))))",
     );
 
     assert_eq!(
@@ -388,7 +388,7 @@ fn given_a_stub_using_a_module_definition_when_run_then_it_sees_the_definition()
         r#"(defn status-for [u] (if (= u "ada") 200 404))
 (deftest uses-module
   (with-stubs {post (fn [u b] (status-for u))}
-    (is (= 404 (! (post "x" "y"))))))"#,
+    (is (= 404 (post "x" "y")))))"#,
     );
 
     assert_passed(&tests);
@@ -403,7 +403,7 @@ fn given_a_stub_ending_in_a_runtime_error_when_its_command_is_awaited_then_the_c
         r#"(deftest failing
   (with-stubs {post (fn [u b] (/ 1 0))}
     (fails? "division by zero" (post "a" "b"))
-    (is (= 0 (! (io/catch (post "a" "b") (fn [_] (io/done 0))))))))"#,
+    (is (= 0 (recover (post "a" "b") _ 0)))))"#,
     );
 
     assert_passed(&tests);
@@ -416,7 +416,7 @@ fn given_a_command_with_no_stub_when_the_body_issues_it_then_it_is_unanswered_as
         &stubbed_host(),
         r#"(deftest unstubbed
   (with-stubs {post (fn [u b] 1)}
-    (! (lookup "k"))))"#,
+    (lookup "k")))"#,
     );
 
     assert!(
@@ -431,8 +431,8 @@ fn given_a_block_that_returned_when_its_command_is_issued_later_then_no_stub_ans
         "outlive",
         &stubbed_host(),
         r#"(deftest returned
-  (with-stubs {post (fn [u b] 1)} (is (= 1 (! (post "a" "b")))))
-  (! (post "a" "b")))"#,
+  (with-stubs {post (fn [u b] 1)} (is (= 1 (post "a" "b"))))
+  (post "a" "b"))"#,
     );
 
     assert!(
@@ -482,7 +482,7 @@ fn given_stubs_that_are_not_a_map_from_names_or_name_one_twice_when_run_then_the
 (deftest text-key
   (with-stubs {"post" (fn [u b] 1)} 0))
 (deftest twice
-  (with-stubs {post (fn [u b] 1) post (fn [u b] 2)} (! (post "a" "b"))))"#,
+  (with-stubs {post (fn [u b] 1) post (fn [u b] 2)} (post "a" "b")))"#,
     );
 
     for test in &tests {
@@ -510,15 +510,15 @@ fn given_stubs_inside_a_scripted_journal_when_both_answer_then_scripted_commands
         r#"(deftest both
   (with-commands [(lookup "a") "x" (lookup "b") nil]
     (with-stubs {post (fn [u b] 5)}
-      (is (= 5 (! (post "z" "z"))))
-      (! (lookup "a"))
-      (! (post "z" "z"))
-      (is (= nil (! (lookup "b")))))))
+      (is (= 5 (post "z" "z")))
+      (lookup "a")
+      (post "z" "z")
+      (is (= nil (lookup "b"))))))
 (deftest order-still-checked
   (with-commands [(lookup "a") "x" (lookup "b") nil]
     (with-stubs {post (fn [u b] 5)}
-      (! (post "z" "z"))
-      (! (lookup "b")))))"#,
+      (post "z" "z")
+      (lookup "b"))))"#,
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -541,11 +541,11 @@ fn given_a_stub_answering_a_command_named_like_a_script_step_when_reported_then_
     let source = r#"(deftest same-call
   (with-commands [(post "a" "b") 7]
     (with-stubs {post (fn [u b] 7)}
-      (is (= 7 (! (post "a" "b")))))))
+      (is (= 7 (post "a" "b"))))))
 (deftest other-arguments
   (with-stubs {post (fn [u b] 7)}
     (with-commands [(post "a" "b") 7]
-      (is (= 7 (! (post "x" "y")))))))"#;
+      (is (= 7 (post "x" "y"))))))"#;
     let tests = run_one("script-hint", &stubbed_host(), source);
     let entries = rendered("script-hint-rendered", source);
 
@@ -580,9 +580,9 @@ fn given_a_stub_that_issues_a_command_or_never_returns_when_called_then_the_stop
         &stubbed_host(),
         r#"(defn spin [n] (spin (+ n 1)))
 (deftest recurses
-  (with-stubs {post (fn [u b] (! (post u b)))} (! (post "a" "b"))))
+  (with-stubs {post (fn [u b] (post u b))} (post "a" "b")))
 (deftest spins
-  (with-stubs {post (fn [u b] (spin 0))} (! (post "a" "b"))))"#,
+  (with-stubs {post (fn [u b] (spin 0))} (post "a" "b")))"#,
     );
 
     assert_eq!(
@@ -621,9 +621,9 @@ fn given_with_stubs_answering_a_pipe_source_when_a_terminal_reads_it_then_the_te
         &piped_host(),
         r#"(deftest sums
   (with-stubs {numbers (fn [n] (cons n (cons (* 2 n) '())))}
-    (is (= 9 (! (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x))))))
-    (is (= '(1 2) (! (pipe/collect (numbers 1)))))
-    (is (= 2 (! (pipe/count (pipe/filter (numbers 5) (fn [x] (> x 1)))))))))"#,
+    (is (= 9 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))
+    (is (= '(1 2) (pipe/collect (numbers 1))))
+    (is (= 2 (pipe/count (pipe/filter (numbers 5) (fn [x] (> x 1))))))))"#,
     );
 
     assert_passed(&tests);
@@ -640,7 +640,7 @@ fn given_a_pipe_whose_source_and_stage_commands_are_stubbed_when_run_then_it_rea
   (with-stubs {numbers (fn [n] '(1 2 3))
                post (fn [u b] (if (= b "two") 500 200))}
     (is (= '(200 500 200)
-           (! (pipe/collect (pipe/eval_map (numbers 0) (fn [x] (post "u" (if (= x 2) "two" "other"))))))))))"#,
+           (pipe/collect (pipe/map (numbers 0) (fn [x] (post "u" (if (= x 2) "two" "other")))))))))"#,
     );
 
     assert_passed(&tests);
@@ -655,7 +655,7 @@ fn given_a_stubbed_pipe_source_ending_in_a_runtime_error_when_the_terminal_runs_
         &piped_host(),
         r#"(deftest failing
   (with-stubs {numbers (fn [n] (cons (/ 1 n) '()))}
-    (is (= 0 (! (io/catch (pipe/count (numbers 0)) (fn [_] (io/done 0))))))))"#,
+    (is (= 0 (recover (pipe/count (numbers 0)) _ 0)))))"#,
     );
 
     assert_passed(&tests);
@@ -669,10 +669,10 @@ fn given_a_pipe_source_or_stage_command_with_no_stub_when_the_terminal_runs_then
         "pipe-unstubbed",
         &piped_host(),
         r#"(deftest source
-  (! (pipe/count (numbers 3))))
+  (pipe/count (numbers 3)))
 (deftest stage
   (with-stubs {numbers (fn [n] '(1))}
-    (! (pipe/collect (pipe/eval_map (numbers 0) (fn [x] (lookup "k")))))))"#,
+    (pipe/collect (pipe/map (numbers 0) (fn [x] (lookup "k"))))))"#,
     );
 
     assert!(
@@ -693,7 +693,7 @@ fn given_two_deftests_on_one_line_with_the_same_stubs_one_passing_with_stubs_to_
         &stubbed_host(),
         r#"(defsyntax wrap ([?h ?m ?b] (let [k (fn [] 99)] (?h ?m ?b))))
 (defn k [] 1)
-(deftest honest (with-stubs {post (fn [u b] (k))} (is (= 1 (! (post "a" "b")))))) (deftest forged (wrap with-stubs {post (fn [u b] (k))} (is (= 1 (! (post "a" "b"))))))"#,
+(deftest honest (with-stubs {post (fn [u b] (k))} (is (= 1 (post "a" "b"))))) (deftest forged (wrap with-stubs {post (fn [u b] (k))} (is (= 1 (post "a" "b")))))"#,
         &[],
     );
 
@@ -718,7 +718,7 @@ fn given_a_macro_made_with_stubs_sharing_line_and_text_with_another_deftests_blo
         "collision-borrowed",
         &stubbed_host(),
         &format!(
-            r#"{PASS_STUBS_ON_LINE_ONE}(deftest honest (with-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b")))))) (deftest borrowed (let [k (fn [] 99)] (pass-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b")))))))"#
+            r#"{PASS_STUBS_ON_LINE_ONE}(deftest honest (with-stubs {{post (fn [u b] (k))}} (is (= 1 (post "a" "b"))))) (deftest borrowed (let [k (fn [] 99)] (pass-stubs {{post (fn [u b] (k))}} (is (= 1 (post "a" "b"))))))"#
         ),
         &[],
     );
@@ -742,7 +742,7 @@ fn given_a_macro_made_with_stubs_sharing_line_and_text_with_a_block_of_its_own_d
         "collision-reused",
         &stubbed_host(),
         &format!(
-            r#"{PASS_STUBS_ON_LINE_ONE}(deftest twice (with-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b"))))) (let [k (fn [] 99)] (pass-stubs {{post (fn [u b] (k))}} (is (= 1 (! (post "a" "b")))))))"#
+            r#"{PASS_STUBS_ON_LINE_ONE}(deftest twice (with-stubs {{post (fn [u b] (k))}} (is (= 1 (post "a" "b")))) (let [k (fn [] 99)] (pass-stubs {{post (fn [u b] (k))}} (is (= 1 (post "a" "b"))))))"#
         ),
     );
 
@@ -758,7 +758,7 @@ fn given_two_identical_direct_with_stubs_on_one_line_when_run_then_both_answer()
     let tests = run_one(
         "identical-direct",
         &stubbed_host(),
-        r#"(deftest both (with-stubs {post (fn [u b] 1)} (is (= 1 (! (post "a" "b"))))) (with-stubs {post (fn [u b] 1)} (is (= 1 (! (post "a" "b"))))))"#,
+        r#"(deftest both (with-stubs {post (fn [u b] 1)} (is (= 1 (post "a" "b")))) (with-stubs {post (fn [u b] 1)} (is (= 1 (post "a" "b")))))"#,
     );
 
     assert_passed(&tests);

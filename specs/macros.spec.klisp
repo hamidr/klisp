@@ -33,7 +33,7 @@
 
 (def is-positive (pred [x] (> x 0)))
 
-(def post-one (action [u] (post u "hello")))
+(defn post-one [u] (post u "hello"))
 
 (defn add-one [^int x] (+ x 1))
 
@@ -64,16 +64,16 @@
     (refused? "duplicate" "(defsyntax bad ([?a ?a] ?a)) (def f (fn [x] x))")
     (refused? "only2" "(defsyntax only2 ([?a ?b] (+ ?a ?b))) (def f (fn [x] (only2 x)))")))
 
-(deftest prelude-function-kinds-and-io-do
+(deftest prelude-function-kinds-and-do
   (signature? "(int) -> bool" is-positive)
-  (signature? "(text) -> (io int)" post-one)
+  (signature? "(text) -> int ! {io}" post-one)
   (signature? "(int) -> int" add-one)
   (is (= true (is-positive 3)))
   (is (= false (is-positive -1)))
   (with-commands [(post "u" "hello") 200
                   (lookup "k") (some "v")]
-    (is (= 200 (! (post-one "u"))))
-    (is (= (some "v") (! (io/do [res (lookup "k")] (io/done res)))))))
+    (is (= 200 (post-one "u")))
+    (is (= (some "v") (do (lookup "k"))))))
 
 (deftest threading-and-option-macros
   (testing "->, ->>, and as->"

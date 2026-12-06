@@ -282,16 +282,14 @@ fn given_io_deftype_aliases_when_used_in_defn_then_return_succeeds_and_bad_posit
         ));
 
     let source = r#"
-(deftype HookResult (io unit))
-(deftype AnyEffect (io _))
 (deftype Email text)
 (deftype SignupEvent (open {:email Email}))
 
-(defn on_signup ^HookResult [^SignupEvent ev]
-  (! (log (:email ev))))
+(defn on_signup ^unit [^SignupEvent ev]
+  (log (:email ev)))
 
-(defn on_any ^AnyEffect [^SignupEvent ev]
-  (let [_ (! (log (:email ev)))]
+(defn on_any ^text [^SignupEvent ev]
+  (let [_ (log (:email ev))]
     (:email ev)))
 "#;
     let m = declare_module(&dialect, "io_deftype", source)
@@ -299,50 +297,21 @@ fn given_io_deftype_aliases_when_used_in_defn_then_return_succeeds_and_bad_posit
 
     assert_eq!(
         m.get("on_signup").unwrap().signature().to_string(),
-        "({:email text, ...}) -> (io unit)"
+        "({:email text, ...}) -> unit ! {io}"
     );
     assert_eq!(
         m.get("on_any").unwrap().signature().to_string(),
-        "({:email text, ...}) -> (io text)"
+        "({:email text, ...}) -> text ! {io}"
     );
 
     let bad_payload = r#"
-(deftype HookResult (io unit))
+(deftype HookResult unit)
 (defn bad ^HookResult [^text msg] msg)
 "#;
     let err = declare_module(&dialect, "bad_payload", bad_payload)
         .unwrap_err()
         .render("bad_payload", bad_payload);
     assert!(err.contains("unit") && err.contains("text"), "{err}");
-
-    let bad_param = r#"
-(deftype HookResult (io unit))
-(defn bad [^HookResult x] x)
-"#;
-    let err = declare_module(&dialect, "bad_param", bad_param)
-        .unwrap_err()
-        .render("bad_param", bad_param);
-    assert!(err.contains("io"), "{err}");
-
-    let bad_nested = r#"
-(deftype HookResult (io unit))
-(deftype BadList (list HookResult))
-(defn bad [^BadList xs] xs)
-"#;
-    let err = declare_module(&dialect, "bad_nested", bad_nested)
-        .unwrap_err()
-        .render("bad_nested", bad_nested);
-    assert!(err.contains("io"), "{err}");
-
-    let bad_open_in_io = r#"
-(deftype Ev (open {:email text}))
-(deftype IoEv (io Ev))
-(defn bad ^IoEv [^Ev e] e)
-"#;
-    let err = declare_module(&dialect, "bad_open_in_io", bad_open_in_io)
-        .unwrap_err()
-        .render("bad_open_in_io", bad_open_in_io);
-    assert!(err.contains("open"), "{err}");
 }
 
 #[cfg(all(feature = "modules", feature = "include"))]
@@ -526,27 +495,34 @@ fn given_declare_with_included_defdata_without_modules_then_variants_work_and_lo
 
 #[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
 #[test]
-fn given_defdata_with_io_return_hint_when_declared_then_io_enum_signature_works() {
-    let dialect = Dialect::new().with_standard_prelude();
+fn given_defdata_with_io_effect_when_declared_then_enum_io_signature_works() {
+    use crate::{BoundaryType, CommandSig, CommandType};
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .command(CommandSig::new(
+            "audit",
+            vec![CommandType::Scalar(BoundaryType::Bool)],
+            CommandType::Scalar(BoundaryType::Unit),
+        ));
     let source = r#"
 (defdata Outcome Ok (Err text))
-(deftype OutcomeIo (io Outcome))
 
-(defn check ^(io Outcome) [^bool ok]
-  (if ok (io/done Outcome/Ok) (io/done (Outcome/Err "nope"))))
+(defn check ^Outcome [^bool ok]
+  (do (audit ok)
+      (if ok Outcome/Ok (Outcome/Err "nope"))))
 
-(defn check_alias ^OutcomeIo [^bool ok]
+(defn check_alias ^Outcome [^bool ok]
   (check ok))
 "#;
     let m = declare_module(&dialect, "io_enum", source)
         .unwrap_or_else(|d| panic!("{}", d.render("io_enum", source)));
     assert_eq!(
         m.get("check").unwrap().signature().to_string(),
-        "(bool) -> (io Outcome)"
+        "(bool) -> Outcome ! {io}"
     );
     assert_eq!(
         m.get("check_alias").unwrap().signature().to_string(),
-        "(bool) -> (io Outcome)"
+        "(bool) -> Outcome ! {io}"
     );
 }
 
@@ -720,13 +696,10 @@ fn runtime_error_in_included_function_carries_included_source_name() {
 
 #[cfg(all(feature = "modules", feature = "macros"))]
 #[test]
-fn module_refuses_io_and_pipe_prefix_defs_and_macros_while_allowing_prelude_and_unqualified_shadowing(
-) {
+fn module_refuses_pipe_prefix_defs_and_macros_while_allowing_io_prefix_and_unqualified_shadowing() {
     let dialect = Dialect::new().with_standard_prelude();
     for (prefix, source) in [
-        ("io/", "(def io/catch (fn [a h] a))"),
         ("pipe/", "(def pipe/map (fn [f p] p))"),
-        ("io/", "(defsyntax io/my-mac ([?x] ?x))\n(def f (fn [] 1))"),
         (
             "pipe/",
             "(defsyntax pipe/my-mac ([?x] ?x))\n(def f (fn [] 1))",
@@ -739,6 +712,9 @@ fn module_refuses_io_and_pipe_prefix_defs_and_macros_while_allowing_prelude_and_
             err.message
         );
     }
+
+    let io_ok = "(def io/helper (fn [^int x] (+ x 1)))";
+    assert!(declare_module(&dialect, "io_ok", io_ok).is_ok());
 
     let ok_src = "(def count (fn [^int x] (+ x 1)))";
     let m = declare_module(&dialect, "ok", ok_src)
@@ -886,23 +862,18 @@ fn given_defsig_with_io_return_when_declared_then_enables_bang_and_wrap_io() {
             CommandType::Scalar(BoundaryType::Text),
         ));
     let src = r#"
-(defsig call-ping [int] -> (io text))
-(defn call-ping [n] (! (ping n)))
+(defsig call-ping [int] -> text ! #{io})
+(defn call-ping [n] (ping n))
 
-(defsig call-ping-wild [int] -> (io _))
-(defn call-ping-wild [n] (! (ping n)))
-
-(defsig pure-io [int] -> (io int))
+(defsig pure-io [int] -> int ! #{io})
 (defn pure-io [n] (+ n 1))
 "#;
     let m = declare_module(&dialect, "io_mod", src)
         .unwrap_or_else(|d| panic!("{}", d.render("io_mod", src)));
     let f1 = m.get("call-ping").expect("call-ping exported");
-    assert_eq!(f1.signature().to_string(), "(int) -> (io text)");
-    let f2 = m.get("call-ping-wild").expect("call-ping-wild exported");
-    assert_eq!(f2.signature().to_string(), "(int) -> (io text)");
+    assert_eq!(f1.signature().to_string(), "(int) -> text ! {io}");
     let f3 = m.get("pure-io").expect("pure-io exported");
-    assert_eq!(f3.signature().to_string(), "(int) -> (io int)");
+    assert_eq!(f3.signature().to_string(), "(int) -> int ! {io}");
 
     let step = f3.step(
         &[Value::Int(41)],
@@ -1126,51 +1097,6 @@ fn given_defsig_invalid_forms_when_declared_then_refused_with_diagnostics() {
 
 #[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
 #[test]
-fn given_defsig_io_wildcard_when_unsound_recursion_free_vars_or_open_row_then_sound() {
-    let dialect = Dialect::new().with_standard_prelude();
-
-    let unsound_rec = r#"
-(defsig f [bool a] -> (io _))
-(defn f [b x] (if b x (! (f true 1))))
-(defsig bad [] -> (io text))
-(defn bad [] (! (f false "hi")))
-"#;
-    assert!(
-        declare_module(&dialect, "io_wild_unsound", unsound_rec).is_err(),
-        "polymorphic recursion through (io _) must be refused"
-    );
-
-    let poly_none = r#"
-(defsig none-io [] -> (io _))
-(defn none-io [] nil)
-(defsig as-int [] -> (io (option int)))
-(defn as-int [] (! (none-io)))
-(defsig as-text [] -> (io (option text)))
-(defn as-text [] (! (none-io)))
-"#;
-    let m = declare_module(&dialect, "io_wild_poly", poly_none)
-        .unwrap_or_else(|d| panic!("{}", d.render("io_wild_poly", poly_none)));
-    assert_eq!(
-        m.get("as-int").unwrap().signature().to_string(),
-        "() -> (io int?)"
-    );
-    assert_eq!(
-        m.get("as-text").unwrap().signature().to_string(),
-        "() -> (io text?)"
-    );
-
-    let leak_open = r#"
-(defsig leak [(open {:a int})] -> (io _))
-(defn leak [r] r)
-"#;
-    assert!(
-        declare_module(&dialect, "io_wild_leak", leak_open).is_err(),
-        "(io _) returning an open record must be refused"
-    );
-}
-
-#[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
-#[test]
 fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enforces_boundary_safety(
 ) {
     use crate::{BoundaryType, CommandSig, CommandType};
@@ -1188,11 +1114,11 @@ fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enfor
         ));
 
     let good_src = r#"
-(defsig send [(open {:email text})] -> (io unit))
-(defn send [u] (! (send-email u)))
+(defsig send [(open {:email text})] -> unit ! #{io})
+(defn send [u] (send-email u))
 
-(defsig good-caller [] -> (io unit))
-(defn good-caller [] (! (send {:email "a@b.test" :age 30})))
+(defsig good-caller [] -> unit ! #{io})
+(defn good-caller [] (send {:email "a@b.test" :age 30}))
 "#;
     let m = declare_module(&dialect, "open_cmd_ok", good_src)
         .unwrap_or_else(|d| panic!("{}", d.render("open_cmd_ok", good_src)));
@@ -1200,11 +1126,11 @@ fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enfor
     assert!(m.get("good-caller").is_some());
 
     let bad_cross_scc = r#"
-(defsig send [(open {:email text})] -> (io unit))
-(defn send [u] (! (send-email u)))
+(defsig send [(open {:email text})] -> unit ! #{io})
+(defn send [u] (send-email u))
 
-(defsig bad-caller [] -> (io unit))
-(defn bad-caller [] (! (send {:email "a@b.test" :bad (fn [x] x)})))
+(defsig bad-caller [] -> unit ! #{io})
+(defn bad-caller [] (send {:email "a@b.test" :bad (fn [x] x)}))
 "#;
     assert!(
         declare_module(&dialect, "open_cmd_bad", bad_cross_scc).is_err(),
@@ -1212,16 +1138,16 @@ fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enfor
     );
 
     let bad_same_scc = r#"
-(defsig send [bool (open {:email text})] -> (io unit))
+(defsig send [bool (open {:email text})] -> unit ! #{io})
 (defn send [b u]
   (if b
-    (! (send-email u))
-    (! (bad-caller false))))
+    (send-email u)
+    (bad-caller false)))
 
-(defsig bad-caller [bool] -> (io unit))
+(defsig bad-caller [bool] -> unit ! #{io})
 (defn bad-caller [b]
   (if b
-    (! (send true {:email "a@b.test" :bad (fn [x] x)}))
+    (send true {:email "a@b.test" :bad (fn [x] x)})
     ()))
 "#;
     assert!(

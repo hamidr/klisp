@@ -15,16 +15,15 @@ enabled Cargo features) or compose individual slices:
 - **`CORE_PRELUDE` / `with_core_prelude()`** (`macros`): pure body macros
   `->`, `->>`, `as->` (accepting both `(f args ...)` and bare-symbol `f`
   steps), `some->`, `some->>` (short-circuiting on `nil` without
-  double-wrapping `option`), `if_let` (`(if_let [x opt] then else)`), and
-  `when_let` (`(when_let [x opt] body)` returning `(option R)`).
+  double-wrapping `option`), `if_let` (`(if_let [x opt] then else)`),
+  `when_let` (`(when_let [x opt] body)` returning `(option R)`), `do`,
+  `or-fail`, and `try-opt`.
 - **`PRED_PRELUDE`** (`macros`): `pred` role sugar (`(fn ^bool [params] body)`).
-- **`IO_PRELUDE` / `with_io_prelude()`** (`macros` + `io`): `action` and
-  `io/do`.
 - **`MODULE_PRELUDE` / `with_module_prelude()`** (`macros` + `modules`): `defn`
   for top-level definitions in `declare_module`, supporting plain
   `(defn name [params] body)` and any `^` return annotation, including scalars
   (`^int`), compound containers (`^(option text)`, `^(list {:id int})`), closed
-  records (`^{:age int :name text}`), IO returns (`^(io unit)`, `^(io _)`),
+  records (`^{:age int :name text}`), `^unit`,
   `deftype` aliases (`^User`), and `defdata` enum names (`^Event`).
 
 When templates emit `match` arms on `defdata` enums, `defsyntax` preserves

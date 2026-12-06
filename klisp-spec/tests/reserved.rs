@@ -216,7 +216,7 @@ fn given_runner_commands_written_by_the_spec_when_run_then_each_is_refused_befor
     for (case, source, expected) in [
         (
             "fails",
-            "(deftest rigged\n  (! (spec/fails? {:expected (syntax/text \"boom\") :form \"x\" :line 2 :failure (some \"boom\")})))",
+            "(deftest rigged\n  (spec/fails? {:expected (syntax/text \"boom\") :form \"x\" :line 2 :failure (some \"boom\")}))",
             vec![located(
                 "one.spec.klisp",
                 2,
@@ -229,12 +229,12 @@ fn given_runner_commands_written_by_the_spec_when_run_then_each_is_refused_befor
             r#"(defn k [] 1)
 (deftest honest
   (with-stubs {post (fn [u b] (k))}
-    (is (= 1 (! (post "a" "b"))))))
+    (is (= 1 (post "a" "b")))))
 (deftest forged
   (let [k (fn [] 99)
-        _ (! (spec/with-stubs {:stubs "{post (fn [u b] (k))}" :line 3}))
-        r (is (= 1 (! (post "a" "b"))))
-        _ (! (spec/end-stubs))]
+        _ (spec/with-stubs {:stubs "{post (fn [u b] (k))}" :line 3})
+        r (is (= 1 (post "a" "b")))
+        _ (spec/end-stubs)]
     r))"#,
             vec![
                 located(
@@ -253,12 +253,12 @@ fn given_runner_commands_written_by_the_spec_when_run_then_each_is_refused_befor
         ),
         (
             "def-runner-command",
-            "(def spec/is (fn [r] (io/done unit)))\n(deftest rigged\n  (is false))",
+            "(def spec/is (fn [r] unit))\n(deftest rigged\n  (is false))",
             vec![located("one.spec.klisp", 1, "(def spec/is ...)", "spec/is")],
         ),
         (
             "end-fuel",
-            "(deftest rigged\n  (with-fuel 20\n    (! (spec/end-fuel))\n    (is true)))",
+            "(deftest rigged\n  (with-fuel 20\n    (spec/end-fuel)\n    (is true)))",
             vec![located(
                 "one.spec.klisp",
                 3,
@@ -315,7 +315,7 @@ fn given_a_fixture_macro_that_defines_a_call_head_it_captured_when_run_then_klis
  {
     let report = run_one(
         "captured-def-fixture",
-        "(include \"fixture.klisp\")\n(deftest rigged\n  (fails? \"boom\" (io/done 1)))",
+        "(include \"fixture.klisp\")\n(deftest rigged\n  (fails? \"boom\" 1))",
         &[(
             "fixture.klisp",
             &format!("{MKDEF}\n(mkdef (fails? (fn [e x] unit)))\n"),
@@ -332,7 +332,7 @@ fn given_a_macro_that_binds_a_captured_call_head_in_any_binding_form_when_run_th
         (
             "let-in-deftest",
             format!(
-                "{BIND}\n(deftest rigged\n  (bind (fails? (fn [e x] unit))\n    (fails? \"boom\" (io/fail \"other\"))))"
+                "{BIND}\n(deftest rigged\n  (bind (fails? (fn [e x] unit))\n    (fails? \"boom\" (fail \"other\"))))"
             ),
             "fails?",
             3,
@@ -340,20 +340,20 @@ fn given_a_macro_that_binds_a_captured_call_head_in_any_binding_form_when_run_th
         (
             "let-in-private-helper",
             format!(
-                "{BIND}\n(def helper (fn ^(io unit) [f] (bind (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail (f \"other\"))))))\n(deftest rigged\n  (! (helper (fn [s] s))))"
+                "{BIND}\n(def helper (fn ^unit [f] (bind (fails? (fn [e x] unit)) (fails? \"boom\" (fail (f \"other\"))))))\n(deftest rigged\n  (helper (fn [s] s)))"
             ),
             "fails?",
             2,
         ),
         (
             "fn-parameter",
-            "(defsyntax lam ([(?p) ?body] (fn ^(io unit) [?p] ?body)))\n(def helper (fn [] (lam (fails?) (fails? \"boom\" (io/fail \"other\")))))\n(deftest rigged\n  (! ((helper) (fn [e x] unit))))".to_string(),
+            "(defsyntax lam ([(?p) ?body] (fn ^unit [?p] ?body)))\n(def helper (fn [] (lam (fails?) (fails? \"boom\" (fail \"other\")))))\n(deftest rigged\n  ((helper) (fn [e x] unit)))".to_string(),
             "fails?",
             2,
         ),
         (
             "loop",
-            "(defsyntax lb ([(?n ?v) ?body] (loop [?n ?v] ?body)))\n(def helper (fn ^(io unit) [f] (lb (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail (f \"other\"))))))\n(deftest rigged\n  (! (helper (fn [s] s))))".to_string(),
+            "(defsyntax lb ([(?n ?v) ?body] (loop [?n ?v] ?body)))\n(def helper (fn ^unit [f] (lb (fails? (fn [e x] unit)) (fails? \"boom\" (fail (f \"other\"))))))\n(deftest rigged\n  (helper (fn [s] s)))".to_string(),
             "fails?",
             2,
         ),
@@ -374,7 +374,7 @@ fn given_a_captured_call_head_bound_behind_a_hint_or_quote_when_run_then_klisp_r
     for (case, source, name, line) in [
         (
             "fn-alias-hint",
-            "(deftype Act (io unit))\n(defsyntax lam ([(?p) ?body] ((fn ^Act [?p] ?body) (fn [e x] unit))))\n(deftest rigged\n  (lam (fails?) (fails? \"boom\" (io/fail \"other\"))))",
+            "(deftype Act unit)\n(defsyntax lam ([(?p) ?body] ((fn ^Act [?p] ?body) (fn [e x] unit))))\n(deftest rigged\n  (lam (fails?) (fails? \"boom\" (fail \"other\"))))",
             "fails?",
             4,
         ),
@@ -386,13 +386,13 @@ fn given_a_captured_call_head_bound_behind_a_hint_or_quote_when_run_then_klisp_r
         ),
         (
             "let-hinted-vector",
-            "(defsyntax hb ([(?n ?v) ?body] (let ^int [?n ?v] ?body)))\n(deftest rigged\n  (hb (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail \"other\"))))",
+            "(defsyntax hb ([(?n ?v) ?body] (let ^int [?n ?v] ?body)))\n(deftest rigged\n  (hb (fails? (fn [e x] unit)) (fails? \"boom\" (fail \"other\"))))",
             "fails?",
             3,
         ),
         (
             "let-quoted-vector",
-            "(defsyntax qb ([(?n ?v) ?body] (let '[?n ?v] ?body)))\n(deftest rigged\n  (qb (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail \"other\"))))",
+            "(defsyntax qb ([(?n ?v) ?body] (let '[?n ?v] ?body)))\n(deftest rigged\n  (qb (fails? (fn [e x] unit)) (fails? \"boom\" (fail \"other\"))))",
             "fails?",
             3,
         ),
@@ -410,13 +410,13 @@ fn given_a_captured_call_head_bound_behind_a_hint_or_quote_when_run_then_klisp_r
         ),
         (
             "hinted-fn-head",
-            "(defsyntax mk ([?n (?p) ?body] (def ?n (^int fn ^(io unit) [?p] ?body))))\n(mk helper (fails?) (fails? \"boom\" (io/fail \"other\")))\n(deftest rigged\n  (! (helper (fn [e x] unit))))",
+            "(defsyntax mk ([?n (?p) ?body] (def ?n (^int fn ^unit [?p] ?body))))\n(mk helper (fails?) (fails? \"boom\" (fail \"other\")))\n(deftest rigged\n  (helper (fn [e x] unit)))",
             "fails?",
             2,
         ),
         (
             "hinted-head-from-call",
-            "(defsyntax mk ([?n (?f) (?p) ?body] (def ?n (^ int ?f ^(io unit) [?p] ?body))))\n(mk helper (fn) (fails?) (fails? \"boom\" (io/fail \"other\")))\n(deftest rigged\n  (! (helper (fn [e x] unit))))",
+            "(defsyntax mk ([?n (?f) (?p) ?body] (def ?n (^ int ?f ^unit [?p] ?body))))\n(mk helper (fn) (fails?) (fails? \"boom\" (fail \"other\")))\n(deftest rigged\n  (helper (fn [e x] unit)))",
             "fails?",
             2,
         ),
@@ -432,7 +432,7 @@ fn given_a_user_macro_whose_template_binds_a_reserved_name_itself_when_run_then_
         ("let", "(let [is (fn [x] unit)] (is false))", "is"),
         (
             "let-fails",
-            "(let [fails? (fn [a b] unit)] (fails? \"boom\" (io/fail \"other\")))",
+            "(let [fails? (fn [a b] unit)] (fails? \"boom\" (fail \"other\")))",
             "fails?",
         ),
         ("fn-param", "((fn [is] (is false)) (fn [x] unit))", "is"),
@@ -478,12 +478,12 @@ fn given_hinted_binding_slots_binding_ordinary_names_when_run_then_they_pass() {
     assert_passes(
         "slot-honest",
         &format!(
-            r#"(deftype Act (io unit))
+            r#"(deftype Act unit)
 {BIND}
 (def twice (fn ^int [x] (let ^int [y (* 2 x)] y)))
 (def run (fn ^Act [] (bind (z (twice 2)) (is (= 4 z)))))
 (deftest typed
-  (! (run))
+  (run)
   (is (= 6 (twice 3)))
   (is (= 1 ((fn ^int [some-n] some-n) 1))))"#
         ),
@@ -498,14 +498,14 @@ fn given_user_macros_with_name_and_value_patterns_binding_ordinary_names_when_ru
             r#"{BIND}
 {MKDEF}
 (mkdef (answer (fn ^int [] 42)))
-(def helper (fn ^(io unit) [f] (bind (x (f 1)) (is (= 1 x)))))
+(def helper (fn ^unit [f] (bind (x (f 1)) (is (= 1 x)))))
 (deftest honest
   (bind (y 2) (is (= 2 y)))
-  (! (helper (fn [s] s)))
+  (helper (fn [s] s))
   (is (= 42 (answer)))
   (is (= 3 (if_let [v (some 3)] v 0)))
   (is (= 4 (as-> 2 n (+ n 2))))
-  (fails? "nope" (io/fail "nope")))"#
+  (fails? "nope" (fail "nope")))"#
         ),
     );
 }
@@ -514,7 +514,7 @@ fn given_user_macros_with_name_and_value_patterns_binding_ordinary_names_when_ru
 fn given_reserved_names_called_or_passed_as_values_when_run_then_they_pass() {
     assert_passes(
         "values",
-        "(defsyntax keep ([?f ?x] (?f ?x)))\n(deftest values\n  (is (= 1 (! (io/then (io/done 1) io/done))))\n  (is (= '(1) (map (fn [o] (match o (some x) x nil 0)) (map some '(1)))))\n  (is (= 2 (! (keep io/done 2)))))",
+        "(defsyntax keep ([?f ?x] (?f ?x)))\n(deftest values\n  (is (= 1 ((fn [x] x) 1)))\n  (is (= '(1) (map (fn [o] (match o (some x) x nil 0)) (map some '(1)))))\n  (is (= 2 (keep (fn [x] x) 2))))",
     );
 }
 
@@ -539,7 +539,7 @@ fn given_helpers_whose_names_only_contain_a_reserved_word_when_run_then_they_are
 fn given_reserved_names_when_reported_then_klisp_and_the_runner_each_name_the_file_and_line() {
     let dir = write_dir(
         "rendered",
-        "(deftest rigged\n  (! (spec/end-fuel)))",
+        "(deftest rigged\n  (spec/end-fuel))",
         &[(
             "two.spec.klisp",
             "(defsyntax is ([?x] unit))\n(deftest rigged\n  (is false))",
@@ -580,7 +580,7 @@ fn given_a_local_some_binding_around_fails_and_is_when_assertions_hold_then_spec
         "local-some-pass",
         r#"(deftest local-some
   (let [some (fn [x] "shadowed")
-        _ (fails? "boom" (io/fail "boom"))]
+        _ (fails? "boom" (fail "boom"))]
     (is (= "shadowed" (some 1)))))"#,
     );
 }
@@ -592,7 +592,7 @@ fn given_a_local_some_binding_around_fails_and_is_when_assertions_fail_then_orig
         "local-some-fail",
         r#"(deftest local-some-wrong
   (let [some (fn [x] (if (= x "other") "boom" "shadowed"))
-        _ (fails? "boom" (io/fail "other"))]
+        _ (fails? "boom" (fail "other"))]
     (is (= "other" (some "x")))))"#,
         &[],
     );
@@ -623,7 +623,7 @@ fn given_a_module_some_binding_around_fails_and_is_when_action_succeeds_then_ori
         r#"(def some (fn [x] "boom"))
 (deftest not-hijacked
   (is (= "boom" (some "x")))
-  (fails? "boom" (io/done 1)))"#,
+  (fails? "boom" 1))"#,
         &[],
     );
 

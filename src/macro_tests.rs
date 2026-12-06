@@ -232,12 +232,11 @@ fn expanded_round_trip_io_action() {
     );
     let with_prelude = Dialect::new()
         .command(fetch.clone())
-        .prelude("(defsyntax action ([?params ?body] (fn ^(io _) ?params ?body)))");
-    let f = declared(&with_prelude, "load", "(action [k] (fetch k))");
+        .prelude("(defsyntax task ([?params ?body] (fn ?params ?body)))");
+    let f = declared(&with_prelude, "load", "(task [k] (fetch k))");
     let expanded = f.expanded();
     assert!(!expanded.contains("defsyntax"), "got: {expanded}");
-    assert!(!expanded.contains("action"), "got: {expanded}");
-    assert!(expanded.contains("^(io _)"), "got: {expanded}");
+    assert!(!expanded.contains("task"), "got: {expanded}");
 
     let no_prelude = Dialect::new().command(fetch);
     let redeclared = declared(&no_prelude, "load", expanded);
@@ -378,17 +377,10 @@ fn standard_prelude_is_opt_in_and_loads_without_io() {
         crate::PRED_PRELUDE.to_string(),
         crate::CORE_PRELUDE.to_string(),
     ];
-    #[cfg(feature = "io")]
-    expected.push(crate::IO_PRELUDE.to_string());
     #[cfg(feature = "modules")]
     expected.push(crate::MODULE_PRELUDE.to_string());
     assert_eq!(dialect.preludes(), expected.as_slice());
 
-    #[cfg(not(feature = "io"))]
-    {
-        let err = declare_with(&dialect, "no_io", "(fn [x] (io/do [y (+ x 1)] y))").unwrap_err();
-        assert!(err.message.contains("io/do"), "{err:?}");
-    }
     #[cfg(not(feature = "modules"))]
     {
         let err = declare_with(&dialect, "no_mod", "(defn f [x] (+ x 1))").unwrap_err();
@@ -458,7 +450,7 @@ fn io_do_dialect() -> Dialect {
 
 #[cfg(feature = "io")]
 #[test]
-fn io_do_lowering_matches_nested_io_then_signature_and_steps() {
+fn do_sequencing_with_direct_io_matches_nested_let_signature_and_steps() {
     use crate::{ChainLimits, Command, Journal, StepResult};
 
     let base = io_do_dialect();
@@ -468,35 +460,29 @@ fn io_do_lowering_matches_nested_io_then_signature_and_steps() {
         &with_std,
         "pipeline_do",
         r#"
-(action [k]
-  (io/do [id (fetch_id k)
-          score (fetch_score id)
-          ok (record id score)]
-    (io/done ok)))
+(fn [k]
+  (let [id (fetch_id k)
+        score (fetch_score id)]
+    (do (record id score)
+        (> score 0))))
 "#,
     );
-    let via_then = declared(
+    let via_let = declared(
         &base,
-        "pipeline_then",
+        "pipeline_let",
         r#"
-(fn ^(io _) [k]
-  (io/then (fetch_id k)
-           (fn [id]
-             (io/then (fetch_score id)
-                      (fn [score]
-                        (io/then (record id score)
-                                 (fn [ok]
-                                   (io/done ok))))))))
+(fn [k]
+  (let [id (fetch_id k)
+        score (fetch_score id)]
+    (let [_ (record id score)]
+      (> score 0))))
 "#,
     );
 
-    assert_eq!(via_do.signature(), via_then.signature());
-    assert_eq!(via_do.signature().to_string(), "(text) -> (io bool)");
+    assert_eq!(via_do.signature(), via_let.signature());
+    assert_eq!(via_do.signature().to_string(), "(text) -> bool ! {io}");
 
     let expanded = via_do.expanded();
-    assert!(!expanded.contains("(io/do "), "got: {expanded}");
-    assert!(!expanded.contains("action"), "got: {expanded}");
-    assert_eq!(expanded, via_then.expanded());
     let via_expanded = declared(&base, "pipeline_expanded", expanded);
     assert_eq!(via_expanded.signature(), via_do.signature());
 
@@ -530,9 +516,9 @@ fn io_do_lowering_matches_nested_io_then_signature_and_steps() {
 
     for (idx, (expected_cmd, reply)) in expected_steps.into_iter().enumerate() {
         let r_do = via_do.step(&args, &journal, &limits).result.unwrap();
-        let r_then = via_then.step(&args, &journal, &limits).result.unwrap();
+        let r_let = via_let.step(&args, &journal, &limits).result.unwrap();
         let r_exp = via_expanded.step(&args, &journal, &limits).result.unwrap();
-        assert_eq!(r_do, r_then);
+        assert_eq!(r_do, r_let);
         assert_eq!(r_do, r_exp);
         assert_eq!(
             r_do,
@@ -545,84 +531,11 @@ fn io_do_lowering_matches_nested_io_then_signature_and_steps() {
     }
 
     let done_do = via_do.step(&args, &journal, &limits).result.unwrap();
-    let done_then = via_then.step(&args, &journal, &limits).result.unwrap();
+    let done_let = via_let.step(&args, &journal, &limits).result.unwrap();
     let done_exp = via_expanded.step(&args, &journal, &limits).result.unwrap();
     assert_eq!(done_do, StepResult::Done(Value::Bool(true)));
-    assert_eq!(done_do, done_then);
+    assert_eq!(done_do, done_let);
     assert_eq!(done_do, done_exp);
-
-    let single_do = declared(
-        &with_std,
-        "single_do",
-        "(action [k] (io/do [id (fetch_id k)] (io/done (+ id 1))))",
-    );
-    let single_then = declared(
-        &base,
-        "single_then",
-        "(fn ^(io _) [k] (io/then (fetch_id k) (fn [id] (io/done (+ id 1)))))",
-    );
-    assert_eq!(single_do.signature(), single_then.signature());
-    let mut single_journal = Journal::new();
-    let s0_do = single_do
-        .step(&args, &single_journal, &limits)
-        .result
-        .unwrap();
-    let s0_then = single_then
-        .step(&args, &single_journal, &limits)
-        .result
-        .unwrap();
-    assert_eq!(s0_do, s0_then);
-    single_journal.push("fetch_id", vec![Value::text("user-7")], Value::Int(41));
-    assert_eq!(
-        single_do
-            .step(&args, &single_journal, &limits)
-            .result
-            .unwrap(),
-        StepResult::Done(Value::Int(42))
-    );
-
-    let empty_do = declared(
-        &with_std,
-        "empty_do",
-        "(action [n] (io/do [] (io/done (+ n 1))))",
-    );
-    let empty_direct = declared(&base, "empty_direct", "(fn ^(io _) [n] (io/done (+ n 1)))");
-    assert_eq!(empty_do.signature(), empty_direct.signature());
-    assert_eq!(
-        empty_do
-            .step(&[Value::Int(9)], &Journal::new(), &limits)
-            .result
-            .unwrap(),
-        StepResult::Done(Value::Int(10))
-    );
-}
-
-#[cfg(feature = "io")]
-#[test]
-fn io_do_lowering_error_in_binding_reports_binding_line() {
-    let with_std = io_do_dialect().with_standard_prelude();
-
-    let bad_arg_src = "(action [k]\n  (io/do [a (fetch_id k)\n          b (fetch_score \"wrong\")\n          c (record a 1)]\n    (io/done c)))";
-    let err = refused(&with_std, "bad_arg", bad_arg_src);
-    assert!(
-        err.contains("line 3"),
-        "expected binding error on line 3, got:\n{err}"
-    );
-
-    let non_io_src =
-        "(action [k]\n  (io/do [a (fetch_id k)\n          b (+ a 1)]\n    (io/done b)))";
-    let err_non_io = refused(&with_std, "non_io", non_io_src);
-    assert!(
-        err_non_io.contains("line 3"),
-        "expected non-IO binding error on line 3, got:\n{err_non_io}"
-    );
-
-    let odd_src = "(action [k]\n  (io/do [a (fetch_id k) dangling]\n    (io/done a)))";
-    let err_odd = refused(&with_std, "odd", odd_src);
-    assert!(
-        err_odd.contains("io/do"),
-        "expected io/do error for odd binding list, got:\n{err_odd}"
-    );
 }
 
 #[test]
@@ -821,14 +734,14 @@ fn defsyntax_hygiene_with_record_patterns_and_command_type_record_io() {
     let src = r#"
 (defsyntax with_user_age
   ([?cmd ?extra]
-   (let [{:keys [age] :bonus bonus_val} (! ?cmd)]
+   (let [{:keys [age] :bonus bonus_val} ?cmd]
      (+ (+ age bonus_val) ?extra))))
 
-(fn ^(io _) [^int id ^int age]
+(fn [^int id ^int age]
   (with_user_age (fetch_user id) age))
 "#;
     let f = declared(&dialect, "macro_rec_io", src);
-    assert_eq!(f.signature().to_string(), "(int, int) -> (io int)");
+    assert_eq!(f.signature().to_string(), "(int, int) -> int ! {io}");
 
     let args = [Value::Int(1), Value::Int(5)];
     let limits = ChainLimits::unbounded(10_000);
@@ -880,23 +793,8 @@ fn core_prelude_exposes_only_pure_body_macros() {
 
     let no_pred = declare_with(&dialect, "p", "(pred [x] (> x 0))").unwrap_err();
     assert!(no_pred.message.contains("pred"), "{no_pred:?}");
-    let no_io = declare_with(&dialect, "d", "(fn [x] (io/do [y (+ x 1)] y))").unwrap_err();
-    assert!(no_io.message.contains("io/do"), "{no_io:?}");
     let no_defn = declare_with(&dialect, "m", "(defn f [x] (+ x 1))").unwrap_err();
     assert!(no_defn.message.contains("defn"), "{no_defn:?}");
-}
-
-#[cfg(feature = "io")]
-#[test]
-fn io_prelude_works_standalone() {
-    let dialect = io_do_dialect().with_io_prelude();
-    assert_eq!(dialect.preludes(), &[crate::IO_PRELUDE.to_string()]);
-    let f = declared(
-        &dialect,
-        "load",
-        "(action [k] (io/do [id (fetch_id k)] (io/done (+ id 1))))",
-    );
-    assert_eq!(f.signature().to_string(), "(text) -> (io int)");
 }
 
 #[cfg(feature = "modules")]
@@ -914,13 +812,12 @@ fn module_prelude_works_standalone() {
     );
 }
 
-#[cfg(all(feature = "io", feature = "modules"))]
+#[cfg(feature = "modules")]
 #[test]
 fn standard_prelude_matches_all_slices() {
     let combined = format!(
-        "{}\n\n{}\n\n{}\n\n{}",
+        "{}\n\n{}\n\n{}",
         crate::PRED_PRELUDE.trim_end(),
-        crate::IO_PRELUDE.trim_end(),
         crate::CORE_PRELUDE.trim_end(),
         crate::MODULE_PRELUDE.trim_end(),
     );
@@ -1193,18 +1090,18 @@ fn given_module_def_shadowing_some_and_plus_when_calling_standard_prelude_macros
 
 #[cfg(feature = "io")]
 #[test]
-fn given_caller_let_shadowing_builtins_when_calling_io_do_then_prelude_io_do_is_not_hijacked() {
+fn given_caller_let_shadowing_builtins_when_calling_do_then_prelude_do_is_not_hijacked() {
     use crate::{ChainLimits, Journal, StepResult};
 
     let dialect = io_do_dialect()
         .with_standard_prelude()
-        .prelude("(defsyntax io_inc ([?m] (io/do [v ?m] (io/done (+ v 1)))))");
+        .prelude("(defsyntax io_inc ([?m] (do (+ ?m 1))))");
     let f = declared(
         &dialect,
         "load",
-        "(action [k] (let [some (fn [x] 0) let 0 + (fn [a b] 0)] (io/do [id (io_inc (fetch_id k))] (io/done id))))",
+        "(fn [k] (let [some (fn [x] 0) let 0 + (fn [a b] 0)] (do (io_inc (fetch_id k)))))",
     );
-    assert_eq!(f.signature().to_string(), "(text) -> (io int)");
+    assert_eq!(f.signature().to_string(), "(text) -> int ! {io}");
     let args = [Value::text("user-7")];
     let limits = ChainLimits::unbounded(10_000);
     let mut journal = Journal::new();

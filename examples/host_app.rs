@@ -77,25 +77,21 @@ mod app {
             (apply_vip_discount amount vip)))
 
         (def enrich_order
-          (action [^text user_id ^int order_id]
-            (io/map
-              (fn [pair]
-                (match pair
-                  (cons tier (cons risk_band '()))
-                    (str tier ":" risk_band)
-                  _ "invalid"))
-              (io/both (fetch_profile user_id)
-                       (fetch_risk_band order_id)))))
+          (fn [^text user_id ^int order_id]
+            (let [tier (fetch_profile user_id)
+                  risk_band (fetch_risk_band order_id)]
+              (str tier ":" risk_band))))
 
         (def process_checkout
-          (action [^int order_id ^int amount]
-            (io/catch
-              (io/do [tx_id (charge_card order_id amount)
-                      _     (record_audit order_id "paid")]
-                (io/done (str "paid:" ( if (> tx_id 0) "9001" "0" ))))
-              (fn [err]
-                (io/do [_ (record_audit order_id err)]
-                  (io/done (str "queued_retry:" err)))))))
+          (fn [^int order_id ^int amount]
+            (recover
+              (let [tx_id (charge_card order_id amount)
+                    _     (record_audit order_id "paid")]
+                (str "paid:" (if (> tx_id 0) "9001" "0")))
+              err
+                (do
+                  (record_audit order_id err)
+                  (str "queued_retry:" err)))))
     "#;
 
     pub fn host_dialect() -> Dialect {
@@ -303,7 +299,9 @@ mod app {
         let (err_status, _) =
             resume_checkout_from_outbox(&outbox, 1001, net, Err("card_declined"), true)
                 .expect("resume err");
-        println!("6. Resumed from serialized outbox (payment failed, caught by io/catch) -> {err_status}");
+        println!(
+            "6. Resumed from serialized outbox (payment failed, caught by recover) -> {err_status}"
+        );
     }
 }
 
@@ -340,18 +338,14 @@ mod tests {
     }
 
     #[test]
-    fn given_parallel_enrichment_action_when_step_batch_runs_then_both_frontier_commands_are_emitted(
-    ) {
+    fn given_enrichment_action_when_step_batch_runs_then_first_frontier_command_is_emitted() {
         let module = compile_host_module();
         let enrich = module.get("enrich_order").expect("enrich_order action");
         let batch = collect_enrichment_batch(enrich, "usr-42", 1001).expect("batch step");
-        assert_eq!(batch.len(), 2);
+        assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].index, 0);
         assert_eq!(batch[0].command.name, "fetch_profile");
         assert_eq!(batch[0].command.args, vec![Value::text("usr-42")]);
-        assert_eq!(batch[1].index, 1);
-        assert_eq!(batch[1].command.name, "fetch_risk_band");
-        assert_eq!(batch[1].command.args, vec![Value::Int(1001)]);
     }
 
     #[test]
@@ -374,7 +368,7 @@ mod tests {
             resume_checkout_from_outbox(&outbox, 1001, 170, Err("card_declined"), true)
                 .expect("resumed with catch recovery");
         assert_eq!(status_fallback, "queued_retry:card_declined");
-        assert!(journal_err.contains(":error \"card_declined\""));
+        assert!(journal_err.contains(":failed \"card_declined\""));
     }
 }
 

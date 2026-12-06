@@ -17,7 +17,7 @@ module.
 
 The core prefixes `syntax/`, `io/`, and `pipe/` are reserved by `klisp`:
 modules and local bindings cannot define or bind names starting with them
-(host preludes may still define `io/` macros such as `io/do`). Unqualified
+(such as `pipe/` and `syntax/`). Unqualified
 names remain shadowable unless reserved by the host via
 `Dialect::reserve_names`.
 
@@ -68,11 +68,8 @@ single-function `declare_with` declarations with the `include` feature):
 - Aliases may reference earlier or later `deftype` definitions as long as there
   are no cycles. Cyclic aliases, duplicate type names, unknown type names, and
   names shadowing builtin type constructors (`int`, `float`, `text`, `bool`,
-  `char`, `unit`, `option`, `list`, `map`, `set`, `io`, `pipe`, `open`, `_`) are
+  `char`, `unit`, `option`, `list`, `map`, `set`, `pipe`, `open`, `_`) are
   compile-time `Diagnostic` errors. Aliases are monomorphic in v1.
-- A `deftype` may alias a top-level `(io T)` or `(io _)` (valid only in
-  top-level return position; still rejected in parameter or nested container
-  positions after expansion).
 
 ```rust
 use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
@@ -83,7 +80,7 @@ let dialect = Dialect::new()
         "types.klisp" => Ok(r#"
             (deftype User {:email text :tags (list text)})
             (deftype EmailEvent (open {:email text}))
-            (deftype AuditResult (io unit))
+            (deftype AuditResult unit)
         "#
         .to_string()),
         other => Err(format!("unknown include: {other}")),
@@ -96,7 +93,7 @@ let module = declare_module(
        (defn format_email ^text [^EmailEvent ev] (str "mailto:" (:email ev)))
        (defn make_user ^User [email] {:email email :tags (cons "new" '())})
        (defn welcome ^text [email] (format_email (make_user email)))
-       (defn noop ^AuditResult [^EmailEvent ev] (io/done unit))"#,
+       (defn noop ^AuditResult [^EmailEvent ev] unit)"#,
 )
 .expect("valid deftype module");
 
@@ -106,7 +103,7 @@ assert_eq!(
 );
 assert_eq!(
     module.get("noop").unwrap().signature().to_string(),
-    "({:email text, ...}) -> (io unit)",
+    "({:email text, ...}) -> unit",
 );
 
 let out = module
@@ -127,8 +124,8 @@ newtype) at module top level or inside an `include`d file (both in
   and is constructed and matched with namespaced `Enum/Variant` syntax.
 - `deftype` and `defdata` definitions may reference one another in any order
   within a module or across includes as long as there are no cycles; duplicate
-  names, builtin/alias shadowing, empty variant lists, and `(io ...)` /
-  `(open ...)` / `(pipe ...)` payloads are rejected at compile time.
+  names, builtin/alias shadowing, empty variant lists, and `(open ...)` /
+  `(pipe ...)` payloads are rejected at compile time.
 
 ```rust
 use klisp::{declare_with, Dialect, Limits, Value, DEFAULT_FUEL};
@@ -167,8 +164,8 @@ for full constructor, exhaustive `match`, and equality rules.
 
 When `macros` is enabled alongside `modules`, top-level macros such as
 `STANDARD_PRELUDE`'s `defn` expand before module definitions are lowered and
-accept any `^` return annotation (scalars, compound types, records, `(io T)` /
-`(io _)`, `deftype` aliases, and `defdata` enum names):
+accept any `^` return annotation (scalars, compound types, records,
+`deftype` aliases, and `defdata` enum names):
 
 ```rust
 use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
@@ -179,7 +176,7 @@ let module = declare_module(
     "defs",
     r#"(defn inc [x] (+ x 1))
        (defn add_one ^int [x] (inc x))
-       (defn echo ^(io int) [x] (io/done (add_one x)))"#,
+       (defn echo ^int [x] (add_one x))"#,
 )
 .expect("valid defn module");
 
@@ -190,31 +187,33 @@ let out = module
 assert_eq!(out.result.unwrap(), Value::Int(5));
 assert_eq!(
     module.get("echo").unwrap().signature().to_string(),
-    "(int) -> (io int)",
+    "(int) -> int",
 );
 ```
 
 ## Top-level function signatures (`defsig`)
 
-`(defsig name [P1 P2 ...] -> R)` attaches a Haskell-style type signature to a
-top-level `def` (or `defn`) inside a module (`modules` feature only; refused in
-single-function `declare_with` and non-module `include`d files):
+`(defsig name [P1 P2 ...] -> R)` (with an optional trailing effect row `! #{...}`
+or `! e`) attaches a Haskell-style type signature to a top-level `def` (or
+`defn`) inside a module (`modules` feature only; refused in single-function
+`declare_with` and non-module `include`d files):
 
 - **Supported types**: every `^` hint type (`int`, `float`, `text`, `bool`,
   `char`, `unit`, `(option T)`, `(list T)`, `(map K V)`, `(set K)`,
-  `[T1 T2 ...]`, `{:k T ...}`, `(open {:k T ...})`, `(pipe T)`, `(io T)`,
-  `(io _)`, `deftype` aliases, and `defdata` enums), plus nested higher-order
-  function types `(fn [A B ...] R)` and implicit polymorphic type variables.
+  `[T1 T2 ...]`, `{:k T ...}`, `(open {:k T ...})`, `(pipe T)`,
+  `deftype` aliases, and `defdata` enums), plus nested higher-order
+  function types `(fn [A B ...] R)` (optionally with `! E`) and implicit
+  polymorphic type variables.
 - **Concrete map and set keys**: in `(map K V)` and `(set K)`, `K` must resolve
   to a concrete key type (`int`, `bool`, or `text`); type variables in key
   position are rejected.
-- **Rigid open rows and IO returns**:
+- **Rigid open rows and effect rows**:
   - `(open {:k T ...})` is allowed only in parameter positions (refused in
     return position) and uses a **rigid row**, so the function body may only
     read fields promised in the signature while callers may still pass wider
     records.
-  - `(io T)` and `(io _)` are allowed only at the top level of the return type,
-    enabling direct-style `!` / `io/await` just like `^(io T)` and `^(io _)`.
+  - Omitting `! ...` denotes a pure function; `! #{io}` / `! #{(fail E)}`
+    declare effects, and `! e` quantifies a rigid effect row variable.
 - **Rigid type variables vs named types**:
   - Any lowercase-initial symbol that is not a builtin type (`int`, `float`,
     `text`, `bool`, `char`, `unit`, `_`) or an in-scope `deftype` / `defdata`
@@ -256,8 +255,8 @@ single-function `declare_with` and non-module `include`d files):
 (defsig get-email [(open {:email text})] -> text)
 (defn get-email [u] (:email u))
 
-(defsig ping [text] -> (io unit))
-(defn ping [_] (io/done unit))
+(defsig ping [text] -> unit ! #{io})
+(defn ping [_] unit)
 
 (defn after-sig [x] x)
 (defsig after-sig [text] -> text)

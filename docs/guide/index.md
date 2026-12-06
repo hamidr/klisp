@@ -10,8 +10,8 @@ bytecode, and executed under explicit fuel, depth, and memory budgets.
   annotations, `(deftype ...)` aliases, `(defdata ...)` nominal tagged unions
   and exhaustive `match`, structural records, maps and sets, `loop` / `recur`,
   `partial`, and departures from Clojure.
-- [Host-Controlled IO](io.md): `(io T)` values, host commands, `!` /
-  `io/await`, combinators, `Journal`, `IoCache`, and resumable execution.
+- [Host-Controlled IO](io.md): the `io` effect, host commands, `fail` /
+  `recover` / `finally`, `Journal`, `IoCache`, and resumable execution.
 - [Lazy Streams (pipe)](pipes.md): pure `(pipe T)` stream blueprints and the
   `klisp-lazyflow` execution driver.
 - [Macros and Preludes](macros.md): hygienic `defsyntax` pattern macros,
@@ -28,8 +28,8 @@ Zero features are enabled by default. Enable only what your host needs:
 
 | Feature | Implies | Provides |
 | --- | --- | --- |
-| `io` | | `(io T)` values, host commands (`Dialect::command`), `!` / `io/await`, IO combinators, `step` / `step_cached` / `step_batch`, serializable `Journal` and `IoCache`, `ChainLimits`. |
-| `pipe` | `io` | Pure `(pipe T)` lazy stream blueprints, host stream sources (`Dialect::pipe_source`), `pipe/*` operators and `(io R)` terminals (`StepResult::Pipe`), and bounded closure invocation for external stream drivers (such as `klisp-lazyflow`). |
+| `io` | | `io` effect, host commands (`Dialect::command`), `step` / `step_cached` / `step_batch`, serializable `Journal` and `IoCache`, `ChainLimits`. |
+| `pipe` | `io` | Pure `(pipe T)` lazy stream blueprints, host stream sources (`Dialect::pipe_source`), `pipe/*` operators and `io`-effect terminals (`StepResult::Pipe`), and bounded closure invocation for external stream drivers (such as `klisp-lazyflow`). |
 | `macros` | | Hygienic `defsyntax` pattern macros, host preludes (`Dialect::prelude`, `STANDARD_PRELUDE`), `Dialect::forbid_user_macros`, `ExpansionLimits`, and `CompiledFn::expanded()`. |
 | `include` | | `(include "name")` via `Dialect::with_loader` with cycle detection and cumulative `SourceLimits`. |
 | `fs-loader` | `include` | Root-confined file loading via `Dialect::with_fs_loader` and `read_confined_file`. |

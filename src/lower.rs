@@ -334,8 +334,6 @@ fn forbidden_variant_payload(hint: &Hint) -> Option<&'static str> {
         Hint::OpenRecord(_) => Some("(open ...)"),
         #[cfg(feature = "pipe")]
         Hint::Pipe(_) => Some("(pipe ...)"),
-        #[cfg(feature = "io")]
-        Hint::Io(_) => Some("(io ...)"),
         Hint::Option(h) | Hint::List(h) | Hint::Set(h) => forbidden_variant_payload(h),
         Hint::Map(k, v) => forbidden_variant_payload(k).or_else(|| forbidden_variant_payload(v)),
         Hint::Tuple(hs) => hs.iter().find_map(forbidden_variant_payload),
@@ -634,13 +632,6 @@ pub(crate) fn parse_defsig(
                     bang_item.node.pos,
                 ));
             }
-            #[cfg(feature = "io")]
-            if matches!(ret, SigType::Io(_)) {
-                return Err(Diagnostic::new(
-                    "cannot combine `(io ...)` return type with `!` effect clause in defsig",
-                    ret_item.node.pos,
-                ));
-            }
             parse_sig_effect_row(eff_item.node, aliases)?
         }
     };
@@ -877,7 +868,7 @@ fn parse_sig_record(
 fn parse_sig_symbol(
     name: &Arc<str>,
     pos: Pos,
-    allow_io: bool,
+    _allow_io: bool,
     aliases: &TypeAliases,
 ) -> Res<SigType> {
     match name.as_ref() {
@@ -887,13 +878,8 @@ fn parse_sig_symbol(
         "bool" => return Ok(SigType::Bool),
         "char" => return Ok(SigType::Char),
         "unit" => return Ok(SigType::Unit),
-        "_" => {
-            return Err(Diagnostic::new(
-                "`_` in defsig is only allowed inside `(io _)`",
-                pos,
-            ))
-        }
-        "option" | "list" | "map" | "set" | "io" | "pipe" | "open" | "fn" => {
+        "_" => return Err(Diagnostic::new("`_` is not allowed in defsig", pos)),
+        "option" | "list" | "map" | "set" | "pipe" | "open" | "fn" => {
             return Err(Diagnostic::new(
                 format!("`{name}` is a type constructor and requires arguments"),
                 pos,
@@ -902,13 +888,6 @@ fn parse_sig_symbol(
         _ => {}
     }
     if let Some(hint) = aliases.get(name.as_ref()) {
-        #[cfg(feature = "io")]
-        if !allow_io && matches!(hint, Hint::Io(_)) {
-            return Err(Diagnostic::new(
-                "`(io ...)` is only allowed at the top level of a defsig return type",
-                pos,
-            ));
-        }
         return Ok(SigType::from_hint(hint));
     }
     if !name.contains('/') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
@@ -925,7 +904,7 @@ fn parse_sig_symbol(
 fn parse_sig_list(
     elems: &[Syntax],
     pos: Pos,
-    allow_io: bool,
+    _allow_io: bool,
     aliases: &TypeAliases,
 ) -> Res<SigType> {
     let Some(first) = elems.first() else {
@@ -1066,32 +1045,6 @@ fn parse_sig_list(
                 pos,
             ))
         }
-        "io" => {
-            #[cfg(feature = "io")]
-            {
-                if !allow_io {
-                    return Err(Diagnostic::new(
-                        "`(io ...)` is only allowed at the top level of a defsig return type",
-                        pos,
-                    ));
-                }
-                let [_, inner] = elems else {
-                    return Err(Diagnostic::new(
-                        "`io` expects 1 argument: (io T) or (io _)",
-                        pos,
-                    ));
-                };
-                if matches!(&inner.kind, SyntaxKind::Symbol(s) if s.as_ref() == "_") {
-                    Ok(SigType::Io(None))
-                } else {
-                    Ok(SigType::Io(Some(Box::new(parse_sig_type(
-                        inner, false, aliases,
-                    )?))))
-                }
-            }
-            #[cfg(not(feature = "io"))]
-            Err(Diagnostic::new("`(io ...)` requires the `io` feature", pos))
-        }
         other => Err(Diagnostic::new(
             format!("unknown compound type `({other} ...)` in defsig"),
             first.pos,
@@ -1170,7 +1123,7 @@ fn record_hint(
 }
 
 #[cfg_attr(not(feature = "io"), allow(unused_variables))]
-fn resolve_symbol_hint(name: &str, pos: Pos, allow_io: bool, env: &mut HintEnv<'_>) -> Res<Hint> {
+fn resolve_symbol_hint(name: &str, pos: Pos, _allow_io: bool, env: &mut HintEnv<'_>) -> Res<Hint> {
     match name {
         "int" => return Ok(Hint::Int),
         "float" => return Ok(Hint::Float),
@@ -1195,18 +1148,15 @@ fn resolve_symbol_hint(name: &str, pos: Pos, allow_io: bool, env: &mut HintEnv<'
         #[cfg(any(feature = "modules", feature = "include"))]
         HintEnv::Resolving { .. } => resolve_alias(name, pos, env)?,
     };
-    #[cfg(feature = "io")]
-    if !allow_io && matches!(hint, Hint::Io(_)) {
-        return Err(Diagnostic::new(
-            "`(io ...)` type hints are only allowed at the top level of a return hint",
-            pos,
-        ));
-    }
     Ok(hint)
 }
 
-#[cfg_attr(not(feature = "io"), allow(unused_variables))]
-fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool, env: &mut HintEnv<'_>) -> Res<Hint> {
+fn parse_list_hint(
+    elems: &[Syntax],
+    pos: Pos,
+    _allow_io: bool,
+    env: &mut HintEnv<'_>,
+) -> Res<Hint> {
     let Some(first) = elems.first() else {
         return Err(Diagnostic::new("type hint cannot be an empty list", pos));
     };
@@ -1297,33 +1247,6 @@ fn parse_list_hint(elems: &[Syntax], pos: Pos, allow_io: bool, env: &mut HintEnv
             #[cfg(not(feature = "pipe"))]
             Err(Diagnostic::new(
                 "`(pipe ...)` type hints require the `pipe` feature",
-                pos,
-            ))
-        }
-        "io" => {
-            #[cfg(feature = "io")]
-            {
-                if !allow_io {
-                    return Err(Diagnostic::new(
-                        "`(io ...)` type hints are only allowed at the top level of a return hint",
-                        pos,
-                    ));
-                }
-                let [_, inner] = elems else {
-                    return Err(Diagnostic::new(
-                        "`io` type hint expects 1 argument: (io T) or (io _)",
-                        pos,
-                    ));
-                };
-                if matches!(&inner.kind, SyntaxKind::Symbol(s) if s.as_ref() == "_") {
-                    Ok(Hint::Io(None))
-                } else {
-                    Ok(Hint::Io(Some(Box::new(parse_hint(inner, false, env)?))))
-                }
-            }
-            #[cfg(not(feature = "io"))]
-            Err(Diagnostic::new(
-                "`(io ...)` type hints require the `io` feature",
                 pos,
             ))
         }
@@ -1965,13 +1888,6 @@ impl<'a> Lower<'a> {
             let ppos = p.node.pos;
             if p.quoted {
                 return Err(Diagnostic::new("a parameter cannot be quoted", ppos));
-            }
-            #[cfg(feature = "io")]
-            if let Some((Hint::Io(_), hpos)) = &p.hint {
-                return Err(Diagnostic::new(
-                    "parameters cannot be hinted ^(io _) or ^(io T)",
-                    *hpos,
-                ));
             }
             match &p.node.kind {
                 SyntaxKind::Symbol(name) if !name.contains('/') => {

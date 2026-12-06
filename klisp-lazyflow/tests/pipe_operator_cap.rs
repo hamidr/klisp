@@ -71,8 +71,8 @@ fn given_a_single_use_host_source_shared_by_a_merge_and_a_zip_when_collected_the
     );
 }
 
-const MAP_SRC: &str = r#"(fn ^(io _) []
-  (fold + 0 (! (pipe/collect (pipe/map (pipe/once 1) (fn [x] x))))))"#;
+const MAP_SRC: &str = r#"(fn []
+  (fold + 0 (pipe/collect (pipe/map (pipe/once 1) (fn [x] x)))))"#;
 
 const BUDGET: Duration = Duration::from_millis(100);
 

@@ -154,7 +154,7 @@ impl Walk {
         match head {
             "fn" | "pred" | "action" => self.function(rest, scope),
             "defn" | "defn-" => self.function(after_first, scope),
-            "let" | "loop" | "io/do" | "if_let" | "when_let" => self.bindings(rest, scope),
+            "let" | "loop" | "if_let" | "when_let" => self.bindings(rest, scope),
             "as->" => self.threaded_as(rest, scope),
             "match" => self.match_arms(rest, scope),
             "def" => self.each(after_first.iter().copied(), scope),
@@ -304,8 +304,8 @@ mod tests {
     #[test]
     fn given_pred_and_action_when_counted_then_their_parameters_do_not_count() {
         assert_written(
-            "(def p (pred [car] (is_nil car)))\n(def a (action [cdr] (io/done cdr)))",
-            &["pred", "action", "is_nil", "io/done"],
+            "(def p (pred [car] (is_nil car)))\n(def a (fn [cdr] (fail cdr)))",
+            &["pred", "is_nil", "fail"],
             &["car", "cdr"],
         );
     }
@@ -323,9 +323,9 @@ mod tests {
     fn given_option_and_io_binders_when_counted_then_names_do_not_count_and_values_do() {
         assert_written(
             "(def f (fn [m] (if_let [car (get m 1)] car (when_let [cdr (get_or m 1 nil)] cdr))))\n\
-             (def g (fn [] (io/do [keys (io/done 1)] (as-> (reverse '()) vals (str vals keys)))))",
+             (def g (fn [] (let [keys 1] (as-> (reverse '()) vals (str vals keys)))))",
             &[
-                "if_let", "when_let", "get", "get_or", "io/do", "io/done", "as->", "reverse", "str",
+                "if_let", "when_let", "get", "get_or", "as->", "reverse", "str",
             ],
             &["car", "cdr", "keys", "vals"],
         );
@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn given_defsig_when_counted_then_only_its_head_counts() {
         assert_written(
-            "(defsig f [(fn [a] b) (list a) (map text int) (set text) (open {:k int})] -> (io (option b)))",
+            "(defsig f [(fn [a] b) (list a) (map text int) (set text) (open {:k int})] -> (option b) ! #{io})",
             &["defsig"],
             &[
                 "f", "fn", "a", "b", "list", "map", "set", "open", "->", "io", "option",
@@ -392,8 +392,8 @@ mod tests {
     #[test]
     fn given_assertion_texts_when_counted_then_only_evaluated_arguments_count() {
         assert_written(
-            "(deftest t (signature? \"(int) -> int\" reverse) (runtime-error? \"x\" (car '())) (fails? \"y\" (io/fail \"y\")))",
-            &["car", "io/fail"],
+            "(deftest t (signature? \"(int) -> int\" reverse) (runtime-error? \"x\" (car '())) (fails? \"y\" (fail \"y\")))",
+            &["car", "fail"],
             &["reverse"],
         );
     }

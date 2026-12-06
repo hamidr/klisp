@@ -13,7 +13,7 @@ const FAIL: &str = "fail";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Answer {
     Value(Value),
-    Fail(String),
+    Fail(Value),
 }
 
 struct Step {
@@ -188,16 +188,15 @@ fn expected_command(form: &Syntax) -> Result<(&str, Vec<Value>), FailureKind> {
 
 fn scripted_answer(form: &Syntax) -> Result<Answer, FailureKind> {
     match call_parts(form) {
-        Some((FAIL, [reason])) => match &reason.kind {
-            SyntaxKind::Str(raw) => Ok(Answer::Fail(raw.to_string())),
-            _ => Err(FailureKind::NotLiteral(format!(
-                "`{}` needs a text literal; failures are text until ADR-022 makes them typed",
+        Some((FAIL, [reason])) => literal_value(reason).map(Answer::Fail).map_err(|why| {
+            FailureKind::NotLiteral(format!(
+                "`{}` needs a literal failure payload: {why}",
                 syntax_text(form)
-            ))),
-        },
+            ))
+        }),
         _ => literal_value(form).map(Answer::Value).map_err(|reason| {
             FailureKind::NotLiteral(format!(
-                "the answer `{}` is neither a literal nor `(fail \"<text>\")`: {reason}",
+                "the answer `{}` is neither a literal nor `(fail <literal>)`: {reason}",
                 syntax_text(form)
             ))
         }),

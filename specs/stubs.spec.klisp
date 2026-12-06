@@ -3,21 +3,21 @@
 (deftest stubbed-commands
   (testing "a stub answers every call, in any order, from its arguments"
     (with-stubs {post (fn [user body] (status-for user))}
-      (is (= 503 (! (post "bob" "hi"))))
-      (is (= 200 (! (post "ada" "hi"))))
-      (is (= 200 (! (post "ada" "bye"))))))
+      (is (= 503 (post "bob" "hi")))
+      (is (= 200 (post "ada" "hi")))
+      (is (= 200 (post "ada" "bye")))))
   (testing "a stub for an option result answers nil or some"
     (with-stubs {lookup (fn [user] (if (= user "ada") (some "ada@example.test") nil))}
-      (is (= nil (! (lookup "bob"))))
+      (is (= nil (lookup "bob")))
       (is (= "ada@example.test"
-             (match (! (lookup "ada"))
+             (match (lookup "ada")
                nil "absent"
                (some email) email)))))
   (testing "an inner block shadows an outer stub until it ends"
     (with-stubs {post (fn [user body] 1)}
       (with-stubs {post (fn [user body] 2)}
-        (is (= 2 (! (post "a" "b")))))
-      (is (= 1 (! (post "a" "b")))))))
+        (is (= 2 (post "a" "b"))))
+      (is (= 1 (post "a" "b"))))))
 
 (deftest stub-failures
   (testing "a stub ending in a runtime error fails its command"
@@ -28,9 +28,9 @@
   (testing "scripted commands keep their order while stubbed ones are answered freely"
     (with-commands [(lookup "ada") "ada@example.test"]
       (with-stubs {post (fn [user body] 200)}
-        (is (= 200 (! (post "ada" "hi"))))
+        (is (= 200 (post "ada" "hi")))
         (is (= "ada@example.test"
-               (match (! (lookup "ada"))
+               (match (lookup "ada")
                  nil "absent"
                  (some email) email)))
-        (is (= 200 (! (post "ada" "bye"))))))))
+        (is (= 200 (post "ada" "bye")))))))

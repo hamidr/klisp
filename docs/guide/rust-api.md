@@ -36,8 +36,8 @@ limits. Builder methods:
   Delimiters inside strings, character literals (`\(`), and comments do not
   count. The nesting error names the line and column of the delimiter, quote,
   tag or discard that crosses the limit.
-- `command(CommandSig)` (`io`): register an IO command callable from `^(io T)`
-  / `^(io _)` functions.
+- `command(CommandSig)` (`io`): register an IO command callable from klisp
+  functions, introducing the `io` effect.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
 - `prelude(source)` / `with_core_prelude()` / `with_standard_prelude()`
   (`macros`), plus `with_io_prelude()` (`io`) and `with_module_prelude()`
@@ -73,7 +73,7 @@ limits. Builder methods:
 - `call(args: &[Value], limits: &Limits) -> CallOutcome`: run a pure function
   under fuel, recursion depth, memory, and cooperative cancellation (`Budget` /
   `Unlimited`).
-- `step`, `step_cached`, `step_batch` (`io`): drive `(io T)` workflows under
+- `step`, `step_cached`, `step_batch` (`io`): drive `io`-effect workflows under
   `ChainLimits` with `Journal` and `IoCache`.
 - `apply_func` and `step_func` (`pipe`): invoke first-class `Func` callbacks
   captured inside `(pipe T)` blueprints under explicit limits.

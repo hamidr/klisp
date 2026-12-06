@@ -2,7 +2,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use klisp::{CompiledFn, Dialect, PipeTerminal, Value};
-use klisp_lazyflow::{Pipe, PipeError, PipeLimits, PipeRegistry, run_terminal};
+use klisp_lazyflow::{
+    Pipe, PipeError, PipeLimits, PipeRegistry, TerminalError, run_terminal_checked,
+};
 
 use crate::DEFAULT_MEMORY_BYTES;
 use crate::meter::{Grant, Halt, MemoryCap};
@@ -47,7 +49,7 @@ fn answer_pipe(
         .enable_all()
         .build()
         .map_err(|error| Halt::Error(format!("cannot start the pipe runtime: {error}")))?;
-    let outcome = runtime.block_on(run_terminal(
+    let outcome = runtime.block_on(run_terminal_checked(
         Arc::clone(function),
         terminal,
         registry,
@@ -64,7 +66,8 @@ fn answer_pipe(
     }
     Ok(match outcome {
         Ok(value) => Answer::Value(value),
-        Err(error) => Answer::Fail(error.to_string()),
+        Err(TerminalError::Failed(value)) => Answer::Fail(value),
+        Err(TerminalError::Pipe(error)) => Answer::Fail(Value::text(&error.to_string())),
     })
 }
 
@@ -128,7 +131,7 @@ fn answerer(
         };
         match answer {
             Ok(Answer::Value(value)) => Ok(value),
-            Ok(Answer::Fail(reason)) => Err(reason),
+            Ok(Answer::Fail(reason)) => Err(reason.to_string()),
             Err(halt) => {
                 let message = halt.message();
                 problem

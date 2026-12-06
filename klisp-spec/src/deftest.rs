@@ -31,11 +31,10 @@ const ASSERTIONS: [&str; 6] = [
 ];
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
-const RECORD_COMMANDS: [&str; 7] = [
+const RECORD_COMMANDS: [&str; 6] = [
     "spec/signature?",
     "spec/refused?",
     "spec/runtime-error?",
-    "spec/fails?",
     "spec/with-commands",
     "spec/with-stubs",
     "spec/with-fuel",
@@ -51,9 +50,15 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
     ]));
     let is_eq_rec = CommandType::record(BTreeMap::from([
         ("expected".to_string(), text.clone()),
-        ("line".to_string(), int),
+        ("line".to_string(), int.clone()),
         ("form".to_string(), text.clone()),
         ("actual".to_string(), CommandType::Any),
+    ]));
+    let fails_rec = CommandType::record(BTreeMap::from([
+        ("expected".to_string(), text.clone()),
+        ("line".to_string(), int),
+        ("form".to_string(), text.clone()),
+        ("failure".to_string(), CommandType::Any),
     ]));
     let lifted_rec = CommandType::record(BTreeMap::from([("value".to_string(), CommandType::Any)]));
     let dialect = host
@@ -75,6 +80,11 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
         .command(CommandSig::new(
             "spec/is=",
             vec![is_eq_rec],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "spec/fails?",
+            vec![fails_rec],
             CommandType::unit(),
         ))
         .command(CommandSig::new(
@@ -393,21 +403,10 @@ fn contains_deftest_marker(form: &Syntax) -> bool {
         SyntaxKind::List(items) => {
             if let [
                 Syntax {
-                    kind: SyntaxKind::Symbol(bang),
-                    ..
-                },
-                Syntax {
-                    kind: SyntaxKind::List(inner),
+                    kind: SyntaxKind::Symbol(head),
                     ..
                 },
             ] = items.as_slice()
-                && bang.as_ref() == "!"
-                && let [
-                    Syntax {
-                        kind: SyntaxKind::Symbol(head),
-                        ..
-                    },
-                ] = inner.as_slice()
                 && head.as_ref() == DEFTEST_MARKER
             {
                 return true;
@@ -567,7 +566,7 @@ impl<'a> DeftestRun<'a> {
                 StepResult::Done(_) => return Ok(()),
                 StepResult::Command { command, .. } => match self.answer(&command)? {
                     Answer::Value(value) => journal.push(command.name, command.args, value),
-                    Answer::Fail(reason) => journal.push_error(command.name, command.args, reason),
+                    Answer::Fail(value) => journal.push_failed(command.name, command.args, value),
                 },
                 #[cfg(feature = "pipe")]
                 StepResult::Pipe { terminal, .. } => {
@@ -584,8 +583,8 @@ impl<'a> DeftestRun<'a> {
                     self.meter.charge(used);
                     match answer? {
                         Answer::Value(value) => journal.push(command.name, command.args, value),
-                        Answer::Fail(reason) => {
-                            journal.push_error(command.name, command.args, reason)
+                        Answer::Fail(value) => {
+                            journal.push_failed(command.name, command.args, value)
                         }
                     }
                 }
@@ -823,9 +822,8 @@ impl<'a> DeftestRun<'a> {
             ..
         } = self.spec;
         let lifted = lifted_name(taken);
-        let lifted_source = format!(
-            "{source}\n(def {lifted} (fn ^(io _) [] (! ({LIFTED_COMMAND} {{:value {form}}}))))"
-        );
+        let lifted_source =
+            format!("{source}\n(def {lifted} (fn [] ({LIFTED_COMMAND} {{:value {form}}})))");
         let module = declare_module(dialect, name, &lifted_source)
             .map_err(|diagnostic| diagnostic.message)?;
         let function = module
@@ -1009,9 +1007,7 @@ fn call_stop(error: CallError, grant: Grant) -> Stop {
             file: source,
             line: Some(pos.line),
         },
-        CallError::IoError(failure) => {
-            Stop::from(format!("uncaught failure {}", Value::text(&failure)))
-        }
+        CallError::Failed(failure) => Stop::from(format!("uncaught failure {failure}")),
         other => Stop::from(format!("{other:?}")),
     }
 }
@@ -1034,12 +1030,7 @@ fn lifted_value(args: &[Value]) -> String {
 }
 
 fn expected_failure(text: &str) -> Result<Value, String> {
-    match expected_value(text)? {
-        expected @ Value::Text(_) => Ok(expected),
-        _ => Err(format!(
-            "`{text}` is not a text literal; failures are text until ADR-022 makes them typed"
-        )),
-    }
+    expected_value(text)
 }
 
 fn contained_text(text: &str) -> Result<String, String> {
@@ -1120,7 +1111,7 @@ mod tests {
     #[test]
     fn given_a_script_still_open_when_the_deftest_returns_then_the_deftest_fails_at_the_block() {
         let dialect = spec_dialect(&Dialect::new());
-        let source = "(deftest open\n  (! (spec/with-commands {:script \"[]\" :line 2})))";
+        let source = "(deftest open\n  (spec/with-commands {:script \"[]\" :line 2}))";
         let functions = declared(&dialect, source);
         let taken = BTreeSet::new();
         let spec = Spec {

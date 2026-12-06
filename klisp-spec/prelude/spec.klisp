@@ -7,15 +7,12 @@
 
 (defsyntax spec/direct
   ([(runtime-error? ?expected ?expr)]
-   (! (spec/runtime-error? {:expected (syntax/text ?expected)
-                            :form (syntax/text ?expr)
-                            :line (syntax/line ?expr)})))
+   (spec/runtime-error? {:expected (syntax/text ?expected)
+                         :form (syntax/text ?expr)
+                         :line (syntax/line ?expr)}))
   ([(testing ?label ?body ...)]
-   (let [_ (! (io/catch
-                (io/then (spec/enter ?label)
-                         (fn [_] (io/done (spec/do (spec/direct ?body) ...))))
-                (fn [why] (io/then (spec/leave) (fn [_] (io/fail why))))))]
-     (! (spec/leave))))
+   (let [_ (spec/enter ?label)]
+     (finally (spec/do (spec/direct ?body) ...) (spec/leave))))
   ([(with-fuel ?fuel ?body ...)]
    (with-fuel ?fuel (spec/direct ?body) ...))
   ([?form]
@@ -23,32 +20,29 @@
 
 (defsyntax deftest
   ([?name ?body ...]
-   (def ?name (fn ^(io _) [] (spec/do (! (spec/deftest)) (spec/direct ?body) ...)))))
+   (def ?name (fn [] (spec/do (spec/deftest) (spec/direct ?body) ...)))))
 
 (defsyntax testing
   ([?label ?body ...]
-   (let [_ (! (io/catch
-                (io/then (spec/enter ?label)
-                         (fn [_] (io/done (spec/do ?body ...))))
-                (fn [why] (io/then (spec/leave) (fn [_] (io/fail why))))))]
-     (! (spec/leave)))))
+   (let [_ (spec/enter ?label)]
+     (finally (spec/do ?body ...) (spec/leave)))))
 
 (defsyntax is
   ([(= ?expected ?actual)]
-   (! (spec/is= {:expected (syntax/text ?expected)
-                 :line (syntax/line ?expected)
-                 :form (syntax/text ?actual)
-                 :actual ?actual})))
+   (spec/is= {:expected (syntax/text ?expected)
+              :line (syntax/line ?expected)
+              :form (syntax/text ?actual)
+              :actual ?actual}))
   ([?expr]
-   (! (spec/is {:form (syntax/text ?expr)
-                :line (syntax/line ?expr)
-                :actual ?expr}))))
+   (spec/is {:form (syntax/text ?expr)
+             :line (syntax/line ?expr)
+             :actual ?expr})))
 
 (defsyntax signature?
   ([?expected ?name]
-   (! (spec/signature? {:expected (syntax/text ?expected)
-                        :name (syntax/text ?name)
-                        :line (syntax/line ?name)}))))
+   (spec/signature? {:expected (syntax/text ?expected)
+                     :name (syntax/text ?name)
+                     :line (syntax/line ?name)})))
 
 (defsyntax runtime-error?
   ([?expected ?expr]
@@ -56,42 +50,32 @@
 
 (defsyntax fails?
   ([?expected ?expr]
-   (! (spec/fails? {:expected (syntax/text ?expected)
-                    :form (syntax/text ?expr)
-                    :line (syntax/line ?expr)
-                    :failure (! (io/catch (io/then (io/done unit)
-                                                   (fn [_] (io/map (fn [_] nil) ?expr)))
-                                          (fn [failure] (io/done (some failure)))))}))))
+   (spec/fails? {:expected (syntax/text ?expected)
+                 :form (syntax/text ?expr)
+                 :line (syntax/line ?expr)
+                 :failure (recover (let [_ ?expr] nil)
+                            failure (some failure))})))
 
 (defsyntax with-commands
   ([?script ?first ?body ...]
-   (let [result (! (io/catch
-                     (io/then (spec/with-commands {:script (syntax/text ?script)
-                                                   :line (syntax/line ?script)})
-                              (fn [_] (io/done (spec/do ?first ?body ...))))
-                     (fn [why] (io/then (spec/left-commands) (fn [_] (io/fail why))))))]
-     (spec/do (! (spec/end-commands)) result))))
+   (let [_ (spec/with-commands {:script (syntax/text ?script)
+                                :line (syntax/line ?script)})]
+     (finally (spec/do ?first ?body ...) (spec/end-commands)))))
 
 (defsyntax with-stubs
   ([?stubs ?first ?body ...]
-   (let [result (! (io/catch
-                     (io/then (spec/with-stubs {:stubs (syntax/text ?stubs)
-                                                :line (syntax/line ?stubs)})
-                              (fn [_] (io/done (spec/do ?first ?body ...))))
-                     (fn [why] (io/then (spec/end-stubs) (fn [_] (io/fail why))))))]
-     (spec/do (! (spec/end-stubs)) result))))
+   (let [_ (spec/with-stubs {:stubs (syntax/text ?stubs)
+                             :line (syntax/line ?stubs)})]
+     (finally (spec/do ?first ?body ...) (spec/end-stubs)))))
 
 (defsyntax with-fuel
   ([?fuel ?first ?body ...]
-   (let [result (! (io/catch
-                     (io/then (spec/with-fuel {:fuel (syntax/text ?fuel)
-                                               :line (syntax/line ?fuel)})
-                              (fn [_] (io/done (spec/do ?first ?body ...))))
-                     (fn [why] (io/then (spec/end-fuel) (fn [_] (io/fail why))))))]
-     (spec/do (! (spec/end-fuel)) result))))
+   (let [_ (spec/with-fuel {:fuel (syntax/text ?fuel)
+                            :line (syntax/line ?fuel)})]
+     (finally (spec/do ?first ?body ...) (spec/end-fuel)))))
 
 (defsyntax refused?
   ([?expected ?source]
-   (! (spec/refused? {:expected (syntax/text ?expected)
-                      :source (syntax/text ?source)
-                      :line (syntax/line ?expected)}))))
+   (spec/refused? {:expected (syntax/text ?expected)
+                   :source (syntax/text ?source)
+                   :line (syntax/line ?expected)})))

@@ -1,10 +1,8 @@
-#[cfg(feature = "io")]
-use crate::ast::Hint;
 use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
 use crate::signature::BoundaryType;
 use crate::syntax::SymbolOrigin;
-use crate::typer::{PartialArities, RecoverPatTypes};
+use crate::typer::{EffectfulLambdas, PartialArities, RecoverPatTypes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -86,8 +84,6 @@ pub(crate) enum Op {
     TailCall(u16),
     CallBuiltin(Builtin, u16),
     TailCallBuiltin(Builtin, u16),
-    #[cfg(feature = "io")]
-    WrapIoDone,
     Return,
 }
 
@@ -98,12 +94,14 @@ pub(crate) struct Chunk {
     pub(crate) code: Vec<Op>,
     pub(crate) positions: Vec<Pos>,
     pub(crate) source: Option<Arc<str>>,
+    pub(crate) has_effects: bool,
 }
 
 pub(crate) fn compile_functions(
     defs: &[(Arc<str>, Arc<Lambda>)],
     partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
+    effectful_lambdas: &EffectfulLambdas,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
@@ -112,6 +110,7 @@ pub(crate) fn compile_functions(
         &[],
         partial_arities,
         recover_pat_types,
+        effectful_lambdas,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -124,6 +123,7 @@ pub(crate) fn compile_functions_with_sources(
     sources: &[Option<Arc<str>>],
     partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
+    effectful_lambdas: &EffectfulLambdas,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
@@ -153,6 +153,7 @@ pub(crate) fn compile_functions_with_sources(
             code: Vec::new(),
             positions: Vec::new(),
             source: None,
+            has_effects: false,
         };
         defs.len()
     ];
@@ -165,6 +166,7 @@ pub(crate) fn compile_functions_with_sources(
             &globals,
             partial_arities,
             recover_pat_types,
+            effectful_lambdas,
             &cmd_names,
             &pipe_src_names,
             &mut chunks,
@@ -441,6 +443,7 @@ struct Compiler<'a> {
     globals: &'a BTreeMap<Arc<str>, u32>,
     partial_arities: &'a PartialArities,
     recover_pat_types: &'a RecoverPatTypes,
+    effectful_lambdas: &'a EffectfulLambdas,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
     cmd_names: &'a BTreeSet<Arc<str>>,
     #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
@@ -461,6 +464,7 @@ fn compile_lambda(
     globals: &BTreeMap<Arc<str>, u32>,
     partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
+    effectful_lambdas: &EffectfulLambdas,
     #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
     #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<Arc<str>>,
     chunks: &mut Vec<Chunk>,
@@ -469,6 +473,7 @@ fn compile_lambda(
         globals,
         partial_arities,
         recover_pat_types,
+        effectful_lambdas,
         cmd_names,
         pipe_src_names,
         chunks,
@@ -494,23 +499,17 @@ fn compile_lambda(
         binds: param_binds,
     });
     let params_count = u16::try_from(lambda.params.len()).unwrap_or(u16::MAX);
-    #[cfg(feature = "io")]
-    let wrap_io = matches!(lambda.ret_hint, Some(Hint::Io(_)));
-    #[cfg(not(feature = "io"))]
-    let wrap_io = false;
-    c.emit_expr(&lambda.body, !wrap_io);
+    c.emit_expr(&lambda.body, true);
     c.recur_targets.pop();
-    #[cfg(feature = "io")]
-    if wrap_io {
-        c.emit(Op::WrapIoDone, lambda.body.pos);
-    }
     c.emit(Op::Return, lambda.body.pos);
+    let has_effects = effectful_lambdas.contains(&(std::ptr::from_ref(lambda) as usize));
     Chunk {
         params_count,
         locals_count: c.max_slot,
         code: c.code,
         positions: c.positions,
         source: None,
+        has_effects,
     }
 }
 
@@ -1001,10 +1000,10 @@ impl Compiler<'_> {
                 self.emit(Op::TryOption, pos);
             }
             Kind::Call(items) => {
-                if let Some(&remaining) =
-                    self.partial_arities.get(&(std::ptr::from_ref(e) as usize))
-                {
-                    self.emit_partial(items, remaining, pos);
+                let call_id = std::ptr::from_ref(e) as usize;
+                if let Some(&remaining) = self.partial_arities.get(&call_id) {
+                    let has_effects = self.effectful_lambdas.contains(&call_id);
+                    self.emit_partial(items, remaining, has_effects, pos);
                 } else if let Some(val) = self.try_eval_const(e) {
                     self.emit_const_value(val, pos);
                 } else if let Some(b) = items
@@ -1052,6 +1051,7 @@ impl Compiler<'_> {
                     self.globals,
                     self.partial_arities,
                     self.recover_pat_types,
+                    self.effectful_lambdas,
                     self.cmd_names,
                     self.pipe_src_names,
                     self.chunks,
@@ -1070,7 +1070,7 @@ impl Compiler<'_> {
         }
     }
 
-    fn emit_partial(&mut self, items: &[E], remaining: u16, pos: Pos) {
+    fn emit_partial(&mut self, items: &[E], remaining: u16, has_effects: bool, pos: Pos) {
         let mark_slot = self.next_slot;
         let mut capture_slots = Vec::with_capacity(items.len().saturating_sub(1));
         for item in &items[1..] {
@@ -1096,6 +1096,7 @@ impl Compiler<'_> {
             code,
             positions,
             source: None,
+            has_effects,
         });
         let move_captures = vec![false; capture_slots.len()];
         self.emit(
@@ -1439,6 +1440,7 @@ mod variant_bytecode_tests {
             &[(Arc::from("f"), lambda)],
             &partial,
             &RecoverPatTypes::new(),
+            &EffectfulLambdas::new(),
             #[cfg(feature = "io")]
             &[],
             #[cfg(feature = "pipe")]

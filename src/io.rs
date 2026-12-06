@@ -1,12 +1,12 @@
 use crate::ast::Pos;
 use crate::budget::Limits;
-use crate::eval::{CallFrame, Machine, Program, Stop, VmStep};
+use crate::eval::{CallFrame, Machine, PendingIo, Program, Stop, VmStep};
 use crate::journal::JournalError;
 use crate::signature::{is_boundary_value, BoundaryType, KeyType};
 use crate::types::{Infer, Type};
+use crate::value::Value;
 #[cfg(feature = "pipe")]
-use crate::value::{Callable, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
-use crate::value::{Func, IoVal, Value};
+use crate::value::{Callable, Func, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::CallError;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,8 +46,8 @@ pub enum CommandType {
 impl CommandType {
     /// Builds the `unit` command type (`CommandType::Scalar(BoundaryType::Unit)`).
     ///
-    /// Use this as the return type of fire-and-forget host commands so `^(io _)`
-    /// functions can return `(io unit)` without dummy values.
+    /// Use this as the return type of fire-and-forget host commands so
+    /// functions can return `unit` without dummy values.
     pub fn unit() -> Self {
         CommandType::Scalar(BoundaryType::Unit)
     }
@@ -80,8 +80,8 @@ impl CommandType {
     ///     outcome_ty,
     /// ));
     ///
-    /// let f = declare_with(&dialect, "run", r#"(fn ^(io _) [msg] (! (submit msg)))"#).unwrap();
-    /// assert_eq!(f.signature().to_string(), "(text) -> (io Outcome)");
+    /// let f = declare_with(&dialect, "run", r#"(fn [msg] (submit msg))"#).unwrap();
+    /// assert_eq!(f.signature().to_string(), "(text) -> Outcome ! {io}");
     ///
     /// let args = [Value::text("hello")];
     /// let mut journal = Journal::new();
@@ -153,11 +153,11 @@ impl CommandType {
     /// let f = declare_with(
     ///     &dialect,
     ///     "record_event",
-    ///     r#"(fn ^(io _) [ev]
-    ///          (! (audit/write "signup" {:email (str "" (:email ev)) :ok true})))"#,
+    ///     r#"(fn [ev]
+    ///          (audit/write "signup" {:email (str "" (:email ev)) :ok true}))"#,
     /// )
     /// .unwrap();
-    /// assert_eq!(f.signature().to_string(), "({:email text, ...}) -> (io unit)");
+    /// assert_eq!(f.signature().to_string(), "({:email text, ...}) -> unit ! {io}");
     ///
     /// let args = [Value::record(BTreeMap::from([
     ///     (Arc::from("email"), Value::text("ada@example.test")),
@@ -360,8 +360,6 @@ fn is_any_command_value(v: &Value) -> bool {
                 && variant.payload.as_ref().is_none_or(is_any_command_value)
         }
         Value::Func(_) => false,
-        #[cfg(feature = "io")]
-        Value::Io(_) => false,
         #[cfg(feature = "pipe")]
         Value::Pipe(_) => false,
     }
@@ -656,28 +654,13 @@ pub struct StepOutcome {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum ContFrame {
-    Then(Func),
-    Map(Func),
-    Catch(Func),
-    All {
-        done: Vec<Value>,
-        remaining: Vec<Arc<IoVal>>,
-    },
-    ResumeVm {
-        frames: Vec<CallFrame>,
-        stack: Vec<Value>,
-        wrap_done: bool,
-    },
-}
-
-#[derive(Clone, Debug)]
 pub(crate) struct CachedSnapshot {
     pub(crate) chunks_digest: i64,
     pub(crate) args: Vec<Value>,
     pub(crate) journal: Journal,
     pub(crate) journal_lineage: Option<u64>,
-    pub(crate) conts: Vec<ContFrame>,
+    pub(crate) frames: Vec<CallFrame>,
+    pub(crate) stack: Vec<Value>,
     pub(crate) pending_name: Arc<str>,
     pub(crate) pending_args: Vec<Value>,
     #[cfg(feature = "pipe")]
@@ -686,7 +669,7 @@ pub(crate) struct CachedSnapshot {
 
 /// In-memory continuation cache for [`crate::CompiledFn::step_cached`].
 ///
-/// Holds the suspended continuation stack at the last emitted IO command so
+/// Holds the suspended VM frame stack at the last emitted IO command so
 /// the next step resumes in O(1) when the journal has grown by one matching
 /// entry, falling back to full replay otherwise.
 #[derive(Clone, Debug, Default)]
@@ -724,7 +707,7 @@ pub(crate) fn drive_step(
     program: &Program,
     args: Vec<Value>,
     ret_optional: bool,
-    ret_io: bool,
+    has_io: bool,
     journal: &Journal,
     limits: &ChainLimits<'_>,
 ) -> StepOutcome {
@@ -733,7 +716,7 @@ pub(crate) fn drive_step(
         program,
         args,
         ret_optional,
-        ret_io,
+        has_io,
         journal,
         &mut cache,
         limits,
@@ -744,14 +727,14 @@ pub(crate) fn drive_step_cached(
     program: &Program,
     args: Vec<Value>,
     ret_optional: bool,
-    ret_io: bool,
+    has_io: bool,
     journal: &Journal,
     cache: &mut IoCache,
     limits: &ChainLimits<'_>,
 ) -> StepOutcome {
     let start = limits.fuel_spent;
     let mut m = Machine::with_used(program, &limits.limits, start);
-    if ret_io {
+    if has_io {
         if let Some(resumed) = try_resume_cache(
             &mut m,
             program,
@@ -770,52 +753,25 @@ pub(crate) fn drive_step_cached(
         }
     }
     cache.snapshot = None;
-    let result = if !ret_io {
-        match m.call_top(args.clone()) {
+    let result = if !has_io {
+        match m.call_top(args) {
             Ok(val) => finish_pure(val, ret_optional, journal),
             Err(stop) => Err(map_stop(stop)),
         }
     } else {
-        match m.call_top_step(args.clone()) {
-            Ok(VmStep::Done(Value::Io(io))) => drive_io(
-                &mut m,
-                program,
-                &args,
-                io.0,
-                Vec::new(),
-                0,
-                ret_optional,
-                journal,
-                Journal::new(),
-                cache,
-                limits.max_steps,
-            ),
-            Ok(VmStep::Done(_)) => Err(CallError::Body {
-                reason: "IO function did not return an io value".to_string(),
-                pos: Pos::default(),
-                source: None,
-            }),
-            Ok(VmStep::Await {
-                io, frames, stack, ..
-            }) => drive_io(
-                &mut m,
-                program,
-                &args,
-                io,
-                vec![ContFrame::ResumeVm {
-                    frames,
-                    stack,
-                    wrap_done: false,
-                }],
-                0,
-                ret_optional,
-                journal,
-                Journal::new(),
-                cache,
-                limits.max_steps,
-            ),
-            Err(stop) => Err(map_stop(stop)),
-        }
+        let initial = m.call_top_step(args.clone());
+        drive_vm_steps(
+            &mut m,
+            program,
+            &args,
+            initial,
+            0,
+            ret_optional,
+            journal,
+            Journal::new(),
+            cache,
+            limits.max_steps,
+        )
     };
     let fuel_used = m.used.saturating_sub(start);
     m.release_all();
@@ -826,341 +782,24 @@ pub(crate) fn drive_step_batch(
     program: &Program,
     args: Vec<Value>,
     ret_optional: bool,
-    ret_io: bool,
+    has_io: bool,
     journal: &Journal,
     limits: &ChainLimits<'_>,
 ) -> BatchStepOutcome {
-    let start = limits.fuel_spent;
-    let mut m = Machine::with_used(program, &limits.limits, start);
-    let result = if !ret_io {
-        match m.call_top(args) {
-            Ok(val) => finish_pure(val, ret_optional, journal).map(|r| match r {
-                StepResult::Done(v) => BatchStepResult::Done(v),
-                StepResult::Command { index, command } => {
-                    BatchStepResult::Commands(vec![IndexedCommand { index, command }])
-                }
-                #[cfg(feature = "pipe")]
-                StepResult::Pipe { index, terminal } => {
-                    BatchStepResult::Pipes(vec![IndexedPipe { index, terminal }])
-                }
-            }),
-            Err(stop) => Err(map_stop(stop)),
-        }
-    } else {
-        let mut cmd_index = 0usize;
-        let mut batch = Vec::new();
-        #[cfg(feature = "pipe")]
-        let mut batch_pipes = Vec::new();
-        let top_step = m.call_top_step(args);
-        match resolve_vm_step_batch(
-            &mut m,
-            program,
-            top_step,
-            false,
-            "IO function did not return an io value",
-            journal,
-            &mut cmd_index,
-            &mut batch,
-            #[cfg(feature = "pipe")]
-            &mut batch_pipes,
-            limits.max_steps,
-        ) {
-            Ok(IoVal::Done(v)) => {
-                if cmd_index < journal.len() {
-                    Err(CallError::Journal {
-                        index: cmd_index,
-                        reason: "journal has extra entries after function completed".to_string(),
-                    })
-                } else {
-                    Ok(BatchStepResult::Done(wrap_optional(v, ret_optional)))
-                }
-            }
-            Ok(IoVal::Fail(msg)) => Err(CallError::IoError(msg.to_string())),
-            Ok(_) => {
-                #[cfg(feature = "pipe")]
-                if !batch_pipes.is_empty() && batch.is_empty() {
-                    let fuel_used = m.used.saturating_sub(start);
-                    m.release_all();
-                    return BatchStepOutcome {
-                        result: Ok(BatchStepResult::Pipes(batch_pipes)),
-                        fuel_used,
-                    };
-                }
-                Ok(BatchStepResult::Commands(batch))
-            }
-            Err(e) => Err(e),
-        }
-    };
-    let fuel_used = m.used.saturating_sub(start);
-    m.release_all();
-    BatchStepOutcome { result, fuel_used }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_vm_step_batch(
-    m: &mut Machine<'_, '_>,
-    program: &Program,
-    mut step_res: Result<VmStep, Stop>,
-    wrap_done: bool,
-    not_io_reason: &str,
-    journal: &Journal,
-    cmd_index: &mut usize,
-    batch: &mut Vec<IndexedCommand>,
-    #[cfg(feature = "pipe")] batch_pipes: &mut Vec<IndexedPipe>,
-    max_steps: usize,
-) -> Result<IoVal, CallError> {
-    loop {
-        match step_res.map_err(map_stop)? {
-            VmStep::Done(val) => {
-                if wrap_done {
-                    return Ok(IoVal::Done(val));
-                }
-                let Value::Io(next_io) = val else {
-                    return Err(CallError::Body {
-                        reason: not_io_reason.to_string(),
-                        pos: Pos::default(),
-                        source: None,
-                    });
-                };
-                return reduce_batch(
-                    m,
-                    program,
-                    next_io.0,
-                    journal,
-                    cmd_index,
-                    batch,
-                    #[cfg(feature = "pipe")]
-                    batch_pipes,
-                    max_steps,
-                );
-            }
-            VmStep::Await {
-                io, frames, stack, ..
-            } => match reduce_batch(
-                m,
-                program,
-                io,
-                journal,
-                cmd_index,
-                batch,
-                #[cfg(feature = "pipe")]
-                batch_pipes,
-                max_steps,
-            )? {
-                IoVal::Done(v) => {
-                    step_res = m.resume_frames_step(frames, stack, v);
-                }
-                IoVal::Fail(s) => {
-                    m.release_suspended_frames(&frames);
-                    return Ok(IoVal::Fail(s));
-                }
-                other => {
-                    m.release_suspended_frames(&frames);
-                    return Ok(other);
-                }
-            },
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn reduce_batch(
-    m: &mut Machine<'_, '_>,
-    program: &Program,
-    cur: Arc<IoVal>,
-    journal: &Journal,
-    cmd_index: &mut usize,
-    batch: &mut Vec<IndexedCommand>,
-    #[cfg(feature = "pipe")] batch_pipes: &mut Vec<IndexedPipe>,
-    max_steps: usize,
-) -> Result<IoVal, CallError> {
-    match cur.as_ref() {
-        IoVal::Done(v) => Ok(IoVal::Done(v.clone())),
-        IoVal::Fail(s) => Ok(IoVal::Fail(s.clone())),
-        IoVal::Command { name, args } => {
-            let idx = *cmd_index;
-            if idx >= max_steps {
-                return Err(CallError::Steps);
-            }
-            *cmd_index += 1;
-            let Some(entry) = journal.entries().get(idx) else {
-                batch.push(IndexedCommand {
-                    index: idx,
-                    command: Command {
-                        name: name.to_string(),
-                        args: args.clone(),
-                    },
-                });
-                return Ok(IoVal::Command {
-                    name: name.clone(),
-                    args: args.clone(),
-                });
-            };
-            replay_entry(m, program, idx, name, args, entry)
+    let outcome = drive_step(program, args, ret_optional, has_io, journal, limits);
+    let result = outcome.result.map(|r| match r {
+        StepResult::Done(v) => BatchStepResult::Done(v),
+        StepResult::Command { index, command } => {
+            BatchStepResult::Commands(vec![IndexedCommand { index, command }])
         }
         #[cfg(feature = "pipe")]
-        IoVal::Pipe(terminal) => {
-            let idx = *cmd_index;
-            if idx >= max_steps {
-                return Err(CallError::Steps);
-            }
-            *cmd_index += 1;
-            let jcmd = terminal.to_journal_command();
-            let Some(entry) = journal.entries().get(idx) else {
-                batch_pipes.push(IndexedPipe {
-                    index: idx,
-                    terminal: terminal.clone(),
-                });
-                return Ok(IoVal::Pipe(terminal.clone()));
-            };
-            replay_pipe_entry(m, idx, terminal, &jcmd, entry)
+        StepResult::Pipe { index, terminal } => {
+            BatchStepResult::Pipes(vec![IndexedPipe { index, terminal }])
         }
-        IoVal::Then(inner, k) => {
-            m.spend(1).map_err(map_stop)?;
-            match reduce_batch(
-                m,
-                program,
-                inner.clone(),
-                journal,
-                cmd_index,
-                batch,
-                #[cfg(feature = "pipe")]
-                batch_pipes,
-                max_steps,
-            )? {
-                IoVal::Done(v) => {
-                    m.spend(1).map_err(map_stop)?;
-                    let step_res = m.apply_step(&Value::Func(k.clone()), vec![v], Pos::default());
-                    resolve_vm_step_batch(
-                        m,
-                        program,
-                        step_res,
-                        false,
-                        "io/then continuation did not return an io value",
-                        journal,
-                        cmd_index,
-                        batch,
-                        #[cfg(feature = "pipe")]
-                        batch_pipes,
-                        max_steps,
-                    )
-                }
-                IoVal::Fail(s) => Ok(IoVal::Fail(s)),
-                other => Ok(IoVal::Then(Arc::new(other), k.clone())),
-            }
-        }
-        IoVal::Map(inner, f) => {
-            m.spend(1).map_err(map_stop)?;
-            match reduce_batch(
-                m,
-                program,
-                inner.clone(),
-                journal,
-                cmd_index,
-                batch,
-                #[cfg(feature = "pipe")]
-                batch_pipes,
-                max_steps,
-            )? {
-                IoVal::Done(v) => {
-                    m.spend(1).map_err(map_stop)?;
-                    let step_res = m.apply_step(&Value::Func(f.clone()), vec![v], Pos::default());
-                    resolve_vm_step_batch(
-                        m,
-                        program,
-                        step_res,
-                        true,
-                        "",
-                        journal,
-                        cmd_index,
-                        batch,
-                        #[cfg(feature = "pipe")]
-                        batch_pipes,
-                        max_steps,
-                    )
-                }
-                IoVal::Fail(s) => Ok(IoVal::Fail(s)),
-                other => Ok(IoVal::Map(Arc::new(other), f.clone())),
-            }
-        }
-        IoVal::Catch(inner, h) => {
-            m.spend(1).map_err(map_stop)?;
-            match reduce_batch(
-                m,
-                program,
-                inner.clone(),
-                journal,
-                cmd_index,
-                batch,
-                #[cfg(feature = "pipe")]
-                batch_pipes,
-                max_steps,
-            )? {
-                IoVal::Done(v) => Ok(IoVal::Done(v)),
-                IoVal::Fail(s) => {
-                    m.spend(1).map_err(map_stop)?;
-                    let step_res = m.apply_step(
-                        &Value::Func(h.clone()),
-                        vec![Value::Text(s)],
-                        Pos::default(),
-                    );
-                    resolve_vm_step_batch(
-                        m,
-                        program,
-                        step_res,
-                        false,
-                        "io/catch handler did not return an io value",
-                        journal,
-                        cmd_index,
-                        batch,
-                        #[cfg(feature = "pipe")]
-                        batch_pipes,
-                        max_steps,
-                    )
-                }
-                other => Ok(IoVal::Catch(Arc::new(other), h.clone())),
-            }
-        }
-        IoVal::All(items) => {
-            m.spend(1).map_err(map_stop)?;
-            let mut done_vals = Vec::with_capacity(items.len());
-            let mut pending_items = Vec::new();
-            for item in items {
-                match reduce_batch(
-                    m,
-                    program,
-                    item.clone(),
-                    journal,
-                    cmd_index,
-                    batch,
-                    #[cfg(feature = "pipe")]
-                    batch_pipes,
-                    max_steps,
-                )? {
-                    IoVal::Done(v) => {
-                        if pending_items.is_empty() {
-                            done_vals.push(v);
-                        } else {
-                            pending_items.push(Arc::new(IoVal::Done(v)));
-                        }
-                    }
-                    IoVal::Fail(s) => return Ok(IoVal::Fail(s)),
-                    other => {
-                        if pending_items.is_empty() {
-                            for dv in done_vals.drain(..) {
-                                pending_items.push(Arc::new(IoVal::Done(dv)));
-                            }
-                        }
-                        pending_items.push(Arc::new(other));
-                    }
-                }
-            }
-            if pending_items.is_empty() {
-                Ok(IoVal::Done(Value::list(done_vals)))
-            } else {
-                Ok(IoVal::All(pending_items))
-            }
-        }
+    });
+    BatchStepOutcome {
+        result,
+        fuel_used: outcome.fuel_used,
     }
 }
 
@@ -1203,54 +842,50 @@ fn try_resume_cache(
             command,
         }));
     };
-    for c in &snap.conts {
-        if let ContFrame::ResumeVm { frames, .. } = c {
-            if let Err(stop) = m.charge_suspended_frames(frames) {
-                return Some(Err(map_stop(stop)));
-            }
-        }
+    if let Err(stop) = m.charge_suspended_frames(&snap.frames) {
+        return Some(Err(map_stop(stop)));
     }
-    #[cfg(feature = "pipe")]
-    if let Some(terminal) = &snap.pending_pipe {
-        let jcmd = Command {
-            name: snap.pending_name.to_string(),
-            args: snap.pending_args.clone(),
-        };
-        let next_io = match replay_pipe_entry(m, prev_len, terminal, &jcmd, entry) {
-            Ok(io_val) => io_val,
-            Err(e) => return Some(Err(e)),
-        };
-        return Some(drive_io(
+    let replayed = {
+        #[cfg(feature = "pipe")]
+        if let Some(terminal) = &snap.pending_pipe {
+            let jcmd = Command {
+                name: snap.pending_name.to_string(),
+                args: snap.pending_args.clone(),
+            };
+            replay_pipe_entry(m, prev_len, terminal, &jcmd, entry)
+        } else {
+            replay_entry(
+                m,
+                program,
+                prev_len,
+                &snap.pending_name,
+                &snap.pending_args,
+                entry,
+            )
+        }
+        #[cfg(not(feature = "pipe"))]
+        replay_entry(
             m,
             program,
-            args,
-            Arc::new(next_io),
-            snap.conts,
-            prev_len + 1,
-            ret_optional,
-            journal,
-            snap.journal,
-            cache,
-            max_steps,
-        ));
-    }
-    let next_io = match replay_entry(
-        m,
-        program,
-        prev_len,
-        &snap.pending_name,
-        &snap.pending_args,
-        entry,
-    ) {
-        Ok(io_val) => io_val,
-        Err(e) => return Some(Err(e)),
+            prev_len,
+            &snap.pending_name,
+            &snap.pending_args,
+            entry,
+        )
     };
-    Some(drive_io(
+    let next_step = match replayed {
+        Ok(Ok(val)) => m.resume_frames_step(snap.frames, snap.stack, val),
+        Ok(Err(fail_val)) => m.resume_frames_fail(snap.frames, snap.stack, fail_val),
+        Err(e) => {
+            m.release_suspended_frames(&snap.frames);
+            return Some(Err(e));
+        }
+    };
+    Some(drive_vm_steps(
         m,
         program,
         args,
-        Arc::new(next_io),
-        snap.conts,
+        next_step,
         prev_len + 1,
         ret_optional,
         journal,
@@ -1292,46 +927,12 @@ fn map_stop(stop: Stop) -> CallError {
     }
 }
 
-fn step_to_io(
-    step: Result<VmStep, Stop>,
-    conts: &mut Vec<ContFrame>,
-    wrap_done: bool,
-    not_io_reason: &str,
-) -> Result<Arc<IoVal>, CallError> {
-    match step.map_err(map_stop)? {
-        VmStep::Done(val) => {
-            if wrap_done {
-                return Ok(Arc::new(IoVal::Done(val)));
-            }
-            let Value::Io(next_io) = val else {
-                return Err(CallError::Body {
-                    reason: not_io_reason.to_string(),
-                    pos: Pos::default(),
-                    source: None,
-                });
-            };
-            Ok(next_io.0)
-        }
-        VmStep::Await {
-            io, frames, stack, ..
-        } => {
-            conts.push(ContFrame::ResumeVm {
-                frames,
-                stack,
-                wrap_done,
-            });
-            Ok(io)
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn drive_io(
+fn drive_vm_steps(
     m: &mut Machine<'_, '_>,
     program: &Program,
     args: &[Value],
-    mut cur: Arc<IoVal>,
-    mut conts: Vec<ContFrame>,
+    mut step_res: Result<VmStep, Stop>,
     mut cmd_index: usize,
     ret_optional: bool,
     journal: &Journal,
@@ -1340,187 +941,111 @@ fn drive_io(
     max_steps: usize,
 ) -> Result<StepResult, CallError> {
     loop {
-        match cur.as_ref() {
-            IoVal::Then(inner, k) => {
-                m.spend(1).map_err(map_stop)?;
-                conts.push(ContFrame::Then(k.clone()));
-                cur = inner.clone();
-            }
-            IoVal::Map(inner, f) => {
-                m.spend(1).map_err(map_stop)?;
-                conts.push(ContFrame::Map(f.clone()));
-                cur = inner.clone();
-            }
-            IoVal::Catch(inner, h) => {
-                m.spend(1).map_err(map_stop)?;
-                conts.push(ContFrame::Catch(h.clone()));
-                cur = inner.clone();
-            }
-            IoVal::Fail(err_msg) => {
-                let mut handler = None;
-                while let Some(frame) = conts.pop() {
-                    match frame {
-                        ContFrame::Catch(h) => {
-                            handler = Some(h);
-                            break;
-                        }
-                        ContFrame::ResumeVm { frames, .. } => {
-                            m.release_suspended_frames(&frames);
-                        }
-                        _ => {}
-                    }
-                }
-                let Some(h) = handler else {
-                    return Err(CallError::IoError(err_msg.to_string()));
-                };
-                m.spend(1).map_err(map_stop)?;
-                let step = m.apply_step(
-                    &Value::Func(h),
-                    vec![Value::Text(err_msg.clone())],
-                    Pos::default(),
-                );
-                cur = step_to_io(
-                    step,
-                    &mut conts,
-                    false,
-                    "io/catch handler did not return an io value",
-                )?;
-            }
-            IoVal::All(items) => {
-                m.spend(1).map_err(map_stop)?;
-                if items.is_empty() {
-                    cur = Arc::new(IoVal::Done(Value::list(Vec::new())));
-                } else {
-                    let mut rem: Vec<Arc<IoVal>> = items[1..].iter().rev().cloned().collect();
-                    let first = items[0].clone();
-                    conts.push(ContFrame::All {
-                        done: Vec::with_capacity(items.len()),
-                        remaining: std::mem::take(&mut rem),
+        match step_res.map_err(map_stop)? {
+            VmStep::Done(v) => {
+                if cmd_index < journal.len() {
+                    return Err(CallError::Journal {
+                        index: cmd_index,
+                        reason: "journal has extra entries after function completed".to_string(),
                     });
-                    cur = first;
                 }
+                return Ok(StepResult::Done(wrap_optional(v, ret_optional)));
             }
-            IoVal::Done(v) => {
-                let Some(frame) = conts.pop() else {
-                    if cmd_index < journal.len() {
-                        return Err(CallError::Journal {
-                            index: cmd_index,
-                            reason: "journal has extra entries after function completed"
-                                .to_string(),
-                        });
-                    }
-                    return Ok(StepResult::Done(wrap_optional(v.clone(), ret_optional)));
-                };
-                match frame {
-                    ContFrame::Then(k) => {
-                        m.spend(1).map_err(map_stop)?;
-                        let step = m.apply_step(&Value::Func(k), vec![v.clone()], Pos::default());
-                        cur = step_to_io(
-                            step,
-                            &mut conts,
-                            false,
-                            "io/then continuation did not return an io value",
-                        )?;
-                    }
-                    ContFrame::Map(f) => {
-                        m.spend(1).map_err(map_stop)?;
-                        let step = m.apply_step(&Value::Func(f), vec![v.clone()], Pos::default());
-                        cur = step_to_io(step, &mut conts, true, "")?;
-                    }
-                    ContFrame::Catch(_) => {
-                        cur = Arc::new(IoVal::Done(v.clone()));
-                    }
-                    ContFrame::All {
-                        mut done,
-                        mut remaining,
-                    } => {
-                        done.push(v.clone());
-                        if let Some(next_io) = remaining.pop() {
-                            conts.push(ContFrame::All { done, remaining });
-                            cur = next_io;
-                        } else {
-                            cur = Arc::new(IoVal::Done(Value::list(done)));
-                        }
-                    }
-                    ContFrame::ResumeVm {
-                        frames,
-                        stack,
-                        wrap_done,
-                    } => {
-                        let step = m.resume_frames_step(frames, stack, v.clone());
-                        cur = step_to_io(
-                            step,
-                            &mut conts,
-                            wrap_done,
-                            "IO function did not return an io value",
-                        )?;
-                    }
-                }
-            }
-            IoVal::Command {
-                name,
-                args: cmd_args,
+            VmStep::Suspend {
+                pending,
+                frames,
+                stack,
+                ..
             } => {
                 if cmd_index >= max_steps {
+                    m.release_suspended_frames(&frames);
                     return Err(CallError::Steps);
                 }
-                let Some(entry) = journal.entries().get(cmd_index) else {
-                    let have = snap_journal.len();
-                    if cmd_index > have {
-                        snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
+                match pending {
+                    PendingIo::Command {
+                        name,
+                        args: cmd_args,
+                    } => {
+                        let Some(entry) = journal.entries().get(cmd_index) else {
+                            let have = snap_journal.len();
+                            if cmd_index > have {
+                                snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
+                            }
+                            cache.snapshot = Some(CachedSnapshot {
+                                chunks_digest: program.chunks_digest,
+                                args: args.to_vec(),
+                                journal: snap_journal,
+                                journal_lineage: Some(journal.lineage()),
+                                frames,
+                                stack,
+                                pending_name: Arc::clone(&name),
+                                pending_args: cmd_args.clone(),
+                                #[cfg(feature = "pipe")]
+                                pending_pipe: None,
+                            });
+                            return Ok(StepResult::Command {
+                                index: cmd_index,
+                                command: Command {
+                                    name: name.to_string(),
+                                    args: cmd_args,
+                                },
+                            });
+                        };
+                        match replay_entry(m, program, cmd_index, &name, &cmd_args, entry) {
+                            Ok(Ok(val)) => {
+                                cmd_index += 1;
+                                step_res = m.resume_frames_step(frames, stack, val);
+                            }
+                            Ok(Err(fail_val)) => {
+                                cmd_index += 1;
+                                step_res = m.resume_frames_fail(frames, stack, fail_val);
+                            }
+                            Err(e) => {
+                                m.release_suspended_frames(&frames);
+                                return Err(e);
+                            }
+                        }
                     }
-                    cache.snapshot = Some(CachedSnapshot {
-                        chunks_digest: program.chunks_digest,
-                        args: args.to_vec(),
-                        journal: snap_journal,
-                        journal_lineage: Some(journal.lineage()),
-                        conts,
-                        pending_name: name.clone(),
-                        pending_args: cmd_args.clone(),
-                        #[cfg(feature = "pipe")]
-                        pending_pipe: None,
-                    });
-                    return Ok(StepResult::Command {
-                        index: cmd_index,
-                        command: Command {
-                            name: name.to_string(),
-                            args: cmd_args.clone(),
-                        },
-                    });
-                };
-                let next_io = replay_entry(m, program, cmd_index, name, cmd_args, entry)?;
-                cmd_index += 1;
-                cur = Arc::new(next_io);
-            }
-            #[cfg(feature = "pipe")]
-            IoVal::Pipe(terminal) => {
-                if cmd_index >= max_steps {
-                    return Err(CallError::Steps);
+                    #[cfg(feature = "pipe")]
+                    PendingIo::Pipe(terminal) => {
+                        let jcmd = terminal.to_journal_command();
+                        let Some(entry) = journal.entries().get(cmd_index) else {
+                            let have = snap_journal.len();
+                            if cmd_index > have {
+                                snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
+                            }
+                            cache.snapshot = Some(CachedSnapshot {
+                                chunks_digest: program.chunks_digest,
+                                args: args.to_vec(),
+                                journal: snap_journal,
+                                journal_lineage: Some(journal.lineage()),
+                                frames,
+                                stack,
+                                pending_name: Arc::from(jcmd.name.as_str()),
+                                pending_args: jcmd.args,
+                                pending_pipe: Some(terminal.clone()),
+                            });
+                            return Ok(StepResult::Pipe {
+                                index: cmd_index,
+                                terminal,
+                            });
+                        };
+                        match replay_pipe_entry(m, cmd_index, &terminal, &jcmd, entry) {
+                            Ok(Ok(val)) => {
+                                cmd_index += 1;
+                                step_res = m.resume_frames_step(frames, stack, val);
+                            }
+                            Ok(Err(fail_val)) => {
+                                cmd_index += 1;
+                                step_res = m.resume_frames_fail(frames, stack, fail_val);
+                            }
+                            Err(e) => {
+                                m.release_suspended_frames(&frames);
+                                return Err(e);
+                            }
+                        }
+                    }
                 }
-                let jcmd = terminal.to_journal_command();
-                let Some(entry) = journal.entries().get(cmd_index) else {
-                    let have = snap_journal.len();
-                    if cmd_index > have {
-                        snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
-                    }
-                    cache.snapshot = Some(CachedSnapshot {
-                        chunks_digest: program.chunks_digest,
-                        args: args.to_vec(),
-                        journal: snap_journal,
-                        journal_lineage: Some(journal.lineage()),
-                        conts,
-                        pending_name: Arc::from(jcmd.name.as_str()),
-                        pending_args: jcmd.args,
-                        pending_pipe: Some(terminal.clone()),
-                    });
-                    return Ok(StepResult::Pipe {
-                        index: cmd_index,
-                        terminal: terminal.clone(),
-                    });
-                };
-                let next_io = replay_pipe_entry(m, cmd_index, terminal, &jcmd, entry)?;
-                cmd_index += 1;
-                cur = Arc::new(next_io);
             }
         }
     }
@@ -1533,7 +1058,7 @@ fn replay_entry(
     name: &Arc<str>,
     args: &[Value],
     entry: &JournalEntry,
-) -> Result<IoVal, CallError> {
+) -> Result<Result<Value, Value>, CallError> {
     if entry.command != name.as_ref() {
         return Err(CallError::Journal {
             index,
@@ -1555,9 +1080,13 @@ fn replay_entry(
             reason: format!("command `{name}` is not registered"),
         });
     };
+    if let Some(fail_val) = &entry.failed {
+        m.alloc(fail_val.heap_bytes()).map_err(map_stop)?;
+        return Ok(Err(fail_val.clone()));
+    }
     if let Some(err_msg) = &entry.error {
         m.alloc(err_msg.len()).map_err(map_stop)?;
-        return Ok(IoVal::Fail(Arc::from(err_msg.as_str())));
+        return Ok(Err(Value::Text(Arc::from(err_msg.as_str()))));
     }
     if !sig.ret.matches_value(&entry.result) {
         return Err(CallError::ResultType {
@@ -1566,7 +1095,7 @@ fn replay_entry(
         });
     }
     m.alloc(entry.result.heap_bytes()).map_err(map_stop)?;
-    Ok(IoVal::Done(entry.result.clone()))
+    Ok(Ok(entry.result.clone()))
 }
 
 #[cfg(feature = "pipe")]
@@ -1576,7 +1105,7 @@ fn replay_pipe_entry(
     terminal: &PipeTerminal,
     jcmd: &Command,
     entry: &JournalEntry,
-) -> Result<IoVal, CallError> {
+) -> Result<Result<Value, Value>, CallError> {
     if entry.command != jcmd.name {
         return Err(CallError::Journal {
             index,
@@ -1592,9 +1121,13 @@ fn replay_pipe_entry(
             reason: format!("command `{}` arguments diverged from journal", jcmd.name),
         });
     }
+    if let Some(fail_val) = &entry.failed {
+        m.alloc(fail_val.heap_bytes()).map_err(map_stop)?;
+        return Ok(Err(fail_val.clone()));
+    }
     if let Some(err_msg) = &entry.error {
         m.alloc(err_msg.len()).map_err(map_stop)?;
-        return Ok(IoVal::Fail(Arc::from(err_msg.as_str())));
+        return Ok(Err(Value::Text(Arc::from(err_msg.as_str()))));
     }
     if !terminal.matches_result(&entry.result) {
         return Err(CallError::ResultType {
@@ -1603,7 +1136,7 @@ fn replay_pipe_entry(
         });
     }
     m.alloc(entry.result.heap_bytes()).map_err(map_stop)?;
-    Ok(IoVal::Done(entry.result.clone()))
+    Ok(Ok(entry.result.clone()))
 }
 
 #[cfg(feature = "pipe")]
@@ -1617,46 +1150,19 @@ pub(crate) fn drive_step_func(
     let start = limits.fuel_spent;
     let mut m = Machine::with_used(program, &limits.limits, start);
     let mut cache = IoCache::new();
-    let result = match m.apply_step(&Value::Func(func.clone()), args.clone(), Pos::default()) {
-        Ok(VmStep::Done(Value::Io(io))) => drive_io(
-            &mut m,
-            program,
-            &args,
-            io.0,
-            Vec::new(),
-            0,
-            false,
-            journal,
-            Journal::new(),
-            &mut cache,
-            limits.max_steps,
-        ),
-        Ok(VmStep::Done(_)) => Err(CallError::Body {
-            reason: "IO function did not return an io value".to_string(),
-            pos: Pos::default(),
-            source: None,
-        }),
-        Ok(VmStep::Await {
-            io, frames, stack, ..
-        }) => drive_io(
-            &mut m,
-            program,
-            &args,
-            io,
-            vec![ContFrame::ResumeVm {
-                frames,
-                stack,
-                wrap_done: false,
-            }],
-            0,
-            false,
-            journal,
-            Journal::new(),
-            &mut cache,
-            limits.max_steps,
-        ),
-        Err(stop) => Err(map_stop(stop)),
-    };
+    let initial = m.apply_step(&Value::Func(func.clone()), args.clone(), Pos::default());
+    let result = drive_vm_steps(
+        &mut m,
+        program,
+        &args,
+        initial,
+        0,
+        false,
+        journal,
+        Journal::new(),
+        &mut cache,
+        limits.max_steps,
+    );
     let fuel_used = m.used.saturating_sub(start);
     m.release_all();
     StepOutcome { result, fuel_used }
@@ -1697,7 +1203,6 @@ fn encode_journal_value(v: &Value) -> Value {
         ),
         Value::Func(f) => encode_journal_func(f),
         Value::Pipe(p) => encode_journal_pipe(&p.0),
-        Value::Io(io) => encode_journal_io(&io.0),
     }
 }
 
@@ -1715,42 +1220,6 @@ fn encode_journal_func(f: &Func) -> Value {
         }
         Callable::PipeSource(name) => {
             Value::tuple(vec![Value::text("pipe_source"), Value::Text(name.clone())])
-        }
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn encode_journal_io(io: &IoVal) -> Value {
-    match io {
-        IoVal::Done(v) => Value::tuple(vec![Value::text("io/done"), encode_journal_value(v)]),
-        IoVal::Fail(s) => Value::tuple(vec![Value::text("io/fail"), Value::Text(s.clone())]),
-        IoVal::Command { name, args } => Value::tuple(vec![
-            Value::text("io/cmd"),
-            Value::Text(name.clone()),
-            Value::list(args.iter().map(encode_journal_value).collect()),
-        ]),
-        IoVal::Then(inner, k) => Value::tuple(vec![
-            Value::text("io/then"),
-            encode_journal_io(inner),
-            encode_journal_func(k),
-        ]),
-        IoVal::Map(inner, f) => Value::tuple(vec![
-            Value::text("io/map"),
-            encode_journal_io(inner),
-            encode_journal_func(f),
-        ]),
-        IoVal::Catch(inner, h) => Value::tuple(vec![
-            Value::text("io/catch"),
-            encode_journal_io(inner),
-            encode_journal_func(h),
-        ]),
-        IoVal::All(items) => Value::tuple(vec![
-            Value::text("io/all"),
-            Value::list(items.iter().map(|i| encode_journal_io(i)).collect()),
-        ]),
-        IoVal::Pipe(term) => {
-            let cmd = term.to_journal_command();
-            Value::tuple(vec![Value::text(&cmd.name), Value::list(cmd.args)])
         }
     }
 }
@@ -1870,7 +1339,7 @@ fn is_pure_data_value(v: &Value) -> bool {
                 && !variant.tag.is_empty()
                 && variant.payload.as_ref().is_none_or(is_pure_data_value)
         }
-        Value::Func(_) | Value::Io(_) | Value::Pipe(_) => false,
+        Value::Func(_) | Value::Pipe(_) => false,
     }
 }
 

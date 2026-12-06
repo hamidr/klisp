@@ -87,126 +87,33 @@ fn io_sig(name: &str, source: &str) -> String {
 }
 
 #[cfg(feature = "io")]
-fn io_refused(name: &str, source: &str) -> String {
-    let d = io_dialect();
-    match crate::compile_with(&d, name, source) {
-        Ok(c) => panic!("`{source}` was accepted as {}", c.signature),
-        Err(diag) => diag.render(name, source),
-    }
-}
-
-#[cfg(feature = "io")]
 #[test]
-fn io_await_typing_infers_bang_and_io_await_and_lifts_non_io_return() {
+fn io_effect_typing_infers_io_row_for_commands_and_higher_order_callbacks() {
+    assert_eq!(io_sig("f", "(fn [x] (fetch x))"), "(int) -> text ! {io}");
     assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (! (fetch x)))"),
-        "(int) -> (io text)"
+        io_sig("f", "(fn [x] (+ (get_balance x) 1))"),
+        "(int) -> int ! {io}"
     );
-    assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (io/await (fetch x)))"),
-        "(int) -> (io text)"
-    );
-    assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (+ (! (get_balance x)) 1))"),
-        "(int) -> (io int)"
-    );
-    assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (+ (io/await (get_balance x)) 1))"),
-        "(int) -> (io int)"
-    );
-    assert_eq!(io_sig("f", "(fn ^(io _) [x] (+ x 1))"), "(int) -> (io int)");
+    assert_eq!(io_sig("f", "(fn [x] (+ x 1))"), "(int) -> int");
     assert_eq!(
         io_sig(
             "f",
-            "(fn ^(io _) [a b]
-               (let [xs (! (io/both (get_balance a) (get_balance b)))]
-                 (fold (fn [x acc] (+ x acc)) 0 xs)))"
-        ),
-        "(int, int) -> (io int)"
-    );
-}
-
-#[cfg(feature = "io")]
-#[test]
-fn io_await_typing_preserves_explicit_io_return_without_double_wrapping() {
-    assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (fetch x))"),
-        "(int) -> (io text)"
-    );
-    assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (io/done (+ x 1)))"),
-        "(int) -> (io int)"
-    );
-    assert_eq!(
-        io_sig("f", "(fn ^(io _) [x] (io/done (+ (! (get_balance x)) 1)))"),
-        "(int) -> (io int)"
-    );
-}
-
-#[cfg(feature = "io")]
-#[test]
-fn io_await_typing_allows_bang_inside_higher_order_closures_in_io_scope() {
-    assert_eq!(
-        io_sig(
-            "f",
-            "(fn ^(io _) [a b]
-               (fold (fn [uid acc] (+ acc (! (get_balance uid))))
+            "(fn [a b]
+               (fold (fn [uid acc] (+ acc (get_balance uid)))
                      0
                      (cons a (cons b '()))))"
         ),
-        "(int, int) -> (io int)"
+        "(int, int) -> int ! {io}"
     );
     assert_eq!(
         io_sig(
             "f",
-            "(fn ^(io _) [x]
-               (let [items (map (fn [id] (io/await (get_balance id))) (cons x '()))]
+            "(fn [x]
+               (let [items (map (fn [id] (get_balance id)) (cons x '()))]
                  (match (car items) nil 0 (some v) v)))"
         ),
-        "(int) -> (io int)"
+        "(int) -> int ! {io}"
     );
-}
-
-#[cfg(feature = "io")]
-#[test]
-fn io_await_typing_refuses_bang_and_io_await_outside_io_scope_and_non_io_arg() {
-    let err_bang = io_refused("f", "(fn [x] (! (fetch x)))");
-    assert!(
-        err_bang.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
-        "{err_bang}"
-    );
-    let err_await = io_refused("f", "(fn [x] (io/await (fetch x)))");
-    assert!(
-        err_await.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
-        "{err_await}"
-    );
-    let err_closure = io_refused(
-        "f",
-        "(fn [x] (fold (fn [uid acc] (+ acc (! (get_balance uid)))) 0 (cons x '())))",
-    );
-    assert!(
-        err_closure.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
-        "{err_closure}"
-    );
-    let err_non_io = io_refused("f", "(fn ^(io _) [x] (! (+ x 1)))");
-    assert!(
-        err_non_io.contains("expected (io _), found int"),
-        "{err_non_io}"
-    );
-    #[cfg(feature = "modules")]
-    {
-        let mod_src = r#"
-(def bad_helper (fn [x] (! (get_balance x))))
-(def entry (fn ^(io _) [x] (bad_helper x)))
-"#;
-        let mod_err = crate::declare_module(&io_dialect(), "m", mod_src)
-            .unwrap_err()
-            .render("m", mod_src);
-        assert!(
-            mod_err.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
-            "{mod_err}"
-        );
-    }
 }
 
 #[cfg(feature = "pipe")]
@@ -359,46 +266,43 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     );
     // Effectful operator & terminals
     assert_eq!(
-        pipe_core_ret(
-            "f",
-            "(fn [] (pipe/eval_map (pipe/once 1) (fn [id] (fetch id))))"
-        ),
+        pipe_core_ret("f", "(fn [] (pipe/map (pipe/once 1) (fn [id] (fetch id))))"),
         "(pipe text)"
     );
     assert_eq!(
         pipe_sig(
             "f",
-            "(fn ^(io _) [n]
+            "(fn [n]
                (let [p (pipe/take (pipe/iterate n (fn [x] (+ x 1))) 5)
-                     [sum cnt] (! (pipe/fold p [0 0] (fn [acc x] (let [[s c] acc] [(+ s x) (+ c 1)]))))]
+                     [sum cnt] (pipe/fold p [0 0] (fn [acc x] (let [[s c] acc] [(+ s x) (+ c 1)])))]
                  (+ sum cnt)))"
         ),
-        "(int) -> (io int)"
+        "(int) -> int ! {io}"
     );
     assert_eq!(
         pipe_sig(
             "f",
-            "(fn ^(io _) [n]
-               (let [xs (! (pipe/collect (pipe/once (+ n 1))))]
+            "(fn [n]
+               (let [xs (pipe/collect (pipe/once (+ n 1)))]
                  (fold (fn [x acc] (+ x acc)) 0 xs)))"
         ),
-        "(int) -> (io int)"
+        "(int) -> int ! {io}"
     );
     assert_eq!(
-        pipe_sig("f", "(fn ^(io _) [url] (! (pipe/first (sse_events url))))"),
-        "(text) -> (io int?)"
+        pipe_sig("f", "(fn [url] (pipe/first (sse_events url)))"),
+        "(text) -> int? ! {io}"
     );
     assert_eq!(
-        pipe_sig("f", "(fn ^(io _) [url] (! (pipe/count (sse_events url))))"),
-        "(text) -> (io int)"
+        pipe_sig("f", "(fn [url] (pipe/count (sse_events url)))"),
+        "(text) -> int ! {io}"
     );
     assert_eq!(
         pipe_sig(
             "f",
-            "(fn ^(io _) [n]
+            "(fn [n]
                (pipe/for_each (pipe/once (+ n 1)) (fn [id] (fetch id))))"
         ),
-        "(int) -> (io int)"
+        "(int) -> int ! {io}"
     );
 }
 
@@ -427,122 +331,105 @@ fn pipe_type_rules_equatability_and_boundary_support() {
     (pipe/take (pipe/filter (pipe/iterate start (fn [x] (+ x 1))) (fn [x] (> x 0))) 5)))
 
 (def run_stream
-  (fn ^(io _) [start]
-    (! (pipe/fold (build_stream start) 0 (fn [acc x] (+ acc x))))))
+  (fn [start]
+    (pipe/fold (build_stream start) 0 (fn [acc x] (+ acc x)))))
 "#;
         let module = crate::declare_module(&pipe_dialect(), "m", mod_src).unwrap();
         let build = module.get("build_stream").unwrap();
         assert_eq!(build.signature().to_string(), "(int) -> (pipe int)");
         let run = module.get("run_stream").unwrap();
-        assert_eq!(run.signature().to_string(), "(int) -> (io int)");
+        assert_eq!(run.signature().to_string(), "(int) -> int ! {io}");
     }
 }
 
 #[cfg(feature = "pipe")]
 #[test]
-fn pipe_type_rules_callback_purity_enforcement() {
-    // Pure stream callbacks must reject `!` and `io/await` even inside a `^(io _)` function
+fn pipe_type_rules_allow_io_and_fail_in_every_stage_callback() {
     for (op, expr) in [
         (
             "pipe/iterate",
-            "(fn ^(io _) [x] (pipe/count (pipe/iterate x (fn [a] (! (get_balance a))))))",
+            "(fn [x] (pipe/count (pipe/iterate x (fn [a] (get_balance a)))))",
         ),
         (
             "pipe/unfold",
-            "(fn ^(io _) [x] (pipe/count (pipe/unfold x (fn [s] (some [(! (get_balance s)) s])))))",
+            "(fn [x] (pipe/count (pipe/unfold x (fn [s] (some [(get_balance s) s])))))",
         ),
         (
             "pipe/map",
-            "(fn ^(io _) [x] (pipe/count (pipe/map (pipe/once x) (fn [a] (! (get_balance a))))))",
+            "(fn [x] (pipe/count (pipe/map (pipe/once x) (fn [a] (get_balance a)))))",
         ),
         (
             "pipe/filter",
-            "(fn ^(io _) [x] (pipe/count (pipe/filter (pipe/once x) (fn [a] (> (io/await (get_balance a)) 0)))))",
+            "(fn [x] (pipe/count (pipe/filter (pipe/once x) (fn [a] (> (get_balance a) 0)))))",
         ),
         (
             "pipe/filter_map",
-            "(fn ^(io _) [x] (pipe/count (pipe/filter_map (pipe/once x) (fn [a] (some (! (get_balance a)))))))",
+            "(fn [x] (pipe/count (pipe/filter_map (pipe/once x) (fn [a] (some (get_balance a))))))",
         ),
         (
             "pipe/flat_map",
-            "(fn ^(io _) [x] (pipe/count (pipe/flat_map (pipe/once x) (fn [a] (pipe/once (! (get_balance a)))))))",
+            "(fn [x] (pipe/count (pipe/flat_map (pipe/once x) (fn [a] (pipe/once (get_balance a))))))",
         ),
         (
             "pipe/scan",
-            "(fn ^(io _) [x] (pipe/count (pipe/scan (pipe/once x) 0 (fn [acc a] (+ acc (! (get_balance a)))))))",
+            "(fn [x] (pipe/count (pipe/scan (pipe/once x) 0 (fn [acc a] (+ acc (get_balance a))))))",
         ),
         (
             "pipe/take_while",
-            "(fn ^(io _) [x] (pipe/count (pipe/take_while (pipe/once x) (fn [a] (> (! (get_balance a)) 0)))))",
+            "(fn [x] (pipe/count (pipe/take_while (pipe/once x) (fn [a] (> (get_balance a) 0)))))",
         ),
         (
             "pipe/fold",
-            "(fn ^(io _) [x] (pipe/fold (pipe/once x) 0 (fn [acc a] (+ acc (! (get_balance a))))))",
+            "(fn [x] (pipe/fold (pipe/once x) 0 (fn [acc a] (+ acc (get_balance a)))))",
         ),
     ] {
-        let err = pipe_refused("f", expr);
-        assert!(
-            err.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
-            "expected purity error for {op}, got: {err}"
-        );
-    }
-
-    // `pipe/eval_map` and `pipe/for_each` allow `^(io _)` callbacks using `!`
-    assert_eq!(
-        pipe_sig(
-            "f",
-            "(fn ^(io _) [x]
-               (let [p (pipe/eval_map (pipe/once (+ x 1))
-                                      (fn ^(io _) [id] (+ (! (get_balance id)) 10)))]
-                 (! (pipe/fold p 0 (fn [acc v] (+ acc v))))))"
-        ),
-        "(int) -> (io int)"
-    );
-    assert_eq!(
-        pipe_sig(
-            "f",
-            "(fn ^(io _) [x]
-               (! (pipe/for_each (pipe/once (+ x 1))
-                                 (fn ^(io _) [id] (! (fetch id))))))"
-        ),
-        "(int) -> (io int)"
-    );
-}
-
-#[cfg(feature = "pipe")]
-#[test]
-fn given_await_inside_pure_pipe_callback_partial_arg_when_inferred_then_purity_rejects_it() {
-    for (op, expr) in [
-        (
-            "pipe/map",
-            "(fn ^(io _) [x] (pipe/count (pipe/map (pipe/once x) (partial + (! (get_balance x))))))",
-        ),
-        (
-            "pipe/filter",
-            "(fn ^(io _) [x] (pipe/count (pipe/filter (pipe/once x) (partial < (io/await (get_balance x))))))",
-        ),
-        (
-            "pipe/fold",
-            "(fn ^(io _) [x] (pipe/fold (pipe/once x) 0 (partial (fn [k acc a] (+ k (+ acc a))) (! (get_balance x)))))",
-        ),
-    ] {
-        let err = pipe_refused("f", expr);
-        assert!(
-            err.contains("`!` / `io/await` requires a function hinted `^(io _)`"),
-            "expected purity error for {op}, got: {err}"
+        assert_eq!(
+            pipe_sig("f", expr),
+            "(int) -> int ! {io}",
+            "expected io effect on {op}"
         );
     }
 
     assert_eq!(
         pipe_sig(
             "f",
-            "(fn ^(io _) [x]
-               (let [add_fetched (fn ^(io _) [base id] (+ base (! (get_balance id))))
-                     p (pipe/eval_map (pipe/once (+ x 1))
-                                      (partial add_fetched (! (get_balance x))))]
-                 (! (pipe/fold p 0 +))))"
+            "(fn [x]
+               (let [p (pipe/map (pipe/once (+ x 1))
+                                 (fn [id] (if (< id 0) (fail \"neg\") (+ (get_balance id) 10))))]
+                 (pipe/fold p 0 (fn [acc v] (+ acc v)))))"
         ),
-        "(int) -> (io int)"
+        "(int) -> int ! {io, fail text}"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn [x]
+               (let [p (pipe/map (pipe/once (+ x 1))
+                                 (fn [id] (if (< id 0) (fail \"neg\") id)))]
+                 (recover (pipe/fold p 0 (fn [acc v] (+ acc v)))
+                   _ 0)))"
+        ),
+        "(int) -> int ! {io}"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn [x]
+               (pipe/for_each (pipe/once (+ x 1))
+                              (fn [id] (fetch id))))"
+        ),
+        "(int) -> int ! {io}"
+    );
+    assert_eq!(
+        pipe_sig(
+            "f",
+            "(fn [x]
+               (let [add_fetched (fn [base id] (+ base (get_balance id)))
+                     p (pipe/map (pipe/once (+ x 1))
+                                 (partial add_fetched (get_balance x)))]
+                 (pipe/fold p 0 +)))"
+        ),
+        "(int) -> int ! {io}"
     );
 }
 
@@ -780,24 +667,7 @@ fn given_unit_type_class_constraints_when_checked_then_eq_allowed_and_num_ord_ke
 
 #[cfg(feature = "io")]
 #[test]
-fn given_io_compound_hints_when_declared_then_payload_is_checked_and_direct_style_works() {
-    assert_eq!(
-        sig("io_unit", r#"(fn ^(io unit) [] unit)"#),
-        "() -> (io unit)"
-    );
-    assert_eq!(
-        sig("io_text", r#"(fn ^(io text) [] "ok")"#),
-        "() -> (io text)"
-    );
-    assert_eq!(sig("io_wild", r#"(fn ^(io _) [] 42)"#), "() -> (io int)");
-    assert_eq!(
-        sig(
-            "io_opt",
-            r#"(fn ^(io (option text)) [^bool b] (if b (some "ok") nil))"#
-        ),
-        "(bool) -> (io text?)"
-    );
-
+fn given_io_commands_with_return_hints_when_declared_then_payload_and_io_effect_are_checked() {
     let d = crate::Dialect::new()
         .command(crate::CommandSig::new(
             "notify",
@@ -810,63 +680,17 @@ fn given_io_compound_hints_when_declared_then_payload_is_checked_and_direct_styl
             crate::CommandType::Scalar(crate::BoundaryType::Text),
         ));
 
-    let f_unit = crate::declare_with(
-        &d,
-        "do_notify",
-        r#"(fn ^(io unit) [^text msg] (! (notify msg)))"#,
-    )
-    .expect("^(io unit) direct-style should compile");
-    assert_eq!(f_unit.signature().to_string(), "(text) -> (io unit)");
+    let f_unit = crate::declare_with(&d, "do_notify", r#"(fn ^unit [^text msg] (notify msg))"#)
+        .expect("^unit direct-style should compile");
+    assert_eq!(f_unit.signature().to_string(), "(text) -> unit ! {io}");
 
     let f_text = crate::declare_with(
         &d,
         "do_fetch",
-        r#"(fn ^(io text) [^text k] (let [v (! (fetch k))] (str "got:" v)))"#,
+        r#"(fn ^text [^text k] (let [v (fetch k)] (str "got:" v)))"#,
     )
-    .expect("^(io text) direct-style should compile");
-    assert_eq!(f_text.signature().to_string(), "(text) -> (io text)");
-
-    let f_pure_io = crate::declare("pure_io_text", r#"(fn ^(io text) [^text s] (str "hi " s))"#)
-        .expect("^(io text) pure body should auto-wrap");
-    let step = f_pure_io.step(
-        &[crate::Value::text("ada")],
-        &crate::Journal::new(),
-        &crate::ChainLimits::unbounded(10_000),
-    );
-    assert_eq!(
-        step.result.unwrap(),
-        crate::StepResult::Done(crate::Value::text("hi ada"))
-    );
-
-    let bad_payload = refused("bad_io_payload", r#"(fn ^(io text) [^int x] x)"#);
-    assert!(
-        bad_payload.contains("hinted ^(io text)") && bad_payload.contains("(io int)"),
-        "{bad_payload}"
-    );
-
-    let bad_unit = refused("bad_io_unit", r#"(fn ^(io unit) [] "nope")"#);
-    assert!(
-        bad_unit.contains("hinted ^(io unit)") && bad_unit.contains("(io text)"),
-        "{bad_unit}"
-    );
-
-    for src in [
-        r#"(fn [^(io text) x] x)"#,
-        r#"(fn [^(io _) x] x)"#,
-        r#"(fn ^(list (io text)) [x] x)"#,
-        r#"(fn ^(option (io int)) [x] x)"#,
-        r#"(fn ^[(io int) text] [x] x)"#,
-        r#"(fn ^(map text (io int)) [x] x)"#,
-        r#"(fn ^{:k (io int)} [x] x)"#,
-        r#"(fn [^(open {:k (io int)}) x] x)"#,
-        r#"(fn ^(io (io int)) [] 1)"#,
-    ] {
-        let err = refused("io_disallowed", src);
-        assert!(err.contains("io"), "{src} -> {err}");
-    }
-
-    let io_open_ret = refused("io_open_ret", r#"(fn ^(io (open {:email text})) [x] x)"#);
-    assert!(io_open_ret.contains("open"), "{io_open_ret}");
+    .expect("^text direct-style should compile");
+    assert_eq!(f_text.signature().to_string(), "(text) -> text ! {io}");
 }
 
 #[cfg(feature = "pipe")]
@@ -888,9 +712,6 @@ fn given_pipe_compound_hints_when_declared_then_pipe_types_unify() {
         r#"(fn ^(pipe (open {:email text})) [p] p)"#,
     );
     assert!(bad_pipe_ret.contains("open"), "{bad_pipe_ret}");
-
-    let bad_pipe_io = refused("pipe_io", r#"(fn [^(pipe (io int)) p] p)"#);
-    assert!(bad_pipe_io.contains("io"), "{bad_pipe_io}");
 }
 
 #[test]

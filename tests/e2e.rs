@@ -362,12 +362,12 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
     };
 
     let io_src = r#"
-(defn adjust_cart ^(io _) [^text item]
+(defn adjust_cart [^text item]
   (let [cart (-> {"apple" 10 "pear" 20}
                  (assoc "plum" 30))
-        m1 (update cart "apple" (fn [v] (+ v (! (fetch_delta "apple")))))
-        m2 (update_or m1 item 5 (fn [v] (+ v (io/await (fetch_delta item)))))
-        bonus (! (io/catch (fetch_bonus item) (fn [_err] (io/done 3))))]
+        m1 (update cart "apple" (fn [v] (+ v (fetch_delta "apple"))))
+        m2 (update_or m1 item 5 (fn [v] (+ v (fetch_delta item))))
+        bonus (recover (fetch_bonus item) _ 3)]
     (if_let [total (some-> (get m2 item)
                            (add_apple m2 bonus))]
       total
@@ -376,8 +376,8 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
 (defn add_apple [v m bonus]
   (some (+ (+ v (get_or m "apple" 0)) bonus)))
 
-(defn fetch_both ^(io _) [^text a ^text b]
-  (fold (fn [x acc] (+ acc x)) 0 (! (io/both (fetch_delta a) (fetch_delta b)))))
+(defn fetch_both [^text a ^text b]
+  (+ (fetch_delta a) (fetch_delta b)))
 "#;
 
     let dialect = Dialect::new()
@@ -465,24 +465,21 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
 
     let batch_args = [Value::text("a"), Value::text("b")];
     let mut batch_journal = Journal::new();
-    match fetch_both
-        .step_batch(&batch_args, &batch_journal, &limits)
-        .result
-    {
-        Ok(BatchStepResult::Commands(cmds)) => {
-            assert_eq!(cmds.len(), 2);
-            batch_journal.push(
-                cmds[0].command.name.clone(),
-                cmds[0].command.args.clone(),
-                Value::Int(11),
-            );
-            batch_journal.push(
-                cmds[1].command.name.clone(),
-                cmds[1].command.args.clone(),
-                Value::Int(31),
-            );
+    for reply in [11, 31] {
+        match fetch_both
+            .step_batch(&batch_args, &batch_journal, &limits)
+            .result
+        {
+            Ok(BatchStepResult::Commands(cmds)) => {
+                assert_eq!(cmds.len(), 1);
+                batch_journal.push(
+                    cmds[0].command.name.clone(),
+                    cmds[0].command.args.clone(),
+                    Value::Int(reply),
+                );
+            }
+            other => panic!("expected 1 command, got {other:?}"),
         }
-        other => panic!("expected 2 batched commands, got {other:?}"),
     }
     match fetch_both
         .step_batch(&batch_args, &batch_journal, &limits)
@@ -502,7 +499,7 @@ fn given_pipe_blueprint_with_prelude_threading_when_stepped_then_fused_stages_an
         PipeTerminal, StepResult,
     };
 
-    let source = r##"(fn ^(io _) []
+    let source = r##"(fn []
   (let [allowed (set/union #{"a" "b"} (set/conj #{} "c"))
         labels (assoc {"a" "alpha"} "b" "beta" "c" "gamma")]
     (-> (events)

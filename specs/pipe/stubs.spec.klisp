@@ -5,12 +5,12 @@
 (deftest stubbed-pipe-sources
   (testing "a stub answers a pipe source with its elements"
     (with-stubs {numbers (fn [n] (doubled n))}
-      (is (= 9 (! (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x))))))
-      (is (= '(5 10) (! (pipe/collect (numbers 5)))))))
+      (is (= 9 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))
+      (is (= '(5 10) (pipe/collect (numbers 5))))))
   (testing "stage commands are answered by stubs too"
     (with-stubs {numbers (fn [n] '(1 2 3))
                  post (fn [user body] (if (= body "two") 500 200))}
       (is (= '(200 500 200)
-             (! (pipe/collect
-                  (pipe/eval_map (numbers 0)
-                                 (fn [x] (post "ops" (if (= x 2) "two" "other")))))))))))
+             (pipe/collect
+                  (pipe/map (numbers 0)
+                                 (fn [x] (post "ops" (if (= x 2) "two" "other"))))))))))
