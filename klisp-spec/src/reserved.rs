@@ -110,7 +110,7 @@ fn symbol_name(node: &Syntax) -> Option<String> {
     }
 }
 
-fn unannotated(items: &[Syntax]) -> impl Iterator<Item = &Syntax> {
+pub(crate) fn unannotated(items: &[Syntax]) -> impl Iterator<Item = &Syntax> {
     let mut skip = false;
     items.iter().filter(move |item| {
         let hint = match &item.kind {

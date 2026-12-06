@@ -10,6 +10,7 @@ use closure::Closure;
 use requires::Requirement;
 
 mod closure;
+mod coverage;
 mod deftest;
 mod harness;
 mod literal;
@@ -21,7 +22,9 @@ mod requires;
 mod reserved;
 mod script;
 mod stubs;
+mod written;
 
+pub use coverage::{Coverage, Gap, UNCOVERED_FILE, coverage, coverage_harness};
 pub use harness::{Entry, harness, trials};
 
 /// Outcome of declaring one spec file as a module.

@@ -21,3 +21,8 @@ tokio = { version = "1.44", features = ["rt"], optional = true }
 [[test]]
 name = "specs"
 harness = false
+
+[[test]]
+name = "coverage"
+harness = false
+required-features = ["pipe"]
