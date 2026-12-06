@@ -13,11 +13,11 @@
 //!
 //! `:help` lists the commands.
 
-use clojure_reader::edn::{self, Edn};
 #[cfg(feature = "modules")]
 use klisp::declare_module;
 use klisp::{
-    declare_with, CallError, CompiledFn, Diagnostic, Dialect, Limits, Value, DEFAULT_FUEL,
+    declare_with, format_syntax, parse_form, scan_balanced_form, CallError, CompiledFn, Diagnostic,
+    Dialect, Limits, SourceLimits, SyntaxKind, Value, DEFAULT_FUEL,
 };
 #[cfg(feature = "io")]
 use klisp::{
@@ -139,22 +139,27 @@ fn balanced(text: &str) -> bool {
 }
 
 fn parse_args(text: &str) -> Result<Vec<Value>, String> {
+    let limits = SourceLimits::default();
     let mut rest = text;
     let mut out = Vec::new();
     while !rest.trim().is_empty() {
-        let (form, next) = edn::read(rest).map_err(|e| format!("cannot read arguments: {e}"))?;
-        out.push(match &form {
-            Edn::Int(n) => Value::Int(*n),
-            Edn::Double(x) => Value::Float(x.into_inner()),
-            Edn::Bool(b) => Value::Bool(*b),
-            Edn::Str(s) => Value::text(s),
-            other => {
+        let len = scan_balanced_form(rest, limits)
+            .map_err(|e| format!("cannot read arguments: {}", e.message))?;
+        let form = parse_form(&rest[..len], limits)
+            .map_err(|e| format!("cannot read arguments: {}", e.message))?;
+        out.push(match &form.kind {
+            SyntaxKind::Int(n) => Value::Int(*n),
+            SyntaxKind::Float(x) => Value::Float(*x),
+            SyntaxKind::Bool(b) => Value::Bool(*b),
+            SyntaxKind::Str(s) => Value::text(s.as_ref()),
+            _ => {
                 return Err(format!(
-                    "argument `{other}` is not an int, float, bool or text"
+                    "argument `{}` is not an int, float, bool or text",
+                    format_syntax(&form)
                 ))
             }
         });
-        rest = next;
+        rest = &rest[len..];
     }
     Ok(out)
 }
