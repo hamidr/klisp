@@ -766,6 +766,10 @@ impl FormDepth {
 /// levels as [`SourceLimits::max_nesting`] describes, and places the error at
 /// the delimiter, quote, tag or discard that crosses the limit.
 ///
+/// Stored-text loaders (`edn_codec::check_text_limits` for artifacts,
+/// `CompiledFn`, `Journal`, and `IoCache`) call this check and reduce its
+/// `Diagnostic` error to their own `TooDeep` variant.
+///
 /// `clojure_reader` reads a standalone `'` as a symbol, so for text read
 /// without `ReaderInput` a quote counts one level more than the reader
 /// nests, never fewer.

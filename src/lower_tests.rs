@@ -906,16 +906,23 @@ fn given_quoted_lists_whose_brackets_fit_but_brackets_plus_quotes_do_not_when_pa
 #[test]
 fn given_tens_of_thousands_of_quotes_when_parsed_or_declared_then_they_are_refused_without_crashing(
 ) {
-    let limits = crate::SourceLimits::default();
-    for quotes in ["'".repeat(60_000), vec!["'"; 30_000].join(" ")] {
-        let err = crate::parse_form(&format!("{quotes}(1)"), limits).unwrap_err();
-        assert!(err.message.contains("levels deep"), "{}", err.message);
-        let source = format!("(fn [] {quotes}(1))");
-        let Err(err) = crate::declare("deep", &source) else {
-            panic!("expected a run of quotes to be refused");
-        };
-        assert!(err.message.contains("levels deep"), "{}", err.message);
-    }
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let limits = crate::SourceLimits::default();
+            for quotes in ["'".repeat(60_000), vec!["'"; 30_000].join(" ")] {
+                let err = crate::parse_form(&format!("{quotes}(1)"), limits).unwrap_err();
+                assert!(err.message.contains("levels deep"), "{}", err.message);
+                let source = format!("(fn [] {quotes}(1))");
+                let Err(err) = crate::declare("deep", &source) else {
+                    panic!("expected a run of quotes to be refused");
+                };
+                assert!(err.message.contains("levels deep"), "{}", err.message);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -998,16 +1005,23 @@ fn given_brackets_quotes_tags_and_discards_at_the_limit_when_parsed_then_one_mor
 #[test]
 fn given_tens_of_thousands_of_tags_or_discards_when_declared_then_they_are_refused_without_crashing(
 ) {
-    let tags = format!("(fn [] {}1)", "#a ".repeat(21_000));
-    let discards = format!("{}{}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
-    for source in [tags, discards] {
-        let err = crate::parse_form(&source, crate::SourceLimits::default()).unwrap_err();
-        assert!(err.message.contains("levels deep"), "{}", err.message);
-        let Err(err) = crate::declare("deep", &source) else {
-            panic!("expected a chain of tags or discards to be refused");
-        };
-        assert!(err.message.contains("levels deep"), "{}", err.message);
-    }
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let tags = format!("(fn [] {}1)", "#a ".repeat(21_000));
+            let discards = format!("{}{}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
+            for source in [tags, discards] {
+                let err = crate::parse_form(&source, crate::SourceLimits::default()).unwrap_err();
+                assert!(err.message.contains("levels deep"), "{}", err.message);
+                let Err(err) = crate::declare("deep", &source) else {
+                    panic!("expected a chain of tags or discards to be refused");
+                };
+                assert!(err.message.contains("levels deep"), "{}", err.message);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]
@@ -1307,4 +1321,219 @@ proptest::proptest! {
             reparsed.kind
         );
     }
+
+    #[test]
+    fn given_random_token_stream_when_checked_by_source_and_loader_scanners_then_no_accepted_tree_exceeds_limit(
+        tokens in proptest::collection::vec(0usize..24, 1..=40),
+        spaces in proptest::collection::vec(0u8..4, 1..=40),
+        max_nesting in 1usize..=6,
+    ) {
+        const TOKENS: &[&str] = &[
+            "(", ")", "[", "]", "{", "}", "#{", " ' ", "#a", "#b", "#_", "#_",
+            "#a", "x", "1", "\"s\"", "\"a(b\"", ";c\n", "\\(", "\\x", ",", ":k", "'(", "' ",
+        ];
+        let mut src = String::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            src.push_str(TOKENS[tok]);
+            if spaces.get(i).copied().unwrap_or(1) != 0 {
+                src.push(' ');
+            }
+        }
+        let limits = crate::SourceLimits {
+            max_nesting,
+            ..crate::SourceLimits::default()
+        };
+        let oracle_src = format!("{}\n0", src.replace('\'', "#q"));
+        let oracle_depth = reader_max_depth(&oracle_src);
+        let parsed = crate::parse_form(&src, limits);
+        let nest_refused = matches!(&parsed, Err(e) if e.message.contains("levels deep"));
+        if !nest_refused {
+            proptest::prop_assert!(
+                oracle_depth <= max_nesting,
+                "source pre-scan undercounted: max_nesting={max_nesting} oracle_depth={oracle_depth} src={src:?}"
+            );
+            if let Ok(form) = &parsed {
+                let sd = syntax_tree_depth(form);
+                proptest::prop_assert!(
+                    sd <= max_nesting,
+                    "Syntax tree exceeded limit: max_nesting={max_nesting} depth={sd} src={src:?}"
+                );
+            }
+        }
+        if crate::syntax::check_nesting(&src, max_nesting).is_ok() {
+            let loader_depth = reader_max_depth(&src);
+            proptest::prop_assert!(
+                loader_depth <= max_nesting,
+                "loader scanner undercounted: max_nesting={max_nesting} loader_depth={loader_depth} src={src:?}"
+            );
+        }
+    }
+}
+
+fn reader_node_depth(n: &clojure_reader::parse::Node) -> usize {
+    use clojure_reader::parse::NodeKind;
+    let lead = n
+        .leading_discards
+        .iter()
+        .map(|d| 1 + reader_node_depth(&d.0))
+        .max()
+        .unwrap_or(0);
+    let trail = |t: &[clojure_reader::parse::Discard]| {
+        t.iter()
+            .map(|d| 2 + reader_node_depth(&d.0))
+            .max()
+            .unwrap_or(0)
+    };
+    let own = match &n.kind {
+        NodeKind::List(c, t) | NodeKind::Vector(c, t) | NodeKind::Set(c, t) => {
+            (1 + c.iter().map(reader_node_depth).max().unwrap_or(0)).max(trail(t))
+        }
+        NodeKind::Map(e, t) => (1 + e
+            .iter()
+            .map(|(k, v)| reader_node_depth(k).max(reader_node_depth(v)))
+            .max()
+            .unwrap_or(0))
+        .max(trail(t)),
+        NodeKind::Tagged(_, _, inner) => 1 + reader_node_depth(inner),
+        _ => 0,
+    };
+    own.max(lead)
+}
+
+fn reader_max_depth(text: &str) -> usize {
+    use clojure_reader::parse::{parse, NodeKind, SourceReader};
+    let mut reader = SourceReader::new(text);
+    let mut max = 0;
+    loop {
+        match parse(&mut reader) {
+            Ok(node) => {
+                let blank = text[node.span.0.ptr..node.span.1.ptr]
+                    .trim_matches(|c: char| c == ',' || c.is_whitespace())
+                    .is_empty();
+                if matches!(node.kind, NodeKind::Nil) && blank && node.leading_discards.is_empty() {
+                    return max;
+                }
+                max = max.max(reader_node_depth(&node));
+            }
+            Err(_) => return max,
+        }
+    }
+}
+
+fn syntax_tree_depth(s: &crate::Syntax) -> usize {
+    use crate::SyntaxKind;
+    match &s.kind {
+        SyntaxKind::Quote(i) => 1 + syntax_tree_depth(i),
+        SyntaxKind::List(c) | SyntaxKind::Vector(c) | SyntaxKind::Set(c) => {
+            1 + c.iter().map(syntax_tree_depth).max().unwrap_or(0)
+        }
+        SyntaxKind::Map(e) => {
+            1 + e
+                .iter()
+                .map(|(k, v)| syntax_tree_depth(k).max(syntax_tree_depth(v)))
+                .max()
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+#[test]
+fn given_table_of_nesting_shapes_and_loaders_on_512k_stack_then_limits_hold_without_overflow() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let cap = 8usize;
+            let at_cap: Vec<(&str, String)> = vec![
+                ("list", format!("{}1{}", "(".repeat(cap), ")".repeat(cap))),
+                ("vector", format!("{}1{}", "[".repeat(cap), "]".repeat(cap))),
+                ("set", format!("{}1{}", "#{".repeat(cap), "}".repeat(cap))),
+                ("map", format!("{}1{}", "{:k ".repeat(cap), "}".repeat(cap))),
+                ("quote", format!("{}1", "' ".repeat(cap))),
+                ("tag", format!("{}1", "#a ".repeat(cap))),
+                (
+                    "discard",
+                    format!("{}{}2", "#_ ".repeat(cap), "1 ".repeat(cap)),
+                ),
+                (
+                    "string-brackets",
+                    format!("[{}]", "\"((([[[{{{\" ".repeat(cap * 4)),
+                ),
+                (
+                    "comment-brackets",
+                    format!(";{}\n[1]", "([{".repeat(cap * 4)),
+                ),
+                (
+                    "char-brackets",
+                    format!("[{}]", "\\( \\[ \\{ ".repeat(cap * 4)),
+                ),
+            ];
+            for (name, src) in at_cap {
+                assert!(
+                    crate::syntax::check_nesting(&src, cap).is_ok(),
+                    "{name} at cap={cap} should pass: {src}"
+                );
+            }
+            let over_cap: Vec<(&str, String)> = vec![
+                (
+                    "list",
+                    format!("{}1{}", "(".repeat(cap + 1), ")".repeat(cap + 1)),
+                ),
+                (
+                    "vector",
+                    format!("{}1{}", "[".repeat(cap + 1), "]".repeat(cap + 1)),
+                ),
+                (
+                    "set",
+                    format!("{}1{}", "#{".repeat(cap + 1), "}".repeat(cap + 1)),
+                ),
+                (
+                    "map",
+                    format!("{}1{}", "{:k ".repeat(cap + 1), "}".repeat(cap + 1)),
+                ),
+                ("quote", format!("{}1", "' ".repeat(cap + 1))),
+                ("tag", format!("{}1", "#a ".repeat(cap + 1))),
+                (
+                    "discard",
+                    format!("{}{}2", "#_ ".repeat(cap + 1), "1 ".repeat(cap + 1)),
+                ),
+            ];
+            for (name, src) in over_cap {
+                assert!(
+                    crate::syntax::check_nesting(&src, cap).is_err(),
+                    "{name} over cap={cap} should fail: {src}"
+                );
+            }
+
+            let adversarial = [
+                format!("{}{{}}", "#a ".repeat(21_000)),
+                format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000)),
+                format!("{}1{}", "#a [".repeat(10_000), "]".repeat(10_000)),
+                format!("{} {{}}", "'".repeat(30_000)),
+            ];
+            for text in &adversarial {
+                assert_eq!(
+                    crate::artifact_expanded_text(text),
+                    Err(crate::ArtifactError::TooDeep)
+                );
+                assert_eq!(
+                    crate::CompiledFn::from_artifact_text(text).err(),
+                    Some(crate::ArtifactError::TooDeep)
+                );
+                #[cfg(feature = "io")]
+                {
+                    assert_eq!(
+                        crate::Journal::from_text(text),
+                        Err(crate::JournalError::TooDeep)
+                    );
+                    assert_eq!(
+                        crate::IoCache::from_text(text).err(),
+                        Some(crate::ArtifactError::TooDeep)
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
