@@ -1148,3 +1148,66 @@ fn given_a_defsyntax_template_with_a_quoted_map_value_when_declared_then_it_expa
     );
     assert_eq!(call(&c, vec![]), Value::Int(7));
 }
+
+#[test]
+fn given_a_syntax_prefixed_local_binding_when_declared_then_it_is_refused() {
+    for (label, source) in [
+        ("let", "(fn [] (let [syntax/x 1] syntax/x))"),
+        ("fn param", "(fn [^int syntax/x] syntax/x)"),
+        ("loop", "(fn [] (loop [syntax/x 1] syntax/x))"),
+        (
+            "tuple pattern",
+            "(fn [] (let [[syntax/x _] [1 2]] syntax/x))",
+        ),
+        (
+            "match pattern",
+            "(fn [^int n] (match (some n) nil 0 (some syntax/x) syntax/x))",
+        ),
+        (
+            "record pattern",
+            "(fn [] (let [{:a syntax/x} {:a 1}] syntax/x))",
+        ),
+    ] {
+        let err = crate::declare("f", source).unwrap_err();
+        assert!(
+            err.message.contains("syntax/"),
+            "case `{label}` expected syntax/ refusal, got: {}",
+            err.message
+        );
+    }
+}
+
+#[cfg(feature = "macros")]
+#[test]
+fn given_a_defsyntax_named_with_syntax_prefix_when_declared_then_it_is_refused() {
+    let err = crate::declare_with(
+        &crate::Dialect::new(),
+        "f",
+        "(defsyntax syntax/x ([?a] ?a))\n(fn [] 1)",
+    )
+    .unwrap_err();
+    assert!(
+        err.message.contains("syntax/"),
+        "expected syntax/ refusal, got: {}",
+        err.message
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn given_a_module_def_or_defsyntax_named_with_syntax_prefix_when_declared_then_it_is_refused() {
+    for (label, source) in [
+        ("def", "(def syntax/x (fn [] 1))"),
+        (
+            "defsyntax",
+            "(defsyntax syntax/x ([?a] ?a))\n(def f (fn [] 1))",
+        ),
+    ] {
+        let err = crate::declare_module(&crate::Dialect::new(), "m", source).unwrap_err();
+        assert!(
+            err.message.contains("syntax/"),
+            "case `{label}` expected syntax/ refusal, got: {}",
+            err.message
+        );
+    }
+}

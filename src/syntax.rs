@@ -14,6 +14,8 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
 /// comments do not count.
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
+pub(crate) const SYNTAX_PREFIX: &str = "syntax/";
+
 /// Bounds on source byte size, nesting depth, and decoded pipe operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceLimits {

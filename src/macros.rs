@@ -245,6 +245,12 @@ fn parse_defsyntax(form: &Syntax) -> Result<MacroDef, Diagnostic> {
             name_node.pos,
         ));
     };
+    if name.starts_with(crate::syntax::SYNTAX_PREFIX) {
+        return Err(Diagnostic::new(
+            format!("`{name}` uses the reserved `syntax/` prefix and cannot be defined"),
+            name_node.pos,
+        ));
+    }
     let rule_nodes = &items[2..];
     if rule_nodes.is_empty() {
         return Err(Diagnostic::new(

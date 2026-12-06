@@ -53,6 +53,14 @@ impl<'a> Reservation<'a> {
     }
 
     pub(crate) fn check(self, name: &str, pos: Pos) -> Res<()> {
+        if name.starts_with(crate::syntax::SYNTAX_PREFIX) {
+            return Err(Diagnostic::new(
+                format!(
+                    "`{name}` uses the reserved `syntax/` prefix and cannot be defined or bound"
+                ),
+                pos,
+            ));
+        }
         if !self.names.contains(name) {
             return Ok(());
         }
