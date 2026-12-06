@@ -1575,6 +1575,11 @@ fn decode_boundary_enum(
 /// Hosts can call this when [`CompiledFn::from_artifact_text`] returns
 /// [`ArtifactError::UnsupportedVersion`] after a `klisp` upgrade and
 /// re-declare the function from the returned source string.
+///
+/// Caveat: `:expanded` is plain klisp text without symbol origin tags.
+/// Re-declaring `:expanded` of a function that shadows a builtin around a
+/// prelude macro call does not preserve origin tags, so the shadowed local can
+/// capture names introduced by that prelude macro.
 pub fn artifact_expanded_text(text: &str) -> Result<String, ArtifactError> {
     artifact_expanded_text_with(text, SourceLimits::default())
 }
@@ -1582,6 +1587,9 @@ pub fn artifact_expanded_text(text: &str) -> Result<String, ArtifactError> {
 /// Extracts the macro-free `:expanded` klisp source from a serialized
 /// [`CompiledFn`] artifact under custom [`SourceLimits`], regardless of its
 /// `:version` number.
+///
+/// See [`artifact_expanded_text`] for the plain-text origin-tag caveat when
+/// re-declaring `:expanded`.
 pub fn artifact_expanded_text_with(
     text: &str,
     limits: SourceLimits,

@@ -686,8 +686,13 @@ impl CompiledFn {
     /// Returns the definition as macro-free klisp source.
     ///
     /// Declaring the returned source again requires no macro prelude and
-    /// produces the same [`Signature`] and evaluation behavior, allowing hosts
-    /// to store either the original source or its expansion.
+    /// normally produces the same [`Signature`] and evaluation behavior,
+    /// allowing hosts to store either the original source or its expansion.
+    ///
+    /// Caveat: the returned `:expanded` text is plain klisp source without
+    /// symbol origin tags. Re-declaring `:expanded` of a function that shadows
+    /// a builtin around a prelude macro call does not preserve origin tags, so
+    /// the shadowed local can capture names introduced by that prelude macro.
     pub fn expanded(&self) -> &str {
         &self.expanded
     }

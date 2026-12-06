@@ -25,7 +25,7 @@ struct Io;
 #[doc = include_str!("../docs/guide/pipes.md")]
 struct Pipes;
 
-#[cfg(feature = "macros")]
+#[cfg(all(feature = "macros", feature = "modules"))]
 #[doc = include_str!("../docs/guide/macros.md")]
 struct Macros;
 

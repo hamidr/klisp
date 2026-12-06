@@ -31,6 +31,59 @@ When templates emit `match` arms on `defdata` enums, `defsyntax` preserves
 qualified `Enum/Variant` symbols in pattern positions as constructor heads
 rather than alpha-renaming them as pattern variables.
 
+## Hygiene and definition-site resolution
+
+`defsyntax` hygiene protects both template-introduced binders and free symbols
+in a macro template:
+
+- **Binder hygiene:** local binders introduced by a template (`let`, `fn`,
+  `loop`, `match`) are alpha-renamed so they cannot capture caller variables
+  passed through `?pat` arguments or collide across nested expansions.
+- **Definition-site resolution:** free symbols in a template resolve at their
+  definition origin rather than the caller's local scope:
+  - Host prelude templates resolve in host scope (special forms, builtins, host
+    commands, and prelude macros), never user `defsyntax`, user locals, or
+    module `def`s.
+  - Module `defsyntax` templates resolve in module scope (module `def`s,
+    builtins, host commands, and special forms), skipping caller locals.
+  - Substituted `?pat` arguments keep caller scope, so caller expressions
+    passed into a macro still see caller locals and module `def`s.
+
+Intentional anaphoric macros (referencing an unpassed caller local from a
+template) are not supported; pass values explicitly as `?arg`.
+
+```rust
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new().with_standard_prelude();
+let module = declare_module(
+    &dialect,
+    "hygiene",
+    r#"
+(defsyntax with_helper
+  ([?arg] (+ (helper ?arg) 1)))
+
+(defn helper [n]
+  (+ n 10))
+
+(defn main [x]
+  (let [helper (fn [n] (* n 100))
+        y (+ x 1)]
+    [(with_helper y) (helper y)]))
+"#,
+)
+.expect("valid module");
+
+let out = module
+    .get("main")
+    .unwrap()
+    .call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(
+    out.result.unwrap(),
+    Value::tuple(vec![Value::Int(16), Value::Int(500)])
+);
+```
+
 ## Custom syntax and limits
 
 Register custom macros with `Dialect::prelude`, bound expansion with
