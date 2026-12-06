@@ -402,11 +402,11 @@ fn artifact_version_fallback() {
                    :else         "bronze"))"#,
     )
     .expect("declare tier");
-    let artifact_v2 = orig.to_artifact_text();
-    assert!(artifact_v2.starts_with("{:version 2 "));
+    let artifact_v3 = orig.to_artifact_text();
+    assert!(artifact_v3.starts_with("{:version 3 "));
 
-    for bumped_ver in [0i64, 1, 3, 999] {
-        let bumped = artifact_v2.replacen("{:version 2 ", &format!("{{:version {bumped_ver} "), 1);
+    for bumped_ver in [0i64, 1, 2, 4, 999] {
+        let bumped = artifact_v3.replacen("{:version 3 ", &format!("{{:version {bumped_ver} "), 1);
         let err =
             CompiledFn::from_artifact_text_with(&bumped, SourceLimits::default()).unwrap_err();
         assert_eq!(err, ArtifactError::UnsupportedVersion(bumped_ver));
@@ -442,7 +442,7 @@ fn artifact_version_fallback() {
         let future_artifact =
             pred_fn
                 .to_artifact_text()
-                .replacen("{:version 2 ", "{:version 42 ", 1);
+                .replacen("{:version 3 ", "{:version 42 ", 1);
         assert_eq!(
             CompiledFn::from_artifact_text(&future_artifact).unwrap_err(),
             ArtifactError::UnsupportedVersion(42)
@@ -464,14 +464,14 @@ fn artifact_version_fallback() {
         use crate::IoCache;
         let cache = IoCache::new();
         let text = cache.to_text();
-        assert!(text.starts_with("{:version 1 "));
+        assert!(text.starts_with("{:version 2 "));
         let restored =
             IoCache::from_text_with(&text, SourceLimits::default()).expect("cache from_text_with");
         assert_eq!(restored.to_text(), text);
-        let v2_cache = text.replacen("{:version 1 ", "{:version 2 ", 1);
+        let v1_cache = text.replacen("{:version 2 ", "{:version 1 ", 1);
         assert_eq!(
-            IoCache::from_text_with(&v2_cache, SourceLimits::default()).unwrap_err(),
-            ArtifactError::UnsupportedVersion(2)
+            IoCache::from_text_with(&v1_cache, SourceLimits::default()).unwrap_err(),
+            ArtifactError::UnsupportedVersion(1)
         );
     }
 }

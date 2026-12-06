@@ -71,6 +71,23 @@
      nil nil
      (some ?x) (some ?body))))
 
+(defsyntax do
+  ([?e]
+   ?e)
+  ([?e ?rest ...]
+   (let [_ ?e]
+     (do ?rest ...))))
+
+(defsyntax or-fail
+  ([?opt ?err]
+   (match ?opt
+     (some v) v
+     nil (fail ?err))))
+
+(defsyntax try-opt
+  ([?expr]
+   (recover (some ?expr) _ nil)))
+
 (defsyntax defn
   ([?name [?params ...] ?body]
    (def ?name (fn [?params ...] ?body)))

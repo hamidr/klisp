@@ -9,12 +9,12 @@ use crate::edn_codec::{
     decode_record_key, decode_tuple_items, decode_variant_parts, write_key, write_record_key,
     write_tuple, write_variant,
 };
-#[cfg(feature = "io")]
-use crate::eval::CallFrame;
 use crate::eval::Program;
 #[cfg(feature = "io")]
+use crate::eval::{CallFrame, FinallyPending, HandlerFrame};
+#[cfg(feature = "io")]
 use crate::io::{CachedSnapshot, CommandSig, CommandType, ContFrame, IoCache, Journal};
-use crate::signature::{BoundaryType, KeyType, Signature};
+use crate::signature::{BoundaryType, Effects, KeyType, Signature};
 use crate::syntax::SourceLimits;
 use crate::value::Value;
 #[cfg(feature = "io")]
@@ -29,9 +29,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-const ARTIFACT_VERSION: i64 = 2;
+const ARTIFACT_VERSION: i64 = 3;
 #[cfg(feature = "io")]
-const CACHE_VERSION: i64 = 1;
+const CACHE_VERSION: i64 = 2;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +87,20 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
         out.push_str(" :ret_io ");
         out.push_str(if f.signature.ret_io { "true" } else { "false" });
     }
+    out.push_str(" :effects {:io ");
+    out.push_str(if f.signature.effects.io {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(" :fails [");
+    for (i, ty) in f.signature.effects.fails.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_boundary_type(&mut out, ty);
+    }
+    out.push_str("]}");
     out.push('}');
     #[cfg(feature = "io")]
     {
@@ -517,6 +531,21 @@ fn write_op(out: &mut String, op: &Op) {
             out.push(']');
         }
         Op::NoMatch => out.push_str("[\"no_match\"]"),
+        Op::Fail => out.push_str("[\"fail\"]"),
+        Op::PushRecover(target) => {
+            out.push_str("[\"push_recover\" ");
+            out.push_str(&target.to_string());
+            out.push(']');
+        }
+        Op::PopRecover => out.push_str("[\"pop_recover\"]"),
+        Op::PushFinally(target) => {
+            out.push_str("[\"push_finally\" ");
+            out.push_str(&target.to_string());
+            out.push(']');
+        }
+        Op::PopFinallyNormal => out.push_str("[\"pop_finally_normal\"]"),
+        Op::EndFinally => out.push_str("[\"end_finally\"]"),
+        Op::TryOption => out.push_str("[\"try_option\"]"),
         Op::Call(n) => {
             out.push_str("[\"call\" ");
             out.push_str(&n.to_string());
@@ -627,6 +656,13 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
                 out.push(' ');
                 write_pat_rule(out, inner);
             }
+            out.push(']');
+        }
+        PatRule::TypeCheck(bt, inner) => {
+            out.push_str("[\"type_check\" ");
+            write_boundary_type(out, bt);
+            out.push(' ');
+            write_pat_rule(out, inner);
             out.push(']');
         }
     }
@@ -752,12 +788,59 @@ fn write_cont_frame(out: &mut String, frame: &ContFrame) {
 }
 
 #[cfg(feature = "io")]
+fn write_handler_frame(out: &mut String, h: &HandlerFrame) {
+    match h {
+        HandlerFrame::Recover {
+            handler_pc,
+            stack_len,
+        } => {
+            out.push_str("[\"recover\" ");
+            out.push_str(&handler_pc.to_string());
+            out.push(' ');
+            out.push_str(&stack_len.to_string());
+            out.push(']');
+        }
+        HandlerFrame::Finally {
+            cleanup_pc,
+            stack_len,
+        } => {
+            out.push_str("[\"finally\" ");
+            out.push_str(&cleanup_pc.to_string());
+            out.push(' ');
+            out.push_str(&stack_len.to_string());
+            out.push(']');
+        }
+        HandlerFrame::FinallyRunning { pending, stack_len } => {
+            out.push_str("[\"finally_running\" ");
+            match pending {
+                FinallyPending::Return(v) => {
+                    out.push_str("[\"return\" ");
+                    write_rt_value(out, v);
+                    out.push(']');
+                }
+                FinallyPending::Fail(v) => {
+                    out.push_str("[\"fail\" ");
+                    write_rt_value(out, v);
+                    out.push(']');
+                }
+                FinallyPending::TryNil => out.push_str("[\"try_nil\"]"),
+            }
+            out.push(' ');
+            out.push_str(&stack_len.to_string());
+            out.push(']');
+        }
+    }
+}
+
+#[cfg(feature = "io")]
 fn write_call_frame(out: &mut String, frame: &CallFrame) {
     match frame {
         CallFrame::Bytecode {
             chunk_id,
             pc,
             locals,
+            stack_base,
+            handlers,
         } => {
             out.push_str("[\"bytecode\" ");
             out.push_str(&chunk_id.to_string());
@@ -769,6 +852,15 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
                     out.push(' ');
                 }
                 write_rt_value(out, v);
+            }
+            out.push_str("] ");
+            out.push_str(&stack_base.to_string());
+            out.push_str(" [");
+            for (i, h) in handlers.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_handler_frame(out, h);
             }
             out.push_str("]]");
         }
@@ -1658,6 +1750,43 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
             _ => None,
         })
         .unwrap_or(false);
+    let effects = match find_field(sig_pairs, "effects") {
+        Some(Node {
+            kind: NodeKind::Map(eff_pairs, _),
+            ..
+        }) => {
+            let io = decode_bool_field(eff_pairs, "io")?;
+            let Some(Node {
+                kind: NodeKind::Vector(fail_nodes, _),
+                ..
+            }) = find_field(eff_pairs, "fails")
+            else {
+                return Err(ArtifactError::InvalidFormat(
+                    "missing vector :fails in :effects".to_string(),
+                ));
+            };
+            let mut fail_by_name = BTreeMap::new();
+            for fn_node in fail_nodes {
+                let bt = decode_boundary_node(fn_node)?;
+                if bt.contains_open_record() || bt.contains_pipe() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "invalid failure boundary type in :effects".to_string(),
+                    ));
+                }
+                fail_by_name.entry(bt.to_string()).or_insert(bt);
+            }
+            Effects {
+                io,
+                fails: fail_by_name.into_values().collect(),
+            }
+        }
+        Some(_) => {
+            return Err(ArtifactError::InvalidFormat(
+                ":effects in signature must be a map".to_string(),
+            ));
+        }
+        None => Effects::default(),
+    };
 
     #[cfg(feature = "io")]
     let commands = {
@@ -1721,6 +1850,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         ret_optional,
         #[cfg(feature = "io")]
         ret_io,
+        effects,
     };
     Ok(CompiledFn {
         program,
@@ -2467,6 +2597,13 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             rule: decode_pat_rule(r)?,
         }),
         ("no_match", [_]) => Ok(Op::NoMatch),
+        ("fail", [_]) => Ok(Op::Fail),
+        ("push_recover", [_, t]) => Ok(Op::PushRecover(decode_u32(t)?)),
+        ("pop_recover", [_]) => Ok(Op::PopRecover),
+        ("push_finally", [_, t]) => Ok(Op::PushFinally(decode_u32(t)?)),
+        ("pop_finally_normal", [_]) => Ok(Op::PopFinallyNormal),
+        ("end_finally", [_]) => Ok(Op::EndFinally),
+        ("try_option", [_]) => Ok(Op::TryOption),
         ("call", [_, n]) => Ok(Op::Call(decode_u16(n)?)),
         ("tail_call", [_, n]) => Ok(Op::TailCall(decode_u16(n)?)),
         (
@@ -2646,6 +2783,13 @@ fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
                 payload: Some(Box::new(decode_pat_rule(payload_node)?)),
             })
         }
+        ("type_check", [_, bt_node, inner_node]) => {
+            let bt = decode_boundary_node(bt_node)?;
+            Ok(PatRule::TypeCheck(
+                bt,
+                Box::new(decode_pat_rule(inner_node)?),
+            ))
+        }
         _ => Err(ArtifactError::InvalidFormat(format!(
             "invalid pat rule `{tag}`"
         ))),
@@ -2699,7 +2843,9 @@ fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError
                         ));
                     }
                 }
-                Op::Jump(t) | Op::JumpIfFalse(t) if *t >= code_len => {
+                Op::Jump(t) | Op::JumpIfFalse(t) | Op::PushRecover(t) | Op::PushFinally(t)
+                    if *t >= code_len =>
+                {
                     return Err(ArtifactError::InvalidFormat(
                         "jump target out of bounds".to_string(),
                     ));
@@ -2864,7 +3010,26 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
                     ));
                 }
             }
-            Op::Jump(_) | Op::NoMatch => {}
+            Op::PopFinallyNormal => {
+                if height < 1 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+                height -= 1;
+            }
+            Op::Fail | Op::EndFinally | Op::TryOption => {
+                if height < 1 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "bytecode stack underflow".to_string(),
+                    ));
+                }
+            }
+            Op::Jump(_)
+            | Op::NoMatch
+            | Op::PushRecover(_)
+            | Op::PopRecover
+            | Op::PushFinally(_) => {}
         }
     }
     Ok(())
@@ -2907,6 +3072,7 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
             }
             Ok(())
         }
+        PatRule::TypeCheck(_, inner) => verify_pat_rule(inner, locals_count),
         _ => Ok(()),
     }
 }
@@ -3117,6 +3283,67 @@ impl SnapshotDecoder {
         }
     }
 
+    fn decode_handler_frame(self, node: &Node) -> Result<HandlerFrame, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "handler frame must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "handler frame missing tag".to_string(),
+            ));
+        };
+        match (*tag, items.as_slice()) {
+            ("recover", [_, pc_node, sl_node]) => Ok(HandlerFrame::Recover {
+                handler_pc: decode_usize(pc_node)?,
+                stack_len: decode_usize(sl_node)?,
+            }),
+            ("finally", [_, pc_node, sl_node]) => Ok(HandlerFrame::Finally {
+                cleanup_pc: decode_usize(pc_node)?,
+                stack_len: decode_usize(sl_node)?,
+            }),
+            (
+                "finally_running",
+                [_, Node {
+                    kind: NodeKind::Vector(pnodes, _),
+                    ..
+                }, sl_node],
+            ) => {
+                let Some(Node {
+                    kind: NodeKind::Str(ptag),
+                    ..
+                }) = pnodes.first()
+                else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "finally_running pending missing tag".to_string(),
+                    ));
+                };
+                let pending = match (*ptag, pnodes.as_slice()) {
+                    ("return", [_, v]) => FinallyPending::Return(self.decode_rt_value(v)?),
+                    ("fail", [_, v]) => FinallyPending::Fail(self.decode_rt_value(v)?),
+                    ("try_nil", [_]) => FinallyPending::TryNil,
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "unknown finally_running pending tag".to_string(),
+                        ));
+                    }
+                };
+                Ok(HandlerFrame::FinallyRunning {
+                    pending,
+                    stack_len: decode_usize(sl_node)?,
+                })
+            }
+            _ => Err(ArtifactError::InvalidFormat(
+                "unknown handler frame tag".to_string(),
+            )),
+        }
+    }
+
     fn decode_call_frame(self, node: &Node) -> Result<CallFrame, ArtifactError> {
         let NodeKind::Vector(items, _) = &node.kind else {
             return Err(ArtifactError::InvalidFormat(
@@ -3138,6 +3365,9 @@ impl SnapshotDecoder {
                 [_, cid_node, pc_node, Node {
                     kind: NodeKind::Vector(lnodes, _),
                     ..
+                }, stack_base_node, Node {
+                    kind: NodeKind::Vector(hnodes, _),
+                    ..
                 }],
             ) => {
                 let chunk_id = decode_u32(cid_node)?;
@@ -3146,10 +3376,17 @@ impl SnapshotDecoder {
                 for ln in lnodes {
                     locals.push(self.decode_rt_value(ln)?);
                 }
+                let stack_base = decode_usize(stack_base_node)?;
+                let mut handlers = Vec::with_capacity(hnodes.len());
+                for hn in hnodes {
+                    handlers.push(self.decode_handler_frame(hn)?);
+                }
                 Ok(CallFrame::Bytecode {
                     chunk_id,
                     pc,
                     locals,
+                    stack_base,
+                    handlers,
                 })
             }
             (
@@ -4050,6 +4287,7 @@ mod record_artifact_tests {
                 ret_optional: false,
                 #[cfg(feature = "io")]
                 ret_io: false,
+                effects: Effects::default(),
             },
             expanded: "(fn [] 0)".to_string(),
         };
@@ -4172,6 +4410,7 @@ mod record_artifact_tests {
                 ret_optional: false,
                 #[cfg(feature = "io")]
                 ret_io: false,
+                effects: Effects::default(),
             },
             expanded: "(fn [] \"ok\")".to_string(),
         };
@@ -4377,6 +4616,7 @@ mod record_artifact_tests {
                 ret_optional: false,
                 #[cfg(feature = "io")]
                 ret_io: false,
+                effects: Effects::default(),
             },
             expanded: "(fn [x] x)".to_string(),
         };

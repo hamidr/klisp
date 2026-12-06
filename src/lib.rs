@@ -31,6 +31,8 @@ mod builtin_tests;
 mod call_tests;
 #[cfg(test)]
 mod core_tests;
+#[cfg(test)]
+mod effects_tests;
 #[cfg(all(test, feature = "io"))]
 mod io_tests;
 #[cfg(test)]
@@ -71,7 +73,7 @@ pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPAN
 pub use module::read_confined_file;
 #[cfg(feature = "modules")]
 pub use module::{declare_module, Module};
-pub use signature::{BoundaryType, KeyType, Signature};
+pub use signature::{BoundaryType, Effects, KeyType, Signature};
 pub use syntax::{
     format_syntax, inspect_form, parse_form, scan_balanced_form, FormInfo, SourceLimits, Syntax,
     SyntaxKind, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES,
@@ -480,6 +482,7 @@ pub(crate) fn compile_core_with(
         Arc::from(name),
         &lambda,
         &inferred.partial_arities,
+        &inferred.recover_pat_types,
         #[cfg(feature = "io")]
         dialect.commands.clone(),
         #[cfg(feature = "pipe")]
@@ -536,6 +539,7 @@ pub enum CallError {
     Fuel,
     Cancelled,
     Memory,
+    Failed(Value),
     #[cfg(feature = "io")]
     Steps,
     #[cfg(feature = "io")]
@@ -854,6 +858,7 @@ impl CompiledFn {
                 Err(Stop::Fuel) => Err(CallError::Fuel),
                 Err(Stop::Cancelled) => Err(CallError::Cancelled),
                 Err(Stop::Memory) => Err(CallError::Memory),
+                Err(Stop::Failed(val)) => Err(CallError::Failed(val)),
                 Err(Stop::Body(reason, pos, source)) => Err(CallError::Body {
                     reason,
                     pos,
@@ -876,6 +881,7 @@ impl CompiledFn {
             Err(eval::Stop::Fuel) => Err(CallError::Fuel),
             Err(eval::Stop::Cancelled) => Err(CallError::Cancelled),
             Err(eval::Stop::Memory) => Err(CallError::Memory),
+            Err(eval::Stop::Failed(val)) => Err(CallError::Failed(val)),
             Err(eval::Stop::Body(reason, pos, source)) => Err(CallError::Body {
                 reason,
                 pos,

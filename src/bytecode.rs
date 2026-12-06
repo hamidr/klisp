@@ -2,8 +2,9 @@
 use crate::ast::Hint;
 use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
+use crate::signature::BoundaryType;
 use crate::syntax::SymbolOrigin;
-use crate::typer::PartialArities;
+use crate::typer::{PartialArities, RecoverPatTypes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -27,6 +28,7 @@ pub(crate) enum PatRule {
         tag: Arc<str>,
         payload: Option<Box<PatRule>>,
     },
+    TypeCheck(BoundaryType, Box<PatRule>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +75,13 @@ pub(crate) enum Op {
         fail_target: u32,
     },
     NoMatch,
+    Fail,
+    PushRecover(u32),
+    PopRecover,
+    PushFinally(u32),
+    PopFinallyNormal,
+    EndFinally,
+    TryOption,
     Call(u16),
     TailCall(u16),
     CallBuiltin(Builtin, u16),
@@ -94,6 +103,7 @@ pub(crate) struct Chunk {
 pub(crate) fn compile_functions(
     defs: &[(Arc<str>, Arc<Lambda>)],
     partial_arities: &PartialArities,
+    recover_pat_types: &RecoverPatTypes,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
@@ -101,6 +111,7 @@ pub(crate) fn compile_functions(
         defs,
         &[],
         partial_arities,
+        recover_pat_types,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -112,6 +123,7 @@ pub(crate) fn compile_functions_with_sources(
     defs: &[(Arc<str>, Arc<Lambda>)],
     sources: &[Option<Arc<str>>],
     partial_arities: &PartialArities,
+    recover_pat_types: &RecoverPatTypes,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
@@ -152,6 +164,7 @@ pub(crate) fn compile_functions_with_sources(
             &[],
             &globals,
             partial_arities,
+            recover_pat_types,
             &cmd_names,
             &pipe_src_names,
             &mut chunks,
@@ -233,6 +246,7 @@ fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
                 pat_rule_slots(inner, out);
             }
         }
+        PatRule::TypeCheck(_, inner) => pat_rule_slots(inner, out),
         PatRule::Wild
         | PatRule::Int(_)
         | PatRule::Bool(_)
@@ -305,7 +319,15 @@ fn compute_op_live_out(
                 bit_or(out, t);
             }
         }
-        Op::Return | Op::NoMatch | Op::TailCall(_) | Op::TailCallBuiltin(_, _) => {}
+        Op::PushRecover(target) | Op::PushFinally(target) => {
+            if let Some(next) = live_in.get(pc + 1) {
+                bit_or(out, next);
+            }
+            if let Some(t) = live_in.get(*target as usize) {
+                bit_or(out, t);
+            }
+        }
+        Op::Return | Op::NoMatch | Op::Fail | Op::TailCall(_) | Op::TailCallBuiltin(_, _) => {}
         _ => {
             if let Some(next) = live_in.get(pc + 1) {
                 bit_or(out, next);
@@ -314,12 +336,34 @@ fn compute_op_live_out(
     }
 }
 
+fn active_handler_targets(code: &[Op]) -> Vec<Vec<usize>> {
+    let mut active = Vec::new();
+    let mut per_pc = Vec::with_capacity(code.len());
+    for op in code {
+        match op {
+            Op::PushRecover(t) | Op::PushFinally(t) => {
+                per_pc.push(active.clone());
+                active.push(*t as usize);
+            }
+            Op::PopRecover | Op::PopFinallyNormal => {
+                active.pop();
+                per_pc.push(active.clone());
+            }
+            _ => {
+                per_pc.push(active.clone());
+            }
+        }
+    }
+    per_pc
+}
+
 fn optimize_last_use_moves(chunk: &mut Chunk) {
     let n = chunk.code.len();
     let words = usize::from(chunk.locals_count).div_ceil(64);
     if n == 0 || words == 0 {
         return;
     }
+    let handler_targets = active_handler_targets(&chunk.code);
     let mut live_in = vec![vec![0u64; words]; n];
     let mut live_out = vec![vec![0u64; words]; n];
     let mut scratch_out = vec![0u64; words];
@@ -331,6 +375,11 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
         for pc in (0..n).rev() {
             let op = &chunk.code[pc];
             compute_op_live_out(op, pc, &live_in, &mut scratch_out, &mut bound);
+            for &target in &handler_targets[pc] {
+                if let Some(t) = live_in.get(target) {
+                    bit_or(&mut scratch_out, t);
+                }
+            }
             live_out[pc].copy_from_slice(&scratch_out);
             scratch_in.copy_from_slice(&scratch_out);
             match op {
@@ -391,6 +440,7 @@ struct RecurTarget {
 struct Compiler<'a> {
     globals: &'a BTreeMap<Arc<str>, u32>,
     partial_arities: &'a PartialArities,
+    recover_pat_types: &'a RecoverPatTypes,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
     cmd_names: &'a BTreeSet<Arc<str>>,
     #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
@@ -404,11 +454,13 @@ struct Compiler<'a> {
     recur_targets: Vec<RecurTarget>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_lambda(
     lambda: &Lambda,
     captures: &[(Arc<str>, SymbolOrigin)],
     globals: &BTreeMap<Arc<str>, u32>,
     partial_arities: &PartialArities,
+    recover_pat_types: &RecoverPatTypes,
     #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
     #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<Arc<str>>,
     chunks: &mut Vec<Chunk>,
@@ -416,6 +468,7 @@ fn compile_lambda(
     let mut c = Compiler {
         globals,
         partial_arities,
+        recover_pat_types,
         cmd_names,
         pipe_src_names,
         chunks,
@@ -620,7 +673,9 @@ impl Compiler<'_> {
 
     fn patch_jump(&mut self, idx: usize, target: u32) {
         match &mut self.code[idx] {
-            Op::Jump(t) | Op::JumpIfFalse(t) => *t = target,
+            Op::Jump(t) | Op::JumpIfFalse(t) | Op::PushRecover(t) | Op::PushFinally(t) => {
+                *t = target
+            }
             Op::TryMatch { fail_target, .. } => *fail_target = target,
             _ => {}
         }
@@ -882,6 +937,69 @@ impl Compiler<'_> {
                     self.patch_jump(j, end_pc);
                 }
             }
+            Kind::Fail(inner) => {
+                self.emit_expr(inner, false);
+                self.emit(Op::Fail, pos);
+            }
+            Kind::Recover(expr, arms) => {
+                let push_idx = self.emit(Op::PushRecover(0), pos);
+                self.emit_expr(expr, false);
+                self.emit(Op::PopRecover, pos);
+                let ok_jump = self.emit(Op::Jump(0), pos);
+
+                let handler_pc = self.current_pc();
+                self.patch_jump(push_idx, handler_pc);
+                let err_slot = self.alloc_slot();
+                self.emit(Op::StoreLocal(err_slot), pos);
+
+                let mut end_jumps = Vec::with_capacity(arms.len() + 1);
+                end_jumps.push(ok_jump);
+                for (pat, arm_body) in arms {
+                    let mark_locals = self.locals.len();
+                    let mark_slot = self.next_slot;
+                    self.emit(Op::LoadLocal(err_slot), pat.pos);
+                    let mut rule = self.compile_pat_rule(pat);
+                    if let Some(bt) = self
+                        .recover_pat_types
+                        .get(&(std::ptr::from_ref(pat) as usize))
+                    {
+                        rule = PatRule::TypeCheck(bt.clone(), Box::new(rule));
+                    }
+                    let fail_idx = self.emit(
+                        Op::TryMatch {
+                            rule,
+                            fail_target: 0,
+                        },
+                        pat.pos,
+                    );
+                    self.emit_expr(arm_body, is_tail);
+                    end_jumps.push(self.emit(Op::Jump(0), arm_body.pos));
+                    let next_arm_pc = self.current_pc();
+                    self.patch_jump(fail_idx, next_arm_pc);
+                    self.locals.truncate(mark_locals);
+                    self.next_slot = mark_slot;
+                }
+                self.emit(Op::LoadLocal(err_slot), pos);
+                self.emit(Op::Fail, pos);
+
+                let end_pc = self.current_pc();
+                for j in end_jumps {
+                    self.patch_jump(j, end_pc);
+                }
+            }
+            Kind::Finally(expr, cleanup) => {
+                let push_idx = self.emit(Op::PushFinally(0), pos);
+                self.emit_expr(expr, false);
+                self.emit(Op::PopFinallyNormal, pos);
+                let cleanup_pc = self.current_pc();
+                self.patch_jump(push_idx, cleanup_pc);
+                self.emit_expr(cleanup, false);
+                self.emit(Op::EndFinally, pos);
+            }
+            Kind::Try(inner) => {
+                self.emit_expr(inner, false);
+                self.emit(Op::TryOption, pos);
+            }
             Kind::Call(items) => {
                 if let Some(&remaining) =
                     self.partial_arities.get(&(std::ptr::from_ref(e) as usize))
@@ -933,6 +1051,7 @@ impl Compiler<'_> {
                     &capture_names,
                     self.globals,
                     self.partial_arities,
+                    self.recover_pat_types,
                     self.cmd_names,
                     self.pipe_src_names,
                     self.chunks,
@@ -1126,7 +1245,7 @@ fn collect_lambda_captures(
                 bound.remove(&v);
             }
         }
-        Kind::Match(scrut, arms) => {
+        Kind::Match(scrut, arms) | Kind::Recover(scrut, arms) => {
             collect_lambda_captures(scrut, bound, outer_locals, out);
             for (pat, body) in arms {
                 let mut pvars = Vec::new();
@@ -1142,6 +1261,13 @@ fn collect_lambda_captures(
                     bound.remove(&v);
                 }
             }
+        }
+        Kind::Fail(inner) | Kind::Try(inner) => {
+            collect_lambda_captures(inner, bound, outer_locals, out);
+        }
+        Kind::Finally(expr, cleanup) => {
+            collect_lambda_captures(expr, bound, outer_locals, out);
+            collect_lambda_captures(cleanup, bound, outer_locals, out);
         }
         Kind::Call(items)
         | Kind::List(items)
@@ -1312,6 +1438,7 @@ mod variant_bytecode_tests {
         let chunks = compile_functions(
             &[(Arc::from("f"), lambda)],
             &partial,
+            &RecoverPatTypes::new(),
             #[cfg(feature = "io")]
             &[],
             #[cfg(feature = "pipe")]

@@ -429,6 +429,7 @@ pub struct JournalEntry {
     pub args: Vec<Value>,
     pub result: Value,
     pub error: Option<String>,
+    pub failed: Option<Value>,
 }
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -483,6 +484,7 @@ impl Journal {
             args,
             result,
             error: None,
+            failed: None,
         });
     }
 
@@ -493,11 +495,28 @@ impl Journal {
         args: Vec<Value>,
         error: impl Into<String>,
     ) {
+        let msg = error.into();
         self.entries.push(JournalEntry {
             command: command.into(),
             args,
             result: Value::nil(),
-            error: Some(error.into()),
+            failed: Some(Value::text(msg.as_str())),
+            error: Some(msg),
+        });
+    }
+
+    /// Appends a failed command and its typed failure [`Value`] to the journal.
+    pub fn push_failed(&mut self, command: impl Into<String>, args: Vec<Value>, value: Value) {
+        let error = match &value {
+            Value::Text(s) => Some(s.to_string()),
+            _ => None,
+        };
+        self.entries.push(JournalEntry {
+            command: command.into(),
+            args,
+            result: Value::nil(),
+            error,
+            failed: Some(value),
         });
     }
 
@@ -1264,6 +1283,7 @@ fn map_stop(stop: Stop) -> CallError {
         Stop::Fuel => CallError::Fuel,
         Stop::Cancelled => CallError::Cancelled,
         Stop::Memory => CallError::Memory,
+        Stop::Failed(val) => CallError::Failed(val),
         Stop::Body(reason, pos, source) => CallError::Body {
             reason,
             pos,

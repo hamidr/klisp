@@ -213,10 +213,14 @@ fn io_error_channel_recovers_with_catch_and_round_trips_journal_errors() {
     let text = j_cmd_err.to_text();
     assert_eq!(
         text,
-        r#"{:version 1 :entries [{:command "post" :args ["https://example.test" "hi"] :error "timeout"}]}"#
+        r#"{:version 2 :entries [{:command "post" :args ["https://example.test" "hi"] :failed "timeout"}]}"#
     );
-    let decoded = Journal::from_text(&text).expect("journal with :error parses");
+    let decoded = Journal::from_text(&text).expect("v2 journal with :failed parses");
     assert_eq!(decoded, j_cmd_err);
+    let v1_text = r#"{:version 1 :entries [{:command "post" :args ["https://example.test" "hi"] :error "timeout"}]}"#;
+    let decoded_v1 = Journal::from_text(v1_text).expect("v1 journal with :error parses");
+    assert_eq!(decoded_v1, j_cmd_err);
+    assert_eq!(decoded_v1.entries()[0].failed, Some(Value::text("timeout")));
 
     let out_cmd_err = f.step(&args, &decoded, &limits);
     assert_eq!(
@@ -3356,7 +3360,7 @@ fn assert_pipe_stage_codecs(
     assert_eq!(decoded.stages().collect::<Vec<_>>(), vec![stage]);
 
     let expected_journal_text = format!(
-        "{{:version 1 :entries [{{:command \"pipe/count\" :args [(tuple \"pipes\" [(tuple \"chain\" (tuple \"empty\" nil) [{expected_journal}])] 0)] :result 3}}]}}"
+        "{{:version 2 :entries [{{:command \"pipe/count\" :args [(tuple \"pipes\" [(tuple \"chain\" (tuple \"empty\" nil) [{expected_journal}])] 0)] :result 3}}]}}"
     );
     assert_eq!(journal_text, expected_journal_text);
     Journal::from_text(&journal_text).expect("journal parses");
@@ -6059,7 +6063,7 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
     )
     .unwrap();
     let artifact_text = f.to_artifact_text();
-    assert!(artifact_text.starts_with("{:version 2 "));
+    assert!(artifact_text.starts_with("{:version 3 "));
 
     let args = [Value::text("https://example.test")];
     let mut journal = Journal::new();
@@ -6072,11 +6076,11 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         Ok(StepResult::Command { index: 0, .. })
     ));
 
-    let v1_snap = cache.to_text();
-    assert!(v1_snap.starts_with("{:version 1 "));
+    let v2_snap = cache.to_text();
+    assert!(v2_snap.starts_with("{:version 2 "));
     assert_eq!(
-        IoCache::from_text(&v1_snap.replacen("{:version 1 ", "{:version 2 ", 1)).unwrap_err(),
-        crate::ArtifactError::UnsupportedVersion(2)
+        IoCache::from_text(&v2_snap.replacen("{:version 2 ", "{:version 1 ", 1)).unwrap_err(),
+        crate::ArtifactError::UnsupportedVersion(1)
     );
 
     journal.push(
@@ -6085,7 +6089,7 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         Value::Int(200),
     );
 
-    let mut restored_matching = IoCache::from_text(&v1_snap).expect("v1 IoCache snapshot loads");
+    let mut restored_matching = IoCache::from_text(&v2_snap).expect("v2 IoCache snapshot loads");
     let resumed = f.step_cached(&args, &journal, &mut restored_matching, &limits);
     let cold = f.step(&args, &journal, &limits);
     assert_eq!(
@@ -6115,11 +6119,11 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         stale_s0.result,
         Ok(StepResult::Command { index: 0, .. })
     ));
-    let stale_v1_snap = stale_cache.to_text();
-    assert!(stale_v1_snap.starts_with("{:version 1 "));
+    let stale_v2_snap = stale_cache.to_text();
+    assert!(stale_v2_snap.starts_with("{:version 2 "));
 
     let mut restored_stale =
-        IoCache::from_text(&stale_v1_snap).expect("v1 IoCache snapshot with old digest loads");
+        IoCache::from_text(&stale_v2_snap).expect("v2 IoCache snapshot with old digest loads");
     let replayed = f.step_cached(&args, &journal, &mut restored_stale, &limits);
     assert_eq!(
         replayed.result,

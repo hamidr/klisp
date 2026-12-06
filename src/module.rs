@@ -683,6 +683,7 @@ fn compile_collected(
         &lowered_defs,
         &def_sources,
         &module_inferred.partial_arities,
+        &module_inferred.recover_pat_types,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]

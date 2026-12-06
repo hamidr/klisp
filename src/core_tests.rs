@@ -22,6 +22,7 @@ fn program(name: &str, lambda: Arc<Lambda>) -> (String, Arc<Lambda>, Program) {
         Arc::from(name),
         &lambda,
         &PartialArities::new(),
+        &crate::typer::RecoverPatTypes::new(),
         #[cfg(feature = "io")]
         Vec::new(),
         #[cfg(feature = "pipe")]

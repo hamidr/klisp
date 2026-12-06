@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-const JOURNAL_VERSION: i64 = 1;
+const JOURNAL_VERSION: i64 = 2;
 
 /// Error returned when decoding a stored text [`Journal`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl std::error::Error for JournalError {}
 
 pub(crate) fn to_text(journal: &Journal) -> String {
     let mut out = String::new();
-    out.push_str("{:version 1 :entries [");
+    out.push_str("{:version 2 :entries [");
     for (i, entry) in journal.entries().iter().enumerate() {
         if i > 0 {
             out.push(' ');
@@ -55,8 +55,11 @@ pub(crate) fn to_text(journal: &Journal) -> String {
             }
             write_value(&mut out, arg);
         }
-        if let Some(err) = &entry.error {
-            out.push_str("] :error ");
+        if let Some(failed) = &entry.failed {
+            out.push_str("] :failed ");
+            write_value(&mut out, failed);
+        } else if let Some(err) = &entry.error {
+            out.push_str("] :failed ");
             write_str(&mut out, err);
         } else {
             out.push_str("] :result ");
@@ -179,7 +182,7 @@ fn decode_root(node: &Node) -> Result<Journal, JournalError> {
             ":version must be an int".to_string(),
         ));
     };
-    if ver != JOURNAL_VERSION {
+    if ver != 1 && ver != JOURNAL_VERSION {
         return Err(JournalError::UnsupportedVersion(ver));
     }
     let Some(entries_node) = find_field(pairs, "entries") else {
@@ -194,9 +197,9 @@ fn decode_root(node: &Node) -> Result<Journal, JournalError> {
     };
     let mut journal = Journal::new();
     for entry_node in entry_nodes {
-        match decode_entry(entry_node)? {
+        match decode_entry(entry_node, ver)? {
             DecodedEntry::Ok(cmd, args, result) => journal.push(cmd, args, result),
-            DecodedEntry::Err(cmd, args, err) => journal.push_error(cmd, args, err),
+            DecodedEntry::Failed(cmd, args, val) => journal.push_failed(cmd, args, val),
         }
     }
     Ok(journal)
@@ -204,10 +207,10 @@ fn decode_root(node: &Node) -> Result<Journal, JournalError> {
 
 enum DecodedEntry {
     Ok(String, Vec<Value>, Value),
-    Err(String, Vec<Value>, String),
+    Failed(String, Vec<Value>, Value),
 }
 
-fn decode_entry(node: &Node) -> Result<DecodedEntry, JournalError> {
+fn decode_entry(node: &Node, version: i64) -> Result<DecodedEntry, JournalError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(JournalError::InvalidFormat(
             "entry must be a map".to_string(),
@@ -236,17 +239,20 @@ fn decode_entry(node: &Node) -> Result<DecodedEntry, JournalError> {
         args.push(decode_value(a)?);
     }
     let cmd = unescape_str(cmd).map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
-    if let Some(err_node) = find_field(pairs, "error") {
-        let NodeKind::Str(err_str) = &err_node.kind else {
-            return Err(JournalError::InvalidFormat(
-                "entry :error must be a string".to_string(),
-            ));
-        };
-        return Ok(DecodedEntry::Err(
-            cmd,
-            args,
-            unescape_str(err_str).map_err(|e| JournalError::InvalidFormat(e.to_string()))?,
-        ));
+    if version == 1 {
+        if let Some(err_node) = find_field(pairs, "error") {
+            let NodeKind::Str(err_str) = &err_node.kind else {
+                return Err(JournalError::InvalidFormat(
+                    "entry :error must be a string".to_string(),
+                ));
+            };
+            let msg =
+                unescape_str(err_str).map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
+            return Ok(DecodedEntry::Failed(cmd, args, Value::text(&msg)));
+        }
+    } else if let Some(failed_node) = find_field(pairs, "failed") {
+        let val = decode_value(failed_node)?;
+        return Ok(DecodedEntry::Failed(cmd, args, val));
     }
     let Some(res_node) = find_field(pairs, "result") else {
         return Err(JournalError::InvalidFormat(

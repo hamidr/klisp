@@ -2,7 +2,7 @@ use crate::ast::{Lambda, Pos};
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
 use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule};
-use crate::typer::PartialArities;
+use crate::typer::{PartialArities, RecoverPatTypes};
 use crate::value::{Callable, Func, Key, Value};
 #[cfg(feature = "io")]
 use crate::value::{Io, IoVal};
@@ -105,6 +105,7 @@ pub(crate) enum Stop {
     Fuel,
     Cancelled,
     Memory,
+    Failed(Value),
     Body(String, Pos, Option<Arc<str>>),
 }
 
@@ -130,6 +131,7 @@ impl Program {
         name: Arc<str>,
         lambda: &Arc<Lambda>,
         partial_arities: &PartialArities,
+        recover_pat_types: &RecoverPatTypes,
         #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
         #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
     ) -> Self {
@@ -137,6 +139,7 @@ impl Program {
         let chunks = compile_functions(
             &defs,
             partial_arities,
+            recover_pat_types,
             #[cfg(feature = "io")]
             &commands,
             #[cfg(feature = "pipe")]
@@ -181,11 +184,36 @@ impl Program {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(crate) enum FinallyPending {
+    Return(Value),
+    Fail(Value),
+    TryNil,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum HandlerFrame {
+    Recover {
+        handler_pc: usize,
+        stack_len: usize,
+    },
+    Finally {
+        cleanup_pc: usize,
+        stack_len: usize,
+    },
+    FinallyRunning {
+        pending: FinallyPending,
+        stack_len: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CallFrame {
     Bytecode {
         chunk_id: u32,
         pc: usize,
         locals: Vec<Value>,
+        stack_base: usize,
+        handlers: Vec<HandlerFrame>,
     },
     MapLoop {
         func: Value,
@@ -550,7 +578,99 @@ impl<'p, 'l> Machine<'p, 'l> {
             chunk_id,
             pc: 0,
             locals,
+            stack_base: 0,
+            handlers: Vec::new(),
         })
+    }
+
+    fn unwind_fail(
+        &mut self,
+        fail_val: Value,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<(), Stop> {
+        while let Some(frame) = frames.last_mut() {
+            if let CallFrame::Bytecode { pc, handlers, .. } = frame {
+                while let Some(handler) = handlers.pop() {
+                    match handler {
+                        HandlerFrame::Recover {
+                            handler_pc,
+                            stack_len,
+                        } => {
+                            stack.truncate(stack_len);
+                            stack.push(fail_val);
+                            *pc = handler_pc;
+                            self.depth = base_depth + frames.len();
+                            return Ok(());
+                        }
+                        HandlerFrame::Finally {
+                            cleanup_pc,
+                            stack_len,
+                        } => {
+                            stack.truncate(stack_len);
+                            handlers.push(HandlerFrame::FinallyRunning {
+                                pending: FinallyPending::Fail(fail_val),
+                                stack_len,
+                            });
+                            *pc = cleanup_pc;
+                            self.depth = base_depth + frames.len();
+                            return Ok(());
+                        }
+                        HandlerFrame::FinallyRunning { .. } => {}
+                    }
+                }
+            }
+            if let Some(popped) = frames.pop() {
+                self.release_frame_owned(popped);
+            }
+        }
+        self.depth = base_depth;
+        Err(Stop::Failed(fail_val))
+    }
+
+    fn unwind_try_nil(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<Option<VmStep>, Stop> {
+        if let Some(CallFrame::Bytecode {
+            pc,
+            handlers,
+            stack_base,
+            ..
+        }) = frames.last_mut()
+        {
+            while let Some(handler) = handlers.pop() {
+                match handler {
+                    HandlerFrame::Recover { .. } | HandlerFrame::FinallyRunning { .. } => {}
+                    HandlerFrame::Finally {
+                        cleanup_pc,
+                        stack_len,
+                    } => {
+                        stack.truncate(stack_len);
+                        handlers.push(HandlerFrame::FinallyRunning {
+                            pending: FinallyPending::TryNil,
+                            stack_len,
+                        });
+                        *pc = cleanup_pc;
+                        return Ok(None);
+                    }
+                }
+            }
+            let base = *stack_base;
+            stack.truncate(base);
+        }
+        if let Some(popped) = frames.pop() {
+            self.release_frame_owned(popped);
+        }
+        self.depth = base_depth + frames.len();
+        if frames.is_empty() {
+            return Ok(Some(VmStep::Done(Value::nil())));
+        }
+        stack.push(Value::nil());
+        Ok(None)
     }
 
     fn release_frame(&mut self, frame: &CallFrame) {
@@ -902,18 +1022,23 @@ impl<'p, 'l> Machine<'p, 'l> {
                 ref captures,
             })) => {
                 if is_tail {
-                    let reused = match frames.pop() {
+                    let (reused, inherited_base) = match frames.pop() {
                         Some(old) => {
                             self.release_frame(&old);
                             match old {
-                                CallFrame::Bytecode { locals, .. } => locals,
-                                _ => Vec::new(),
+                                CallFrame::Bytecode {
+                                    locals, stack_base, ..
+                                } => (locals, stack_base),
+                                _ => (Vec::new(), stack.len()),
                             }
                         }
-                        None => Vec::new(),
+                        None => (Vec::new(), stack.len()),
                     };
-                    let new_frame =
+                    let mut new_frame =
                         self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, reused)?;
+                    if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
+                        *stack_base = inherited_base;
+                    }
                     frames.push(new_frame);
                     self.depth = base_depth + frames.len();
                     Ok(None)
@@ -921,7 +1046,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                     if base_depth + frames.len() >= self.limits.max_depth {
                         return body_error("recursion too deep", pos);
                     }
-                    let new_frame = self.make_frame(chunk_id, captures, args, pos)?;
+                    let mut new_frame = self.make_frame(chunk_id, captures, args, pos)?;
+                    if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
+                        *stack_base = stack.len();
+                    }
                     frames.push(new_frame);
                     self.depth = base_depth + frames.len();
                     Ok(None)
@@ -976,8 +1104,11 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if base_depth + frames.len() >= self.limits.max_depth {
                     return body_error("recursion too deep", pos);
                 }
-                let new_frame =
+                let mut new_frame =
                     self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())?;
+                if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
+                    *stack_base = stack.len();
+                }
                 frames.push(new_frame);
                 self.depth = base_depth + frames.len();
                 Ok(None)
@@ -1280,6 +1411,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                     chunk_id,
                     pc: frame_pc,
                     locals,
+                    handlers,
+                    ..
                 } = frames.last_mut().expect("active bytecode frame")
                 else {
                     unreachable!();
@@ -1499,6 +1632,80 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::NoMatch => {
                             return body_error("no match arm applies", pos);
                         }
+                        Op::Fail => {
+                            let val = stack.pop().expect("fail value on stack");
+                            self.alloc(value_bytes(&val))?;
+                            self.unwind_fail(val, frames, stack, base_depth)?;
+                            return Ok(None);
+                        }
+                        Op::PushRecover(target) => {
+                            handlers.push(HandlerFrame::Recover {
+                                handler_pc: *target as usize,
+                                stack_len: stack.len(),
+                            });
+                        }
+                        Op::PopRecover => {
+                            let popped = handlers.pop();
+                            debug_assert!(matches!(popped, Some(HandlerFrame::Recover { .. })));
+                        }
+                        Op::PushFinally(target) => {
+                            handlers.push(HandlerFrame::Finally {
+                                cleanup_pc: *target as usize,
+                                stack_len: stack.len(),
+                            });
+                        }
+                        Op::PopFinallyNormal => {
+                            let val = stack.pop().expect("finally normal result on stack");
+                            let popped = handlers.pop();
+                            let stack_len = match popped {
+                                Some(HandlerFrame::Finally { stack_len, .. }) => stack_len,
+                                _ => stack.len(),
+                            };
+                            handlers.push(HandlerFrame::FinallyRunning {
+                                pending: FinallyPending::Return(val),
+                                stack_len,
+                            });
+                        }
+                        Op::EndFinally => {
+                            let _ = stack.pop();
+                            let popped = handlers.pop();
+                            match popped {
+                                Some(HandlerFrame::FinallyRunning {
+                                    pending: FinallyPending::Return(val),
+                                    ..
+                                }) => {
+                                    stack.push(val);
+                                }
+                                Some(HandlerFrame::FinallyRunning {
+                                    pending: FinallyPending::Fail(err_val),
+                                    ..
+                                }) => {
+                                    self.unwind_fail(err_val, frames, stack, base_depth)?;
+                                    return Ok(None);
+                                }
+                                Some(HandlerFrame::FinallyRunning {
+                                    pending: FinallyPending::TryNil,
+                                    ..
+                                }) => {
+                                    return self.unwind_try_nil(frames, stack, base_depth);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Op::TryOption => {
+                            let val = stack.pop().expect("option value on stack");
+                            match val {
+                                Value::Option(Some(inner)) => {
+                                    stack.push((*inner).clone());
+                                }
+                                Value::Option(None) => {
+                                    return self.unwind_try_nil(frames, stack, base_depth);
+                                }
+                                _ => {
+                                    return body_error("? expects an option value", pos);
+                                }
+                            }
+                        }
                         Op::CallBuiltin(b, argc) | Op::TailCallBuiltin(b, argc) => {
                             let is_tail = matches!(op, Op::TailCallBuiltin(_, _));
                             let b = *b;
@@ -1579,30 +1786,35 @@ impl<'p, 'l> Machine<'p, 'l> {
                             {
                                 let cid = *cid;
                                 let captures = Arc::clone(captures);
-                                let reused = if is_tail {
+                                let (reused, inherited_base) = if is_tail {
                                     match frames.pop() {
                                         Some(old) => {
                                             self.release_frame(&old);
                                             match old {
-                                                CallFrame::Bytecode { locals, .. } => locals,
-                                                _ => Vec::new(),
+                                                CallFrame::Bytecode {
+                                                    locals, stack_base, ..
+                                                } => (locals, stack_base),
+                                                _ => (Vec::new(), split - 1),
                                             }
                                         }
-                                        None => Vec::new(),
+                                        None => (Vec::new(), split - 1),
                                     }
                                 } else {
                                     if base_depth + frames.len() >= self.limits.max_depth {
                                         return body_error("recursion too deep", pos);
                                     }
-                                    Vec::new()
+                                    (Vec::new(), split - 1)
                                 };
-                                let new_frame = self.make_frame_reusing(
+                                let mut new_frame = self.make_frame_reusing(
                                     cid,
                                     &captures,
                                     stack.drain(split..),
                                     pos,
                                     reused,
                                 )?;
+                                if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
+                                    *stack_base = inherited_base;
+                                }
                                 stack.pop();
                                 frames.push(new_frame);
                                 self.depth = base_depth + frames.len();
@@ -1712,7 +1924,52 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
                     _ => false,
                 }
         }
+        (PatRule::TypeCheck(bt, inner), val) => {
+            bt.matches_value(val) && match_rule(inner, val, locals)
+        }
         _ => false,
+    }
+}
+
+fn key_bytes(k: &Key) -> usize {
+    let base = std::mem::size_of::<Key>();
+    match k {
+        Key::Text(s) => base.saturating_add(s.len()),
+        _ => base,
+    }
+}
+
+fn value_bytes(v: &Value) -> usize {
+    let base = std::mem::size_of::<Value>();
+    match v {
+        Value::Text(s) => base.saturating_add(s.len()),
+        Value::Option(Some(inner)) => base.saturating_add(value_bytes(inner)),
+        Value::List(l) => l
+            .as_slice()
+            .iter()
+            .fold(base, |acc, item| acc.saturating_add(value_bytes(item))),
+        Value::Tuple(items) => items
+            .iter()
+            .fold(base, |acc, item| acc.saturating_add(value_bytes(item))),
+        Value::Map(m) => m.iter().fold(base, |acc, (k, val)| {
+            acc.saturating_add(key_bytes(k))
+                .saturating_add(value_bytes(val))
+        }),
+        Value::Set(s) => s
+            .iter()
+            .fold(base, |acc, k| acc.saturating_add(key_bytes(k))),
+        Value::Record(r) => r.iter().fold(base, |acc, (k, val)| {
+            acc.saturating_add(k.len()).saturating_add(value_bytes(val))
+        }),
+        Value::Variant(var) => {
+            let b = base
+                .saturating_add(var.enum_name.len())
+                .saturating_add(var.tag.len());
+            var.payload
+                .as_ref()
+                .map_or(b, |p| b.saturating_add(value_bytes(p)))
+        }
+        _ => base,
     }
 }
 

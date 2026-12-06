@@ -7,11 +7,15 @@ use crate::syntax::SymbolOrigin;
 use crate::types::contains_skolem;
 #[cfg(all(feature = "modules", feature = "io"))]
 use crate::types::{contains_open_record_type, replace_skolems};
-use crate::types::{free_vars, substitute_vars, Infer, Type, UnifyError};
+use crate::types::{
+    free_effect_vars, free_vars, substitute_vars_and_effects, EffectOrigin, EffectRow, FailEffect,
+    Infer, Type, UnifyError,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) type PartialArities = BTreeMap<usize, u16>;
+pub(crate) type RecoverPatTypes = BTreeMap<usize, crate::signature::BoundaryType>;
 
 #[derive(Debug)]
 pub(crate) struct TypeError {
@@ -23,7 +27,9 @@ pub(crate) struct TypeError {
 pub(crate) struct Inferred {
     pub(crate) params: Vec<Type>,
     pub(crate) ret: Type,
+    pub(crate) effects: EffectRow,
     pub(crate) partial_arities: PartialArities,
+    pub(crate) recover_pat_types: RecoverPatTypes,
 }
 
 #[cfg(feature = "modules")]
@@ -31,6 +37,7 @@ pub(crate) struct Inferred {
 pub(crate) struct ModuleInferred {
     pub(crate) defs: BTreeMap<Arc<str>, Inferred>,
     pub(crate) partial_arities: PartialArities,
+    pub(crate) recover_pat_types: RecoverPatTypes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +61,7 @@ struct SchemeConstraint {
 #[derive(Clone, Debug)]
 struct Scheme {
     quantified: BTreeSet<u32>,
+    quantified_effects: BTreeSet<u32>,
     constraints: Vec<SchemeConstraint>,
     ty: Type,
 }
@@ -62,6 +70,7 @@ impl Scheme {
     fn mono(ty: Type) -> Self {
         Scheme {
             quantified: BTreeSet::new(),
+            quantified_effects: BTreeSet::new(),
             constraints: Vec::new(),
             ty,
         }
@@ -369,6 +378,9 @@ pub(crate) fn check_lambda(
         constraints: Vec::new(),
         recur_targets: Vec::new(),
         partial_arities: PartialArities::new(),
+        cur_eff: EffectRow::pure(),
+        fn_try_used: Vec::new(),
+        recover_pat_types: RecoverPatTypes::new(),
     };
     c.self_ty = c.infer.fresh();
     let ty = c.lambda(lambda)?;
@@ -376,10 +388,12 @@ pub(crate) fn check_lambda(
     c.expect(&self_ty, &ty, lambda.pos)?;
     c.settle()?;
     match c.infer.resolve(&ty) {
-        Type::Fn(params, ret) => Ok(Inferred {
+        Type::Fn(params, ret, effects) => Ok(Inferred {
             params,
             ret: *ret,
+            effects: *effects,
             partial_arities: c.partial_arities,
+            recover_pat_types: c.recover_pat_types,
         }),
         _ => Err(TypeError {
             msg: "declaration is not a function".to_string(),
@@ -507,6 +521,7 @@ fn sig_type_for_scheme(
             Box::new(sig_type_for_scheme(
                 infer, ret, var_map, quantified, row_vars,
             )),
+            Box::new(EffectRow::pure()),
         ),
     }
 }
@@ -531,8 +546,9 @@ fn sig_to_scheme(infer: &mut Infer, sig: &DefSig) -> SigSchemeBuild {
     SigSchemeBuild {
         scheme: Scheme {
             quantified,
+            quantified_effects: BTreeSet::new(),
             constraints: Vec::new(),
-            ty: Type::Fn(params, Box::new(ret)),
+            ty: Type::Fn(params, Box::new(ret), Box::new(EffectRow::pure())),
         },
         row_vars,
     }
@@ -619,6 +635,7 @@ fn sig_type_for_rigid(
                 .map(|a| sig_type_for_rigid(infer, a, skolems, rigid_rows))
                 .collect(),
             Box::new(sig_type_for_rigid(infer, ret, skolems, rigid_rows)),
+            Box::new(EffectRow::pure()),
         ),
     }
 }
@@ -655,6 +672,9 @@ pub(crate) fn check_module_defs(
         constraints: Vec::new(),
         recur_targets: Vec::new(),
         partial_arities: PartialArities::new(),
+        cur_eff: EffectRow::pure(),
+        fn_try_used: Vec::new(),
+        recover_pat_types: RecoverPatTypes::new(),
     };
     let mut sig_builds: BTreeMap<usize, SigSchemeBuild> = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
@@ -694,7 +714,11 @@ pub(crate) fn check_module_defs(
                 let rigid_ret = Type::Io(Box::new(c.infer.fresh()));
                 c.defs.insert(
                     Arc::clone(name),
-                    Scheme::mono(Type::Fn(rigid_params.clone(), Box::new(rigid_ret.clone()))),
+                    Scheme::mono(Type::Fn(
+                        rigid_params.clone(),
+                        Box::new(rigid_ret.clone()),
+                        Box::new(EffectRow::pure()),
+                    )),
                 );
                 io_wild_defs.push(IoWildDef {
                     idx,
@@ -768,13 +792,15 @@ pub(crate) fn check_module_defs(
         let scheme = c.defs.get(name).expect("def typed").clone();
         let ty = c.instantiate_for_export(&scheme, lambda.pos)?;
         match ty {
-            Type::Fn(params, ret) => {
+            Type::Fn(params, ret, effects) => {
                 out.insert(
                     Arc::clone(name),
                     Inferred {
                         params,
                         ret: *ret,
+                        effects: *effects,
                         partial_arities: PartialArities::new(),
+                        recover_pat_types: RecoverPatTypes::new(),
                     },
                 );
             }
@@ -789,6 +815,7 @@ pub(crate) fn check_module_defs(
     Ok(ModuleInferred {
         defs: out,
         partial_arities: c.partial_arities,
+        recover_pat_types: c.recover_pat_types,
     })
 }
 
@@ -912,7 +939,7 @@ fn collect_free_refs(
                 bound.remove(&v);
             }
         }
-        Kind::Match(scrut, arms) => {
+        Kind::Match(scrut, arms) | Kind::Recover(scrut, arms) => {
             collect_free_refs(scrut, bound, targets, out);
             for (pat, body) in arms {
                 let mut pvars = Vec::new();
@@ -928,6 +955,13 @@ fn collect_free_refs(
                     bound.remove(&v);
                 }
             }
+        }
+        Kind::Fail(inner) | Kind::Try(inner) => {
+            collect_free_refs(inner, bound, targets, out);
+        }
+        Kind::Finally(expr, cleanup) => {
+            collect_free_refs(expr, bound, targets, out);
+            collect_free_refs(cleanup, bound, targets, out);
         }
         Kind::Call(items)
         | Kind::List(items)
@@ -1036,6 +1070,9 @@ struct Checker<'a> {
     constraints: Vec<Constraint>,
     recur_targets: Vec<RecurTarget>,
     partial_arities: PartialArities,
+    cur_eff: EffectRow,
+    fn_try_used: Vec<bool>,
+    recover_pat_types: RecoverPatTypes,
 }
 
 fn hint_enum_variants(
@@ -1173,6 +1210,22 @@ impl Checker<'_> {
                 ),
                 pos,
             }),
+            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                let (msg, err_pos) = match origin {
+                    Some(o) => (
+                        format!(
+                            "effect mismatch: unexpected effect `{effect}` introduced by `{}`",
+                            o.call
+                        ),
+                        o.pos,
+                    ),
+                    None => (
+                        format!("effect mismatch: unexpected effect `{effect}`"),
+                        pos,
+                    ),
+                };
+                Err(TypeError { msg, pos: err_pos })
+            }
             Err(UnifyError::Mismatch) => Err(TypeError {
                 msg: format!(
                     "expected {}, found {}",
@@ -1280,21 +1333,76 @@ impl Checker<'_> {
         Ok(())
     }
 
+    fn scheme_free_effect_vars(&self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
+        let mut vars = BTreeSet::new();
+        free_effect_vars(&self.infer.resolve(&scheme.ty), &mut vars);
+        for sc in &scheme.constraints {
+            free_effect_vars(&self.infer.resolve(&sc.ty), &mut vars);
+        }
+        for v in vars {
+            if !scheme.quantified_effects.contains(&v) {
+                out.insert(v);
+            }
+        }
+    }
+
+    fn env_free_effect_vars(&self) -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for (_, _, scheme) in &self.vars {
+            self.scheme_free_effect_vars(scheme, &mut out);
+        }
+        free_effect_vars(&self.infer.resolve(&self.self_ty), &mut out);
+        for target in &self.recur_targets {
+            for t in &target.param_types {
+                free_effect_vars(&self.infer.resolve(t), &mut out);
+            }
+        }
+        #[cfg(feature = "modules")]
+        for scheme in self.defs.values() {
+            self.scheme_free_effect_vars(scheme, &mut out);
+        }
+        for c in &self.constraints {
+            if let Constraint::Partial(p) = c {
+                free_effect_vars(&self.infer.resolve(&p.target_ty), &mut out);
+                for bt in &p.bound_tys {
+                    free_effect_vars(&self.infer.resolve(bt), &mut out);
+                }
+                free_effect_vars(&self.infer.resolve(&p.result_ty), &mut out);
+            }
+        }
+        let cur = self.infer.resolve_effect_row(&self.cur_eff);
+        if let Some(t) = cur.tail {
+            out.insert(t);
+        }
+        out
+    }
+
+    fn add_effect(&mut self, eff: &EffectRow) {
+        self.cur_eff = self.infer.union_effect_rows(&self.cur_eff, eff);
+    }
+
     fn instantiate(&mut self, scheme: &Scheme, pos: Pos) -> Type {
         self.instantiate_with_map(scheme, pos).0
     }
 
     fn instantiate_with_map(&mut self, scheme: &Scheme, pos: Pos) -> (Type, BTreeMap<u32, u32>) {
-        if scheme.quantified.is_empty() && scheme.constraints.is_empty() {
+        if scheme.quantified.is_empty()
+            && scheme.quantified_effects.is_empty()
+            && scheme.constraints.is_empty()
+        {
             return (scheme.ty.clone(), BTreeMap::new());
         }
         let mut fresh_map = BTreeMap::new();
         for &q in &scheme.quantified {
             fresh_map.insert(q, self.infer.fresh_var());
         }
-        let inst_ty = substitute_vars(&scheme.ty, &fresh_map);
+        let mut eff_map = BTreeMap::new();
+        for &q in &scheme.quantified_effects {
+            eff_map.insert(q, self.infer.fresh_effect_var());
+        }
+        let inst_ty = substitute_vars_and_effects(&scheme.ty, &fresh_map, &eff_map);
         for sc in &scheme.constraints {
-            let inst_c_ty = substitute_vars(&sc.ty, &fresh_map);
+            let inst_c_ty = substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map);
             self.require(&inst_c_ty, pos, sc.want);
         }
         (inst_ty, fresh_map)
@@ -1306,6 +1414,12 @@ impl Checker<'_> {
         let mut ty_vars = BTreeSet::new();
         free_vars(&resolved, &mut ty_vars);
         let mut quantified: BTreeSet<u32> = ty_vars.difference(&env_vars).copied().collect();
+
+        let env_eff_vars = self.env_free_effect_vars();
+        let mut ty_eff_vars = BTreeSet::new();
+        free_effect_vars(&resolved, &mut ty_eff_vars);
+        let quantified_effects: BTreeSet<u32> =
+            ty_eff_vars.difference(&env_eff_vars).copied().collect();
 
         let tail = self.constraints.split_off(c_mark);
         let mut pending = Vec::new();
@@ -1352,6 +1466,7 @@ impl Checker<'_> {
         }
         Ok(Scheme {
             quantified,
+            quantified_effects,
             constraints: captured,
             ty: resolved,
         })
@@ -1433,7 +1548,8 @@ impl Checker<'_> {
                             if c_vars.iter().any(|v| row_map.contains_key(v)) {
                                 let allowed: BTreeSet<u32> = row_map.keys().copied().collect();
                                 self.check_open_class(&rt, cl.want, cl.pos, &allowed)?;
-                                let mapped = substitute_vars(&rt, row_map);
+                                let mapped =
+                                    substitute_vars_and_effects(&rt, row_map, &BTreeMap::new());
                                 if !contains_skolem(&mapped)
                                     && !self.infer.contains_rigid_row(&mapped)
                                 {
@@ -1458,7 +1574,11 @@ impl Checker<'_> {
                                         for (callee, fmap, call_pos) in &self.sig_insts {
                                             if callee == def_name {
                                                 next.push(ClassConstraint {
-                                                    ty: substitute_vars(&mapped, fmap),
+                                                    ty: substitute_vars_and_effects(
+                                                        &mapped,
+                                                        fmap,
+                                                        &BTreeMap::new(),
+                                                    ),
                                                     pos: *call_pos,
                                                     want: cl.want,
                                                 });
@@ -1475,9 +1595,10 @@ impl Checker<'_> {
                                     let allowed: BTreeSet<u32> =
                                         res.row_to_var.keys().copied().collect();
                                     self.check_open_class(&rt, cl.want, cl.pos, &allowed)?;
-                                    let mapped = substitute_vars(
+                                    let mapped = substitute_vars_and_effects(
                                         &replace_skolems(&rt, &res.skolem_to_var),
                                         &res.row_to_var,
+                                        &BTreeMap::new(),
                                     );
                                     if !contains_skolem(&mapped)
                                         && !self.infer.contains_rigid_row(&mapped)
@@ -1528,10 +1649,15 @@ impl Checker<'_> {
                 .iter()
                 .map(|p| self.infer.resolve(p))
                 .collect();
-            let raw_fn = Type::Fn(resolved_params, Box::new(res.ret));
-            let cleaned = substitute_vars(
+            let raw_fn = Type::Fn(
+                resolved_params,
+                Box::new(res.ret),
+                Box::new(EffectRow::pure()),
+            );
+            let cleaned = substitute_vars_and_effects(
                 &replace_skolems(&raw_fn, &res.skolem_to_var),
                 &res.row_to_var,
+                &BTreeMap::new(),
             );
             if contains_skolem(&cleaned) || self.infer.contains_rigid_row(&cleaned) {
                 return Err(TypeError {
@@ -1541,11 +1667,16 @@ impl Checker<'_> {
             }
             let mut q = BTreeSet::new();
             free_vars(&cleaned, &mut q);
+            let mut qe = BTreeSet::new();
+            free_effect_vars(&cleaned, &mut qe);
             let mut my_constraints = io_wild_boundary.remove(&res.idx).unwrap_or_default();
             for (cty, want, c_vars) in &open_classes {
                 if c_vars.iter().any(|v| q.contains(v)) {
-                    let mapped =
-                        substitute_vars(&replace_skolems(cty, &res.skolem_to_var), &res.row_to_var);
+                    let mapped = substitute_vars_and_effects(
+                        &replace_skolems(cty, &res.skolem_to_var),
+                        &res.row_to_var,
+                        &BTreeMap::new(),
+                    );
                     free_vars(&mapped, &mut q);
                     my_constraints.push(SchemeConstraint {
                         ty: mapped,
@@ -1557,6 +1688,7 @@ impl Checker<'_> {
                 Arc::clone(name),
                 Scheme {
                     quantified: q,
+                    quantified_effects: qe,
                     constraints: my_constraints,
                     ty: cleaned,
                 },
@@ -1575,6 +1707,8 @@ impl Checker<'_> {
             }
             let mut q = BTreeSet::new();
             free_vars(&rt, &mut q);
+            let mut qe = BTreeSet::new();
+            free_effect_vars(&rt, &mut qe);
             let mut my_constraints = Vec::new();
             for (cty, want, c_vars) in &open_classes {
                 if c_vars.iter().any(|v| q.contains(v)) {
@@ -1589,6 +1723,7 @@ impl Checker<'_> {
                 Arc::clone(name),
                 Scheme {
                     quantified: q,
+                    quantified_effects: qe,
                     constraints: my_constraints,
                     ty: rt,
                 },
@@ -1604,10 +1739,16 @@ impl Checker<'_> {
         for &q in &scheme.quantified {
             fresh_map.insert(q, self.infer.fresh_var());
         }
-        let inst_ty = substitute_vars(&scheme.ty, &fresh_map);
+        let mut eff_map = BTreeMap::new();
+        for &q in &scheme.quantified_effects {
+            eff_map.insert(q, self.infer.fresh_effect_var());
+        }
+        let inst_ty = substitute_vars_and_effects(&scheme.ty, &fresh_map, &eff_map);
         for sc in &scheme.constraints {
             if matches!(sc.want, Want::Num | Want::Ord) {
-                let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                let ct = self
+                    .infer
+                    .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
                 if matches!(ct, Type::Var(_)) {
                     let _ = self.infer.unify(&ct, &Type::Int);
                 }
@@ -1627,13 +1768,17 @@ impl Checker<'_> {
             for sc in &scheme.constraints {
                 match sc.want {
                     Want::BoundaryRecord => {
-                        let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                        let ct = self
+                            .infer
+                            .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
                         if let Err(msg) = check_boundary_record_type(&ct, Some(&export_vars)) {
                             return Err(TypeError { msg, pos });
                         }
                     }
                     Want::AnyCommandValue => {
-                        let ct = self.infer.resolve(&substitute_vars(&sc.ty, &fresh_map));
+                        let ct = self
+                            .infer
+                            .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
                         if let Err(msg) = check_any_command_value_type(&ct) {
                             return Err(TypeError { msg, pos });
                         }
@@ -1685,11 +1830,12 @@ impl Checker<'_> {
                 let target = self.infer.shallow(&pc.target_ty);
                 let result = self.infer.shallow(&pc.result_ty);
                 match (target, result) {
-                    (Type::Fn(params, ret), _) => {
+                    (Type::Fn(params, ret, eff), _) => {
                         let inferred_res = self.apply_partial_target(
                             pc.call_id,
                             &params,
                             *ret,
+                            *eff,
                             &pc.bound_tys,
                             &pc.bound_pos,
                             pc.pos,
@@ -1697,7 +1843,7 @@ impl Checker<'_> {
                         self.expect(&pc.result_ty, &inferred_res, pc.pos)?;
                         progress = true;
                     }
-                    (Type::Var(_), Type::Fn(rem_params, ret)) => {
+                    (Type::Var(_), Type::Fn(rem_params, ret, eff)) => {
                         if rem_params.is_empty() {
                             return Err(TypeError {
                                 msg: "`partial` result must take at least 1 argument; use `(fn [] ...)` for a 0-argument function".to_string(),
@@ -1712,7 +1858,7 @@ impl Checker<'_> {
                             Vec::with_capacity(pc.bound_tys.len() + rem_params.len());
                         full_params.extend(pc.bound_tys);
                         full_params.extend(rem_params);
-                        let target_fn = Type::Fn(full_params, ret);
+                        let target_fn = Type::Fn(full_params, ret, eff);
                         self.expect(&pc.target_ty, &target_fn, pc.pos)?;
                         self.partial_arities.insert(pc.call_id, remaining);
                         progress = true;
@@ -1817,6 +1963,10 @@ impl Checker<'_> {
             Kind::Loop(binds, body) => self.loop_expr(binds, body, e.pos),
             Kind::Recur(args) => self.recur_expr(args, in_tail, e.pos),
             Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos, in_tail),
+            Kind::Fail(inner) => self.fail_expr(inner, e.pos),
+            Kind::Recover(body, arms) => self.recover_expr(body, arms, e.pos, in_tail),
+            Kind::Finally(body, cleanup) => self.finally_expr(body, cleanup),
+            Kind::Try(inner) => self.try_expr(inner, e.pos),
             Kind::Call(items) => Ok((self.call(e, items, e.pos)?, true)),
             Kind::List(items) => {
                 let elem = self.elements(items)?;
@@ -1883,8 +2033,14 @@ impl Checker<'_> {
                 let want = Type::Record(req, Some(tail));
                 self.expect(&want, &rec_ty, rec.pos)?;
                 let func_ty = self.expr(func)?;
-                let expected_fn = Type::Fn(vec![field_ty.clone()], Box::new(field_ty));
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                let expected_fn = Type::Fn(
+                    vec![field_ty.clone()],
+                    Box::new(field_ty),
+                    Box::new(eff.clone()),
+                );
                 self.expect(&expected_fn, &func_ty, func.pos)?;
+                self.add_effect(&eff);
                 Ok((rec_ty, true))
             }
             Kind::Tuple(items) => {
@@ -2002,7 +2158,7 @@ impl Checker<'_> {
                 self.require(&any_ty, pos, Want::AnyCommandValue);
             }
             let ret = Type::Io(Box::new(cmd.ret.to_type()));
-            return Ok(Type::Fn(params, Box::new(ret)));
+            return Ok(Type::Fn(params, Box::new(ret), Box::new(EffectRow::pure())));
         }
         #[cfg(feature = "pipe")]
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name.as_ref()) {
@@ -2020,7 +2176,7 @@ impl Checker<'_> {
                 self.require(&any_ty, pos, Want::AnyCommandValue);
             }
             let ret = Type::Pipe(Box::new(src.ret.to_type()));
-            return Ok(Type::Fn(params, Box::new(ret)));
+            return Ok(Type::Fn(params, Box::new(ret), Box::new(EffectRow::pure())));
         }
         let msg = match clojure_hint(name) {
             Some(hint) if hint.starts_with("declare") => {
@@ -2035,7 +2191,11 @@ impl Checker<'_> {
     fn scheme(&mut self, b: Builtin, pos: Pos) -> Type {
         let list = |t: &Type| Type::List(Box::new(t.clone()));
         let option = |t: &Type| Type::Option(Box::new(t.clone()));
-        let func = |args: Vec<Type>, ret: Type| Type::Fn(args, Box::new(ret));
+        let func =
+            |args: Vec<Type>, ret: Type| Type::Fn(args, Box::new(ret), Box::new(EffectRow::pure()));
+        let func_eff = |args: Vec<Type>, ret: Type, eff: EffectRow| {
+            Type::Fn(args, Box::new(ret), Box::new(eff))
+        };
         match b {
             Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div => {
                 let a = self.infer.fresh();
@@ -2058,22 +2218,34 @@ impl Checker<'_> {
             Builtin::Str => func(vec![list(&Type::Char)], Type::Text),
             Builtin::Map => {
                 let (a, r) = (self.infer.fresh(), self.infer.fresh());
-                func(vec![func(vec![a.clone()], r.clone()), list(&a)], list(&r))
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                func_eff(
+                    vec![func_eff(vec![a.clone()], r.clone(), eff.clone()), list(&a)],
+                    list(&r),
+                    eff,
+                )
             }
             Builtin::Fold => {
                 let (a, acc) = (self.infer.fresh(), self.infer.fresh());
-                func(
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                func_eff(
                     vec![
-                        func(vec![a.clone(), acc.clone()], acc.clone()),
+                        func_eff(vec![a.clone(), acc.clone()], acc.clone(), eff.clone()),
                         acc.clone(),
                         list(&a),
                     ],
                     acc,
+                    eff,
                 )
             }
             Builtin::Filter => {
                 let a = self.infer.fresh();
-                func(vec![func(vec![a.clone()], Type::Bool), list(&a)], list(&a))
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                func_eff(
+                    vec![func_eff(vec![a.clone()], Type::Bool, eff.clone()), list(&a)],
+                    list(&a),
+                    eff,
+                )
             }
             Builtin::Reverse => {
                 let a = self.infer.fresh();
@@ -2136,13 +2308,28 @@ impl Checker<'_> {
                 let (k, v) = (self.infer.fresh(), self.infer.fresh());
                 self.require(&k, pos, Want::Key("map keys"));
                 let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
-                func(vec![m.clone(), k, func(vec![v.clone()], v)], m)
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                func_eff(
+                    vec![m.clone(), k, func_eff(vec![v.clone()], v, eff.clone())],
+                    m,
+                    eff,
+                )
             }
             Builtin::UpdateOr => {
                 let (k, v) = (self.infer.fresh(), self.infer.fresh());
                 self.require(&k, pos, Want::Key("map keys"));
                 let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
-                func(vec![m.clone(), k, v.clone(), func(vec![v.clone()], v)], m)
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                func_eff(
+                    vec![
+                        m.clone(),
+                        k,
+                        v.clone(),
+                        func_eff(vec![v.clone()], v, eff.clone()),
+                    ],
+                    m,
+                    eff,
+                )
             }
             Builtin::Merge => {
                 let (k, v) = (self.infer.fresh(), self.infer.fresh());
@@ -2767,11 +2954,13 @@ impl Checker<'_> {
         Builtin::from_name(name)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_partial_target(
         &mut self,
         call_id: usize,
         params: &[Type],
         ret: Type,
+        eff: EffectRow,
         bound_tys: &[Type],
         bound_pos: &[Pos],
         pos: Pos,
@@ -2802,7 +2991,7 @@ impl Checker<'_> {
             pos,
         })?;
         self.partial_arities.insert(call_id, remaining);
-        Ok(Type::Fn(params[k..].to_vec(), Box::new(ret)))
+        Ok(Type::Fn(params[k..].to_vec(), Box::new(ret), Box::new(eff)))
     }
 
     fn partial_call(&mut self, call_expr: &Expr, args: &[E], pos: Pos) -> Result<Type, TypeError> {
@@ -2821,8 +3010,8 @@ impl Checker<'_> {
             bound_pos.push(arg.pos);
         }
         match self.infer.shallow(&target_ty) {
-            Type::Fn(params, ret) => {
-                self.apply_partial_target(call_id, &params, *ret, &bound_tys, &bound_pos, pos)
+            Type::Fn(params, ret, eff) => {
+                self.apply_partial_target(call_id, &params, *ret, *eff, &bound_tys, &bound_pos, pos)
             }
             Type::Var(_) => {
                 let result_ty = self.infer.fresh();
@@ -2967,8 +3156,12 @@ impl Checker<'_> {
             let _ = idx;
             arg_types.push(self.expr(a)?);
         }
+        let call_name: Option<Arc<str>> = match &items[0].kind {
+            Kind::Var(name, _) => Some(Arc::clone(name)),
+            _ => None,
+        };
         match self.infer.shallow(&callee) {
-            Type::Fn(params, ret) => {
+            Type::Fn(params, ret, eff) => {
                 if params.len() != arg_types.len() {
                     return Err(TypeError {
                         msg: format!(
@@ -2982,15 +3175,196 @@ impl Checker<'_> {
                 for ((param, found), arg) in params.iter().zip(&arg_types).zip(&items[1..]) {
                     self.expect(param, found, arg.pos)?;
                 }
+                let eff = self.infer.resolve_effect_row(&eff);
+                let eff = match call_name {
+                    Some(name) => eff.with_origin(name, pos),
+                    None => eff,
+                };
+                self.add_effect(&eff);
                 Ok(*ret)
             }
             _ => {
                 let ret = self.infer.fresh();
-                let want = Type::Fn(arg_types, Box::new(ret.clone()));
+                let eff = EffectRow::open(self.infer.fresh_effect_var());
+                let want = Type::Fn(arg_types, Box::new(ret.clone()), Box::new(eff.clone()));
                 self.expect(&callee, &want, pos)?;
+                self.add_effect(&eff);
                 Ok(ret)
             }
         }
+    }
+
+    fn fail_expr(&mut self, inner: &Expr, pos: Pos) -> Result<(Type, bool), TypeError> {
+        let err_ty = self.expr(inner)?;
+        let origin = EffectOrigin {
+            call: Arc::from("fail"),
+            pos,
+        };
+        self.add_effect(&EffectRow::fail(err_ty, Some(origin)));
+        Ok((self.infer.fresh(), true))
+    }
+
+    fn finally_expr(&mut self, body: &Expr, cleanup: &Expr) -> Result<(Type, bool), TypeError> {
+        let body_ty = self.expr(body)?;
+        let _cleanup_ty = self.expr(cleanup)?;
+        Ok((body_ty, true))
+    }
+
+    fn try_expr(&mut self, inner: &Expr, pos: Pos) -> Result<(Type, bool), TypeError> {
+        let inner_ty = self.expr(inner)?;
+        let ok_ty = self.infer.fresh();
+        self.expect(&Type::Option(Box::new(ok_ty.clone())), &inner_ty, inner.pos)?;
+        let Some(flag) = self.fn_try_used.last_mut() else {
+            return Err(TypeError {
+                msg: "`?` can only be used inside a `fn`".to_string(),
+                pos,
+            });
+        };
+        *flag = true;
+        Ok((ok_ty, true))
+    }
+
+    fn recover_expr(
+        &mut self,
+        expr: &Expr,
+        arms: &[(Pat, E)],
+        pos: Pos,
+        in_tail: bool,
+    ) -> Result<(Type, bool), TypeError> {
+        let outer_eff = std::mem::replace(&mut self.cur_eff, EffectRow::pure());
+        let expr_res = self.expr(expr);
+        let raw_expr_eff = std::mem::replace(&mut self.cur_eff, EffectRow::pure());
+        let expr_ty = match expr_res {
+            Ok(t) => t,
+            Err(e) => {
+                self.cur_eff = outer_eff;
+                return Err(e);
+            }
+        };
+        let expr_eff = self.infer.resolve_effect_row(&raw_expr_eff);
+
+        let mut result_ty = expr_ty;
+        let mut can_exit = true;
+        let mut arm_pats: Vec<(&Pat, Type)> = Vec::with_capacity(arms.len());
+        let mut handler_eff = EffectRow::pure();
+        let single_closed_fail = expr_eff.fails.len() == 1 && expr_eff.tail.is_none();
+
+        for (pat, body) in arms {
+            let mark = self.vars.len();
+            let pat_ty = match self.pat(pat) {
+                Ok(t) => t,
+                Err(e) => {
+                    self.vars.truncate(mark);
+                    self.cur_eff = outer_eff;
+                    return Err(e);
+                }
+            };
+            if single_closed_fail && !matches!(pat.kind, PatKind::Wild) {
+                if let Err(e) = self.expect(&expr_eff.fails[0].ty, &pat_ty, pat.pos) {
+                    self.vars.truncate(mark);
+                    self.cur_eff = outer_eff;
+                    return Err(e);
+                }
+            }
+            self.cur_eff = EffectRow::pure();
+            let body_res = self.expr_in(body, in_tail);
+            let arm_eff = std::mem::take(&mut self.cur_eff);
+            self.vars.truncate(mark);
+            let (body_ty, arm_exit) = match body_res {
+                Ok(v) => v,
+                Err(e) => {
+                    self.cur_eff = outer_eff;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = self.expect(&result_ty, &body_ty, body.pos) {
+                self.cur_eff = outer_eff;
+                return Err(e);
+            }
+            result_ty = self.infer.resolve(&result_ty);
+            can_exit = can_exit || arm_exit;
+            handler_eff = self.infer.union_effect_rows(&handler_eff, &arm_eff);
+            let mut resolved_pat_ty = self.infer.resolve(&pat_ty);
+            if !single_closed_fail && pat_needs_type_check(pat) {
+                if expr_eff.tail.is_none() {
+                    let matching_fails: Vec<Type> = expr_eff
+                        .fails
+                        .iter()
+                        .map(|fe| self.infer.resolve(&fe.ty))
+                        .filter(|fty| type_matches_fail_shape(&resolved_pat_ty, fty))
+                        .collect();
+                    if matching_fails.len() == 1 {
+                        if let Err(e) = self.expect(&matching_fails[0], &pat_ty, pat.pos) {
+                            self.cur_eff = outer_eff;
+                            return Err(e);
+                        }
+                        resolved_pat_ty = self.infer.resolve(&pat_ty);
+                    }
+                }
+                if matches!(pat.kind, PatKind::Var(_, _)) && matches!(resolved_pat_ty, Type::Var(_))
+                {
+                    self.cur_eff = outer_eff;
+                    return Err(TypeError {
+                        msg: "ambiguous failure variable pattern in `recover`: multiple failure types are possible; match a specific pattern or use `_`".to_string(),
+                        pos: pat.pos,
+                    });
+                }
+                match crate::signature::boundary_type_for_recover(&resolved_pat_ty) {
+                    Ok(bt) => {
+                        self.recover_pat_types
+                            .insert(std::ptr::from_ref(pat) as usize, bt);
+                    }
+                    Err(_) if pat_binds_vars(pat) => {
+                        self.cur_eff = outer_eff;
+                        return Err(TypeError {
+                            msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(),
+                            pos: pat.pos,
+                        });
+                    }
+                    Err(_) => {}
+                }
+            }
+            arm_pats.push((pat, resolved_pat_ty));
+        }
+
+        let has_wild = arms.iter().any(|(p, _)| matches!(p.kind, PatKind::Wild));
+        let mut remaining_fails: Vec<FailEffect> = Vec::new();
+        if !has_wild {
+            for fe in &expr_eff.fails {
+                let fail_ty = self.infer.resolve(&fe.ty);
+                let mut matching: Vec<&Pat> = Vec::new();
+                let mut has_var_catch = false;
+                for (pat, pat_ty) in &arm_pats {
+                    let pty = self.infer.resolve(pat_ty);
+                    if matches!(pat.kind, PatKind::Var(_, _)) {
+                        if pty == fail_ty {
+                            has_var_catch = true;
+                            matching.push(*pat);
+                        }
+                    } else if type_matches_fail_shape(&pty, &fail_ty) {
+                        matching.push(*pat);
+                    }
+                }
+                if has_var_catch {
+                    continue;
+                }
+                if !matching.is_empty() && is_exhaustive_on(&fail_ty, &matching, pos)? {
+                    continue;
+                }
+                remaining_fails.push(fe.clone());
+            }
+        }
+
+        let remaining_eff = EffectRow {
+            io: expr_eff.io,
+            io_origin: expr_eff.io_origin,
+            fails: remaining_fails,
+            tail: expr_eff.tail,
+        };
+        self.cur_eff = outer_eff;
+        self.add_effect(&remaining_eff);
+        self.add_effect(&handler_eff);
+        Ok((result_ty, can_exit))
     }
 
     #[cfg(feature = "modules")]
@@ -3012,6 +3386,8 @@ impl Checker<'_> {
             is_fn: true,
             used: false,
         });
+        self.fn_try_used.push(false);
+        let prev_eff = std::mem::replace(&mut self.cur_eff, EffectRow::pure());
         #[cfg(feature = "io")]
         let prev_io = self.in_io_scope;
         #[cfg(feature = "io")]
@@ -3023,6 +3399,8 @@ impl Checker<'_> {
         {
             self.in_io_scope = prev_io;
         }
+        let _body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
+        let used_try = self.fn_try_used.pop().expect("fn try stack");
         let target = self.recur_targets.pop().expect("fn recur target");
         self.vars.truncate(mark);
         #[cfg_attr(not(feature = "io"), allow(unused_mut))]
@@ -3032,6 +3410,10 @@ impl Checker<'_> {
                 msg: "fn has no exit path: every branch ends in `recur`".to_string(),
                 pos: def.pos,
             });
+        }
+        if used_try {
+            let opt_inner = self.infer.fresh();
+            self.expect(&Type::Option(Box::new(opt_inner)), &ret, def.body.pos)?;
         }
         #[cfg(feature = "io")]
         if matches!(def.ret_hint, Some(Hint::Io(_)))
@@ -3057,6 +3439,8 @@ impl Checker<'_> {
             is_fn: true,
             used: false,
         });
+        self.fn_try_used.push(false);
+        let prev_eff = std::mem::replace(&mut self.cur_eff, EffectRow::pure());
         #[cfg(feature = "io")]
         let prev_io = self.in_io_scope;
         #[cfg(feature = "io")]
@@ -3068,6 +3452,8 @@ impl Checker<'_> {
         {
             self.in_io_scope = prev_io;
         }
+        let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
+        let used_try = self.fn_try_used.pop().expect("fn try stack");
         let target = self.recur_targets.pop().expect("fn recur target");
         self.vars.truncate(mark);
         #[cfg_attr(not(feature = "io"), allow(unused_mut))]
@@ -3077,6 +3463,10 @@ impl Checker<'_> {
                 msg: "fn has no exit path: every branch ends in `recur`".to_string(),
                 pos: def.pos,
             });
+        }
+        if used_try {
+            let opt_inner = self.infer.fresh();
+            self.expect(&Type::Option(Box::new(opt_inner)), &ret, def.body.pos)?;
         }
         for (p, t) in def.params.iter().zip(&params) {
             if let Some(h) = &p.hint {
@@ -3109,7 +3499,8 @@ impl Checker<'_> {
                 });
             }
         }
-        Ok(Type::Fn(params, Box::new(ret)))
+        let resolved_eff = self.infer.resolve_effect_row(&body_eff);
+        Ok(Type::Fn(params, Box::new(ret), Box::new(resolved_eff)))
     }
 }
 
@@ -3503,6 +3894,62 @@ fn check_match_arms(
     Ok(())
 }
 
+fn is_exhaustive_on(ty: &Type, pats: &[&Pat], pos: Pos) -> Result<bool, TypeError> {
+    let tys = std::slice::from_ref(ty);
+    let matrix: Vec<Vec<PatView<'_>>> = pats.iter().map(|p| vec![PatView::Pat(p)]).collect();
+    let mut steps = 0usize;
+    Ok(!is_useful(&matrix, &[PatView::Wild], tys, &mut steps, pos)?)
+}
+
+fn pat_needs_type_check(pat: &Pat) -> bool {
+    matches!(
+        pat.kind,
+        PatKind::Var(_, _)
+            | PatKind::Nil
+            | PatKind::Some(_)
+            | PatKind::EmptyList
+            | PatKind::Cons(_, _)
+            | PatKind::Tuple(_)
+            | PatKind::Record(_)
+    )
+}
+
+fn pat_binds_vars(pat: &Pat) -> bool {
+    match &pat.kind {
+        PatKind::Var(_, _) => true,
+        PatKind::Some(inner) => pat_binds_vars(inner),
+        PatKind::Cons(h, t) => pat_binds_vars(h) || pat_binds_vars(t),
+        PatKind::Tuple(ps) => ps.iter().any(pat_binds_vars),
+        PatKind::Record(fs) => fs.iter().any(|(_, p)| pat_binds_vars(p)),
+        PatKind::Variant { payload, .. } => payload.as_deref().is_some_and(pat_binds_vars),
+        _ => false,
+    }
+}
+
+fn type_matches_fail_shape(pat_ty: &Type, fail_ty: &Type) -> bool {
+    match (pat_ty, fail_ty) {
+        (Type::Var(_), _) => true,
+        (Type::Option(a), Type::Option(b)) | (Type::List(a), Type::List(b)) => {
+            type_matches_fail_shape(a, b)
+        }
+        (Type::Tuple(xs), Type::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| type_matches_fail_shape(x, y))
+        }
+        (Type::Record(f1, t1), Type::Record(f2, None)) => {
+            if t1.is_none() && f1.len() != f2.len() {
+                return false;
+            }
+            f1.iter()
+                .all(|(k, v1)| f2.get(k).is_some_and(|v2| type_matches_fail_shape(v1, v2)))
+        }
+        (a, b) => a == b,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3526,6 +3973,9 @@ mod tests {
             constraints: Vec::new(),
             recur_targets: Vec::new(),
             partial_arities: PartialArities::new(),
+            cur_eff: EffectRow::pure(),
+            fn_try_used: Vec::new(),
+            recover_pat_types: RecoverPatTypes::new(),
         }
     }
 
@@ -3548,7 +3998,14 @@ mod tests {
         let closed_fn = rec(
             &[
                 ("age", Type::Int),
-                ("f", Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+                (
+                    "f",
+                    Type::Fn(
+                        vec![Type::Int],
+                        Box::new(Type::Int),
+                        Box::new(EffectRow::pure()),
+                    ),
+                ),
             ],
             None,
         );
@@ -3579,7 +4036,14 @@ mod tests {
             "Callback",
             &[
                 ("None", None),
-                ("Fn", Some(Type::Fn(vec![Type::Int], Box::new(Type::Int)))),
+                (
+                    "Fn",
+                    Some(Type::Fn(
+                        vec![Type::Int],
+                        Box::new(Type::Int),
+                        Box::new(EffectRow::pure()),
+                    )),
+                ),
             ],
         );
 
@@ -3721,6 +4185,7 @@ mod tests {
         let fn_ty = Type::Fn(
             vec![open_rec.clone(), open_rec.clone()],
             Box::new(Type::Bool),
+            Box::new(EffectRow::pure()),
         );
         let c_mark = c.constraints.len();
         c.require(&open_rec, Pos::default(), Want::Eq);
@@ -3734,7 +4199,11 @@ mod tests {
         let user_rec = rec(&[("age", Type::Int), ("name", Type::Text)], None);
         c.expect(
             &inst1,
-            &Type::Fn(vec![user_rec.clone(), user_rec], Box::new(Type::Bool)),
+            &Type::Fn(
+                vec![user_rec.clone(), user_rec],
+                Box::new(Type::Bool),
+                Box::new(EffectRow::pure()),
+            ),
             Pos::default(),
         )
         .expect("call site 1 with {:age int :name text}");
@@ -3743,7 +4212,11 @@ mod tests {
         let flag_rec = rec(&[("age", Type::Int), ("active", Type::Bool)], None);
         c.expect(
             &inst2,
-            &Type::Fn(vec![flag_rec.clone(), flag_rec], Box::new(Type::Bool)),
+            &Type::Fn(
+                vec![flag_rec.clone(), flag_rec],
+                Box::new(Type::Bool),
+                Box::new(EffectRow::pure()),
+            ),
             Pos::default(),
         )
         .expect("call site 2 with {:age int :active bool}");
@@ -3754,13 +4227,24 @@ mod tests {
         let bad_rec = rec(
             &[
                 ("age", Type::Int),
-                ("cb", Type::Fn(vec![Type::Int], Box::new(Type::Int))),
+                (
+                    "cb",
+                    Type::Fn(
+                        vec![Type::Int],
+                        Box::new(Type::Int),
+                        Box::new(EffectRow::pure()),
+                    ),
+                ),
             ],
             None,
         );
         c.expect(
             &inst3,
-            &Type::Fn(vec![bad_rec.clone(), bad_rec], Box::new(Type::Bool)),
+            &Type::Fn(
+                vec![bad_rec.clone(), bad_rec],
+                Box::new(Type::Bool),
+                Box::new(EffectRow::pure()),
+            ),
             Pos::default(),
         )
         .expect("unification succeeds before Eq settle");
@@ -3792,6 +4276,8 @@ mod tests {
             params: vec![rec(&[("age", Type::Int)], None)],
             ret: Type::Int,
             partial_arities: PartialArities::new(),
+            effects: EffectRow::pure(),
+            recover_pat_types: RecoverPatTypes::new(),
         };
         let sig = crate::signature::from_inferred(&inf, &lambda).unwrap();
         assert_eq!(sig.to_string(), "({:age int}) -> int");
@@ -3800,6 +4286,8 @@ mod tests {
             params: vec![rec(&[("age", Type::Int)], Some(0))],
             ret: Type::Int,
             partial_arities: PartialArities::new(),
+            effects: EffectRow::pure(),
+            recover_pat_types: RecoverPatTypes::new(),
         };
         let open_sig = crate::signature::from_inferred(&open_inf, &lambda).unwrap();
         assert_eq!(open_sig.to_string(), "({:age int, ...}) -> int");
@@ -3808,6 +4296,8 @@ mod tests {
             params: vec![rec(&[("age", Type::Int)], Some(0))],
             ret: rec(&[("age", Type::Int)], Some(0)),
             partial_arities: PartialArities::new(),
+            effects: EffectRow::pure(),
+            recover_pat_types: RecoverPatTypes::new(),
         };
         let err = crate::signature::from_inferred(&open_ret_inf, &lambda).unwrap_err();
         assert!(
@@ -3820,6 +4310,8 @@ mod tests {
             params: vec![rec(&[], Some(0))],
             ret: Type::Int,
             partial_arities: PartialArities::new(),
+            effects: EffectRow::pure(),
+            recover_pat_types: RecoverPatTypes::new(),
         };
         let empty_err = crate::signature::from_inferred(&empty_open_inf, &lambda).unwrap_err();
         assert!(

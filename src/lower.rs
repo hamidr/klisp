@@ -84,6 +84,10 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "if",
     "cond",
     "match",
+    "fail",
+    "recover",
+    "finally",
+    "?",
     "and",
     "or",
     "partial",
@@ -1585,6 +1589,10 @@ impl<'a> Lower<'a> {
                 "if" => return self.if_form(rest, pos),
                 "cond" => return self.cond_form(rest, pos),
                 "match" => return self.match_form(rest, pos),
+                "fail" => return self.fail_form(rest, pos),
+                "recover" => return self.recover_form(rest, pos),
+                "finally" => return self.finally_form(rest, pos),
+                "?" => return self.try_form(rest, pos),
                 "assoc" if !self.is_bound_for("assoc", first.node.origin) => {
                     if let Some(res) = self.record_assoc_form(rest, pos)? {
                         return Ok(res);
@@ -1973,6 +1981,61 @@ impl<'a> Lower<'a> {
             cases.push((pat, body?));
         }
         Ok(node_expr(Kind::Match(scrut_expr, cases), pos))
+    }
+
+    fn fail_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let [arg] = rest else {
+            return Err(Diagnostic::new(
+                format!("fail expects 1 argument, found {}", rest.len()),
+                pos,
+            ));
+        };
+        Ok(node_expr(Kind::Fail(self.expr(arg)?), pos))
+    }
+
+    fn recover_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let Some((expr, arms)) = rest.split_first() else {
+            return Err(Diagnostic::new("recover needs a body expression", pos));
+        };
+        if arms.is_empty() || !arms.len().is_multiple_of(2) {
+            return Err(Diagnostic::new(
+                "recover takes an expression, then pattern and result pairs",
+                pos,
+            ));
+        }
+        let body_expr = self.expr(expr)?;
+        let mut cases = Vec::new();
+        for pair in arms.chunks(2) {
+            let pat = pattern(&pair[0], self.aliases)?;
+            let mark = self.locals.len();
+            let handler = self.bind_pat(&pat).and_then(|()| self.expr(&pair[1]));
+            self.locals.truncate(mark);
+            cases.push((pat, handler?));
+        }
+        Ok(node_expr(Kind::Recover(body_expr, cases), pos))
+    }
+
+    fn finally_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let [expr, cleanup] = rest else {
+            return Err(Diagnostic::new(
+                format!("finally expects 2 arguments, found {}", rest.len()),
+                pos,
+            ));
+        };
+        Ok(node_expr(
+            Kind::Finally(self.expr(expr)?, self.expr(cleanup)?),
+            pos,
+        ))
+    }
+
+    fn try_form(&mut self, rest: &[Item], pos: Pos) -> Res<E> {
+        let [arg] = rest else {
+            return Err(Diagnostic::new(
+                format!("? expects 1 argument, found {}", rest.len()),
+                pos,
+            ));
+        };
+        Ok(node_expr(Kind::Try(self.expr(arg)?), pos))
     }
 
     fn logic_form(&mut self, rest: &[Item], pos: Pos, is_and: bool) -> Res<E> {

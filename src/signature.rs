@@ -540,6 +540,39 @@ impl fmt::Display for BoundaryType {
     }
 }
 
+/// Effect row carried by a [`Signature`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Effects {
+    /// Whether the function performs host IO commands.
+    pub io: bool,
+    /// Distinct boundary failure types the function may raise via `fail`,
+    /// ordered canonically by formatted type name.
+    pub fails: Vec<BoundaryType>,
+}
+
+impl Effects {
+    /// Returns `true` when no effects are present (pure function).
+    pub fn is_pure(&self) -> bool {
+        !self.io && self.fails.is_empty()
+    }
+}
+
+impl fmt::Display for Effects {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_pure() {
+            return Ok(());
+        }
+        let mut items: Vec<String> = Vec::with_capacity(usize::from(self.io) + self.fails.len());
+        if self.io {
+            items.push("io".to_string());
+        }
+        for ty in &self.fails {
+            items.push(format!("fail {ty}"));
+        }
+        write!(f, "! {{{}}}", items.join(", "))
+    }
+}
+
 /// Inferred boundary parameter and return type signature of a [`crate::CompiledFn`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Signature {
@@ -548,6 +581,7 @@ pub struct Signature {
     pub ret_optional: bool,
     #[cfg(feature = "io")]
     pub ret_io: bool,
+    pub effects: Effects,
 }
 
 impl Signature {
@@ -571,6 +605,11 @@ impl Signature {
         base
     }
 
+    /// Formats the effect row (`""` when pure, or `"! {io, fail Err}"`).
+    pub fn effects_text(&self) -> String {
+        self.effects.to_string()
+    }
+
     /// Returns `true` if any parameter or the return type is or contains `(pipe T)`.
     pub fn has_pipe(&self) -> bool {
         self.params.iter().any(BoundaryType::contains_pipe) || self.ret.contains_pipe()
@@ -579,11 +618,23 @@ impl Signature {
 
 impl fmt::Display for Signature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} -> {}", self.params_text(), self.ret_text())
+        write!(f, "{} -> {}", self.params_text(), self.ret_text())?;
+        if !self.effects.is_pure() {
+            write!(f, " {}", self.effects)?;
+        }
+        Ok(())
     }
 }
 
 const OPEN_HINT: &str = "use it in the body or add a hint such as ^int";
+
+pub(crate) fn boundary_type_for_recover(ty: &Type) -> Result<BoundaryType, BoundaryReject> {
+    let bt = BoundaryType::from_type(ty, Position::Return)?;
+    if bt.contains_pipe() {
+        return Err(BoundaryReject::Unsupported);
+    }
+    Ok(bt)
+}
 
 pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Signature, Diagnostic> {
     let mut params = Vec::with_capacity(inferred.params.len());
@@ -630,6 +681,30 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
         Type::Option(inner) => (inner.as_ref(), true),
         other => (other, false),
     };
+    let mut fail_by_name: BTreeMap<String, BoundaryType> = BTreeMap::new();
+    for ty in inferred.effects.canonical_fail_types() {
+        match BoundaryType::from_type(&ty, Position::Return) {
+            Ok(bt) if !bt.contains_pipe() => {
+                fail_by_name.entry(bt.to_string()).or_insert(bt);
+            }
+            Ok(_) | Err(BoundaryReject::Unsupported) => {
+                return Err(Diagnostic::new(
+                    format!("failure type `{ty}` is not a boundary type"),
+                    pos,
+                ));
+            }
+            Err(BoundaryReject::Open) => {
+                return Err(Diagnostic::new(
+                    format!("failure type is open; {OPEN_HINT}"),
+                    pos,
+                ));
+            }
+        }
+    }
+    let effects = Effects {
+        io: inferred.effects.io,
+        fails: fail_by_name.into_values().collect(),
+    };
     match BoundaryType::from_type(inner, Position::Return) {
         Ok(ret) => Ok(Signature {
             params,
@@ -637,6 +712,7 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
             ret_optional,
             #[cfg(feature = "io")]
             ret_io,
+            effects,
         }),
         Err(BoundaryReject::Open) => Err(Diagnostic::new(
             format!("the result has an open type; {OPEN_HINT} or return a value"),

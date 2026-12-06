@@ -322,7 +322,13 @@ fn artifact_round_trip_preserves_signature_closures_and_recursion_without_recomp
     );
 
     let corpus_v2 = include_str!("../tests/corpus/artifacts/v2/tier.klisp");
-    let tier = CompiledFn::from_artifact_text(corpus_v2).expect("v2 artifact corpus loads");
+    assert_eq!(
+        CompiledFn::from_artifact_text(corpus_v2).unwrap_err(),
+        ArtifactError::UnsupportedVersion(2)
+    );
+    let expanded_v2 =
+        artifact_expanded_text(corpus_v2).expect("v2 artifact still yields expanded text");
+    let tier = declare("tier", &expanded_v2).expect("v2 expanded text re-declares");
     assert_eq!(tier.signature().to_string(), "(int) -> text");
     assert_eq!(
         tier.call(&[Value::Int(95)], &limits).result.unwrap(),
