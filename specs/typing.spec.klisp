@@ -1,0 +1,133 @@
+(defn tier [score]
+  (cond
+    (>= score 90) "gold"
+    (>= score 70) "silver"
+    :else "bronze"))
+
+(defn bmi [kg cm]
+  (let [m (/ cm 100.0)]
+    (/ kg (* m m))))
+
+(defn dashify [s]
+  (str (map (fn [c] (if (= c \space) \- c)) (chars s))))
+
+(defn ratio ^float [^int a ^int b]
+  (/ (to_float a) (to_float b)))
+
+(defn nick [first last]
+  (if (= last "") nil (str first "." last)))
+
+(defn grade [score]
+  (get_or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))
+
+(defn stopword [w]
+  (contains #{"a" "an" "the"} w))
+
+(defn adult [age]
+  (and (>= age 18) (<= age 120)))
+
+(defn add-default [a b] (+ a b))
+(defn add-float [a] (+ a 1.0))
+(defn cmp-text [^text a ^text b] (and (< a b) (!= a b)))
+(defn is-empty-chars [s] (is_nil (car (chars s))))
+(defn pinned-id [^int x] x)
+(defn pair-fn [^int a ^text b] [a b])
+(defn swap-pair [p] [(snd p) (fst p)])
+(defn evens [xs] (filter (fn [x] (= 0 (% x 2))) xs))
+(defn add-ten [x] ((partial + 10) x))
+
+(defn sum-loop [n]
+  (loop [i 0 acc 0]
+    (if (>= i n) acc (recur (+ i 1) (+ acc i)))))
+
+(defn poly-id [x] x)
+
+(defn use-poly []
+  [(poly-id 1) (poly-id "a")])
+
+(defn email-of [ev] (str "" (:email ev)))
+(defn with-closed-rec ^{:a int :b text} [^{:a int :b text} r] r)
+(defn with-open-rec [^(open {:email text}) ev] (:email ev))
+(defn destruct-rec [{:keys [a b]}] (+ a b))
+(defn compound-hints [^(list int) xs ^(option text) opt ^[int text] p]
+  [(map (fn [n] (+ n 1)) xs) opt (fst p)])
+
+(deftest core-signatures
+  (signature? "(int) -> text" tier)
+  (signature? "(float, float) -> float" bmi)
+  (signature? "(text) -> text" dashify)
+  (signature? "(int, int) -> float" ratio)
+  (signature? "(text, text) -> text?" nick)
+  (signature? "(int) -> text" grade)
+  (signature? "(text) -> bool" stopword)
+  (signature? "(int) -> bool" adult)
+  (signature? "(int, int) -> int" add-default)
+  (signature? "(float) -> float" add-float)
+  (signature? "(text, text) -> bool" cmp-text)
+  (signature? "(text) -> bool" is-empty-chars)
+  (signature? "(int) -> int" pinned-id)
+  (signature? "(int, text) -> (tuple int text)" pair-fn)
+  (signature? "((list int)) -> (list int)" evens)
+  (signature? "(int) -> int" add-ten)
+  (signature? "(int) -> int" sum-loop)
+  (signature? "() -> (tuple int text)" use-poly)
+  (signature? "({:email text, ...}) -> text" email-of)
+  (signature? "({:a int :b text}) -> {:a int :b text}" with-closed-rec)
+  (signature? "({:email text, ...}) -> text" with-open-rec)
+  (signature? "({:a int :b int, ...}) -> int" destruct-rec)
+  (signature? "((list int), (option text), (tuple int text)) -> (tuple (list int) (option text) int)" compound-hints))
+
+(deftest core-type-refusals
+  (refused? "expected" "(def f (fn [a] (+ (+ a 1.0) (+ a 1))))")
+  (refused? "expected int or float, found text" "(def f (fn [s] (+ s \"x\")))")
+  (refused? "map keys must be int, text, bool or char" "(def f (fn [x] (get_or {(chars x) 1} (chars x) 0)))")
+  (refused? "set members must be int, text, bool or char" "(def f (fn [x] (contains #{(chars x)} (chars x))))")
+  (refused? "found (option" "(def f (fn [x] (+ x nil)))")
+  (refused? "found text" "(def f (fn [b] (if b 1 \"a\")))")
+  (refused? "not exhaustive" "(def f (fn [s] (match (car (chars s)) nil \"empty\")))")
+  (refused? "cannot be compared" "(def f (fn [] (= (fn [x] (+ x 1)) (fn [x] (+ x 2)))))")
+  (refused? "did you mean `car`" "(def f (fn [xs] (first xs)))"))
+
+(deftest tuple-typing-and-behavior
+  (is (= ["hi" 1] (swap-pair [1 "hi"])))
+  (let [[a b] [10 20]]
+    (is (= 30 (+ a b))))
+  (is (= true (= [1 "a"] [1 "a"])))
+  (is (= false (!= [1 "a"] [1 "a"])))
+  (refused? "tuple" "(def f (fn [] []))")
+  (refused? "tuple" "(def f (fn [] [1]))")
+  (refused? "tuple" "(def f (fn [] (fst [1 2 3])))")
+  (refused? "tuple" "(def f (fn [] (snd [1 2 3])))")
+  (refused? "not exhaustive" "(def f (fn [^bool a ^bool b] (match [a b] [true true] 1 [false false] 2)))"))
+
+(deftest map-set-and-loop-refusals
+  (refused? "assoc" "(def f (fn [] (assoc {\"a\" 1} \"b\")))")
+  (refused? "expected int, found text" "(def f (fn [] (assoc {\"a\" 1} \"b\" \"two\")))")
+  (refused? "expected" "(def f (fn [] (update {\"a\" 1} \"a\" (fn [v] \"s\"))))")
+  (refused? "expected" "(def f (fn [] (set/union #{1} #{\"a\"})))")
+  (refused? "tail position" "(def f (fn [n] (+ 1 (loop [i 0] (if (= i n) 0 (+ 1 (recur (+ i 1))))))))")
+  (refused? "recur" "(def f (fn [n] (loop [i 0] (if (= i n) 0 (recur 1 2)))))")
+  (refused? "exit" "(def f (fn [n] (loop [i n] (recur (+ i 1)))))"))
+
+(deftest partial-typing-and-behavior
+  (is (= 15 (add-ten 5)))
+  (is (= '(2 4) (evens '(1 2 3 4))))
+  (let [p (partial + 1)
+        f (fn [g] (g 2))]
+    (is (= 3 (f p))))
+  (let [partial (fn [x] (+ x 1))]
+    (is (= 2 (partial 1))))
+  (refused? "partial" "(def f (fn [] (partial str \"a\")))")
+  (refused? "partial" "(def f (fn [] partial))")
+  (refused? "partial" "(def f (fn [] (partial 1 2)))"))
+
+(deftest records-and-polymorphism
+  (is (= "a@b.test" (email-of {:email "a@b.test" :id 1})))
+  (is (= 7 (destruct-rec {:a 3 :b 4 :extra "ok"})))
+  (is (= {:a 10 :b "x"} (assoc {:a 1 :b "x"} :a 10)))
+  (is (= {:a 2 :b "x"} (update {:a 1 :b "x"} :a (fn [n] (+ n 1)))))
+  (let [id (fn [x] x)]
+    (is (= [1 "a"] [(id 1) (id "a")])))
+  (refused? "duplicate record field" "(def f (fn [] {:a 1 :a 2}))")
+  (refused? "hinted ^{:a int}" "(def f (fn [^{:a int} r] (:b r)))")
+  (refused? "open" "(def f (fn ^(open {:a int}) [^(open {:a int}) r] r))"))
