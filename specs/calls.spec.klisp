@@ -1,0 +1,80 @@
+(defn sum-from ^int [^int step ^int n]
+  (if (<= n 0)
+    0
+    (let [next (partial sum-from step)]
+      (+ n (next (- n step))))))
+
+(deftest tuple-eval-and-destructuring
+  (is (= 10 (fst [10 "hi"])))
+  (is (= "hi" (snd [10 "hi"])))
+  (let [[a b c] [(+ 1 1) "two" true]]
+    (is (= "two:two" (if c (str b ":" (if (= a 2) "two" "other")) "no"))))
+  (let [[[x y] w] [[10 20] 30]]
+    (is (= 60 (+ (+ x y) w))))
+  (let [eq-check (fn [x]
+                   (and (= [x "a" [true 1]] [1 "a" [true 1]])
+                        (!= [x "a"] [2 "a"])))]
+    (testing "tuple equality"
+      (is (= true (eq-check 1)))
+      (is (= false (eq-check 2))))))
+
+(deftest partial-application-eval
+  (testing "builtin leading arguments"
+    (let [from10 (partial - 10)
+          xs (map (partial + 1) '(1 2 3))]
+      (is (= 16 (+ (from10 3) (fold + 0 xs))))))
+  (testing "closures, nested partials, and deferred arity"
+    (let [combine (fn [a b c d] (+ (* a 1000) (+ (* b 100) (+ (* c 10) d))))
+          p2 (partial combine 1 2)
+          p-nested (partial (partial combine 1) 2)
+          apply-deferred (fn [g a b xs] (map (partial (partial g a) b) xs))
+          three (fn [a b c] (+ (* a 100) (+ (* b 10) c)))]
+      (is (= 2715 (+ (+ (p2 3 4) (p-nested 3 4))
+                     (fold + 0 (apply-deferred three 1 2 '(3 4))))))))
+  (testing "self-recursive partial"
+    (is (= 12 (sum-from 2 6))))
+  (testing "variadic map builtins with partial"
+    (let [base {"a" 1 "b" 2}
+          put (partial assoc base)
+          put-c (partial assoc base "c")
+          drop-from (partial dissoc base)
+          merge-into (partial merge base)
+          m1 (put "c" 7)
+          m2 (put-c 7)
+          m3 (drop-from "a")
+          m4 (merge-into {"b" 7})]
+      (is (= 31 (+ (+ (get_or m1 "c" 0) (get_or m2 "c" 0))
+                   (+ (get_or m3 "a" 10) (get_or m4 "b" 0)))))))
+  (testing "captures outer locals"
+    (let [combine (fn [a b c] (+ a (+ b c)))
+          factory (fn [mid] (partial combine 100 mid))
+          p (factory 20)]
+      (is (= 123 (p 3)))))
+  (testing "shadowed partial invokes local binding"
+    (let [call-param (fn [partial] (partial 5))
+          local-let (let [partial (fn [a] (+ a 10))] (partial 5))]
+      (is (= 25 (+ (call-param (fn [n] (* n 2))) local-let)))))
+  (testing "bound argument evaluates eagerly"
+    (let [eager (fn [d] (let [p (partial + (/ 1 d))] 42))]
+      (is (= 42 (eager 1))))
+    (runtime-error? "division by zero" (let [p (partial + (/ 1 0))] 42))))
+
+(deftest record-captures-and-shadowing
+  (testing "lambdas capturing locals in record ops"
+    (let [x 10
+          y 4
+          mk (fn [z] {:a x :b (+ y z)})
+          bump (fn [r] (assoc r :a (+ x 1)))
+          inc-b (fn [r] (update r :b (fn [v] (+ v y))))
+          get-sum (fn [r] (+ (:a r) (:b r)))]
+      (is (= 22 (get-sum (inc-b (bump (mk 3))))))))
+  (testing "shadowed assoc and update win over record ops"
+    (let [assoc (fn [r f v] (+ (f r) v))
+          update (fn [r f g] (g (f r)))
+          r {:age 10}]
+      (is (= 35 (+ (assoc r :age 5) (update r :age (fn [a] (* a 2))))))))
+  (testing "record pattern binding shadowing and captures"
+    (let [{:keys [assoc offset]} {:assoc (fn [r k v] (+ (k r) v)) :offset 7}
+          add-off (fn [{:keys [x]}] (+ x offset))
+          r {:x 10}]
+      (is (= 30 (+ (assoc r :x 3) (add-off r)))))))

@@ -475,57 +475,6 @@ proptest::proptest! {
 }
 
 #[test]
-fn tuple_eval_and_patterns_fst_snd_let_and_equality() {
-    let limits = Limits::unbounded(10_000);
-
-    let f_fst = function("f_fst", r#"(fn [^int x] (fst [x "hi"]))"#);
-    assert_eq!(
-        f_fst.call(&[Value::Int(10)], &limits).result.unwrap(),
-        Value::Int(10)
-    );
-
-    let f_snd = function("f_snd", r#"(fn [^int x] (snd [x "hi"]))"#);
-    assert_eq!(
-        f_snd.call(&[Value::Int(10)], &limits).result.unwrap(),
-        Value::text("hi")
-    );
-
-    let f_let = function(
-        "f_let",
-        r#"(fn [x]
-             (let [[a b c] [(+ x 1) "two" true]]
-               (if c (str b ":" (if (= a 2) "two" "other")) "no")))"#,
-    );
-    assert_eq!(
-        f_let.call(&[Value::Int(1)], &limits).result.unwrap(),
-        Value::text("two:two")
-    );
-
-    let f_nested = function(
-        "f_nested",
-        "(fn [z] (let [[[x y] w] [[10 20] z]] (+ (+ x y) w)))",
-    );
-    assert_eq!(
-        f_nested.call(&[Value::Int(30)], &limits).result.unwrap(),
-        Value::Int(60)
-    );
-
-    let f_eq = function(
-        "f_eq",
-        r#"(fn [x] (and (= [x "a" [true 1]] [1 "a" [true 1]])
-                        (!= [x "a"] [2 "a"])))"#,
-    );
-    assert_eq!(
-        f_eq.call(&[Value::Int(1)], &limits).result.unwrap(),
-        Value::Bool(true)
-    );
-    assert_eq!(
-        f_eq.call(&[Value::Int(2)], &limits).result.unwrap(),
-        Value::Bool(false)
-    );
-}
-
-#[test]
 fn tuple_eval_and_patterns_match_and_artifact_round_trip() {
     let limits = Limits::unbounded(50_000);
     let f = function(
@@ -589,115 +538,6 @@ fn tuple_eval_and_patterns_memory_budget_accounting() {
     let out = f.call(&[Value::Int(1)], &limits);
     assert!(matches!(out.result, Err(CallError::Memory)));
     assert_eq!(meter.live.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn given_partial_on_builtin_when_called_then_it_fixes_leading_arguments() {
-    let f = function(
-        "sub10",
-        r#"(fn [x]
-             (let [from10 (partial - 10)
-                   xs (map (partial + 1) '(1 2 3))]
-               (+ (from10 x) (fold + 0 xs))))"#,
-    );
-    let out = f.call(&[Value::Int(3)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(16));
-}
-
-#[test]
-fn given_partial_on_closure_and_nested_partial_when_called_then_argument_order_is_preserved() {
-    let f = function(
-        "pack",
-        r#"(fn [x]
-             (let [combine (fn [a b c d] (+ (* a 1000) (+ (* b 100) (+ (* c 10) d))))
-                   p2 (partial combine 1 2)
-                   p_nested (partial (partial combine 1) 2)
-                   apply_deferred (fn [g a b xs] (map (partial (partial g a) b) xs))
-                   three (fn [a b c] (+ (* a 100) (+ (* b 10) c)))]
-               (+ (+ (p2 3 x) (p_nested 3 x))
-                  (fold + 0 (apply_deferred three 1 2 '(3 4))))))"#,
-    );
-    let out = f.call(&[Value::Int(4)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(1234 + 1234 + 123 + 124));
-}
-
-#[test]
-fn given_partial_on_self_recursive_function_when_called_then_it_evaluates() {
-    let f = function(
-        "sum_from",
-        r#"(fn ^int [^int step ^int n]
-             (if (<= n 0)
-               0
-               (let [next (partial sum_from step)]
-                 (+ n (next (- n step))))))"#,
-    );
-    let out = f.call(&[Value::Int(2), Value::Int(6)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(12));
-}
-
-#[test]
-fn given_partial_on_variadic_map_builtins_when_called_then_canonical_arity_works() {
-    let f = function(
-        "map_ops",
-        r#"(fn [v]
-             (let [base {"a" 1 "b" 2}
-                   put (partial assoc base)
-                   put_c (partial assoc base "c")
-                   drop_from (partial dissoc base)
-                   merge_into (partial merge base)
-                   m1 (put "c" v)
-                   m2 (put_c v)
-                   m3 (drop_from "a")
-                   m4 (merge_into {"b" v})]
-               (+ (+ (get_or m1 "c" 0) (get_or m2 "c" 0))
-                  (+ (get_or m3 "a" 10) (get_or m4 "b" 0)))))"#,
-    );
-    let out = f.call(&[Value::Int(7)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(7 + 7 + 10 + 7));
-}
-
-#[test]
-fn given_partial_inside_lambda_capturing_outer_locals_when_called_then_captures_are_preserved() {
-    let f = function(
-        "make_adder",
-        r#"(fn [base]
-             (let [combine (fn [a b c] (+ a (+ b c)))
-                   factory (fn [mid] (partial combine base mid))
-                   p (factory 20)]
-               (p 3)))"#,
-    );
-    let out = f.call(&[Value::Int(100)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(123));
-}
-
-#[test]
-fn given_shadowed_partial_binding_when_called_then_it_invokes_the_local_binding() {
-    let f = function(
-        "shadowed",
-        r#"(fn [x]
-             (let [call_param (fn [partial] (partial x))
-                   local_let (let [partial (fn [a] (+ a 10))] (partial x))]
-               (+ (call_param (fn [n] (* n 2))) local_let)))"#,
-    );
-    let out = f.call(&[Value::Int(5)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(25));
-}
-
-#[test]
-fn given_partial_with_failing_bound_argument_when_never_called_then_it_fails_eagerly() {
-    let f = function(
-        "eager_err",
-        r#"(fn [d]
-             (let [p (partial + (/ 1 d))]
-               42))"#,
-    );
-    let ok = f.call(&[Value::Int(1)], &Limits::unbounded(10_000));
-    assert_eq!(ok.result.unwrap(), Value::Int(42));
-    let err = f.call(&[Value::Int(0)], &Limits::unbounded(10_000));
-    assert!(matches!(
-        err.result,
-        Err(CallError::Body { ref reason, .. }) if reason == "division by zero"
-    ));
 }
 
 #[test]
@@ -852,35 +692,6 @@ fn given_records_accessors_assoc_and_update_when_called_then_values_and_artifact
 }
 
 #[test]
-fn given_lambdas_capturing_locals_in_record_ops_when_called_then_captures_are_preserved() {
-    let f = function(
-        "record_captures",
-        r#"(fn [^int x ^int y]
-             (let [mk (fn [z] {:a x :b (+ y z)})
-                   bump (fn [r] (assoc r :a (+ x 1)))
-                   inc_b (fn [r] (update r :b (fn [v] (+ v y))))
-                   get_sum (fn [r] (+ (:a r) (:b r)))]
-               (get_sum (inc_b (bump (mk 3))))))"#,
-    );
-    let out = f.call(&[Value::Int(10), Value::Int(4)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(22));
-}
-
-#[test]
-fn given_shadowed_assoc_and_update_when_called_with_keyword_then_local_binding_wins() {
-    let f = function(
-        "shadow_rec_ops",
-        r#"(fn [^int n]
-             (let [assoc (fn [r f v] (+ (f r) v))
-                   update (fn [r f g] (g (f r)))
-                   r {:age n}]
-               (+ (assoc r :age 5) (update r :age (fn [a] (* a 2))))))"#,
-    );
-    let out = f.call(&[Value::Int(10)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(35));
-}
-
-#[test]
 fn given_record_allocations_and_updates_when_budget_is_small_then_memory_error_is_returned() {
     let alloc_fn = function(
         "alloc_records",
@@ -968,18 +779,4 @@ fn given_record_destructuring_across_forms_when_called_then_values_and_artifact_
         restored.call(&[Value::Int(10)], &limits).result.unwrap(),
         Value::Int(31)
     );
-}
-
-#[test]
-fn given_record_pattern_binding_shadowing_and_captures_when_called_then_scoping_is_accurate() {
-    let f = function(
-        "rec_pat_scope",
-        r#"(fn [^int base]
-             (let [{:keys [assoc offset]} {:assoc (fn [r k v] (+ (k r) v)) :offset base}
-                   add_off (fn [{:keys [x]}] (+ x offset))
-                   r {:x 10}]
-               (+ (assoc r :x 3) (add_off r))))"#,
-    );
-    let out = f.call(&[Value::Int(7)], &Limits::unbounded(10_000));
-    assert_eq!(out.result.unwrap(), Value::Int(30));
 }
