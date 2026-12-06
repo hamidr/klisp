@@ -36,8 +36,11 @@ files, and `declare_and_step` is fuzzed through `scripts/fuzz.sh`.
 
 1. **Spec files.** Behavior is specified in `specs/**/*.spec.klisp`, in
    `clojure.test` style: `deftest` holds `testing` blocks, which hold
-   assertions. A spec file is a module (ADR-003): top-level `def`, `defn`,
-   `defdata` and `include` are its fixtures; there is no `use-fixtures`.
+   assertions. A `deftest` passes only if it records an assertion
+   (decision 3) or reaches the end of a `with-commands` script (decision
+   4); one that checks nothing fails. A spec file is a module (ADR-003):
+   top-level `def`, `defn`, `defdata` and `include` are its fixtures;
+   there is no `use-fixtures`.
    `klisp-spec` enables klisp's `include` and `fs-loader` features, and
    `run` installs a loader confined to the spec directory through
    `read_confined_file`, so spec files share fixture files and read

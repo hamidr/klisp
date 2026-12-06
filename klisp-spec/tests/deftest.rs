@@ -1653,3 +1653,94 @@ fn given_scripted_arguments_outside_the_declared_parameters_when_run_then_the_sc
         );
     }
 }
+
+#[test]
+fn given_a_deftest_that_records_no_assertion_when_run_then_it_fails_at_its_line_with_no_assertion()
+{
+    let tests = run_one(
+        "no-assertion",
+        &scripted_host(),
+        r#"(deftest zero
+  (! (io/done 1)))
+(deftest blocks-only
+  (testing "looks real"
+    (with-fuel 1000
+      (with-stubs {post (fn [u b] 1)}
+        (! (post "a" "b"))))))"#,
+    );
+
+    for (test, line) in tests.iter().zip([1, 3]) {
+        assert_eq!(
+            test.outcome,
+            TestOutcome::Failed(vec![Failure {
+                assertion: format!("(deftest {})", test.name),
+                path: vec![],
+                line,
+                kind: FailureKind::NoAssertion,
+            }]),
+            "{}",
+            test.name
+        );
+    }
+}
+
+#[test]
+fn given_a_deftest_whose_only_check_is_one_assertion_or_one_ended_script_when_run_then_it_passes() {
+    let tests = run_one(
+        "one-assertion",
+        &scripted_host(),
+        r#"(def answer (fn ^int [] 42))
+(deftest is-true
+  (is true))
+(deftest is-equal
+  (is (= 42 (answer))))
+(deftest signature
+  (signature? "() -> int" answer))
+(deftest refused
+  (refused? "found text" "(def bad (fn [] (+ 1 \"a\")))"))
+(deftest runtime-error
+  (runtime-error? "division by zero" (/ 1 0)))
+(deftest fails
+  (fails? "boom" (io/fail "boom")))
+(deftest script
+  (with-commands [(post "u" "hi") 201]
+    (! (post "u" "hi"))))
+(deftest empty-script
+  (with-commands []
+    (! (io/done 1))))
+(deftest in-callback
+  (! (io/done (map (fn [x] (is (= 1 x))) '(1)))))"#,
+    );
+
+    assert_eq!(tests.len(), 9);
+    for test in &tests {
+        assert_eq!(test.outcome, TestOutcome::Passed, "{}", test.name);
+    }
+}
+
+#[test]
+fn given_a_deftest_with_no_assertion_when_reported_then_its_entry_says_it_checked_nothing() {
+    let dir = fresh_dir("no-assertion-rendered");
+    fs::write(
+        dir.join("one.spec.klisp"),
+        "(deftest zero\n  (! (io/done 1)))",
+    )
+    .unwrap();
+    let entries: Vec<(String, Option<String>)> = run(&Dialect::new(), &dir)
+        .unwrap()
+        .entries()
+        .into_iter()
+        .map(|entry| (entry.name, entry.failure))
+        .collect();
+
+    assert_eq!(
+        entries,
+        vec![(
+            "one.spec.klisp::zero".to_string(),
+            Some(
+                "one.spec.klisp:1: (deftest zero)\n  no assertion: the deftest ran to its end without checking anything; add an is, signature?, refused?, runtime-error?, fails? or with-commands"
+                    .to_string()
+            )
+        )]
+    );
+}

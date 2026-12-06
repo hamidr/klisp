@@ -21,6 +21,14 @@ const NOT_RUN: &str =
 pub(crate) const RUNNER_NAMESPACE: &str = "spec/";
 const DEFTEST_MARKER: &str = "spec/deftest";
 const REFUSED_MODULE: &str = "refused?";
+const ASSERTIONS: [&str; 6] = [
+    "is",
+    "is=",
+    "signature?",
+    "refused?",
+    "runtime-error?",
+    "fails?",
+];
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
 const RECORD_COMMANDS: [&str; 10] = [
@@ -295,6 +303,7 @@ struct DeftestRun<'a> {
     script: Option<ActiveScript>,
     stubs: Vec<StubFrame>,
     unopened_stubs: Vec<(u32, String)>,
+    assertions: usize,
     meter: Meter,
 }
 
@@ -309,6 +318,7 @@ impl<'a> DeftestRun<'a> {
             script: None,
             stubs: Vec::new(),
             unopened_stubs: spec.direct_stubs.get(name).cloned().unwrap_or_default(),
+            assertions: 0,
             meter: Meter::new(),
         }
     }
@@ -324,6 +334,14 @@ impl<'a> DeftestRun<'a> {
             Err(Stop::Exhausted(exhausted)) => self.exhausted(exhausted),
             Err(Stop::Reported) => {}
             Ok(()) => self.close_open_script(),
+        }
+        if self.failures.is_empty() && self.assertions == 0 {
+            self.failures.push(Failure {
+                assertion: format!("(deftest {})", self.name),
+                path: Vec::new(),
+                line: self.line,
+                kind: FailureKind::NoAssertion,
+            });
         }
         if self.failures.is_empty() {
             TestOutcome::Passed
@@ -394,6 +412,9 @@ impl<'a> DeftestRun<'a> {
             self.meter.charge(used);
             return answer.map_err(Stop::from);
         };
+        if ASSERTIONS.contains(&runner) {
+            self.assertions += 1;
+        }
         match (runner, command.args.as_slice()) {
             ("deftest", []) => {}
             ("enter", [Value::Text(label)]) => self.path.push(label.to_string()),
@@ -529,9 +550,11 @@ impl<'a> DeftestRun<'a> {
     }
 
     fn end_script(&mut self) {
-        if let Some(active) = self.script.take()
-            && let Some(kind) = active.script.finish()
-        {
+        let Some(active) = self.script.take() else {
+            return;
+        };
+        self.assertions += 1;
+        if let Some(kind) = active.script.finish() {
             let kind = active.hinted(kind);
             self.fail(active.assertion, active.line, kind);
         }

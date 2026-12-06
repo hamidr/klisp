@@ -73,9 +73,11 @@ pub struct TestReport {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum TestOutcome {
-    /// Every assertion held and the body finished.
+    /// The body finished, it recorded at least one assertion, and every
+    /// assertion held.
     Passed,
-    /// At least one assertion failed or the body stopped with an error.
+    /// At least one assertion failed, the body stopped with an error, or it
+    /// finished without recording an assertion ([`FailureKind::NoAssertion`]).
     Failed(Vec<Failure>),
 }
 
@@ -246,6 +248,14 @@ pub enum FailureKind {
         /// qualified name.
         name: String,
     },
+    /// The `deftest` ran to its end without failing and without recording
+    /// an assertion, so it checked nothing. An assertion is an answered
+    /// `is`, `signature?`, `refused?`, `runtime-error?` or `fails?`, or a
+    /// `with-commands` block whose end the runner reached, by when it has
+    /// compared every command the body issued against the script and found
+    /// none missing. `testing`, `with-stubs` and `with-fuel` check nothing on
+    /// their own. Reported at the `deftest`'s own line.
+    NoAssertion,
 }
 
 /// Fuel a `deftest` may spend in all, across its own steps, its `with-stubs`
@@ -323,6 +333,12 @@ pub struct Report {
 /// `(is (= <literal> expr))` the expected side is never evaluated by klisp; the
 /// runner reads its source text, refuses anything but a literal, builds the
 /// value in Rust and compares it with `Value` equality.
+///
+/// A `deftest` passes only when it records at least one assertion: an
+/// answered `is`, `signature?`, `refused?`, `runtime-error?` or `fails?`, or a
+/// `with-commands` block whose end the runner reached. One that finishes
+/// having checked nothing, such as one that only issues commands or calls
+/// a macro that never asserts, fails with [`FailureKind::NoAssertion`].
 ///
 /// `(signature? "(int) -> text" name)` passes when the public boundary-typed
 /// function `name` of the spec module displays exactly that signature, after

@@ -206,6 +206,10 @@ fn render_failure(file: &str, failure: &Failure) -> String {
         FailureKind::Reserved { name } => lines.push(format!(
             "  `{name}` is reserved by the spec runner: `spec/` names are its own commands and macros, which only its prelude may write"
         )),
+        FailureKind::NoAssertion => lines.push(
+            "  no assertion: the deftest ran to its end without checking anything; add an is, signature?, refused?, runtime-error?, fails? or with-commands"
+                .to_string(),
+        ),
     }
     lines.join("\n")
 }
