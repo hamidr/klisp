@@ -72,7 +72,9 @@ pub fn trials(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Vec<Trial>
 
 /// Entry point for a `harness = false` test target: runs the specs under `dir`
 /// as one `cargo test` entry per `deftest`, named `file::deftest`, honoring the
-/// libtest command line (name filters, `--exact`, `--list`, `--quiet`).
+/// libtest command line (name filters, `--exact`, `--list`, `--quiet`). Files
+/// skipped for a missing feature (such as `(requires pipe)`) are reported as
+/// ignored entries with their skip reason.
 ///
 /// ```no_run
 /// fn main() -> std::process::ExitCode {
@@ -169,9 +171,22 @@ fn render_failure(file: &str, failure: &Failure) -> String {
         lines.push(format!("  testing: {}", failure.path.join(" > ")));
     }
     match &failure.kind {
+        FailureKind::Mismatch { expected, actual }
+            if failure.assertion.starts_with("(refused? ") =>
+        {
+            lines.push(format!(
+                "  expected: refused with a diagnostic containing {expected}"
+            ));
+            lines.push(format!("  actual: {actual}"));
+        }
         FailureKind::Mismatch { expected, actual } => {
             lines.push(format!("  expected: {expected}"));
             lines.push(format!("  actual: {actual}"));
+        }
+        FailureKind::NotLiteral(reason)
+            if failure.assertion.starts_with("(with-commands ") =>
+        {
+            lines.push(format!("  {reason}"));
         }
         FailureKind::NotLiteral(reason) => {
             lines.push(format!("  argument is not a literal: {reason}"));

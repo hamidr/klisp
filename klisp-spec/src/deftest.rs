@@ -585,7 +585,7 @@ impl<'a> DeftestRun<'a> {
                 assertion,
                 self.line,
                 FailureKind::Error(format!(
-                    "the stubs `{text}` are not written directly in the spec file's deftest `{}`, or the block written there already opened; a macro or a fixture produced this with-stubs, so the runner cannot check its placement",
+                    "the stubs `{text}` are not written directly in the spec file's deftest `{}`, or the block written there already opened; a macro, a helper function or a fixture produced this with-stubs, so the runner cannot check its placement",
                     self.name
                 )),
             );

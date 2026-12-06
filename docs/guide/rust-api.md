@@ -54,7 +54,8 @@ limits. Builder methods:
   parameter, `match` pattern, in any pattern shape and wherever klisp lowers
   the binding form as code), written or produced by a macro. A binder of a
   reserved name that a module's own macro template introduces itself is
-  refused too, at the template's line, when the macro is used. The
+  refused too, at the template's line (or the call line for binders reaching
+  lowering through another macro), when the macro is used. The
   diagnostic names the name, the source (module or `include` target) and
   the line. Calling or passing a reserved name stays allowed, and the
   dialect's own preludes are exempt. Nothing is reserved by default;

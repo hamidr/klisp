@@ -108,7 +108,9 @@ fn given_failing_signature_and_refused_assertions_when_reported_then_each_failur
         "{message}"
     );
     assert!(
-        message.contains("expected: \"found text\"\n  actual: \""),
+        message.contains(
+            "expected: refused with a diagnostic containing \"found text\"\n  actual: \""
+        ),
         "{message}"
     );
 }

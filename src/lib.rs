@@ -315,7 +315,8 @@ impl Dialect {
     /// binding vector, or expanded from `as->`, `if_let` and `when_let`).
     /// A binder of a reserved name that a module's own macro template
     /// introduces itself (in the module or an included source) is refused
-    /// too, at the template's line, when the macro is used: hygiene would
+    /// too, at the template's line (or the call line for binders reaching
+    /// lowering through another macro), when the macro is used: hygiene would
     /// otherwise rename it out of sight. Using a reserved name, such as
     /// calling a macro of that name, stays allowed. The dialect's own
     /// preludes are exempt: their `defsyntax` names are not module

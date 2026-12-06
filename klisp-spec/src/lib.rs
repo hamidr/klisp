@@ -357,11 +357,13 @@ pub struct Report {
 /// answers: `(is expr)` passes when `expr` is `true`, and in
 /// `(is (= <literal> expr))` the expected side is never evaluated by klisp; the
 /// runner reads its source text, refuses anything but a literal, builds the
-/// value in Rust and compares it with `Value` equality.
+/// value in Rust and compares it with `Value` equality. Until ADR-025 settles
+/// string escapes, `(is (= ...))` compares raw text literals while `signature?`
+/// and `refused?` decode escapes.
 ///
 /// A `deftest` passes only when it records at least one assertion: an
 /// answered `is`, `signature?`, `refused?`, `runtime-error?` or `fails?`, or a
-/// `with-commands` block whose end the runner reached. One that finishes
+/// `with-commands` block that ran. One that finishes
 /// having checked nothing, such as one that only issues commands or calls
 /// a macro that never asserts, fails with [`FailureKind::NoAssertion`].
 ///
@@ -553,9 +555,9 @@ pub struct Report {
 /// `let` or `loop` local, a `fn` parameter or a `match` pattern variable,
 /// wherever klisp lowers that form as code. That includes a binder a user
 /// macro's template introduces itself, which hygiene would otherwise
-/// rename out of sight: it is refused at the template's line when the
-/// macro is used. Only the spec prelude's own templates are exempt. The
-/// file is
+/// rename out of sight: it is refused at the template's line (or the call line
+/// for binders reaching lowering through another macro) when the
+/// macro is used. Only the spec prelude's own templates are exempt. The file is
 /// [`Outcome::Refused`] with klisp's diagnostic, which names the reserved
 /// name, the file and the line, and none of its `deftest`s runs. Calling a
 /// reserved name, or passing it as a value as in `(io/then a io/done)`,
@@ -583,7 +585,7 @@ pub struct Report {
 /// other feature a spec needs is always on. A `requires` naming anything
 /// else, or written anywhere but as the spec file's first form (a second
 /// one, one after another form, one inside a `deftest`, a macro template or
-/// a fixture; quoted data is not a call), makes the file
+/// a fixture; `'...` quoted forms are not calls), makes the file
 /// [`Outcome::Refused`] with the runner's message at each such form, on
 /// every build. A file that uses pipes without `(requires pipe)` is refused
 /// by klisp on a runner built without the feature, and so fails.

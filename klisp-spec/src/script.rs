@@ -139,8 +139,13 @@ fn as_result(ret: &CommandType, value: Value) -> Value {
 fn check_arguments(sig: &CommandSig, args: &[Value]) -> Result<(), FailureKind> {
     let command = call_text(&sig.name, args);
     if args.len() != sig.params.len() {
+        let word = if args.len() == 1 {
+            "argument"
+        } else {
+            "arguments"
+        };
         return Err(FailureKind::NotLiteral(format!(
-            "`{command}` gives {} arguments; `{}` is declared with {}",
+            "`{command}` gives {} {word}; `{}` is declared with {}",
             args.len(),
             sig.name,
             sig.params.len()
@@ -153,8 +158,9 @@ fn check_arguments(sig: &CommandSig, args: &[Value]) -> Result<(), FailureKind> 
         .position(|(param, arg)| !param.matches_value(arg))
     {
         Some(position) => Err(FailureKind::NotLiteral(format!(
-            "argument {} of `{command}` is not of its declared type",
-            position + 1
+            "argument {} of `{command}` does not match declared parameter type `{:?}`",
+            position + 1,
+            sig.params[position]
         ))),
         None => Ok(()),
     }

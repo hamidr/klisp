@@ -275,6 +275,9 @@ fn given_runtime_error_directly_in_a_with_stubs_or_with_commands_body_when_run_t
         &stubbed_host(),
         r#"(deftest in-stubs
   (with-stubs {post (fn [u b] 1)}
+    (runtime-error? "division by zero" (/ 1 0))))
+(deftest in-commands
+  (with-commands []
     (runtime-error? "division by zero" (/ 1 0))))"#,
     );
 
@@ -286,6 +289,28 @@ fn given_runtime_error_directly_in_a_with_stubs_or_with_commands_body_when_run_t
             3
         )]
     );
+    assert_eq!(
+        failures(&tests[1]),
+        &[misplaced(
+            "(runtime-error? \"division by zero\" (/ 1 0))",
+            &[],
+            6
+        )]
+    );
+}
+
+#[test]
+fn given_with_stubs_directly_inside_with_fuel_when_run_then_it_answers() {
+    let tests = run_one(
+        "stubs-in-fuel",
+        &stubbed_host(),
+        r#"(deftest in-fuel
+  (with-fuel 10000
+    (with-stubs {post (fn [u b] 201)}
+      (is (= 201 (! (post "u" "b")))))))"#,
+    );
+
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
 }
 
 #[test]
