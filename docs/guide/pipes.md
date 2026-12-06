@@ -64,6 +64,8 @@ Linear pipe chains are stored flat (`PipeVal` with a `PipeHead` and a `Vec` of
 klisp callbacks per element under explicit fuel, depth, and memory limits.
 
 ```klisp
+(requires pipe)
+
 (defdata ItemErr Negative)
 
 (defn double_positive [xs]
