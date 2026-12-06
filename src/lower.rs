@@ -1,3 +1,5 @@
+#[cfg(feature = "modules")]
+use crate::ast::{DefSig, SigType};
 use crate::ast::{Expr, Hint, Kind, Lambda, Param, Pat, PatKind, Pos, E};
 use crate::diag::Diagnostic;
 use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
@@ -101,8 +103,8 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
 
 #[cfg(any(feature = "modules", feature = "include"))]
 const BUILTIN_TYPE_NAMES: &[&str] = &[
-    "int", "float", "text", "bool", "unit", "option", "list", "map", "set", "io", "pipe", "open",
-    "_",
+    "int", "float", "text", "bool", "char", "unit", "option", "list", "map", "set", "io", "pipe",
+    "open", "_",
 ];
 
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -336,7 +338,7 @@ fn forbidden_variant_payload(hint: &Hint) -> Option<&'static str> {
             .values()
             .flatten()
             .find_map(forbidden_variant_payload),
-        Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Unit => None,
+        Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Char | Hint::Unit => None,
     }
 }
 
@@ -475,6 +477,10 @@ pub(crate) fn lower_form_with_aliases(
             ),
             first.node.pos,
         )),
+        "defsig" => Err(Diagnostic::new(
+            "`defsig` is only allowed at the top level of a module",
+            first.node.pos,
+        )),
         h => Err(Diagnostic::new(
             format!("unknown declaration head `{h}`; use `fn`"),
             first.node.pos,
@@ -504,7 +510,7 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
     if head.as_ref() != "def" {
         return Err(Diagnostic::new(
             format!(
-                "unknown module form `{head}`; expected `def`, `deftype`, `defdata`, `defsyntax` or `include`"
+                "unknown module form `{head}`; expected `def`, `defsig`, `deftype`, `defdata`, `defsyntax` or `include`"
             ),
             first.node.pos,
         ));
@@ -527,6 +533,341 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
         ));
     };
     Ok((Arc::clone(def_name), body_item.node.clone()))
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn parse_defsig(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+) -> Res<DefSig> {
+    let SyntaxKind::List(children) = &node.kind else {
+        return Err(Diagnostic::new(
+            "expected a `(defsig name [P...] -> R)` form",
+            node.pos,
+        ));
+    };
+    let items = items(children, aliases)?;
+    let [_, name_item, params_item, arrow_item, ret_item] = items.as_slice() else {
+        return Err(Diagnostic::new(
+            "defsig expects `(defsig name [P...] -> R)`",
+            node.pos,
+        ));
+    };
+    for item in [name_item, params_item, arrow_item, ret_item] {
+        forbid_hint(item)?;
+        if item.quoted {
+            return Err(Diagnostic::new(
+                "defsig arguments cannot be quoted",
+                item.node.pos,
+            ));
+        }
+    }
+    let SyntaxKind::Symbol(name) = &name_item.node.kind else {
+        return Err(Diagnostic::new(
+            "defsig name must be a plain symbol",
+            name_item.node.pos,
+        ));
+    };
+    reserved.check(name, name_item.node.pos)?;
+    let SyntaxKind::Vector(param_nodes) = &params_item.node.kind else {
+        return Err(Diagnostic::new(
+            "defsig parameter types must be a vector `[P1 P2 ...]`",
+            params_item.node.pos,
+        ));
+    };
+    if !matches!(&arrow_item.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "->") {
+        return Err(Diagnostic::new(
+            "defsig expects `->` before the return type",
+            arrow_item.node.pos,
+        ));
+    }
+    let mut params = Vec::with_capacity(param_nodes.len());
+    for pnode in param_nodes {
+        params.push(parse_sig_type(pnode, false, aliases)?);
+    }
+    let ret = parse_sig_type(ret_item.node, true, aliases)?;
+    if ret.contains_open_record() {
+        return Err(Diagnostic::new(
+            "defsig return type cannot contain `(open ...)`",
+            ret_item.node.pos,
+        ));
+    }
+    Ok(DefSig {
+        name: Arc::clone(name),
+        params,
+        ret,
+        pos: node.pos,
+    })
+}
+
+#[cfg(feature = "modules")]
+fn parse_sig_record(
+    entries: &[(Syntax, Syntax)],
+    pos: Pos,
+    open: bool,
+    aliases: &TypeAliases,
+) -> Res<SigType> {
+    if entries.is_empty() {
+        return Err(Diagnostic::new(
+            "record type in defsig cannot be empty",
+            pos,
+        ));
+    }
+    let mut fields = BTreeMap::new();
+    for (k, v) in entries {
+        let SyntaxKind::Key(raw) = &k.kind else {
+            return Err(Diagnostic::new(
+                "record type keys in defsig must be `:keyword` labels",
+                k.pos,
+            ));
+        };
+        let field = keyword_name(raw, k.pos)?;
+        if fields.contains_key(&field) {
+            return Err(Diagnostic::new(
+                format!("duplicate field `:{field}` in record type"),
+                k.pos,
+            ));
+        }
+        fields.insert(field, parse_sig_type(v, false, aliases)?);
+    }
+    Ok(if open {
+        SigType::OpenRecord(fields)
+    } else {
+        SigType::Record(fields)
+    })
+}
+
+#[cfg(feature = "modules")]
+#[cfg_attr(not(feature = "io"), allow(unused_variables))]
+fn parse_sig_symbol(
+    name: &Arc<str>,
+    pos: Pos,
+    allow_io: bool,
+    aliases: &TypeAliases,
+) -> Res<SigType> {
+    match name.as_ref() {
+        "int" => return Ok(SigType::Int),
+        "float" => return Ok(SigType::Float),
+        "text" => return Ok(SigType::Text),
+        "bool" => return Ok(SigType::Bool),
+        "char" => return Ok(SigType::Char),
+        "unit" => return Ok(SigType::Unit),
+        "_" => {
+            return Err(Diagnostic::new(
+                "`_` in defsig is only allowed inside `(io _)`",
+                pos,
+            ))
+        }
+        "option" | "list" | "map" | "set" | "io" | "pipe" | "open" | "fn" => {
+            return Err(Diagnostic::new(
+                format!("`{name}` is a type constructor and requires arguments"),
+                pos,
+            ))
+        }
+        _ => {}
+    }
+    if let Some(hint) = aliases.get(name.as_ref()) {
+        #[cfg(feature = "io")]
+        if !allow_io && matches!(hint, Hint::Io(_)) {
+            return Err(Diagnostic::new(
+                "`(io ...)` is only allowed at the top level of a defsig return type",
+                pos,
+            ));
+        }
+        return Ok(SigType::from_hint(hint));
+    }
+    if !name.contains('/') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return Ok(SigType::Var(Arc::clone(name)));
+    }
+    Err(Diagnostic::new(
+        format!("unknown type `{name}` in defsig"),
+        pos,
+    ))
+}
+
+#[cfg(feature = "modules")]
+#[cfg_attr(not(feature = "io"), allow(unused_variables))]
+fn parse_sig_list(
+    elems: &[Syntax],
+    pos: Pos,
+    allow_io: bool,
+    aliases: &TypeAliases,
+) -> Res<SigType> {
+    let Some(first) = elems.first() else {
+        return Err(Diagnostic::new(
+            "type in defsig cannot be an empty list",
+            pos,
+        ));
+    };
+    let SyntaxKind::Symbol(head) = &first.kind else {
+        return Err(Diagnostic::new(
+            "compound type in defsig must start with a type constructor",
+            first.pos,
+        ));
+    };
+    match head.as_ref() {
+        "option" => {
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new(
+                    "`option` expects 1 argument: (option T)",
+                    pos,
+                ));
+            };
+            Ok(SigType::Option(Box::new(parse_sig_type(
+                inner, false, aliases,
+            )?)))
+        }
+        "list" => {
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new("`list` expects 1 argument: (list T)", pos));
+            };
+            Ok(SigType::List(Box::new(parse_sig_type(
+                inner, false, aliases,
+            )?)))
+        }
+        "map" => {
+            let [_, k_node, v_node] = elems else {
+                return Err(Diagnostic::new("`map` expects 2 arguments: (map K V)", pos));
+            };
+            let k = parse_sig_type(k_node, false, aliases)?;
+            if !k.is_key_type() {
+                return Err(Diagnostic::new(
+                    "map key type in defsig must be int, bool, or text",
+                    k_node.pos,
+                ));
+            }
+            let v = parse_sig_type(v_node, false, aliases)?;
+            Ok(SigType::Map(Box::new(k), Box::new(v)))
+        }
+        "set" => {
+            let [_, k_node] = elems else {
+                return Err(Diagnostic::new("`set` expects 1 argument: (set K)", pos));
+            };
+            let k = parse_sig_type(k_node, false, aliases)?;
+            if !k.is_key_type() {
+                return Err(Diagnostic::new(
+                    "set element type in defsig must be int, bool, or text",
+                    k_node.pos,
+                ));
+            }
+            Ok(SigType::Set(Box::new(k)))
+        }
+        "open" => {
+            let [_, rec_node] = elems else {
+                return Err(Diagnostic::new(
+                    "`open` expects 1 record map argument: (open {:field type})",
+                    pos,
+                ));
+            };
+            let SyntaxKind::Map(entries) = &rec_node.kind else {
+                return Err(Diagnostic::new(
+                    "`open` expects a record map like (open {:field type})",
+                    rec_node.pos,
+                ));
+            };
+            parse_sig_record(entries, rec_node.pos, true, aliases)
+        }
+        "fn" => {
+            let [_, params_node, ret_node] = elems else {
+                return Err(Diagnostic::new(
+                    "`fn` type in defsig expects `(fn [A...] R)`",
+                    pos,
+                ));
+            };
+            let SyntaxKind::Vector(param_nodes) = &params_node.kind else {
+                return Err(Diagnostic::new(
+                    "`fn` parameter types in defsig must be a vector `[A...]`",
+                    params_node.pos,
+                ));
+            };
+            let mut args = Vec::with_capacity(param_nodes.len());
+            for pnode in param_nodes {
+                args.push(parse_sig_type(pnode, false, aliases)?);
+            }
+            let ret = parse_sig_type(ret_node, false, aliases)?;
+            if ret.contains_open_record() {
+                return Err(Diagnostic::new(
+                    "function return type in defsig cannot contain `(open ...)`",
+                    ret_node.pos,
+                ));
+            }
+            Ok(SigType::Fn(args, Box::new(ret)))
+        }
+        "pipe" => {
+            #[cfg(feature = "pipe")]
+            {
+                let [_, inner] = elems else {
+                    return Err(Diagnostic::new("`pipe` expects 1 argument: (pipe T)", pos));
+                };
+                Ok(SigType::Pipe(Box::new(parse_sig_type(
+                    inner, false, aliases,
+                )?)))
+            }
+            #[cfg(not(feature = "pipe"))]
+            Err(Diagnostic::new(
+                "`(pipe ...)` requires the `pipe` feature",
+                pos,
+            ))
+        }
+        "io" => {
+            #[cfg(feature = "io")]
+            {
+                if !allow_io {
+                    return Err(Diagnostic::new(
+                        "`(io ...)` is only allowed at the top level of a defsig return type",
+                        pos,
+                    ));
+                }
+                let [_, inner] = elems else {
+                    return Err(Diagnostic::new(
+                        "`io` expects 1 argument: (io T) or (io _)",
+                        pos,
+                    ));
+                };
+                if matches!(&inner.kind, SyntaxKind::Symbol(s) if s.as_ref() == "_") {
+                    Ok(SigType::Io(None))
+                } else {
+                    Ok(SigType::Io(Some(Box::new(parse_sig_type(
+                        inner, false, aliases,
+                    )?))))
+                }
+            }
+            #[cfg(not(feature = "io"))]
+            Err(Diagnostic::new("`(io ...)` requires the `io` feature", pos))
+        }
+        other => Err(Diagnostic::new(
+            format!("unknown compound type `({other} ...)` in defsig"),
+            first.pos,
+        )),
+    }
+}
+
+#[cfg(feature = "modules")]
+fn parse_sig_type(node: &Syntax, allow_io: bool, aliases: &TypeAliases) -> Res<SigType> {
+    match &node.kind {
+        SyntaxKind::Symbol(name) => parse_sig_symbol(name, node.pos, allow_io, aliases),
+        SyntaxKind::Unit => Ok(SigType::Unit),
+        SyntaxKind::Map(entries) => parse_sig_record(entries, node.pos, false, aliases),
+        SyntaxKind::Vector(elems) => {
+            if elems.len() < 2 {
+                return Err(Diagnostic::new(
+                    "tuple type in defsig must have at least 2 elements",
+                    node.pos,
+                ));
+            }
+            let mut items = Vec::with_capacity(elems.len());
+            for elem in elems {
+                items.push(parse_sig_type(elem, false, aliases)?);
+            }
+            Ok(SigType::Tuple(items))
+        }
+        SyntaxKind::List(elems) => parse_sig_list(elems, node.pos, allow_io, aliases),
+        _ => Err(Diagnostic::new(
+            "invalid type in defsig; expected a scalar, type variable, container, tuple, record, or `(fn [A...] R)`",
+            node.pos,
+        )),
+    }
 }
 
 const NO_FN: &str = "expected a function declaration such as (fn [params] body)";
@@ -579,6 +920,7 @@ fn resolve_symbol_hint(name: &str, pos: Pos, allow_io: bool, env: &mut HintEnv<'
         "float" => return Ok(Hint::Float),
         "text" => return Ok(Hint::Text),
         "bool" => return Ok(Hint::Bool),
+        "char" => return Ok(Hint::Char),
         "unit" => return Ok(Hint::Unit),
         _ => {}
     }
@@ -587,7 +929,9 @@ fn resolve_symbol_hint(name: &str, pos: Pos, allow_io: bool, env: &mut HintEnv<'
             Some(h) => h.clone(),
             None => {
                 return Err(Diagnostic::new(
-                    format!("unknown type hint `^{name}`; use ^int, ^float, ^text, ^bool or ^unit"),
+                    format!(
+                        "unknown type hint `^{name}`; use ^int, ^float, ^text, ^bool, ^char or ^unit"
+                    ),
                     pos,
                 ));
             }
@@ -1254,6 +1598,12 @@ impl<'a> Lower<'a> {
                         format!(
                             "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
                         ),
+                        first.node.pos,
+                    ));
+                }
+                "defsig" => {
+                    return Err(Diagnostic::new(
+                        "`defsig` is only allowed at the top level of a module",
                         first.node.pos,
                     ));
                 }

@@ -291,6 +291,7 @@ struct CollectState {
     total_bytes: usize,
     macro_defs: Vec<(String, Syntax)>,
     type_defs: Vec<(String, Syntax)>,
+    sig_defs: Vec<(String, Syntax)>,
     raw_forms: Vec<RawForm>,
 }
 
@@ -385,6 +386,7 @@ pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Mod
         total_bytes: 0,
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
+        sig_defs: Vec::new(),
         raw_forms: Vec::new(),
     };
     collect_source(dialect, name, source, &mut state)?;
@@ -434,6 +436,10 @@ fn collect_source(
         }
         if form.is_deftype() || form.is_defdata() {
             state.type_defs.push((source_name.to_string(), form));
+            continue;
+        }
+        if form.is_defsig() {
+            state.sig_defs.push((source_name.to_string(), form));
             continue;
         }
         #[cfg(feature = "macros")]
@@ -555,11 +561,27 @@ fn compile_collected(
     let CollectState {
         macro_defs,
         type_defs,
+        sig_defs,
         raw_forms,
         ..
     } = state;
     let reserved = &dialect.reserved_names;
     let type_aliases = lower::resolve_type_aliases(&type_defs, reserved)?;
+    let mut sig_map = BTreeMap::new();
+    for (src_name, sform) in sig_defs {
+        let sig = lower::parse_defsig(
+            &sform,
+            &type_aliases,
+            lower::Reservation::new(reserved, &src_name),
+        )?;
+        if sig_map.contains_key(&sig.name) {
+            return Err(Diagnostic::new(
+                format!("duplicate `defsig` for `{}`", sig.name),
+                sig.pos,
+            ));
+        }
+        sig_map.insert(Arc::clone(&sig.name), sig);
+    }
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
     #[cfg(feature = "macros")]
     let local_macros: Vec<(String, Syntax)> = {
@@ -607,14 +629,48 @@ fn compile_collected(
                 expanded_body.pos,
             ));
         }
-        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
+        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
+        let mut lambda =
+            lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
+        if let Some(sig) = sig_map.get(&def_name) {
+            if sig.params.len() != lambda.params.len() {
+                return Err(Diagnostic::new(
+                    format!(
+                        "`defsig` for `{def_name}` declares {} parameter(s), but `{def_name}` takes {}",
+                        sig.params.len(),
+                        lambda.params.len()
+                    ),
+                    sig.pos,
+                ));
+            }
+            if lambda.ret_hint.is_some() || lambda.params.iter().any(|p| p.hint.is_some()) {
+                return Err(Diagnostic::new(
+                    format!("cannot mix `defsig` with inline `^` type hints on `{def_name}`"),
+                    lambda.pos,
+                ));
+            }
+            #[cfg(feature = "io")]
+            if matches!(sig.ret, crate::ast::SigType::Io(_)) {
+                Arc::make_mut(&mut lambda).ret_hint = Some(crate::ast::Hint::Io(None));
+            }
+        }
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
         lowered_defs.push((def_name, lambda));
         def_sources.push(Some(Arc::from(raw.source_name.as_str())));
     }
 
+    for (sig_name, sig) in &sig_map {
+        if !lowered_defs.iter().any(|(name, _)| name == sig_name) {
+            return Err(Diagnostic::new(
+                format!("`defsig` for `{sig_name}` has no matching `def`"),
+                sig.pos,
+            ));
+        }
+    }
+
     let module_inferred = typer::check_module_defs(
         &lowered_defs,
+        &sig_map,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]

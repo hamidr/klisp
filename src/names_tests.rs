@@ -172,6 +172,9 @@ mod drift {
             "a prelude macro (prelude/module.klisp), refused as a raw head",
         ),
         ("defn-", "refused as a head with a hint to use fn"),
+        ("->", "the return arrow separator in defsig"),
+        // TODO: ADR-027 T2 moves defsig into SPECIAL_FORMS and removes this entry.
+        ("defsig", "top-level module signature form pending T2"),
     ];
 
     fn quoted(text: &str) -> impl Iterator<Item = &str> {

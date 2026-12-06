@@ -5,6 +5,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Type {
     Var(u32),
+    #[cfg(feature = "modules")]
+    Skolem(u32, Arc<str>),
     Int,
     Float,
     Bool,
@@ -36,6 +38,8 @@ impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Type::Var(_) => f.write_str("_"),
+            #[cfg(feature = "modules")]
+            Type::Skolem(_, name) => f.write_str(name),
             Type::Int => f.write_str("int"),
             Type::Float => f.write_str("float"),
             Type::Bool => f.write_str("bool"),
@@ -126,7 +130,113 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
             }
             free_vars(ret, out);
         }
+        #[cfg(feature = "modules")]
+        Type::Skolem(..) => {}
         Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => {}
+    }
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn contains_skolem(t: &Type) -> bool {
+    match t {
+        Type::Skolem(..) => true,
+        Type::List(e) | Type::Set(e) | Type::Option(e) => contains_skolem(e),
+        #[cfg(feature = "io")]
+        Type::Io(e) => contains_skolem(e),
+        #[cfg(feature = "pipe")]
+        Type::Pipe(e) => contains_skolem(e),
+        Type::Map(k, v) => contains_skolem(k) || contains_skolem(v),
+        Type::Tuple(ts) => ts.iter().any(contains_skolem),
+        Type::Record(fields, _) => fields.values().any(contains_skolem),
+        Type::Enum(_, variants) => variants.values().flatten().any(contains_skolem),
+        Type::Fn(args, ret) => args.iter().any(contains_skolem) || contains_skolem(ret),
+        Type::Var(_)
+        | Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Text
+        | Type::Char
+        | Type::Unit => false,
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+pub(crate) fn contains_open_record_type(t: &Type) -> bool {
+    match t {
+        Type::Record(fields, tail) => {
+            tail.is_some() || fields.values().any(contains_open_record_type)
+        }
+        Type::List(e) | Type::Set(e) | Type::Option(e) | Type::Io(e) => {
+            contains_open_record_type(e)
+        }
+        #[cfg(feature = "pipe")]
+        Type::Pipe(e) => contains_open_record_type(e),
+        Type::Map(k, v) => contains_open_record_type(k) || contains_open_record_type(v),
+        Type::Tuple(ts) => ts.iter().any(contains_open_record_type),
+        Type::Enum(_, variants) => variants.values().flatten().any(contains_open_record_type),
+        Type::Fn(args, ret) => {
+            args.iter().any(contains_open_record_type) || contains_open_record_type(ret)
+        }
+        Type::Var(_)
+        | Type::Skolem(..)
+        | Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Text
+        | Type::Char
+        | Type::Unit => false,
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+pub(crate) fn replace_skolems(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
+    match t {
+        Type::Skolem(id, _) => match map.get(id) {
+            Some(&var_id) => Type::Var(var_id),
+            None => t.clone(),
+        },
+        Type::List(e) => Type::List(Box::new(replace_skolems(e, map))),
+        Type::Map(k, v) => Type::Map(
+            Box::new(replace_skolems(k, map)),
+            Box::new(replace_skolems(v, map)),
+        ),
+        Type::Set(e) => Type::Set(Box::new(replace_skolems(e, map))),
+        Type::Tuple(ts) => Type::Tuple(ts.iter().map(|e| replace_skolems(e, map)).collect()),
+        Type::Record(fields, tail) => Type::Record(
+            fields
+                .iter()
+                .map(|(k, v)| (Arc::clone(k), replace_skolems(v, map)))
+                .collect(),
+            *tail,
+        ),
+        Type::Option(e) => Type::Option(Box::new(replace_skolems(e, map))),
+        Type::Enum(name, variants) => Type::Enum(
+            Arc::clone(name),
+            variants
+                .iter()
+                .map(|(tag, payload)| {
+                    (
+                        Arc::clone(tag),
+                        payload.as_ref().map(|ty| replace_skolems(ty, map)),
+                    )
+                })
+                .collect(),
+        ),
+        #[cfg(feature = "io")]
+        Type::Io(e) => Type::Io(Box::new(replace_skolems(e, map))),
+        #[cfg(feature = "pipe")]
+        Type::Pipe(e) => Type::Pipe(Box::new(replace_skolems(e, map))),
+        Type::Fn(args, ret) => Type::Fn(
+            args.iter().map(|a| replace_skolems(a, map)).collect(),
+            Box::new(replace_skolems(ret, map)),
+        ),
+        Type::Var(_)
+        | Type::Int
+        | Type::Float
+        | Type::Bool
+        | Type::Text
+        | Type::Char
+        | Type::Unit => t.clone(),
     }
 }
 
@@ -168,6 +278,8 @@ pub(crate) fn substitute_vars(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
             args.iter().map(|a| substitute_vars(a, map)).collect(),
             Box::new(substitute_vars(ret, map)),
         ),
+        #[cfg(feature = "modules")]
+        Type::Skolem(..) => t.clone(),
         Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => t.clone(),
     }
 }
@@ -175,6 +287,10 @@ pub(crate) fn substitute_vars(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
 #[derive(Default)]
 pub(crate) struct Infer {
     subst: Vec<Option<Type>>,
+    #[cfg(feature = "modules")]
+    next_skolem: u32,
+    #[cfg(feature = "modules")]
+    rigid_rows: BTreeSet<u32>,
 }
 
 impl Infer {
@@ -185,6 +301,65 @@ impl Infer {
 
     pub(crate) fn fresh(&mut self) -> Type {
         Type::Var(self.fresh_var())
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn fresh_skolem(&mut self, name: Arc<str>) -> (u32, Type) {
+        let id = self.next_skolem;
+        self.next_skolem = self.next_skolem.saturating_add(1);
+        (id, Type::Skolem(id, name))
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn fresh_rigid_row(&mut self) -> u32 {
+        let id = self.fresh_var();
+        self.rigid_rows.insert(id);
+        id
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn contains_rigid_row(&self, t: &Type) -> bool {
+        match self.shallow(t) {
+            Type::List(e) | Type::Set(e) | Type::Option(e) => self.contains_rigid_row(&e),
+            #[cfg(feature = "io")]
+            Type::Io(e) => self.contains_rigid_row(&e),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(e) => self.contains_rigid_row(&e),
+            Type::Map(k, v) => self.contains_rigid_row(&k) || self.contains_rigid_row(&v),
+            Type::Tuple(ts) => ts.iter().any(|e| self.contains_rigid_row(e)),
+            Type::Record(fields, tail) => {
+                let (flat_fields, flat_tail) = self.flatten_record(&fields, tail);
+                flat_tail.is_some_and(|id| self.is_rigid_row(id))
+                    || flat_fields.values().any(|v| self.contains_rigid_row(v))
+            }
+            Type::Enum(_, variants) => variants
+                .values()
+                .flatten()
+                .any(|ty| self.contains_rigid_row(ty)),
+            Type::Fn(args, ret) => {
+                args.iter().any(|a| self.contains_rigid_row(a)) || self.contains_rigid_row(&ret)
+            }
+            Type::Var(_)
+            | Type::Skolem(..)
+            | Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Text
+            | Type::Char
+            | Type::Unit => false,
+        }
+    }
+
+    fn is_rigid_row(&self, id: u32) -> bool {
+        #[cfg(feature = "modules")]
+        {
+            self.rigid_rows.contains(&id)
+        }
+        #[cfg(not(feature = "modules"))]
+        {
+            let _ = id;
+            false
+        }
     }
 
     pub(crate) fn shallow(&self, t: &Type) -> Type {
@@ -280,6 +455,8 @@ impl Infer {
         let b = self.shallow(b);
         match (&a, &b) {
             (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
+            #[cfg(feature = "modules")]
+            (Type::Skolem(x, _), Type::Skolem(y, _)) if x == y => Ok(()),
             (Type::Var(x), other) | (other, Type::Var(x)) => {
                 if self.occurs(*x, other) {
                     return Err(if matches!(other, Type::Record(..)) {
@@ -414,6 +591,9 @@ impl Infer {
                         record: self.resolve(&Type::Record(b_fields.clone(), None)),
                     });
                 }
+                if self.is_rigid_row(ra) {
+                    return Err(UnifyError::Mismatch);
+                }
                 if only_b.values().any(|v| self.occurs(ra, v)) {
                     return Err(UnifyError::CyclicRow);
                 }
@@ -426,6 +606,9 @@ impl Infer {
                         field: Arc::clone(field),
                         record: self.resolve(&Type::Record(a_fields.clone(), None)),
                     });
+                }
+                if self.is_rigid_row(rb) {
+                    return Err(UnifyError::Mismatch);
                 }
                 if only_a.values().any(|v| self.occurs(rb, v)) {
                     return Err(UnifyError::CyclicRow);
@@ -441,6 +624,44 @@ impl Infer {
                 }
             }
             (Some(ra), Some(rb)) => {
+                match (self.is_rigid_row(ra), self.is_rigid_row(rb)) {
+                    (true, true) => return Err(UnifyError::Mismatch),
+                    (true, false) => {
+                        if let Some(field) = only_b.keys().next() {
+                            return Err(UnifyError::MissingField {
+                                field: Arc::clone(field),
+                                record: self.resolve(&Type::Record(a_fields.clone(), Some(ra))),
+                            });
+                        }
+                        if only_a.values().any(|v| self.occurs(rb, v)) {
+                            return Err(UnifyError::CyclicRow);
+                        }
+                        self.subst[rb as usize] = Some(if only_a.is_empty() {
+                            Type::Var(ra)
+                        } else {
+                            Type::Record(only_a, Some(ra))
+                        });
+                        return Ok(());
+                    }
+                    (false, true) => {
+                        if let Some(field) = only_a.keys().next() {
+                            return Err(UnifyError::MissingField {
+                                field: Arc::clone(field),
+                                record: self.resolve(&Type::Record(b_fields.clone(), Some(rb))),
+                            });
+                        }
+                        if only_b.values().any(|v| self.occurs(ra, v)) {
+                            return Err(UnifyError::CyclicRow);
+                        }
+                        self.subst[ra as usize] = Some(if only_b.is_empty() {
+                            Type::Var(rb)
+                        } else {
+                            Type::Record(only_b, Some(rb))
+                        });
+                        return Ok(());
+                    }
+                    (false, false) => {}
+                }
                 if only_b.values().any(|v| self.occurs(ra, v))
                     || only_a.values().any(|v| self.occurs(rb, v))
                 {

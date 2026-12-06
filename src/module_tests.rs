@@ -752,3 +752,480 @@ fn module_refuses_io_and_pipe_prefix_defs_and_macros_while_allowing_prelude_and_
         Value::Int(42)
     );
 }
+
+#[test]
+fn given_char_hint_when_declared_then_accepts_char_and_rejects_non_char() {
+    let ok = crate::declare(
+        "char_ok",
+        "(fn [s] (let [f (fn ^bool [^char c] (= c \\a))] (match (car (chars s)) nil false (some c) (f c))))",
+    );
+    assert!(ok.is_ok(), "expected ^char to succeed, got: {ok:?}");
+
+    let bad = crate::declare("char_bad", "(fn [^char x] (+ x 1))").unwrap_err();
+    assert!(
+        bad.message.contains("char"),
+        "expected char mismatch diagnostic, got: {}",
+        bad.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defsig_concrete_and_order_independent_when_declared_then_disambiguates_and_specializes() {
+    let source = r#"
+(deftype User {:email text})
+(defdata Status Ok (Err text))
+
+(defsig no-user [] -> (option int))
+(def no-user (fn [] nil))
+
+(def id-int (fn [x] x))
+(defsig id-int [int] -> int)
+
+(defsig is-a [char] -> bool)
+(def is-a (fn [c] (= c \a)))
+
+(defsig starts-with-a [text] -> bool)
+(def starts-with-a (fn [s] (match (chars s) '() false (cons c _) (is-a c))))
+
+(defsig user-status [User] -> Status)
+(def user-status (fn [u] (if (= (:email u) "") (Status/Err "empty") Status/Ok)))
+"#;
+    let m = declare_module(&Dialect::new(), "concrete", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("concrete", source)));
+
+    let no_user = m.get("no-user").expect("no-user exported");
+    assert_eq!(no_user.signature().to_string(), "() -> int?");
+    assert_eq!(
+        no_user
+            .call(&[], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Option(None)
+    );
+
+    let id_int = m.get("id-int").expect("id-int exported");
+    assert_eq!(id_int.signature().to_string(), "(int) -> int");
+    assert_eq!(
+        id_int
+            .call(&[Value::Int(7)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(7)
+    );
+
+    assert!(m.get("is-a").is_none(), "char helper stays module-private");
+    let starts = m.get("starts-with-a").expect("starts-with-a exported");
+    assert_eq!(
+        starts
+            .call(&[Value::text("abc")], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        starts
+            .call(&[Value::text("xyz")], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Bool(false)
+    );
+
+    let status = m.get("user-status").expect("user-status exported");
+    let rec = Value::record(std::collections::BTreeMap::from([(
+        std::sync::Arc::from("email"),
+        Value::text("ada@example.test"),
+    )]));
+    assert_eq!(
+        status
+            .call(&[rec], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::variant("Status", "Ok", None)
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_defsig_in_included_module_file_when_declared_then_checks_across_files() {
+    let dialect = Dialect::new().with_loader(|name| match name {
+        "sigs" => Ok(r#"
+(defsig double-int [int] -> int)
+(defsig no-item [] -> (option text))
+(def no-item (fn [] nil))
+"#
+        .to_string()),
+        other => Err(format!("missing: {other}")),
+    });
+    let src = r#"
+(include "sigs")
+(def double-int (fn [x] (+ x x)))
+"#;
+    let m =
+        declare_module(&dialect, "app", src).unwrap_or_else(|d| panic!("{}", d.render("app", src)));
+    assert_eq!(
+        m.get("double-int").unwrap().signature().to_string(),
+        "(int) -> int"
+    );
+    assert_eq!(
+        m.get("no-item").unwrap().signature().to_string(),
+        "() -> text?"
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
+#[test]
+fn given_defsig_with_io_return_when_declared_then_enables_bang_and_wrap_io() {
+    use crate::{BoundaryType, CommandSig, CommandType};
+
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .command(CommandSig::new(
+            "ping",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Text),
+        ));
+    let src = r#"
+(defsig call-ping [int] -> (io text))
+(defn call-ping [n] (! (ping n)))
+
+(defsig call-ping-wild [int] -> (io _))
+(defn call-ping-wild [n] (! (ping n)))
+
+(defsig pure-io [int] -> (io int))
+(defn pure-io [n] (+ n 1))
+"#;
+    let m = declare_module(&dialect, "io_mod", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("io_mod", src)));
+    let f1 = m.get("call-ping").expect("call-ping exported");
+    assert_eq!(f1.signature().to_string(), "(int) -> (io text)");
+    let f2 = m.get("call-ping-wild").expect("call-ping-wild exported");
+    assert_eq!(f2.signature().to_string(), "(int) -> (io text)");
+    let f3 = m.get("pure-io").expect("pure-io exported");
+    assert_eq!(f3.signature().to_string(), "(int) -> (io int)");
+
+    let step = f3.step(
+        &[Value::Int(41)],
+        &crate::Journal::new(),
+        &crate::ChainLimits::unbounded(DEFAULT_FUEL),
+    );
+    match step.result {
+        Ok(crate::StepResult::Done(v)) => assert_eq!(v, Value::Int(42)),
+        other => panic!("expected Done(42), got {other:?}"),
+    }
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defsig_polymorphic_and_higher_order_when_checked_then_enforces_rigidity() {
+    let ok_src = r#"
+(defsig id [a] -> a)
+(def id (fn [x] x))
+
+(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(def opt-map (fn [f opt]
+  (match opt
+    nil nil
+    (some x) (some (f x)))))
+
+(defsig run [int] -> (option text))
+(def run (fn [n]
+  (opt-map (fn [x] (if (= (id x) 1) (id "one") "other")) (some n))))
+"#;
+    let m = declare_module(&Dialect::new(), "poly", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("poly", ok_src)));
+    assert!(m.get("id").is_none());
+    assert!(m.get("opt-map").is_none());
+    let run = m.get("run").expect("run exported");
+    assert_eq!(
+        run.call(&[Value::Int(1)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Option(Some(std::sync::Arc::new(Value::text("one"))))
+    );
+
+    let bad_id = r#"
+(defsig id [a] -> a)
+(def id (fn [x] (+ x 1)))
+"#;
+    let err = declare_module(&Dialect::new(), "bad_id", bad_id).unwrap_err();
+    assert!(
+        err.message.contains("a") || err.message.contains("int"),
+        "expected rigid skolem rejection, got: {}",
+        err.message
+    );
+
+    let bad_opt_map = r#"
+(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(def opt-map (fn [f opt]
+  (match opt
+    nil nil
+    (some x) (some (f (+ x 1))))))
+"#;
+    assert!(
+        declare_module(&Dialect::new(), "bad_opt", bad_opt_map).is_err(),
+        "opt-map over-specializing `a` to int must be refused"
+    );
+
+    let bad_opt_ret = r#"
+(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(def opt-map (fn [f opt]
+  (match opt
+    nil nil
+    (some _) (some 1))))
+"#;
+    assert!(
+        declare_module(&Dialect::new(), "bad_opt_ret", bad_opt_ret).is_err(),
+        "opt-map returning concrete int for `b` must be refused"
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defsig_rigid_open_row_when_checked_then_allows_wider_callers_and_refuses_undeclared_fields(
+) {
+    let ok_src = r#"
+(defsig get-email [(open {:email text})] -> text)
+(def get-email (fn [u] (:email u)))
+
+(defsig call-wider [] -> text)
+(def call-wider (fn [] (get-email {:email "a@b.test" :age 30})))
+"#;
+    let m = declare_module(&Dialect::new(), "open_ok", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("open_ok", ok_src)));
+    let get_email = m.get("get-email").expect("get-email exported");
+    assert_eq!(
+        get_email.signature().to_string(),
+        "({:email text, ...}) -> text"
+    );
+    let wider = Value::record(std::collections::BTreeMap::from([
+        (std::sync::Arc::from("email"), Value::text("host@b.test")),
+        (std::sync::Arc::from("age"), Value::Int(99)),
+    ]));
+    assert_eq!(
+        get_email
+            .call(&[wider], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::text("host@b.test")
+    );
+    assert_eq!(
+        m.get("call-wider")
+            .unwrap()
+            .call(&[], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::text("a@b.test")
+    );
+
+    let bad_src = r#"
+(defsig get-email [(open {:email text})] -> text)
+(def get-email (fn [u] (:age u)))
+"#;
+    let err = declare_module(&Dialect::new(), "open_bad", bad_src).unwrap_err();
+    assert!(
+        err.message.contains("age") || err.message.contains("missing"),
+        "expected rigid open row rejection for :age, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defsig_polymorphic_recursion_when_checked_then_succeeds() {
+    let src = r#"
+(defsig nest [int a] -> int)
+(def nest (fn [n x]
+  (if (<= n 0)
+      0
+      (+ 1 (nest (- n 1) [x x])))))
+
+(defsig run [int] -> int)
+(def run (fn [n] (nest n "seed")))
+"#;
+    let m = declare_module(&Dialect::new(), "poly_rec", src)
+        .unwrap_or_else(|d| panic!("{}", d.render("poly_rec", src)));
+    assert_eq!(
+        m.get("run")
+            .unwrap()
+            .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(3)
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defsig_invalid_forms_when_declared_then_refused_with_diagnostics() {
+    let cases: &[(&str, &str)] = &[
+        (
+            "orphan",
+            "(defsig ghost [int] -> int)\n(def real (fn [x] (+ x 1)))",
+        ),
+        (
+            "duplicate",
+            "(defsig f [int] -> int)\n(defsig f [int] -> int)\n(def f (fn [x] x))",
+        ),
+        ("arity", "(defsig f [int int] -> int)\n(def f (fn [x] x))"),
+        (
+            "mix_param_hint",
+            "(defsig f [int] -> int)\n(def f (fn [^int x] x))",
+        ),
+        (
+            "mix_ret_hint",
+            "(defsig f [int] -> int)\n(def f (fn ^int [x] x))",
+        ),
+        (
+            "uppercase_typo",
+            "(deftype User {:email text})\n(defsig f [Usre] -> text)\n(def f (fn [u] (:email u)))",
+        ),
+        (
+            "poly_map_key",
+            "(defsig f [(map a int)] -> int)\n(def f (fn [_] 0))",
+        ),
+        (
+            "poly_set_key",
+            "(defsig f [(set a)] -> int)\n(def f (fn [_] 0))",
+        ),
+        (
+            "open_in_return",
+            "(defsig f [int] -> (open {:a int}))\n(def f (fn [x] {:a x}))",
+        ),
+        ("nested_defsig", "(def f (fn [x] (defsig g [int] -> int)))"),
+    ];
+    for (label, src) in cases {
+        assert!(
+            declare_module(&Dialect::new(), label, src).is_err(),
+            "case `{label}` must be refused"
+        );
+    }
+
+    let reserved_dialect = Dialect::new().reserve_names(["secret"]);
+    let reserved_src = "(defsig secret [int] -> int)\n(def secret (fn [x] x))";
+    let err = declare_module(&reserved_dialect, "res", reserved_src).unwrap_err();
+    assert!(
+        err.message.contains("reserved"),
+        "expected reserved name refusal, got: {}",
+        err.message
+    );
+
+    let decl_err = crate::declare_with(&Dialect::new(), "d", "(defsig f [int] -> int)");
+    assert!(decl_err.is_err(), "defsig in declare_with must be refused");
+
+    #[cfg(feature = "include")]
+    {
+        let inc_dialect = Dialect::new().with_loader(|_| Ok("(defsig f [int] -> int)".to_string()));
+        let inc_err = crate::declare_with(&inc_dialect, "d", "(include \"s\")\n(fn [x] x)");
+        assert!(
+            inc_err.is_err(),
+            "defsig in non-module included file must be refused"
+        );
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
+#[test]
+fn given_defsig_io_wildcard_when_unsound_recursion_free_vars_or_open_row_then_sound() {
+    let dialect = Dialect::new().with_standard_prelude();
+
+    let unsound_rec = r#"
+(defsig f [bool a] -> (io _))
+(defn f [b x] (if b x (! (f true 1))))
+(defsig bad [] -> (io text))
+(defn bad [] (! (f false "hi")))
+"#;
+    assert!(
+        declare_module(&dialect, "io_wild_unsound", unsound_rec).is_err(),
+        "polymorphic recursion through (io _) must be refused"
+    );
+
+    let poly_none = r#"
+(defsig none-io [] -> (io _))
+(defn none-io [] nil)
+(defsig as-int [] -> (io (option int)))
+(defn as-int [] (! (none-io)))
+(defsig as-text [] -> (io (option text)))
+(defn as-text [] (! (none-io)))
+"#;
+    let m = declare_module(&dialect, "io_wild_poly", poly_none)
+        .unwrap_or_else(|d| panic!("{}", d.render("io_wild_poly", poly_none)));
+    assert_eq!(
+        m.get("as-int").unwrap().signature().to_string(),
+        "() -> (io int?)"
+    );
+    assert_eq!(
+        m.get("as-text").unwrap().signature().to_string(),
+        "() -> (io text?)"
+    );
+
+    let leak_open = r#"
+(defsig leak [(open {:a int})] -> (io _))
+(defn leak [r] r)
+"#;
+    assert!(
+        declare_module(&dialect, "io_wild_leak", leak_open).is_err(),
+        "(io _) returning an open record must be refused"
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
+#[test]
+fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enforces_boundary_safety(
+) {
+    use crate::{BoundaryType, CommandSig, CommandType};
+    use std::collections::BTreeMap;
+
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .command(CommandSig::new(
+            "send-email",
+            vec![CommandType::OpenRecord(BTreeMap::from([(
+                "email".to_string(),
+                CommandType::Scalar(BoundaryType::Text),
+            )]))],
+            CommandType::Scalar(BoundaryType::Unit),
+        ));
+
+    let good_src = r#"
+(defsig send [(open {:email text})] -> (io unit))
+(defn send [u] (! (send-email u)))
+
+(defsig good-caller [] -> (io unit))
+(defn good-caller [] (! (send {:email "a@b.test" :age 30})))
+"#;
+    let m = declare_module(&dialect, "open_cmd_ok", good_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("open_cmd_ok", good_src)));
+    assert!(m.get("send").is_some());
+    assert!(m.get("good-caller").is_some());
+
+    let bad_cross_scc = r#"
+(defsig send [(open {:email text})] -> (io unit))
+(defn send [u] (! (send-email u)))
+
+(defsig bad-caller [] -> (io unit))
+(defn bad-caller [] (! (send {:email "a@b.test" :bad (fn [x] x)})))
+"#;
+    assert!(
+        declare_module(&dialect, "open_cmd_bad", bad_cross_scc).is_err(),
+        "cross-SCC caller smuggling a closure into open-record IO command must be refused"
+    );
+
+    let bad_same_scc = r#"
+(defsig send [bool (open {:email text})] -> (io unit))
+(defn send [b u]
+  (if b
+    (! (send-email u))
+    (! (bad-caller false))))
+
+(defsig bad-caller [bool] -> (io unit))
+(defn bad-caller [b]
+  (if b
+    (! (send true {:email "a@b.test" :bad (fn [x] x)}))
+    ()))
+"#;
+    assert!(
+        declare_module(&dialect, "open_cmd_bad_scc", bad_same_scc).is_err(),
+        "same-SCC caller smuggling a closure into open-record IO command must be refused"
+    );
+}

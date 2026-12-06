@@ -95,6 +95,7 @@ pub enum Hint {
     Float,
     Text,
     Bool,
+    Char,
     Unit,
     Option(Box<Hint>),
     List(Box<Hint>),
@@ -130,9 +131,114 @@ impl Hint {
             Hint::Io(Some(h)) => h.contains_open_record(),
             #[cfg(feature = "io")]
             Hint::Io(None) => false,
-            Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Unit => false,
+            Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Char | Hint::Unit => false,
         }
     }
+}
+
+#[cfg(feature = "modules")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SigType {
+    Int,
+    Float,
+    Text,
+    Bool,
+    Char,
+    Unit,
+    Var(Arc<str>),
+    Option(Box<SigType>),
+    List(Box<SigType>),
+    Map(Box<SigType>, Box<SigType>),
+    Set(Box<SigType>),
+    Tuple(Vec<SigType>),
+    Record(BTreeMap<Arc<str>, SigType>),
+    OpenRecord(BTreeMap<Arc<str>, SigType>),
+    Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
+    #[cfg(feature = "pipe")]
+    Pipe(Box<SigType>),
+    #[cfg(feature = "io")]
+    Io(Option<Box<SigType>>),
+    Fn(Vec<SigType>, Box<SigType>),
+}
+
+#[cfg(feature = "modules")]
+impl SigType {
+    pub(crate) fn from_hint(h: &Hint) -> Self {
+        match h {
+            Hint::Int => SigType::Int,
+            Hint::Float => SigType::Float,
+            Hint::Text => SigType::Text,
+            Hint::Bool => SigType::Bool,
+            Hint::Char => SigType::Char,
+            Hint::Unit => SigType::Unit,
+            Hint::Option(inner) => SigType::Option(Box::new(Self::from_hint(inner))),
+            Hint::List(inner) => SigType::List(Box::new(Self::from_hint(inner))),
+            Hint::Map(k, v) => {
+                SigType::Map(Box::new(Self::from_hint(k)), Box::new(Self::from_hint(v)))
+            }
+            Hint::Set(k) => SigType::Set(Box::new(Self::from_hint(k))),
+            Hint::Tuple(items) => SigType::Tuple(items.iter().map(Self::from_hint).collect()),
+            Hint::Record(fields) => SigType::Record(
+                fields
+                    .iter()
+                    .map(|(k, v)| (Arc::clone(k), Self::from_hint(v)))
+                    .collect(),
+            ),
+            Hint::OpenRecord(fields) => SigType::OpenRecord(
+                fields
+                    .iter()
+                    .map(|(k, v)| (Arc::clone(k), Self::from_hint(v)))
+                    .collect(),
+            ),
+            Hint::Enum(name, variants) => SigType::Enum(Arc::clone(name), Arc::clone(variants)),
+            #[cfg(feature = "pipe")]
+            Hint::Pipe(inner) => SigType::Pipe(Box::new(Self::from_hint(inner))),
+            #[cfg(feature = "io")]
+            Hint::Io(inner) => SigType::Io(inner.as_deref().map(|h| Box::new(Self::from_hint(h)))),
+        }
+    }
+
+    pub(crate) fn is_key_type(&self) -> bool {
+        matches!(self, SigType::Int | SigType::Bool | SigType::Text)
+    }
+
+    pub(crate) fn contains_open_record(&self) -> bool {
+        match self {
+            SigType::OpenRecord(_) => true,
+            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.contains_open_record(),
+            SigType::Map(k, v) => k.contains_open_record() || v.contains_open_record(),
+            SigType::Tuple(hs) => hs.iter().any(SigType::contains_open_record),
+            SigType::Record(fields) => fields.values().any(SigType::contains_open_record),
+            SigType::Enum(_, variants) => {
+                variants.values().flatten().any(Hint::contains_open_record)
+            }
+            #[cfg(feature = "pipe")]
+            SigType::Pipe(h) => h.contains_open_record(),
+            #[cfg(feature = "io")]
+            SigType::Io(Some(h)) => h.contains_open_record(),
+            #[cfg(feature = "io")]
+            SigType::Io(None) => false,
+            SigType::Fn(args, ret) => {
+                args.iter().any(SigType::contains_open_record) || ret.contains_open_record()
+            }
+            SigType::Int
+            | SigType::Float
+            | SigType::Text
+            | SigType::Bool
+            | SigType::Char
+            | SigType::Unit
+            | SigType::Var(_) => false,
+        }
+    }
+}
+
+#[cfg(feature = "modules")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefSig {
+    pub name: Arc<str>,
+    pub params: Vec<SigType>,
+    pub ret: SigType,
+    pub pos: Pos,
 }
 
 #[derive(Debug)]

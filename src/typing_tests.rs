@@ -587,9 +587,11 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
         (Arc::<str>::from(name), lambda)
     };
 
+    let no_sigs = std::collections::BTreeMap::new();
     let bad_defs = vec![parse_def("fix1", "(fn [f x] (partial f x))")];
     let err = crate::typer::check_module_defs(
         &bad_defs,
+        &no_sigs,
         #[cfg(feature = "io")]
         &[],
         #[cfg(feature = "pipe")]
@@ -604,6 +606,7 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
     ];
     let inferred = crate::typer::check_module_defs(
         &good_defs,
+        &no_sigs,
         #[cfg(feature = "io")]
         &[],
         #[cfg(feature = "pipe")]
@@ -626,6 +629,7 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
     ];
     let shadowed = crate::typer::check_module_defs(
         &shadowed_defs,
+        &no_sigs,
         #[cfg(feature = "io")]
         &[],
         #[cfg(feature = "pipe")]

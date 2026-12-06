@@ -1,6 +1,12 @@
+#[cfg(feature = "modules")]
+use crate::ast::{DefSig, SigType};
 use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
 use crate::syntax::SymbolOrigin;
+#[cfg(feature = "modules")]
+use crate::types::contains_skolem;
+#[cfg(all(feature = "modules", feature = "io"))]
+use crate::types::{contains_open_record_type, replace_skolems};
 use crate::types::{free_vars, substitute_vars, Infer, Type, UnifyError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -77,6 +83,8 @@ fn is_equatable(t: &Type) -> bool {
         Type::Record(fields, None) => fields.values().all(is_equatable),
         Type::Record(_, Some(_)) => false,
         Type::Enum(_, variants) => variants.values().flatten().all(is_equatable),
+        #[cfg(feature = "modules")]
+        Type::Skolem(..) => false,
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
@@ -99,6 +107,8 @@ fn is_equatable_open(t: &Type) -> bool {
         Type::Tuple(ts) => ts.iter().all(is_equatable_open),
         Type::Record(fields, _) => fields.values().all(is_equatable_open),
         Type::Enum(_, variants) => variants.values().flatten().all(is_equatable_open),
+        #[cfg(feature = "modules")]
+        Type::Skolem(..) => false,
         Type::Fn(..) => false,
         #[cfg(feature = "io")]
         Type::Io(_) => false,
@@ -220,6 +230,10 @@ fn check_boundary_value_type(t: &Type, allowed_open: Option<&BTreeSet<u32>>) -> 
             }
             Ok(())
         }
+        #[cfg(feature = "modules")]
+        Type::Skolem(_, name) => Err(format!(
+            "type variable `{name}` in open-record command argument is not boundary-serializable"
+        )),
         Type::Char => Err(
             "`char` values are not boundary-serializable in open-record command arguments"
                 .to_string(),
@@ -313,6 +327,10 @@ fn check_any_command_value_type(t: &Type) -> Result<(), String> {
             }
             Ok(())
         }
+        #[cfg(feature = "modules")]
+        Type::Skolem(_, name) => Err(format!(
+            "type variable `{name}` is not allowed in `any` command arguments"
+        )),
         Type::Fn(..) => Err("function values are not allowed in `any` command arguments".into()),
         Type::Io(_) => Err("`io` handles are not allowed in `any` command arguments".into()),
         #[cfg(feature = "pipe")]
@@ -346,6 +364,8 @@ pub(crate) fn check_lambda(
         in_io_scope: false,
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
+        #[cfg(all(feature = "modules", feature = "io"))]
+        sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
         partial_arities: PartialArities::new(),
@@ -369,8 +389,244 @@ pub(crate) fn check_lambda(
 }
 
 #[cfg(feature = "modules")]
+struct SigSchemeBuild {
+    scheme: Scheme,
+    #[cfg_attr(not(feature = "io"), allow(dead_code))]
+    row_vars: Vec<u32>,
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+fn is_io_wildcard(sig: &DefSig) -> bool {
+    matches!(sig.ret, SigType::Io(None))
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+struct IoWildDef {
+    idx: usize,
+    rigid_params: Vec<Type>,
+    rigid_ret: Type,
+    skolems: BTreeMap<Arc<str>, (u32, Type)>,
+    rigid_rows: Vec<u32>,
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+struct ResolvedIoWild {
+    idx: usize,
+    ret: Type,
+    skolem_to_var: BTreeMap<u32, u32>,
+    row_to_var: BTreeMap<u32, u32>,
+}
+
+#[cfg(feature = "modules")]
+fn sig_type_for_scheme(
+    infer: &mut Infer,
+    st: &SigType,
+    var_map: &mut BTreeMap<Arc<str>, u32>,
+    quantified: &mut BTreeSet<u32>,
+    row_vars: &mut Vec<u32>,
+) -> Type {
+    match st {
+        SigType::Int => Type::Int,
+        SigType::Float => Type::Float,
+        SigType::Text => Type::Text,
+        SigType::Bool => Type::Bool,
+        SigType::Char => Type::Char,
+        SigType::Unit => Type::Unit,
+        SigType::Var(name) => {
+            let id = *var_map.entry(Arc::clone(name)).or_insert_with(|| {
+                let v = infer.fresh_var();
+                quantified.insert(v);
+                v
+            });
+            Type::Var(id)
+        }
+        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_scheme(
+            infer, inner, var_map, quantified, row_vars,
+        ))),
+        SigType::List(inner) => Type::List(Box::new(sig_type_for_scheme(
+            infer, inner, var_map, quantified, row_vars,
+        ))),
+        SigType::Map(k, v) => Type::Map(
+            Box::new(sig_type_for_scheme(infer, k, var_map, quantified, row_vars)),
+            Box::new(sig_type_for_scheme(infer, v, var_map, quantified, row_vars)),
+        ),
+        SigType::Set(k) => Type::Set(Box::new(sig_type_for_scheme(
+            infer, k, var_map, quantified, row_vars,
+        ))),
+        SigType::Tuple(items) => Type::Tuple(
+            items
+                .iter()
+                .map(|i| sig_type_for_scheme(infer, i, var_map, quantified, row_vars))
+                .collect(),
+        ),
+        SigType::Record(fields) => Type::Record(
+            fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        Arc::clone(k),
+                        sig_type_for_scheme(infer, v, var_map, quantified, row_vars),
+                    )
+                })
+                .collect(),
+            None,
+        ),
+        SigType::OpenRecord(fields) => {
+            let map = fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        Arc::clone(k),
+                        sig_type_for_scheme(infer, v, var_map, quantified, row_vars),
+                    )
+                })
+                .collect();
+            let row = infer.fresh_var();
+            quantified.insert(row);
+            row_vars.push(row);
+            Type::Record(map, Some(row))
+        }
+        SigType::Enum(name, variants) => {
+            let map = hint_enum_variants(infer, variants);
+            Type::Enum(Arc::clone(name), map)
+        }
+        #[cfg(feature = "pipe")]
+        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_scheme(
+            infer, inner, var_map, quantified, row_vars,
+        ))),
+        #[cfg(feature = "io")]
+        SigType::Io(None) => Type::Io(Box::new(infer.fresh())),
+        #[cfg(feature = "io")]
+        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_scheme(
+            infer, inner, var_map, quantified, row_vars,
+        ))),
+        SigType::Fn(args, ret) => Type::Fn(
+            args.iter()
+                .map(|a| sig_type_for_scheme(infer, a, var_map, quantified, row_vars))
+                .collect(),
+            Box::new(sig_type_for_scheme(
+                infer, ret, var_map, quantified, row_vars,
+            )),
+        ),
+    }
+}
+
+#[cfg(feature = "modules")]
+fn sig_to_scheme(infer: &mut Infer, sig: &DefSig) -> SigSchemeBuild {
+    let mut var_map = BTreeMap::new();
+    let mut quantified = BTreeSet::new();
+    let mut row_vars = Vec::new();
+    let params = sig
+        .params
+        .iter()
+        .map(|p| sig_type_for_scheme(infer, p, &mut var_map, &mut quantified, &mut row_vars))
+        .collect();
+    let ret = sig_type_for_scheme(
+        infer,
+        &sig.ret,
+        &mut var_map,
+        &mut quantified,
+        &mut row_vars,
+    );
+    SigSchemeBuild {
+        scheme: Scheme {
+            quantified,
+            constraints: Vec::new(),
+            ty: Type::Fn(params, Box::new(ret)),
+        },
+        row_vars,
+    }
+}
+
+#[cfg(feature = "modules")]
+fn sig_type_for_rigid(
+    infer: &mut Infer,
+    st: &SigType,
+    skolems: &mut BTreeMap<Arc<str>, (u32, Type)>,
+    rigid_rows: &mut Vec<u32>,
+) -> Type {
+    match st {
+        SigType::Int => Type::Int,
+        SigType::Float => Type::Float,
+        SigType::Text => Type::Text,
+        SigType::Bool => Type::Bool,
+        SigType::Char => Type::Char,
+        SigType::Unit => Type::Unit,
+        SigType::Var(name) => skolems
+            .entry(Arc::clone(name))
+            .or_insert_with(|| infer.fresh_skolem(Arc::clone(name)))
+            .1
+            .clone(),
+        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_rigid(
+            infer, inner, skolems, rigid_rows,
+        ))),
+        SigType::List(inner) => Type::List(Box::new(sig_type_for_rigid(
+            infer, inner, skolems, rigid_rows,
+        ))),
+        SigType::Map(k, v) => Type::Map(
+            Box::new(sig_type_for_rigid(infer, k, skolems, rigid_rows)),
+            Box::new(sig_type_for_rigid(infer, v, skolems, rigid_rows)),
+        ),
+        SigType::Set(k) => Type::Set(Box::new(sig_type_for_rigid(infer, k, skolems, rigid_rows))),
+        SigType::Tuple(items) => Type::Tuple(
+            items
+                .iter()
+                .map(|i| sig_type_for_rigid(infer, i, skolems, rigid_rows))
+                .collect(),
+        ),
+        SigType::Record(fields) => Type::Record(
+            fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        Arc::clone(k),
+                        sig_type_for_rigid(infer, v, skolems, rigid_rows),
+                    )
+                })
+                .collect(),
+            None,
+        ),
+        SigType::OpenRecord(fields) => {
+            let map = fields
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        Arc::clone(k),
+                        sig_type_for_rigid(infer, v, skolems, rigid_rows),
+                    )
+                })
+                .collect();
+            let row = infer.fresh_rigid_row();
+            rigid_rows.push(row);
+            Type::Record(map, Some(row))
+        }
+        SigType::Enum(name, variants) => {
+            let map = hint_enum_variants(infer, variants);
+            Type::Enum(Arc::clone(name), map)
+        }
+        #[cfg(feature = "pipe")]
+        SigType::Pipe(inner) => Type::Pipe(Box::new(sig_type_for_rigid(
+            infer, inner, skolems, rigid_rows,
+        ))),
+        #[cfg(feature = "io")]
+        SigType::Io(None) => Type::Io(Box::new(infer.fresh())),
+        #[cfg(feature = "io")]
+        SigType::Io(Some(inner)) => Type::Io(Box::new(sig_type_for_rigid(
+            infer, inner, skolems, rigid_rows,
+        ))),
+        SigType::Fn(args, ret) => Type::Fn(
+            args.iter()
+                .map(|a| sig_type_for_rigid(infer, a, skolems, rigid_rows))
+                .collect(),
+            Box::new(sig_type_for_rigid(infer, ret, skolems, rigid_rows)),
+        ),
+    }
+}
+
+#[cfg(feature = "modules")]
 pub(crate) fn check_module_defs(
     defs: &[(Arc<str>, Arc<Lambda>)],
+    sigs: &BTreeMap<Arc<str>, DefSig>,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
@@ -394,29 +650,118 @@ pub(crate) fn check_module_defs(
         #[cfg(feature = "io")]
         in_io_scope: false,
         defs: BTreeMap::new(),
+        #[cfg(feature = "io")]
+        sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
         partial_arities: PartialArities::new(),
     };
+    let mut sig_builds: BTreeMap<usize, SigSchemeBuild> = BTreeMap::new();
+    for (idx, (name, _)) in defs.iter().enumerate() {
+        if let Some(defsig) = sigs.get(name) {
+            #[cfg(feature = "io")]
+            if is_io_wildcard(defsig) {
+                continue;
+            }
+            let built = sig_to_scheme(&mut c.infer, defsig);
+            c.defs.insert(Arc::clone(name), built.scheme.clone());
+            sig_builds.insert(idx, built);
+        }
+    }
     for group in sccs {
         let c_mark = c.constraints.len();
+        #[cfg(feature = "io")]
+        c.sig_insts.clear();
         let mut group_tys = Vec::with_capacity(group.len());
+        #[cfg(feature = "io")]
+        let mut io_wild_defs: Vec<IoWildDef> = Vec::new();
+        #[cfg(feature = "io")]
+        let mut rigid_row_maps: Vec<(Arc<str>, BTreeMap<u32, u32>)> = Vec::new();
         for &idx in &group {
+            if sig_builds.contains_key(&idx) {
+                continue;
+            }
             let (name, _) = &defs[idx];
+            #[cfg(feature = "io")]
+            if let Some(defsig) = sigs.get(name).filter(|s| is_io_wildcard(s)) {
+                let mut skolems = BTreeMap::new();
+                let mut rigid_rows = Vec::new();
+                let rigid_params: Vec<Type> = defsig
+                    .params
+                    .iter()
+                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut skolems, &mut rigid_rows))
+                    .collect();
+                let rigid_ret = Type::Io(Box::new(c.infer.fresh()));
+                c.defs.insert(
+                    Arc::clone(name),
+                    Scheme::mono(Type::Fn(rigid_params.clone(), Box::new(rigid_ret.clone()))),
+                );
+                io_wild_defs.push(IoWildDef {
+                    idx,
+                    rigid_params,
+                    rigid_ret,
+                    skolems,
+                    rigid_rows,
+                });
+                continue;
+            }
             let tv = c.infer.fresh();
             c.defs.insert(Arc::clone(name), Scheme::mono(tv.clone()));
             group_tys.push((idx, tv));
         }
-        for (idx, tv) in &group_tys {
-            let (_, lambda) = &defs[*idx];
+        for &idx in &group {
+            let (name, lambda) = &defs[idx];
             #[cfg(feature = "io")]
             {
                 c.in_io_scope = false;
             }
-            let ty = c.lambda(lambda)?;
-            c.expect(tv, &ty, lambda.pos)?;
+            if let Some(built) = sig_builds.get(&idx) {
+                let defsig = &sigs[name];
+                let mut skolems = BTreeMap::new();
+                let mut rigid_rows = Vec::new();
+                let rigid_params: Vec<Type> = defsig
+                    .params
+                    .iter()
+                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut skolems, &mut rigid_rows))
+                    .collect();
+                let rigid_ret =
+                    sig_type_for_rigid(&mut c.infer, &defsig.ret, &mut skolems, &mut rigid_rows);
+                #[cfg(feature = "io")]
+                if !rigid_rows.is_empty() {
+                    let row_map: BTreeMap<u32, u32> = rigid_rows
+                        .into_iter()
+                        .zip(built.row_vars.iter().copied())
+                        .collect();
+                    rigid_row_maps.push((Arc::clone(name), row_map));
+                }
+                #[cfg(not(feature = "io"))]
+                let _ = built;
+                c.lambda_with_sig(lambda, &rigid_params, &rigid_ret)?;
+            } else {
+                #[cfg(feature = "io")]
+                if let Some(wild) = io_wild_defs.iter().find(|w| w.idx == idx) {
+                    let rp = wild.rigid_params.clone();
+                    let rr = wild.rigid_ret.clone();
+                    c.lambda_with_sig(lambda, &rp, &rr)?;
+                    continue;
+                }
+                let tv = group_tys
+                    .iter()
+                    .find_map(|(i, t)| (*i == idx).then(|| t.clone()))
+                    .expect("unannotated def in group_tys");
+                let ty = c.lambda(lambda)?;
+                c.expect(&tv, &ty, lambda.pos)?;
+            }
         }
-        c.generalize_scc(defs, &group_tys, c_mark)?;
+        c.generalize_scc(
+            defs,
+            &group_tys,
+            #[cfg(feature = "io")]
+            &rigid_row_maps,
+            #[cfg(feature = "io")]
+            &io_wild_defs,
+            c_mark,
+        )?;
     }
     let mut out = BTreeMap::new();
     for (name, lambda) in defs {
@@ -686,6 +1031,8 @@ struct Checker<'a> {
     in_io_scope: bool,
     #[cfg(feature = "modules")]
     defs: BTreeMap<Arc<str>, Scheme>,
+    #[cfg(all(feature = "modules", feature = "io"))]
+    sig_insts: Vec<(Arc<str>, BTreeMap<u32, u32>, Pos)>,
     constraints: Vec<Constraint>,
     recur_targets: Vec<RecurTarget>,
     partial_arities: PartialArities,
@@ -723,6 +1070,7 @@ fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
         Hint::Float => (Type::Float, "float".to_string()),
         Hint::Text => (Type::Text, "text".to_string()),
         Hint::Bool => (Type::Bool, "bool".to_string()),
+        Hint::Char => (Type::Char, "char".to_string()),
         Hint::Unit => (Type::Unit, "unit".to_string()),
         Hint::Option(inner) => {
             let (t, s) = hint_type(infer, inner);
@@ -933,8 +1281,12 @@ impl Checker<'_> {
     }
 
     fn instantiate(&mut self, scheme: &Scheme, pos: Pos) -> Type {
+        self.instantiate_with_map(scheme, pos).0
+    }
+
+    fn instantiate_with_map(&mut self, scheme: &Scheme, pos: Pos) -> (Type, BTreeMap<u32, u32>) {
         if scheme.quantified.is_empty() && scheme.constraints.is_empty() {
-            return scheme.ty.clone();
+            return (scheme.ty.clone(), BTreeMap::new());
         }
         let mut fresh_map = BTreeMap::new();
         for &q in &scheme.quantified {
@@ -945,7 +1297,7 @@ impl Checker<'_> {
             let inst_c_ty = substitute_vars(&sc.ty, &fresh_map);
             self.require(&inst_c_ty, pos, sc.want);
         }
-        inst_ty
+        (inst_ty, fresh_map)
     }
 
     fn generalize_let(&mut self, ty: &Type, c_mark: usize) -> Result<Scheme, TypeError> {
@@ -1010,6 +1362,8 @@ impl Checker<'_> {
         &mut self,
         defs: &[(Arc<str>, Arc<Lambda>)],
         group_tys: &[(usize, Type)],
+        #[cfg(feature = "io")] rigid_row_maps: &[(Arc<str>, BTreeMap<u32, u32>)],
+        #[cfg(feature = "io")] io_wild_defs: &[IoWildDef],
         c_mark: usize,
     ) -> Result<(), TypeError> {
         let tail = self.constraints.split_off(c_mark);
@@ -1031,9 +1385,129 @@ impl Checker<'_> {
             resolved_tys.push((*idx, rt));
         }
 
+        #[cfg(feature = "io")]
+        let mut io_wild_resolved: Vec<ResolvedIoWild> = Vec::with_capacity(io_wild_defs.len());
+        #[cfg(feature = "io")]
+        for wild in io_wild_defs {
+            let (_, lambda) = &defs[wild.idx];
+            let resolved_ret = self.infer.resolve(&wild.rigid_ret);
+            if contains_open_record_type(&resolved_ret) {
+                return Err(TypeError {
+                    msg: "defsig `(io _)` return type cannot contain an open record".to_string(),
+                    pos: lambda.body.pos,
+                });
+            }
+            free_vars(&resolved_ret, &mut scc_vars);
+            let mut skolem_to_var = BTreeMap::new();
+            for (sid, _) in wild.skolems.values() {
+                skolem_to_var.insert(*sid, self.infer.fresh_var());
+            }
+            let mut row_to_var = BTreeMap::new();
+            for &r in &wild.rigid_rows {
+                row_to_var.insert(r, self.infer.fresh_var());
+            }
+            io_wild_resolved.push(ResolvedIoWild {
+                idx: wild.idx,
+                ret: resolved_ret,
+                skolem_to_var,
+                row_to_var,
+            });
+        }
+
+        #[cfg(feature = "io")]
+        let mut io_wild_boundary: BTreeMap<usize, Vec<SchemeConstraint>> = BTreeMap::new();
+        #[cfg(feature = "io")]
+        let mut remaining_classes = Vec::new();
+        #[cfg(feature = "io")]
+        {
+            let mut worklist = classes;
+            while !worklist.is_empty() {
+                let mut next = Vec::new();
+                for cl in worklist {
+                    if matches!(cl.want, Want::BoundaryRecord | Want::AnyCommandValue) {
+                        let rt = self.infer.resolve(&cl.ty);
+                        let mut c_vars = BTreeSet::new();
+                        free_vars(&rt, &mut c_vars);
+                        let mut handled = false;
+                        for (def_name, row_map) in rigid_row_maps {
+                            if c_vars.iter().any(|v| row_map.contains_key(v)) {
+                                let allowed: BTreeSet<u32> = row_map.keys().copied().collect();
+                                self.check_open_class(&rt, cl.want, cl.pos, &allowed)?;
+                                let mapped = substitute_vars(&rt, row_map);
+                                if !contains_skolem(&mapped)
+                                    && !self.infer.contains_rigid_row(&mapped)
+                                {
+                                    let added = {
+                                        let scheme =
+                                            self.defs.get_mut(def_name).expect("sig scheme");
+                                        let dup = scheme
+                                            .constraints
+                                            .iter()
+                                            .any(|sc| sc.want == cl.want && sc.ty == mapped);
+                                        if dup {
+                                            false
+                                        } else {
+                                            scheme.constraints.push(SchemeConstraint {
+                                                ty: mapped.clone(),
+                                                want: cl.want,
+                                            });
+                                            true
+                                        }
+                                    };
+                                    if added {
+                                        for (callee, fmap, call_pos) in &self.sig_insts {
+                                            if callee == def_name {
+                                                next.push(ClassConstraint {
+                                                    ty: substitute_vars(&mapped, fmap),
+                                                    pos: *call_pos,
+                                                    want: cl.want,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    handled = true;
+                                }
+                            }
+                        }
+                        if !handled {
+                            for res in &io_wild_resolved {
+                                if c_vars.iter().any(|v| res.row_to_var.contains_key(v)) {
+                                    let allowed: BTreeSet<u32> =
+                                        res.row_to_var.keys().copied().collect();
+                                    self.check_open_class(&rt, cl.want, cl.pos, &allowed)?;
+                                    let mapped = substitute_vars(
+                                        &replace_skolems(&rt, &res.skolem_to_var),
+                                        &res.row_to_var,
+                                    );
+                                    if !contains_skolem(&mapped)
+                                        && !self.infer.contains_rigid_row(&mapped)
+                                    {
+                                        io_wild_boundary.entry(res.idx).or_default().push(
+                                            SchemeConstraint {
+                                                ty: mapped,
+                                                want: cl.want,
+                                            },
+                                        );
+                                        handled = true;
+                                    }
+                                }
+                            }
+                        }
+                        if handled {
+                            continue;
+                        }
+                    }
+                    remaining_classes.push(cl);
+                }
+                worklist = next;
+            }
+        }
+        #[cfg(not(feature = "io"))]
+        let remaining_classes = classes;
+
         let mut open_classes: Vec<(Type, Want, BTreeSet<u32>)> = Vec::new();
         let mut closed_classes = Vec::new();
-        for cl in classes {
+        for cl in remaining_classes {
             let rt = self.infer.resolve(&cl.ty);
             let mut c_vars = BTreeSet::new();
             free_vars(&rt, &mut c_vars);
@@ -1046,8 +1520,59 @@ impl Checker<'_> {
         }
         self.settle_classes(closed_classes)?;
 
+        #[cfg(feature = "io")]
+        for (res, wild) in io_wild_resolved.into_iter().zip(io_wild_defs.iter()) {
+            let (name, lambda) = &defs[res.idx];
+            let resolved_params: Vec<Type> = wild
+                .rigid_params
+                .iter()
+                .map(|p| self.infer.resolve(p))
+                .collect();
+            let raw_fn = Type::Fn(resolved_params, Box::new(res.ret));
+            let cleaned = substitute_vars(
+                &replace_skolems(&raw_fn, &res.skolem_to_var),
+                &res.row_to_var,
+            );
+            if contains_skolem(&cleaned) || self.infer.contains_rigid_row(&cleaned) {
+                return Err(TypeError {
+                    msg: format!("rigid type variable escaped signature of `{name}`"),
+                    pos: lambda.pos,
+                });
+            }
+            let mut q = BTreeSet::new();
+            free_vars(&cleaned, &mut q);
+            let mut my_constraints = io_wild_boundary.remove(&res.idx).unwrap_or_default();
+            for (cty, want, c_vars) in &open_classes {
+                if c_vars.iter().any(|v| q.contains(v)) {
+                    let mapped =
+                        substitute_vars(&replace_skolems(cty, &res.skolem_to_var), &res.row_to_var);
+                    free_vars(&mapped, &mut q);
+                    my_constraints.push(SchemeConstraint {
+                        ty: mapped,
+                        want: *want,
+                    });
+                }
+            }
+            self.defs.insert(
+                Arc::clone(name),
+                Scheme {
+                    quantified: q,
+                    constraints: my_constraints,
+                    ty: cleaned,
+                },
+            );
+        }
+
         for (idx, rt) in resolved_tys {
-            let (name, _) = &defs[idx];
+            let (name, lambda) = &defs[idx];
+            if contains_skolem(&rt) || self.infer.contains_rigid_row(&rt) {
+                return Err(TypeError {
+                    msg: format!(
+                        "rigid type variable escaped into `{name}`; add a `defsig` for `{name}`"
+                    ),
+                    pos: lambda.pos,
+                });
+            }
             let mut q = BTreeSet::new();
             free_vars(&rt, &mut q);
             let mut my_constraints = Vec::new();
@@ -1089,6 +1614,12 @@ impl Checker<'_> {
             }
         }
         let resolved = self.infer.resolve(&inst_ty);
+        if contains_skolem(&resolved) || self.infer.contains_rigid_row(&resolved) {
+            return Err(TypeError {
+                msg: "rigid type variable escaped into exported signature".to_string(),
+                pos,
+            });
+        }
         #[cfg(feature = "io")]
         {
             let mut export_vars = BTreeSet::new();
@@ -1427,6 +1958,15 @@ impl Checker<'_> {
             #[cfg(feature = "modules")]
             if let Some(scheme) = self.defs.get(name) {
                 let scheme = scheme.clone();
+                #[cfg(feature = "io")]
+                {
+                    let (ty, map) = self.instantiate_with_map(&scheme, pos);
+                    if !map.is_empty() {
+                        self.sig_insts.push((Arc::clone(name), map, pos));
+                    }
+                    return Ok(ty);
+                }
+                #[cfg(not(feature = "io"))]
                 return Ok(self.instantiate(&scheme, pos));
             }
         }
@@ -2453,6 +2993,56 @@ impl Checker<'_> {
         }
     }
 
+    #[cfg(feature = "modules")]
+    fn lambda_with_sig(
+        &mut self,
+        def: &Lambda,
+        sig_params: &[Type],
+        sig_ret: &Type,
+    ) -> Result<(), TypeError> {
+        let mark = self.vars.len();
+        let mut params = Vec::with_capacity(def.params.len());
+        for (p, st) in def.params.iter().zip(sig_params) {
+            self.vars
+                .push((p.name.clone(), p.origin, Scheme::mono(st.clone())));
+            params.push(st.clone());
+        }
+        self.recur_targets.push(RecurTarget {
+            param_types: params,
+            is_fn: true,
+            used: false,
+        });
+        #[cfg(feature = "io")]
+        let prev_io = self.in_io_scope;
+        #[cfg(feature = "io")]
+        if matches!(def.ret_hint, Some(Hint::Io(_))) {
+            self.in_io_scope = true;
+        }
+        let body_res = self.expr_in(&def.body, true);
+        #[cfg(feature = "io")]
+        {
+            self.in_io_scope = prev_io;
+        }
+        let target = self.recur_targets.pop().expect("fn recur target");
+        self.vars.truncate(mark);
+        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
+        let (mut ret, can_exit) = body_res?;
+        if target.used && !can_exit {
+            return Err(TypeError {
+                msg: "fn has no exit path: every branch ends in `recur`".to_string(),
+                pos: def.pos,
+            });
+        }
+        #[cfg(feature = "io")]
+        if matches!(def.ret_hint, Some(Hint::Io(_)))
+            && !matches!(self.infer.shallow(&ret), Type::Io(_))
+        {
+            ret = Type::Io(Box::new(ret));
+        }
+        self.expect(sig_ret, &ret, def.body.pos)?;
+        Ok(())
+    }
+
     fn lambda(&mut self, def: &Lambda) -> Result<Type, TypeError> {
         let mark = self.vars.len();
         let mut params = Vec::with_capacity(def.params.len());
@@ -2931,6 +3521,8 @@ mod tests {
             in_io_scope: false,
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
+            #[cfg(all(feature = "modules", feature = "io"))]
+            sig_insts: Vec::new(),
             constraints: Vec::new(),
             recur_targets: Vec::new(),
             partial_arities: PartialArities::new(),
