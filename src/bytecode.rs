@@ -338,7 +338,13 @@ fn compute_op_live_out(
     }
 }
 
-fn active_handler_targets(code: &[Op]) -> Vec<Vec<usize>> {
+fn active_handler_targets(code: &[Op]) -> Option<Vec<Vec<usize>>> {
+    if !code
+        .iter()
+        .any(|op| matches!(op, Op::PushRecover(_) | Op::PushFinally(_)))
+    {
+        return None;
+    }
     let mut active = Vec::new();
     let mut per_pc = Vec::with_capacity(code.len());
     for op in code {
@@ -356,7 +362,7 @@ fn active_handler_targets(code: &[Op]) -> Vec<Vec<usize>> {
             }
         }
     }
-    per_pc
+    Some(per_pc)
 }
 
 fn optimize_last_use_moves(chunk: &mut Chunk) {
@@ -377,9 +383,11 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
         for pc in (0..n).rev() {
             let op = &chunk.code[pc];
             compute_op_live_out(op, pc, &live_in, &mut scratch_out, &mut bound);
-            for &target in &handler_targets[pc] {
-                if let Some(t) = live_in.get(target) {
-                    bit_or(&mut scratch_out, t);
+            if let Some(ref targets) = handler_targets {
+                for &target in &targets[pc] {
+                    if let Some(t) = live_in.get(target) {
+                        bit_or(&mut scratch_out, t);
+                    }
                 }
             }
             live_out[pc].copy_from_slice(&scratch_out);

@@ -84,14 +84,10 @@ fn effect_row_display_formats_pure_closed_canonical_and_open_rows() {
     let open_only = EffectRow::open(0);
     assert_eq!(open_only.to_string(), "! e");
 
-    let fn_ty = Type::Fn(vec![Type::Text], Box::new(Type::Int), Box::new(open_io));
+    let fn_ty = Type::Fn(vec![Type::Text], Box::new(Type::Int), open_io.into_fn_eff());
     assert_eq!(fn_ty.to_string(), "(fn (text) int ! {io | e})");
 
-    let pure_fn_ty = Type::Fn(
-        vec![Type::Text],
-        Box::new(Type::Int),
-        Box::new(EffectRow::pure()),
-    );
+    let pure_fn_ty = Type::Fn(vec![Type::Text], Box::new(Type::Int), None);
     assert_eq!(pure_fn_ty.to_string(), "(fn (text) int)");
 }
 
@@ -1360,7 +1356,7 @@ fn given_rigid_effect_row_in_infer_when_unified_with_flexible_then_rigidity_prop
     let fn_with_flex = Type::Fn(
         vec![Type::Int],
         Box::new(Type::Int),
-        Box::new(EffectRow::open(flex_v)),
+        EffectRow::open(flex_v).into_fn_eff(),
     );
     assert!(
         inf.contains_rigid_row(&fn_with_flex),

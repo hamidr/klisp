@@ -1,3 +1,4 @@
+#[cfg(feature = "pipe")]
 use crate::ast::Pos;
 use crate::budget::Limits;
 use crate::eval::{CallFrame, Machine, PendingIo, Program, Stop, VmStep};

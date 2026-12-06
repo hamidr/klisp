@@ -658,29 +658,36 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
         Type::Option(inner) => (inner.as_ref(), true),
         other => (other, false),
     };
-    let mut fail_by_name: BTreeMap<String, BoundaryType> = BTreeMap::new();
-    for ty in inferred.effects.canonical_fail_types() {
-        match BoundaryType::from_type(&ty, Position::Return) {
-            Ok(bt) if !bt.contains_pipe() => {
-                fail_by_name.entry(bt.to_string()).or_insert(bt);
-            }
-            Ok(_) | Err(BoundaryReject::Unsupported) => {
-                return Err(Diagnostic::new(
-                    format!("failure type `{ty}` is not a boundary type"),
-                    pos,
-                ));
-            }
-            Err(BoundaryReject::Open) => {
-                return Err(Diagnostic::new(
-                    format!("failure type is open; {OPEN_HINT}"),
-                    pos,
-                ));
+    let effects = if inferred.effects.fails.is_empty() {
+        Effects {
+            io: inferred.effects.io,
+            fails: Vec::new(),
+        }
+    } else {
+        let mut fail_by_name: BTreeMap<String, BoundaryType> = BTreeMap::new();
+        for ty in inferred.effects.canonical_fail_types() {
+            match BoundaryType::from_type(&ty, Position::Return) {
+                Ok(bt) if !bt.contains_pipe() => {
+                    fail_by_name.entry(bt.to_string()).or_insert(bt);
+                }
+                Ok(_) | Err(BoundaryReject::Unsupported) => {
+                    return Err(Diagnostic::new(
+                        format!("failure type `{ty}` is not a boundary type"),
+                        pos,
+                    ));
+                }
+                Err(BoundaryReject::Open) => {
+                    return Err(Diagnostic::new(
+                        format!("failure type is open; {OPEN_HINT}"),
+                        pos,
+                    ));
+                }
             }
         }
-    }
-    let effects = Effects {
-        io: inferred.effects.io,
-        fails: fail_by_name.into_values().collect(),
+        Effects {
+            io: inferred.effects.io,
+            fails: fail_by_name.into_values().collect(),
+        }
     };
     match BoundaryType::from_type(inner, Position::Return) {
         Ok(ret) => Ok(Signature {
