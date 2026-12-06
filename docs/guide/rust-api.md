@@ -123,3 +123,28 @@ or query language):
 - `Diagnostic`: structured compile error carrying source position (`Pos`) with
   offset framing helpers so host parsers can map klisp spans back to the outer
   document.
+
+## Spec suite for hosts (`klisp-spec`)
+
+Hosts that embed klisp can add `klisp-spec` as a dev-dependency (in its own
+workspace under `klisp-spec/`) to test their own `*.spec.klisp` files against
+their host `Dialect`:
+
+- `klisp_spec::run(&dialect, dir) -> io::Result<Report>`: discovers
+  `**/*.spec.klisp`, runs every `deftest` under default fuel and memory limits,
+  and returns structured `FileReport` / `TestReport` / `Failure` results.
+- `klisp_spec::harness(&dialect, dir) -> ExitCode`: drop-in `main()` for a
+  `harness = false` Cargo integration test (one `cargo test` entry per
+  `deftest`, named `file::deftest`, supporting `--list`, `--exact`, `--skip`).
+- `klisp_spec::run_docs(&dialect, path)` / `docs_harness(&dialect, path)`:
+  checks `klisp` fenced code blocks in Markdown files (`deftest` blocks run,
+  other blocks declare as modules, `klisp no-run` skips).
+- `klisp_spec::coverage(&dialect, dir)` / `coverage_harness(&dialect, dir)`:
+  checks that every builtin, special form, and prelude macro is written in a
+  spec or listed with a reason in `uncovered.txt`.
+- Spec authoring notes: `(is (= <literal> expr))` compares expected literals
+  built in Rust (including `char`, `(some <literal>)`, and polymorphic empties
+  `nil`, `'()`, `{}`, `#{}`) against `Value` equality without calling klisp's
+  `=`; `(refused? "<substring>" "<source>")` matches diagnostic containment
+  (prefer specific phrases over short substrings); `(requires pipe)` at the
+  top of a file skips it on builds without `pipe`.
