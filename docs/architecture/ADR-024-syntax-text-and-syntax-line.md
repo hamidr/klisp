@@ -119,7 +119,7 @@ cargo test --doc --all-features
 - [x] T1 Add the `syntax/text` and `syntax/line` special forms to lowering (`src/lower.rs`, beside `fn`, `let` and `if`): one form each and any other arity a diagnostic, the form replaced by a `text` or `int` literal built from `format_syntax` and the node's position, never evaluated or type-checked, in the core build
 - [x] T2 Stop the macro expander descending into the argument of `syntax/text` and `syntax/line` (`expand_node` and `expand_compound`, `src/macros.rs`), with tests that a call-site form reports its own line and a template-built form the macro call's line (after: T1)
 - [x] T3 Refuse `def`, `defsyntax` and `let`, `fn` or pattern bindings named with the reserved `syntax/` prefix (after: T1)
-- [ ] T4 Add a property test that `parse_form` of `(syntax/text X)` reproduces X for generated literals: numbers, strings, chars, keywords, lists, vectors, sets and maps (after: T1)
+- [x] T4 Add a property test that `parse_form` of `(syntax/text X)` reproduces X for generated literals: numbers, strings, chars, keywords, lists, vectors, sets and maps (after: T1)
 - [ ] T5 Document both forms in `docs/guide/language.md`, `docs/guide/macros.md` and rustdoc, with doctested examples (after: T2, T3)
 - [ ] G1 `cargo fmt --all -- --check` and `cargo clippy --all-targets --all-features -- -D warnings` exit 0 (after: T5)
 - [ ] G2 `cargo test` on the zero-feature build passes, including tests for the text of `(+ 1 2)`, the start line, an unknown symbol inside X, a wrong-arity diagnostic and a refused `let` binding named `syntax/x` (after: T1, T3)

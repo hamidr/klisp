@@ -1211,3 +1211,100 @@ fn given_a_module_def_or_defsyntax_named_with_syntax_prefix_when_declared_then_i
         );
     }
 }
+
+fn syntax_kind_eq(a: &crate::SyntaxKind, b: &crate::SyntaxKind) -> bool {
+    use crate::SyntaxKind;
+    match (a, b) {
+        (SyntaxKind::Int(x), SyntaxKind::Int(y)) => x == y,
+        (SyntaxKind::Float(x), SyntaxKind::Float(y)) => x.to_bits() == y.to_bits(),
+        (SyntaxKind::Bool(x), SyntaxKind::Bool(y)) => x == y,
+        (SyntaxKind::Char(x), SyntaxKind::Char(y)) => x == y,
+        (SyntaxKind::Str(x), SyntaxKind::Str(y)) => x == y,
+        (SyntaxKind::Symbol(x), SyntaxKind::Symbol(y)) => x == y,
+        (SyntaxKind::Key(x), SyntaxKind::Key(y)) => x == y,
+        (SyntaxKind::Nil, SyntaxKind::Nil) | (SyntaxKind::Unit, SyntaxKind::Unit) => true,
+        (SyntaxKind::Quote(x), SyntaxKind::Quote(y)) => syntax_kind_eq(&x.kind, &y.kind),
+        (SyntaxKind::List(xs), SyntaxKind::List(ys))
+        | (SyntaxKind::Vector(xs), SyntaxKind::Vector(ys))
+        | (SyntaxKind::Set(xs), SyntaxKind::Set(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys.iter())
+                    .all(|(x, y)| syntax_kind_eq(&x.kind, &y.kind))
+        }
+        (SyntaxKind::Map(xs), SyntaxKind::Map(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().zip(ys.iter()).all(|((ak, av), (bk, bv))| {
+                    syntax_kind_eq(&ak.kind, &bk.kind) && syntax_kind_eq(&av.kind, &bv.kind)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn arb_literal_source() -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    let atom = prop_oneof![
+        (-10_000i64..=10_000).prop_map(|n| n.to_string()),
+        (-1000i32..=1000).prop_map(|n| format!("{n}.5")),
+        any::<bool>().prop_map(|b| b.to_string()),
+        Just("nil".to_string()),
+        Just("unit".to_string()),
+        prop::sample::select(vec![r"\a", r"\z", r"\0", r"\space", r"\newline", r"\tab"])
+            .prop_map(str::to_string),
+        "[a-zA-Z0-9 _\\-]{0,10}".prop_map(|s| format!("\"{s}\"")),
+        "[a-z][a-z0-9_]{0,6}".prop_map(|k| format!(":{k}")),
+    ];
+    let key = prop_oneof![
+        (-100i64..=100).prop_map(|n| n.to_string()),
+        "[a-z][a-z0-9]{0,5}".prop_map(|s| format!("\"{s}\"")),
+        "[a-z][a-z0-9]{0,5}".prop_map(|k| format!(":{k}")),
+    ];
+    atom.prop_recursive(3, 24, 4, move |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..=4)
+                .prop_map(|xs| format!("'({})", xs.join(" "))),
+            prop::collection::vec(inner.clone(), 0..=4)
+                .prop_map(|xs| format!("[{}]", xs.join(" "))),
+            prop::collection::vec(key.clone(), 0..=4)
+                .prop_map(|xs| format!("#{{{}}}", xs.join(" "))),
+            prop::collection::vec((key.clone(), inner), 0..=3).prop_map(|pairs| {
+                let body = pairs
+                    .into_iter()
+                    .map(|(k, v)| format!("{k} {v}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!("{{{body}}}")
+            }),
+        ]
+    })
+}
+
+proptest::proptest! {
+    #[test]
+    fn given_generated_literals_when_passed_to_syntax_text_then_parse_form_reproduces_the_form(
+        lit in arb_literal_source()
+    ) {
+        let original = crate::parse_form(&lit, crate::SourceLimits::default())
+            .unwrap_or_else(|d| panic!("generated `{lit}` failed parse_form: {d:?}"));
+        let src = format!("(fn [] (syntax/text {lit}))");
+        let f = crate::declare("rt", &src)
+            .unwrap_or_else(|d| panic!("declare `{src}` failed: {}", d.render("rt", &src)));
+        let out = f
+            .call(&[], &crate::Limits::unbounded(crate::DEFAULT_FUEL))
+            .result
+            .unwrap();
+        let Value::Text(emitted) = out else {
+            panic!("expected text from syntax/text, got {out:?}");
+        };
+        let reparsed = crate::parse_form(&emitted, crate::SourceLimits::default())
+            .unwrap_or_else(|d| panic!("emitted `{emitted}` failed parse_form: {d:?}"));
+        proptest::prop_assert!(
+            syntax_kind_eq(&original.kind, &reparsed.kind),
+            "round-trip mismatch for `{lit}` -> `{emitted}`: {:?} vs {:?}",
+            original.kind,
+            reparsed.kind
+        );
+    }
+}
