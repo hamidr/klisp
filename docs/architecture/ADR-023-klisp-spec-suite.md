@@ -1,9 +1,9 @@
 ---
 id: ADR-023
 title: Specs written in klisp, in clojure.test style, run by a klisp-spec crate
-status: implementing
+status: implemented
 date: 2026-12-05
-status_date: 2026-12-05
+status_date: 2026-12-06
 summary: Language behavior is specified in *.spec.klisp files checked by a Rust runner that hosts can reuse; CI runs every gate
 depends_on: [ADR-003, ADR-004, ADR-009, ADR-024]
 supersedes: []
@@ -248,5 +248,5 @@ cargo tree --edges dev
 - [x] G9 `cargo test --doc --all-features` runs every guide Rust block, and the spec run covers every `klisp` block not marked `no-run` (after: T13)
 - [x] G10 `rg -c '#\[test\]' src/typing_tests.rs src/builtin_tests.rs src/call_tests.rs src/macro_tests.rs src/module_tests.rs` drops to the internals left in Rust, each named in its migration commit (after: T14, T15, T16, T17, T18)
 - [x] G11 The coverage check exits 0, and removing one builtin's only spec makes it exit non-zero naming that builtin (after: T20, T11)
-- [ ] G12 A pull request shows every CI job green (after: T21)
-- [ ] G13 The nightly workflow runs the powerset and fuzz jobs (after: T22)
+- [x] G12 A pull request shows every CI job green (after: T21)
+- [x] G13 The nightly workflow runs the powerset and fuzz jobs (after: T22)
