@@ -35,8 +35,11 @@ and `(io ...)`:
 
 1. **Top-level `(defsig name [P1 P2 ...] -> R)` form.** Add `defsig` as a
    top-level module form alongside `def`, `deftype`, `defdata`, `defsyntax`,
-   and `include` (`src/module.rs:435`, `src/syntax.rs:457`), and list `defsig`
-   in `SPECIAL_FORMS` (`src/lower.rs`) so `klisp-spec` coverage tracks it.
+   and `include` (`src/module.rs:435`, `src/syntax.rs:457`), list `defsig`
+   in `SPECIAL_FORMS` (`src/lower.rs:77`) so `klisp-spec` coverage tracks it,
+   and skip `defsig` bodies in `klisp-spec/src/written.rs:162` alongside
+   `deftype` and `defdata` so type expressions do not count as covered
+   runtime calls.
    - Supported types in `defsig`: every current `Hint` type (`int`, `float`,
      `text`, `bool`, `unit`, `(option T)`, `(list T)`, `(map K V)`, `(set K)`,
      `[T1 T2 ...]`, `{:k T ...}`, `(open {:k T ...})`, `(pipe T)`, `(io T)`,
@@ -46,7 +49,8 @@ and `(io ...)`:
    - `(open {:k T ...})` remains allowed in parameter positions and refused
      in return position (ADR-019); `(io T)` / `(io _)` remains allowed only
      at the top level of the return type (ADR-020), where it enables
-     direct-style `!` / `io/await` in the function body just like `^(io T)`.
+     direct-style `!` / `io/await` and `wrap_io` (`src/typer.rs:2473`,
+     `src/bytecode.rs:445`, `src/signature.rs:614`) just like `^(io T)`.
    - `(map K V)` and `(set K)` require `K` to resolve to a concrete key type
      (`int`, `bool`, or `text`), refusing type variables in key position.
 2. **Haskell-style rigid type variables and rigid open rows.**
