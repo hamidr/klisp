@@ -51,7 +51,9 @@ fn answer_pipe(
         Arc::clone(function),
         terminal,
         registry,
-        &PipeLimits::new().with_max_memory_bytes(DEFAULT_MEMORY_BYTES),
+        &PipeLimits::new()
+            .with_max_memory_bytes(DEFAULT_MEMORY_BYTES)
+            .with_max_total_fuel(meter.grant.fuel),
     ));
     if let Some(halt) = problem
         .lock()

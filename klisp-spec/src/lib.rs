@@ -498,15 +498,17 @@ pub struct Report {
 ///
 /// With the `pipe` feature the runner is the pipe host: a pipe terminal the
 /// body awaits runs to its result on `klisp-lazyflow` with its default
-/// `PipeLimits` and [`DEFAULT_MEMORY_BYTES`] as their memory cap, its pipe
+/// `PipeLimits`, [`DEFAULT_MEMORY_BYTES`] as their memory cap, and the active
+/// `deftest` or `with-fuel` fuel grant as their total pipe fuel cap. Its pipe
 /// sources and the commands its stage callbacks issue
 /// answered by the stubs in effect, and a failed pipe fails the terminal so
 /// `fails?` and `io/catch` see it. A pipe source or a stage command no stub
 /// answers, including assertions inside stage callbacks, stops the `deftest`
-/// with a [`FailureKind::Error`]. Stage callbacks spend lazyflow's fuel, not
-/// the `deftest`'s, since lazyflow does not report what a terminal spent: a
-/// pipe limit (`pipe budget exceeded: ...`) fails the terminal, which
-/// `fails?` and `io/catch` can catch. The stubs answering a pipe's sources and
+/// with a [`FailureKind::Error`]. Stage callbacks are bounded by the active
+/// fuel grant (so `with-fuel` caps stage work), though lazyflow does not
+/// report what a terminal spent back to the `deftest` meter: a pipe limit
+/// (`pipe budget exceeded: ...`) fails the terminal, which `fails?` and
+/// `io/catch` can catch. The stubs answering a pipe's sources and
 /// stage commands spend the `deftest`'s fuel as anywhere else, and running
 /// that out stops the `deftest`.
 ///

@@ -452,7 +452,20 @@ fn given_a_stage_callback_that_never_ends_when_the_terminal_runs_then_the_pipe_l
  {
     let tests = run_piped(
         "pipe-limit-catchable",
-        "(defn forever [i] (if (< i 0) i (forever (+ i 1))))\n(deftest stage\n  (with-stubs {numbers (fn [n] (cons n '()))}\n    (fails? \"pipe budget exceeded: per-element fuel exceeded\"\n            (pipe/collect (pipe/map (numbers 1) (fn [x] (forever x)))))))",
+        "(defn forever [i] (if (< i 0) i (forever (+ i 1))))\n(deftest stage\n  (with-stubs {numbers (fn [n] (cons n '()))}\n    (fails? \"pipe budget exceeded: max_total_fuel\"\n            (pipe/collect (pipe/map (numbers 1) (fn [x] (forever x)))))))",
+    );
+
+    assert_passed(&tests);
+}
+
+#[cfg(feature = "pipe")]
+#[test]
+fn given_a_pipe_stage_inside_with_fuel_when_it_exceeds_the_block_budget_then_the_terminal_fails() {
+    let tests = run_piped(
+        "pipe-stage-with-fuel",
+        &format!(
+            "{SPIN}(deftest stage-fuel\n  (with-stubs {{numbers (fn [n] (cons n '()))}}\n    (with-fuel 200\n      (fails? \"pipe budget exceeded: max_total_fuel\"\n              (pipe/collect (pipe/map (numbers 1) (fn [x] (+ x (spin-to 500)))))))))"
+        ),
     );
 
     assert_passed(&tests);
