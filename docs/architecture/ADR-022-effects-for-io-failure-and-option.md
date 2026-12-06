@@ -1,7 +1,7 @@
 ---
 id: ADR-022
 title: Effects for IO, failure and optional values with inferred effect rows
-status: implementing
+status: implemented
 date: 2026-12-05
 status_date: 2026-12-06
 summary: Replace (io T) values and io combinators with fixed io, fail and option effects tracked in inferred effect rows
@@ -290,4 +290,4 @@ KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_r
 - [x] G7 Replay determinism: `declare_and_step` fuzz target runs clean under `scripts/fuzz.sh` in `nix develop .#nightly` (after: T5)
 - [x] G8 Diagnostics: effect-mismatch tests in `nix develop -c cargo test --all-features` assert each diagnostic names the effect and the introducing call (after: T3)
 - [x] G9 Pipe gate: `nix develop -c cargo test --manifest-path klisp-lazyflow/Cargo.toml` passes, including fused empty-row stages (after: T3)
-- [ ] G10 Performance: `nix develop -c env KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_replay -- --baseline pre-adr-022` reports no benchmark as "Performance has regressed" above +3% (after: G1, T3)
+- [x] G10 Performance: `nix develop -c env KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_replay -- --baseline pre-adr-022` reports no benchmark as "Performance has regressed" above +3% (after: G1, T3)
