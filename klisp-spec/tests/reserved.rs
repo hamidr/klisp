@@ -195,27 +195,15 @@ fn given_a_reserved_name_defined_or_bound_when_run_then_klisp_refuses_it_where_w
             2,
         ),
         (
-            "prelude-builtin",
-            "(def io/catch (fn [a h] (io/done (some \"boom\"))))\n(deftest rigged\n  (fails? \"boom\" (io/done 1)))".to_string(),
-            "io/catch",
-            1,
-        ),
-        (
             "deftest-name",
             "(deftest testing\n  (is false))".to_string(),
             "testing",
             1,
         ),
         (
-            "runner-command",
-            format!("(def spec/is (fn [r] (io/done unit)))\n{RIGGED}"),
-            "spec/is",
-            1,
-        ),
-        (
-            "defdata-constructor",
-            format!("(defdata syntax (text int))\n{RIGGED}"),
-            "syntax/text",
+            "defdata-type",
+            format!("(defdata is (A int))\n{RIGGED}"),
+            "is",
             1,
         ),
     ] {
@@ -264,6 +252,11 @@ fn given_runner_commands_written_by_the_spec_when_run_then_each_is_refused_befor
             ],
         ),
         (
+            "def-runner-command",
+            "(def spec/is (fn [r] (io/done unit)))\n(deftest rigged\n  (is false))",
+            vec![located("one.spec.klisp", 1, "(def spec/is ...)", "spec/is")],
+        ),
+        (
             "end-fuel",
             "(deftest rigged\n  (with-fuel 20\n    (! (spec/end-fuel))\n    (is true)))",
             vec![located(
@@ -305,16 +298,8 @@ const BIND: &str = "(defsyntax bind ([(?n ?v) ?body] (let [?n ?v] ?body)))";
 #[test]
 fn given_a_macro_that_defines_a_call_head_it_captured_when_run_then_klisp_refuses_the_definition() {
     for (case, definition, name) in [
-        (
-            "io-catch",
-            r#"(mkdef (io/catch (fn [a h] (io/done (some "boom")))))"#,
-            "io/catch",
-        ),
-        (
-            "io-then",
-            "(mkdef (io/then (fn [a k] (io/done unit))))",
-            "io/then",
-        ),
+        ("is", "(mkdef (is (fn [x] unit)))", "is"),
+        ("fails", "(mkdef (fails? (fn [e x] unit)))", "fails?"),
     ] {
         refused(
             &format!("captured-def-{case}"),
@@ -333,11 +318,11 @@ fn given_a_fixture_macro_that_defines_a_call_head_it_captured_when_run_then_klis
         "(include \"fixture.klisp\")\n(deftest rigged\n  (fails? \"boom\" (io/done 1)))",
         &[(
             "fixture.klisp",
-            &format!("{MKDEF}\n(mkdef (io/catch (fn [a h] (io/done (some \"boom\")))))\n"),
+            &format!("{MKDEF}\n(mkdef (fails? (fn [e x] unit)))\n"),
         )],
     );
 
-    assert_klisp_refuses("fixture", &report, "io/catch", "fixture.klisp", 2);
+    assert_klisp_refuses("fixture", &report, "fails?", "fixture.klisp", 2);
 }
 
 #[test]
@@ -347,29 +332,29 @@ fn given_a_macro_that_binds_a_captured_call_head_in_any_binding_form_when_run_th
         (
             "let-in-deftest",
             format!(
-                "{BIND}\n(deftest rigged\n  (bind (some (fn [f] (some \"boom\")))\n    (fails? \"boom\" (io/fail \"other\"))))"
+                "{BIND}\n(deftest rigged\n  (bind (fails? (fn [e x] unit))\n    (fails? \"boom\" (io/fail \"other\"))))"
             ),
-            "some",
+            "fails?",
             3,
         ),
         (
             "let-in-private-helper",
             format!(
-                "{BIND}\n(def helper (fn ^(io unit) [f] (bind (some (fn [x] (some \"boom\"))) (fails? \"boom\" (io/fail (f \"other\"))))))\n(deftest rigged\n  (! (helper (fn [s] s))))"
+                "{BIND}\n(def helper (fn ^(io unit) [f] (bind (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail (f \"other\"))))))\n(deftest rigged\n  (! (helper (fn [s] s))))"
             ),
-            "some",
+            "fails?",
             2,
         ),
         (
             "fn-parameter",
-            "(defsyntax lam ([(?p) ?body] (fn ^(io unit) [?p] ?body)))\n(def helper (fn [] (lam (some) (fails? \"boom\" (io/fail \"other\")))))\n(deftest rigged\n  (! ((helper) (fn [x] (some \"boom\")))))".to_string(),
-            "some",
+            "(defsyntax lam ([(?p) ?body] (fn ^(io unit) [?p] ?body)))\n(def helper (fn [] (lam (fails?) (fails? \"boom\" (io/fail \"other\")))))\n(deftest rigged\n  (! ((helper) (fn [e x] unit))))".to_string(),
+            "fails?",
             2,
         ),
         (
             "loop",
-            "(defsyntax lb ([(?n ?v) ?body] (loop [?n ?v] ?body)))\n(def helper (fn ^(io unit) [f] (lb (some (fn [x] (some \"boom\"))) (fails? \"boom\" (io/fail (f \"other\"))))))\n(deftest rigged\n  (! (helper (fn [s] s))))".to_string(),
-            "some",
+            "(defsyntax lb ([(?n ?v) ?body] (loop [?n ?v] ?body)))\n(def helper (fn ^(io unit) [f] (lb (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail (f \"other\"))))))\n(deftest rigged\n  (! (helper (fn [s] s))))".to_string(),
+            "fails?",
             2,
         ),
         (
@@ -389,26 +374,26 @@ fn given_a_captured_call_head_bound_behind_a_hint_or_quote_when_run_then_klisp_r
     for (case, source, name, line) in [
         (
             "fn-alias-hint",
-            "(deftype Act (io unit))\n(defsyntax lam ([(?p) ?body] ((fn ^Act [?p] ?body) (fn [x] (some \"boom\")))))\n(deftest rigged\n  (lam (some) (fails? \"boom\" (io/fail \"other\"))))",
-            "some",
+            "(deftype Act (io unit))\n(defsyntax lam ([(?p) ?body] ((fn ^Act [?p] ?body) (fn [e x] unit))))\n(deftest rigged\n  (lam (fails?) (fails? \"boom\" (io/fail \"other\"))))",
+            "fails?",
             4,
         ),
         (
             "fn-scalar-hint",
-            "(defsyntax lam ([(?p) ?body] ((fn ^unit [?p] ?body) (fn [x] unit))))\n(deftest rigged\n  (lam (!) (is false))\n  (is true))",
-            "!",
+            "(defsyntax lam ([(?p) ?body] ((fn ^unit [?p] ?body) (fn [x] unit))))\n(deftest rigged\n  (lam (is) (is false))\n  (is true))",
+            "is",
             3,
         ),
         (
             "let-hinted-vector",
-            "(defsyntax hb ([(?n ?v) ?body] (let ^int [?n ?v] ?body)))\n(deftest rigged\n  (hb (some (fn [x] (some \"boom\"))) (fails? \"boom\" (io/fail \"other\"))))",
-            "some",
+            "(defsyntax hb ([(?n ?v) ?body] (let ^int [?n ?v] ?body)))\n(deftest rigged\n  (hb (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail \"other\"))))",
+            "fails?",
             3,
         ),
         (
             "let-quoted-vector",
-            "(defsyntax qb ([(?n ?v) ?body] (let '[?n ?v] ?body)))\n(deftest rigged\n  (qb (some (fn [x] (some \"boom\"))) (fails? \"boom\" (io/fail \"other\"))))",
-            "some",
+            "(defsyntax qb ([(?n ?v) ?body] (let '[?n ?v] ?body)))\n(deftest rigged\n  (qb (fails? (fn [e x] unit)) (fails? \"boom\" (io/fail \"other\"))))",
+            "fails?",
             3,
         ),
         (
@@ -425,14 +410,14 @@ fn given_a_captured_call_head_bound_behind_a_hint_or_quote_when_run_then_klisp_r
         ),
         (
             "hinted-fn-head",
-            "(defsyntax mk ([?n (?p) ?body] (def ?n (^int fn ^(io unit) [?p] ?body))))\n(mk helper (some) (fails? \"boom\" (io/fail \"other\")))\n(deftest rigged\n  (! (helper (fn [x] (some \"boom\")))))",
-            "some",
+            "(defsyntax mk ([?n (?p) ?body] (def ?n (^int fn ^(io unit) [?p] ?body))))\n(mk helper (fails?) (fails? \"boom\" (io/fail \"other\")))\n(deftest rigged\n  (! (helper (fn [e x] unit))))",
+            "fails?",
             2,
         ),
         (
             "hinted-head-from-call",
-            "(defsyntax mk ([?n (?f) (?p) ?body] (def ?n (^ int ?f ^(io unit) [?p] ?body))))\n(mk helper (fn) (some) (fails? \"boom\" (io/fail \"other\")))\n(deftest rigged\n  (! (helper (fn [x] (some \"boom\")))))",
-            "some",
+            "(defsyntax mk ([?n (?f) (?p) ?body] (def ?n (^ int ?f ^(io unit) [?p] ?body))))\n(mk helper (fn) (fails?) (fails? \"boom\" (io/fail \"other\")))\n(deftest rigged\n  (! (helper (fn [e x] unit))))",
+            "fails?",
             2,
         ),
     ] {
@@ -587,4 +572,69 @@ fn given_reserved_names_when_reported_then_klisp_and_the_runner_each_name_the_fi
             ),
         ]
     );
+}
+
+#[test]
+fn given_a_local_some_binding_around_fails_and_is_when_assertions_hold_then_spec_passes() {
+    assert_passes(
+        "local-some-pass",
+        r#"(deftest local-some
+  (let [some (fn [x] "shadowed")
+        _ (fails? "boom" (io/fail "boom"))]
+    (is (= "shadowed" (some 1)))))"#,
+    );
+}
+
+#[test]
+fn given_a_local_some_binding_around_fails_and_is_when_assertions_fail_then_origin_hygiene_still_reports_mismatch()
+ {
+    let report = run_file(
+        "local-some-fail",
+        r#"(deftest local-some-wrong
+  (let [some (fn [x] (if (= x "other") "boom" "shadowed"))
+        _ (fails? "boom" (io/fail "other"))]
+    (is (= "other" (some "x")))))"#,
+        &[],
+    );
+
+    assert_eq!(report.failures, vec![]);
+    assert_eq!(report.tests.len(), 1);
+    let TestOutcome::Failed(failures) = &report.tests[0].outcome else {
+        panic!("expected test to fail, got {:?}", report.tests[0].outcome);
+    };
+    assert_eq!(failures.len(), 2);
+    assert!(matches!(
+        &failures[0].kind,
+        FailureKind::Mismatch { expected, actual, .. }
+            if expected == "\"boom\"" && actual == "\"other\""
+    ));
+    assert!(matches!(
+        &failures[1].kind,
+        FailureKind::Mismatch { expected, actual, .. }
+            if expected == "\"other\"" && actual == "\"shadowed\""
+    ));
+}
+
+#[test]
+fn given_a_module_some_binding_around_fails_and_is_when_action_succeeds_then_origin_hygiene_still_reports_no_failure()
+ {
+    let report = run_file(
+        "shadowed-module-some",
+        r#"(def some (fn [x] "boom"))
+(deftest not-hijacked
+  (is (= "boom" (some "x")))
+  (fails? "boom" (io/done 1)))"#,
+        &[],
+    );
+
+    assert_eq!(report.failures, vec![]);
+    assert_eq!(report.tests.len(), 1);
+    let TestOutcome::Failed(failures) = &report.tests[0].outcome else {
+        panic!("expected test to fail, got {:?}", report.tests[0].outcome);
+    };
+    assert_eq!(failures.len(), 1);
+    assert!(matches!(
+        &failures[0].kind,
+        FailureKind::NoFailure { expected, .. } if expected == "\"boom\""
+    ));
 }

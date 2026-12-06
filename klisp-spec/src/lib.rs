@@ -542,15 +542,15 @@ pub struct Report {
 ///
 /// Reserved names: the runner is the oracle only while the assertions it
 /// answers are its own. Its dialect therefore reserves, through
-/// [`klisp::Dialect::reserve_names`], every name the spec prelude
-/// defines or its templates call (`deftest`, `testing`, `is`, `signature?`,
-/// `refused?`, `runtime-error?`, `fails?`, `with-commands`, `with-stubs`,
-/// `with-fuel`, and `let`, `fn`, `def`, `!`, `some`, `io/catch`, `io/then`,
-/// `io/done`, `io/fail`, `io/map`, `syntax/text`, `syntax/line`) together
-/// with the `spec/` names its templates call. klisp itself then refuses a
-/// spec file whose source, or a fixture it includes, defines or binds one,
-/// written or produced by a macro: as the name of a `defsyntax`, `def`,
-/// `defn` or `deftest`, a `deftype` or `defdata` type or constructor, a
+/// [`klisp::Dialect::reserve_names`], the DSL entry points the spec prelude
+/// defines (`deftest`, `testing`, `is`, `signature?`, `refused?`,
+/// `runtime-error?`, `fails?`, `with-commands`, `with-stubs`, `with-fuel`).
+/// Free names inside the prelude's templates (such as `let`, `fn`, `def`, `!`,
+/// `some`, `io/*`, and `syntax/*`) are protected by definition-site macro
+/// hygiene and stay available for specs to bind locally. klisp itself refuses a
+/// spec file whose source, or a fixture it includes, defines or binds a
+/// reserved name, written or produced by a macro: as the name of a `defsyntax`,
+/// `def`, `defn` or `deftest`, a `deftype` or `defdata` type or constructor, a
 /// `let` or `loop` local, a `fn` parameter or a `match` pattern variable,
 /// wherever klisp lowers that form as code. That includes a binder a user
 /// macro's template introduces itself, which hygiene would otherwise
@@ -559,10 +559,9 @@ pub struct Report {
 /// macro is used. Only the spec prelude's own templates are exempt. The file is
 /// [`Outcome::Refused`] with klisp's diagnostic, which names the reserved
 /// name, the file and the line, and none of its `deftest`s runs. Calling a
-/// reserved name, or passing it as a value as in `(io/then a io/done)`,
-/// stays allowed: no definition or binding can give it another meaning. The
-/// list is read from the spec prelude itself. Names that only contain a
-/// reserved word, such as `is-even`, are not reserved.
+/// reserved name stays allowed: no definition or binding can give it another
+/// meaning. The list is read from the spec prelude itself. Names that only
+/// contain a reserved word, such as `is-even`, are not reserved.
 ///
 /// Any `spec/` name written anywhere in a spec file or a fixture it
 /// includes (the runner's own commands and macros, which only the spec
