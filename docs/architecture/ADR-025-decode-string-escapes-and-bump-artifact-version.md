@@ -1,9 +1,9 @@
 ---
 id: ADR-025
 title: Decode string literal escapes at read time and bump the artifact version
-status: proposed
+status: accepted
 date: 2026-12-05
-status_date: 2026-12-05
+status_date: 2026-12-06
 summary: Text literals decode the reader's five escapes when read, and stored artifacts move to version 2
 depends_on: [ADR-001, ADR-006, ADR-010, ADR-023, ADR-024]
 supersedes: []
