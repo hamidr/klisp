@@ -52,7 +52,7 @@ assert_eq!(restored.signature(), tier.signature());
 
 ```toml
 [dependencies]
-klisp = "0.7"
+klisp = "0.8"
 ```
 
 | Feature     | Adds                                             |
