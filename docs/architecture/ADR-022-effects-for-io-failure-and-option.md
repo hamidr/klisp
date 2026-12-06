@@ -3,9 +3,9 @@ id: ADR-022
 title: Effects for IO, failure and optional values with inferred effect rows
 status: accepted
 date: 2026-12-05
-status_date: 2026-12-05
+status_date: 2026-12-06
 summary: Replace (io T) values and io combinators with fixed io, fail and option effects tracked in inferred effect rows
-depends_on: [ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021, ADR-023]
+depends_on: [ADR-001, ADR-002, ADR-005, ADR-008, ADR-009, ADR-015, ADR-017, ADR-018, ADR-020, ADR-021, ADR-023, ADR-025, ADR-026]
 supersedes: []
 superseded_by: []
 ---
@@ -41,48 +41,73 @@ that cross the host boundary.
 ## Decision
 
 1. **Three fixed effects.** `io` is performed by calling a command and is
-   answered only by the host; `fail` raises a `defdata` value; `option` is
-   raised by `(? e)`, which evaluates to `x` when `e` is `(some x)` and
-   returns `nil` from the enclosing `fn` when `e` is `nil`, so `option`
-   is always handled at that boundary and never appears in a signature. Scripts cannot declare effects.
+   answered only by the host; `(fail expr)` raises any boundary-typed value
+   (`defdata` tagged unions are recommended for structured domain errors, and
+   `text` is valid so Phase 1 v1 journal errors need no throwaway wrapper);
+   `option` is raised by `(? e)`, which evaluates to `x` when `e` is `(some x)`
+   and returns `nil` from the enclosing `fn` when `e` is `nil`, so `option`
+   is always handled at that boundary and never appears in a signature.
+   Scripts cannot declare effects.
 2. **Inferred effect rows.** `Type::Fn` gains an effect row built on
    ADR-018's row variables, inferred without annotations and
    row-polymorphic through higher-order functions, pipe stage callbacks
-   and partial application (ADR-017). Signatures display
-   `(text) -> int ! {io, fail Err}`, and an open row as `! {io | e}`; a
-   pure function displays as today.
-3. **Recovery.** `(recover expr pattern body ...)` matches the failure
-   value like `match`; success passes through, unmatched failures
-   propagate, and recovered failure types leave the row. It never resumes
-   the failing code.
+   and partial application (ADR-017). A row may hold `io` and a set of
+   distinct `fail E` entries, ordered canonically by type name. Signatures
+   display `(text) -> int ! {io, fail ErrA, fail ErrB}`, and an open row as
+   `! {io | e}`; a pure function displays as today.
+3. **Recovery and cleanup.**
+   - `(recover expr pat1 body1 pat2 body2 ...)` matches the failure value
+     against one or more `(pattern body)` clauses like `match`: success passes
+     through, unmatched failures propagate, and any `fail E` whose type is
+     exhaustively handled leaves the row (partial variant matching on a
+     `defdata` leaves `fail E` in the row). `recover` never resumes the
+     failing code.
+   - `(finally expr cleanup)` evaluates `expr`, runs `cleanup` on both normal
+     return and `fail` (never on runtime errors), discards `cleanup`'s result,
+     and returns `expr`'s value or re-raises `expr`'s failure unchanged. Its
+     effect row is the union of `expr`'s and `cleanup`'s rows without needing
+     polymorphic failure matching.
 4. **IO values removed.** `(io T)`, every `io/*` combinator, `!`,
-   `io/await`, the `io/do` and `action` prelude macros, and the
-   `^(io T)` and `^(io _)` annotations are removed; a command runs when
-   called. Suspension reuses ADR-008's continuation snapshots at each
-   command call.
+   `io/await`, the `io/do` and `action` prelude macros, the `^(io T)` and
+   `^(io _)` annotations, and the core `io/` prefix reservation (keeping
+   `pipe/` and `syntax/`) are removed; a command runs when called. Suspension
+   reuses ADR-008's continuation snapshots at each command call.
 5. **Pipes.** Every stage callback may perform `io` and `fail`. The
    driver picks the path from the callback's row: an empty row runs
    through `apply_func` and fuses, a non-empty row runs sequentially
    through `step_func`. `pipe/eval_map` becomes redundant with `pipe/map`
-   and is removed. A stage failure
-   fails the terminal, is recoverable around the terminal call, and is
-   journaled as the terminal's one outcome. Terminals stay atomic, stages
-   with an empty row stay fusible, and each terminal stays bounded by its
-   `PipeLimits`.
+   and is removed. A stage failure fails the terminal, is recoverable around
+   the terminal call, and is journaled as the terminal's one outcome.
+   Terminals stay atomic, stages with an empty row stay fusible, and each
+   terminal stays bounded by its `PipeLimits`.
 6. **Host boundary.** Only `io` and `fail E` reach the host; an escaped
    failure is `CallError::Failed(Value)`. A failure type must consist of
    boundary types (ADR-021) or the function fails to declare, and a
    failure value counts against the call's memory limit. Until phase 3
-   adds typed command failures, `Journal::push_error` records a `fail`
+   adds typed command failures, `Journal::push_error` records a `fail text`
    whose payload is the error text, as the PRD rules for version 1
    journals. Runtime errors (`Arity`, `ArgType`, `Fuel`, `Cancelled`,
    `Memory`, `Steps`, `ResultType`, `Journal`, `Body`) stay `CallError`
-   variants outside the rows and cannot be recovered.
-7. **Core build.** `fail`, `recover`, `?`, effect rows and
+   variants outside the rows and cannot be recovered or intercepted by
+   `finally`.
+7. **Artifact and `IoCache` versions (ADR-025).** Bump `ARTIFACT_VERSION`
+   from `2` to `3` (compiled-function artifacts now carry effect rows in
+   `Type::Fn` and omit `Type::Io`) and bump `CACHE_VERSION` from `1` to `2`
+   (`IoCache` snapshots carry `recover`/`finally` frames and omit
+   `io/catch`/`io/await` frames). Stored v2 artifacts and v1 `IoCache`
+   snapshots fail with `ArtifactError::UnsupportedVersion`;
+   `artifact_expanded_text` continues to read older artifacts.
+8. **`klisp-spec` migration (ADR-023).** Update `klisp-spec/prelude/spec.klisp`,
+   the runner, and `specs/**/*.spec.klisp` in the same phase: `deftest` drops
+   `^(io _)`, runner commands drop `!`, `testing` / `with-commands` /
+   `with-stubs` / `with-fuel` use `finally` for cleanup, `fails?` uses
+   `recover` and `literal.rs` accepts `defdata` variant literals alongside
+   `text`, and `specs/pipe/` migrates `pipe/eval_map` to `pipe/map`.
+9. **Core build.** `fail`, `recover`, `finally`, `?`, effect rows and
    `CallError::Failed` compile without features; `io` adds only the `io`
    effect, commands, journals and caches.
-8. **Diagnostics.** An effect mismatch names the effect and the call that
-   introduced it.
+10. **Diagnostics.** An effect mismatch names the effect and the call that
+    introduced it.
 
 Follow-ups: `par` and `par/map` (phase 2 ADR); `CommandSig::fails`, journal
 version 2 with a version 1 reader, the `reduce` rename and the upgrade
@@ -150,29 +175,41 @@ links stay empty so the tracker matches the code on main.
 Commands, each run as `nix develop -c <command>`:
 
 ```sh
-cargo fmt --check
+cargo fmt -- --check
+cargo fmt --manifest-path klisp-spec/Cargo.toml -- --check
+cargo clippy --all-targets -- -D warnings
 cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
+cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets --all-features -- -D warnings
 cargo test
+cargo test --all-features
+cargo test --doc --all-features
+cargo test --manifest-path klisp-spec/Cargo.toml --all-features
 cargo test --manifest-path klisp-lazyflow/Cargo.toml
-KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_replay -- --baseline v0.7.1
+KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_replay -- --baseline pre-adr-022
 ```
 
-- Formatting and lints: the first two exit 0.
+- Formatting and lints: the first five exit 0.
 - Behaviour: both test runs (all features, default build) pass, including new tests
-  that a failure, `recover` and `?` work without features; a pure function
-  shows no row; an effectful higher-order call shows `! {io | e}`; a stage
-  failure fails its terminal; a non-boundary failure type fails to
+  that `fail`, `recover`, `finally` and `?` work without features; a pure function
+  shows no row; an effectful higher-order call shows `! {io | e}`; multiple
+  `fail` types sort canonically and `recover` removes exhaustively handled ones;
+  a stage failure fails its terminal; a non-boundary failure type fails to
   declare; an escaped failure is `CallError::Failed`.
-- Removal: `rg -n 'io/(then|map|all|both|done|fail|catch|await|do)\b|\(! |\^\(io|defsyntax action|pipe/eval_map' src prelude klisp-lazyflow/src docs/guide -g '!upgrading.md'`
+- Artifacts and caches: v2 compiled-function artifacts and v1 `IoCache`
+  snapshots fail with `ArtifactError::UnsupportedVersion`;
+  `artifact_expanded_text` still reads v2 artifacts.
+- Spec suite and docs: `klisp-spec` all-features tests (including coverage and
+  `fails?` on `defdata` and `text`) and `cargo test --doc --all-features` pass.
+- Removal: `rg -n 'io/(then|map|all|both|done|fail|catch|await|do)\b|\(! |\^\(io|defsyntax action|pipe/eval_map' src prelude klisp-lazyflow/src klisp-spec specs docs/guide -g '!upgrading.md'`
   prints nothing.
 - Replay determinism: the `declare_and_step` fuzz target, extended to
-  generate `fail`, `recover` and `?`, runs clean under `scripts/fuzz.sh` in
-  `nix develop .#nightly`.
+  generate `fail`, `recover`, `finally` and `?`, runs clean under `scripts/fuzz.sh`
+  in `nix develop .#nightly`.
 - Diagnostics: each effect-mismatch test asserts the message names the
   effect and the introducing call.
 - Pipe gate: the lazyflow test run passes, including fused empty-row
   stages.
-- Performance: the bench run against the saved `v0.7.1` baseline fails
-  only when criterion reports a benchmark as "Performance has regressed"
-  with an estimated change above +3%.
+- Performance: before phase 1 starts, save `--save-baseline pre-adr-022` on
+  `main`; the post-phase bench run against `pre-adr-022` fails only when
+  criterion reports a benchmark as "Performance has regressed" with an
+  estimated change above +3%.
