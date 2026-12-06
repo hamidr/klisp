@@ -49,15 +49,61 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
 }
 
 #[cfg(feature = "io")]
-pub(crate) fn write_record_key(out: &mut String, key: &str) {
-    out.push(':');
-    out.push_str(key);
+const ESCAPED_RECORD_KEY_TAG: &str = "klisp/key";
+
+#[cfg(feature = "io")]
+fn is_bare_record_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first == ':' || first == '/' || first.is_ascii_digit() {
+        return false;
+    }
+    key.chars().all(|c| {
+        !c.is_whitespace()
+            && !matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '"'
+                    | ';'
+                    | ','
+                    | '\\'
+                    | '#'
+                    | '^'
+                    | '\''
+                    | '`'
+                    | '~'
+                    | '@'
+            )
+    })
 }
 
 #[cfg(feature = "io")]
-pub(crate) fn decode_record_key<'e>(node: &Node<'e>) -> Option<&'e str> {
-    match node.kind {
-        NodeKind::Key(k) => Some(k.strip_prefix(':').unwrap_or(k)),
+pub(crate) fn write_record_key(out: &mut String, key: &str) {
+    if is_bare_record_key(key) {
+        out.push(':');
+        out.push_str(key);
+    } else {
+        out.push('#');
+        out.push_str(ESCAPED_RECORD_KEY_TAG);
+        out.push(' ');
+        write_str(out, key);
+    }
+}
+
+#[cfg(feature = "io")]
+pub(crate) fn decode_record_key(node: &Node<'_>) -> Option<String> {
+    match &node.kind {
+        NodeKind::Key(k) => Some(k.strip_prefix(':').unwrap_or(k).to_string()),
+        NodeKind::Tagged(tag, _, inner) if *tag == ESCAPED_RECORD_KEY_TAG => match &inner.kind {
+            NodeKind::Str(raw) => unescape_str(raw).ok(),
+            _ => None,
+        },
         _ => None,
     }
 }

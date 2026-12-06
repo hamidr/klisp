@@ -5930,3 +5930,19 @@ fn given_command_type_any_when_matching_values_then_accepts_chars_and_rejects_ha
     ))));
     assert!(!any.matches_value(&io_val));
 }
+
+#[test]
+fn given_host_record_with_whitespace_or_bracket_keys_when_journal_round_trips_then_keys_survive() {
+    let rec = Value::record(BTreeMap::from([
+        (Arc::from("normal"), Value::Int(1)),
+        (Arc::from("has space"), Value::Int(2)),
+        (Arc::from("br[0]"), Value::Int(3)),
+        (Arc::from("q\"uote\\"), Value::Int(4)),
+    ]));
+    let mut journal = Journal::new();
+    journal.push("log", vec![rec.clone()], Value::Unit);
+    let text = journal.to_text();
+    let restored = Journal::from_text(&text)
+        .unwrap_or_else(|e| panic!("journal failed to round-trip `{text}`: {e:?}"));
+    assert_eq!(restored.entries()[0].args[0], rec);
+}

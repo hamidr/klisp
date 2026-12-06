@@ -3931,7 +3931,7 @@ impl SnapshotDecoder {
                             ));
                         };
                         if rec
-                            .insert(Arc::from(field), self.decode_rt_value(v)?)
+                            .insert(Arc::from(field.as_str()), self.decode_rt_value(v)?)
                             .is_some()
                         {
                             return Err(ArtifactError::InvalidFormat(format!(

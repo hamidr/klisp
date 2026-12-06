@@ -324,7 +324,7 @@ fn decode_value(node: &Node) -> Result<Value, JournalError> {
                             "mixed record and map keys".to_string(),
                         ));
                     };
-                    if rec.insert(Arc::from(field), decode_value(v)?).is_some() {
+                    if rec.insert(Arc::from(field.as_str()), decode_value(v)?).is_some() {
                         return Err(JournalError::InvalidFormat(format!(
                             "duplicate record key :{field}"
                         )));
