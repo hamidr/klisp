@@ -13,11 +13,12 @@ const REST: &str = "&";
 const DEFINING: &[&str] = &["def", "defn", "defn-", "defsyntax", "deftest"];
 
 /// The names `closure`'s code uses as klisp's own: symbols in evaluated
-/// positions that no local binding or module definition shadows. Quoted
-/// data, binders, the names a definition introduces, type hints, and the
-/// arguments the spec prelude reads as text instead of running them (the
-/// expected side and the `=` of `(is (= ...))`, `with-commands` scripts,
-/// `with-stubs` keys, `syntax/text` forms) do not count.
+/// positions (including elements of quoted list literals `'([...])`, which
+/// klisp evaluates) that no local binding or module definition shadows.
+/// Binders, the names a definition introduces, type hints, and the arguments
+/// the spec prelude reads as text instead of running them (the expected side
+/// and the `=` of `(is (= ...))`, `with-commands` scripts, `with-stubs` keys,
+/// `syntax/text` forms) do not count.
 pub(crate) fn written_names(closure: &Closure) -> BTreeSet<String> {
     let module = module_definitions(closure);
     let mut walk = Walk::default();
@@ -97,6 +98,11 @@ impl Walk {
                 for (key, value) in entries {
                     self.code(key, scope);
                     self.code(value, scope);
+                }
+            }
+            SyntaxKind::Quote(inner) => {
+                if let SyntaxKind::List(items) = &inner.kind {
+                    self.each(unannotated(items), scope);
                 }
             }
             _ => {}
@@ -411,5 +417,14 @@ mod tests {
     #[test]
     fn given_a_local_shadowing_a_head_when_called_then_the_head_does_not_count() {
         assert_written("(def f (fn [map] (map 1)))", &["fn"], &["map"]);
+    }
+
+    #[test]
+    fn given_a_quoted_list_with_expressions_when_counted_then_its_elements_count_as_code() {
+        assert_written(
+            "(def f (fn [x] '((+ 1 2) (car x))))",
+            &["fn", "+", "car"],
+            &["x"],
+        );
     }
 }

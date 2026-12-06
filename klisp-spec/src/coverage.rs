@@ -111,9 +111,10 @@ impl fmt::Display for Gap {
 /// of a spec file (`**/*.spec.klisp`) or of a fixture that file includes: as
 /// a call head, as a value such as `+` in `(fold + 0 xs)`, or as a special
 /// form, and no local binding or module definition of that name is in scope
-/// there. When unsure, it does not count, which forces a listing. Not
-/// counted are comments, text literals (the sources given to `refused?`
-/// included), keywords and quoted data such as `'(car x)`; parameters of
+/// there. When unsure, it does not count, which forces a listing. Quoted list
+/// elements (such as `(+ 1 2)` inside `'((+ 1 2))`) are evaluated by klisp and
+/// do count. Not counted are comments, text literals (the sources given to
+/// `refused?` included), keywords, parameters of
 /// `fn`, `defn`, `defn-`, `pred` and `action` (destructuring and `:keys`
 /// included); binding names of `let`, `loop`, `if_let`, `when_let`, `as->`
 /// and `io/do` (the values bound still count); `match` patterns; the names
