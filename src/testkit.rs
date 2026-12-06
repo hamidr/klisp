@@ -17,7 +17,10 @@ pub fn text(s: &str) -> E {
 }
 
 pub fn var(name: &str) -> E {
-    node(Kind::Var(Arc::from(name)))
+    node(Kind::Var(
+        Arc::from(name),
+        crate::syntax::SymbolOrigin::User,
+    ))
 }
 
 pub fn call(items: Vec<E>) -> E {
@@ -56,6 +59,7 @@ pub fn lam(params: &[&str], body: E) -> Arc<Lambda> {
             .iter()
             .map(|p| Param {
                 name: Arc::from(*p),
+                origin: crate::syntax::SymbolOrigin::User,
                 hint: None,
                 pos: Pos::default(),
             })
@@ -74,7 +78,10 @@ fn pat(kind: PatKind) -> Pat {
 }
 
 pub fn pvar(name: &str) -> Pat {
-    pat(PatKind::Var(Arc::from(name)))
+    pat(PatKind::Var(
+        Arc::from(name),
+        crate::syntax::SymbolOrigin::User,
+    ))
 }
 
 pub fn pwild() -> Pat {

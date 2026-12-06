@@ -1,5 +1,6 @@
 use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
+use crate::syntax::SymbolOrigin;
 use crate::types::{free_vars, substitute_vars, Infer, Type, UnifyError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -456,7 +457,11 @@ fn scc_order(defs: &[(Arc<str>, Arc<Lambda>)]) -> Vec<Vec<usize>> {
     let mut adj = vec![Vec::new(); defs.len()];
     for (i, (_, lambda)) in defs.iter().enumerate() {
         let mut refs = BTreeSet::new();
-        let mut bound: BTreeSet<Arc<str>> = lambda.params.iter().map(|p| p.name.clone()).collect();
+        let mut bound: BTreeSet<(Arc<str>, SymbolOrigin)> = lambda
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.origin))
+            .collect();
         collect_free_refs(&lambda.body, &mut bound, &name_to_idx, &mut refs);
         adj[i] = refs.into_iter().collect();
     }
@@ -518,18 +523,21 @@ fn scc_order(defs: &[(Arc<str>, Arc<Lambda>)]) -> Vec<Vec<usize>> {
 #[cfg(feature = "modules")]
 fn collect_free_refs(
     e: &Expr,
-    bound: &mut std::collections::BTreeSet<Arc<str>>,
+    bound: &mut std::collections::BTreeSet<(Arc<str>, SymbolOrigin)>,
     targets: &std::collections::BTreeMap<Arc<str>, usize>,
     out: &mut std::collections::BTreeSet<usize>,
 ) {
     match &e.kind {
-        Kind::Var(name) => {
-            if !bound.contains(name) {
-                if let Some(&idx) = targets.get(name) {
-                    out.insert(idx);
+        Kind::Var(name, origin) => match origin {
+            SymbolOrigin::User | SymbolOrigin::Module => {
+                if !bound.contains(&(Arc::clone(name), *origin)) {
+                    if let Some(&idx) = targets.get(name) {
+                        out.insert(idx);
+                    }
                 }
             }
-        }
+            SymbolOrigin::Prelude => {}
+        },
         Kind::If(c, t, f) => {
             collect_free_refs(c, bound, targets, out);
             collect_free_refs(t, bound, targets, out);
@@ -618,8 +626,9 @@ fn collect_free_refs(
         Kind::Lambda(def) => {
             let mut added = Vec::new();
             for p in &def.params {
-                if bound.insert(p.name.clone()) {
-                    added.push(p.name.clone());
+                let key = (p.name.clone(), p.origin);
+                if bound.insert(key.clone()) {
+                    added.push(key);
                 }
             }
             collect_free_refs(&def.body, bound, targets, out);
@@ -632,9 +641,9 @@ fn collect_free_refs(
 }
 
 #[cfg(feature = "modules")]
-fn collect_pat_bound(pat: &Pat, out: &mut Vec<Arc<str>>) {
+fn collect_pat_bound(pat: &Pat, out: &mut Vec<(Arc<str>, SymbolOrigin)>) {
     match &pat.kind {
-        PatKind::Var(name) => out.push(name.clone()),
+        PatKind::Var(name, origin) => out.push((name.clone(), *origin)),
         PatKind::Cons(a, b) => {
             collect_pat_bound(a, out);
             collect_pat_bound(b, out);
@@ -666,7 +675,7 @@ struct RecurTarget {
 
 struct Checker<'a> {
     infer: Infer,
-    vars: Vec<(Arc<str>, Scheme)>,
+    vars: Vec<(Arc<str>, SymbolOrigin, Scheme)>,
     self_name: &'a str,
     self_ty: Type,
     #[cfg(feature = "io")]
@@ -850,7 +859,7 @@ impl Checker<'_> {
 
     fn env_free_vars(&self) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
-        for (_, scheme) in &self.vars {
+        for (_, _, scheme) in &self.vars {
             self.scheme_free_vars(scheme, &mut out);
         }
         free_vars(&self.infer.resolve(&self.self_ty), &mut out);
@@ -1270,7 +1279,7 @@ impl Checker<'_> {
             Kind::Text(_) => Ok((Type::Text, true)),
             Kind::Char(_) => Ok((Type::Char, true)),
             Kind::Nil => Ok((Type::Option(Box::new(self.infer.fresh())), true)),
-            Kind::Var(name) => Ok((self.var(name, e.pos)?, true)),
+            Kind::Var(name, origin) => Ok((self.var(name, *origin, e.pos)?, true)),
             Kind::If(c, t, f) => self.if_expr(c, t, f, in_tail),
             Kind::Cond(clauses, default) => self.cond_expr(clauses, default, in_tail),
             Kind::Let(binds, body) => self.let_expr(binds, body, in_tail),
@@ -1401,18 +1410,25 @@ impl Checker<'_> {
         Ok(elem)
     }
 
-    fn var(&mut self, name: &Arc<str>, pos: Pos) -> Result<Type, TypeError> {
-        if let Some((_, scheme)) = self.vars.iter().rev().find(|(n, _)| n == name) {
+    fn var(&mut self, name: &Arc<str>, origin: SymbolOrigin, pos: Pos) -> Result<Type, TypeError> {
+        if let Some((_, _, scheme)) = self
+            .vars
+            .iter()
+            .rev()
+            .find(|(n, o, _)| n == name && *o == origin)
+        {
             let scheme = scheme.clone();
             return Ok(self.instantiate(&scheme, pos));
         }
-        if **name == *self.self_name {
-            return Ok(self.self_ty.clone());
-        }
-        #[cfg(feature = "modules")]
-        if let Some(scheme) = self.defs.get(name) {
-            let scheme = scheme.clone();
-            return Ok(self.instantiate(&scheme, pos));
+        if origin != SymbolOrigin::Prelude {
+            if **name == *self.self_name {
+                return Ok(self.self_ty.clone());
+            }
+            #[cfg(feature = "modules")]
+            if let Some(scheme) = self.defs.get(name) {
+                let scheme = scheme.clone();
+                return Ok(self.instantiate(&scheme, pos));
+            }
         }
         if name.as_ref() == "partial" {
             return Err(TypeError {
@@ -1978,11 +1994,11 @@ impl Checker<'_> {
         let mark = self.vars.len();
         for (pat, value) in binds {
             if matches!(value.kind, Kind::Lambda(_)) {
-                if let PatKind::Var(name) = &pat.kind {
+                if let PatKind::Var(name, origin) = &pat.kind {
                     let c_mark = self.constraints.len();
                     let vt = self.expr(value)?;
                     let scheme = self.generalize_let(&vt, c_mark)?;
-                    self.vars.push((name.clone(), scheme));
+                    self.vars.push((name.clone(), *origin, scheme));
                     continue;
                 }
             }
@@ -2101,9 +2117,10 @@ impl Checker<'_> {
     fn pat(&mut self, p: &Pat) -> Result<Type, TypeError> {
         match &p.kind {
             PatKind::Wild => Ok(self.infer.fresh()),
-            PatKind::Var(name) => {
+            PatKind::Var(name, origin) => {
                 let t = self.infer.fresh();
-                self.vars.push((name.clone(), Scheme::mono(t.clone())));
+                self.vars
+                    .push((name.clone(), *origin, Scheme::mono(t.clone())));
                 Ok(t)
             }
             PatKind::Int(_) => Ok(Type::Int),
@@ -2177,24 +2194,34 @@ impl Checker<'_> {
         }
     }
 
-    fn is_shadowed(&self, name: &Arc<str>) -> bool {
-        let local = self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name);
+    fn is_shadowed_for(&self, name: &Arc<str>, origin: SymbolOrigin) -> bool {
+        if self.vars.iter().any(|(n, o, _)| n == name && *o == origin) {
+            return true;
+        }
+        if origin == SymbolOrigin::Prelude {
+            return false;
+        }
+        let self_def = self.self_name == name.as_ref();
         #[cfg(feature = "modules")]
         let module_def = self.defs.contains_key(name);
         #[cfg(not(feature = "modules"))]
         let module_def = false;
-        local || module_def
+        self_def || module_def
     }
 
     fn is_unshadowed_partial(&self, head: &Expr) -> bool {
-        matches!(&head.kind, Kind::Var(name) if name.as_ref() == "partial" && !self.is_shadowed(name))
+        matches!(
+            &head.kind,
+            Kind::Var(name, origin)
+                if name.as_ref() == "partial" && !self.is_shadowed_for(name, *origin)
+        )
     }
 
     fn direct_builtin(&self, head: &Expr) -> Option<Builtin> {
-        let Kind::Var(name) = &head.kind else {
+        let Kind::Var(name, origin) = &head.kind else {
             return None;
         };
-        if self.is_shadowed(name) {
+        if self.is_shadowed_for(name, *origin) {
             return None;
         }
         Builtin::from_name(name)
@@ -2431,7 +2458,8 @@ impl Checker<'_> {
         let mut params = Vec::with_capacity(def.params.len());
         for p in &def.params {
             let t = self.infer.fresh();
-            self.vars.push((p.name.clone(), Scheme::mono(t.clone())));
+            self.vars
+                .push((p.name.clone(), p.origin, Scheme::mono(t.clone())));
             params.push(t);
         }
         self.recur_targets.push(RecurTarget {
@@ -2509,7 +2537,7 @@ impl PatView<'_> {
     fn is_wild(self) -> bool {
         match self {
             PatView::Wild => true,
-            PatView::Pat(p) => matches!(p.kind, PatKind::Wild | PatKind::Var(_) | PatKind::Unit),
+            PatView::Pat(p) => matches!(p.kind, PatKind::Wild | PatKind::Var(_, _) | PatKind::Unit),
             PatView::VariantWild { .. } => false,
         }
     }
@@ -2585,7 +2613,7 @@ fn ctor_of(pv: PatView<'_>, record_keys: &[Arc<str>]) -> Option<Ctor> {
             has_payload,
         }),
         PatView::Pat(p) => match &p.kind {
-            PatKind::Wild | PatKind::Var(_) | PatKind::Unit => None,
+            PatKind::Wild | PatKind::Var(_, _) | PatKind::Unit => None,
             PatKind::Int(n) => Some(Ctor::Int(*n)),
             PatKind::Bool(b) => Some(Ctor::Bool(*b)),
             PatKind::Text(s) => Some(Ctor::Text(Arc::clone(s))),
@@ -3157,6 +3185,7 @@ mod tests {
         let lambda = Lambda {
             params: vec![crate::ast::Param {
                 name: Arc::from("u"),
+                origin: SymbolOrigin::User,
                 hint: None,
                 pos: Pos::default(),
             }],

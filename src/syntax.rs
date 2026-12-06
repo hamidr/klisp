@@ -361,6 +361,15 @@ pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diag
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum SymbolOrigin {
+    #[default]
+    User,
+    #[cfg_attr(not(feature = "macros"), allow(dead_code))]
+    Module,
+    Prelude,
+}
+
 /// A parsed klisp s-expression node with its 1-based source position.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Syntax {
@@ -368,6 +377,7 @@ pub struct Syntax {
     pub kind: SyntaxKind,
     /// 1-based line and column where this node starts.
     pub pos: Pos,
+    pub(crate) origin: SymbolOrigin,
 }
 
 /// The kind of a parsed [`Syntax`] node.
@@ -407,7 +417,16 @@ pub enum SyntaxKind {
 
 impl Syntax {
     pub(crate) fn new(kind: SyntaxKind, pos: Pos) -> Self {
-        Self { kind, pos }
+        Self {
+            kind,
+            pos,
+            origin: SymbolOrigin::User,
+        }
+    }
+
+    #[cfg(feature = "macros")]
+    pub(crate) fn with_origin(kind: SyntaxKind, pos: Pos, origin: SymbolOrigin) -> Self {
+        Self { kind, pos, origin }
     }
 
     pub(crate) fn is_defsyntax(&self) -> bool {

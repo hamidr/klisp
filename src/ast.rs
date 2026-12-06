@@ -1,3 +1,4 @@
+use crate::syntax::SymbolOrigin;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -45,7 +46,7 @@ pub enum Kind {
     Char(char),
     Unit,
     Nil,
-    Var(Arc<str>),
+    Var(Arc<str>, SymbolOrigin),
     If(E, E, E),
     /// Clauses tried in order, then the default: kept flat so a long
     /// `cond`, `and` or `or` never nests deeper than its source.
@@ -83,6 +84,7 @@ pub struct Lambda {
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: Arc<str>,
+    pub origin: SymbolOrigin,
     pub hint: Option<Hint>,
     pub pos: Pos,
 }
@@ -142,7 +144,7 @@ pub struct Pat {
 #[derive(Debug)]
 pub enum PatKind {
     Wild,
-    Var(Arc<str>),
+    Var(Arc<str>, SymbolOrigin),
     Int(i64),
     Bool(bool),
     Text(Arc<str>),
@@ -165,7 +167,7 @@ pub enum PatKind {
 impl Pat {
     pub fn is_irrefutable(&self) -> bool {
         match &self.kind {
-            PatKind::Wild | PatKind::Var(_) | PatKind::Unit => true,
+            PatKind::Wild | PatKind::Var(_, _) | PatKind::Unit => true,
             PatKind::Tuple(pats) => pats.iter().all(Pat::is_irrefutable),
             PatKind::Record(fields) => fields.iter().all(|(_, p)| p.is_irrefutable()),
             PatKind::Variant {

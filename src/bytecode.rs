@@ -2,6 +2,7 @@
 use crate::ast::Hint;
 use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos, E};
 use crate::builtins::Builtin;
+use crate::syntax::SymbolOrigin;
 use crate::typer::PartialArities;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -395,7 +396,7 @@ struct Compiler<'a> {
     #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
     pipe_src_names: &'a BTreeSet<Arc<str>>,
     chunks: &'a mut Vec<Chunk>,
-    locals: Vec<(Arc<str>, u16)>,
+    locals: Vec<(Arc<str>, SymbolOrigin, u16)>,
     next_slot: u16,
     max_slot: u16,
     code: Vec<Op>,
@@ -405,7 +406,7 @@ struct Compiler<'a> {
 
 fn compile_lambda(
     lambda: &Lambda,
-    captures: &[Arc<str>],
+    captures: &[(Arc<str>, SymbolOrigin)],
     globals: &BTreeMap<Arc<str>, u32>,
     partial_arities: &PartialArities,
     #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
@@ -425,14 +426,14 @@ fn compile_lambda(
         positions: Vec::new(),
         recur_targets: Vec::new(),
     };
-    for cap in captures {
+    for (cap, origin) in captures {
         let slot = c.alloc_slot();
-        c.locals.push((Arc::clone(cap), slot));
+        c.locals.push((Arc::clone(cap), *origin, slot));
     }
     let mut param_binds = Vec::with_capacity(lambda.params.len());
     for p in &lambda.params {
         let slot = c.alloc_slot();
-        c.locals.push((Arc::clone(&p.name), slot));
+        c.locals.push((Arc::clone(&p.name), p.origin, slot));
         param_binds.push(RecurBind::Slot(slot));
     }
     c.recur_targets.push(RecurTarget {
@@ -470,23 +471,25 @@ impl Compiler<'_> {
         s
     }
 
-    fn lookup_local(&self, name: &Arc<str>) -> Option<u16> {
+    fn lookup_local(&self, name: &Arc<str>, origin: SymbolOrigin) -> Option<u16> {
         self.locals
             .iter()
             .rev()
-            .find(|(n, _)| n == name)
-            .map(|(_, s)| *s)
+            .find(|(n, o, _)| n == name && *o == origin)
+            .map(|(_, _, s)| *s)
     }
 
     fn resolve_direct_builtin(&self, e: &Expr) -> Option<Builtin> {
-        match &e.kind {
-            Kind::Var(name)
-                if self.lookup_local(name).is_none() && !self.globals.contains_key(name) =>
-            {
-                Builtin::from_name(name)
-            }
-            _ => None,
+        let Kind::Var(name, origin) = &e.kind else {
+            return None;
+        };
+        if self.lookup_local(name, *origin).is_some() {
+            return None;
         }
+        if *origin != SymbolOrigin::Prelude && self.globals.contains_key(name) {
+            return None;
+        }
+        Builtin::from_name(name)
     }
 
     fn try_eval_const(&self, e: &Expr) -> Option<crate::value::Value> {
@@ -647,12 +650,18 @@ impl Compiler<'_> {
             Kind::Nil => {
                 self.emit(Op::LoadNil, pos);
             }
-            Kind::Var(name) => {
-                if let Some(slot) = self.lookup_local(name) {
+            Kind::Var(name, origin) => {
+                if let Some(slot) = self.lookup_local(name, *origin) {
                     self.emit(Op::LoadLocal(slot), pos);
-                } else if let Some(&gid) = self.globals.get(name) {
-                    self.emit(Op::LoadGlobal(gid), pos);
-                } else if let Some(b) = Builtin::from_name(name) {
+                    return;
+                }
+                if *origin != SymbolOrigin::Prelude {
+                    if let Some(&gid) = self.globals.get(name) {
+                        self.emit(Op::LoadGlobal(gid), pos);
+                        return;
+                    }
+                }
+                if let Some(b) = Builtin::from_name(name) {
                     self.emit(Op::LoadBuiltin(b), pos);
                 } else {
                     #[cfg(feature = "io")]
@@ -907,13 +916,16 @@ impl Compiler<'_> {
             }
             Kind::Lambda(def) => {
                 let mut free = Vec::new();
-                let mut bound: BTreeSet<Arc<str>> =
-                    def.params.iter().map(|p| Arc::clone(&p.name)).collect();
+                let mut bound: BTreeSet<(Arc<str>, SymbolOrigin)> = def
+                    .params
+                    .iter()
+                    .map(|p| (Arc::clone(&p.name), p.origin))
+                    .collect();
                 collect_lambda_captures(&def.body, &mut bound, &self.locals, &mut free);
                 let mut capture_names = Vec::with_capacity(free.len());
                 let mut capture_slots = Vec::with_capacity(free.len());
-                for (name, slot) in free {
-                    capture_names.push(name);
+                for (name, origin, slot) in free {
+                    capture_names.push((name, origin));
                     capture_slots.push(slot);
                 }
                 let child = compile_lambda(
@@ -985,10 +997,10 @@ impl Compiler<'_> {
                 self.emit(Op::StoreLocal(s), pat.pos);
                 RecurBind::Slot(s)
             }
-            PatKind::Var(name) => {
+            PatKind::Var(name, origin) => {
                 let s = self.alloc_slot();
                 self.emit(Op::StoreLocal(s), pat.pos);
-                self.locals.push((Arc::clone(name), s));
+                self.locals.push((Arc::clone(name), *origin, s));
                 RecurBind::Slot(s)
             }
             _ => {
@@ -1018,9 +1030,9 @@ impl Compiler<'_> {
     fn compile_pat_rule(&mut self, pat: &Pat) -> PatRule {
         match &pat.kind {
             PatKind::Wild => PatRule::Wild,
-            PatKind::Var(name) => {
+            PatKind::Var(name, origin) => {
                 let slot = self.alloc_slot();
-                self.locals.push((Arc::clone(name), slot));
+                self.locals.push((Arc::clone(name), *origin, slot));
                 PatRule::Var(slot)
             }
             PatKind::Int(n) => PatRule::Int(*n),
@@ -1068,15 +1080,20 @@ impl Compiler<'_> {
 
 fn collect_lambda_captures(
     e: &Expr,
-    bound: &mut BTreeSet<Arc<str>>,
-    outer_locals: &[(Arc<str>, u16)],
-    out: &mut Vec<(Arc<str>, u16)>,
+    bound: &mut BTreeSet<(Arc<str>, SymbolOrigin)>,
+    outer_locals: &[(Arc<str>, SymbolOrigin, u16)],
+    out: &mut Vec<(Arc<str>, SymbolOrigin, u16)>,
 ) {
     match &e.kind {
-        Kind::Var(name) => {
-            if !bound.contains(name) && !out.iter().any(|(n, _)| n == name) {
-                if let Some((_, slot)) = outer_locals.iter().rev().find(|(n, _)| n == name) {
-                    out.push((Arc::clone(name), *slot));
+        Kind::Var(name, origin) => {
+            let key = (Arc::clone(name), *origin);
+            if !bound.contains(&key) && !out.iter().any(|(n, o, _)| n == name && *o == *origin) {
+                if let Some((_, _, slot)) = outer_locals
+                    .iter()
+                    .rev()
+                    .find(|(n, o, _)| n == name && *o == *origin)
+                {
+                    out.push((Arc::clone(name), *origin, *slot));
                 }
             }
         }
@@ -1099,7 +1116,7 @@ fn collect_lambda_captures(
                 let mut pvars = Vec::new();
                 collect_pat_names(pat, &mut pvars);
                 for v in pvars {
-                    if bound.insert(Arc::clone(&v)) {
+                    if bound.insert(v.clone()) {
                         added.push(v);
                     }
                 }
@@ -1116,7 +1133,7 @@ fn collect_lambda_captures(
                 collect_pat_names(pat, &mut pvars);
                 let mut added = Vec::new();
                 for v in pvars {
-                    if bound.insert(Arc::clone(&v)) {
+                    if bound.insert(v.clone()) {
                         added.push(v);
                     }
                 }
@@ -1168,8 +1185,9 @@ fn collect_lambda_captures(
         Kind::Lambda(def) => {
             let mut added = Vec::new();
             for p in &def.params {
-                if bound.insert(Arc::clone(&p.name)) {
-                    added.push(Arc::clone(&p.name));
+                let key = (Arc::clone(&p.name), p.origin);
+                if bound.insert(key.clone()) {
+                    added.push(key);
                 }
             }
             collect_lambda_captures(&def.body, bound, outer_locals, out);
@@ -1181,9 +1199,9 @@ fn collect_lambda_captures(
     }
 }
 
-fn collect_pat_names(pat: &Pat, out: &mut Vec<Arc<str>>) {
+fn collect_pat_names(pat: &Pat, out: &mut Vec<(Arc<str>, SymbolOrigin)>) {
     match &pat.kind {
-        PatKind::Var(name) => out.push(Arc::clone(name)),
+        PatKind::Var(name, origin) => out.push((Arc::clone(name), *origin)),
         PatKind::Cons(h, t) => {
             collect_pat_names(h, out);
             collect_pat_names(t, out);
@@ -1232,7 +1250,7 @@ mod variant_bytecode_tests {
                 tag: Arc::from("Num"),
                 variants: Arc::clone(&variants),
                 payload: Some(Arc::new(Expr {
-                    kind: Kind::Var(Arc::from("x")),
+                    kind: Kind::Var(Arc::from("x"), SymbolOrigin::User),
                     pos: pos(),
                 })),
             },
@@ -1264,14 +1282,14 @@ mod variant_bytecode_tests {
                                 tag: Arc::from("Num"),
                                 variants: Arc::clone(&variants),
                                 payload: Some(Box::new(Pat {
-                                    kind: PatKind::Var(Arc::from("n")),
+                                    kind: PatKind::Var(Arc::from("n"), SymbolOrigin::User),
                                     pos: pos(),
                                 })),
                             },
                             pos: pos(),
                         },
                         Arc::new(Expr {
-                            kind: Kind::Var(Arc::from("n")),
+                            kind: Kind::Var(Arc::from("n"), SymbolOrigin::User),
                             pos: pos(),
                         }),
                     ),
@@ -1282,6 +1300,7 @@ mod variant_bytecode_tests {
         let lambda = Arc::new(Lambda {
             params: vec![Param {
                 name: Arc::from("x"),
+                origin: SymbolOrigin::User,
                 hint: Some(Hint::Int),
                 pos: pos(),
             }],

@@ -1,6 +1,6 @@
 use crate::ast::{Expr, Hint, Kind, Lambda, Param, Pat, PatKind, Pos, E};
 use crate::diag::Diagnostic;
-use crate::syntax::{format_syntax, Syntax, SyntaxKind};
+use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -890,7 +890,7 @@ fn lookup_enum_variant(name: &str, aliases: &TypeAliases) -> EnumLookup {
 }
 
 struct Lower<'a> {
-    locals: Vec<Arc<str>>,
+    locals: Vec<(Arc<str>, SymbolOrigin)>,
     aliases: &'a TypeAliases,
     reserved: Reservation<'a>,
 }
@@ -904,19 +904,23 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn bind(&mut self, name: &Arc<str>, pos: Pos) -> Res<()> {
-        self.reserved.check(name, pos)?;
-        self.locals.push(Arc::clone(name));
+    fn bind(&mut self, name: &Arc<str>, origin: SymbolOrigin, pos: Pos) -> Res<()> {
+        if origin != SymbolOrigin::Prelude {
+            self.reserved.check(name, pos)?;
+        }
+        self.locals.push((Arc::clone(name), origin));
         Ok(())
     }
 
-    fn is_bound(&self, name: &str) -> bool {
-        self.locals.iter().any(|n| n.as_ref() == name)
+    fn is_bound_for(&self, name: &str, origin: SymbolOrigin) -> bool {
+        self.locals
+            .iter()
+            .any(|(n, o)| n.as_ref() == name && *o == origin)
     }
 
     fn bind_pat(&mut self, pat: &Pat) -> Res<()> {
         match &pat.kind {
-            PatKind::Var(name) => self.bind(name, pat.pos),
+            PatKind::Var(name, origin) => self.bind(name, *origin, pat.pos),
             PatKind::Cons(a, b) => {
                 self.bind_pat(a)?;
                 self.bind_pat(b)
@@ -964,7 +968,9 @@ impl<'a> Lower<'a> {
             SyntaxKind::Char(c) => Ok(node_expr(Kind::Char(*c), pos)),
             SyntaxKind::Str(s) => Ok(node_expr(Kind::Text(Arc::clone(s)), pos)),
             SyntaxKind::Symbol(name) => {
-                if !self.is_bound(name) {
+                if item.node.origin != SymbolOrigin::Prelude
+                    && !self.is_bound_for(name, item.node.origin)
+                {
                     match lookup_enum_variant(name, self.aliases) {
                         EnumLookup::NotEnum => {}
                         EnumLookup::UnknownVariant { enum_name, tag } => {
@@ -1002,7 +1008,7 @@ impl<'a> Lower<'a> {
                                     tag,
                                     variants,
                                     payload: Some(node_expr(
-                                        Kind::Var(Arc::clone(&param_name)),
+                                        Kind::Var(Arc::clone(&param_name), SymbolOrigin::User),
                                         pos,
                                     )),
                                 },
@@ -1012,6 +1018,7 @@ impl<'a> Lower<'a> {
                                 Kind::Lambda(Arc::new(Lambda {
                                     params: vec![Param {
                                         name: param_name,
+                                        origin: SymbolOrigin::User,
                                         hint: None,
                                         pos,
                                     }],
@@ -1024,19 +1031,26 @@ impl<'a> Lower<'a> {
                         }
                     }
                 }
-                Ok(node_expr(Kind::Var(Arc::clone(name)), pos))
+                Ok(node_expr(
+                    Kind::Var(Arc::clone(name), item.node.origin),
+                    pos,
+                ))
             }
             SyntaxKind::Key(raw) => {
                 let field = keyword_name(raw, pos)?;
                 let param_name: Arc<str> = Arc::from("$rec");
                 let body = node_expr(
-                    Kind::GetField(node_expr(Kind::Var(Arc::clone(&param_name)), pos), field),
+                    Kind::GetField(
+                        node_expr(Kind::Var(Arc::clone(&param_name), SymbolOrigin::User), pos),
+                        field,
+                    ),
                     pos,
                 );
                 Ok(node_expr(
                     Kind::Lambda(Arc::new(Lambda {
                         params: vec![Param {
                             name: param_name,
+                            origin: SymbolOrigin::User,
                             hint: None,
                             pos,
                         }],
@@ -1225,12 +1239,12 @@ impl<'a> Lower<'a> {
                 "if" => return self.if_form(rest, pos),
                 "cond" => return self.cond_form(rest, pos),
                 "match" => return self.match_form(rest, pos),
-                "assoc" if !self.is_bound("assoc") => {
+                "assoc" if !self.is_bound_for("assoc", first.node.origin) => {
                     if let Some(res) = self.record_assoc_form(rest, pos)? {
                         return Ok(res);
                     }
                 }
-                "update" if !self.is_bound("update") => {
+                "update" if !self.is_bound_for("update", first.node.origin) => {
                     if let Some(res) = self.record_update_form(rest, pos)? {
                         return Ok(res);
                     }
@@ -1246,7 +1260,9 @@ impl<'a> Lower<'a> {
                 "and" => return self.logic_form(rest, pos, true),
                 "or" => return self.logic_form(rest, pos, false),
                 _ => {
-                    if !self.is_bound(head) {
+                    if first.node.origin != SymbolOrigin::Prelude
+                        && !self.is_bound_for(head, first.node.origin)
+                    {
                         match lookup_enum_variant(head, self.aliases) {
                             EnumLookup::NotEnum => {}
                             EnumLookup::UnknownVariant { enum_name, tag } => {
@@ -1351,6 +1367,7 @@ impl<'a> Lower<'a> {
                 SyntaxKind::Symbol(name) if !name.contains('/') => {
                     params.push(Param {
                         name: Arc::clone(name),
+                        origin: p.node.origin,
                         hint: p.hint.map(|(h, _)| h),
                         pos: ppos,
                     });
@@ -1376,10 +1393,12 @@ impl<'a> Lower<'a> {
                     let synth: Arc<str> = Arc::from(format!("$param_{idx}"));
                     params.push(Param {
                         name: Arc::clone(&synth),
+                        origin: SymbolOrigin::User,
                         hint: p.hint.map(|(h, _)| h),
                         pos: ppos,
                     });
-                    desugared_binds.push((pat, node_expr(Kind::Var(synth), ppos)));
+                    desugared_binds
+                        .push((pat, node_expr(Kind::Var(synth, SymbolOrigin::User), ppos)));
                 }
                 _ => {
                     return Err(Diagnostic::new(
@@ -1393,7 +1412,7 @@ impl<'a> Lower<'a> {
         let mark = self.locals.len();
         let body = params
             .iter()
-            .try_for_each(|p| self.bind(&p.name, p.pos))
+            .try_for_each(|p| self.bind(&p.name, p.origin, p.pos))
             .and_then(|()| {
                 desugared_binds
                     .iter()
@@ -1684,7 +1703,7 @@ fn pattern(item: &Item, aliases: &TypeAliases) -> Res<Pat> {
                     }
                 }
             }
-            SyntaxKind::Symbol(name) => PatKind::Var(Arc::clone(name)),
+            SyntaxKind::Symbol(name) => PatKind::Var(Arc::clone(name), item.node.origin),
             SyntaxKind::Int(n) => PatKind::Int(*n),
             SyntaxKind::Bool(b) => PatKind::Bool(*b),
             SyntaxKind::Char(c) => PatKind::Char(*c),
@@ -1807,7 +1826,7 @@ fn expand_keys_shorthand(
         fields.push((
             Arc::clone(sym),
             Pat {
-                kind: PatKind::Var(Arc::clone(sym)),
+                kind: PatKind::Var(Arc::clone(sym), ki.node.origin),
                 pos: ki.node.pos,
             },
         ));
@@ -1817,7 +1836,7 @@ fn expand_keys_shorthand(
 
 fn check_unique_pat_vars(pat: &Pat, seen: &mut BTreeSet<Arc<str>>) -> Res<()> {
     match &pat.kind {
-        PatKind::Var(name) => {
+        PatKind::Var(name, _) => {
             if !seen.insert(Arc::clone(name)) {
                 return Err(Diagnostic::new(
                     format!("duplicate variable `{name}` in pattern"),

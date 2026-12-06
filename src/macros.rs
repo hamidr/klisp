@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
-use crate::syntax::{parse_prelude_forms, Syntax, SyntaxKind, DEFAULT_MAX_NESTING};
+use crate::syntax::{parse_prelude_forms, SymbolOrigin, Syntax, SyntaxKind, DEFAULT_MAX_NESTING};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -77,7 +77,8 @@ enum Binding {
 type Bindings = HashMap<Arc<str>, Binding>;
 
 struct Expander<'a> {
-    macros: HashMap<Arc<str>, MacroDef>,
+    prelude_macros: HashMap<Arc<str>, MacroDef>,
+    user_macros: HashMap<Arc<str>, MacroDef>,
     reserved: &'a BTreeSet<String>,
     template_source: Option<Arc<str>>,
     reserved_binder: Option<Diagnostic>,
@@ -161,7 +162,7 @@ fn expand_reserving<'a>(
     form: Syntax,
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
-    let mut macros = HashMap::new();
+    let mut prelude_macros = HashMap::new();
     for prelude in preludes {
         let forms = parse_prelude_forms(prelude)?;
         for item in forms {
@@ -172,21 +173,23 @@ fn expand_reserving<'a>(
                 ));
             }
             let def = parse_defsyntax(&item, true)?;
-            macros.insert(Arc::clone(&def.name), def);
+            prelude_macros.insert(Arc::clone(&def.name), def);
         }
     }
+    let mut user_macros = HashMap::new();
     for (source, item) in local_defs {
         let mut def = parse_defsyntax(item, false)?;
         def.user_source = Some(Arc::from(source));
-        macros.insert(Arc::clone(&def.name), def);
+        user_macros.insert(Arc::clone(&def.name), def);
     }
-    if macros.is_empty() {
+    if prelude_macros.is_empty() && user_macros.is_empty() {
         return Ok(form);
     }
     let mut used_names = HashSet::new();
     collect_symbols(&form, &mut used_names);
     let mut state = Expander {
-        macros,
+        prelude_macros,
+        user_macros,
         reserved,
         template_source: None,
         reserved_binder: None,
@@ -497,23 +500,29 @@ fn is_hint_prefix(node: &Syntax) -> Option<bool> {
 fn hygiene_node(
     node: &Syntax,
     renames: &HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     match &node.kind {
-        SyntaxKind::Symbol(s) => match renames.get(s) {
-            Some(renamed) => Syntax::new(SyntaxKind::Symbol(Arc::clone(renamed)), node.pos),
-            None => node.clone(),
-        },
+        SyntaxKind::Symbol(s) => {
+            if is_pat_var(s) {
+                node.clone()
+            } else if let Some(renamed) = renames.get(s) {
+                Syntax::new(SyntaxKind::Symbol(Arc::clone(renamed)), node.pos)
+            } else {
+                Syntax::with_origin(SyntaxKind::Symbol(Arc::clone(s)), node.pos, origin)
+            }
+        }
         SyntaxKind::Quote(inner) => Syntax::new(
-            SyntaxKind::Quote(Box::new(hygiene_node(inner, renames, state))),
+            SyntaxKind::Quote(Box::new(hygiene_node(inner, renames, origin, state))),
             node.pos,
         ),
-        SyntaxKind::List(items) => hygiene_list(items, node.pos, renames, state),
+        SyntaxKind::List(items) => hygiene_list(items, node.pos, renames, origin, state),
         SyntaxKind::Vector(items) => Syntax::new(
             SyntaxKind::Vector(
                 items
                     .iter()
-                    .map(|n| hygiene_node(n, renames, state))
+                    .map(|n| hygiene_node(n, renames, origin, state))
                     .collect(),
             ),
             node.pos,
@@ -522,7 +531,7 @@ fn hygiene_node(
             SyntaxKind::Set(
                 items
                     .iter()
-                    .map(|n| hygiene_node(n, renames, state))
+                    .map(|n| hygiene_node(n, renames, origin, state))
                     .collect(),
             ),
             node.pos,
@@ -533,8 +542,8 @@ fn hygiene_node(
                     .iter()
                     .map(|(k, v)| {
                         (
-                            hygiene_node(k, renames, state),
-                            hygiene_node(v, renames, state),
+                            hygiene_node(k, renames, origin, state),
+                            hygiene_node(v, renames, origin, state),
                         )
                     })
                     .collect(),
@@ -549,14 +558,15 @@ fn hygiene_list(
     items: &[Syntax],
     pos: Pos,
     renames: &HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     if let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) {
         match head.as_ref() {
-            "fn" => return hygiene_fn(items, pos, renames, state),
-            "let" => return hygiene_let(items, pos, renames, state),
-            "loop" => return hygiene_loop(items, pos, renames, state),
-            "match" => return hygiene_match(items, pos, renames, state),
+            "fn" => return hygiene_fn(items, pos, renames, origin, state),
+            "let" => return hygiene_let(items, pos, renames, origin, state),
+            "loop" => return hygiene_loop(items, pos, renames, origin, state),
+            "match" => return hygiene_match(items, pos, renames, origin, state),
             _ => {}
         }
     }
@@ -564,7 +574,7 @@ fn hygiene_list(
         SyntaxKind::List(
             items
                 .iter()
-                .map(|n| hygiene_node(n, renames, state))
+                .map(|n| hygiene_node(n, renames, origin, state))
                 .collect(),
         ),
         pos,
@@ -575,10 +585,15 @@ fn hygiene_fn(
     items: &[Syntax],
     pos: Pos,
     renames: &HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     let mut out = Vec::with_capacity(items.len());
-    out.push(items[0].clone());
+    out.push(Syntax::with_origin(
+        items[0].kind.clone(),
+        items[0].pos,
+        origin,
+    ));
     let mut idx = 1usize;
     if let Some(node) = items.get(idx) {
         if let Some(needs_next) = is_hint_prefix(node) {
@@ -608,7 +623,7 @@ fn hygiene_fn(
                     }
                     continue;
                 }
-                new_params.push(hygiene_match_pat(p, &mut inner, state));
+                new_params.push(hygiene_match_pat(p, &mut inner, origin, state));
                 p_idx += 1;
             }
             out.push(Syntax::new(SyntaxKind::Vector(new_params), params_node.pos));
@@ -616,7 +631,7 @@ fn hygiene_fn(
         }
     }
     for rest in &items[idx..] {
-        out.push(hygiene_node(rest, &inner, state));
+        out.push(hygiene_node(rest, &inner, origin, state));
     }
     Syntax::new(SyntaxKind::List(out), pos)
 }
@@ -625,10 +640,15 @@ fn hygiene_let(
     items: &[Syntax],
     pos: Pos,
     renames: &HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     let mut out = Vec::with_capacity(items.len());
-    out.push(items[0].clone());
+    out.push(Syntax::with_origin(
+        items[0].kind.clone(),
+        items[0].pos,
+        origin,
+    ));
     let mut inner = renames.clone();
     let mut idx = 1usize;
     if let Some(binds_node) = items.get(1) {
@@ -643,13 +663,13 @@ fn hygiene_let(
                 }
                 let pat = &binds[b_idx];
                 if b_idx + 1 < binds.len() {
-                    let val = hygiene_node(&binds[b_idx + 1], &inner, state);
-                    let renamed_pat = hygiene_match_pat(pat, &mut inner, state);
+                    let val = hygiene_node(&binds[b_idx + 1], &inner, origin, state);
+                    let renamed_pat = hygiene_match_pat(pat, &mut inner, origin, state);
                     new_binds.push(renamed_pat);
                     new_binds.push(val);
                     b_idx += 2;
                 } else {
-                    new_binds.push(hygiene_node(pat, &inner, state));
+                    new_binds.push(hygiene_node(pat, &inner, origin, state));
                     b_idx += 1;
                 }
             }
@@ -658,7 +678,7 @@ fn hygiene_let(
         }
     }
     for rest in &items[idx..] {
-        out.push(hygiene_node(rest, &inner, state));
+        out.push(hygiene_node(rest, &inner, origin, state));
     }
     Syntax::new(SyntaxKind::List(out), pos)
 }
@@ -667,34 +687,40 @@ fn hygiene_loop(
     items: &[Syntax],
     pos: Pos,
     renames: &HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
-    hygiene_let(items, pos, renames, state)
+    hygiene_let(items, pos, renames, origin, state)
 }
 
 fn hygiene_match(
     items: &[Syntax],
     pos: Pos,
     renames: &HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     let mut out = Vec::with_capacity(items.len());
-    out.push(items[0].clone());
+    out.push(Syntax::with_origin(
+        items[0].kind.clone(),
+        items[0].pos,
+        origin,
+    ));
     if items.len() < 2 {
         return Syntax::new(SyntaxKind::List(out), pos);
     }
-    out.push(hygiene_node(&items[1], renames, state));
+    out.push(hygiene_node(&items[1], renames, origin, state));
     let mut idx = 2usize;
     while idx < items.len() {
         if idx + 1 < items.len() && !is_ellipsis(&items[idx]) {
             let mut arm_renames = renames.clone();
-            let pat = hygiene_match_pat(&items[idx], &mut arm_renames, state);
-            let arm = hygiene_node(&items[idx + 1], &arm_renames, state);
+            let pat = hygiene_match_pat(&items[idx], &mut arm_renames, origin, state);
+            let arm = hygiene_node(&items[idx + 1], &arm_renames, origin, state);
             out.push(pat);
             out.push(arm);
             idx += 2;
         } else {
-            out.push(hygiene_node(&items[idx], renames, state));
+            out.push(hygiene_node(&items[idx], renames, origin, state));
             idx += 1;
         }
     }
@@ -704,6 +730,7 @@ fn hygiene_match(
 fn hygiene_match_pat(
     pat: &Syntax,
     renames: &mut HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     match &pat.kind {
@@ -715,7 +742,7 @@ fn hygiene_match_pat(
         SyntaxKind::Vector(children) => {
             let mut out = Vec::with_capacity(children.len());
             for child in children {
-                out.push(hygiene_match_pat(child, renames, state));
+                out.push(hygiene_match_pat(child, renames, origin, state));
             }
             Syntax::new(SyntaxKind::Vector(out), pat.pos)
         }
@@ -727,13 +754,17 @@ fn hygiene_match_pat(
             ) =>
         {
             let mut out = Vec::with_capacity(children.len());
-            out.push(children[0].clone());
+            out.push(Syntax::with_origin(
+                children[0].kind.clone(),
+                children[0].pos,
+                origin,
+            ));
             for child in &children[1..] {
-                out.push(hygiene_match_pat(child, renames, state));
+                out.push(hygiene_match_pat(child, renames, origin, state));
             }
             Syntax::new(SyntaxKind::List(out), pat.pos)
         }
-        SyntaxKind::Map(entries) => hygiene_record_pat(entries, pat.pos, renames, state),
+        SyntaxKind::Map(entries) => hygiene_record_pat(entries, pat.pos, renames, origin, state),
         _ => pat.clone(),
     }
 }
@@ -754,6 +785,7 @@ fn hygiene_record_pat(
     entries: &[(Syntax, Syntax)],
     pos: Pos,
     renames: &mut HashMap<Arc<str>, Arc<str>>,
+    origin: SymbolOrigin,
     state: &mut Expander,
 ) -> Syntax {
     let mut out = Vec::with_capacity(entries.len());
@@ -783,7 +815,7 @@ fn hygiene_record_pat(
                 continue;
             }
         }
-        out.push((k.clone(), hygiene_match_pat(v, renames, state)));
+        out.push((k.clone(), hygiene_match_pat(v, renames, origin, state)));
     }
     Syntax::new(SyntaxKind::Map(out), pos)
 }
@@ -827,7 +859,7 @@ fn clone_charged(
         ),
         other => other.clone(),
     };
-    Ok(Syntax::new(kind, node.pos))
+    Ok(Syntax::with_origin(kind, node.pos, node.origin))
 }
 
 fn collect_template_many_vars(node: &Syntax, env: &Bindings, out: &mut HashSet<Arc<str>>) {
@@ -975,12 +1007,14 @@ fn instantiate_node(
         }
         other => other.clone(),
     };
-    Ok(Syntax::new(kind, call_pos))
+    Ok(Syntax::with_origin(kind, call_pos, tmpl.origin))
 }
+
+type LocalSet = HashSet<(Arc<str>, SymbolOrigin)>;
 
 fn expand_seq(
     items: Vec<Syntax>,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Vec<Syntax>, Diagnostic> {
@@ -992,7 +1026,7 @@ fn expand_seq(
 
 fn expand_node(
     node: Syntax,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
@@ -1005,7 +1039,7 @@ fn expand_node(
             | SyntaxKind::Map(_)
     );
     if !compound {
-        return expand_compound(node, locals, depth, state);
+        return Ok(node);
     }
     if state.nesting >= state.limits.max_nesting {
         return Err(Diagnostic::new(
@@ -1024,20 +1058,28 @@ fn expand_node(
 
 fn expand_compound(
     node: Syntax,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
     let pos = node.pos;
+    let origin = node.origin;
     match node.kind {
         SyntaxKind::Quote(inner) => {
             let inner_pos = inner.pos;
+            let inner_origin = inner.origin;
             let expanded_inner = match inner.kind {
-                SyntaxKind::List(elems) => Syntax::new(
+                SyntaxKind::List(elems) => Syntax::with_origin(
                     SyntaxKind::List(expand_seq(elems, locals, depth, state)?),
                     inner_pos,
+                    inner_origin,
                 ),
-                other => expand_node(Syntax::new(other, inner_pos), locals, depth, state)?,
+                other => expand_node(
+                    Syntax::with_origin(other, inner_pos, inner_origin),
+                    locals,
+                    depth,
+                    state,
+                )?,
             };
             Ok(Syntax::new(
                 SyntaxKind::Quote(Box::new(expanded_inner)),
@@ -1063,30 +1105,65 @@ fn expand_compound(
             }
             Ok(Syntax::new(SyntaxKind::Map(pairs), pos))
         }
-        other => Ok(Syntax::new(other, pos)),
+        other => Ok(Syntax::with_origin(other, pos, origin)),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum MacroTable {
+    Prelude,
+    User,
+}
+
+fn lookup_macro(
+    head: &Arc<str>,
+    origin: SymbolOrigin,
+    locals: &LocalSet,
+    state: &Expander,
+) -> Option<MacroTable> {
+    if locals.contains(&(Arc::clone(head), origin)) {
+        return None;
+    }
+    match origin {
+        SymbolOrigin::Prelude => state
+            .prelude_macros
+            .contains_key(head)
+            .then_some(MacroTable::Prelude),
+        SymbolOrigin::Module | SymbolOrigin::User => {
+            if state.user_macros.contains_key(head) {
+                Some(MacroTable::User)
+            } else if state.prelude_macros.contains_key(head) {
+                Some(MacroTable::Prelude)
+            } else {
+                None
+            }
+        }
     }
 }
 
 fn expand_list(
     items: Vec<Syntax>,
     pos: Pos,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
-    if let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) {
-        if matches!(head.as_ref(), "syntax/text" | "syntax/line") {
-            return Ok(Syntax::new(SyntaxKind::List(items), pos));
-        }
-        let head = Arc::clone(head);
-        if !locals.contains(&head) && state.macros.contains_key(&head) {
-            return expand_macro_call(&head, &items[1..], pos, locals, depth, state);
-        }
-        match head.as_ref() {
-            "fn" => return expand_fn(items, pos, locals, depth, state),
-            "let" | "loop" => return expand_let(items, pos, locals, depth, state),
-            "match" => return expand_match(items, pos, locals, depth, state),
-            _ => {}
+    if let Some(first) = items.first() {
+        if let SyntaxKind::Symbol(head) = &first.kind {
+            if matches!(head.as_ref(), "syntax/text" | "syntax/line") {
+                return Ok(Syntax::new(SyntaxKind::List(items), pos));
+            }
+            let head = Arc::clone(head);
+            let origin = first.origin;
+            if let Some(table) = lookup_macro(&head, origin, locals, state) {
+                return expand_macro_call(&head, table, &items[1..], pos, locals, depth, state);
+            }
+            match head.as_ref() {
+                "fn" => return expand_fn(items, pos, locals, depth, state),
+                "let" | "loop" => return expand_let(items, pos, locals, depth, state),
+                "match" => return expand_match(items, pos, locals, depth, state),
+                _ => {}
+            }
         }
     }
     Ok(Syntax::new(
@@ -1097,9 +1174,10 @@ fn expand_list(
 
 fn expand_macro_call(
     name: &Arc<str>,
+    table: MacroTable,
     args: &[Syntax],
     pos: Pos,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
@@ -1112,8 +1190,16 @@ fn expand_macro_call(
             pos,
         ));
     }
-    let matched = {
-        let def = state.macros.get(name).expect("checked");
+    let (template_origin, matched) = {
+        let def = match table {
+            MacroTable::Prelude => state.prelude_macros.get(name).expect("checked"),
+            MacroTable::User => state.user_macros.get(name).expect("checked"),
+        };
+        let template_origin = if def.user_source.is_none() {
+            SymbolOrigin::Prelude
+        } else {
+            SymbolOrigin::Module
+        };
         state.template_source = def.user_source.clone();
         let mut found = None;
         for rule in &def.rules {
@@ -1123,7 +1209,7 @@ fn expand_macro_call(
                 break;
             }
         }
-        found
+        (template_origin, found)
     };
     let Some((template, env)) = matched else {
         return Err(Diagnostic::new(
@@ -1131,7 +1217,7 @@ fn expand_macro_call(
             pos,
         ));
     };
-    let hygienic = hygiene_node(&template, &HashMap::new(), state);
+    let hygienic = hygiene_node(&template, &HashMap::new(), template_origin, state);
     if let Some(refused) = state.reserved_binder.take() {
         return Err(refused);
     }
@@ -1145,7 +1231,7 @@ fn expand_macro_call(
 fn expand_fn(
     items: Vec<Syntax>,
     pos: Pos,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
@@ -1176,7 +1262,7 @@ fn expand_fn(
     Ok(Syntax::new(SyntaxKind::List(out), pos))
 }
 
-fn collect_fn_params(params_node: &Syntax, locals: &mut HashSet<Arc<str>>) {
+fn collect_fn_params(params_node: &Syntax, locals: &mut LocalSet) {
     let SyntaxKind::Vector(elems) = &params_node.kind else {
         return;
     };
@@ -1194,7 +1280,7 @@ fn collect_fn_params(params_node: &Syntax, locals: &mut HashSet<Arc<str>>) {
 fn expand_let(
     items: Vec<Syntax>,
     pos: Pos,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
@@ -1204,6 +1290,7 @@ fn expand_let(
     let mut inner = locals.clone();
     if let Some(binds_node) = iter.next() {
         let bpos = binds_node.pos;
+        let borigin = binds_node.origin;
         match binds_node.kind {
             SyntaxKind::Vector(binds) => {
                 let mut new_binds = Vec::with_capacity(binds.len());
@@ -1220,7 +1307,12 @@ fn expand_let(
                 }
                 out.push(Syntax::new(SyntaxKind::Vector(new_binds), bpos));
             }
-            other => out.push(expand_node(Syntax::new(other, bpos), &inner, depth, state)?),
+            other => out.push(expand_node(
+                Syntax::with_origin(other, bpos, borigin),
+                &inner,
+                depth,
+                state,
+            )?),
         }
     }
     for rest in iter {
@@ -1232,7 +1324,7 @@ fn expand_let(
 fn expand_match(
     items: Vec<Syntax>,
     pos: Pos,
-    locals: &HashSet<Arc<str>>,
+    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
@@ -1255,10 +1347,10 @@ fn expand_match(
     Ok(Syntax::new(SyntaxKind::List(out), pos))
 }
 
-fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
+fn collect_match_pat_vars(pat: &Syntax, locals: &mut LocalSet) {
     match &pat.kind {
         SyntaxKind::Symbol(name) if name.as_ref() != "_" && !is_qualified_ctor(name) => {
-            locals.insert(Arc::clone(name));
+            locals.insert((Arc::clone(name), pat.origin));
         }
         SyntaxKind::Vector(children) => {
             for child in children {
@@ -1283,7 +1375,7 @@ fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
                         for elem in elems {
                             if let SyntaxKind::Symbol(name) = &elem.kind {
                                 if name.as_ref() != "_" {
-                                    locals.insert(Arc::clone(name));
+                                    locals.insert((Arc::clone(name), elem.origin));
                                 }
                             }
                         }

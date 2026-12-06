@@ -1069,3 +1069,207 @@ fn given_syntax_text_of_a_macro_call_as_a_let_binding_value_when_called_then_the
     let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n(fn [] (let [t (syntax/text (inc1 1))] t))";
     assert_eq!(call_nullary(source), Value::text("(inc1 1)"));
 }
+
+#[test]
+fn given_caller_let_shadowing_some_let_and_plus_when_calling_standard_prelude_macros_then_prelude_is_not_hijacked(
+) {
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .prelude("(defsyntax add_ten ([?x] (let [tmp ?x] (+ tmp 10))))");
+    let limits = Limits::unbounded(1_000);
+
+    let f_when = declared(
+        &dialect,
+        "f_when",
+        "(fn [opt] (let [some (fn [x] 999) let 0 + (fn [a b] 0)] (when_let [v opt] (add_ten v))))",
+    );
+    assert_eq!(
+        f_when
+            .call(&[Value::some(Value::Int(5))], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(15))
+    );
+    assert_eq!(
+        f_when.call(&[Value::nil()], &limits).result.unwrap(),
+        Value::nil()
+    );
+
+    let f_if = declared(
+        &dialect,
+        "f_if",
+        "(fn [opt] (let [some (fn [x] 999) let 0 + (fn [a b] 0)] (if_let [v opt] (add_ten v) 0)))",
+    );
+    assert_eq!(
+        f_if.call(&[Value::some(Value::Int(5))], &limits)
+            .result
+            .unwrap(),
+        Value::Int(15)
+    );
+    assert_eq!(
+        f_if.call(&[Value::nil()], &limits).result.unwrap(),
+        Value::Int(0)
+    );
+
+    let f_as = declared(
+        &dialect,
+        "f_as",
+        "(fn [x] (let [some (fn [y] 999) let 0 + (fn [a b] 0)] (as-> x as-> (add_ten as->) (add_ten as->))))",
+    );
+    assert_eq!(
+        f_as.call(&[Value::Int(2)], &limits).result.unwrap(),
+        Value::Int(22)
+    );
+}
+
+#[test]
+fn given_caller_let_shadowing_partial_assoc_and_update_when_calling_prelude_macro_then_builtins_are_not_hijacked(
+) {
+    let dialect = Dialect::new().prelude(
+        "(defsyntax bump_rec ([?r ?k] (let [f (partial + 1)] (update (assoc ?r :tag 1) :n f))))",
+    );
+    let limits = Limits::unbounded(1_000);
+    let f = declared(
+        &dialect,
+        "f",
+        "(fn [x] (let [partial 0 assoc 0 update 0 + 0] (:n (bump_rec {:n x :tag 0} :n))))",
+    );
+    assert_eq!(
+        f.call(&[Value::Int(41)], &limits).result.unwrap(),
+        Value::Int(42)
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_def_shadowing_some_and_plus_when_calling_standard_prelude_macros_then_prelude_is_not_hijacked(
+) {
+    let dialect = Dialect::new()
+        .with_standard_prelude()
+        .prelude("(defsyntax add_ten ([?x] (+ ?x 10)))");
+    let limits = Limits::unbounded(1_000);
+    let source = r#"
+(def some (fn [x] 999))
+(def + (fn [a b] 0))
+
+(defn use_when [opt]
+  (when_let [v opt] (add_ten v)))
+
+(defn use_if [opt]
+  (if_let [v opt] (add_ten v) -1))
+
+(defn use_as [x]
+  (as-> x n (add_ten n) (add_ten n)))
+"#;
+    let m = crate::declare_module(&dialect, "m", source).unwrap_or_else(|d| {
+        panic!("{}", d.render("m", source));
+    });
+
+    assert_eq!(
+        m.get("use_when")
+            .unwrap()
+            .call(&[Value::some(Value::Int(7))], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(17))
+    );
+    assert_eq!(
+        m.get("use_if")
+            .unwrap()
+            .call(&[Value::some(Value::Int(7))], &limits)
+            .result
+            .unwrap(),
+        Value::Int(17)
+    );
+    assert_eq!(
+        m.get("use_as")
+            .unwrap()
+            .call(&[Value::Int(3)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(23)
+    );
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn given_caller_let_shadowing_builtins_when_calling_io_do_then_prelude_io_do_is_not_hijacked() {
+    use crate::{ChainLimits, Journal, StepResult};
+
+    let dialect = io_do_dialect()
+        .with_standard_prelude()
+        .prelude("(defsyntax io_inc ([?m] (io/do [v ?m] (io/done (+ v 1)))))");
+    let f = declared(
+        &dialect,
+        "load",
+        "(action [k] (let [some (fn [x] 0) let 0 + (fn [a b] 0)] (io/do [id (io_inc (fetch_id k))] (io/done id))))",
+    );
+    assert_eq!(f.signature().to_string(), "(text) -> (io int)");
+    let args = [Value::text("user-7")];
+    let limits = ChainLimits::unbounded(10_000);
+    let mut journal = Journal::new();
+    let StepResult::Command { command, .. } = f.step(&args, &journal, &limits).result.unwrap()
+    else {
+        panic!("expected fetch_id command");
+    };
+    assert_eq!(command.name, "fetch_id");
+    journal.push(command.name, command.args, Value::Int(7));
+    let StepResult::Done(val) = f.step(&args, &journal, &limits).result.unwrap() else {
+        panic!("expected Done");
+    };
+    assert_eq!(val, Value::Int(8));
+}
+
+#[test]
+fn given_user_defsyntax_overriding_prelude_helper_when_prelude_delegates_to_helper_then_prelude_helper_is_used(
+) {
+    let dialect = Dialect::new().prelude(
+        "(defsyntax helper ([?x] (+ ?x 10)))\n\
+         (defsyntax outer ([?x] (helper ?x)))",
+    );
+    let source = r#"
+(defsyntax helper
+  ([?x] 999))
+
+(fn [x] [(outer x) (helper x)])
+"#;
+    let f = declared(&dialect, "f", source);
+    let limits = Limits::unbounded(1_000);
+    assert_eq!(
+        f.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::tuple(vec![Value::Int(15), Value::Int(999)])
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_defsyntax_calling_module_helper_when_caller_let_shadows_helper_then_module_helper_wins_and_arg_sees_local(
+) {
+    let dialect = Dialect::new().with_standard_prelude();
+    let limits = Limits::unbounded(1_000);
+    let source = r#"
+(defsyntax with_helper
+  ([?arg]
+   (let [tmp (helper ?arg)]
+     ((fn [] (+ tmp (helper 1)))))))
+
+(defn main [x]
+  (let [helper (fn [n] (* n 100))
+        y (+ x 1)]
+    [(with_helper y) (helper y)]))
+
+(defn helper [n]
+  (+ n 10))
+"#;
+    let m = crate::declare_module(&dialect, "m", source).unwrap_or_else(|d| {
+        panic!("{}", d.render("m", source));
+    });
+    assert_eq!(
+        m.get("main")
+            .unwrap()
+            .call(&[Value::Int(4)], &limits)
+            .result
+            .unwrap(),
+        Value::tuple(vec![Value::Int(26), Value::Int(500)])
+    );
+}
