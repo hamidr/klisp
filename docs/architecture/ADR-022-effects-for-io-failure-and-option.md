@@ -24,16 +24,16 @@ prelude macros `action` and `io/do` (ADR-002; `prelude/io.klisp:1`,
 `prelude/standard.klisp:5`) or direct-style `!` backed by VM continuation
 snapshots in `IoCache` (ADR-008), which already works inside `update`
 callbacks (ADR-015). List `map`, `filter` and `fold` run as VM frames
-(`CallFrame::MapLoop` and siblings, `src/eval.rs:184`) that `IoCache`
-already serializes (`src/artifact.rs:768`), so a callback can suspend
+(`CallFrame::MapLoop` and siblings, `src/eval.rs:190`) that `IoCache`
+already serializes (`src/artifact.rs:775`), so a callback can suspend
 mid-iteration. Pipe terminals return `(io R)` (ADR-009); `pipe/eval_map`
 and `pipe/for_each` callbacks perform IO through `step_func` with a
 per-element sub-journal (`klisp-lazyflow/src/lib.rs:379`), while other
 stage callbacks run pure through `apply_func` (`klisp-lazyflow/src/lib.rs:335`).
 
 The combinators disagree on argument order with pipes, failures are text
-only (`CallError::IoError(String)`, `src/lib.rs:484`; `JournalEntry.error:
-Option<String>`, `src/io.rs:348`), pure code has no failure model, and
+only (`CallError::IoError(String)`, `src/lib.rs:552`; `JournalEntry.error:
+Option<String>`, `src/io.rs:431`), pure code has no failure model, and
 optional values have no bind. ADR-018 gave the typer row variables for
 records (`Type::Record(_, Option<u32>)`); ADR-021 gave `defdata` variants
 that cross the host boundary.
@@ -83,39 +83,43 @@ that cross the host boundary.
 6. **Host boundary.** Only `io` and `fail E` reach the host; an escaped
    failure is `CallError::Failed(Value)`. A failure type must consist of
    boundary types (ADR-021) or the function fails to declare, and a
-   failure value counts against the call's memory limit. Until phase 3
-   adds typed command failures, `Journal::push_error` records a `fail text`
-   whose payload is the error text, as the PRD rules for version 1
-   journals. Runtime errors (`Arity`, `ArgType`, `Fuel`, `Cancelled`,
-   `Memory`, `Steps`, `ResultType`, `Journal`, `Body`) stay `CallError`
-   variants outside the rows and cannot be recovered or intercepted by
-   `finally`.
-7. **Artifact and `IoCache` versions (ADR-025).** Bump `ARTIFACT_VERSION`
-   from `2` to `3` (compiled-function artifacts now carry effect rows in
-   `Type::Fn` and omit `Type::Io`) and bump `CACHE_VERSION` from `1` to `2`
-   (`IoCache` snapshots carry `recover`/`finally` frames and omit
-   `io/catch`/`io/await` frames). Stored v2 artifacts and v1 `IoCache`
-   snapshots fail with `ArtifactError::UnsupportedVersion`;
-   `artifact_expanded_text` continues to read older artifacts.
+   failure value counts against the call's memory limit. `Journal` gains
+   `Journal::push_failed(Value)` for typed failures (including pipe-stage
+   `defdata` failures) while `Journal::push_error(String)` remains as a
+   `fail text` helper for v1 journals until phase 3 adds `CommandSig::fails`.
+   Runtime errors (`Arity`, `ArgType`, `Fuel`, `Cancelled`, `Memory`,
+   `Steps`, `ResultType`, `Journal`, `Body`) stay `CallError` variants
+   outside the rows and cannot be recovered or intercepted by `finally`.
+7. **Artifact, `IoCache`, and `Journal` versions (ADR-025).** Bump
+   `ARTIFACT_VERSION` from `2` to `3` (compiled-function artifacts now carry
+   effect rows in `Type::Fn` and omit `Type::Io`), bump `CACHE_VERSION` from
+   `1` to `2` (`IoCache` snapshots carry `recover`/`finally` frames and omit
+   `io/catch`/`io/await` frames), and bump `Journal` to version 2 (encoding
+   typed `Value` failures) with a version 1 reader that decodes v1 string
+   errors as `Value::Text`. Stored v2 artifacts and v1 `IoCache` snapshots
+   fail with `ArtifactError::UnsupportedVersion`; `artifact_expanded_text`
+   continues to read older artifacts.
 8. **`klisp-spec` migration (ADR-023).** Update `klisp-spec/prelude/spec.klisp`,
    the runner, and `specs/**/*.spec.klisp` in the same phase: `deftest` drops
    `^(io _)`, runner commands drop `!`, `testing` / `with-commands` /
    `with-stubs` / `with-fuel` use `finally` for cleanup, `fails?` uses
-   `recover` and `literal.rs` accepts `defdata` variant literals alongside
-   `text`, and `specs/pipe/` migrates `pipe/eval_map` to `pipe/map`.
+   `recover` on a single-`fail` expression (multi-`fail` expressions narrow
+   other failure types with `recover` first) and `literal.rs` accepts
+   `defdata` variant literals alongside `text`, and `specs/pipe/` migrates
+   `pipe/eval_map` to `pipe/map`.
 9. **Core build.** `fail`, `recover`, `finally`, `?`, effect rows and
    `CallError::Failed` compile without features; `io` adds only the `io`
    effect, commands, journals and caches.
 10. **Diagnostics.** An effect mismatch names the effect and the call that
     introduced it.
 
-Follow-ups: `par` and `par/map` (phase 2 ADR); `CommandSig::fails`, journal
-version 2 with a version 1 reader, the `reduce` rename and the upgrade
-guide (phase 3 host-API ADR). Phase 1 removes `io/all` and `io/both`, so
-it ships in the same release as the `par` ADR. Once phases 1 and 2 are
-implemented, this ADR supersedes ADR-005 and ADR-008, mirrored on both,
-and ADR-001 and ADR-009 gain a note naming what changed; until then the
-links stay empty so the tracker matches the code on main.
+Follow-ups: `par` and `par/map` (phase 2 ADR); `CommandSig::fails`, the
+`reduce` rename and the upgrade guide (phase 3 host-API ADR). Phase 1
+removes `io/all` and `io/both`, so it ships in the same release as the `par`
+ADR. Once phases 1 and 2 are implemented, this ADR supersedes ADR-005 and
+ADR-008, mirrored on both, and ADR-001 and ADR-009 gain a note naming what
+changed; until then the links stay empty so the tracker matches the code on
+main.
 
 ### Rejected alternatives
 
@@ -151,6 +155,11 @@ links stay empty so the tracker matches the code on main.
 - Median of three bench runs for the 3% gate: triples bench time for a
   noise problem criterion's significance test already handles. A wider
   budget for `step_replay`: loosens the replay path this ADR rewrites.
+- Limit pipe-stage `fail` to `text` until phase 3: breaks Decision 5 for
+  `defdata` stage failures and adds a phase 1 to phase 3 breaking change.
+- Type-directed matching in `klisp-spec` `fails?` for multi-`fail`
+  expressions: adds macro/runner complexity when specs can narrow extra
+  failure types with `recover`.
 
 ## Consequences
 
@@ -195,9 +204,11 @@ KLISP_RUN_BENCH=1 cargo bench --features io --bench function_cost --bench step_r
   `fail` types sort canonically and `recover` removes exhaustively handled ones;
   a stage failure fails its terminal; a non-boundary failure type fails to
   declare; an escaped failure is `CallError::Failed`.
-- Artifacts and caches: v2 compiled-function artifacts and v1 `IoCache`
-  snapshots fail with `ArtifactError::UnsupportedVersion`;
-  `artifact_expanded_text` still reads v2 artifacts.
+- Artifacts, caches, and journals: v2 compiled-function artifacts and v1
+  `IoCache` snapshots fail with `ArtifactError::UnsupportedVersion`;
+  `artifact_expanded_text` still reads v2 artifacts; v2 journals round-trip
+  typed `Value` failures (including pipe-stage `defdata` failures) and the
+  v1 journal reader decodes v1 string errors as `Value::Text`.
 - Spec suite and docs: `klisp-spec` all-features tests (including coverage and
   `fails?` on `defdata` and `text`) and `cargo test --doc --all-features` pass.
 - Removal: `rg -n 'io/(then|map|all|both|done|fail|catch|await|do)\b|\(! |\^\(io|defsyntax action|pipe/eval_map' src prelude klisp-lazyflow/src klisp-spec specs docs/guide -g '!upgrading.md'`
