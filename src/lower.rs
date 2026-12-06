@@ -764,21 +764,13 @@ fn items<'a>(nodes: &'a [Syntax], aliases: &TypeAliases) -> Res<Vec<Item<'a>>> {
     let mut env = HintEnv::Resolved(aliases);
     let mut out = Vec::with_capacity(nodes.len());
     let mut hint = None;
-    let mut quoted = false;
     let mut idx = 0usize;
     while idx < nodes.len() {
         let node = &nodes[idx];
         idx += 1;
         if let SyntaxKind::Symbol(s) = &node.kind {
-            if s.as_ref() == "'" {
-                if quoted || hint.is_some() {
-                    return Err(Diagnostic::new("misplaced quote", node.pos));
-                }
-                quoted = true;
-                continue;
-            }
             if let Some(name) = s.strip_prefix('^') {
-                if hint.is_some() || quoted {
+                if hint.is_some() {
                     return Err(Diagnostic::new("misplaced type hint", node.pos));
                 }
                 let pos = node.pos;
@@ -796,7 +788,7 @@ fn items<'a>(nodes: &'a [Syntax], aliases: &TypeAliases) -> Res<Vec<Item<'a>>> {
             }
         }
         if let SyntaxKind::Quote(inner) = &node.kind {
-            if quoted || hint.is_some() {
+            if hint.is_some() {
                 return Err(Diagnostic::new("misplaced quote", node.pos));
             }
             out.push(Item {
@@ -809,12 +801,8 @@ fn items<'a>(nodes: &'a [Syntax], aliases: &TypeAliases) -> Res<Vec<Item<'a>>> {
         out.push(Item {
             node,
             hint: hint.take(),
-            quoted,
+            quoted: false,
         });
-        quoted = false;
-    }
-    if quoted {
-        return Err(Diagnostic::unplaced("a quote has nothing to quote"));
     }
     if let Some((_, pos)) = hint {
         return Err(Diagnostic::new("a type hint has nothing to attach to", pos));

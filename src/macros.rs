@@ -741,7 +741,7 @@ fn is_qualified_ctor(name: &str) -> bool {
 }
 
 fn is_hygiene_binder(name: &str) -> bool {
-    !is_pat_var(name) && name != "_" && name != "'" && name != "..." && !is_qualified_ctor(name)
+    !is_pat_var(name) && name != "_" && name != "..." && !is_qualified_ctor(name)
 }
 
 fn hygiene_record_pat(
@@ -1251,9 +1251,7 @@ fn expand_match(
 
 fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
     match &pat.kind {
-        SyntaxKind::Symbol(name)
-            if name.as_ref() != "_" && name.as_ref() != "'" && !is_qualified_ctor(name) =>
-        {
+        SyntaxKind::Symbol(name) if name.as_ref() != "_" && !is_qualified_ctor(name) => {
             locals.insert(Arc::clone(name));
         }
         SyntaxKind::Vector(children) => {
@@ -1278,7 +1276,7 @@ fn collect_match_pat_vars(pat: &Syntax, locals: &mut HashSet<Arc<str>>) {
                     if let SyntaxKind::Vector(elems) = &v.kind {
                         for elem in elems {
                             if let SyntaxKind::Symbol(name) = &elem.kind {
-                                if name.as_ref() != "_" && name.as_ref() != "'" {
+                                if name.as_ref() != "_" {
                                     locals.insert(Arc::clone(name));
                                 }
                             }

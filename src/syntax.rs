@@ -988,8 +988,7 @@ fn write_delimited(out: &mut String, open: &str, close: &str, items: &[Syntax]) 
             out.push(' ');
         }
         write_syntax(out, item);
-        attach_next =
-            matches!(&item.kind, SyntaxKind::Symbol(s) if matches!(s.as_ref(), "^" | "'"));
+        attach_next = matches!(&item.kind, SyntaxKind::Symbol(s) if s.as_ref() == "^");
     }
     out.push_str(close);
 }
