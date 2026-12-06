@@ -1,0 +1,32 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  powerset:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Cargo feature powerset check and test
+        run: |
+          nix develop -c bash -euo pipefail -c '
+            cargo hack check --feature-powerset --all-targets
+            cargo hack test --feature-powerset --lib
+          '
+
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Time-boxed fuzz run (declare_and_step)
+        run: |
+          nix develop .#nightly -c ./scripts/fuzz.sh declare_and_step 300
