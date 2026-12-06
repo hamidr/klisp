@@ -94,7 +94,9 @@ fn given_any_build_when_listing_special_forms_then_the_expression_forms_are_list
 #[test]
 fn given_the_enabled_features_when_listing_special_forms_then_top_level_forms_follow_them() {
     let forms: BTreeSet<&str> = special_forms().collect();
-    assert_eq!(forms.contains("def"), cfg!(feature = "modules"));
+    for name in ["def", "defsig"] {
+        assert_eq!(forms.contains(name), cfg!(feature = "modules"), "{name}");
+    }
     for name in ["deftype", "defdata"] {
         assert_eq!(
             forms.contains(name),
@@ -173,8 +175,6 @@ mod drift {
         ),
         ("defn-", "refused as a head with a hint to use fn"),
         ("->", "the return arrow separator in defsig"),
-        // TODO: ADR-027 T2 moves defsig into SPECIAL_FORMS and removes this entry.
-        ("defsig", "top-level module signature form pending T2"),
     ];
 
     fn quoted(text: &str) -> impl Iterator<Item = &str> {

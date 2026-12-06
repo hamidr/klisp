@@ -159,7 +159,7 @@ impl Walk {
             "match" => self.match_arms(rest, scope),
             "def" => self.each(after_first.iter().copied(), scope),
             "defsyntax" => self.templates(after_first, scope),
-            "deftype" | "defdata" | "include" | "syntax/text" | "syntax/line" => {}
+            "deftype" | "defdata" | "defsig" | "include" | "syntax/text" | "syntax/line" => {}
             _ => self.each(rest.iter().copied(), scope),
         }
     }
@@ -355,6 +355,17 @@ mod tests {
             "(deftype Lookup (map text int))\n(defdata Shape (Circle float) (keys int))",
             &["deftype", "defdata"],
             &["map", "keys", "Lookup", "Shape", "Circle"],
+        );
+    }
+
+    #[test]
+    fn given_defsig_when_counted_then_only_its_head_counts() {
+        assert_written(
+            "(defsig f [(fn [a] b) (list a) (map text int) (set text) (open {:k int})] -> (io (option b)))",
+            &["defsig"],
+            &[
+                "f", "fn", "a", "b", "list", "map", "set", "open", "->", "io", "option",
+            ],
         );
     }
 

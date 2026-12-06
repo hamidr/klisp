@@ -91,6 +91,8 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "syntax/line",
     #[cfg(feature = "modules")]
     "def",
+    #[cfg(feature = "modules")]
+    "defsig",
     #[cfg(any(feature = "modules", feature = "include"))]
     "deftype",
     #[cfg(any(feature = "modules", feature = "include"))]

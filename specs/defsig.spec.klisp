@@ -1,0 +1,126 @@
+(deftype UserId int)
+(defdata Tag A (B int))
+
+(defsig no-user [] -> (option int))
+(defn no-user [] nil)
+
+(defsig id-int [int] -> int)
+(defn id-int [x] x)
+
+(defn after-sig [x] x)
+(defsig after-sig [text] -> text)
+
+(defsig tag-id [Tag] -> UserId)
+(defn tag-id [t]
+  (match t
+    Tag/A 0
+    (Tag/B n) n))
+
+(defsig same-char [char char] -> bool)
+(defn same-char [a b] (= a b))
+
+(defn char-hint ^char [^char c] c)
+
+(defsig fetch-or [text text] -> (io text))
+(defn fetch-or [k fallback]
+  (match (! (lookup k))
+    nil fallback
+    (some v) v))
+
+(defsig post-wild [text text] -> (io _))
+(defn post-wild [u b]
+  (! (post u b)))
+
+(defsig poly-id [a] -> a)
+(defn poly-id [x] x)
+
+(defsig use-poly-id [] -> [int text])
+(defn use-poly-id [] [(poly-id 1) (poly-id "hi")])
+
+(defsig opt-map [(fn [a] b) (option a)] -> (option b))
+(defn opt-map [f opt]
+  (match opt
+    nil nil
+    (some x) (some (f x))))
+
+(defsig inc-opt [(option int)] -> (option int))
+(defn inc-opt [opt] (opt-map (fn [n] (+ n 1)) opt))
+
+(defsig pos-opt [(option int)] -> (option bool))
+(defn pos-opt [opt] (opt-map (fn [n] (> n 0)) opt))
+
+(defsig get-email [(open {:email text})] -> text)
+(defn get-email [u] (:email u))
+
+(defsig nest [int a] -> int)
+(defn nest [n x]
+  (if (<= n 0)
+    0
+    (+ 1 (nest (- n 1) [x x]))))
+
+(defsig run-nest [int] -> int)
+(defn run-nest [n] (nest n "seed"))
+
+(deftest defsig-concrete-and-disambiguation
+  (testing "disambiguates nil and specializes polymorphic bodies"
+    (signature? "() -> int?" no-user)
+    (signature? "(int) -> int" id-int)
+    (is (= nil (no-user)))
+    (is (= 42 (id-int 42))))
+  (testing "order-independent placement and deftype/defdata types"
+    (signature? "(text) -> text" after-sig)
+    (signature? "(Tag) -> int" tag-id)
+    (is (= "ok" (after-sig "ok")))
+    (is (= 0 (tag-id Tag/A)))
+    (is (= 7 (tag-id (Tag/B 7)))))
+  (testing "char in defsig and ^char hints"
+    (is (= true (same-char \a \a)))
+    (is (= false (same-char \a \b)))
+    (is (= \z (char-hint \z)))
+    (refused? "char" "(defsig bad-char [char] -> char)\n(defn bad-char [c] (+ c 1))")))
+
+(deftest defsig-io-returns
+  (signature? "(text, text) -> (io text)" fetch-or)
+  (signature? "(text, text) -> (io int)" post-wild)
+  (with-commands [(lookup "k1") (some "v1")
+                  (lookup "k2") nil]
+    (is (= "v1" (! (fetch-or "k1" "none"))))
+    (is (= "none" (! (fetch-or "k2" "none")))))
+  (with-commands [(post "u" "b") 201]
+    (is (= 201 (! (post-wild "u" "b"))))))
+
+(deftest defsig-polymorphism-higher-order-open-rows-and-poly-recursion
+  (testing "polymorphic identity and higher-order opt-map"
+    (signature? "() -> (tuple int text)" use-poly-id)
+    (is (= [1 "hi"] (use-poly-id)))
+    (is (= nil (inc-opt nil)))
+    (is (= (some 2) (inc-opt (some 1))))
+    (is (= (some true) (pos-opt (some 5))))
+    (is (= (some false) (pos-opt (some 0)))))
+  (testing "rigid open rows accept wider records from callers"
+    (signature? "({:email text, ...}) -> text" get-email)
+    (is (= "a@b.test" (get-email {:email "a@b.test" :age 30}))))
+  (testing "polymorphic recursion via pre-SCC scheme"
+    (signature? "(int) -> int" run-nest)
+    (is (= 0 (run-nest 0)))
+    (is (= 3 (run-nest 3)))))
+
+(deftest defsig-refusals
+  (testing "rigid polymorphism rejects over-specialization"
+    (refused? "a" "(defsig id [a] -> a)\n(defn id [x] (+ x 1))")
+    (refused? "a" "(defsig opt-map [(fn [a] b) (option a)] -> (option b))\n(defn opt-map [f opt] (match opt nil nil (some x) (some (f (+ x 1)))))")
+    (refused? "b" "(defsig opt-map [(fn [a] b) (option a)] -> (option b))\n(defn opt-map [f opt] (match opt nil nil (some _) (some 1)))"))
+  (testing "rigid open rows reject undeclared fields and open return types"
+    (refused? "age" "(defsig f [(open {:email text})] -> text)\n(defn f [u] (:age u))")
+    (refused? "open" "(defsig f [int] -> (open {:a int}))\n(defn f [x] {:a x})"))
+  (testing "map and set keys must be concrete"
+    (refused? "key" "(defsig f [(map a int)] -> int)\n(defn f [_] 0)")
+    (refused? "set element type" "(defsig f [(set a)] -> int)\n(defn f [_] 0)"))
+  (testing "structural and scope diagnostics"
+    (refused? "no matching" "(defsig ghost [int] -> int)\n(defn real [x] (+ x 1))")
+    (refused? "duplicate" "(defsig f [int] -> int)\n(defsig f [int] -> int)\n(defn f [x] x)")
+    (refused? "declares 2 parameter(s)" "(defsig f [int int] -> int)\n(defn f [x] x)")
+    (refused? "hint" "(defsig f [int] -> int)\n(defn f [^int x] x)")
+    (refused? "hint" "(defsig f [int] -> int)\n(defn f ^int [x] x)")
+    (refused? "Usre" "(deftype User {:email text})\n(defsig f [Usre] -> text)\n(defn f [u] (:email u))")
+    (refused? "defsig" "(defn f [x] (defsig g [int] -> int))")))
