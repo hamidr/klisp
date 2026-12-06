@@ -1,7 +1,7 @@
 ---
 id: ADR-026
 title: Definition-site macro hygiene via origin-tagged template symbols
-status: proposed
+status: accepted
 date: 2026-12-06
 status_date: 2026-12-06
 summary: Free symbols in macro templates resolve at their definition origin, preventing caller shadowing from hijacking macros
