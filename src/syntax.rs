@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
-use crate::edn_codec::{is_blank, write_float};
+use crate::edn_codec::{is_blank, unescape_str, write_float, write_str};
 use clojure_reader::error::{Code, Error as ReadError};
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader, Span};
 use std::fmt::Write;
@@ -587,7 +587,7 @@ impl Forms<'_> {
         if is_eof_node(&node, self.text) {
             return Ok(None);
         }
-        Ok(Some((from_node(&node, self.quotes), node.span.1.ptr)))
+        Ok(Some((from_node(&node, self.quotes)?, node.span.1.ptr)))
     }
 }
 
@@ -856,34 +856,40 @@ fn quote_wrapped(form: Syntax, start: usize, quotes: &[QuotePrefix]) -> Syntax {
     })
 }
 
-fn from_nodes(nodes: &[Node<'_>], quotes: &[QuotePrefix]) -> Vec<Syntax> {
+fn from_nodes(nodes: &[Node<'_>], quotes: &[QuotePrefix]) -> Result<Vec<Syntax>, Diagnostic> {
     nodes.iter().map(|node| from_node(node, quotes)).collect()
 }
 
-fn from_node(node: &Node<'_>, quotes: &[QuotePrefix]) -> Syntax {
+fn from_node(node: &Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnostic> {
     let pos = pos_of(node.span);
     let kind = match &node.kind {
         NodeKind::Int(n) => SyntaxKind::Int(*n),
         NodeKind::Double(x) => SyntaxKind::Float(x.0),
         NodeKind::Bool(b) => SyntaxKind::Bool(*b),
         NodeKind::Char(c) => SyntaxKind::Char(*c),
-        NodeKind::Str(s) => SyntaxKind::Str(Arc::from(*s)),
+        NodeKind::Str(s) => SyntaxKind::Str(Arc::from(
+            unescape_str(s).map_err(|msg| Diagnostic::new(msg, pos))?,
+        )),
         NodeKind::Symbol("unit") => SyntaxKind::Unit,
         NodeKind::Symbol(s) => SyntaxKind::Symbol(Arc::from(*s)),
         NodeKind::Key(k) => SyntaxKind::Key(Arc::from(*k)),
         NodeKind::Nil => SyntaxKind::Nil,
-        NodeKind::List(children, _) => SyntaxKind::List(from_nodes(children, quotes)),
-        NodeKind::Vector(children, _) => SyntaxKind::Vector(from_nodes(children, quotes)),
-        NodeKind::Set(children, _) => SyntaxKind::Set(from_nodes(children, quotes)),
+        NodeKind::List(children, _) => SyntaxKind::List(from_nodes(children, quotes)?),
+        NodeKind::Vector(children, _) => SyntaxKind::Vector(from_nodes(children, quotes)?),
+        NodeKind::Set(children, _) => SyntaxKind::Set(from_nodes(children, quotes)?),
         NodeKind::Map(entries, _) => SyntaxKind::Map(
             entries
                 .iter()
-                .map(|(k, v)| (from_node(k, quotes), from_node(v, quotes)))
-                .collect(),
+                .map(|(k, v)| Ok((from_node(k, quotes)?, from_node(v, quotes)?)))
+                .collect::<Result<Vec<_>, Diagnostic>>()?,
         ),
         _ => SyntaxKind::Unsupported,
     };
-    quote_wrapped(Syntax::new(kind, pos), node.span.0.ptr, quotes)
+    Ok(quote_wrapped(
+        Syntax::new(kind, pos),
+        node.span.0.ptr,
+        quotes,
+    ))
 }
 
 /// Parses exactly one klisp s-expression form from `source` under `limits`
@@ -1043,10 +1049,4 @@ fn write_char(out: &mut String, c: char) {
             out.push(c);
         }
     }
-}
-
-fn write_str(out: &mut String, s: &str) {
-    out.push('"');
-    out.push_str(s);
-    out.push('"');
 }

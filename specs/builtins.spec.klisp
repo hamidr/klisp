@@ -58,6 +58,12 @@
     (is (= "a-b-c" (dashify "a b c")))
     (is (= "<x>x" (str "<" "x" ">" "x")))
     (is (= "" (str))))
+  (testing "string escapes"
+    (is (= '(\a \newline \b) (chars "a\nb")))
+    (is (= '(\tab) (chars "\t")))
+    (is (= "a\nb" (str '(\a \newline \b))))
+    (is (= "a\"b" (str '(\a \" \b))))
+    (is (= "a\\b" (str '(\a \\ \b)))))
   (testing "some, is_nil, and option match"
     (is (= true (is_nil (car (chars "")))))
     (is (= false (is_nil (car (chars "x")))))

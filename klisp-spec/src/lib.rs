@@ -357,9 +357,7 @@ pub struct Report {
 /// answers: `(is expr)` passes when `expr` is `true`, and in
 /// `(is (= <literal> expr))` the expected side is never evaluated by klisp; the
 /// runner reads its source text, refuses anything but a literal, builds the
-/// value in Rust and compares it with `Value` equality. Until ADR-025 settles
-/// string escapes, `(is (= ...))` compares raw text literals while `signature?`
-/// and `refused?` decode escapes.
+/// value in Rust and compares it with `Value` equality.
 ///
 /// A `deftest` passes only when it records at least one assertion: an
 /// answered `is`, `signature?`, `refused?`, `runtime-error?` or `fails?`, or a
@@ -376,9 +374,8 @@ pub struct Report {
 /// expected text. The spec dialect reserves the runner's names (see
 /// Reserved names below), so a `<source>` that defines or binds one is
 /// refused for that reason, with a diagnostic saying the name is reserved.
-/// Both arguments of each must be text literals; the runner
-/// decodes their `\"`, `\\`, `\n`, `\r` and `\t` escapes and rejects anything
-/// else, and empty diagnostic text, as [`FailureKind::NotLiteral`].
+/// Both arguments of each must be text literals; non-text literals and empty
+/// diagnostic text fail as [`FailureKind::NotLiteral`].
 ///
 /// `(runtime-error? "<message text>" expr)` may appear only directly in a
 /// `deftest`, or directly in a `testing` or `with-fuel` block that is itself
@@ -434,7 +431,7 @@ pub struct Report {
 /// `(some <literal>)` answers present (and nests for option-of-option or
 /// options inside tuples and records), and any other literal is wrapped as
 /// `(some <literal>)`. Literals are built in Rust as for
-/// `(is (= <literal> expr))`, so text escapes stay raw on both sides. The body must issue exactly the scripted commands in order, compared
+/// `(is (= <literal> expr))`. The body must issue exactly the scripted commands in order, compared
 /// by name and argument values; the runner's own `spec/` commands, from
 /// assertions inside the body, never count. The form returns the body's last
 /// value. A different or extra command stops the `deftest` with

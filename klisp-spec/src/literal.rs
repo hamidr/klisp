@@ -14,29 +14,9 @@ pub(crate) fn expected_value(text: &str) -> Result<Value, String> {
 
 pub(crate) fn text_literal(text: &str) -> Result<String, String> {
     match expected_value(text)? {
-        Value::Text(raw) => unescape(&raw),
+        Value::Text(s) => Ok(s.to_string()),
         _ => Err(format!("`{text}` is not a text literal")),
     }
-}
-
-pub(crate) fn unescape(raw: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some('t') => out.push('\t'),
-            other => return Err(format!("`\\{}` is not a text escape", other.unwrap_or(' '))),
-        }
-    }
-    Ok(out)
 }
 
 pub(crate) fn symbol_name(text: &str) -> Result<&str, String> {

@@ -108,11 +108,9 @@ fn includes(forms: &[(Syntax, u32)]) -> Vec<(String, u32)> {
         .collect()
 }
 
-// TODO: klisp hands its loader the raw, undecoded literal text; when ADR-025
-// decodes include paths at read time, decode here in the same change.
 fn include_target(target: &Syntax) -> Option<String> {
     match &target.kind {
-        SyntaxKind::Str(raw) => Some(raw.to_string()),
+        SyntaxKind::Str(path) => Some(path.to_string()),
         _ => None,
     }
 }
@@ -180,7 +178,7 @@ mod tests {
      {
         let loader = |name: &str| -> Result<String, String> {
             match name {
-                "a\\\\b.klisp" => Ok("(include \"gone.klisp\")\n".to_string()),
+                "a\\b.klisp" => Ok("(include \"gone.klisp\")\n".to_string()),
                 other => Err(format!("`{other}` not found")),
             }
         };
@@ -192,10 +190,10 @@ mod tests {
         );
 
         let names: Vec<&str> = closure.files().map(|file| file.name.as_str()).collect();
-        assert_eq!(names, vec!["one.spec.klisp", "a\\\\b.klisp"]);
+        assert_eq!(names, vec!["one.spec.klisp", "a\\b.klisp"]);
         assert_eq!(closure.unread.len(), 1);
         let unread = &closure.unread[0];
-        assert_eq!(unread.file, "a\\\\b.klisp");
+        assert_eq!(unread.file, "a\\b.klisp");
         assert_eq!(unread.failure.line, 1);
         assert_eq!(unread.failure.assertion, "(include \"gone.klisp\")");
         assert!(

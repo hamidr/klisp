@@ -740,6 +740,109 @@ fn given_syntax_text_and_syntax_line_when_typed_then_the_results_are_text_and_in
     assert_eq!(line.signature().to_string(), "() -> int");
 }
 
+#[test]
+fn given_string_literals_with_reader_escapes_when_parsed_and_evaluated_then_each_decodes() {
+    use crate::SyntaxKind;
+
+    let cases = [
+        (r#""\t""#, "\t"),
+        (r#""\r""#, "\r"),
+        (r#""\n""#, "\n"),
+        (r#""\\""#, "\\"),
+        (r#""\"""#, "\""),
+        (r#""a\"b""#, "a\"b"),
+        (r#""a\tb\rc\nd\\e\"f""#, "a\tb\rc\nd\\e\"f"),
+    ];
+    for (src, expected) in cases {
+        let form = parsed(src);
+        assert!(
+            matches!(&form.kind, SyntaxKind::Str(s) if s.as_ref() == expected),
+            "parse_form({src}) = {:?}, expected {expected:?}",
+            form.kind
+        );
+        let f = crate::declare("lit", &format!("(fn [] {src})")).expect("declare");
+        let out = f
+            .call(&[], &crate::Limits::unbounded(crate::DEFAULT_FUEL))
+            .result
+            .expect("call");
+        assert_eq!(out, Value::text(expected), "eval({src})");
+    }
+
+    let eq_host = crate::declare("eq_host", r#"(fn [host] (= "a\nb" host))"#).expect("declare");
+    let out = eq_host
+        .call(
+            &[Value::text("a\nb")],
+            &crate::Limits::unbounded(crate::DEFAULT_FUEL),
+        )
+        .result
+        .expect("call");
+    assert_eq!(out, Value::Bool(true));
+
+    let len_check = crate::declare("q", r#"(fn [] "a\"b")"#).expect("declare");
+    let Value::Text(quoted) = len_check
+        .call(&[], &crate::Limits::unbounded(crate::DEFAULT_FUEL))
+        .result
+        .expect("call")
+    else {
+        panic!("expected text");
+    };
+    assert_eq!(quoted.len(), 3);
+}
+
+#[test]
+fn given_string_literals_with_unsupported_escapes_when_parsed_then_they_are_refused() {
+    for src in [
+        r#""\u0041""#,
+        r#""\b""#,
+        r#""\f""#,
+        r#""\q""#,
+        r#""\0""#,
+        r#""\101""#,
+    ] {
+        assert!(
+            crate::parse_form(src, crate::SourceLimits::default()).is_err(),
+            "expected `{src}` to be refused"
+        );
+    }
+}
+
+#[test]
+fn given_escaped_string_literals_when_formatted_then_they_reparse_and_syntax_text_matches_source() {
+    for lit in [
+        r#""\t""#,
+        r#""\r""#,
+        r#""\n""#,
+        r#""\\""#,
+        r#""\"""#,
+        r#""a\"b""#,
+        r#""a\nb""#,
+    ] {
+        let original = parsed(lit);
+        let formatted = crate::format_syntax(&original);
+        assert_eq!(formatted, lit, "format_syntax({lit})");
+        let reparsed = parsed(&formatted);
+        assert!(
+            syntax_kind_eq(&original.kind, &reparsed.kind),
+            "reparse mismatch for {lit}: {:?} vs {:?}",
+            original.kind,
+            reparsed.kind
+        );
+
+        let f = crate::declare("st", &format!("(fn [] (syntax/text {lit}))")).expect("declare");
+        let out = f
+            .call(&[], &crate::Limits::unbounded(crate::DEFAULT_FUEL))
+            .result
+            .expect("call");
+        assert_eq!(out, Value::text(lit), "syntax/text({lit})");
+    }
+
+    let multiline = "\"a\nb\"";
+    let original = parsed(multiline);
+    let formatted = crate::format_syntax(&original);
+    assert_eq!(formatted, r#""a\nb""#);
+    assert!(syntax_kind_eq(&original.kind, &parsed(&formatted).kind));
+}
+
 fn parsed(source: &str) -> crate::Syntax {
     crate::parse_form(source, crate::SourceLimits::default())
         .unwrap_or_else(|d| panic!("{}", d.render("parse", source)))

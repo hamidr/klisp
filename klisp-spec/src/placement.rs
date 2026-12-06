@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use klisp::{Syntax, SyntaxKind};
 
 use crate::closure::{Closure, SourceFile, call_parts};
-use crate::literal::unescape;
 use crate::reserved::runner_names_written;
 use crate::{Failure, FailureKind, FileFailure};
 
@@ -203,7 +202,7 @@ impl Walk {
 
 fn label_text(label: &Syntax) -> String {
     match &label.kind {
-        SyntaxKind::Str(raw) => unescape(raw).unwrap_or_else(|_| raw.to_string()),
+        SyntaxKind::Str(text) => text.to_string(),
         _ => syntax_text(label),
     }
 }

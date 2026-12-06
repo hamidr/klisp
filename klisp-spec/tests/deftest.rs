@@ -931,14 +931,14 @@ fn given_runtime_error_under_let_in_a_fixture_macro_template_when_run_then_the_f
 }
 
 #[test]
-fn given_an_include_name_with_an_escape_sequence_when_run_then_the_walk_reads_the_raw_name_as_klisp_does()
+fn given_an_include_name_with_an_escape_sequence_when_run_then_the_walk_reads_the_decoded_name_as_klisp_does()
  {
     let file = run_file(
-        "runtime-error-raw-include",
+        "runtime-error-decoded-include",
         &Dialect::new(),
         "(include \"a\\\\b.klisp\")\n(deftest t\n  (is (= 2 (w))))",
         &[(
-            "a\\\\b.klisp",
+            "a\\b.klisp",
             "(def w (fn [] (runtime-error? \"x\" (+ 1 1))))\n",
         )],
     );
@@ -947,7 +947,7 @@ fn given_an_include_name_with_an_escape_sequence_when_run_then_the_walk_reads_th
     assert_eq!(
         file.failures,
         vec![misplaced_in(
-            "a\\\\b.klisp",
+            "a\\b.klisp",
             "(runtime-error? \"x\" (+ 1 1))",
             1
         )]
