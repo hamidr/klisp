@@ -961,7 +961,9 @@ pub(crate) fn parse_declaration_forms_with(
     Ok((defs, body))
 }
 
-pub(crate) fn format_syntax(node: &Syntax) -> String {
+/// Formats a parsed [`Syntax`] form into its canonical klisp text (the same
+/// representation produced by `(syntax/text ...)`).
+pub fn format_syntax(node: &Syntax) -> String {
     let mut out = String::new();
     write_syntax(&mut out, node);
     out

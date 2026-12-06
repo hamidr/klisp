@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::fmt::Write;
 
 use klisp::{Syntax, SyntaxKind};
 
@@ -209,97 +208,11 @@ fn label_text(label: &Syntax) -> String {
     }
 }
 
-pub(crate) fn syntax_text(node: &Syntax) -> String {
-    let mut out = String::new();
-    write_syntax(&mut out, node);
-    out
-}
-
-fn write_syntax(out: &mut String, node: &Syntax) {
-    match &node.kind {
-        SyntaxKind::Int(n) => {
-            let _ = write!(out, "{n}");
-        }
-        SyntaxKind::Float(x) => {
-            let text = x.to_string();
-            out.push_str(&text);
-            if !text.contains(['.', 'e', 'E']) {
-                out.push_str(".0");
-            }
-        }
-        SyntaxKind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        SyntaxKind::Char(c) => write_char(out, *c),
-        SyntaxKind::Str(raw) => {
-            let _ = write!(out, "\"{raw}\"");
-        }
-        SyntaxKind::Symbol(name) => out.push_str(name),
-        SyntaxKind::Key(raw) => {
-            if !raw.starts_with(':') {
-                out.push(':');
-            }
-            out.push_str(raw);
-        }
-        SyntaxKind::Unit => out.push_str("unit"),
-        SyntaxKind::Nil | SyntaxKind::Unsupported => out.push_str("nil"),
-        SyntaxKind::Quote(inner) => {
-            out.push('\'');
-            write_syntax(out, inner);
-        }
-        SyntaxKind::List(items) => write_delimited(out, "(", ")", items),
-        SyntaxKind::Vector(items) => write_delimited(out, "[", "]", items),
-        SyntaxKind::Set(items) => write_delimited(out, "#{", "}", items),
-        SyntaxKind::Map(entries) => {
-            out.push('{');
-            for (i, (key, value)) in entries.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_syntax(out, key);
-                out.push(' ');
-                write_syntax(out, value);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn write_delimited(out: &mut String, open: &str, close: &str, items: &[Syntax]) {
-    out.push_str(open);
-    let mut attach_next = false;
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 && !attach_next {
-            out.push(' ');
-        }
-        write_syntax(out, item);
-        attach_next =
-            matches!(&item.kind, SyntaxKind::Symbol(s) if matches!(s.as_ref(), "^" | "'"));
-    }
-    out.push_str(close);
-}
-
-fn write_char(out: &mut String, c: char) {
-    match c {
-        ' ' => out.push_str("\\space"),
-        '\n' => out.push_str("\\newline"),
-        '\t' => out.push_str("\\tab"),
-        '\r' => out.push_str("\\return"),
-        '\x08' => out.push_str("\\backspace"),
-        '\x0c' => out.push_str("\\formfeed"),
-        c if c.is_control() => {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-        }
-        c => {
-            out.push('\\');
-            out.push(c);
-        }
-    }
-}
+pub(crate) use klisp::format_syntax as syntax_text;
 
 #[cfg(test)]
 mod tests {
-    use klisp::{Limits, SourceLimits, Value, declare, parse_form};
-
-    use super::syntax_text;
+    use klisp::{Limits, SourceLimits, Value, declare, format_syntax, parse_form};
 
     fn klisp_text(form: &str) -> String {
         let function = declare("text", &format!("(fn [] (syntax/text {form}))")).unwrap();
@@ -331,7 +244,7 @@ mod tests {
         ] {
             let parsed = parse_form(form, SourceLimits::default())
                 .unwrap_or_else(|diagnostic| panic!("`{form}` does not parse: {diagnostic:?}"));
-            assert_eq!(syntax_text(&parsed), klisp_text(form), "for `{form}`");
+            assert_eq!(format_syntax(&parsed), klisp_text(form), "for `{form}`");
         }
     }
 }

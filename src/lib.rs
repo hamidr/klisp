@@ -73,8 +73,8 @@ pub use module::read_confined_file;
 pub use module::{declare_module, Module};
 pub use signature::{BoundaryType, KeyType, Signature};
 pub use syntax::{
-    inspect_form, parse_form, scan_balanced_form, FormInfo, SourceLimits, Syntax, SyntaxKind,
-    DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES,
+    format_syntax, inspect_form, parse_form, scan_balanced_form, FormInfo, SourceLimits, Syntax,
+    SyntaxKind, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES,
 };
 #[cfg(feature = "pipe")]
 pub use value::{
