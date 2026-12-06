@@ -1,7 +1,7 @@
 ---
 id: ADR-027
 title: Top-level defsig function signatures with rigid type variables
-status: proposed
+status: accepted
 date: 2026-12-06
 status_date: 2026-12-06
 summary: Add Haskell-style top-level (defsig name [P...] -> R) signatures with function types and rigid type variables
