@@ -66,6 +66,31 @@ impl<'a> Reservation<'a> {
     }
 }
 
+pub(crate) const SPECIAL_FORMS: &[&str] = &[
+    "fn",
+    "let",
+    "loop",
+    "recur",
+    "if",
+    "cond",
+    "match",
+    "and",
+    "or",
+    "partial",
+    "syntax/text",
+    "syntax/line",
+    #[cfg(feature = "modules")]
+    "def",
+    #[cfg(any(feature = "modules", feature = "include"))]
+    "deftype",
+    #[cfg(any(feature = "modules", feature = "include"))]
+    "defdata",
+    #[cfg(feature = "include")]
+    "include",
+    #[cfg(feature = "macros")]
+    "defsyntax",
+];
+
 #[cfg(any(feature = "modules", feature = "include"))]
 const BUILTIN_TYPE_NAMES: &[&str] = &[
     "int", "float", "text", "bool", "unit", "option", "list", "map", "set", "io", "pipe", "open",

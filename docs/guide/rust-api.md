@@ -14,6 +14,16 @@ application. For full type signatures and rustdoc comments, run
   (`modules` feature): compile a multi-function module and return its exported
   boundary functions.
 
+## Language names
+
+- `builtin_names()`: every builtin function name this build resolves; the
+  `io/` and `pipe/` names appear only with their features.
+- `special_forms()`: every special form this build reads by name (`fn`,
+  `let`, `if`, `match`, ... and, per feature, `def`, `deftype`, `defdata`,
+  `include`, `defsyntax`).
+
+Prelude macros are not listed there: read them from `Dialect::preludes()`.
+
 ## Configuring a `Dialect`
 
 `Dialect::new()` starts with zero commands, zero preludes, and default source

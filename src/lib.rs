@@ -39,6 +39,8 @@ mod lower_tests;
 mod macro_tests;
 #[cfg(all(test, any(feature = "modules", feature = "include")))]
 mod module_tests;
+#[cfg(test)]
+mod names_tests;
 #[cfg(all(test, feature = "modules"))]
 mod reserve_tests;
 #[cfg(test)]
@@ -556,6 +558,33 @@ pub enum CallError {
 pub struct CallOutcome {
     pub result: Result<Value, CallError>,
     pub fuel_used: u64,
+}
+
+/// Every builtin function name this build resolves, such as `+`, `car`,
+/// `set/conj`, `io/done` (`io`) or `pipe/map` (`pipe`): only the names the
+/// enabled Cargo features compile in. Prelude macros and host commands are
+/// not builtins; read a dialect's macros from `Dialect::preludes` (`macros`)
+/// and its commands from `Dialect::commands` (`io`).
+///
+/// ```
+/// assert!(klisp::builtin_names().any(|name| name == "car"));
+/// ```
+pub fn builtin_names() -> impl Iterator<Item = &'static str> {
+    builtins::names()
+}
+
+/// Every special form this build reads by name instead of calling: the
+/// expression forms (`fn`, `let`, `loop`, `recur`, `if`, `cond`, `match`,
+/// `and`, `or`, `partial`, `syntax/text`, `syntax/line`) and the top-level
+/// forms the enabled Cargo features compile in (`def` with `modules`,
+/// `deftype` and `defdata` with `modules` or `include`, `include` with
+/// `include`, `defsyntax` with `macros`).
+///
+/// ```
+/// assert!(klisp::special_forms().any(|name| name == "if"));
+/// ```
+pub fn special_forms() -> impl Iterator<Item = &'static str> {
+    lower::SPECIAL_FORMS.iter().copied()
 }
 
 /// Declares a pure function using the default empty [`Dialect`].

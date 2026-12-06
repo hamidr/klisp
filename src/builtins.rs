@@ -253,6 +253,10 @@ const TABLE: &[(&str, Builtin)] = &[
     ("reverse", Builtin::Reverse),
 ];
 
+pub(crate) fn names() -> impl Iterator<Item = &'static str> {
+    TABLE.iter().map(|(name, _)| *name)
+}
+
 impl Builtin {
     pub(crate) fn from_name(name: &str) -> Option<Builtin> {
         TABLE.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
