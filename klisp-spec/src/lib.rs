@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use klisp::{Dialect, read_confined_file};
 
+use closure::Closure;
+
 mod closure;
 mod deftest;
 mod harness;
@@ -599,6 +601,7 @@ fn run_spec_file(
     let source = std::fs::read_to_string(&path)?;
     let relative = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
     let name = module_name(&relative);
+    let closure = Closure::load(&name, &source, dialect.source_limits(), fixture);
     let (outcome, tests, failures) = match klisp::declare_module(dialect, &name, &source) {
         Ok(module) => {
             let functions = module
@@ -607,7 +610,7 @@ fn run_spec_file(
                 .map(|(name, function)| (name, Arc::new(function)))
                 .collect();
             let (tests, failures) =
-                deftest::run_deftests(dialect, &name, &functions, &source, fixture);
+                deftest::run_deftests(dialect, &name, &functions, &source, &closure);
             (Outcome::Declared, tests, failures)
         }
         Err(diagnostic) => (

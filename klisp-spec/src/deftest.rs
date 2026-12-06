@@ -91,16 +91,15 @@ pub(crate) fn run_deftests(
     name: &str,
     functions: &BTreeMap<String, Arc<CompiledFn>>,
     source: &str,
-    loader: &dyn Fn(&str) -> Result<String, String>,
+    closure: &Closure,
 ) -> (Vec<TestReport>, Vec<FileFailure>) {
-    let closure = Closure::load(name, source, dialect.source_limits(), loader);
-    let taken = taken_names(dialect, &closure);
+    let taken = taken_names(dialect, closure);
     let Placement {
         deftests: mut misplaced,
         outside,
         direct_stubs,
         reserved_written,
-    } = misplaced_forms(&closure);
+    } = misplaced_forms(closure);
     let spec = Spec {
         dialect,
         name,
@@ -144,16 +143,25 @@ struct Spec<'a> {
     direct_stubs: &'a DirectStubs,
 }
 
-fn not_run(forms: &[(Syntax, u32)]) -> Vec<TestReport> {
+fn each_written(
+    forms: &[(Syntax, u32)],
+    mut outcome: impl FnMut(&str, u32) -> TestOutcome,
+) -> Vec<TestReport> {
     forms
         .iter()
         .filter_map(|(form, line)| Some((deftest_parts(form)?.0, *line)))
         .map(|(name, line)| TestReport {
-            outcome: error_outcome(&name, line, NOT_RUN.to_string()),
+            outcome: outcome(&name, line),
             name,
             line,
         })
         .collect()
+}
+
+fn not_run(forms: &[(Syntax, u32)]) -> Vec<TestReport> {
+    each_written(forms, |name, line| {
+        error_outcome(name, line, NOT_RUN.to_string())
+    })
 }
 
 fn written_deftests(
@@ -162,26 +170,17 @@ fn written_deftests(
     deftests: &BTreeMap<&str, &Arc<CompiledFn>>,
     misplaced: &mut BTreeMap<String, Vec<Failure>>,
 ) -> Vec<TestReport> {
-    forms
-        .iter()
-        .filter_map(|(form, line)| Some((deftest_parts(form)?.0, *line)))
-        .map(|(name, line)| {
-            let outcome = match (misplaced.remove(&name), deftests.get(name.as_str())) {
-                (Some(failures), _) => TestOutcome::Failed(failures),
-                (None, Some(function)) => DeftestRun::new(spec, &name, line).run(function),
-                (None, None) => error_outcome(
-                    &name,
-                    line,
-                    format!("`(deftest {name} ...)` compiled to no deftest function"),
-                ),
-            };
-            TestReport {
+    each_written(forms, |name, line| {
+        match (misplaced.remove(name), deftests.get(name)) {
+            (Some(failures), _) => TestOutcome::Failed(failures),
+            (None, Some(function)) => DeftestRun::new(spec, name, line).run(function),
+            (None, None) => error_outcome(
                 name,
                 line,
-                outcome,
-            }
-        })
-        .collect()
+                format!("`(deftest {name} ...)` compiled to no deftest function"),
+            ),
+        }
+    })
 }
 
 fn macro_deftests(
@@ -879,6 +878,7 @@ mod tests {
     };
 
     use super::{DeftestRun, Spec, run_deftests, spec_dialect};
+    use crate::closure::Closure;
     use crate::meter::Meter;
     use crate::{Failure, FailureKind, TestOutcome};
 
@@ -898,13 +898,10 @@ mod tests {
         let no_fixtures =
             |name: &str| -> Result<String, String> { Err(format!("`{name}` not found")) };
 
-        let (reports, failures) = run_deftests(
-            &dialect,
-            "one",
-            &BTreeMap::new(),
-            "(deftest shadowed\n  (is true))",
-            &no_fixtures,
-        );
+        let source = "(deftest shadowed\n  (is true))";
+        let closure = Closure::load("one", source, dialect.source_limits(), &no_fixtures);
+
+        let (reports, failures) = run_deftests(&dialect, "one", &BTreeMap::new(), source, &closure);
 
         assert_eq!(failures, vec![]);
         assert_eq!(reports.len(), 1);
