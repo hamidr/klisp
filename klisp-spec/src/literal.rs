@@ -100,19 +100,26 @@ fn map_value(entries: &[(Syntax, Syntax)]) -> Result<Value, String> {
         })
         .collect();
     if fields.is_empty() {
-        let pairs = entries
-            .iter()
-            .map(|(key, value)| Ok((literal_key(key)?, literal_value(value)?)))
-            .collect::<Result<Vec<_>, String>>()?;
+        let mut pairs = BTreeMap::new();
+        for (key, value) in entries {
+            let k = literal_key(key)?;
+            let v = literal_value(value)?;
+            if pairs.insert(k.clone(), v).is_some() {
+                return Err(format!("duplicate map key `{k}`"));
+            }
+        }
         return Ok(Value::map(pairs));
     }
     if fields.len() != entries.len() {
         return Err("a literal cannot mix keyword and non-keyword keys".to_string());
     }
-    let record = fields
-        .into_iter()
-        .map(|(name, value)| Ok((Arc::from(name), literal_value(value)?)))
-        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let mut record = BTreeMap::new();
+    for (name, value) in fields {
+        let v = literal_value(value)?;
+        if record.insert(Arc::from(name), v).is_some() {
+            return Err(format!("duplicate record field `:{name}`"));
+        }
+    }
     Ok(Value::record(record))
 }
 
@@ -230,5 +237,38 @@ mod tests {
 
         assert_eq!(expected, right);
         assert_ne!(expected, wrong);
+    }
+
+    #[test]
+    fn given_duplicate_record_or_map_keys_when_decoded_then_they_are_rejected() {
+        let rec_err = expected_value("{:a 1 :a 2}").unwrap_err();
+        assert!(
+            rec_err.contains("duplicate record field `:a`"),
+            "unexpected error: {rec_err}"
+        );
+
+        let nested_rec_err = expected_value("[1 {:x 1 :y 2 :x 3}]").unwrap_err();
+        assert!(
+            nested_rec_err.contains("duplicate record field `:x`"),
+            "unexpected error: {nested_rec_err}"
+        );
+
+        let int_map_err = expected_value("{1 \"a\" 1 \"b\"}").unwrap_err();
+        assert!(
+            int_map_err.contains("duplicate map key `1`"),
+            "unexpected error: {int_map_err}"
+        );
+
+        let text_map_err = expected_value("{\"k\" 1 \"k\" 2}").unwrap_err();
+        assert!(
+            text_map_err.contains("duplicate map key `\"k\"`"),
+            "unexpected error: {text_map_err}"
+        );
+
+        let char_map_err = expected_value("{\\a 1 \\a 2}").unwrap_err();
+        assert!(
+            char_map_err.contains("duplicate map key `\\a`"),
+            "unexpected error: {char_map_err}"
+        );
     }
 }
