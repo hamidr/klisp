@@ -1947,3 +1947,45 @@ fn given_a_deftest_with_assertions_inside_a_loop_when_run_then_it_compiles_and_p
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
 }
+
+#[test]
+fn given_a_deftest_reached_through_include_when_run_then_it_reports_include_or_macro_at_the_include_line()
+ {
+    let dir = fresh_dir("included-deftest");
+    fs::write(
+        dir.join("fixture.klisp"),
+        "(deftest from-fixture (is (= 1 1)))",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.spec.klisp"),
+        "(def x (fn [] 1))\n(include \"fixture.klisp\")\n(deftest local (is (= 1 (x))))",
+    )
+    .unwrap();
+
+    let report = run(&Dialect::new(), &dir).unwrap();
+    let tests = &report.files[0].tests;
+    assert_eq!(tests.len(), 2);
+    let from_fixture = tests.iter().find(|t| t.name == "from-fixture").unwrap();
+    let local = tests.iter().find(|t| t.name == "local").unwrap();
+    assert_eq!(local.outcome, TestOutcome::Passed);
+    assert_eq!(from_fixture.line, 2);
+    let [
+        Failure {
+            kind: FailureKind::Error(msg),
+            line,
+            ..
+        },
+    ] = failures(from_fixture)
+    else {
+        panic!(
+            "expected single error failure, got {:?}",
+            from_fixture.outcome
+        );
+    };
+    assert_eq!(*line, 2);
+    assert!(
+        msg.contains("came from an include or a macro"),
+        "unexpected error: {msg}"
+    );
+}

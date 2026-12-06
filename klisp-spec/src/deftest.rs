@@ -217,6 +217,19 @@ fn macro_deftests(
     deftests: &BTreeMap<&str, &Arc<CompiledFn>>,
     written: &[TestReport],
 ) -> Vec<TestReport> {
+    let first_include = forms
+        .iter()
+        .find(|(form, _)| {
+            matches!(
+                &form.kind,
+                SyntaxKind::List(items)
+                    if matches!(
+                        items.first(),
+                        Some(Syntax { kind: SyntaxKind::Symbol(head), .. }) if head.as_ref() == "include"
+                    )
+            )
+        })
+        .map(|(_, line)| *line);
     deftests
         .keys()
         .filter(|name| !written.iter().any(|report| report.name == **name))
@@ -224,7 +237,9 @@ fn macro_deftests(
             let line = forms
                 .iter()
                 .find(|(form, _)| mentions(form, name))
-                .map_or(1, |(_, line)| *line);
+                .map(|(_, line)| *line)
+                .or(first_include)
+                .unwrap_or(1);
             TestReport {
                 name: (*name).to_string(),
                 line,
@@ -232,7 +247,7 @@ fn macro_deftests(
                     name,
                     line,
                     format!(
-                        "deftest `{name}` was produced by a macro; write `deftest` at the top level of the spec file"
+                        "deftest `{name}` came from an include or a macro; write `deftest` at the top level of the spec file"
                     ),
                 ),
             }
