@@ -1,7 +1,7 @@
 ---
 id: ADR-026
 title: Definition-site macro hygiene via origin-tagged template symbols
-status: implementing
+status: implemented
 date: 2026-12-06
 status_date: 2026-12-06
 summary: Free symbols in macro templates resolve at their definition origin, preventing caller shadowing from hijacking macros
@@ -140,8 +140,8 @@ does not reserve those names.
 - [x] T1 Add crate-internal `SymbolOrigin` (`User`, `Module`, `Prelude`) on `Syntax` (`src/syntax.rs`), tag template-introduced free symbols in `src/macros.rs` (preserving `?pat` origins and binder alpha-renaming, and restricting `Prelude`-tagged call heads to prelude `MacroDef`s with `user_source.is_none()`), propagate origin through `ast::Kind::Var` (`src/ast.rs`, `src/lower.rs`), and resolve symbols by origin in `src/typer.rs` and `src/bytecode.rs`, with tests for prelude isolation (`when_let`, `if_let`, `as->`, `io/do`, prelude helper macro delegation) and module macro isolation
 - [x] T2 Narrow `klisp-spec` reservations (`klisp-spec/src/reserved.rs`, `klisp-spec/src/lib.rs`, `klisp-spec/tests/reserved.rs`) to only the 10 DSL entry points (`deftest`, `testing`, `is`, `signature?`, `refused?`, `runtime-error?`, `fails?`, `with-commands`, `with-stubs`, `with-fuel`), dropping the 12 core/builtin names, and add tests including a spec that binds a local `some` around `fails?` and `is` (after: T1)
 - [x] T3 Document definition-site macro resolution in `docs/guide/macros.md` and document the plain-text origin caveat on `CompiledFn::expanded()` and `artifact_expanded_text`, verified by `cargo test --doc --all-features` (after: T1)
-- [ ] G1 Zero-feature and all-features quality: `cargo fmt -- --check`, `cargo fmt --manifest-path klisp-spec/Cargo.toml -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets --all-features -- -D warnings` exit 0 under `nix develop -c` (after: T2, T3)
-- [ ] G2 Prelude isolation: `nix develop -c cargo test --all-features` passes tests showing that shadowing `some`, `let`, or `+` in a caller `let` or module `def` does not hijack `STANDARD_PRELUDE` macros (`when_let`, `if_let`, `as->`, `io/do`) (after: T1)
-- [ ] G3 Module macro isolation: `nix develop -c cargo test --all-features` passes a test showing a module `defsyntax` calling a module helper `def` is not captured by a caller `let` of the same name, while its `?arg` still sees the caller's local (after: T1)
-- [ ] G4 `klisp-spec` narrowed reservations: `nix develop -c cargo test --manifest-path klisp-spec/Cargo.toml --all-features` passes with only DSL entry names in `reserve_names`, including a spec that binds a local `some` around `fails?` and `is` (after: T2)
-- [ ] G5 Docs: `nix develop -c cargo test --doc --all-features` passes with `docs/guide/macros.md` documenting definition-site resolution and `CompiledFn::expanded()` / `artifact_expanded_text` documenting the plain-text origin caveat (after: T3)
+- [x] G1 Zero-feature and all-features quality: `cargo fmt -- --check`, `cargo fmt --manifest-path klisp-spec/Cargo.toml -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets --all-features -- -D warnings` exit 0 under `nix develop -c` (after: T2, T3)
+- [x] G2 Prelude isolation: `nix develop -c cargo test --all-features` passes tests showing that shadowing `some`, `let`, or `+` in a caller `let` or module `def` does not hijack `STANDARD_PRELUDE` macros (`when_let`, `if_let`, `as->`, `io/do`) (after: T1)
+- [x] G3 Module macro isolation: `nix develop -c cargo test --all-features` passes a test showing a module `defsyntax` calling a module helper `def` is not captured by a caller `let` of the same name, while its `?arg` still sees the caller's local (after: T1)
+- [x] G4 `klisp-spec` narrowed reservations: `nix develop -c cargo test --manifest-path klisp-spec/Cargo.toml --all-features` passes with only DSL entry names in `reserve_names`, including a spec that binds a local `some` around `fails?` and `is` (after: T2)
+- [x] G5 Docs: `nix develop -c cargo test --doc --all-features` passes with `docs/guide/macros.md` documenting definition-site resolution and `CompiledFn::expanded()` / `artifact_expanded_text` documenting the plain-text origin caveat (after: T3)
