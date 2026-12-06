@@ -171,12 +171,12 @@ fn expand_reserving<'a>(
                     item.pos,
                 ));
             }
-            let def = parse_defsyntax(&item)?;
+            let def = parse_defsyntax(&item, true)?;
             macros.insert(Arc::clone(&def.name), def);
         }
     }
     for (source, item) in local_defs {
-        let mut def = parse_defsyntax(item)?;
+        let mut def = parse_defsyntax(item, false)?;
         def.user_source = Some(Arc::from(source));
         macros.insert(Arc::clone(&def.name), def);
     }
@@ -229,7 +229,7 @@ fn collect_symbols(node: &Syntax, out: &mut HashSet<Arc<str>>) {
     }
 }
 
-fn parse_defsyntax(form: &Syntax) -> Result<MacroDef, Diagnostic> {
+fn parse_defsyntax(form: &Syntax, is_prelude: bool) -> Result<MacroDef, Diagnostic> {
     let SyntaxKind::List(items) = &form.kind else {
         return Err(Diagnostic::new("expected a defsyntax form", form.pos));
     };
@@ -245,9 +245,15 @@ fn parse_defsyntax(form: &Syntax) -> Result<MacroDef, Diagnostic> {
             name_node.pos,
         ));
     };
-    if name.starts_with(crate::syntax::SYNTAX_PREFIX) {
+    let refused_prefix = if is_prelude {
+        name.starts_with(crate::syntax::SYNTAX_PREFIX)
+            .then_some(crate::syntax::SYNTAX_PREFIX)
+    } else {
+        crate::syntax::reserved_core_prefix(name)
+    };
+    if let Some(prefix) = refused_prefix {
         return Err(Diagnostic::new(
-            format!("`{name}` uses the reserved `syntax/` prefix and cannot be defined"),
+            format!("`{name}` uses the reserved `{prefix}` prefix and cannot be defined"),
             name_node.pos,
         ));
     }

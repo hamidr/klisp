@@ -14,6 +14,12 @@ parameter-position open records) are exported on the returned `Module`
 polymorphic parameters, open-record returns, or closures) stay private to the
 module.
 
+The core prefixes `syntax/`, `io/`, and `pipe/` are reserved by `klisp`:
+modules and local bindings cannot define or bind names starting with them
+(host preludes may still define `io/` macros such as `io/do`). Unqualified
+names remain shadowable unless reserved by the host via
+`Dialect::reserve_names`.
+
 ## Sharing code with `include` and `fs-loader`
 
 - `include`: enables `(include "name")` via a host-supplied loader callback

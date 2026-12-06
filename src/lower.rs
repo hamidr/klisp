@@ -62,10 +62,10 @@ impl<'a> Reservation<'a> {
                 pos,
             ));
         }
-        if name.starts_with(crate::syntax::SYNTAX_PREFIX) {
+        if let Some(prefix) = crate::syntax::reserved_core_prefix(name) {
             return Err(Diagnostic::new(
                 format!(
-                    "`{name}` uses the reserved `syntax/` prefix and cannot be defined or bound"
+                    "`{name}` uses the reserved `{prefix}` prefix and cannot be defined or bound"
                 ),
                 pos,
             ));

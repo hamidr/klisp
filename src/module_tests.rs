@@ -717,3 +717,38 @@ fn runtime_error_in_included_function_carries_included_source_name() {
         other => panic!("expected body error from helper.klisp, got {other:?}"),
     }
 }
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn module_refuses_io_and_pipe_prefix_defs_and_macros_while_allowing_prelude_and_unqualified_shadowing(
+) {
+    let dialect = Dialect::new().with_standard_prelude();
+    for (prefix, source) in [
+        ("io/", "(def io/catch (fn [a h] a))"),
+        ("pipe/", "(def pipe/map (fn [f p] p))"),
+        ("io/", "(defsyntax io/my-mac ([?x] ?x))\n(def f (fn [] 1))"),
+        (
+            "pipe/",
+            "(defsyntax pipe/my-mac ([?x] ?x))\n(def f (fn [] 1))",
+        ),
+    ] {
+        let err = declare_module(&dialect, "mod", source).unwrap_err();
+        assert!(
+            err.message.contains("reserved") && err.message.contains(prefix),
+            "expected reserved `{prefix}` refusal for `{source}`, got: {}",
+            err.message
+        );
+    }
+
+    let ok_src = "(def count (fn [^int x] (+ x 1)))";
+    let m = declare_module(&dialect, "ok", ok_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("ok", ok_src)));
+    assert_eq!(
+        m.get("count")
+            .unwrap()
+            .call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(42)
+    );
+}

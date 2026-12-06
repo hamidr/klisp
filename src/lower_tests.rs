@@ -1191,6 +1191,25 @@ fn given_a_syntax_prefixed_local_binding_when_declared_then_it_is_refused() {
     }
 }
 
+#[test]
+fn given_io_or_pipe_prefixed_local_binding_when_declared_then_it_is_refused() {
+    for (prefix, source) in [
+        ("io/", "(fn [] (let [io/x 1] io/x))"),
+        ("pipe/", "(fn [] (let [pipe/x 1] pipe/x))"),
+        ("io/", "(fn [^int io/x] io/x)"),
+        ("pipe/", "(fn [^int pipe/x] pipe/x)"),
+        ("io/", "(fn [] (loop [io/x 1] io/x))"),
+        ("pipe/", "(fn [] (loop [pipe/x 1] pipe/x))"),
+    ] {
+        let err = crate::declare("f", source).unwrap_err();
+        assert!(
+            err.message.contains(prefix),
+            "expected `{prefix}` refusal for `{source}`, got: {}",
+            err.message
+        );
+    }
+}
+
 #[cfg(feature = "macros")]
 #[test]
 fn given_a_defsyntax_named_with_syntax_prefix_when_declared_then_it_is_refused() {

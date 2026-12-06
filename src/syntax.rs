@@ -15,6 +15,14 @@ pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
 pub const DEFAULT_MAX_NESTING: usize = 100;
 
 pub(crate) const SYNTAX_PREFIX: &str = "syntax/";
+pub(crate) const RESERVED_CORE_PREFIXES: &[&str] = &[SYNTAX_PREFIX, "io/", "pipe/"];
+
+pub(crate) fn reserved_core_prefix(name: &str) -> Option<&'static str> {
+    RESERVED_CORE_PREFIXES
+        .iter()
+        .copied()
+        .find(|prefix| name.starts_with(prefix))
+}
 
 /// Bounds on source byte size, nesting depth, and decoded pipe operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
