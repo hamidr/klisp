@@ -320,6 +320,42 @@ with bare literal `unit` and type hint `^unit`:
   so `^(io unit)` and `^(io _)` functions can end with `(! (log/info ...))` and
   return `(io unit)` without dummy return values.
 
+## Text literals
+
+Double-quoted `text` literals are UTF-8 strings. The reader decodes five
+backslash escapes at read time, so values, `match` patterns, macro patterns,
+and `include` paths all see the decoded characters:
+
+| Escape | Decoded character | Code point |
+| --- | --- | --- |
+| `\t` | horizontal tab | U+0009 |
+| `\r` | carriage return | U+000D |
+| `\n` | newline (line feed) | U+000A |
+| `\\` | backslash | U+005C |
+| `\"` | double quote | U+0022 |
+
+Other escapes (including `\u`, `\b`, `\f`, and octal escapes) are reader
+errors. Raw newlines inside a multi-line literal are preserved as-is.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let same_line = declare("same_line", r#"(fn [host] (= "a\nb" host))"#)
+    .expect("valid escaped text literal");
+let out = same_line.call(
+    &[Value::text("a\nb")],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Bool(true));
+
+let all_escapes = declare("all_escapes", r#"(fn [] "\t\r\n\\\"")"#)
+    .expect("valid escape sequence");
+let out = all_escapes.call(&[], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::text("\t\r\n\\\""));
+
+assert!(declare("bad_escape", r#"(fn [] "\u0041")"#).is_err());
+```
+
 ## Maps and sets
 
 Immutable maps (`{k v}`, backed by persistent `imbl::OrdMap`) and sets
