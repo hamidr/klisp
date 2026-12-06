@@ -1885,3 +1885,35 @@ fn given_some_literals_in_is_equals_and_with_commands_then_present_and_nested_op
     );
     assert_eq!(tests[1].outcome, TestOutcome::Passed);
 }
+
+#[test]
+fn given_a_caught_failure_inside_testing_when_a_later_assertion_fails_then_the_testing_path_does_not_leak()
+ {
+    let tests = run_one(
+        "testing-path-catch",
+        &Dialect::new(),
+        r#"(deftest path-restored
+  (! (io/catch
+       (io/then (io/done 1)
+                (fn [_]
+                  (io/done
+                    (testing "inner"
+                      (! (io/fail "boom"))
+                      1))))
+       (fn [_] (io/done unit))))
+  (is (= 1 2)))"#,
+    );
+
+    assert_eq!(
+        failures(&tests[0]),
+        &[Expect {
+            assertion: "(is (= 1 2))".to_string(),
+            path: vec![],
+            line: 10,
+            kind: Kind::Mismatch {
+                expected: "1".to_string(),
+                actual: "2".to_string(),
+            },
+        }]
+    );
+}

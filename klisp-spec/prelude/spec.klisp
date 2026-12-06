@@ -11,7 +11,11 @@
                             :form (syntax/text ?expr)
                             :line (syntax/line ?expr)})))
   ([(testing ?label ?body ...)]
-   (spec/do (! (spec/enter ?label)) (spec/direct ?body) ... (! (spec/leave))))
+   (let [_ (! (io/catch
+                (io/then (spec/enter ?label)
+                         (fn [_] (io/done (spec/do (spec/direct ?body) ...))))
+                (fn [why] (io/then (spec/leave) (fn [_] (io/fail why))))))]
+     (! (spec/leave))))
   ([(with-fuel ?fuel ?body ...)]
    (with-fuel ?fuel (spec/direct ?body) ...))
   ([?form]
@@ -23,7 +27,11 @@
 
 (defsyntax testing
   ([?label ?body ...]
-   (spec/do (! (spec/enter ?label)) ?body ... (! (spec/leave)))))
+   (let [_ (! (io/catch
+                (io/then (spec/enter ?label)
+                         (fn [_] (io/done (spec/do ?body ...))))
+                (fn [why] (io/then (spec/leave) (fn [_] (io/fail why))))))]
+     (! (spec/leave)))))
 
 (defsyntax is
   ([(= ?expected ?actual)]
