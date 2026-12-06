@@ -2178,14 +2178,12 @@ impl Checker<'_> {
     }
 
     fn is_shadowed(&self, name: &Arc<str>) -> bool {
-        if self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name) {
-            return true;
-        }
+        let local = self.self_name == name.as_ref() || self.vars.iter().any(|(n, _)| n == name);
         #[cfg(feature = "modules")]
-        if self.defs.contains_key(name) {
-            return true;
-        }
-        false
+        let module_def = self.defs.contains_key(name);
+        #[cfg(not(feature = "modules"))]
+        let module_def = false;
+        local || module_def
     }
 
     fn is_unshadowed_partial(&self, head: &Expr) -> bool {

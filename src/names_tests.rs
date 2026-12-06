@@ -30,16 +30,16 @@ fn read_as_special(name: &str) -> bool {
             read(&template.replace("NAME", UNKNOWN)).map(|message| message.replace(UNKNOWN, name));
         read(&template.replace("NAME", name)) != unknown
     };
-    let mut special = differs(&declared, "(NAME)") || differs(&declared, "(fn [] (NAME))");
+    let core = differs(&declared, "(NAME)") || differs(&declared, "(fn [] (NAME))");
     #[cfg(feature = "modules")]
-    {
-        special = special || differs(&module_declared, "(NAME)");
-    }
+    let in_module = differs(&module_declared, "(NAME)");
+    #[cfg(not(feature = "modules"))]
+    let in_module = false;
     #[cfg(feature = "include")]
-    {
-        special = special || differs(&included, "(NAME)");
-    }
-    special
+    let in_include = differs(&included, "(NAME)");
+    #[cfg(not(feature = "include"))]
+    let in_include = false;
+    core || in_module || in_include
 }
 
 #[test]
