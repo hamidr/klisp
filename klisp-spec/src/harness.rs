@@ -6,7 +6,10 @@ use klisp::{Dialect, Value};
 use libtest_mimic::{Arguments, Completion, Failed, Trial};
 
 use crate::requires::skip_reason;
-use crate::{Failure, FailureKind, FileReport, Outcome, Report, TestOutcome, module_name, run};
+use crate::{
+    Failure, FailureKind, FileReport, Outcome, PreparedFile, Report, TestOutcome, module_name,
+    prepare_dir,
+};
 
 /// One harness entry: a `deftest`, a spec file that was refused, or a skipped
 /// spec file with no `deftest` written at its top level.
@@ -40,34 +43,72 @@ impl Report {
     }
 }
 
-/// Runs the specs under `dir` with [`run`] and wraps each [`Entry`] as a
-/// libtest-mimic [`Trial`], for hosts that combine spec trials with their own.
-/// A skipped entry is an ignored trial; run anyway with `--include-ignored`,
-/// it reports ignored again with its [`Entry::skipped`] reason, never passed.
+/// Declares the specs under `dir` and wraps each entry as a libtest-mimic
+/// [`Trial`] that executes its `deftest` body lazily when run, for hosts that
+/// combine spec trials with their own. A skipped entry is an ignored trial;
+/// run anyway with `--include-ignored`, it reports ignored again with its
+/// [`Entry::skipped`] reason, never passed.
 ///
 /// # Errors
 ///
 /// Returns an IO error when `dir` or a file under it cannot be read.
 pub fn trials(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Vec<Trial>> {
-    Ok(run(dialect, dir)?
-        .entries()
+    Ok(prepare_dir(dialect, dir.as_ref())?
         .into_iter()
-        .map(
-            |Entry {
-                 name,
-                 failure,
-                 skipped,
-             }| match skipped {
-                Some(reason) => {
-                    Trial::ignorable_test(name, move || Ok(Completion::ignored_with(reason)))
-                        .with_ignored_flag(true)
-                }
-                None => Trial::test(name, move || {
-                    failure.map_or(Ok(()), |text| Err(Failed::from(text)))
-                }),
-            },
-        )
+        .flat_map(prepared_file_trials)
         .collect())
+}
+
+fn prepared_file_trials(file: PreparedFile) -> Vec<Trial> {
+    let file_name = module_name(&file.path);
+    match file.outcome {
+        Outcome::Refused(diagnostic) => vec![Trial::test(file_name, move || {
+            Err(Failed::from(diagnostic))
+        })],
+        Outcome::Skipped(feature) => {
+            let reason = skip_reason(&feature);
+            let skipped = |name: String| {
+                let reason = reason.clone();
+                Trial::ignorable_test(name, move || Ok(Completion::ignored_with(reason)))
+                    .with_ignored_flag(true)
+            };
+            if file.tests.is_empty() {
+                vec![skipped(file_name)]
+            } else {
+                file.tests
+                    .into_iter()
+                    .map(|test| skipped(format!("{file_name}::{}", test.name())))
+                    .collect()
+            }
+        }
+        Outcome::Declared => {
+            let mut out = Vec::new();
+            if !file.failures.is_empty() {
+                let rendered = file
+                    .failures
+                    .iter()
+                    .map(|located| render_failure(&located.file, &located.failure))
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                out.push(Trial::test(file_name.clone(), move || {
+                    Err(Failed::from(rendered))
+                }));
+            } else if file.tests.is_empty() {
+                out.push(Trial::test(file_name, || Ok(())));
+                return out;
+            }
+            for test in file.tests {
+                let entry_name = format!("{file_name}::{}", test.name());
+                let file_for_render = file_name.clone();
+                out.push(Trial::test(entry_name, move || {
+                    let report = test.run();
+                    render_outcome(&file_for_render, &report.outcome)
+                        .map_or(Ok(()), |text| Err(Failed::from(text)))
+                }));
+            }
+            out
+        }
+    }
 }
 
 /// Entry point for a `harness = false` test target: runs the specs under `dir`

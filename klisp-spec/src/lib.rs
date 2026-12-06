@@ -595,8 +595,14 @@ pub struct Report {
 /// # Errors
 ///
 /// Returns an IO error when `dir` or a file under it cannot be read.
-pub fn run(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Report> {
-    let dir = dir.as_ref();
+pub(crate) struct PreparedFile {
+    pub(crate) path: PathBuf,
+    pub(crate) outcome: Outcome,
+    pub(crate) tests: Vec<deftest::PreparedTest>,
+    pub(crate) failures: Vec<FileFailure>,
+}
+
+pub(crate) fn prepare_dir(dialect: &Dialect, dir: &Path) -> io::Result<Vec<PreparedFile>> {
     let mut paths = Vec::new();
     find_spec_files(dir, &mut paths)?;
     paths.sort();
@@ -605,10 +611,26 @@ pub fn run(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Report> {
     let spec_dialect = deftest::spec_dialect(dialect)
         .with_loader(move |name| read_confined_file(&root, name, max_bytes));
     let fixture = |name: &str| read_confined_file(dir, name, max_bytes);
-    let files = paths
+    paths
         .into_iter()
-        .map(|path| run_spec_file(&spec_dialect, dir, path, &fixture))
-        .collect::<io::Result<_>>()?;
+        .map(|path| prepare_spec_file(&spec_dialect, dir, path, &fixture))
+        .collect()
+}
+
+pub fn run(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Report> {
+    let files = prepare_dir(dialect, dir.as_ref())?
+        .into_iter()
+        .map(|prepared| FileReport {
+            path: prepared.path,
+            outcome: prepared.outcome,
+            tests: prepared
+                .tests
+                .into_iter()
+                .map(deftest::PreparedTest::run)
+                .collect(),
+            failures: prepared.failures,
+        })
+        .collect();
     Ok(Report { files })
 }
 
@@ -634,12 +656,12 @@ fn is_spec_file(path: &Path) -> bool {
         .is_some_and(|name| name.len() > SPEC_SUFFIX.len() && name.ends_with(SPEC_SUFFIX))
 }
 
-fn run_spec_file(
+fn prepare_spec_file(
     dialect: &Dialect,
     dir: &Path,
     path: PathBuf,
     fixture: &dyn Fn(&str) -> Result<String, String>,
-) -> io::Result<FileReport> {
+) -> io::Result<PreparedFile> {
     let source = std::fs::read_to_string(&path)?;
     let relative = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
     let name = module_name(&relative);
@@ -652,14 +674,17 @@ fn run_spec_file(
                 ..
             }) => (
                 Outcome::Skipped(feature),
-                deftest::skipped(&closure),
+                deftest::skipped(&closure)
+                    .into_iter()
+                    .map(deftest::PreparedTest::Immediate)
+                    .collect(),
                 Vec::new(),
             ),
             Ok(Requirement { source: body, .. }) => {
-                declare_and_run(dialect, &name, &body, &closure)
+                declare_and_prepare(dialect, &name, &body, &closure)
             }
         };
-    Ok(FileReport {
+    Ok(PreparedFile {
         path: relative,
         outcome,
         tests,
@@ -667,12 +692,12 @@ fn run_spec_file(
     })
 }
 
-pub(crate) fn declare_and_run(
+fn declare_and_prepare(
     dialect: &Dialect,
     name: &str,
     source: &str,
     closure: &Closure,
-) -> (Outcome, Vec<TestReport>, Vec<FileFailure>) {
+) -> (Outcome, Vec<deftest::PreparedTest>, Vec<FileFailure>) {
     match klisp::declare_module(dialect, name, source) {
         Ok(module) => {
             let functions = module
@@ -681,7 +706,7 @@ pub(crate) fn declare_and_run(
                 .map(|(name, function)| (name, Arc::new(function)))
                 .collect();
             let (tests, failures) =
-                deftest::run_deftests(dialect, name, &functions, source, closure);
+                deftest::prepare_deftests(dialect, name, functions, source, closure);
             (Outcome::Declared, tests, failures)
         }
         Err(diagnostic) => (
@@ -690,6 +715,20 @@ pub(crate) fn declare_and_run(
             Vec::new(),
         ),
     }
+}
+
+pub(crate) fn declare_and_run(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    closure: &Closure,
+) -> (Outcome, Vec<TestReport>, Vec<FileFailure>) {
+    let (outcome, prepared, failures) = declare_and_prepare(dialect, name, source, closure);
+    let tests = prepared
+        .into_iter()
+        .map(deftest::PreparedTest::run)
+        .collect();
+    (outcome, tests, failures)
 }
 
 pub(crate) fn module_name(relative: &Path) -> String {

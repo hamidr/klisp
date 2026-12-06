@@ -362,3 +362,29 @@ fn given_includes_escaping_the_spec_dir_when_run_then_absolute_nested_and_symlin
         );
     }
 }
+
+#[test]
+fn given_trials_built_for_a_spec_dir_when_run_later_then_deftest_bodies_execute_lazily() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("harness-lazy-trials");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("probe.klisp"), "(def ok (fn [] 1))\n").unwrap();
+    fs::write(
+        dir.join("lazy.spec.klisp"),
+        "(deftest checks-probe\n  (refused? \"not closed\" \"(include \\\"probe.klisp\\\")\"))\n",
+    )
+    .unwrap();
+
+    let built = trials(&Dialect::new(), &dir).unwrap();
+    assert_eq!(built.len(), 1);
+
+    fs::write(dir.join("probe.klisp"), "(def broken (fn [] (\n").unwrap();
+
+    let args = Arguments {
+        test_threads: Some(1),
+        quiet: true,
+        ..Arguments::default()
+    };
+    let conclusion = libtest_mimic::run(&args, built);
+    assert_eq!((conclusion.num_passed, conclusion.num_failed), (1, 0));
+}

@@ -111,13 +111,80 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
     })
 }
 
-pub(crate) fn run_deftests(
+pub(crate) struct PreparedSpec {
+    dialect: Dialect,
+    name: String,
+    functions: BTreeMap<String, Arc<CompiledFn>>,
+    source: String,
+    taken: BTreeSet<Arc<str>>,
+    direct_stubs: DirectStubs,
+}
+
+impl PreparedSpec {
+    fn as_spec(&self) -> Spec<'_> {
+        Spec {
+            dialect: &self.dialect,
+            name: &self.name,
+            functions: &self.functions,
+            source: &self.source,
+            taken: &self.taken,
+            direct_stubs: &self.direct_stubs,
+        }
+    }
+}
+
+pub(crate) enum PreparedTest {
+    Immediate(TestReport),
+    Pending {
+        spec: Arc<PreparedSpec>,
+        name: String,
+        line: u32,
+        function: Arc<CompiledFn>,
+    },
+}
+
+impl PreparedTest {
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            PreparedTest::Immediate(report) => &report.name,
+            PreparedTest::Pending { name, .. } => name,
+        }
+    }
+
+    pub(crate) fn line(&self) -> u32 {
+        match self {
+            PreparedTest::Immediate(report) => report.line,
+            PreparedTest::Pending { line, .. } => *line,
+        }
+    }
+
+    pub(crate) fn run(self) -> TestReport {
+        match self {
+            PreparedTest::Immediate(report) => report,
+            PreparedTest::Pending {
+                spec,
+                name,
+                line,
+                function,
+            } => {
+                let outcome = DeftestRun::new(spec.as_spec(), &name, line).run(&function);
+                TestReport {
+                    name,
+                    line,
+                    outcome,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_deftests(
     dialect: &Dialect,
     name: &str,
-    functions: &BTreeMap<String, Arc<CompiledFn>>,
+    functions: BTreeMap<String, Arc<CompiledFn>>,
     source: &str,
     closure: &Closure,
-) -> (Vec<TestReport>, Vec<FileFailure>) {
+) -> (Vec<PreparedTest>, Vec<FileFailure>) {
     let taken = taken_names(dialect, closure);
     let Placement {
         deftests: mut misplaced,
@@ -125,27 +192,45 @@ pub(crate) fn run_deftests(
         direct_stubs,
         reserved_written,
     } = misplaced_forms(closure);
-    let spec = Spec {
-        dialect,
-        name,
+    let spec = Arc::new(PreparedSpec {
+        dialect: dialect.clone(),
+        name: name.to_string(),
         functions,
-        source,
-        taken: &taken,
-        direct_stubs: &direct_stubs,
-    };
-    let deftests: BTreeMap<&str, &Arc<CompiledFn>> = functions
+        source: source.to_string(),
+        taken,
+        direct_stubs,
+    });
+    let deftests: BTreeMap<String, Arc<CompiledFn>> = spec
+        .functions
         .iter()
         .filter(|(_, function)| is_deftest_function(function))
-        .map(|(name, function)| (name.as_str(), function))
+        .map(|(name, function)| (name.clone(), Arc::clone(function)))
         .collect();
     let forms = &closure.spec.forms;
-    let mut reports = if reserved_written {
+    let mut prepared = if reserved_written {
         not_run(forms)
+            .into_iter()
+            .map(PreparedTest::Immediate)
+            .collect()
     } else {
-        written_deftests(spec, forms, &deftests, &mut misplaced)
+        written_deftests(&spec, forms, &deftests, &mut misplaced)
     };
-    reports.extend(macro_deftests(forms, &deftests, &reports));
-    reports.sort_by_key(|report| report.line);
+    let macro_reports = macro_deftests(forms, &deftests, &prepared);
+    prepared.extend(macro_reports.into_iter().map(PreparedTest::Immediate));
+    prepared.sort_by_key(PreparedTest::line);
+    (prepared, outside)
+}
+
+#[cfg(test)]
+fn run_deftests(
+    dialect: &Dialect,
+    name: &str,
+    functions: BTreeMap<String, Arc<CompiledFn>>,
+    source: &str,
+    closure: &Closure,
+) -> (Vec<TestReport>, Vec<FileFailure>) {
+    let (prepared, outside) = prepare_deftests(dialect, name, functions, source, closure);
+    let reports = prepared.into_iter().map(PreparedTest::run).collect();
     (reports, outside)
 }
 
@@ -194,28 +279,45 @@ pub(crate) fn skipped(closure: &Closure) -> Vec<TestReport> {
 }
 
 fn written_deftests(
-    spec: Spec<'_>,
+    spec: &Arc<PreparedSpec>,
     forms: &[(Syntax, u32)],
-    deftests: &BTreeMap<&str, &Arc<CompiledFn>>,
+    deftests: &BTreeMap<String, Arc<CompiledFn>>,
     misplaced: &mut BTreeMap<String, Vec<Failure>>,
-) -> Vec<TestReport> {
-    each_written(forms, |name, line| {
-        match (misplaced.remove(name), deftests.get(name)) {
-            (Some(failures), _) => TestOutcome::Failed(failures),
-            (None, Some(function)) => DeftestRun::new(spec, name, line).run(function),
-            (None, None) => error_outcome(
-                name,
-                line,
-                format!("`(deftest {name} ...)` compiled to no deftest function"),
-            ),
-        }
-    })
+) -> Vec<PreparedTest> {
+    forms
+        .iter()
+        .filter_map(|(form, line)| Some((deftest_parts(form)?.0, *line)))
+        .map(
+            |(name, line)| match (misplaced.remove(&name), deftests.get(&name)) {
+                (Some(failures), _) => PreparedTest::Immediate(TestReport {
+                    name,
+                    line,
+                    outcome: TestOutcome::Failed(failures),
+                }),
+                (None, Some(function)) => PreparedTest::Pending {
+                    spec: Arc::clone(spec),
+                    name,
+                    line,
+                    function: Arc::clone(function),
+                },
+                (None, None) => PreparedTest::Immediate(TestReport {
+                    outcome: error_outcome(
+                        &name,
+                        line,
+                        format!("`(deftest {name} ...)` compiled to no deftest function"),
+                    ),
+                    name,
+                    line,
+                }),
+            },
+        )
+        .collect()
 }
 
 fn macro_deftests(
     forms: &[(Syntax, u32)],
-    deftests: &BTreeMap<&str, &Arc<CompiledFn>>,
-    written: &[TestReport],
+    deftests: &BTreeMap<String, Arc<CompiledFn>>,
+    written: &[PreparedTest],
 ) -> Vec<TestReport> {
     let first_include = forms
         .iter()
@@ -232,7 +334,7 @@ fn macro_deftests(
         .map(|(_, line)| *line);
     deftests
         .keys()
-        .filter(|name| !written.iter().any(|report| report.name == **name))
+        .filter(|name| !written.iter().any(|report| report.name() == name.as_str()))
         .map(|name| {
             let line = forms
                 .iter()
@@ -241,7 +343,7 @@ fn macro_deftests(
                 .or(first_include)
                 .unwrap_or(1);
             TestReport {
-                name: (*name).to_string(),
+                name: name.clone(),
                 line,
                 outcome: error_outcome(
                     name,
@@ -1003,7 +1105,7 @@ mod tests {
         let source = "(deftest shadowed\n  (is true))";
         let closure = Closure::load("one", source, dialect.source_limits(), &no_fixtures);
 
-        let (reports, failures) = run_deftests(&dialect, "one", &BTreeMap::new(), source, &closure);
+        let (reports, failures) = run_deftests(&dialect, "one", BTreeMap::new(), source, &closure);
 
         assert_eq!(failures, vec![]);
         assert_eq!(reports.len(), 1);
