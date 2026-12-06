@@ -1829,3 +1829,59 @@ fn given_a_function_value_in_is_equals_when_declared_then_the_file_is_refused_na
         "expected function refusal, got:\n{diagnostic}"
     );
 }
+
+#[test]
+fn given_some_literals_in_is_equals_and_with_commands_then_present_and_nested_options_work() {
+    let text = CommandType::Scalar(BoundaryType::Text);
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "lookup",
+            vec![text.clone()],
+            CommandType::Option(BoundaryType::Text),
+        ))
+        .command(CommandSig::new(
+            "lookup2",
+            vec![text.clone()],
+            CommandType::Option(BoundaryType::option(BoundaryType::Text)),
+        ))
+        .command(CommandSig::new(
+            "fetch_rec",
+            vec![text],
+            CommandType::record(std::collections::BTreeMap::from([(
+                "v".to_string(),
+                CommandType::Option(BoundaryType::Text),
+            )])),
+        ));
+
+    let tests = run_one(
+        "some-literals",
+        &dialect,
+        r#"(deftest present-option-in-is-equals
+  (is (= (some 10) (get {"a" 10} "a")))
+  (is (= (some 10) (get {"a" 99} "a"))))
+(deftest scripted-option-answers
+  (with-commands [(lookup "a") (some "v")
+                  (lookup2 "b") (some nil)
+                  (lookup2 "c") (some (some "deep"))
+                  (fetch_rec "d") {:v (some "in-rec")}]
+    (is (= (some "v") (! (lookup "a"))))
+    (is (= (some nil) (! (lookup2 "b"))))
+    (is (= (some (some "deep")) (! (lookup2 "c"))))
+    (is (= {:v (some "in-rec")} (! (fetch_rec "d"))))))"#,
+    );
+
+    assert_eq!(tests.len(), 2);
+    assert_eq!(
+        failures(&tests[0]),
+        &[Expect {
+            assertion: r#"(is (= (some 10) (get {"a" 99} "a")))"#.to_string(),
+            path: vec![],
+            line: 3,
+            kind: Kind::Mismatch {
+                expected: "(some 10)".to_string(),
+                actual: "(some 99)".to_string(),
+            },
+        }]
+    );
+    assert_eq!(tests[1].outcome, TestOutcome::Passed);
+}

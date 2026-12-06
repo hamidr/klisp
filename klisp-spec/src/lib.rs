@@ -423,10 +423,11 @@ pub struct Report {
 /// types, then the answer, either a literal of the command's declared result
 /// type or `(fail "<text>")`, which fails the command with that text so
 /// `fails?` and `io/catch` see it (text until ADR-022 makes failures typed).
-/// For a command declared with an option result, `nil` answers absent and any
-/// other literal answers it present, as `(some <literal>)`. Literals are built
-/// in Rust as for `(is (= <literal> expr))`, so text escapes stay raw on both
-/// sides. The body must issue exactly the scripted commands in order, compared
+/// For a command declared with an option result, `nil` answers absent,
+/// `(some <literal>)` answers present (and nests for option-of-option or
+/// options inside tuples and records), and any other literal is wrapped as
+/// `(some <literal>)`. Literals are built in Rust as for
+/// `(is (= <literal> expr))`, so text escapes stay raw on both sides. The body must issue exactly the scripted commands in order, compared
 /// by name and argument values; the runner's own `spec/` commands, from
 /// assertions inside the body, never count. The form returns the body's last
 /// value. A different or extra command stops the `deftest` with

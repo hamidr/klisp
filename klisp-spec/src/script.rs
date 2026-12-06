@@ -130,7 +130,7 @@ fn step(
 
 fn as_result(ret: &CommandType, value: Value) -> Value {
     match (ret, value) {
-        (CommandType::Option(_), absent @ Value::Option(None)) => absent,
+        (CommandType::Option(_), option @ Value::Option(_)) => option,
         (CommandType::Option(_), present) => Value::some(present),
         (_, value) => value,
     }

@@ -72,7 +72,23 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
         SyntaxKind::Key(raw) => Err(format!(
             "`{raw}` is a field accessor, not a literal; keywords are literal only as record keys"
         )),
-        SyntaxKind::List(_) => Err("a call is not a literal".to_string()),
+        SyntaxKind::List(items) => match items.as_slice() {
+            [
+                Syntax {
+                    kind: SyntaxKind::Symbol(head),
+                    ..
+                },
+                inner,
+            ] if head.as_ref() == "some" => Ok(Value::some(literal_value(inner)?)),
+            [
+                Syntax {
+                    kind: SyntaxKind::Symbol(head),
+                    ..
+                },
+                ..,
+            ] if head.as_ref() == "some" => Err("`some` takes one literal argument".to_string()),
+            _ => Err("a call is not a literal".to_string()),
+        },
         SyntaxKind::Unsupported => Err("this form is not a klisp literal".to_string()),
     }
 }
@@ -270,5 +286,33 @@ mod tests {
             char_map_err.contains("duplicate map key `\\a`"),
             "unexpected error: {char_map_err}"
         );
+    }
+
+    #[test]
+    fn given_some_literals_when_decoded_then_present_and_nested_options_are_built_in_rust() {
+        assert_eq!(expected_value("(some 1)"), Ok(Value::some(Value::Int(1))));
+        assert_eq!(expected_value("(some nil)"), Ok(Value::some(Value::nil())));
+        assert_eq!(
+            expected_value("(some (some \"a\"))"),
+            Ok(Value::some(Value::some(Value::text("a"))))
+        );
+        assert_eq!(
+            expected_value("[1 (some \"a\")]"),
+            Ok(Value::tuple(vec![
+                Value::Int(1),
+                Value::some(Value::text("a")),
+            ]))
+        );
+        assert_eq!(
+            expected_value("{:opt (some 1)}"),
+            Ok(Value::record(BTreeMap::from([(
+                Arc::from("opt"),
+                Value::some(Value::Int(1)),
+            )])))
+        );
+
+        for bad in ["(some)", "(some 1 2)", "(some x)", "(some (+ 1 2))"] {
+            assert!(expected_value(bad).is_err(), "`{bad}` was accepted");
+        }
     }
 }
