@@ -228,12 +228,23 @@ impl Budget for ByteCapBudget {
     }
 }
 
+/// Typed klisp `fail` payload carried directly inside [`PipeError::Custom`].
+#[derive(Debug, Clone)]
+pub struct StageFailureError(pub Value);
+
+impl std::fmt::Display for StageFailureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pipe stage failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for StageFailureError {}
+
 /// Shared atomic fuel and element counters across all stages of a single stream execution.
 #[derive(Debug, Default)]
 pub struct StreamBudgetState {
     total_fuel: AtomicU64,
     total_elements: AtomicUsize,
-    stage_failure: std::sync::Mutex<Option<Value>>,
 }
 
 impl StreamBudgetState {
@@ -250,22 +261,6 @@ impl StreamBudgetState {
     /// Returns the total elements produced across source stages so far.
     pub fn total_elements(&self) -> usize {
         self.total_elements.load(Ordering::Relaxed)
-    }
-
-    fn record_stage_failure(&self, value: Value) {
-        if let Ok(mut guard) = self.stage_failure.lock() {
-            if guard.is_none() {
-                *guard = Some(value);
-            }
-        }
-    }
-
-    /// Takes the typed `fail` payload recorded by a failing pipe stage, if any.
-    pub fn take_stage_failure(&self) -> Option<Value> {
-        self.stage_failure
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
     }
 
     fn check_cancel(&self, limits: &PipeLimits) -> Result<(), PipeError> {
@@ -295,11 +290,7 @@ impl StreamBudgetState {
     }
 }
 
-fn call_error_to_pipe_error(
-    err: CallError,
-    limits: &PipeLimits,
-    state: &StreamBudgetState,
-) -> PipeError {
+fn call_error_to_pipe_error(err: CallError, limits: &PipeLimits) -> PipeError {
     match err {
         CallError::Fuel => {
             limits.cancel.cancel();
@@ -317,11 +308,7 @@ fn call_error_to_pipe_error(
             limits.cancel.cancel();
             PipeError::from("pipe budget exceeded: max_steps_per_element exceeded")
         }
-        CallError::Failed(val) => {
-            let msg = format!("pipe stage failed: {val}");
-            state.record_stage_failure(val);
-            PipeError::from(msg)
-        }
+        CallError::Failed(val) => PipeError::custom(StageFailureError(val)),
         CallError::Body { reason, pos, .. } => PipeError::from(format!(
             "pipe body error at {}:{}: {reason}",
             pos.line, pos.col
@@ -361,7 +348,7 @@ fn eval_pure_func(
     state.charge_fuel(outcome.fuel_used, limits)?;
     match outcome.result {
         Ok(val) => Ok(val),
-        Err(err) => Err(call_error_to_pipe_error(err, limits, state)),
+        Err(err) => Err(call_error_to_pipe_error(err, limits)),
     }
 }
 
@@ -448,16 +435,17 @@ fn eval_io_func<'a>(
                     };
                     match outcome {
                         Ok(res) => sub_journal.push(jcmd.name, jcmd.args, res),
-                        Err(err) => {
-                            if let Some(fail_val) = state.take_stage_failure() {
+                        Err(err) => match err.downcast::<StageFailureError>() {
+                            Ok(StageFailureError(fail_val)) => {
                                 sub_journal.push_failed(jcmd.name, jcmd.args, fail_val);
-                            } else {
+                            }
+                            Err(err) => {
                                 sub_journal.push_error(jcmd.name, jcmd.args, err.to_string());
                             }
-                        }
+                        },
                     }
                 }
-                Err(err) => return Err(call_error_to_pipe_error(err, &limits, &state)),
+                Err(err) => return Err(call_error_to_pipe_error(err, &limits)),
                 Ok(other) => {
                     return Err(PipeError::from(format!(
                         "unexpected klisp step result: {other:?}"
@@ -1274,7 +1262,7 @@ fn lower_stage(
             if compiled.func_has_effects(func) {
                 let func = func.clone();
                 let registry = Arc::clone(registry);
-                up.eval_map(move |elem| {
+                up.eval_filter_map(move |elem| {
                     let compiled = Arc::clone(&compiled);
                     let func = func.clone();
                     let registry = Arc::clone(&registry);
@@ -1290,7 +1278,6 @@ fn lower_stage(
                         }
                     }
                 })
-                .try_filter_map(Ok)
             } else {
                 let step = FusedStep::from(FusableStage::Filter(func));
                 lower_fused_run(up, single_step_run(step), &compiled, &lim, &st)
@@ -1300,7 +1287,7 @@ fn lower_stage(
             if compiled.func_has_effects(func) {
                 let func = func.clone();
                 let registry = Arc::clone(registry);
-                up.eval_map(move |elem| {
+                up.eval_filter_map(move |elem| {
                     let compiled = Arc::clone(&compiled);
                     let func = func.clone();
                     let registry = Arc::clone(&registry);
@@ -1316,7 +1303,6 @@ fn lower_stage(
                         }
                     }
                 })
-                .try_filter_map(Ok)
             } else {
                 let step = FusedStep::from(FusableStage::FilterMap(func));
                 lower_fused_run(up, single_step_run(step), &compiled, &lim, &st)
@@ -1326,7 +1312,7 @@ fn lower_stage(
             let func = func.clone();
             let registry = Arc::clone(registry);
             if compiled.func_has_effects(&func) {
-                up.eval_map(move |elem| {
+                up.eval_flat_map(move |elem| {
                     let compiled = Arc::clone(&compiled);
                     let func = func.clone();
                     let registry = Arc::clone(&registry);
@@ -1350,7 +1336,6 @@ fn lower_stage(
                         compile_pipe_with_state(compiled, &inner_pipe.0, registry, &lim, st)
                     }
                 })
-                .flatten()
             } else {
                 up.try_map(move |elem| {
                     let val = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
@@ -1375,47 +1360,25 @@ fn lower_stage(
             let step = step.clone();
             if compiled.func_has_effects(&step) {
                 let registry = Arc::clone(registry);
-                let acc = Arc::new(tokio::sync::Mutex::new(init));
-                up.eval_map(move |elem| {
+                up.eval_scan(init, move |acc, elem| {
                     let compiled = Arc::clone(&compiled);
                     let step = step.clone();
                     let registry = Arc::clone(&registry);
                     let lim = lim.clone();
                     let st = Arc::clone(&st);
-                    let acc = Arc::clone(&acc);
                     async move {
-                        let mut guard = acc.lock().await;
-                        let next = eval_io_func(
-                            compiled,
-                            step,
-                            vec![guard.clone(), elem],
-                            registry,
-                            lim,
-                            st,
-                        )
-                        .await?;
-                        *guard = next.clone();
-                        Ok(next)
+                        let next = eval_io_func(compiled, step, vec![acc, elem], registry, lim, st)
+                            .await?;
+                        Ok((next.clone(), next))
                     }
                 })
             } else {
-                up.scan(Ok(init), move |acc_state, elem| {
-                    let cur_acc = match acc_state {
-                        Ok(a) => a.clone(),
-                        Err(_) => return Err(PipeError::from("scan failed")),
-                    };
-                    match eval_pure_func(&compiled, &step, &[cur_acc, elem], &lim, &st) {
-                        Ok(next) => {
-                            *acc_state = Ok(next.clone());
-                            Ok(next)
-                        }
-                        Err(e) => {
-                            *acc_state = Err(());
-                            Err(e)
-                        }
-                    }
+                up.try_scan(init, move |acc_state, elem| {
+                    let next =
+                        eval_pure_func(&compiled, &step, &[acc_state.clone(), elem], &lim, &st)?;
+                    *acc_state = next.clone();
+                    Ok(next)
                 })
-                .try_map(|res| res)
             }
         }
         PipeStage::Take(n) => up.take((*n).max(0) as usize),
@@ -1424,38 +1387,31 @@ fn lower_stage(
             let func = func.clone();
             if compiled.func_has_effects(&func) {
                 let registry = Arc::clone(registry);
-                up.eval_map(move |elem| {
+                up.eval_take_while(move |elem| {
                     let compiled = Arc::clone(&compiled);
                     let func = func.clone();
                     let registry = Arc::clone(&registry);
                     let lim = lim.clone();
                     let st = Arc::clone(&st);
+                    let elem = elem.clone();
                     async move {
-                        match eval_io_func(compiled, func, vec![elem.clone()], registry, lim, st)
-                            .await?
-                        {
-                            Value::Bool(true) => Ok(Some(elem)),
-                            Value::Bool(false) => Ok(None),
+                        match eval_io_func(compiled, func, vec![elem], registry, lim, st).await? {
+                            Value::Bool(keep) => Ok(keep),
                             _ => Err(PipeError::from(
                                 "pipe/take_while predicate must return bool",
                             )),
                         }
                     }
                 })
-                .un_none_terminate()
             } else {
-                up.try_map(move |elem| {
-                    let keep =
-                        eval_pure_func(&compiled, &func, std::slice::from_ref(&elem), &lim, &st)?;
-                    match keep {
-                        Value::Bool(true) => Ok(Some(elem)),
-                        Value::Bool(false) => Ok(None),
+                up.try_take_while(move |elem| {
+                    match eval_pure_func(&compiled, &func, std::slice::from_ref(elem), &lim, &st)? {
+                        Value::Bool(keep) => Ok(keep),
                         _ => Err(PipeError::from(
                             "pipe/take_while predicate must return bool",
                         )),
                     }
                 })
-                .un_none_terminate()
             }
         }
         PipeStage::Chunks(n) => up.chunks((*n).max(1) as usize).map(Value::list),
@@ -1493,15 +1449,12 @@ pub async fn run_terminal_checked(
     limits: &PipeLimits,
 ) -> Result<Value, TerminalError> {
     let state = Arc::new(StreamBudgetState::new());
-    match run_terminal_with_state(compiled, terminal, registry, limits, Arc::clone(&state)).await {
+    match run_terminal_with_state(compiled, terminal, registry, limits, state).await {
         Ok(val) => Ok(val),
-        Err(err) => {
-            if let Some(fail_val) = state.take_stage_failure() {
-                Err(TerminalError::Failed(fail_val))
-            } else {
-                Err(TerminalError::Pipe(err))
-            }
-        }
+        Err(err) => match err.downcast::<StageFailureError>() {
+            Ok(StageFailureError(fail_val)) => Err(TerminalError::Failed(fail_val)),
+            Err(err) => Err(TerminalError::Pipe(err)),
+        },
     }
 }
 
@@ -1556,33 +1509,15 @@ async fn run_terminal_with_state(
             let lim = limits.clone();
             let st = Arc::clone(&state);
             if compiled.func_has_effects(&step) {
-                let acc = Arc::new(tokio::sync::Mutex::new(init));
-                let acc_clone = Arc::clone(&acc);
-                up.eval_for_each(move |item| {
+                up.eval_fold(init, move |acc, item| {
                     let compiled = Arc::clone(&compiled);
                     let step = step.clone();
                     let registry = Arc::clone(&registry);
                     let lim = lim.clone();
                     let st = Arc::clone(&st);
-                    let acc_clone = Arc::clone(&acc_clone);
-                    async move {
-                        let mut guard = acc_clone.lock().await;
-                        let next = eval_io_func(
-                            compiled,
-                            step,
-                            vec![guard.clone(), item],
-                            registry,
-                            lim,
-                            st,
-                        )
-                        .await?;
-                        *guard = next;
-                        Ok(())
-                    }
+                    eval_io_func(compiled, step, vec![acc, item], registry, lim, st)
                 })
-                .await?;
-                let result = acc.lock().await.clone();
-                Ok(result)
+                .await
             } else {
                 up.try_fold_chunks(Ok(init), move |acc_res, chunk| {
                     let mut acc = match acc_res {
@@ -3095,5 +3030,135 @@ mod tests {
             .result
             .expect("replays from journal");
         assert_eq!(replayed, StepResult::Done(Value::Int(102)));
+    }
+
+    #[tokio::test]
+    async fn given_stage_defdata_failure_when_run_terminal_then_pipe_error_downcasts_to_stage_failure_error()
+     {
+        let dialect = Dialect::new();
+        let module = klisp::declare_module(
+            &dialect,
+            "stage_fail_downcast",
+            r#"
+            (defdata StageErr (BadItem int))
+            (def run
+              (fn []
+                (pipe/collect
+                  (pipe/map (pipe/from_list '(1 2 3))
+                    (fn [x]
+                      (if (= x 2)
+                        (fail (StageErr/BadItem x))
+                        x))))))
+            "#,
+        )
+        .expect("stage_fail_downcast module declares");
+        let run = Arc::new(module.into_functions().remove("run").expect("run fn"));
+
+        let StepResult::Pipe { terminal, .. } = run
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+
+        let err = run_terminal(
+            run,
+            &terminal,
+            Arc::new(PipeRegistry::new()),
+            &PipeLimits::default(),
+        )
+        .await
+        .expect_err("failing stage returns PipeError");
+
+        let borrowed = err
+            .downcast_ref::<StageFailureError>()
+            .expect("PipeError carries StageFailureError");
+        assert_eq!(borrowed.0.to_string(), "(StageErr/BadItem 2)");
+
+        let StageFailureError(val) = err
+            .downcast::<StageFailureError>()
+            .expect("PipeError downcasts to owned StageFailureError");
+        assert_eq!(val.to_string(), "(StageErr/BadItem 2)");
+    }
+
+    #[tokio::test]
+    async fn given_concurrent_merge_with_nested_pipe_failures_when_driven_then_each_branch_recovers_its_own_defdata_payload()
+     {
+        let dialect = Dialect::new()
+            .with_standard_prelude()
+            .command(CommandSig::new(
+                "pause",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ));
+        let module = klisp::declare_module(
+            &dialect,
+            "merge_nested_fail",
+            r#"
+            (defdata BranchErr (Left int) (Right int))
+            (def fail_left
+              (fn [^int n]
+                (let [_ (pause n)]
+                  (recover
+                    (pipe/count
+                      (pipe/map (pipe/from_list '(1))
+                        (fn [_] (fail (BranchErr/Left n)))))
+                    (BranchErr/Left k) (+ 1000 k)
+                    (BranchErr/Right k) (+ 9000 k)))))
+            (def fail_right
+              (fn [^int n]
+                (let [_ (pause n)]
+                  (recover
+                    (pipe/count
+                      (pipe/map (pipe/from_list '(1))
+                        (fn [_] (fail (BranchErr/Right n)))))
+                    (BranchErr/Left k) (+ 9000 k)
+                    (BranchErr/Right k) (+ 2000 k)))))
+            (def run
+              (fn []
+                (let [left (pipe/map (pipe/from_list '(1 2 3)) fail_left)
+                      right (pipe/map (pipe/from_list '(4 5 6)) fail_right)]
+                  (pipe/collect (pipe/merge (cons left (cons right '())))))))
+            "#,
+        )
+        .expect("merge_nested_fail module declares");
+        let run = Arc::new(module.into_functions().remove("run").expect("run fn"));
+
+        let registry = Arc::new(
+            PipeRegistry::new().with_command("pause", |args| async move {
+                let Value::Int(n) = args[0] else {
+                    return Err("expected int".into());
+                };
+                tokio::task::yield_now().await;
+                Ok(Value::Int(n))
+            }),
+        );
+
+        let mut journal = Journal::new();
+        let out = drive_fn(
+            run,
+            &[],
+            &mut journal,
+            registry,
+            &ChainLimits::unbounded(DEFAULT_FUEL),
+            &PipeLimits::default(),
+        )
+        .await
+        .expect("merged branches recover their own failures");
+
+        let Value::List(items) = out else {
+            panic!("expected list, got {out:?}");
+        };
+        let mut ints: Vec<i64> = items
+            .as_slice()
+            .iter()
+            .map(|v| match v {
+                Value::Int(n) => *n,
+                other => panic!("expected int, got {other:?}"),
+            })
+            .collect();
+        ints.sort();
+        assert_eq!(ints, vec![1001, 1002, 1003, 2004, 2005, 2006]);
     }
 }

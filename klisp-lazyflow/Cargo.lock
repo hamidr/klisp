@@ -225,8 +225,8 @@ dependencies = [
 
 [[package]]
 name = "lazyflow"
-version = "0.14.4"
-source = "git+https://github.com/hamidr/lazyflow.git?rev=60a79969ea706e3a03fa572cbaba0059e378704a#60a79969ea706e3a03fa572cbaba0059e378704a"
+version = "0.14.5"
+source = "git+https://github.com/hamidr/lazyflow.git?rev=00d26a1db02297c46975954000e3bf7d8e248741#00d26a1db02297c46975954000e3bf7d8e248741"
 dependencies = [
  "futures-core",
  "lazyflow-macros",
@@ -235,8 +235,8 @@ dependencies = [
 
 [[package]]
 name = "lazyflow-macros"
-version = "0.14.4"
-source = "git+https://github.com/hamidr/lazyflow.git?rev=60a79969ea706e3a03fa572cbaba0059e378704a#60a79969ea706e3a03fa572cbaba0059e378704a"
+version = "0.14.5"
+source = "git+https://github.com/hamidr/lazyflow.git?rev=00d26a1db02297c46975954000e3bf7d8e248741#00d26a1db02297c46975954000e3bf7d8e248741"
 dependencies = [
  "proc-macro2",
  "quote",
