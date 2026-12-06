@@ -1,0 +1,97 @@
+(defsyntax my-add
+  ([] 0)
+  ([?x] ?x)
+  ([?x ?rest ...] (+ ?x (my-add ?rest ...))))
+
+(defsyntax with-tmp
+  ([?val ?body]
+   (let [tmp ?val]
+     (+ tmp ?body))))
+
+(defsyntax pick-first
+  ([?a] 1)
+  ([?a ?b] 2)
+  ([?a ?b ?rest ...] 3))
+
+(defsyntax count-to
+  ([?n ?body]
+   (loop [i 0 acc 0]
+     (if (>= i ?n)
+       (+ acc ?body)
+       (recur (+ i 1) (+ acc i))))))
+
+(defsyntax bump-a
+  ([?r ?v]
+   (let [x ?v]
+     (assoc ?r :a (+ (:a ?r) x)))))
+
+(defsyntax show-text
+  ([?x] (syntax/text ?x)))
+
+(defsyntax show-line
+  ([?x] (syntax/line ?x)))
+
+(def is-positive (pred [x] (> x 0)))
+
+(def post-one (action [u] (post u "hello")))
+
+(defn add-one [^int x] (+ x 1))
+
+(deftest defsyntax-ellipsis-and-hygiene
+  (testing "ellipsis and zero-match rules"
+    (is (= 0 (my-add)))
+    (is (= 5 (my-add 5)))
+    (is (= 10 (my-add 1 2 3 4)))
+    (is (= 1 (pick-first 10)))
+    (is (= 2 (pick-first 10 20)))
+    (is (= 3 (pick-first 10 20 30))))
+  (testing "hygienic let, loop, and record-field preservation"
+    (let [tmp 100]
+      (is (= 105 (with-tmp 5 tmp))))
+    (let [i 100
+          acc 50]
+      (is (= 156 (count-to 4 (+ i acc)))))
+    (let [x 10]
+      (is (= {:a 15 :b 2} (bump-a {:a 5 :b 2} x)))))
+  (testing "local bindings shadow macros"
+    (let [my-add (fn [a b] (* a b))]
+      (is (= 6 (my-add 2 3))))
+    (is (= 10 (loop [my-add 10] my-add)))
+    (let [{:keys [my-add]} {:my-add 42}]
+      (is (= 42 my-add))))
+  (testing "invalid defsyntax refused"
+    (refused? "defsyntax" "(defsyntax empty) (def f (fn [x] x))")
+    (refused? "duplicate" "(defsyntax bad ([?a ?a] ?a)) (def f (fn [x] x))")
+    (refused? "only2" "(defsyntax only2 ([?a ?b] (+ ?a ?b))) (def f (fn [x] (only2 x)))")))
+
+(deftest prelude-function-kinds-and-io-do
+  (signature? "(int) -> bool" is-positive)
+  (signature? "(text) -> (io int)" post-one)
+  (signature? "(int) -> int" add-one)
+  (is (= true (is-positive 3)))
+  (is (= false (is-positive -1)))
+  (with-commands [(post "u" "hello") 200
+                  (lookup "k") (some "v")]
+    (is (= 200 (! (post-one "u"))))
+    (is (= (some "v") (! (io/do [res (lookup "k")] (io/done res)))))))
+
+(deftest threading-and-option-macros
+  (testing "->, ->>, and as->"
+    (is (= 15 (-> 2 (+ 3) (* 3))))
+    (is (= '(2 4 6) (->> '(1 2 3) (map (fn [x] (* x 2))))))
+    (is (= 14 (as-> 2 x (+ x 5) (* x 2)))))
+  (testing "some-> and some->>"
+    (is (= 12 (some-> (get {"a" 10} "a") (+ 2))))
+    (is (= nil (some-> (get {"a" 10} "missing") (+ 2))))
+    (is (= 5 (some->> (some 10) (- 15))))
+    (is (= nil (some->> (get {"a" 1} "missing") (- 15)))))
+  (testing "if_let and when_let"
+    (is (= 11 (if_let [x (get {"a" 10} "a")] (+ x 1) 0)))
+    (is (= 0 (if_let [x (get {"a" 10} "missing")] (+ x 1) 0)))
+    (is (= (some 11) (when_let [x (get {"a" 10} "a")] (+ x 1))))
+    (is (= nil (when_let [x (get {"a" 10} "missing")] (+ x 1))))))
+
+(deftest syntax-text-and-line-with-macros
+  (is (= "(my-add 1 2)" (syntax/text (my-add 1 2))))
+  (is (= "(my-add 1 2)" (show-text (my-add 1 2))))
+  (is (= 97 (show-line (+ 1 2)))))
