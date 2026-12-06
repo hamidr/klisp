@@ -5978,3 +5978,69 @@ fn given_direct_style_io_helper_with_await_fail_when_passed_to_io_catch_then_dir
         .result;
     assert_eq!(caught, Ok(StepResult::Done(Value::Int(99))));
 }
+
+#[test]
+fn given_10000_commands_when_stepped_with_cache_then_replay_stays_linear_and_diverged_clone_invalidates_cache(
+) {
+    let dialect = Dialect::new().command(CommandSig::new(
+        "tick",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let f = declare_with(
+        &dialect,
+        "many_ticks",
+        r#"(fn ^(io int) [^int n]
+             (loop [i 0 acc 0]
+               (if (>= i n)
+                 acc
+                 (recur (+ i 1) (+ acc (! (tick i)))))))"#,
+    )
+    .unwrap();
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let limits = ChainLimits {
+        limits: crate::Limits::unbounded(5_000_000),
+        max_steps: 20_000,
+        fuel_spent: 0,
+    };
+    let n = 10_000i64;
+    let mut count = 0usize;
+    loop {
+        match f
+            .step_cached(&[Value::Int(n)], &journal, &mut cache, &limits)
+            .result
+        {
+            Ok(StepResult::Command { command, .. }) => {
+                count += 1;
+                journal.push(command.name, command.args, Value::Int(1));
+            }
+            Ok(StepResult::Done(val)) => {
+                assert_eq!(val, Value::Int(n));
+                break;
+            }
+            other => panic!("unexpected step at {count}: {other:?}"),
+        }
+    }
+    assert_eq!(count, n as usize);
+
+    let mut j1 = Journal::new();
+    let mut c1 = IoCache::new();
+    let s0 = f
+        .step_cached(&[Value::Int(2)], &j1, &mut c1, &limits)
+        .result;
+    assert!(matches!(s0, Ok(StepResult::Command { index: 0, .. })));
+    j1.push("tick", vec![Value::Int(0)], Value::Int(10));
+    let s1 = f
+        .step_cached(&[Value::Int(2)], &j1, &mut c1, &limits)
+        .result;
+    assert!(matches!(s1, Ok(StepResult::Command { index: 1, .. })));
+
+    let mut diverged = Journal::new();
+    diverged.push("tick", vec![Value::Int(0)], Value::Int(99));
+    diverged.push("tick", vec![Value::Int(1)], Value::Int(1));
+    let res = f
+        .step_cached(&[Value::Int(2)], &diverged, &mut c1, &limits)
+        .result;
+    assert_eq!(res, Ok(StepResult::Done(Value::Int(100))));
+}

@@ -2998,6 +2998,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
             chunks_digest,
             args,
             journal,
+            journal_lineage: None,
             conts,
             pending_name,
             pending_args,
@@ -4271,6 +4272,7 @@ mod record_artifact_tests {
                 chunks_digest: 42,
                 args: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
                 journal: Journal::new(),
+                journal_lineage: None,
                 conts: vec![ContFrame::ResumeVm {
                     frames: vec![CallFrame::UpdateRecord {
                         record: Arc::clone(&rec),
@@ -4415,6 +4417,7 @@ mod record_artifact_tests {
                 chunks_digest: 99,
                 args: vec![pending.clone(), signup.clone()],
                 journal,
+                journal_lineage: None,
                 conts: vec![ContFrame::ResumeVm {
                     frames: vec![],
                     stack: vec![pending.clone(), signup.clone()],

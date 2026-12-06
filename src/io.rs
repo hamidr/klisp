@@ -431,10 +431,43 @@ pub struct JournalEntry {
     pub error: Option<String>,
 }
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_JOURNAL_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
+fn next_journal_lineage() -> u64 {
+    NEXT_JOURNAL_LINEAGE.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Ordered log of completed IO commands used to replay and resume a function.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Debug)]
 pub struct Journal {
     entries: Vec<JournalEntry>,
+    lineage: u64,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Journal {
+            entries: Vec::new(),
+            lineage: next_journal_lineage(),
+        }
+    }
+}
+
+impl Clone for Journal {
+    fn clone(&self) -> Self {
+        Journal {
+            entries: self.entries.clone(),
+            lineage: next_journal_lineage(),
+        }
+    }
+}
+
+impl PartialEq for Journal {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
 }
 
 impl Journal {
@@ -481,6 +514,14 @@ impl Journal {
     /// Returns `true` if no entries have been recorded.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub(crate) fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, slice: &[JournalEntry]) {
+        self.entries.extend_from_slice(slice);
     }
 
     /// Serializes the journal as versioned klisp data text.
@@ -616,6 +657,7 @@ pub(crate) struct CachedSnapshot {
     pub(crate) chunks_digest: i64,
     pub(crate) args: Vec<Value>,
     pub(crate) journal: Journal,
+    pub(crate) journal_lineage: Option<u64>,
     pub(crate) conts: Vec<ContFrame>,
     pub(crate) pending_name: Arc<str>,
     pub(crate) pending_args: Vec<Value>,
@@ -725,6 +767,7 @@ pub(crate) fn drive_step_cached(
                 0,
                 ret_optional,
                 journal,
+                Journal::new(),
                 cache,
                 limits.max_steps,
             ),
@@ -748,6 +791,7 @@ pub(crate) fn drive_step_cached(
                 0,
                 ret_optional,
                 journal,
+                Journal::new(),
                 cache,
                 limits.max_steps,
             ),
@@ -1112,10 +1156,12 @@ fn try_resume_cache(
 ) -> Option<Result<StepResult, CallError>> {
     let snap = cache.snapshot.take()?;
     let prev_len = snap.journal.len();
+    let prefix_matches = snap.journal_lineage == Some(journal.lineage())
+        || journal.entries()[..prev_len] == snap.journal.entries()[..];
     if snap.chunks_digest != program.chunks_digest
         || snap.args != args
         || journal.len() < prev_len
-        || journal.entries()[..prev_len] != snap.journal.entries()[..]
+        || !prefix_matches
     {
         return None;
     }
@@ -1164,6 +1210,7 @@ fn try_resume_cache(
             prev_len + 1,
             ret_optional,
             journal,
+            snap.journal,
             cache,
             max_steps,
         ));
@@ -1188,6 +1235,7 @@ fn try_resume_cache(
         prev_len + 1,
         ret_optional,
         journal,
+        snap.journal,
         cache,
         max_steps,
     ))
@@ -1267,6 +1315,7 @@ fn drive_io(
     mut cmd_index: usize,
     ret_optional: bool,
     journal: &Journal,
+    mut snap_journal: Journal,
     cache: &mut IoCache,
     max_steps: usize,
 ) -> Result<StepResult, CallError> {
@@ -1396,10 +1445,15 @@ fn drive_io(
                     return Err(CallError::Steps);
                 }
                 let Some(entry) = journal.entries().get(cmd_index) else {
+                    let have = snap_journal.len();
+                    if cmd_index > have {
+                        snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
+                    }
                     cache.snapshot = Some(CachedSnapshot {
                         chunks_digest: program.chunks_digest,
                         args: args.to_vec(),
-                        journal: journal.clone(),
+                        journal: snap_journal,
+                        journal_lineage: Some(journal.lineage()),
                         conts,
                         pending_name: name.clone(),
                         pending_args: cmd_args.clone(),
@@ -1425,10 +1479,15 @@ fn drive_io(
                 }
                 let jcmd = terminal.to_journal_command();
                 let Some(entry) = journal.entries().get(cmd_index) else {
+                    let have = snap_journal.len();
+                    if cmd_index > have {
+                        snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
+                    }
                     cache.snapshot = Some(CachedSnapshot {
                         chunks_digest: program.chunks_digest,
                         args: args.to_vec(),
-                        journal: journal.clone(),
+                        journal: snap_journal,
+                        journal_lineage: Some(journal.lineage()),
                         conts,
                         pending_name: Arc::from(jcmd.name.as_str()),
                         pending_args: jcmd.args,
@@ -1548,6 +1607,7 @@ pub(crate) fn drive_step_func(
             0,
             false,
             journal,
+            Journal::new(),
             &mut cache,
             limits.max_steps,
         ),
@@ -1571,6 +1631,7 @@ pub(crate) fn drive_step_func(
             0,
             false,
             journal,
+            Journal::new(),
             &mut cache,
             limits.max_steps,
         ),
