@@ -31,9 +31,7 @@ const ASSERTIONS: [&str; 6] = [
 ];
 const LIFTED_COMMAND: &str = "spec/lifted";
 const LIFTED_NAME: &str = "spec-lifted";
-const RECORD_COMMANDS: [&str; 10] = [
-    "spec/is",
-    "spec/is=",
+const RECORD_COMMANDS: [&str; 7] = [
     "spec/signature?",
     "spec/refused?",
     "spec/runtime-error?",
@@ -41,11 +39,23 @@ const RECORD_COMMANDS: [&str; 10] = [
     "spec/with-commands",
     "spec/with-stubs",
     "spec/with-fuel",
-    LIFTED_COMMAND,
 ];
 
 pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
     let text = CommandType::Scalar(BoundaryType::Text);
+    let int = CommandType::Scalar(BoundaryType::Int);
+    let is_rec = CommandType::record(BTreeMap::from([
+        ("form".to_string(), text.clone()),
+        ("line".to_string(), int.clone()),
+        ("actual".to_string(), CommandType::Any),
+    ]));
+    let is_eq_rec = CommandType::record(BTreeMap::from([
+        ("expected".to_string(), text.clone()),
+        ("line".to_string(), int),
+        ("form".to_string(), text.clone()),
+        ("actual".to_string(), CommandType::Any),
+    ]));
+    let lifted_rec = CommandType::record(BTreeMap::from([("value".to_string(), CommandType::Any)]));
     let dialect = host
         .clone()
         .prelude(SPEC_PRELUDE)
@@ -57,6 +67,21 @@ pub(crate) fn spec_dialect(host: &Dialect) -> Dialect {
             CommandType::unit(),
         ))
         .command(CommandSig::new("spec/leave", vec![], CommandType::unit()))
+        .command(CommandSig::new(
+            "spec/is",
+            vec![is_rec],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            "spec/is=",
+            vec![is_eq_rec],
+            CommandType::unit(),
+        ))
+        .command(CommandSig::new(
+            LIFTED_COMMAND,
+            vec![lifted_rec],
+            CommandType::unit(),
+        ))
         .command(CommandSig::new(
             "spec/end-commands",
             vec![],

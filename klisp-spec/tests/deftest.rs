@@ -1744,3 +1744,88 @@ fn given_a_deftest_with_no_assertion_when_reported_then_its_entry_says_it_checke
         )]
     );
 }
+
+#[test]
+fn given_char_and_polymorphic_empty_actuals_when_asserted_with_is_equals_then_they_pass_and_report_mismatch()
+ {
+    let tests = run_one(
+        "any-actuals",
+        &Dialect::new(),
+        r#"(deftest chars-pass
+  (is (= \a \a))
+  (is (= '(\a \b) (chars "ab")))
+  (is (= {\a 1} {\a 1}))
+  (is (= #{\a \b} #{\a \b})))
+(deftest chars-fail
+  (is (= \a \b)))
+(deftest empties-pass
+  (is (= nil (car '())))
+  (is (= '() (cdr '())))
+  (is (= {} (from_entries '())))
+  (is (= #{} (set/from_list '()))))
+(deftest truthiness-checks-non-bool
+  (is \a)
+  (is nil))
+(deftest lifted-runtime-error-with-char-or-nil
+  (runtime-error? "division by zero" (let [_ (/ 1 0)] \a))
+  (runtime-error? "division by zero" (let [_ (/ 1 0)] nil)))"#,
+    );
+
+    assert_eq!(tests.len(), 5);
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+    assert_eq!(
+        failures(&tests[1]),
+        &[Expect {
+            assertion: r"(is (= \a \b))".to_string(),
+            path: vec![],
+            line: 7,
+            kind: Kind::Mismatch {
+                expected: r"\a".to_string(),
+                actual: r"\b".to_string(),
+            },
+        }]
+    );
+    assert_eq!(tests[2].outcome, TestOutcome::Passed);
+    assert_eq!(
+        failures(&tests[3]),
+        &[
+            Expect {
+                assertion: r"(is \a)".to_string(),
+                path: vec![],
+                line: 14,
+                kind: Kind::Mismatch {
+                    expected: "true".to_string(),
+                    actual: r"\a".to_string(),
+                },
+            },
+            Expect {
+                assertion: "(is nil)".to_string(),
+                path: vec![],
+                line: 15,
+                kind: Kind::Mismatch {
+                    expected: "true".to_string(),
+                    actual: "nil".to_string(),
+                },
+            },
+        ]
+    );
+    assert_eq!(tests[4].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_function_value_in_is_equals_when_declared_then_the_file_is_refused_naming_functions() {
+    let dir = fresh_dir("fn-actual-refused");
+    fs::write(
+        dir.join("fn.spec.klisp"),
+        "(deftest bad\n  (is (= 1 (fn [x] (+ x 1)))))",
+    )
+    .unwrap();
+    let report = run(&Dialect::new(), &dir).unwrap();
+    let Outcome::Refused(diagnostic) = &report.files[0].outcome else {
+        panic!("expected refused file, got {:?}", report.files[0].outcome);
+    };
+    assert!(
+        diagnostic.contains("function"),
+        "expected function refusal, got:\n{diagnostic}"
+    );
+}
