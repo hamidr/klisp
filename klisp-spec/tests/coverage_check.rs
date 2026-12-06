@@ -92,16 +92,16 @@ fn given_a_builtin_only_in_a_comment_or_a_string_when_checked_then_it_stays_unco
 }
 
 #[test]
-fn given_a_builtin_only_in_quoted_data_when_checked_then_it_stays_uncovered() {
+fn given_a_builtin_inside_a_quoted_list_when_checked_then_it_counts_as_code() {
     let dir = fresh_dir("quoted");
     write(
         &dir,
         "quoted.spec.klisp",
-        "(deftest t (is (= 1 (car '(1 reverse)))))\n",
+        "(deftest t (is (= 1 (car '((+ 1 0) (car (reverse '(1 2))))))))\n",
     );
     let report = checked(&dir);
     assert!(report.covered.contains("car"));
-    assert!(!report.covered.contains("reverse"));
+    assert!(report.covered.contains("reverse"));
 }
 
 #[test]

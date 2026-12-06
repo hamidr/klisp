@@ -53,6 +53,15 @@ impl<'a> Reservation<'a> {
     }
 
     pub(crate) fn check(self, name: &str, pos: Pos) -> Res<()> {
+        if self.names.contains(name) {
+            return Err(Diagnostic::new(
+                format!(
+                    "`{name}` is a reserved name: `{}` line {} cannot define or bind it",
+                    self.source, pos.line
+                ),
+                pos,
+            ));
+        }
         if name.starts_with(crate::syntax::SYNTAX_PREFIX) {
             return Err(Diagnostic::new(
                 format!(
@@ -61,16 +70,7 @@ impl<'a> Reservation<'a> {
                 pos,
             ));
         }
-        if !self.names.contains(name) {
-            return Ok(());
-        }
-        Err(Diagnostic::new(
-            format!(
-                "`{name}` is a reserved name: `{}` line {} cannot define or bind it",
-                self.source, pos.line
-            ),
-            pos,
-        ))
+        Ok(())
     }
 }
 
