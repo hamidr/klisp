@@ -1,6 +1,6 @@
 use crate::{
-    declare, declare_with, ArtifactError, BoundaryType, Budget, BudgetExceeded, CallError,
-    CompiledFn, Dialect, Limits, SourceLimits, Value,
+    artifact_expanded_text, declare, declare_with, ArtifactError, BoundaryType, Budget,
+    BudgetExceeded, CallError, CompiledFn, Dialect, Limits, SourceLimits, Value,
 };
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -305,7 +305,24 @@ fn artifact_round_trip_preserves_signature_closures_and_recursion_without_recomp
     );
 
     let corpus_v1 = include_str!("../tests/corpus/artifacts/v1/tier.klisp");
-    let tier = CompiledFn::from_artifact_text(corpus_v1).expect("v1 artifact corpus loads");
+    assert_eq!(
+        CompiledFn::from_artifact_text(corpus_v1).unwrap_err(),
+        ArtifactError::UnsupportedVersion(1)
+    );
+    let expanded_v1 =
+        artifact_expanded_text(corpus_v1).expect("v1 artifact still yields expanded text");
+    assert_eq!(
+        expanded_v1,
+        r#"(fn [score] (cond (>= score 90) "gold" (>= score 50) "silver" :else "bronze"))"#
+    );
+    let redeclared = declare("tier", &expanded_v1).expect("v1 expanded text re-declares");
+    assert_eq!(
+        redeclared.call(&[Value::Int(95)], &limits).result.unwrap(),
+        Value::text("gold")
+    );
+
+    let corpus_v2 = include_str!("../tests/corpus/artifacts/v2/tier.klisp");
+    let tier = CompiledFn::from_artifact_text(corpus_v2).expect("v2 artifact corpus loads");
     assert_eq!(tier.signature().to_string(), "(int) -> text");
     assert_eq!(
         tier.call(&[Value::Int(95)], &limits).result.unwrap(),

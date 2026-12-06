@@ -6044,3 +6044,85 @@ fn given_10000_commands_when_stepped_with_cache_then_replay_stays_linear_and_div
         .result;
     assert_eq!(res, Ok(StepResult::Done(Value::Int(100))));
 }
+
+#[test]
+fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_resumes_and_escaped_literal_mismatch_replays(
+) {
+    let dialect = post_dialect();
+    let f = declare_with(
+        &dialect,
+        "format_reply",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "ping")
+                      (fn [status]
+                        (io/done (if (= status 200) "ok\ndone" "err\nfail")))))"#,
+    )
+    .unwrap();
+    let artifact_text = f.to_artifact_text();
+    assert!(artifact_text.starts_with("{:version 2 "));
+
+    let args = [Value::text("https://example.test")];
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+
+    let s0 = f.step_cached(&args, &journal, &mut cache, &limits);
+    assert!(matches!(
+        s0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+
+    let v1_snap = cache.to_text();
+    assert!(v1_snap.starts_with("{:version 1 "));
+    assert_eq!(
+        IoCache::from_text(&v1_snap.replacen("{:version 1 ", "{:version 2 ", 1)).unwrap_err(),
+        crate::ArtifactError::UnsupportedVersion(2)
+    );
+
+    journal.push(
+        "post",
+        vec![Value::text("https://example.test"), Value::text("ping")],
+        Value::Int(200),
+    );
+
+    let mut restored_matching = IoCache::from_text(&v1_snap).expect("v1 IoCache snapshot loads");
+    let resumed = f.step_cached(&args, &journal, &mut restored_matching, &limits);
+    let cold = f.step(&args, &journal, &limits);
+    assert_eq!(
+        resumed.result,
+        Ok(StepResult::Done(Value::text("ok\ndone")))
+    );
+    assert_eq!(resumed.result, cold.result);
+    assert!(
+        resumed.fuel_used < cold.fuel_used,
+        "matching v1 snapshot fuel {} must be less than cold replay fuel {}",
+        resumed.fuel_used,
+        cold.fuel_used
+    );
+
+    let pre_decode_f = declare_with(
+        &dialect,
+        "format_reply",
+        r#"(fn ^(io _) [url]
+             (io/then (post url "ping")
+                      (fn [status]
+                        (io/done (if (= status 200) "ok\\ndone" "err\\nfail")))))"#,
+    )
+    .unwrap();
+    let mut stale_cache = IoCache::new();
+    let stale_s0 = pre_decode_f.step_cached(&args, &Journal::new(), &mut stale_cache, &limits);
+    assert!(matches!(
+        stale_s0.result,
+        Ok(StepResult::Command { index: 0, .. })
+    ));
+    let stale_v1_snap = stale_cache.to_text();
+    assert!(stale_v1_snap.starts_with("{:version 1 "));
+
+    let mut restored_stale =
+        IoCache::from_text(&stale_v1_snap).expect("v1 IoCache snapshot with old digest loads");
+    let replayed = f.step_cached(&args, &journal, &mut restored_stale, &limits);
+    assert_eq!(
+        replayed.result,
+        Ok(StepResult::Done(Value::text("ok\ndone")))
+    );
+}

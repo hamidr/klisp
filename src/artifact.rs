@@ -29,7 +29,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-const ARTIFACT_VERSION: i64 = 1;
+const ARTIFACT_VERSION: i64 = 2;
+#[cfg(feature = "io")]
+const CACHE_VERSION: i64 = 1;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,7 +61,9 @@ impl std::error::Error for ArtifactError {}
 
 pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     let mut out = String::new();
-    out.push_str("{:version 1 :name ");
+    out.push_str("{:version ");
+    out.push_str(&ARTIFACT_VERSION.to_string());
+    out.push_str(" :name ");
     write_str(&mut out, f.name());
     out.push_str(" :expanded ");
     write_str(&mut out, f.expanded());
@@ -631,7 +635,9 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
 #[cfg(feature = "io")]
 pub(crate) fn cache_to_text(cache: &IoCache) -> String {
     let mut out = String::new();
-    out.push_str("{:version 1 :snapshot ");
+    out.push_str("{:version ");
+    out.push_str(&CACHE_VERSION.to_string());
+    out.push_str(" :snapshot ");
     match &cache.snapshot {
         None => out.push_str("nil"),
         Some(snap) => {
@@ -2917,7 +2923,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         ));
     };
     let ver = decode_int_field(pairs, "version")?;
-    if ver != ARTIFACT_VERSION {
+    if ver != CACHE_VERSION {
         return Err(ArtifactError::UnsupportedVersion(ver));
     }
     let Some(snap_node) = find_field(pairs, "snapshot") else {
