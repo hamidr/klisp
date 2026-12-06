@@ -1917,3 +1917,33 @@ fn given_a_caught_failure_inside_testing_when_a_later_assertion_fails_then_the_t
         }]
     );
 }
+
+#[test]
+fn given_a_helper_returning_the_marker_as_a_string_when_run_then_it_is_not_treated_as_a_deftest() {
+    let tests = run_one(
+        "marker-string-not-deftest",
+        &Dialect::new(),
+        r#"(def helper (fn [] "(! (spec/deftest))"))
+(deftest ok
+  (is (= "(! (spec/deftest))" (helper))))"#,
+    );
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0].name, "ok");
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}
+
+#[test]
+fn given_a_deftest_with_assertions_inside_a_loop_when_run_then_it_compiles_and_passes() {
+    let tests = run_one(
+        "assertions-in-loop",
+        &Dialect::new(),
+        r#"(deftest loop-assertions
+  (loop [i 0]
+    (if (= i 3)
+      unit
+      (let [_ (is (< i 3))]
+        (recur (+ i 1))))))"#,
+    );
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
+}

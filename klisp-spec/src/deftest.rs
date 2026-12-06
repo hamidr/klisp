@@ -264,9 +264,47 @@ fn mentions(form: &Syntax, name: &str) -> bool {
 }
 
 fn is_deftest_function(function: &CompiledFn) -> bool {
-    function
-        .expanded()
-        .contains(&format!("(! ({DEFTEST_MARKER}))"))
+    let Ok(form) = klisp::parse_form(function.expanded(), klisp::SourceLimits::default()) else {
+        return false;
+    };
+    contains_deftest_marker(&form)
+}
+
+fn contains_deftest_marker(form: &Syntax) -> bool {
+    match &form.kind {
+        SyntaxKind::List(items) => {
+            if let [
+                Syntax {
+                    kind: SyntaxKind::Symbol(bang),
+                    ..
+                },
+                Syntax {
+                    kind: SyntaxKind::List(inner),
+                    ..
+                },
+            ] = items.as_slice()
+                && bang.as_ref() == "!"
+                && let [
+                    Syntax {
+                        kind: SyntaxKind::Symbol(head),
+                        ..
+                    },
+                ] = inner.as_slice()
+                && head.as_ref() == DEFTEST_MARKER
+            {
+                return true;
+            }
+            items.iter().any(contains_deftest_marker)
+        }
+        SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+            items.iter().any(contains_deftest_marker)
+        }
+        SyntaxKind::Map(entries) => entries
+            .iter()
+            .any(|(k, v)| contains_deftest_marker(k) || contains_deftest_marker(v)),
+        SyntaxKind::Quote(inner) => contains_deftest_marker(inner),
+        _ => false,
+    }
 }
 
 enum Stop {
