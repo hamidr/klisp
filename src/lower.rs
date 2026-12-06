@@ -29,6 +29,43 @@ pub(crate) fn bump_reads() {
 
 pub(crate) type TypeAliases = BTreeMap<Arc<str>, Hint>;
 
+static NO_RESERVED_NAMES: BTreeSet<String> = BTreeSet::new();
+
+/// The names a dialect reserves, checked against one source wherever klisp
+/// defines or binds a name from it.
+#[derive(Clone, Copy)]
+pub(crate) struct Reservation<'a> {
+    names: &'a BTreeSet<String>,
+    source: &'a str,
+}
+
+impl<'a> Reservation<'a> {
+    #[cfg(any(feature = "modules", feature = "include", feature = "macros"))]
+    pub(crate) fn new(names: &'a BTreeSet<String>, source: &'a str) -> Self {
+        Self { names, source }
+    }
+
+    pub(crate) fn none() -> Reservation<'static> {
+        Reservation {
+            names: &NO_RESERVED_NAMES,
+            source: "",
+        }
+    }
+
+    pub(crate) fn check(self, name: &str, pos: Pos) -> Res<()> {
+        if !self.names.contains(name) {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            format!(
+                "`{name}` is a reserved name: `{}` line {} cannot define or bind it",
+                self.source, pos.line
+            ),
+            pos,
+        ))
+    }
+}
+
 #[cfg(any(feature = "modules", feature = "include"))]
 const BUILTIN_TYPE_NAMES: &[&str] = &[
     "int", "float", "text", "bool", "unit", "option", "list", "map", "set", "io", "pipe", "open",
@@ -271,20 +308,28 @@ fn forbidden_variant_payload(hint: &Hint) -> Option<&'static str> {
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
-pub(crate) fn resolve_type_aliases(defs: &[(String, Syntax)]) -> Res<TypeAliases> {
+pub(crate) fn resolve_type_aliases(
+    defs: &[(String, Syntax)],
+    reserved: &BTreeSet<String>,
+) -> Res<TypeAliases> {
     if defs.is_empty() {
         return Ok(TypeAliases::new());
     }
     let mut owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
     let mut raw: BTreeMap<Arc<str>, (RawTypeDef, Pos)> = BTreeMap::new();
     for (src_name, form) in defs {
+        let reservation = Reservation::new(reserved, src_name);
         let (name, name_pos, def) = if form.is_defdata() {
             let (name, name_pos, variants) = parse_defdata(form)?;
+            for variant in &variants {
+                reservation.check(&format!("{name}/{}", variant.tag), name_pos)?;
+            }
             (name, name_pos, RawTypeDef::Data(variants))
         } else {
             let (name, name_pos, rhs) = parse_deftype(form)?;
             (name, name_pos, RawTypeDef::Alias(rhs))
         };
+        reservation.check(&name, name_pos)?;
         if let Some(prev_src) = owners.insert(Arc::clone(&name), src_name.clone()) {
             let msg = if prev_src == *src_name {
                 format!("duplicate type definition `{name}`")
@@ -371,10 +416,14 @@ fn resolve_alias(name: &str, use_pos: Pos, env: &mut HintEnv<'_>) -> Res<Hint> {
 
 #[allow(dead_code)]
 pub(crate) fn lower_form(node: &Syntax) -> Res<Arc<Lambda>> {
-    lower_form_with_aliases(node, &TypeAliases::new())
+    lower_form_with_aliases(node, &TypeAliases::new(), Reservation::none())
 }
 
-pub(crate) fn lower_form_with_aliases(node: &Syntax, aliases: &TypeAliases) -> Res<Arc<Lambda>> {
+pub(crate) fn lower_form_with_aliases(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+) -> Res<Arc<Lambda>> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(NO_FN, node.pos));
     };
@@ -386,7 +435,7 @@ pub(crate) fn lower_form_with_aliases(node: &Syntax, aliases: &TypeAliases) -> R
         return Err(Diagnostic::new(NO_FN, first.node.pos));
     };
     match head.as_ref() {
-        "fn" => Lower::new(aliases).lambda(node.pos, &items[1..]),
+        "fn" => Lower::new(aliases, reserved).lambda(node.pos, &items[1..]),
         "defn" | "defn-" | "def" => Err(Diagnostic::new(
             format!(
                 "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
@@ -822,43 +871,43 @@ fn lookup_enum_variant(name: &str, aliases: &TypeAliases) -> EnumLookup {
 struct Lower<'a> {
     locals: Vec<Arc<str>>,
     aliases: &'a TypeAliases,
+    reserved: Reservation<'a>,
 }
 
 impl<'a> Lower<'a> {
-    fn new(aliases: &'a TypeAliases) -> Self {
+    fn new(aliases: &'a TypeAliases, reserved: Reservation<'a>) -> Self {
         Self {
             locals: Vec::new(),
             aliases,
+            reserved,
         }
+    }
+
+    fn bind(&mut self, name: &Arc<str>, pos: Pos) -> Res<()> {
+        self.reserved.check(name, pos)?;
+        self.locals.push(Arc::clone(name));
+        Ok(())
     }
 
     fn is_bound(&self, name: &str) -> bool {
         self.locals.iter().any(|n| n.as_ref() == name)
     }
 
-    fn bind_pat(&mut self, pat: &Pat) {
+    fn bind_pat(&mut self, pat: &Pat) -> Res<()> {
         match &pat.kind {
-            PatKind::Var(name) => self.locals.push(Arc::clone(name)),
+            PatKind::Var(name) => self.bind(name, pat.pos),
             PatKind::Cons(a, b) => {
-                self.bind_pat(a);
-                self.bind_pat(b);
+                self.bind_pat(a)?;
+                self.bind_pat(b)
             }
             PatKind::Some(inner) => self.bind_pat(inner),
-            PatKind::Tuple(pats) => {
-                for p in pats {
-                    self.bind_pat(p);
-                }
-            }
-            PatKind::Record(fields) => {
-                for (_, p) in fields {
-                    self.bind_pat(p);
-                }
-            }
+            PatKind::Tuple(pats) => pats.iter().try_for_each(|p| self.bind_pat(p)),
+            PatKind::Record(fields) => fields.iter().try_for_each(|(_, p)| self.bind_pat(p)),
             PatKind::Variant {
                 payload: Some(inner),
                 ..
             } => self.bind_pat(inner),
-            _ => {}
+            _ => Ok(()),
         }
     }
 
@@ -1321,13 +1370,15 @@ impl<'a> Lower<'a> {
         }
         forbid_hint(body_item)?;
         let mark = self.locals.len();
-        for p in &params {
-            self.locals.push(Arc::clone(&p.name));
-        }
-        for (pat, _) in &desugared_binds {
-            self.bind_pat(pat);
-        }
-        let body = self.expr(body_item);
+        let body = params
+            .iter()
+            .try_for_each(|p| self.bind(&p.name, p.pos))
+            .and_then(|()| {
+                desugared_binds
+                    .iter()
+                    .try_for_each(|(pat, _)| self.bind_pat(pat))
+            })
+            .and_then(|()| self.expr(body_item));
         self.locals.truncate(mark);
         let body = body?;
         let body = if desugared_binds.is_empty() {
@@ -1387,7 +1438,10 @@ impl<'a> Lower<'a> {
                     return Err(e);
                 }
             };
-            self.bind_pat(&name);
+            if let Err(e) = self.bind_pat(&name) {
+                self.locals.truncate(mark);
+                return Err(e);
+            }
             binds.push((name, val));
         }
         let body_expr = self.expr(body);
@@ -1446,7 +1500,10 @@ impl<'a> Lower<'a> {
                     return Err(e);
                 }
             };
-            self.bind_pat(&pat);
+            if let Err(e) = self.bind_pat(&pat) {
+                self.locals.truncate(mark);
+                return Err(e);
+            }
             binds.push((pat, val));
         }
         let body_expr = self.expr(body);
@@ -1519,8 +1576,7 @@ impl<'a> Lower<'a> {
         for pair in arms.chunks(2) {
             let pat = pattern(&pair[0], self.aliases)?;
             let mark = self.locals.len();
-            self.bind_pat(&pat);
-            let body = self.expr(&pair[1]);
+            let body = self.bind_pat(&pat).and_then(|()| self.expr(&pair[1]));
             self.locals.truncate(mark);
             cases.push((pat, body?));
         }

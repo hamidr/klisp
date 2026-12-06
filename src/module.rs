@@ -511,24 +511,26 @@ fn is_def_form(node: &Syntax) -> bool {
 #[cfg(feature = "modules")]
 fn expand_top_level_def(
     dialect: &Dialect,
-    #[cfg(feature = "macros")] local_macros: &[Syntax],
+    #[cfg(feature = "macros")] local_macros: &[(String, Syntax)],
     form: Syntax,
 ) -> Result<(Arc<str>, Syntax), Diagnostic> {
     #[cfg(feature = "macros")]
     {
         if is_def_form(&form) {
             let (def_name, body) = lower::parse_def_header(&form)?;
-            let expanded_body = crate::macros::expand_declaration(
+            let expanded_body = crate::macros::expand_module_form(
                 &dialect.preludes,
                 local_macros,
+                &dialect.reserved_names,
                 body,
                 dialect.expansion_limits,
             )?;
             Ok((def_name, expanded_body))
         } else {
-            let expanded_form = crate::macros::expand_declaration(
+            let expanded_form = crate::macros::expand_module_form(
                 &dialect.preludes,
                 local_macros,
+                &dialect.reserved_names,
                 form,
                 dialect.expansion_limits,
             )?;
@@ -556,14 +558,16 @@ fn compile_collected(
         raw_forms,
         ..
     } = state;
-    let type_aliases = lower::resolve_type_aliases(&type_defs)?;
+    let reserved = &dialect.reserved_names;
+    let type_aliases = lower::resolve_type_aliases(&type_defs, reserved)?;
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
     #[cfg(feature = "macros")]
-    let local_macros: Vec<Syntax> = {
+    let local_macros: Vec<(String, Syntax)> = {
         let mut out = Vec::with_capacity(macro_defs.len());
         for (src_name, mform) in macro_defs {
             if let syntax::SyntaxKind::List(items) = &mform.kind {
                 if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
+                    lower::Reservation::new(reserved, &src_name).check(mname, mform.pos)?;
                     if let Some(prev_src) =
                         defined_owners.insert(Arc::clone(mname), src_name.clone())
                     {
@@ -574,7 +578,7 @@ fn compile_collected(
                     }
                 }
             }
-            out.push(mform);
+            out.push((src_name, mform));
         }
         out
     };
@@ -582,12 +586,15 @@ fn compile_collected(
     let mut lowered_defs = Vec::with_capacity(raw_forms.len());
     let mut expanded_texts = BTreeMap::new();
     for raw in raw_forms {
+        let written_at = raw.form.pos;
         let (def_name, expanded_body) = expand_top_level_def(
             dialect,
             #[cfg(feature = "macros")]
             &local_macros,
             raw.form,
         )?;
+        let reservation = lower::Reservation::new(reserved, &raw.source_name);
+        reservation.check(&def_name, written_at)?;
         if let Some(prev_src) =
             defined_owners.insert(Arc::clone(&def_name), raw.source_name.clone())
         {
@@ -599,7 +606,7 @@ fn compile_collected(
                 expanded_body.pos,
             ));
         }
-        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases)?;
+        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
         lowered_defs.push((def_name, lambda));
     }

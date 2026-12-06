@@ -39,6 +39,8 @@ mod lower_tests;
 mod macro_tests;
 #[cfg(all(test, any(feature = "modules", feature = "include")))]
 mod module_tests;
+#[cfg(all(test, feature = "modules"))]
+mod reserve_tests;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
@@ -139,6 +141,8 @@ pub struct Dialect {
     pub(crate) forbid_user_macros: bool,
     #[cfg(feature = "include")]
     loader: Option<IncludeLoader>,
+    #[cfg(feature = "modules")]
+    pub(crate) reserved_names: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for Dialect {
@@ -157,6 +161,8 @@ impl std::fmt::Debug for Dialect {
         }
         #[cfg(feature = "include")]
         s.field("has_loader", &self.loader.is_some());
+        #[cfg(feature = "modules")]
+        s.field("reserved_names", &self.reserved_names);
         s.finish()
     }
 }
@@ -292,6 +298,55 @@ impl Dialect {
         self.forbid_user_macros
     }
 
+    /// Reserves `names` for the host, adding to any reserved before: under
+    /// this dialect [`declare_module`] refuses a module that defines or binds
+    /// one, written or produced by a macro, with a diagnostic naming the
+    /// name, the source (the module or an `include` target) and the line.
+    ///
+    /// Refused are a top-level `def` (including one a macro such as `defn`
+    /// expands to), a `defsyntax`, a `deftype`, a `defdata` type or
+    /// constructor (`Type/Variant`), and every local klisp binds: `let` and
+    /// `loop` bindings, `fn` parameters, and `match` pattern variables, in
+    /// every pattern shape and wherever the binding form is lowered as code
+    /// (inside a quoted list, behind a type hint or quote on its head or
+    /// binding vector, or expanded from `as->`, `if_let` and `when_let`).
+    /// A binder of a reserved name that a module's own macro template
+    /// introduces itself (in the module or an included source) is refused
+    /// too, at the template's line, when the macro is used: hygiene would
+    /// otherwise rename it out of sight. Using a reserved name, such as
+    /// calling a macro of that name, stays allowed. The dialect's own
+    /// preludes are exempt: their `defsyntax` names are not module
+    /// definitions, and the binders their templates introduce are renamed
+    /// by hygiene. No names are reserved by default, and only
+    /// [`declare_module`] applies them: [`declare_with`] does not.
+    ///
+    /// A host reserves the names its own preludes and commands rely on, so
+    /// that user source cannot shadow them; klisp-spec reserves the names its
+    /// assertion macros expand to.
+    ///
+    /// ```
+    /// use klisp::{declare_module, Dialect};
+    ///
+    /// let dialect = Dialect::new().reserve_names(["check"]);
+    /// let refused = declare_module(&dialect, "calc", "(def f (fn [check] check))")
+    ///     .expect_err("binding a reserved name is refused");
+    /// assert_eq!(
+    ///     refused.message,
+    ///     "`check` is a reserved name: `calc` line 1 cannot define or bind it"
+    /// );
+    /// assert!(declare_module(&dialect, "calc", "(def f (fn [x] x))").is_ok());
+    /// ```
+    #[cfg(feature = "modules")]
+    pub fn reserve_names<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.reserved_names
+            .extend(names.into_iter().map(Into::into));
+        self
+    }
+
     /// Registers a custom source loader for `(include "name")` forms.
     #[cfg(feature = "include")]
     pub fn with_loader<F>(mut self, loader: F) -> Self
@@ -341,7 +396,8 @@ pub(crate) fn compile_core_with(
     #[cfg(feature = "include")]
     let (expanded_node, lambda) = {
         let parsed = module::parse_declaration_with_includes(dialect, name, source)?;
-        let aliases = lower::resolve_type_aliases(&parsed.type_defs)?;
+        let aliases =
+            lower::resolve_type_aliases(&parsed.type_defs, &std::collections::BTreeSet::new())?;
         #[cfg(feature = "macros")]
         let expanded_node = {
             if dialect.forbid_user_macros {
@@ -367,7 +423,8 @@ pub(crate) fn compile_core_with(
         };
         #[cfg(not(feature = "macros"))]
         let expanded_node = parsed.body;
-        let lambda = lower::lower_form_with_aliases(&expanded_node, &aliases)?;
+        let lambda =
+            lower::lower_form_with_aliases(&expanded_node, &aliases, lower::Reservation::none())?;
         (expanded_node, lambda)
     };
     #[cfg(not(feature = "include"))]

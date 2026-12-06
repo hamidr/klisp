@@ -1,7 +1,7 @@
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
 use crate::syntax::{parse_prelude_forms, Syntax, SyntaxKind, DEFAULT_MAX_NESTING};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Default cap on nested macro expansions.
@@ -36,6 +36,7 @@ impl Default for ExpansionLimits {
 struct MacroDef {
     name: Arc<str>,
     rules: Vec<Rule>,
+    user_source: Option<Arc<str>>,
 }
 
 struct Rule {
@@ -75,8 +76,11 @@ enum Binding {
 
 type Bindings = HashMap<Arc<str>, Binding>;
 
-struct Expander {
+struct Expander<'a> {
     macros: HashMap<Arc<str>, MacroDef>,
+    reserved: &'a BTreeSet<String>,
+    template_source: Option<Arc<str>>,
+    reserved_binder: Option<Diagnostic>,
     limits: ExpansionLimits,
     nodes_produced: usize,
     nesting: usize,
@@ -84,7 +88,17 @@ struct Expander {
     used_names: HashSet<Arc<str>>,
 }
 
-impl Expander {
+impl Expander<'_> {
+    fn rename_binder(&mut self, name: &str, pos: Pos) -> Arc<str> {
+        if let Some(source) = &self.template_source {
+            if self.reserved_binder.is_none() {
+                let reservation = crate::lower::Reservation::new(self.reserved, source);
+                self.reserved_binder = reservation.check(name, pos).err();
+            }
+        }
+        self.fresh_name(name)
+    }
+
     fn fresh_name(&mut self, base: &str) -> Arc<str> {
         loop {
             self.next_id += 1;
@@ -117,6 +131,36 @@ pub(crate) fn expand_declaration(
     form: Syntax,
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
+    let sources = local_defs.iter().map(|def| ("", def));
+    expand_reserving(preludes, sources, &BTreeSet::new(), form, limits)
+}
+
+/// Expands `form` like [`expand_declaration`], with each user macro paired
+/// with the source it is written in: a binder of a `reserved` name that a
+/// user macro's template introduces itself is refused when the macro is
+/// used, naming that source and the binder's line. Prelude templates are
+/// exempt.
+#[cfg(feature = "modules")]
+pub(crate) fn expand_module_form(
+    preludes: &[String],
+    local_defs: &[(String, Syntax)],
+    reserved: &BTreeSet<String>,
+    form: Syntax,
+    limits: ExpansionLimits,
+) -> Result<Syntax, Diagnostic> {
+    let sources = local_defs
+        .iter()
+        .map(|(source, def)| (source.as_str(), def));
+    expand_reserving(preludes, sources, reserved, form, limits)
+}
+
+fn expand_reserving<'a>(
+    preludes: &[String],
+    local_defs: impl Iterator<Item = (&'a str, &'a Syntax)>,
+    reserved: &BTreeSet<String>,
+    form: Syntax,
+    limits: ExpansionLimits,
+) -> Result<Syntax, Diagnostic> {
     let mut macros = HashMap::new();
     for prelude in preludes {
         let forms = parse_prelude_forms(prelude)?;
@@ -131,8 +175,9 @@ pub(crate) fn expand_declaration(
             macros.insert(Arc::clone(&def.name), def);
         }
     }
-    for item in local_defs {
-        let def = parse_defsyntax(item)?;
+    for (source, item) in local_defs {
+        let mut def = parse_defsyntax(item)?;
+        def.user_source = Some(Arc::from(source));
         macros.insert(Arc::clone(&def.name), def);
     }
     if macros.is_empty() {
@@ -142,6 +187,9 @@ pub(crate) fn expand_declaration(
     collect_symbols(&form, &mut used_names);
     let mut state = Expander {
         macros,
+        reserved,
+        template_source: None,
+        reserved_binder: None,
         limits,
         nodes_produced: 0,
         nesting: 0,
@@ -211,6 +259,7 @@ fn parse_defsyntax(form: &Syntax) -> Result<MacroDef, Diagnostic> {
     Ok(MacroDef {
         name: Arc::clone(name),
         rules,
+        user_source: None,
     })
 }
 
@@ -647,7 +696,7 @@ fn hygiene_match_pat(
 ) -> Syntax {
     match &pat.kind {
         SyntaxKind::Symbol(name) if is_hygiene_binder(name) => {
-            let fresh = state.fresh_name(name);
+            let fresh = state.rename_binder(name, pat.pos);
             renames.insert(Arc::clone(name), Arc::clone(&fresh));
             Syntax::new(SyntaxKind::Symbol(fresh), pat.pos)
         }
@@ -704,7 +753,7 @@ fn hygiene_record_pat(
                 for elem in elems {
                     if let SyntaxKind::Symbol(name) = &elem.kind {
                         if is_hygiene_binder(name) {
-                            let fresh = state.fresh_name(name);
+                            let fresh = state.rename_binder(name, elem.pos);
                             renames.insert(Arc::clone(name), Arc::clone(&fresh));
                             rewritten.push((
                                 Syntax::new(SyntaxKind::Key(Arc::clone(name)), elem.pos),
@@ -1053,6 +1102,7 @@ fn expand_macro_call(
     }
     let matched = {
         let def = state.macros.get(name).expect("checked");
+        state.template_source = def.user_source.clone();
         let mut found = None;
         for rule in &def.rules {
             let mut env = Bindings::new();
@@ -1070,6 +1120,9 @@ fn expand_macro_call(
         ));
     };
     let hygienic = hygiene_node(&template, &HashMap::new(), state);
+    if let Some(refused) = state.reserved_binder.take() {
+        return Err(refused);
+    }
     let instantiated = instantiate_node(&hygienic, &env, name, pos, state)?;
     state.nesting -= 1;
     let out = expand_node(instantiated, locals, depth + 1, state);
