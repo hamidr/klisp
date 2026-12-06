@@ -26,3 +26,7 @@ harness = false
 name = "coverage"
 harness = false
 required-features = ["pipe"]
+
+[[test]]
+name = "docs"
+harness = false

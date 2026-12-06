@@ -12,6 +12,7 @@ use requires::Requirement;
 mod closure;
 mod coverage;
 mod deftest;
+mod docs;
 mod harness;
 mod literal;
 mod meter;
@@ -25,6 +26,7 @@ mod stubs;
 mod written;
 
 pub use coverage::{Coverage, Gap, UNCOVERED_FILE, coverage, coverage_harness};
+pub use docs::{docs_harness, docs_trials, run_docs};
 pub use harness::{Entry, harness, trials};
 
 /// Outcome of declaring one spec file as a module.
@@ -659,7 +661,7 @@ fn run_spec_file(
     })
 }
 
-fn declare_and_run(
+pub(crate) fn declare_and_run(
     dialect: &Dialect,
     name: &str,
     source: &str,
