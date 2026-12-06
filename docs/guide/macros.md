@@ -83,3 +83,32 @@ let out = sum3.call(
 );
 assert_eq!(out.result.unwrap(), Value::Int(6));
 ```
+
+## Capturing call-site syntax in macros (`syntax/text`, `syntax/line`)
+
+The macro expander does not descend into the argument of `syntax/text` or
+`syntax/line`. Inside a `defsyntax` template, `(syntax/text ?x)` captures the
+unexpanded form the caller wrote, `(syntax/line ?x)` reports the caller's line,
+and `(syntax/line (+ ?x 1))` reports the macro call's line.
+
+```rust
+use klisp::{declare_with, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new();
+let f = declare_with(
+    &dialect,
+    "capture",
+    "(defsyntax inc1 ([?x] (+ ?x 1)))\n\
+     (defsyntax show ([?x] [(syntax/text ?x) (syntax/line ?x)]))\n\
+     (fn []\n\
+       (show\n\
+         (inc1 5)))",
+)
+.expect("macro syntax capture");
+
+let out = f.call(&[], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(
+    out.result.unwrap(),
+    Value::tuple(vec![Value::text("(inc1 5)"), Value::Int(5)])
+);
+```

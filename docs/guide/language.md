@@ -470,6 +470,33 @@ let out = scaled_sum.call(
 assert_eq!(out.result.unwrap(), Value::Int(63));
 ```
 
+## Compile-time syntax literals (`syntax/text`, `syntax/line`)
+
+Two core special forms inspect a single form at compile time without evaluating
+or type-checking it:
+
+- `(syntax/text X)` lowers to a `text` literal holding `X`'s canonical source
+  text.
+- `(syntax/line X)` lowers to an `int` literal holding `X`'s 1-based start line.
+- The `syntax/` prefix is reserved: `def`, `defsyntax`, `let`, `fn`, `loop`,
+  and pattern bindings cannot name a symbol starting with `syntax/`.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let inspect = declare(
+    "inspect",
+    "(fn [] [(syntax/text (+ 1 2))\n        (syntax/line (+ 1 2))])",
+)
+.expect("valid syntax/text and syntax/line");
+
+let out = inspect.call(&[], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(
+    out.result.unwrap(),
+    Value::tuple(vec![Value::text("(+ 1 2)"), Value::Int(2)])
+);
+```
+
 ## Intentional departures from Clojure
 
 - Static Hindley-Milner type inference with homogeneous collections and no
