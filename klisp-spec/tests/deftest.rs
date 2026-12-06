@@ -1057,22 +1057,34 @@ fn given_failures_raised_directly_in_helpers_in_io_then_and_under_let_when_fails
 }
 
 #[test]
-fn given_a_failure_awaited_inside_a_direct_style_helper_when_fails_is_asserted_then_the_deftest_reports_it_uncaught()
+fn given_a_failure_awaited_inside_a_direct_style_helper_when_fails_is_asserted_then_it_is_caught_and_never_vanishes()
  {
     let tests = run_one(
         "fails-direct-style",
         &Dialect::new(),
-        "(def deep (fn ^(io int) [] (! (io/fail \"deep\"))))\n(deftest fails\n  (fails? \"deep\" (deep)))",
+        r#"(def deep (fn ^(io int) [] (! (io/fail "deep"))))
+(deftest catches-direct-style
+  (fails? "deep" (deep)))
+(deftest wrong-expected-cannot-vanish-under-outer-catch
+  (! (io/catch
+       (io/then (io/done 1)
+                (fn [_]
+                  (let [_ (fails? "WRONG" (deep))]
+                    (io/done 1))))
+       (fn [_] (io/done 0)))))"#,
     );
 
+    assert_eq!(tests[0].outcome, TestOutcome::Passed);
     assert_eq!(
-        failures(&tests[0]),
-        &[Failure {
-            assertion: "(deftest fails)".to_string(),
+        failures(&tests[1]),
+        &[Expect {
+            assertion: r#"(fails? "WRONG" (deep))"#.to_string(),
             path: vec![],
-            file: None,
-            line: 2,
-            kind: FailureKind::Error("uncaught failure \"deep\"".to_string()),
+            line: 8,
+            kind: Kind::Mismatch {
+                expected: r#""WRONG""#.to_string(),
+                actual: r#""deep""#.to_string(),
+            },
         }]
     );
 }

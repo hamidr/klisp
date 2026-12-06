@@ -5946,3 +5946,35 @@ fn given_host_record_with_whitespace_or_bracket_keys_when_journal_round_trips_th
         .unwrap_or_else(|e| panic!("journal failed to round-trip `{text}`: {e:?}"));
     assert_eq!(restored.entries()[0].args[0], rec);
 }
+
+#[test]
+fn given_direct_style_io_helper_with_await_fail_when_passed_to_io_catch_then_direct_call_escapes_and_deferred_call_is_caught(
+) {
+    let dialect = Dialect::new();
+    let direct = declare_with(
+        &dialect,
+        "direct_escape",
+        r#"(fn ^(io int) []
+             (let [d1 (fn ^(io int) [] (! (io/fail "deep")))]
+               (! (io/catch (d1) (fn [_] (io/done 99))))))"#,
+    )
+    .unwrap();
+    let escaped = direct
+        .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+        .result;
+    assert_eq!(escaped, Err(CallError::IoError("deep".to_string())));
+
+    let deferred = declare_with(
+        &dialect,
+        "deferred_catch",
+        r#"(fn ^(io int) []
+             (let [d1 (fn ^(io int) [] (! (io/fail "deep")))]
+               (! (io/catch (io/then (io/done unit) (fn [_] (d1)))
+                            (fn [_] (io/done 99))))))"#,
+    )
+    .unwrap();
+    let caught = deferred
+        .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+        .result;
+    assert_eq!(caught, Ok(StepResult::Done(Value::Int(99))));
+}

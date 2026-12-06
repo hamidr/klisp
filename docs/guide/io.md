@@ -82,7 +82,12 @@ assert_eq!(step1.result.unwrap(), StepResult::Done(Value::Bool(true)));
   - `io/both`: evaluate two `(io A)` actions of the same inner type into
     `(io (list A))`, also batchable via `step_batch`.
   - `io/fail` and `io/catch`: raise and recover from domain errors inside an IO
-    workflow, with failure outcomes recorded in the `Journal`.
+    workflow, with failure outcomes recorded in the `Journal`. Because
+    `io/catch` is a regular call-by-value function, its first argument evaluates
+    before the catch frame exists: to catch a failure awaited with `!` inside a
+    direct-style `^(io T)` helper `(d1)`, defer the call with
+    `(io/catch (io/then (io/done unit) (fn [_] (d1))) handler)`. (ADR-022
+    replaces `io/catch` with a `recover` form.)
 - **Prelude sugar**: With `macros` enabled and `STANDARD_PRELUDE` loaded,
   `action` is shorthand for `(fn ^(io _) ...)` and `io/do` provides monadic
   do-notation over `io/then`.

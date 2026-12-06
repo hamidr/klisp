@@ -416,9 +416,9 @@ pub struct Report {
 /// callbacks, or from a host command journaled as failed. A different failure
 /// fails it as [`FailureKind::Mismatch`], success as [`FailureKind::NoFailure`],
 /// and a non-text literal as [`FailureKind::NotLiteral`]. A runtime error in
-/// the action, or a failure `io/catch` cannot catch (one awaited with `!`
-/// inside a direct-style `^(io T)` function, which runs before the catch is in
-/// place), ends the `deftest` as a [`FailureKind::Error`].
+/// the action ends the `deftest` as a [`FailureKind::Error`]. Because `fails?`
+/// defers `expr` inside `io/then` under its own `io/catch`, failures awaited
+/// with `!` inside a direct-style `^(io T)` helper are caught as expected.
 ///
 /// `(with-commands [(post "u" "hi") 200 (lookup "k") nil ...] body ...)` is a
 /// scripted journal: it runs `body` and answers the host commands it issues

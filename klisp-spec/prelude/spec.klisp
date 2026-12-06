@@ -59,7 +59,8 @@
    (! (spec/fails? {:expected (syntax/text ?expected)
                     :form (syntax/text ?expr)
                     :line (syntax/line ?expr)
-                    :failure (! (io/catch (io/map (fn [_] nil) ?expr)
+                    :failure (! (io/catch (io/then (io/done unit)
+                                                   (fn [_] (io/map (fn [_] nil) ?expr)))
                                           (fn [failure] (io/done (some failure)))))}))))
 
 (defsyntax with-commands
