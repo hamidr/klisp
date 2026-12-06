@@ -1,7 +1,7 @@
 ---
 id: ADR-027
 title: Top-level defsig function signatures with rigid type variables
-status: accepted
+status: implementing
 date: 2026-12-06
 status_date: 2026-12-06
 summary: Add Haskell-style top-level (defsig name [P...] -> R) signatures with function types and rigid type variables
@@ -161,3 +161,14 @@ cargo test --manifest-path klisp-spec/Cargo.toml --all-features
   with `defsig` in `SPECIAL_FORMS`, covered by `klisp-spec` specs, and
   documented in `docs/guide/modules.md` (or `docs/guide/language.md`) with
   doctested examples.
+
+## Tasks
+
+- [ ] T1 Add `Hint::Char` (`^char`) and top-level `(defsig name [P...] -> R)` support across `src/ast.rs`, `src/syntax.rs`, `src/lower.rs`, `src/module.rs`, and `src/typer.rs`: `modules`-only and order-independent (including `include`d module files), all `Hint` types plus `char`, nested `(fn [A...] R)`, implicit lowercase rigid type variables (`Type::Skolem`), uppercase `deftype`/`defdata` resolution, parameter-only rigid `(open {:k T ...})` rows, top-level return-only `(io T)` / `(io _)` enabling `!` / `io/await` and `wrap_io`, concrete `(map K V)` / `(set K)` keys, pre-SCC polymorphic `Scheme` registration for polymorphic recursion, compile-time diagnostics (orphan, duplicate, arity mismatch, reserved name, mixing with inline `^` hints, uppercase typo, `declare_with`/non-module refusal), and Rust tests covering concrete disambiguation, rigid polymorphism, higher-order functions, rigid open rows, polymorphic recursion, and all error cases
+- [ ] T2 List `"defsig"` in `SPECIAL_FORMS` (`src/lower.rs`), skip `defsig` bodies in `klisp-spec/src/written.rs` alongside `deftype` and `defdata`, and add `klisp-spec` specs covering `defsig` (disambiguation, concrete, `(io T)`, `char`, rigid polymorphism, higher-order, rigid open rows, polymorphic recursion, and `refused?` error cases) (after: T1)
+- [ ] T3 Document `defsig` and `^char` in `docs/guide/modules.md` (and/or `docs/guide/language.md`) with doctested examples verified by `cargo test --doc --all-features` and `klisp-spec` doc-block checks (after: T1)
+- [ ] G1 Formatting and lints: `cargo fmt -- --check`, `cargo fmt --manifest-path klisp-spec/Cargo.toml -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, and `cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets --all-features -- -D warnings` exit 0 under `nix develop -c` (after: T2, T3)
+- [ ] G2 Disambiguation and concrete signatures: `nix develop -c cargo test --all-features` passes tests for `(defsig no-user [] -> (option int))` disambiguating `nil`, `(defsig id-int [int] -> int)` specializing `(fn [x] x)`, `(defsig ... -> (io T))` enabling `!` / `io/await`, `char` in `defsig` and `^char`, and order-independent / `include`d `defsig`s (after: T1)
+- [ ] G3 Rigid polymorphism, higher-order, and rigid open rows: `nix develop -c cargo test --all-features` passes tests that `(defsig id [a] -> a)` rejects `(+ x 1)`, `(defsig opt-map [(fn [a] b) (option a)] -> (option b))` type-checks and rejects body over-specialization, `(defsig f [(open {:email text})] -> text)` rejects accessing `:age`, polymorphic recursion succeeds with `defsig`, and rigid type variables are refused in `(map K V)` / `(set K)` key positions (after: T1)
+- [ ] G4 Diagnostics and error cases: `nix develop -c cargo test --all-features` passes tests refusing orphan `defsig`, duplicate `defsig`, arity mismatch, mixing `defsig` with inline `^` hints, uppercase typo (`Usre`), `defsig` in `declare_with`, and `defsig` naming a reserved name (after: T1)
+- [ ] G5 Zero-feature build, specs, and docs: `nix develop -c cargo test`, `nix develop -c cargo test --doc --all-features`, and `nix develop -c cargo test --manifest-path klisp-spec/Cargo.toml --all-features` pass with `defsig` in `SPECIAL_FORMS`, covered by `klisp-spec` specs, and documented in `docs/guide/modules.md` (or `docs/guide/language.md`) with doctested examples (after: T2, T3)
