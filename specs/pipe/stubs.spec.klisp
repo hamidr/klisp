@@ -1,3 +1,5 @@
+(requires pipe)
+
 (defn doubled [n] (cons n (cons (* 2 n) '())))
 
 (deftest stubbed-pipe-sources

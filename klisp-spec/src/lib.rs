@@ -7,6 +7,7 @@ use std::sync::Arc;
 use klisp::{Dialect, read_confined_file};
 
 use closure::Closure;
+use requires::Requirement;
 
 mod closure;
 mod deftest;
@@ -16,6 +17,7 @@ mod meter;
 #[cfg(feature = "pipe")]
 mod pipes;
 mod placement;
+mod requires;
 mod reserved;
 mod script;
 mod stubs;
@@ -24,11 +26,18 @@ pub use harness::{Entry, harness, trials};
 
 /// Outcome of declaring one spec file as a module.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// The file declared as a module.
     Declared,
-    /// The file was refused; holds the rendered diagnostic.
+    /// The file was refused; holds klisp's rendered diagnostic, or the
+    /// runner's for a `requires` form that is misplaced or names a feature
+    /// the runner does not know.
     Refused(String),
+    /// The file starts with `(requires <feature>)` naming a feature this
+    /// runner was built without; holds the feature's name. The file was not
+    /// declared and none of its `deftest`s ran.
+    Skipped(String),
 }
 
 /// An authoring error outside any `deftest`, in the spec file or in a fixture
@@ -48,14 +57,18 @@ pub struct FileFailure {
 pub struct FileReport {
     /// Path of the spec file relative to the directory given to [`run`].
     pub path: PathBuf,
-    /// Whether the file declared, or the diagnostic it was refused with.
+    /// Whether the file declared, the diagnostic it was refused with, or the
+    /// feature it was skipped for.
     pub outcome: Outcome,
-    /// Every top-level `deftest` in source order; empty when the file was refused.
+    /// Every top-level `deftest` in source order; empty when the file was
+    /// refused. For a skipped file, each `deftest` written at its top level,
+    /// found by reading the source, as [`TestOutcome::Skipped`].
     pub tests: Vec<TestReport>,
     /// Authoring errors outside any `deftest`, such as a `runtime-error?` in a
     /// helper function or a macro template, and every `spec/` name written
     /// anywhere ([`FailureKind::Reserved`]), in the spec file first and then in
-    /// each included fixture in include order; empty when the file was refused.
+    /// each included fixture in include order; empty when the file was refused
+    /// or skipped.
     /// A fixture included by several spec files is reported under each of them.
     pub failures: Vec<FileFailure>,
 }
@@ -81,6 +94,8 @@ pub enum TestOutcome {
     /// At least one assertion failed, the body stopped with an error, or it
     /// finished without recording an assertion ([`FailureKind::NoAssertion`]).
     Failed(Vec<Failure>),
+    /// The `deftest` did not run because its file is [`Outcome::Skipped`].
+    Skipped,
 }
 
 /// One failed assertion, or the error that ended a `deftest`.
@@ -549,6 +564,21 @@ pub struct Report {
 /// and no `deftest` of that spec file runs: each fails with a
 /// [`FailureKind::Error`] starting `not run: `.
 ///
+/// Features: a spec file whose first form is `(requires pipe)` needs the
+/// runner's `pipe` feature. A runner built without it reads that form before
+/// declaring anything and reports the file as [`Outcome::Skipped`], each
+/// `deftest` written at its top level as [`TestOutcome::Skipped`], and the
+/// harness lists those as ignored, never failed. With the feature, the
+/// runner removes the form, keeping every line and column of the rest, and
+/// runs the file as any other. `pipe` is the only name accepted, since every
+/// other feature a spec needs is always on. A `requires` naming anything
+/// else, or written anywhere but as the spec file's first form (a second
+/// one, one after another form, one inside a `deftest`, a macro template or
+/// a fixture; quoted data is not a call), makes the file
+/// [`Outcome::Refused`] with the runner's message at each such form, on
+/// every build. A file that uses pipes without `(requires pipe)` is refused
+/// by klisp on a runner built without the feature, and so fails.
+///
 /// # Errors
 ///
 /// Returns an IO error when `dir` or a file under it cannot be read.
@@ -602,7 +632,36 @@ fn run_spec_file(
     let relative = path.strip_prefix(dir).unwrap_or(&path).to_path_buf();
     let name = module_name(&relative);
     let closure = Closure::load(&name, &source, dialect.source_limits(), fixture);
-    let (outcome, tests, failures) = match klisp::declare_module(dialect, &name, &source) {
+    let (outcome, tests, failures) =
+        match requires::requirement(&closure, &source, dialect.source_limits()) {
+            Err(refusal) => (Outcome::Refused(refusal), Vec::new(), Vec::new()),
+            Ok(Requirement {
+                missing: Some(feature),
+                ..
+            }) => (
+                Outcome::Skipped(feature),
+                deftest::skipped(&closure),
+                Vec::new(),
+            ),
+            Ok(Requirement { source: body, .. }) => {
+                declare_and_run(dialect, &name, &body, &closure)
+            }
+        };
+    Ok(FileReport {
+        path: relative,
+        outcome,
+        tests,
+        failures,
+    })
+}
+
+fn declare_and_run(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    closure: &Closure,
+) -> (Outcome, Vec<TestReport>, Vec<FileFailure>) {
+    match klisp::declare_module(dialect, name, source) {
         Ok(module) => {
             let functions = module
                 .into_functions()
@@ -610,21 +669,15 @@ fn run_spec_file(
                 .map(|(name, function)| (name, Arc::new(function)))
                 .collect();
             let (tests, failures) =
-                deftest::run_deftests(dialect, &name, &functions, &source, &closure);
+                deftest::run_deftests(dialect, name, &functions, source, closure);
             (Outcome::Declared, tests, failures)
         }
         Err(diagnostic) => (
-            Outcome::Refused(diagnostic.render(&name, &source)),
+            Outcome::Refused(diagnostic.render(name, source)),
             Vec::new(),
             Vec::new(),
         ),
-    };
-    Ok(FileReport {
-        path: relative,
-        outcome,
-        tests,
-        failures,
-    })
+    }
 }
 
 pub(crate) fn module_name(relative: &Path) -> String {

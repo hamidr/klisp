@@ -3,28 +3,37 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use klisp::{Dialect, Value};
-use libtest_mimic::{Arguments, Failed, Trial};
+use libtest_mimic::{Arguments, Completion, Failed, Trial};
 
+use crate::requires::skip_reason;
 use crate::{Failure, FailureKind, FileReport, Outcome, Report, TestOutcome, module_name, run};
 
-/// One harness entry: a `deftest`, or a spec file that was refused.
+/// One harness entry: a `deftest`, a spec file that was refused, or a skipped
+/// spec file with no `deftest` written at its top level.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Entry {
     /// `file::deftest` with `file` relative to the spec directory and `/`-separated;
-    /// a refused file's entry, and the entry holding a file's authoring errors
-    /// outside any `deftest`, are named by its path alone.
+    /// a refused file's entry, the entry holding a file's authoring errors
+    /// outside any `deftest`, and a skipped file's entry when no `deftest` is
+    /// written at its top level, are named by its path alone.
     pub name: String,
-    /// The rendered failure, or `None` when the entry passed.
+    /// The rendered failure, or `None` when the entry passed or was skipped.
     ///
     /// Each failed assertion renders as `file:line: assertion`, then the
     /// `testing` path joined with ` > `, then `expected:` and `actual:` lines, a
     /// rejected literal, or the error that stopped the `deftest`.
     pub failure: Option<String>,
+    /// Why the entry did not run, for a file that is [`Outcome::Skipped`],
+    /// such as ``(requires pipe): the runner was built without the `pipe`
+    /// feature``; `None` when it ran.
+    pub skipped: Option<String>,
 }
 
 impl Report {
     /// Flattens the report into one [`Entry`] per `deftest`, one per refused
-    /// spec file, and one per file with authoring errors outside any `deftest`
+    /// spec file, one per skipped spec file with no `deftest` written at its
+    /// top level, and one per file with authoring errors outside any `deftest`
     /// (before that file's `deftest` entries), in file and line order.
     pub fn entries(&self) -> Vec<Entry> {
         self.files.iter().flat_map(file_entries).collect()
@@ -33,6 +42,8 @@ impl Report {
 
 /// Runs the specs under `dir` with [`run`] and wraps each [`Entry`] as a
 /// libtest-mimic [`Trial`], for hosts that combine spec trials with their own.
+/// A skipped entry is an ignored trial; run anyway with `--include-ignored`,
+/// it reports ignored again with its [`Entry::skipped`] reason, never passed.
 ///
 /// # Errors
 ///
@@ -41,11 +52,21 @@ pub fn trials(dialect: &Dialect, dir: impl AsRef<Path>) -> io::Result<Vec<Trial>
     Ok(run(dialect, dir)?
         .entries()
         .into_iter()
-        .map(|Entry { name, failure }| {
-            Trial::test(name, move || {
-                failure.map_or(Ok(()), |text| Err(Failed::from(text)))
-            })
-        })
+        .map(
+            |Entry {
+                 name,
+                 failure,
+                 skipped,
+             }| match skipped {
+                Some(reason) => {
+                    Trial::ignorable_test(name, move || Ok(Completion::ignored_with(reason)))
+                        .with_ignored_flag(true)
+                }
+                None => Trial::test(name, move || {
+                    failure.map_or(Ok(()), |text| Err(Failed::from(text)))
+                }),
+            },
+        )
         .collect())
 }
 
@@ -77,7 +98,23 @@ fn file_entries(file: &FileReport) -> Vec<Entry> {
         Outcome::Refused(diagnostic) => vec![Entry {
             name: file_name,
             failure: Some(diagnostic.clone()),
+            skipped: None,
         }],
+        Outcome::Skipped(feature) => {
+            let skipped = |name: String| Entry {
+                name,
+                failure: None,
+                skipped: Some(skip_reason(feature)),
+            };
+            if file.tests.is_empty() {
+                vec![skipped(file_name)]
+            } else {
+                file.tests
+                    .iter()
+                    .map(|test| skipped(format!("{file_name}::{}", test.name)))
+                    .collect()
+            }
+        }
         Outcome::Declared => {
             let authoring = (!file.failures.is_empty()).then(|| Entry {
                 name: file_name.clone(),
@@ -88,12 +125,14 @@ fn file_entries(file: &FileReport) -> Vec<Entry> {
                         .collect::<Vec<_>>()
                         .join("\n\n"),
                 ),
+                skipped: None,
             });
             authoring
                 .into_iter()
                 .chain(file.tests.iter().map(|test| Entry {
                     name: format!("{file_name}::{}", test.name),
                     failure: render_outcome(&file_name, &test.outcome),
+                    skipped: None,
                 }))
                 .collect()
         }
@@ -102,7 +141,7 @@ fn file_entries(file: &FileReport) -> Vec<Entry> {
 
 fn render_outcome(file: &str, outcome: &TestOutcome) -> Option<String> {
     match outcome {
-        TestOutcome::Passed => None,
+        TestOutcome::Passed | TestOutcome::Skipped => None,
         TestOutcome::Failed(failures) => Some(
             failures
                 .iter()

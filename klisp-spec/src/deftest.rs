@@ -164,6 +164,10 @@ fn not_run(forms: &[(Syntax, u32)]) -> Vec<TestReport> {
     })
 }
 
+pub(crate) fn skipped(closure: &Closure) -> Vec<TestReport> {
+    each_written(&closure.spec.forms, |_, _| TestOutcome::Skipped)
+}
+
 fn written_deftests(
     spec: Spec<'_>,
     forms: &[(Syntax, u32)],
