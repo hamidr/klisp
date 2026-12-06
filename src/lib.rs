@@ -522,6 +522,7 @@ pub struct CompiledFn {
 
 /// Runtime error returned when evaluating a [`CompiledFn`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum CallError {
     Arity {
         expected: usize,

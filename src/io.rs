@@ -16,6 +16,7 @@ pub const DEFAULT_MAX_STEPS: usize = 16;
 
 /// Types permitted across the host IO command boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CommandType {
     Scalar(BoundaryType),
     Option(BoundaryType),
@@ -541,6 +542,7 @@ impl<'a> ChainLimits<'a> {
 
 /// Outcome of a single [`crate::CompiledFn::step`] call.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum StepResult {
     Done(Value),
     Command {
@@ -571,6 +573,7 @@ pub struct IndexedPipe {
 
 /// Outcome of a [`crate::CompiledFn::step_batch`] call.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum BatchStepResult {
     Done(Value),
     Commands(Vec<IndexedCommand>),

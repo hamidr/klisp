@@ -193,6 +193,7 @@ fn show_error(e: &CallError, name: &str, source: &str) -> String {
         }
         #[cfg(feature = "io")]
         CallError::IoError(msg) => format!("IO error: {msg}"),
+        other => format!("{other:?}"),
     }
 }
 
@@ -404,6 +405,10 @@ impl Repl {
                 self.last_journal = journal;
                 self.pending_chain = None;
             }
+            Ok(other) => {
+                println!("unexpected step result: {other:?}");
+                self.pending_chain = None;
+            }
         }
     }
 
@@ -521,6 +526,7 @@ impl Repl {
                             }
                         }
                         Err(e) => println!("{}", show_error(&e, name, source)),
+                        Ok(other) => println!("unexpected batch result: {other:?}"),
                     }
                 }
                 _ => println!("usage: :batch NAME ARGS..."),

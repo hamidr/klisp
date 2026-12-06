@@ -170,8 +170,7 @@ mod app {
         match outcome.result? {
             BatchStepResult::Commands(cmds) => Ok(cmds),
             BatchStepResult::Done(_) => Ok(Vec::new()),
-            #[cfg(feature = "pipe")]
-            BatchStepResult::Pipes(_) => Ok(Vec::new()),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -203,8 +202,7 @@ mod app {
                 fuel_spent: step0.fuel_used,
             }),
             StepResult::Done(v) => panic!("expected suspended command, got {v}"),
-            #[cfg(feature = "pipe")]
-            StepResult::Pipe { .. } => panic!("expected suspended command, got pipe"),
+            other => panic!("expected suspended command, got {other:?}"),
         }
     }
 

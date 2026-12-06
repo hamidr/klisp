@@ -420,6 +420,11 @@ fn eval_io_func<'a>(
                     }
                 }
                 Err(err) => return Err(call_error_to_pipe_error(err, &limits)),
+                Ok(other) => {
+                    return Err(PipeError::from(format!(
+                        "unexpected klisp step result: {other:?}"
+                    )));
+                }
             }
         }
     })
@@ -1442,6 +1447,11 @@ pub async fn drive_fn(
                         Err(err) => journal.push_error(jcmd.name, jcmd.args, err.to_string()),
                     }
                 }
+            }
+            other => {
+                return Err(DriveError::Pipe(PipeError::from(format!(
+                    "unexpected klisp batch step result: {other:?}"
+                ))));
             }
         }
     }

@@ -487,6 +487,7 @@ impl<'a> DeftestRun<'a> {
                         }
                     }
                 }
+                other => return Err(Stop::from(format!("unexpected step result: {other:?}"))),
             }
         }
     }
@@ -871,6 +872,7 @@ fn no_runtime_error(expected: &str, ended: Result<StepResult, CallError>) -> Fai
             "suspended on the pipe `{}`",
             terminal.to_journal_command().name
         ),
+        Ok(other) => format!("stopped with {other:?}"),
     };
     FailureKind::NoRuntimeError {
         expected: expected.to_string(),
@@ -1083,7 +1085,6 @@ mod tests {
                     assert!(run.answer(&command).is_ok(), "{}", command.name);
                     journal.push(command.name, command.args, Value::Unit);
                 }
-                #[cfg(feature = "pipe")]
                 other => panic!("unexpected {other:?}"),
             }
         }

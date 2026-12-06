@@ -75,6 +75,7 @@ fn ended(outcome: Result<StepResult, CallError>) -> String {
             format!("failed with {} instead of answering", Value::text(&failure))
         }
         Err(other) => format!("stopped with {other:?} before answering"),
+        Ok(other) => format!("stopped with {other:?} before answering"),
     }
 }
 
