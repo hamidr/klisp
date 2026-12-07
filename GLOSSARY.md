@@ -5,6 +5,11 @@ values that a Rust host executes, journals and resumes.
 
 ## Language
 
+**Host**:
+The program that embeds klisp: it chooses the dialect, declares functions, calls them
+and answers their commands. A host may be written in Rust or in another language.
+_Avoid_: embedder, client, application
+
 **Effect**:
 A named set of operations a script may perform without knowing how they are
 answered; the effects are io, fail and option, and scripts cannot declare more.
