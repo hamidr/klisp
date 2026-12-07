@@ -39,6 +39,7 @@ struct MacroDef {
     name: Arc<str>,
     rules: Vec<Rule>,
     user_source: Option<Arc<str>>,
+    diag_source: Option<Arc<str>>,
 }
 
 struct Rule {
@@ -83,6 +84,7 @@ struct Expander<'a> {
     user_macros: HashMap<Arc<str>, MacroDef>,
     reserved: &'a BTreeSet<String>,
     template_source: Option<Arc<str>>,
+    template_diag_source: Option<Arc<str>>,
     reserved_binder: Option<Diagnostic>,
     limits: ExpansionLimits,
     nodes_produced: usize,
@@ -96,7 +98,13 @@ impl Expander<'_> {
         if let Some(source) = &self.template_source {
             if self.reserved_binder.is_none() {
                 let reservation = crate::lower::Reservation::new(self.reserved, source);
-                self.reserved_binder = reservation.check(name, pos).err();
+                self.reserved_binder = reservation.check(name, pos).err().map(|d| {
+                    if let Some(diag_src) = &self.template_diag_source {
+                        d.with_source(diag_src.as_ref())
+                    } else {
+                        d
+                    }
+                });
             }
         }
         self.fresh_name(name)
@@ -135,7 +143,7 @@ pub(crate) fn expand_declaration(
     form: Syntax,
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
-    let sources = local_defs.iter().map(|def| ("", def));
+    let sources = local_defs.iter().map(|def| ("", None, def));
     expand_reserving(preludes, sources, &BTreeSet::new(), form, limits)
 }
 
@@ -173,16 +181,23 @@ pub(crate) fn prelude_macro_names(
 
 pub(crate) fn expand_reserving<'a>(
     preludes: &[String],
-    local_defs: impl Iterator<Item = (&'a str, &'a Syntax)>,
+    local_defs: impl Iterator<Item = (&'a str, Option<&'a str>, &'a Syntax)>,
     reserved: &BTreeSet<String>,
     form: Syntax,
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
     let prelude_macros = compile_preludes(preludes, SourceLimits::default())?;
     let mut user_macros = HashMap::new();
-    for (source, item) in local_defs {
-        let mut def = parse_defsyntax(item, false)?;
+    for (source, diag_source, item) in local_defs {
+        let mut def = parse_defsyntax(item, false).map_err(|d| {
+            if let Some(src) = diag_source {
+                d.with_source(src)
+            } else {
+                d
+            }
+        })?;
         def.user_source = Some(Arc::from(source));
+        def.diag_source = diag_source.map(Arc::from);
         user_macros.insert(Arc::clone(&def.name), def);
     }
     if prelude_macros.is_empty() && user_macros.is_empty() {
@@ -195,6 +210,7 @@ pub(crate) fn expand_reserving<'a>(
         user_macros,
         reserved,
         template_source: None,
+        template_diag_source: None,
         reserved_binder: None,
         limits,
         nodes_produced: 0,
@@ -278,6 +294,7 @@ fn parse_defsyntax(form: &Syntax, is_prelude: bool) -> Result<MacroDef, Diagnost
         name: Arc::clone(name),
         rules,
         user_source: None,
+        diag_source: None,
     })
 }
 
@@ -1204,6 +1221,7 @@ fn expand_macro_call(
             SymbolOrigin::Module
         };
         state.template_source = def.user_source.clone();
+        state.template_diag_source = def.diag_source.clone();
         let mut found = None;
         for rule in &def.rules {
             let mut env = Bindings::new();

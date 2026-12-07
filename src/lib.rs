@@ -421,11 +421,13 @@ fn expand_declaration(
         #[cfg(feature = "macros")]
         let expanded_node = {
             if dialect.forbid_user_macros {
-                if let Some((_, def)) = parsed.macro_defs.first() {
-                    return Err(Diagnostic::new(
-                        "defsyntax is not allowed in declarations",
-                        def.pos,
-                    ));
+                if let Some((_, diag_src, def)) = parsed.macro_defs.first() {
+                    let mut d =
+                        Diagnostic::new("defsyntax is not allowed in declarations", def.pos);
+                    if let Some(src) = diag_src {
+                        d = d.with_source(src.as_str());
+                    }
+                    return Err(d);
                 }
                 if let Some(pos) = parsed.body.contains_defsyntax() {
                     return Err(Diagnostic::new(
@@ -436,7 +438,10 @@ fn expand_declaration(
             }
             macros::expand_reserving(
                 &dialect.preludes,
-                parsed.macro_defs.iter().map(|(s, d)| (s.as_str(), d)),
+                parsed
+                    .macro_defs
+                    .iter()
+                    .map(|(s, diag_src, d)| (s.as_str(), diag_src.as_deref(), d)),
                 reserved,
                 parsed.body,
                 dialect.expansion_limits,
@@ -479,7 +484,7 @@ fn expand_declaration(
             }
             macros::expand_reserving(
                 &dialect.preludes,
-                local_defs.iter().map(|d| (name, d)),
+                local_defs.iter().map(|d| (name, None, d)),
                 reserved,
                 body,
                 dialect.expansion_limits,

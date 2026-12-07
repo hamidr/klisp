@@ -166,9 +166,14 @@ fn parse_args(text: &str) -> Result<Vec<Value>, String> {
 
 fn show_error(e: &CallError, name: &str, source: &str) -> String {
     match e {
-        CallError::Body { reason, pos, .. } => Diagnostic {
+        CallError::Body {
+            reason,
+            pos,
+            source: err_source,
+        } => Diagnostic {
             message: format!("body error: {reason}"),
             pos: Some(*pos),
+            source: err_source.clone(),
         }
         .render(name, source),
         CallError::Arity { expected, found } => {

@@ -1155,3 +1155,218 @@ fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enfor
         "same-SCC caller smuggling a closure into open-record IO command must be refused"
     );
 }
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn diag_source_declare_module_and_includes_attribute_all_phases() {
+    use std::collections::BTreeMap;
+
+    let make_dialect = |files: Vec<(&str, &str)>| {
+        let map: BTreeMap<String, String> = files
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Dialect::new().with_loader(move |name| {
+            map.get(name)
+                .cloned()
+                .ok_or_else(|| format!("missing `{name}`"))
+        })
+    };
+
+    let d_parse_inc = declare_module(
+        &make_dialect(vec![("bad_parse.klisp", "\n(def f (fn [x]")]),
+        "app",
+        "(include \"bad_parse.klisp\")\n(def main (fn ^int [^int x] x))",
+    )
+    .unwrap_err();
+    assert_eq!(d_parse_inc.source.as_deref(), Some("bad_parse.klisp"));
+    assert_eq!(d_parse_inc.pos.unwrap().line, 2);
+
+    let d_parse_mod = declare_module(&Dialect::new(), "app", "\n(def main (fn [x]").unwrap_err();
+    assert_eq!(d_parse_mod.source.as_deref(), Some("app"));
+    assert_eq!(d_parse_mod.pos.unwrap().line, 2);
+
+    let d_nested = declare_module(
+        &make_dialect(vec![
+            ("mid.klisp", "(include \"leaf.klisp\")"),
+            ("leaf.klisp", "\n\n(def f (fn [x] (+ x \"nope\")))"),
+        ]),
+        "app",
+        "(include \"mid.klisp\")\n(def main (fn ^int [^int x] (f x)))",
+    )
+    .unwrap_err();
+    assert_eq!(d_nested.source.as_deref(), Some("leaf.klisp"));
+    assert_eq!(d_nested.pos.unwrap().line, 3);
+
+    let d_lower_inc = declare_module(
+        &make_dialect(vec![("bad_type.klisp", "\n(deftype Bad UnknownAlias)")]),
+        "app",
+        "(include \"bad_type.klisp\")\n(def main (fn ^int [^int x] x))",
+    )
+    .unwrap_err();
+    assert_eq!(d_lower_inc.source.as_deref(), Some("bad_type.klisp"));
+    assert_eq!(d_lower_inc.pos.unwrap().line, 2);
+
+    let d_dup = declare_module(
+        &make_dialect(vec![("dup.klisp", "\n(def f (fn ^int [^int x] x))")]),
+        "app",
+        "(include \"dup.klisp\")\n\n(def f (fn ^int [^int x] (+ x 1)))",
+    )
+    .unwrap_err();
+    assert_eq!(d_dup.source.as_deref(), Some("app"));
+    assert_eq!(d_dup.pos.unwrap().line, 3);
+
+    let d_res = declare_module(
+        &make_dialect(vec![("res.klisp", "\n(def secret (fn ^int [^int x] x))")])
+            .reserve_names(["secret"]),
+        "app",
+        "(include \"res.klisp\")\n(def main (fn ^int [^int x] x))",
+    )
+    .unwrap_err();
+    assert_eq!(d_res.source.as_deref(), Some("res.klisp"));
+    assert_eq!(d_res.pos.unwrap().line, 2);
+
+    let d_deferred = declare_module(
+        &make_dialect(vec![(
+            "deferred.klisp",
+            "\n(def helper (fn [x] (= x (fn [y] y))))",
+        )]),
+        "app",
+        "(include \"deferred.klisp\")\n(def main (fn ^bool [] (helper (fn [z] z))))",
+    )
+    .unwrap_err();
+    assert_eq!(d_deferred.source.as_deref(), Some("deferred.klisp"));
+    assert_eq!(d_deferred.pos.unwrap().line, 2);
+
+    let d_poly_call = declare_module(
+        &make_dialect(vec![("poly.klisp", "(def same (fn [x y] (= x y)))")]),
+        "app",
+        "(include \"poly.klisp\")\n\n(def main (fn ^bool [] (same (fn [a] a) (fn [b] b))))",
+    )
+    .unwrap_err();
+    assert_eq!(d_poly_call.source.as_deref(), Some("app"));
+    assert_eq!(d_poly_call.pos.unwrap().line, 3);
+
+    let d_partial = declare_module(
+        &make_dialect(vec![("part.klisp", "\n(def bad_p (fn [f] (partial f 1)))")]),
+        "app",
+        "(include \"part.klisp\")\n(def main (fn [] (bad_p 42)))",
+    )
+    .unwrap_err();
+    assert_eq!(d_partial.source.as_deref(), Some("part.klisp"));
+    assert_eq!(d_partial.pos.unwrap().line, 2);
+
+    let d_defsig = declare_module(
+        &make_dialect(vec![("sig.klisp", "\n(defsig f [int int] -> int)")]),
+        "app",
+        "(include \"sig.klisp\")\n(def f (fn [x] x))",
+    )
+    .unwrap_err();
+    assert_eq!(d_defsig.source.as_deref(), Some("sig.klisp"));
+    assert_eq!(d_defsig.pos.unwrap().line, 2);
+}
+
+#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[test]
+fn diag_source_declare_module_macro_errors() {
+    use std::collections::BTreeMap;
+
+    let map: BTreeMap<String, String> = [
+        (
+            "bad_macro.klisp".to_string(),
+            "\n(defsyntax broken)".to_string(),
+        ),
+        (
+            "good_macro.klisp".to_string(),
+            "(defsyntax one ([?x] ?x))".to_string(),
+        ),
+        (
+            "bad_call.klisp".to_string(),
+            "(include \"good_macro.klisp\")\n(def f (fn ^int [^int x] (one x x)))".to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let dialect = Dialect::new().with_loader(move |name| {
+        map.get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing `{name}`"))
+    });
+
+    let d_bad_def = declare_module(
+        &dialect,
+        "app",
+        "(include \"bad_macro.klisp\")\n(def main (fn ^int [^int x] x))",
+    )
+    .unwrap_err();
+    assert_eq!(d_bad_def.source.as_deref(), Some("bad_macro.klisp"));
+    assert_eq!(d_bad_def.pos.unwrap().line, 2);
+
+    let d_bad_call = declare_module(
+        &dialect,
+        "app",
+        "(include \"bad_call.klisp\")\n(def main (fn ^int [^int x] (f x)))",
+    )
+    .unwrap_err();
+    assert_eq!(d_bad_call.source.as_deref(), Some("bad_call.klisp"));
+    assert_eq!(d_bad_call.pos.unwrap().line, 2);
+}
+
+#[cfg(feature = "include")]
+#[test]
+fn diag_source_declare_with_and_free_symbols_includes() {
+    use crate::{declare_with, free_symbols};
+    use std::collections::BTreeMap;
+
+    let map: BTreeMap<String, String> = [
+        ("good.klisp".to_string(), "(deftype Age int)".to_string()),
+        ("bad_parse.klisp".to_string(), "\n(deftype Bad".to_string()),
+        (
+            "bad_alias.klisp".to_string(),
+            "\n(deftype Bad MissingType)".to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let dialect = Dialect::new().with_loader(move |name| {
+        map.get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing `{name}`"))
+    });
+
+    let d_inc_parse = declare_with(
+        &dialect,
+        "f",
+        "(include \"bad_parse.klisp\")\n(fn ^int [^int x] x)",
+    )
+    .unwrap_err();
+    assert_eq!(d_inc_parse.source.as_deref(), Some("bad_parse.klisp"));
+    assert_eq!(d_inc_parse.pos.unwrap().line, 2);
+
+    let d_inc_alias = declare_with(
+        &dialect,
+        "f",
+        "(include \"bad_alias.klisp\")\n(fn ^int [^int x] x)",
+    )
+    .unwrap_err();
+    assert_eq!(d_inc_alias.source.as_deref(), Some("bad_alias.klisp"));
+    assert_eq!(d_inc_alias.pos.unwrap().line, 2);
+
+    let d_main_type = declare_with(
+        &dialect,
+        "f",
+        "(include \"good.klisp\")\n(fn ^Age [^Age x] (+ x \"nope\"))",
+    )
+    .unwrap_err();
+    assert_eq!(d_main_type.source, None);
+    assert_eq!(d_main_type.pos.unwrap().line, 2);
+
+    let d_free_inc =
+        free_symbols(&dialect, "(include \"bad_parse.klisp\")\n(fn [x] x)").unwrap_err();
+    assert_eq!(d_free_inc.source.as_deref(), Some("bad_parse.klisp"));
+    assert_eq!(d_free_inc.pos.unwrap().line, 2);
+
+    let d_free_main = free_symbols(&dialect, "(include \"good.klisp\")\n(fn [x]").unwrap_err();
+    assert_eq!(d_free_main.source, None);
+    assert_eq!(d_free_main.pos.unwrap().line, 2);
+}

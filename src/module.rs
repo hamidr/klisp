@@ -71,7 +71,7 @@ pub(crate) fn load_confined_file(root: &Path, name: &str) -> Result<String, Stri
 #[cfg(feature = "include")]
 pub(crate) struct ParsedDeclaration {
     #[cfg(feature = "macros")]
-    pub(crate) macro_defs: Vec<(String, Syntax)>,
+    pub(crate) macro_defs: Vec<(String, Option<String>, Syntax)>,
     pub(crate) type_defs: Vec<(String, Syntax)>,
     pub(crate) body: Syntax,
 }
@@ -82,9 +82,18 @@ struct SingleDeclState {
     active_stack: Vec<String>,
     total_bytes: usize,
     #[cfg(feature = "macros")]
-    macro_defs: Vec<(String, Syntax)>,
+    macro_defs: Vec<(String, Option<String>, Syntax)>,
     type_defs: Vec<(String, Syntax)>,
     body_forms: Vec<Syntax>,
+}
+
+#[cfg(feature = "include")]
+fn tag_if_included(d: Diagnostic, source_name: &str, is_root: bool) -> Diagnostic {
+    if is_root {
+        d
+    } else {
+        d.with_source_if_none(source_name)
+    }
 }
 
 #[cfg(feature = "include")]
@@ -129,21 +138,30 @@ pub(crate) fn parse_declaration_with_includes(
     let out_macros = {
         let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
         let mut out_macros = Vec::with_capacity(state.macro_defs.len());
-        for (src_name, mform) in state.macro_defs {
+        for (src_name, diag_src, mform) in state.macro_defs {
             if let syntax::SyntaxKind::List(items) = &mform.kind {
                 if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
-                    lower::Reservation::new(reserved, &src_name).check(mname, mform.pos)?;
+                    lower::Reservation::new(reserved, &src_name)
+                        .check(mname, mform.pos)
+                        .map_err(|d| match &diag_src {
+                            Some(src) => d.with_source_if_none(src),
+                            None => d,
+                        })?;
                     if let Some(prev_src) =
                         defined_owners.insert(Arc::clone(mname), src_name.clone())
                     {
-                        return Err(Diagnostic::new(
+                        let mut d = Diagnostic::new(
                             format!("`{mname}` is defined in both `{prev_src}` and `{src_name}`"),
                             mform.pos,
-                        ));
+                        );
+                        if let Some(src) = &diag_src {
+                            d = d.with_source(src.as_str());
+                        }
+                        return Err(d);
                     }
                 }
             }
-            out_macros.push((src_name, mform));
+            out_macros.push((src_name, diag_src, mform));
         }
         out_macros
     };
@@ -165,36 +183,59 @@ fn collect_single_decl(
 ) -> Result<(), Diagnostic> {
     state.total_bytes = state.total_bytes.saturating_add(source.len());
     if state.total_bytes > dialect.source_limits.max_bytes {
-        return Err(Diagnostic::unplaced(format!(
-            "declaration is larger than {} bytes",
-            dialect.source_limits.max_bytes
-        )));
+        return Err(tag_if_included(
+            Diagnostic::unplaced(format!(
+                "declaration is larger than {} bytes",
+                dialect.source_limits.max_bytes
+            )),
+            source_name,
+            is_root,
+        ));
     }
-    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)?;
+    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)
+        .map_err(|d| tag_if_included(d, source_name, is_root))?;
     for form in forms {
         if let Some(inc_res) = form.include_target() {
             if !state.body_forms.is_empty() {
-                return Err(Diagnostic::new(
-                    "a declaration is exactly one form; this starts a second one",
-                    form.pos,
+                return Err(tag_if_included(
+                    Diagnostic::new(
+                        "a declaration is exactly one form; this starts a second one",
+                        form.pos,
+                    ),
+                    source_name,
+                    is_root,
                 ));
             }
-            let target = inc_res?;
+            let target = inc_res.map_err(|d| tag_if_included(d, source_name, is_root))?;
             let Some(loader) = &dialect.loader else {
-                return Err(Diagnostic::new(
-                    format!("cannot include `{target}`: no include loader configured on Dialect"),
-                    form.pos,
+                return Err(tag_if_included(
+                    Diagnostic::new(
+                        format!(
+                            "cannot include `{target}`: no include loader configured on Dialect"
+                        ),
+                        form.pos,
+                    ),
+                    source_name,
+                    is_root,
                 ));
             };
             if state.active_stack.iter().any(|s| s == target.as_ref()) {
-                return Err(Diagnostic::new(
-                    format!("include cycle detected involving `{target}`"),
-                    form.pos,
+                return Err(tag_if_included(
+                    Diagnostic::new(
+                        format!("include cycle detected involving `{target}`"),
+                        form.pos,
+                    ),
+                    source_name,
+                    is_root,
                 ));
             }
             if state.included.insert(target.to_string()) {
                 let loaded = loader(&target).map_err(|e| {
-                    Diagnostic::new(format!("failed to include `{target}`: {e}"), form.pos)
+                    tag_if_included(
+                        Diagnostic::new(format!("failed to include `{target}`: {e}"), form.pos),
+                        source_name,
+                        is_root,
+                    )
                 })?;
                 state.active_stack.push(target.to_string());
                 collect_single_decl(dialect, &target, &loaded, false, state)?;
@@ -206,25 +247,34 @@ fn collect_single_decl(
             #[cfg(feature = "macros")]
             {
                 if dialect.forbid_user_macros {
-                    return Err(Diagnostic::new(
-                        "defsyntax is not allowed in declarations",
-                        form.pos,
+                    return Err(tag_if_included(
+                        Diagnostic::new("defsyntax is not allowed in declarations", form.pos),
+                        source_name,
+                        is_root,
                     ));
                 }
                 if !state.body_forms.is_empty() {
-                    return Err(Diagnostic::new(
-                        "a declaration is exactly one form; this starts a second one",
-                        form.pos,
+                    return Err(tag_if_included(
+                        Diagnostic::new(
+                            "a declaration is exactly one form; this starts a second one",
+                            form.pos,
+                        ),
+                        source_name,
+                        is_root,
                     ));
                 }
-                state.macro_defs.push((source_name.to_string(), form));
+                let diag_src = (!is_root).then(|| source_name.to_string());
+                state
+                    .macro_defs
+                    .push((source_name.to_string(), diag_src, form));
                 continue;
             }
             #[cfg(not(feature = "macros"))]
             {
-                return Err(Diagnostic::new(
-                    "defsyntax requires the `macros` feature",
-                    form.pos,
+                return Err(tag_if_included(
+                    Diagnostic::new("defsyntax requires the `macros` feature", form.pos),
+                    source_name,
+                    is_root,
                 ));
             }
         }
@@ -238,7 +288,8 @@ fn collect_single_decl(
             return Err(Diagnostic::new(
                 "included source without `modules` feature may only contain `include`, `deftype`, `defdata`, and `defsyntax`",
                 form.pos,
-            ));
+            )
+            .with_source(source_name));
         }
     }
     Ok(())
@@ -408,13 +459,16 @@ fn collect_source(
         return Err(Diagnostic::unplaced(format!(
             "total module source exceeds {} bytes",
             dialect.source_limits.max_bytes
-        )));
+        ))
+        .with_source(source_name));
     }
-    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)?;
+    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)
+        .map_err(|d| d.with_source_if_none(source_name))?;
     for form in forms {
         if let Some(inc_res) = form.include_target() {
-            let target = inc_res?;
-            handle_include(dialect, &target, form.pos, state)?;
+            let target = inc_res.map_err(|d| d.with_source_if_none(source_name))?;
+            handle_include(dialect, &target, form.pos, state)
+                .map_err(|d| d.with_source_if_none(source_name))?;
             continue;
         }
         if form.is_defsyntax() {
@@ -424,17 +478,18 @@ fn collect_source(
                     return Err(Diagnostic::new(
                         "defsyntax is not allowed in declarations",
                         form.pos,
-                    ));
+                    )
+                    .with_source(source_name));
                 }
                 state.macro_defs.push((source_name.to_string(), form));
                 continue;
             }
             #[cfg(not(feature = "macros"))]
             {
-                return Err(Diagnostic::new(
-                    "defsyntax requires the `macros` feature",
-                    form.pos,
-                ));
+                return Err(
+                    Diagnostic::new("defsyntax requires the `macros` feature", form.pos)
+                        .with_source(source_name),
+                );
             }
         }
         if form.is_deftype() || form.is_defdata() {
@@ -448,10 +503,10 @@ fn collect_source(
         #[cfg(feature = "macros")]
         if dialect.forbid_user_macros {
             if let Some(pos) = form.contains_defsyntax() {
-                return Err(Diagnostic::new(
-                    "defsyntax is not allowed in declarations",
-                    pos,
-                ));
+                return Err(
+                    Diagnostic::new("defsyntax is not allowed in declarations", pos)
+                        .with_source(source_name),
+                );
             }
         }
         state.raw_forms.push(RawForm {
@@ -529,7 +584,9 @@ fn expand_top_level_def(
             let (def_name, body) = lower::parse_def_header(&form)?;
             let expanded_body = crate::macros::expand_reserving(
                 &dialect.preludes,
-                local_macros.iter().map(|(s, d)| (s.as_str(), d)),
+                local_macros
+                    .iter()
+                    .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
                 &dialect.reserved_names,
                 body,
                 dialect.expansion_limits,
@@ -538,7 +595,9 @@ fn expand_top_level_def(
         } else {
             let expanded_form = crate::macros::expand_reserving(
                 &dialect.preludes,
-                local_macros.iter().map(|(s, d)| (s.as_str(), d)),
+                local_macros
+                    .iter()
+                    .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
                 &dialect.reserved_names,
                 form,
                 dialect.expansion_limits,
@@ -571,18 +630,21 @@ fn compile_collected(
     let reserved = &dialect.reserved_names;
     let type_aliases = lower::resolve_type_aliases(&type_defs, reserved)?;
     let mut sig_map = BTreeMap::new();
+    let mut sig_sources: BTreeMap<Arc<str>, String> = BTreeMap::new();
     for (src_name, sform) in sig_defs {
         let sig = lower::parse_defsig(
             &sform,
             &type_aliases,
             lower::Reservation::new(reserved, &src_name),
-        )?;
+        )
+        .map_err(|d| d.with_source_if_none(&src_name))?;
         if sig_map.contains_key(&sig.name) {
-            return Err(Diagnostic::new(
-                format!("duplicate `defsig` for `{}`", sig.name),
-                sig.pos,
-            ));
+            return Err(
+                Diagnostic::new(format!("duplicate `defsig` for `{}`", sig.name), sig.pos)
+                    .with_source(src_name.as_str()),
+            );
         }
+        sig_sources.insert(Arc::clone(&sig.name), src_name);
         sig_map.insert(Arc::clone(&sig.name), sig);
     }
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
@@ -592,14 +654,17 @@ fn compile_collected(
         for (src_name, mform) in macro_defs {
             if let syntax::SyntaxKind::List(items) = &mform.kind {
                 if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
-                    lower::Reservation::new(reserved, &src_name).check(mname, mform.pos)?;
+                    lower::Reservation::new(reserved, &src_name)
+                        .check(mname, mform.pos)
+                        .map_err(|d| d.with_source_if_none(&src_name))?;
                     if let Some(prev_src) =
                         defined_owners.insert(Arc::clone(mname), src_name.clone())
                     {
                         return Err(Diagnostic::new(
                             format!("`{mname}` is defined in both `{prev_src}` and `{src_name}`"),
                             mform.pos,
-                        ));
+                        )
+                        .with_source(src_name.as_str()));
                     }
                 }
             }
@@ -618,9 +683,12 @@ fn compile_collected(
             #[cfg(feature = "macros")]
             &local_macros,
             raw.form,
-        )?;
+        )
+        .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         let reservation = lower::Reservation::new(reserved, &raw.source_name);
-        reservation.check(&def_name, written_at)?;
+        reservation
+            .check(&def_name, written_at)
+            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         if let Some(prev_src) =
             defined_owners.insert(Arc::clone(&def_name), raw.source_name.clone())
         {
@@ -630,12 +698,17 @@ fn compile_collected(
                     raw.source_name
                 ),
                 expanded_body.pos,
-            ));
+            )
+            .with_source(raw.source_name.as_str()));
         }
         #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)?;
+        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)
+            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         if let Some(sig) = sig_map.get(&def_name) {
             if sig.params.len() != lambda.params.len() {
+                let sig_src = sig_sources
+                    .get(&def_name)
+                    .map_or(module_name, String::as_str);
                 return Err(Diagnostic::new(
                     format!(
                         "`defsig` for `{def_name}` declares {} parameter(s), but `{def_name}` takes {}",
@@ -643,13 +716,15 @@ fn compile_collected(
                         lambda.params.len()
                     ),
                     sig.pos,
-                ));
+                )
+                .with_source(sig_src));
             }
             if lambda.ret_hint.is_some() || lambda.params.iter().any(|p| p.hint.is_some()) {
                 return Err(Diagnostic::new(
                     format!("cannot mix `defsig` with inline `^` type hints on `{def_name}`"),
                     lambda.pos,
-                ));
+                )
+                .with_source(raw.source_name.as_str()));
             }
         }
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
@@ -659,10 +734,14 @@ fn compile_collected(
 
     for (sig_name, sig) in &sig_map {
         if !lowered_defs.iter().any(|(name, _)| name == sig_name) {
+            let sig_src = sig_sources
+                .get(sig_name)
+                .map_or(module_name, String::as_str);
             return Err(Diagnostic::new(
                 format!("`defsig` for `{sig_name}` has no matching `def`"),
                 sig.pos,
-            ));
+            )
+            .with_source(sig_src));
         }
     }
 
@@ -674,7 +753,14 @@ fn compile_collected(
         #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )
-    .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+    .map_err(|e| {
+        let src = e
+            .def_idx
+            .and_then(|idx| def_sources.get(idx))
+            .and_then(|s| s.as_deref())
+            .unwrap_or(module_name);
+        Diagnostic::new(e.msg, e.pos).with_source(src)
+    })?;
     let inferred_map = module_inferred.defs;
 
     let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(

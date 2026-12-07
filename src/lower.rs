@@ -133,7 +133,7 @@ enum HintEnv<'a> {
     },
     #[cfg(any(feature = "modules", feature = "include"))]
     Resolving {
-        raw: &'a BTreeMap<Arc<str>, (RawTypeDef, Pos)>,
+        raw: &'a BTreeMap<Arc<str>, (RawTypeDef, Pos, String)>,
         visiting: Vec<Arc<str>>,
         resolved: TypeAliases,
         permissive: bool,
@@ -382,29 +382,35 @@ fn resolve_type_aliases_in(
         return Ok(TypeAliases::new());
     }
     let mut owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
-    let mut raw: BTreeMap<Arc<str>, (RawTypeDef, Pos)> = BTreeMap::new();
+    let mut raw: BTreeMap<Arc<str>, (RawTypeDef, Pos, String)> = BTreeMap::new();
     for (src_name, form) in defs {
         let reservation = Reservation::new(reserved, src_name);
         let (name, name_pos, def) = if form.is_defdata() {
-            let (name, name_pos, variants) = parse_defdata(form)?;
+            let (name, name_pos, variants) =
+                parse_defdata(form).map_err(|d| d.with_source_if_none(src_name))?;
             for variant in &variants {
-                reservation.check(&format!("{name}/{}", variant.tag), name_pos)?;
+                reservation
+                    .check(&format!("{name}/{}", variant.tag), name_pos)
+                    .map_err(|d| d.with_source_if_none(src_name))?;
             }
             (name, name_pos, RawTypeDef::Data(variants))
         } else {
-            let (name, name_pos, rhs) = parse_deftype(form)?;
+            let (name, name_pos, rhs) =
+                parse_deftype(form).map_err(|d| d.with_source_if_none(src_name))?;
             (name, name_pos, RawTypeDef::Alias(rhs))
         };
-        reservation.check(&name, name_pos)?;
+        reservation
+            .check(&name, name_pos)
+            .map_err(|d| d.with_source_if_none(src_name))?;
         if let Some(prev_src) = owners.insert(Arc::clone(&name), src_name.clone()) {
             let msg = if prev_src == *src_name {
                 format!("duplicate type definition `{name}`")
             } else {
                 format!("type `{name}` is defined in both `{prev_src}` and `{src_name}`")
             };
-            return Err(Diagnostic::new(msg, name_pos));
+            return Err(Diagnostic::new(msg, name_pos).with_source(src_name.as_str()));
         }
-        raw.insert(name, (def, name_pos));
+        raw.insert(name, (def, name_pos, src_name.clone()));
     }
     let mut env = HintEnv::Resolving {
         raw: &raw,
@@ -412,7 +418,7 @@ fn resolve_type_aliases_in(
         resolved: TypeAliases::new(),
         permissive,
     };
-    for (name, (_, name_pos)) in &raw {
+    for (name, (_, name_pos, _)) in &raw {
         resolve_alias(name, *name_pos, &mut env)?;
     }
     match env {
@@ -423,7 +429,7 @@ fn resolve_type_aliases_in(
 
 #[cfg(any(feature = "modules", feature = "include"))]
 fn resolve_alias(name: &str, use_pos: Pos, env: &mut HintEnv<'_>) -> Res<Hint> {
-    let (key, def) = match env {
+    let (key, def, owner) = match env {
         HintEnv::Resolving {
             raw,
             visiting,
@@ -439,33 +445,37 @@ fn resolve_alias(name: &str, use_pos: Pos, env: &mut HintEnv<'_>) -> Res<Hint> {
                     use_pos,
                 ));
             }
-            let Some((key, (def, _))) = raw.get_key_value(name) else {
+            let Some((key, (def, _, owner))) = raw.get_key_value(name) else {
                 if *permissive {
                     return Ok(Hint::Unit);
                 }
                 return Err(Diagnostic::new(format!("unknown type `{name}`"), use_pos));
             };
             visiting.push(Arc::clone(key));
-            (Arc::clone(key), def.clone())
+            (Arc::clone(key), def.clone(), owner.clone())
         }
         HintEnv::Resolved { .. } => unreachable!(),
     };
     let hint = match def {
-        RawTypeDef::Alias(rhs) => parse_hint(&rhs, true, env)?,
+        RawTypeDef::Alias(rhs) => {
+            parse_hint(&rhs, true, env).map_err(|d| d.with_source_if_none(&owner))?
+        }
         RawTypeDef::Data(raw_variants) => {
             let mut resolved_variants = BTreeMap::new();
             for RawVariant { tag, payload } in raw_variants {
                 let payload_hint = match payload {
                     None => None,
                     Some((payload_node, payload_pos)) => {
-                        let h = parse_hint(&payload_node, false, env)?;
+                        let h = parse_hint(&payload_node, false, env)
+                            .map_err(|d| d.with_source_if_none(&owner))?;
                         if let Some(what) = forbidden_variant_payload(&h) {
                             return Err(Diagnostic::new(
                                 format!(
                                     "defdata variant `{key}/{tag}` payload cannot contain `{what}`"
                                 ),
                                 payload_pos,
-                            ));
+                            )
+                            .with_source(owner.as_str()));
                         }
                         Some(h)
                     }

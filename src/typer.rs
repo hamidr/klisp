@@ -20,6 +20,25 @@ pub(crate) type EffectfulLambdas = BTreeSet<usize>;
 pub(crate) struct TypeError {
     pub(crate) msg: String,
     pub(crate) pos: Pos,
+    #[cfg_attr(not(feature = "modules"), allow(dead_code))]
+    pub(crate) def_idx: Option<usize>,
+}
+
+impl TypeError {
+    #[cfg(feature = "modules")]
+    fn with_def_if_none(mut self, idx: usize) -> Self {
+        if self.def_idx.is_none() {
+            self.def_idx = Some(idx);
+        }
+        self
+    }
+
+    fn with_def_opt(mut self, idx: Option<usize>) -> Self {
+        if self.def_idx.is_none() {
+            self.def_idx = idx;
+        }
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -127,6 +146,7 @@ struct ClassConstraint {
     ty: Type,
     pos: Pos,
     want: Want,
+    def_idx: Option<usize>,
 }
 
 struct PartialConstraint {
@@ -137,6 +157,7 @@ struct PartialConstraint {
     bound_pos: Vec<Pos>,
     result_ty: Type,
     pos: Pos,
+    def_idx: Option<usize>,
 }
 
 enum Constraint {
@@ -152,13 +173,21 @@ fn validate_command_sigs(
 ) -> Result<(), TypeError> {
     for sig in commands {
         if let Err(msg) = sig.validate("command") {
-            return Err(TypeError { msg, pos });
+            return Err(TypeError {
+                msg,
+                pos,
+                def_idx: None,
+            });
         }
     }
     #[cfg(feature = "pipe")]
     for sig in pipe_sources {
         if let Err(msg) = sig.validate("pipe source") {
-            return Err(TypeError { msg, pos });
+            return Err(TypeError {
+                msg,
+                pos,
+                def_idx: None,
+            });
         }
     }
     Ok(())
@@ -372,6 +401,7 @@ pub(crate) fn check_lambda(
         fn_try_used: None,
         recover_pat_types: RecoverPatTypes::new(),
         lambda_effs: Vec::new(),
+        current_def: None,
     };
     c.self_ty = c.infer.fresh();
     let ty = c.lambda(lambda)?;
@@ -391,6 +421,7 @@ pub(crate) fn check_lambda(
         _ => Err(TypeError {
             msg: "declaration is not a function".to_string(),
             pos: lambda.pos,
+            def_idx: None,
         }),
     }
 }
@@ -671,6 +702,7 @@ pub(crate) fn check_module_defs(
         fn_try_used: None,
         recover_pat_types: RecoverPatTypes::new(),
         lambda_effs: Vec::new(),
+        current_def: None,
     };
     let mut sig_builds: BTreeMap<usize, SigSchemeBuild> = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
@@ -697,6 +729,7 @@ pub(crate) fn check_module_defs(
             group_tys.push((idx, tv));
         }
         for &idx in &group {
+            c.current_def = Some(idx);
             let (name, lambda) = &defs[idx];
             if let Some(built) = sig_builds.get(&idx) {
                 let defsig = &sigs[name];
@@ -725,16 +758,19 @@ pub(crate) fn check_module_defs(
                 }
                 #[cfg(not(feature = "io"))]
                 let _ = built;
-                c.lambda_with_sig(lambda, &rigid_params, &rigid_ret, &rigid_eff)?;
+                c.lambda_with_sig(lambda, &rigid_params, &rigid_ret, &rigid_eff)
+                    .map_err(|e| e.with_def_if_none(idx))?;
             } else {
                 let tv = group_tys
                     .iter()
                     .find_map(|(i, t)| (*i == idx).then(|| t.clone()))
                     .expect("unannotated def in group_tys");
-                let ty = c.lambda(lambda)?;
-                c.expect(&tv, &ty, lambda.pos)?;
+                let ty = c.lambda(lambda).map_err(|e| e.with_def_if_none(idx))?;
+                c.expect(&tv, &ty, lambda.pos)
+                    .map_err(|e| e.with_def_if_none(idx))?;
             }
         }
+        c.current_def = None;
         c.generalize_scc(
             defs,
             &group_tys,
@@ -745,9 +781,11 @@ pub(crate) fn check_module_defs(
     }
     let effectful_lambdas = c.resolve_effectful_lambdas();
     let mut out = BTreeMap::new();
-    for (name, lambda) in defs {
+    for (idx, (name, lambda)) in defs.iter().enumerate() {
         let scheme = c.defs.get(name).expect("def typed").clone();
-        let ty = c.instantiate_for_export(&scheme, lambda.pos)?;
+        let ty = c
+            .instantiate_for_export(&scheme, lambda.pos)
+            .map_err(|e| e.with_def_if_none(idx))?;
         match ty {
             Type::Fn(params, ret, effects) => {
                 out.insert(
@@ -766,6 +804,7 @@ pub(crate) fn check_module_defs(
                 return Err(TypeError {
                     msg: "declaration is not a function".to_string(),
                     pos: lambda.pos,
+                    def_idx: Some(idx),
                 })
             }
         }
@@ -1011,6 +1050,14 @@ struct RecurTarget {
     used: bool,
 }
 
+#[cfg(all(feature = "modules", feature = "io"))]
+struct SigInst {
+    callee: Arc<str>,
+    fmap: BTreeMap<u32, u32>,
+    pos: Pos,
+    def_idx: Option<usize>,
+}
+
 struct Checker<'a> {
     infer: Infer,
     vars: Vec<(Arc<str>, SymbolOrigin, Scheme)>,
@@ -1023,7 +1070,7 @@ struct Checker<'a> {
     #[cfg(feature = "modules")]
     defs: BTreeMap<Arc<str>, Scheme>,
     #[cfg(all(feature = "modules", feature = "io"))]
-    sig_insts: Vec<(Arc<str>, BTreeMap<u32, u32>, Pos)>,
+    sig_insts: Vec<SigInst>,
     constraints: Vec<Constraint>,
     recur_targets: Vec<RecurTarget>,
     partial_arities: PartialArities,
@@ -1031,6 +1078,7 @@ struct Checker<'a> {
     fn_try_used: Option<bool>,
     recover_pat_types: RecoverPatTypes,
     lambda_effs: Vec<(usize, EffectRow)>,
+    current_def: Option<usize>,
 }
 
 fn hint_enum_variants(
@@ -1155,6 +1203,7 @@ impl Checker<'_> {
             Err(UnifyError::MissingField { field, record }) => Err(TypeError {
                 msg: format!("record {record} is missing field `:{field}`"),
                 pos,
+                def_idx: None,
             }),
             Err(UnifyError::CyclicRow) => Err(TypeError {
                 msg: format!(
@@ -1163,6 +1212,7 @@ impl Checker<'_> {
                     self.infer.resolve(found)
                 ),
                 pos,
+                def_idx: None,
             }),
             Err(UnifyError::EffectMismatch { effect, origin }) => {
                 let (msg, err_pos) = match origin {
@@ -1178,7 +1228,11 @@ impl Checker<'_> {
                         pos,
                     ),
                 };
-                Err(TypeError { msg, pos: err_pos })
+                Err(TypeError {
+                    msg,
+                    pos: err_pos,
+                    def_idx: None,
+                })
             }
             Err(UnifyError::Mismatch) => Err(TypeError {
                 msg: format!(
@@ -1187,6 +1241,7 @@ impl Checker<'_> {
                     self.infer.resolve(found)
                 ),
                 pos,
+                def_idx: None,
             }),
         }
     }
@@ -1196,6 +1251,7 @@ impl Checker<'_> {
             ty: ty.clone(),
             pos,
             want,
+            def_idx: self.current_def,
         }));
     }
 
@@ -1282,7 +1338,11 @@ impl Checker<'_> {
             },
         };
         if !ok {
-            return Err(TypeError { msg, pos });
+            return Err(TypeError {
+                msg,
+                pos,
+                def_idx: None,
+            });
         }
         Ok(())
     }
@@ -1347,7 +1407,11 @@ impl Checker<'_> {
                 pos,
             ),
         };
-        TypeError { msg, pos: err_pos }
+        TypeError {
+            msg,
+            pos: err_pos,
+            def_idx: None,
+        }
     }
 
     #[cfg(feature = "modules")]
@@ -1369,6 +1433,7 @@ impl Checker<'_> {
                     self.infer.resolve_effect_row(found)
                 ),
                 pos,
+                def_idx: None,
             }),
         }
     }
@@ -1392,6 +1457,7 @@ impl Checker<'_> {
             Err(_) => Err(TypeError {
                 msg: "effect mismatch".to_string(),
                 pos,
+                def_idx: None,
             }),
         }
     }
@@ -1551,7 +1617,8 @@ impl Checker<'_> {
                         for (def_name, row_map) in rigid_row_maps {
                             if c_vars.iter().any(|v| row_map.contains_key(v)) {
                                 let allowed: BTreeSet<u32> = row_map.keys().copied().collect();
-                                self.check_open_class(&rt, cl.want, cl.pos, &allowed)?;
+                                self.check_open_class(&rt, cl.want, cl.pos, &allowed)
+                                    .map_err(|e| e.with_def_opt(cl.def_idx))?;
                                 let mapped =
                                     substitute_vars_and_effects(&rt, row_map, &BTreeMap::new());
                                 if !contains_skolem(&mapped)
@@ -1575,16 +1642,17 @@ impl Checker<'_> {
                                         }
                                     };
                                     if added {
-                                        for (callee, fmap, call_pos) in &self.sig_insts {
-                                            if callee == def_name {
+                                        for inst in &self.sig_insts {
+                                            if inst.callee == *def_name {
                                                 next.push(ClassConstraint {
                                                     ty: substitute_vars_and_effects(
                                                         &mapped,
-                                                        fmap,
+                                                        &inst.fmap,
                                                         &BTreeMap::new(),
                                                     ),
-                                                    pos: *call_pos,
+                                                    pos: inst.pos,
                                                     want: cl.want,
+                                                    def_idx: inst.def_idx,
                                                 });
                                             }
                                         }
@@ -1612,7 +1680,8 @@ impl Checker<'_> {
             let mut c_vars = BTreeSet::new();
             free_vars(&rt, &mut c_vars);
             if c_vars.iter().any(|v| scc_vars.contains(v)) {
-                self.check_open_class(&rt, cl.want, cl.pos, &scc_vars)?;
+                self.check_open_class(&rt, cl.want, cl.pos, &scc_vars)
+                    .map_err(|e| e.with_def_opt(cl.def_idx))?;
                 open_classes.push((rt, cl.want, c_vars));
             } else {
                 closed_classes.push(cl);
@@ -1643,6 +1712,7 @@ impl Checker<'_> {
                         "rigid type variable escaped into `{name}`; add a `defsig` for `{name}`"
                     ),
                     pos: lambda.pos,
+                    def_idx: Some(idx),
                 });
             }
             let mut q = BTreeSet::new();
@@ -1699,6 +1769,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "rigid type variable escaped into exported signature".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         #[cfg(feature = "io")]
@@ -1712,7 +1783,11 @@ impl Checker<'_> {
                             .infer
                             .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
                         if let Err(msg) = check_boundary_record_type(&ct, Some(&export_vars)) {
-                            return Err(TypeError { msg, pos });
+                            return Err(TypeError {
+                                msg,
+                                pos,
+                                def_idx: None,
+                            });
                         }
                     }
                     Want::AnyCommandValue => {
@@ -1720,7 +1795,11 @@ impl Checker<'_> {
                             .infer
                             .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
                         if let Err(msg) = check_any_command_value_type(&ct) {
-                            return Err(TypeError { msg, pos });
+                            return Err(TypeError {
+                                msg,
+                                pos,
+                                def_idx: None,
+                            });
                         }
                     }
                     _ => {}
@@ -1771,16 +1850,19 @@ impl Checker<'_> {
                 let result = self.infer.shallow(&pc.result_ty);
                 match (target, result) {
                     (Type::Fn(params, ret, eff), _) => {
-                        let inferred_res = self.apply_partial_target(
-                            pc.call_id,
-                            &params,
-                            *ret,
-                            eff.map_or_else(EffectRow::pure, |e| *e),
-                            &pc.bound_tys,
-                            &pc.bound_pos,
-                            pc.pos,
-                        )?;
-                        self.expect(&pc.result_ty, &inferred_res, pc.pos)?;
+                        let inferred_res = self
+                            .apply_partial_target(
+                                pc.call_id,
+                                &params,
+                                *ret,
+                                eff.map_or_else(EffectRow::pure, |e| *e),
+                                &pc.bound_tys,
+                                &pc.bound_pos,
+                                pc.pos,
+                            )
+                            .map_err(|e| e.with_def_opt(pc.def_idx))?;
+                        self.expect(&pc.result_ty, &inferred_res, pc.pos)
+                            .map_err(|e| e.with_def_opt(pc.def_idx))?;
                         progress = true;
                     }
                     (Type::Var(_), Type::Fn(rem_params, ret, eff)) => {
@@ -1788,18 +1870,21 @@ impl Checker<'_> {
                             return Err(TypeError {
                                 msg: "`partial` result must take at least 1 argument; use `(fn [] ...)` for a 0-argument function".to_string(),
                                 pos: pc.pos,
+                                def_idx: pc.def_idx,
                             });
                         }
                         let remaining = u16::try_from(rem_params.len()).map_err(|_| TypeError {
                             msg: "`partial` remaining arity exceeds maximum".to_string(),
                             pos: pc.pos,
+                            def_idx: pc.def_idx,
                         })?;
                         let mut full_params =
                             Vec::with_capacity(pc.bound_tys.len() + rem_params.len());
                         full_params.extend(pc.bound_tys);
                         full_params.extend(rem_params);
                         let target_fn = Type::Fn(full_params, ret, eff);
-                        self.expect(&pc.target_ty, &target_fn, pc.pos)?;
+                        self.expect(&pc.target_ty, &target_fn, pc.pos)
+                            .map_err(|e| e.with_def_opt(pc.def_idx))?;
                         self.partial_arities.insert(pc.call_id, remaining);
                         progress = true;
                     }
@@ -1813,6 +1898,7 @@ impl Checker<'_> {
                                 self.infer.resolve(&other)
                             ),
                             pos: pc.pos,
+                            def_idx: pc.def_idx,
                         });
                     }
                     (other, _) => {
@@ -1822,6 +1908,7 @@ impl Checker<'_> {
                                 self.infer.resolve(&other)
                             ),
                             pos: pc.target_pos,
+                            def_idx: pc.def_idx,
                         });
                     }
                 }
@@ -1830,6 +1917,7 @@ impl Checker<'_> {
                 return Err(TypeError {
                     msg: "`partial` target arity cannot be inferred; add a type annotation or call site that fixes its arity".to_string(),
                     pos: next[0].pos,
+                    def_idx: next[0].def_idx,
                 });
             }
             pending = next;
@@ -1877,7 +1965,11 @@ impl Checker<'_> {
             },
         };
         if !ok {
-            return Err(TypeError { msg, pos: c.pos });
+            return Err(TypeError {
+                msg,
+                pos: c.pos,
+                def_idx: c.def_idx,
+            });
         }
         Ok(())
     }
@@ -2007,18 +2099,21 @@ impl Checker<'_> {
                         return Err(TypeError {
                             msg: format!("variant `{enum_name}/{tag}` requires a payload"),
                             pos: e.pos,
+                            def_idx: None,
                         });
                     }
                     (Some(None), Some(expr)) => {
                         return Err(TypeError {
                             msg: format!("variant `{enum_name}/{tag}` takes no payload"),
                             pos: expr.pos,
+                            def_idx: None,
                         });
                     }
                     (None, _) => {
                         return Err(TypeError {
                             msg: format!("unknown variant `{enum_name}/{tag}`"),
                             pos: e.pos,
+                            def_idx: None,
                         });
                     }
                 }
@@ -2058,7 +2153,12 @@ impl Checker<'_> {
                 {
                     let (ty, map) = self.instantiate_with_map(&scheme, pos);
                     if !map.is_empty() {
-                        self.sig_insts.push((Arc::clone(name), map, pos));
+                        self.sig_insts.push(SigInst {
+                            callee: Arc::clone(name),
+                            fmap: map,
+                            pos,
+                            def_idx: self.current_def,
+                        });
                     }
                     return Ok(ty);
                 }
@@ -2070,6 +2170,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "`partial` can only be called directly as `(partial f arg1 ...)`".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         if let Some(b) = Builtin::from_name(name) {
@@ -2122,7 +2223,11 @@ impl Checker<'_> {
             Some(hint) => format!("unknown symbol `{name}`; {hint}"),
             None => format!("unknown symbol `{name}`"),
         };
-        Err(TypeError { msg, pos })
+        Err(TypeError {
+            msg,
+            pos,
+            def_idx: None,
+        })
     }
 
     fn scheme(&mut self, b: Builtin, pos: Pos) -> Type {
@@ -2749,6 +2854,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "loop has no exit path: every branch ends in `recur`".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         Ok((ty, true))
@@ -2764,12 +2870,14 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "`recur` is only valid in tail position".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         let Some(target) = self.recur_targets.last_mut() else {
             return Err(TypeError {
                 msg: "`recur` has no enclosing `loop` or `fn`".to_string(),
                 pos,
+                def_idx: None,
             });
         };
         target.used = true;
@@ -2788,6 +2896,7 @@ impl Checker<'_> {
                     args.len()
                 ),
                 pos,
+                def_idx: None,
             });
         }
         for (arg, expected) in args.iter().zip(&expected_types) {
@@ -2885,18 +2994,21 @@ impl Checker<'_> {
                                 "variant pattern `{enum_name}/{tag}` requires a payload pattern"
                             ),
                             pos: p.pos,
+                            def_idx: None,
                         });
                     }
                     (Some(None), Some(sub)) => {
                         return Err(TypeError {
                             msg: format!("variant pattern `{enum_name}/{tag}` takes no payload"),
                             pos: sub.pos,
+                            def_idx: None,
                         });
                     }
                     (None, _) => {
                         return Err(TypeError {
                             msg: format!("unknown variant `{enum_name}/{tag}`"),
                             pos: p.pos,
+                            def_idx: None,
                         });
                     }
                 }
@@ -2954,18 +3066,16 @@ impl Checker<'_> {
         if n < 2 {
             return Err(TypeError {
                 msg: format!(
-                    "`partial` requires a function of at least 2 arguments, found {n}-argument function"
-                ),
+                "`partial` requires a function of at least 2 arguments, found {n}-argument function"
+            ),
                 pos,
+                def_idx: None,
             });
         }
         if k >= n {
-            return Err(TypeError {
-                msg: format!(
-                    "`partial` bound {k} arguments for a {n}-argument function; must leave at least 1 argument"
-                ),
-                pos,
-            });
+            return Err(TypeError { msg: format!(
+                "`partial` bound {k} arguments for a {n}-argument function; must leave at least 1 argument"
+            ), pos, def_idx: None });
         }
         for ((param, found), &arg_pos) in params[..k].iter().zip(bound_tys).zip(bound_pos) {
             self.expect(param, found, arg_pos)?;
@@ -2973,6 +3083,7 @@ impl Checker<'_> {
         let remaining = u16::try_from(n - k).map_err(|_| TypeError {
             msg: "`partial` remaining arity exceeds maximum".to_string(),
             pos,
+            def_idx: None,
         })?;
         self.partial_arities.insert(call_id, remaining);
         if !eff.is_pure() {
@@ -2990,6 +3101,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "`partial` expects a function and at least one bound argument".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         let call_id = std::ptr::from_ref(call_expr) as usize;
@@ -3021,6 +3133,7 @@ impl Checker<'_> {
                         bound_pos,
                         result_ty: result_ty.clone(),
                         pos,
+                        def_idx: self.current_def,
                     }));
                 Ok(result_ty)
             }
@@ -3030,6 +3143,7 @@ impl Checker<'_> {
                     self.infer.resolve(&other)
                 ),
                 pos: args[0].pos,
+                def_idx: None,
             }),
         }
     }
@@ -3056,6 +3170,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "assoc expects a map followed by one or more key/value pairs".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         let (k, v) = (self.infer.fresh(), self.infer.fresh());
@@ -3077,6 +3192,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "dissoc expects a map followed by one or more keys".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         let (k, v) = (self.infer.fresh(), self.infer.fresh());
@@ -3096,6 +3212,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "merge expects at least 2 maps".to_string(),
                 pos,
+                def_idx: None,
             });
         }
         let (k, v) = (self.infer.fresh(), self.infer.fresh());
@@ -3123,6 +3240,7 @@ impl Checker<'_> {
             Err(_) => Err(TypeError {
                 msg: "effect mismatch".to_string(),
                 pos,
+                def_idx: None,
             }),
         }
     }
@@ -3146,6 +3264,7 @@ impl Checker<'_> {
                 return Err(TypeError {
                     msg: format!("expected {expected} arguments, found {}", args.len()),
                     pos,
+                    def_idx: None,
                 });
             }
             Ok(())
@@ -3351,6 +3470,7 @@ impl Checker<'_> {
                             arg_types.len()
                         ),
                         pos,
+                        def_idx: None,
                     });
                 }
                 for ((param, found), arg) in params.iter().zip(&arg_types).zip(&items[1..]) {
@@ -3403,6 +3523,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "`?` can only be used inside a `fn`".to_string(),
                 pos,
+                def_idx: None,
             });
         };
         *flag = true;
@@ -3481,6 +3602,7 @@ impl Checker<'_> {
                         return Err(TypeError {
                             msg: "effect mismatch".to_string(),
                             pos: body.pos,
+                            def_idx: None,
                         });
                     }
                 };
@@ -3519,10 +3641,7 @@ impl Checker<'_> {
                     && has_possible_fail
                 {
                     self.cur_eff = outer_eff;
-                    return Err(TypeError {
-                        msg: "ambiguous failure variable pattern in `recover`: multiple failure types are possible; match a specific pattern or use `_`".to_string(),
-                        pos: pat.pos,
-                    });
+                    return Err(TypeError { msg: "ambiguous failure variable pattern in `recover`: multiple failure types are possible; match a specific pattern or use `_`".to_string(), pos: pat.pos, def_idx: None });
                 }
                 match crate::signature::boundary_type_for_recover(&resolved_pat_ty) {
                     Ok(bt) => {
@@ -3531,10 +3650,7 @@ impl Checker<'_> {
                     }
                     Err(_) if pat_binds_vars(pat) && has_possible_fail => {
                         self.cur_eff = outer_eff;
-                        return Err(TypeError {
-                            msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(),
-                            pos: pat.pos,
-                        });
+                        return Err(TypeError { msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(), pos: pat.pos, def_idx: None });
                     }
                     Err(_) => {}
                 }
@@ -3615,6 +3731,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "fn has no exit path: every branch ends in `recur`".to_string(),
                 pos: def.pos,
+                def_idx: None,
             });
         }
         if used_try {
@@ -3656,6 +3773,7 @@ impl Checker<'_> {
             return Err(TypeError {
                 msg: "fn has no exit path: every branch ends in `recur`".to_string(),
                 pos: def.pos,
+                def_idx: None,
             });
         }
         if used_try {
@@ -3673,6 +3791,7 @@ impl Checker<'_> {
                             self.infer.resolve(t)
                         ),
                         pos: p.pos,
+                        def_idx: None,
                     });
                 }
             }
@@ -3686,6 +3805,7 @@ impl Checker<'_> {
                         self.infer.resolve(&ret)
                     ),
                     pos: def.body.pos,
+                    def_idx: None,
                 });
             }
         }
@@ -3988,11 +4108,8 @@ fn is_useful(
     pos: Pos,
 ) -> Result<bool, TypeError> {
     if *steps >= MAX_MATCH_MATRIX_STEPS {
-        return Err(TypeError {
-            msg: "match exhaustiveness check exceeded complexity limit: simplify patterns or add a `_` arm"
-                .to_string(),
-            pos,
-        });
+        return Err(TypeError { msg: "match exhaustiveness check exceeded complexity limit: simplify patterns or add a `_` arm"
+            .to_string(), pos, def_idx: None });
     }
     *steps += 1;
     if tys.is_empty() {
@@ -4052,7 +4169,11 @@ fn check_match_arms(
                 _ => "unreachable match arm: pattern is already covered by previous arms"
                     .to_string(),
             };
-            return Err(TypeError { msg, pos: pat.pos });
+            return Err(TypeError {
+                msg,
+                pos: pat.pos,
+                def_idx: None,
+            });
         }
         prev_matrix.push(vec![PatView::Pat(pat)]);
     }
@@ -4084,11 +4205,13 @@ fn check_match_arms(
             return Err(TypeError {
                 msg,
                 pos: match_pos,
+                def_idx: None,
             });
         }
         return Err(TypeError {
             msg: "match is not exhaustive: add a `_` arm".to_string(),
             pos: match_pos,
+            def_idx: None,
         });
     }
     Ok(())
@@ -4175,6 +4298,7 @@ mod tests {
             fn_try_used: None,
             recover_pat_types: RecoverPatTypes::new(),
             lambda_effs: Vec::new(),
+            current_def: None,
         }
     }
 
@@ -4244,6 +4368,7 @@ mod tests {
                 ty: eq_enum.clone(),
                 pos: Pos::default(),
                 want: Want::Eq,
+                def_idx: None,
             })
             .is_ok());
 
@@ -4252,6 +4377,7 @@ mod tests {
                 ty: non_eq_enum,
                 pos: Pos::default(),
                 want: Want::Eq,
+                def_idx: None,
             })
             .is_err());
 
@@ -4261,6 +4387,7 @@ mod tests {
                     ty: eq_enum.clone(),
                     pos: Pos::default(),
                     want,
+                    def_idx: None,
                 })
                 .is_err(),
                 "Type::Enum must be rejected for {want:?}"
@@ -4280,6 +4407,7 @@ mod tests {
                 ty: closed.clone(),
                 pos: Pos::default(),
                 want: Want::Eq,
+                def_idx: None,
             })
             .is_ok());
 
@@ -4288,6 +4416,7 @@ mod tests {
                 ty: open,
                 pos: Pos::default(),
                 want: Want::Eq,
+                def_idx: None,
             })
             .unwrap_err();
         assert!(
@@ -4303,6 +4432,7 @@ mod tests {
                 ty: closed.clone(),
                 pos: Pos::default(),
                 want: Want::Key("map keys"),
+                def_idx: None,
             })
             .unwrap_err();
         assert!(
@@ -4318,6 +4448,7 @@ mod tests {
                 ty: closed.clone(),
                 pos: Pos::default(),
                 want: Want::Num,
+                def_idx: None,
             })
             .unwrap_err();
         assert!(
@@ -4333,6 +4464,7 @@ mod tests {
                 ty: closed,
                 pos: Pos::default(),
                 want: Want::Ord,
+                def_idx: None,
             })
             .unwrap_err();
         assert!(
