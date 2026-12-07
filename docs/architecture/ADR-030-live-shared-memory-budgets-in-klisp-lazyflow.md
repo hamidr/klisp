@@ -39,8 +39,8 @@ Upgrade `klisp-lazyflow` to `lazyflow` `v0.15.0` and wire a single shared
 evaluations, and `klisp-lazyflow` accumulators:
 
 1. **Upgrade dependency (`klisp-lazyflow/Cargo.toml`).**
-   - Pin `lazyflow` to `v0.15.0` (`rev = "6b42768"` or full SHA from the
-     `v0.15.0` tag).
+   - Pin `lazyflow` to `v0.15.0` (`rev = "6b427686cfb9d6adebeab2cc301dfa7782b17fe3"`,
+     `version = "0.15.0"`).
 2. **`PipeLimits` budget handle (`klisp-lazyflow/src/lib.rs`).**
    - Keep `klisp::Budget` itself without a `Send + Sync` bound so single-
      threaded `Cell`-based budgets in `klisp::Limits` keep working unchanged.
@@ -49,10 +49,12 @@ evaluations, and `klisp-lazyflow` accumulators:
      on `PipeLimits` (and update `PipeLimits`'s `Debug` impl to show whether a
      shared budget is attached).
    - `with_budget` clears `max_memory_bytes` and `with_max_memory_bytes` clears
-     `budget`. At execution time, resolve to one shared
-     `Option<Arc<dyn Budget + Send + Sync>>`: `limits.budget.clone()` if set,
-     else `limits.max_memory_bytes.map(|n| Arc::new(ByteCapBudget::new(n)))`
-     shared across the entire pipe execution, else `None` (`Unlimited`).
+     `budget`. Store the resolved `Option<Arc<dyn Budget + Send + Sync>>` in a
+     `OnceLock` on `StreamBudgetState` (keeping `StreamBudgetState::new()`
+     source-compatible): `limits.budget.clone()` if set, else one pipe-wide
+     `Arc<ByteCapBudget::new(n)>` for `limits.max_memory_bytes`, else `None`
+     (`Unlimited`), so every stage, VM call, accumulator, and nested
+     `StepResult::Pipe` shares the exact same budget instance.
 3. **Bridge to `lazyflow::MemoryBudget` and `MemoryContext`.**
    - Implement a crate-private adapter `KlispMemoryBudget(Arc<dyn Budget + Send + Sync>)`
      for `lazyflow::MemoryBudget` mapping `BudgetExceeded` to `MemoryExceeded`.
@@ -67,11 +69,12 @@ evaluations, and `klisp-lazyflow` accumulators:
    - Pass the same resolved `Arc<dyn Budget + Send + Sync>` into
      `eval_pure_func` and `eval_io_func` instead of creating per-element
      `ByteCapBudget`s.
-4. **RAII accounting for `Fold` and IO sub-journals.**
+4. **RAII accounting for `Fold`, `Scan`, and IO sub-journals.**
    - Add a crate-private `BudgetGuard` holding `Option<Arc<dyn Budget + Send + Sync>>`
      and `charged: usize` whose `Drop` releases all remaining bytes.
-   - In `PipeTerminal::Fold`, charge the initial `acc.heap_bytes()` and adjust
-     by each step's `acc.heap_bytes()` delta; release on return, error, or drop.
+   - In `PipeTerminal::Fold` and `PipeStage::Scan` (`klisp-lazyflow/src/lib.rs:1358-1383`),
+     charge the initial `acc.heap_bytes()` and adjust by each step's
+     `acc.heap_bytes()` delta; release on return, error, or drop.
    - In `eval_io_func`, charge each appended `sub_journal` entry's argument and
      result `Value::heap_bytes()`, releasing when the element finishes, errors,
      or drops.
@@ -116,8 +119,8 @@ Run from the `klisp` repository root inside `nix develop -c ...`. A
 - **Shared live budget and operator/accumulator accounting**:
   `cargo test --manifest-path klisp-lazyflow/Cargo.toml shared_budget` verifies:
   - per-element VM allocations, `chunks`, `chunks_timeout`, `zip`, `flat_map`,
-    `merge`, `collect`, `Fold` accumulators, and `eval_io_func` sub-journals
-    charge against the shared host `Budget` and return
+    `merge`, `collect`, `Fold` and `Scan` accumulators, and `eval_io_func`
+    sub-journals charge against the shared host `Budget` and return
     `PipeError::MemoryExceeded` when the cap is exceeded;
   - all charged bytes return to `0` on completion, error, cancellation, and
     early drop;
