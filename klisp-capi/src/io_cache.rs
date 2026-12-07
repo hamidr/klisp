@@ -24,6 +24,12 @@ pub struct klisp_io_cache {
     cache: IoCache,
 }
 
+impl klisp_io_cache {
+    pub(crate) fn cache_mut(&mut self) -> &mut IoCache {
+        &mut self.cache
+    }
+}
+
 /// Runs `body` under the status guard and writes the cache it makes to
 /// `*out_cache` as a new handle, or `NULL` on failure.
 ///

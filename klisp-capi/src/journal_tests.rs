@@ -17,11 +17,11 @@ impl Owned {
         Owned(produced(|out, error| unsafe { klisp_journal_new(out, error) }).expect("a journal"))
     }
 
-    fn journal(&self) -> &Journal {
+    pub(crate) fn journal(&self) -> &Journal {
         unsafe { &(*self.0).journal }
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         owned_text(|out, error| unsafe { klisp_journal_to_text(self.0, out, error) })
     }
 

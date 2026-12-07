@@ -73,4 +73,4 @@ pub unsafe extern "C" fn klisp_compiled_fn_call(
 
 #[cfg(test)]
 #[path = "call_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -76,6 +76,14 @@
  */
 #define KLISP_DEFAULT_MAX_DEPTH 250
 
+#if defined(KLISP_FEATURE_IO)
+/**
+ * The io commands a new `klisp_limits` lets one chain of steps issue,
+ * klisp's `DEFAULT_MAX_STEPS` (`io` feature).
+ */
+#define KLISP_DEFAULT_MAX_STEPS 16
+#endif
+
 /**
  * The byte length `klisp_value_from_edn` accepts, klisp's default
  * `SourceLimits::max_bytes`.
@@ -87,6 +95,17 @@
  * `SourceLimits::max_nesting`.
  */
 #define KLISP_DEFAULT_MAX_NESTING 100
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * What one `klisp_compiled_fn_step_batch` produced
+ * (`klisp::BatchStepResult`, `io` feature): the function's result
+ * (`KLISP_STEP_KIND_DONE`) or the frontier of io commands it waits on
+ * (`KLISP_STEP_KIND_COMMANDS`). Same ownership and thread rules as
+ * `klisp_step_outcome`; free it with `klisp_batch_step_outcome_free`.
+ */
+typedef struct klisp_batch_step_outcome klisp_batch_step_outcome;
+#endif
 
 /**
  * A type-checked function compiled to bytecode by a `klisp_declare*`
@@ -171,19 +190,20 @@ typedef struct klisp_journal klisp_journal;
 #endif
 
 /**
- * What `klisp_compiled_fn_call` runs under: fuel, recursion depth, a
- * built-in memory cap, and optional cancel and memory budget callbacks.
- * Opaque and mutable. Create one with `klisp_limits_new`, change it with
+ * What `klisp_compiled_fn_call` and the `klisp_compiled_fn_step*` calls
+ * run under: fuel, recursion depth, a built-in memory cap, optional cancel
+ * and memory budget callbacks, and for steps the io command limit of a
+ * chain (`klisp_limits_set_max_steps`). Opaque and mutable. Create one with `klisp_limits_new`, change it with
  * the `klisp_limits_set_*` setters, pass it to any number of calls and
  * free it with `klisp_limits_free`.
  *
  * Thread rules: a setter or `klisp_limits_free` must not race with any
- * other use of the same handle. `klisp_compiled_fn_call` only reads the
- * handle, and each call counts its memory cap afresh, so calls on several
+ * other use of the same handle. Calls and steps only read the handle,
+ * and each counts its memory cap afresh, so calls on several
  * threads may share one handle when its callbacks are safe to run
  * concurrently with the same `user_data`; otherwise use one handle per
- * thread. Callbacks run only on the thread that called
- * `klisp_compiled_fn_call`, during that call.
+ * thread. Callbacks run only on the thread that made the call or step,
+ * during it.
  *
  * The limits borrow each callback's `user_data`: klisp never frees it, so
  * it needs no destructor; the host keeps it valid while a call may use it
@@ -227,6 +247,19 @@ typedef struct klisp_module klisp_module;
  * one handle concurrently; freeing it must not race with a read.
  */
 typedef struct klisp_signature klisp_signature;
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * What one `klisp_compiled_fn_step` or `klisp_compiled_fn_step_cached`
+ * produced (`klisp::StepResult`, `io` feature): the function's result
+ * (`KLISP_STEP_KIND_DONE`) or the one io command it waits on
+ * (`KLISP_STEP_KIND_COMMAND`). Opaque and immutable; the caller owns it
+ * and frees it with `klisp_step_outcome_free`. Threads may read one
+ * outcome concurrently; freeing it must not race with a read. Text views
+ * borrowed from it live until it is freed.
+ */
+typedef struct klisp_step_outcome klisp_step_outcome;
+#endif
 
 /**
  * Owned UTF-8 text returned by a klisp call, such as `klisp_value_to_edn`.
@@ -293,8 +326,8 @@ typedef int32_t klisp_call_error;
  * A cancel check: called with the `user_data` given to
  * `klisp_limits_set_cancel` every few thousand evaluation steps of a call;
  * returning `true` stops the call with `KLISP_CALL_ERROR_CANCELLED`. It
- * runs only on the thread that called `klisp_compiled_fn_call`, during
- * that call, and must not unwind. It may call klisp functions, including
+ * runs only on the thread that called `klisp_compiled_fn_call` or a
+ * `klisp_compiled_fn_step*` call, during that call, and must not unwind. It may call klisp functions, including
  * `klisp_compiled_fn_call` under other limits, but must not change the
  * limits the outer call uses.
  */
@@ -310,8 +343,8 @@ typedef bool (*klisp_budget_charge_fn)(void *user_data, size_t bytes);
 
 /**
  * A memory budget's release: called with the budget's `user_data` when a
- * call gives back `bytes` it was granted. By the time
- * `klisp_compiled_fn_call` returns, every granted byte has been released.
+ * call gives back `bytes` it was granted. By the time a call or step
+ * returns, every granted byte has been released.
  * Same thread and reentry rules as `klisp_cancel_fn`.
  */
 typedef void (*klisp_budget_release_fn)(void *user_data, size_t bytes);
@@ -343,6 +376,13 @@ typedef void (*klisp_loader_fn)(void *user_data,
  * must not unwind.
  */
 typedef void (*klisp_user_data_free_fn)(void *user_data);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * What a step outcome holds (`io` feature).
+ */
+typedef int32_t klisp_step_kind;
 #endif
 
 /**
@@ -513,6 +553,44 @@ typedef int32_t klisp_value_kind;
  * `KLISP_ERROR_KIND_VALUE_TEXT`.
  */
 #define KLISP_STATUS_VALUE_TEXT_ERROR 7
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Not an outcome: the get_kind functions return it for a null handle.
+ */
+#define KLISP_STEP_KIND_INVALID 0
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * The function finished; its result is the outcome's value.
+ */
+#define KLISP_STEP_KIND_DONE 1
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * A `klisp_step_outcome` holding the one io command the function waits
+ * on: its journal index, name and arguments.
+ */
+#define KLISP_STEP_KIND_COMMAND 2
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * A `klisp_batch_step_outcome` holding the frontier of io commands the
+ * function waits on, each with its journal index, name and arguments.
+ */
+#define KLISP_STEP_KIND_COMMANDS 3
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * An outcome this header does not name, from a newer klisp. Its value
+ * stays apart from the named kinds so new ones never collide.
+ */
+#define KLISP_STEP_KIND_UNKNOWN 255
+#endif
 
 /**
  * Not a type: `klisp_type_get_kind` returns it for a null handle.
@@ -1827,8 +1905,9 @@ klisp_status klisp_journal_from_text_with(const char *text,
 
 /**
  * Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
- * memory cap, no cancel check and no memory budget: what
- * `klisp_compiled_fn_call` uses when given `NULL` limits. Writes them to
+ * memory cap, no cancel check, no memory budget and, with `io`,
+ * `KLISP_DEFAULT_MAX_STEPS`: what `klisp_compiled_fn_call` and the
+ * `klisp_compiled_fn_step*` calls use when given `NULL` limits. Writes them to
  * `*out_limits`; the caller frees them with `klisp_limits_free`.
  *
  * # Safety
@@ -1890,6 +1969,22 @@ klisp_status klisp_limits_set_max_depth(klisp_limits *limits,
 klisp_status klisp_limits_set_memory_cap(klisp_limits *limits,
                                          size_t bytes,
                                          klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Sets the io commands one chain of steps may issue, counted by journal
+ * index: a step that reaches command `max_steps` fails with
+ * `KLISP_CALL_ERROR_STEPS`. New limits hold `KLISP_DEFAULT_MAX_STEPS`;
+ * `klisp_compiled_fn_call` ignores it (`io` feature).
+ *
+ * # Safety
+ *
+ * As for `klisp_limits_set_fuel`.
+ */
+klisp_status klisp_limits_set_max_steps(klisp_limits *limits,
+                                        size_t max_steps,
+                                        klisp_error **out_error);
+#endif
 
 /**
  * Sets the cancel check (see `klisp_cancel_fn`), replacing any set
@@ -2335,6 +2430,358 @@ klisp_status klisp_signature_to_text(const klisp_signature *signature,
  * again and not read after this call.
  */
 void klisp_signature_free(klisp_signature *signature);
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Runs an io function with `len` argument values by replaying `journal`
+ * from the start, and stops at the next io command the journal does not
+ * record or at the function's result (`CompiledFn::step`, `io` feature).
+ *
+ * The host drives a chain of steps: it runs each command a
+ * `KLISP_STEP_KIND_COMMAND` outcome names, appends the result with
+ * `klisp_journal_push` (or the failure with `klisp_journal_push_failed`
+ * or `klisp_journal_push_error`), and steps again with the same function
+ * and arguments until the outcome is `KLISP_STEP_KIND_DONE`. A pure
+ * function steps as Rust does: done at once with an empty journal, a
+ * `JOURNAL` call error with a non-empty one.
+ *
+ * `limits` may be null for `klisp_limits_new`'s defaults; its fuel and
+ * `klisp_limits_set_max_steps` bound the whole chain. `fuel_spent` is the
+ * fuel the chain's earlier steps used (the sum of their
+ * `*out_fuel_used`, 0 for the first step), counted as already used
+ * against the limits' fuel. `args`, `journal` and `limits` are borrowed
+ * and not kept past the call.
+ *
+ * On success writes the outcome to `*out_outcome` as a new handle the
+ * caller frees with `klisp_step_outcome_free`. A failure while running
+ * returns `KLISP_STATUS_CALL_ERROR` naming the variant
+ * (`klisp_error_get_call_error`) as `klisp_compiled_fn_call` does, plus
+ * `JOURNAL` when the journal does not match the commands the function
+ * issues, `RESULT_TYPE` when an entry's result does not fit its command,
+ * and `STEPS` past the limits' max steps; a `fail` that escapes, including
+ * a journal failure no `recover` catches, is `FAILED` with its value
+ * through `klisp_error_get_failed_value`.
+ *
+ * `*out_fuel_used` receives the fuel this step used, on success and on a
+ * call error alike, when `out_fuel_used` is not null; a step refused
+ * before running reports 0. A null `function`, `journal` or
+ * `out_outcome`, a null `args` with a non-zero `len` or a null `args[i]`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT` naming it. On failure a
+ * non-null `out_outcome` receives `NULL`.
+ *
+ * The limits' callbacks run on the calling thread during the step and may
+ * re-enter klisp, but must not change `journal`.
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. When `len` is
+ * not 0, `args` is null or valid for reading `len` pointers, each null or
+ * a live value handle. `journal` is null or a live journal handle no
+ * other call changes meanwhile. `limits` is null or a live limits handle
+ * no other call changes meanwhile, whose callbacks meet their contracts.
+ * `out_outcome`, `out_fuel_used` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_compiled_fn_step(const klisp_compiled_fn *function,
+                                    const klisp_value *const *args,
+                                    size_t len,
+                                    const klisp_journal *journal,
+                                    const klisp_limits *limits,
+                                    uint64_t fuel_spent,
+                                    klisp_step_outcome **out_outcome,
+                                    uint64_t *out_fuel_used,
+                                    klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * `klisp_compiled_fn_step` with a continuation cache
+ * (`CompiledFn::step_cached`): when `journal` extends the journal the
+ * cache last suspended on by one entry, the step resumes from the cache
+ * instead of replaying, and either way the cache is left holding the
+ * suspension of this step. A cache restored with
+ * `klisp_io_cache_from_text` resumes the same way once its journal is
+ * restored with `klisp_journal_from_text`. The outcome, fuel and failures
+ * are those of `klisp_compiled_fn_step`, plus `KLISP_STATUS_INVALID_ARGUMENT`
+ * for a null `cache`.
+ *
+ * # Safety
+ *
+ * As for `klisp_compiled_fn_step`, and `cache` is null or a live cache
+ * handle no other call uses meanwhile.
+ */
+klisp_status klisp_compiled_fn_step_cached(const klisp_compiled_fn *function,
+                                           const klisp_value *const *args,
+                                           size_t len,
+                                           const klisp_journal *journal,
+                                           klisp_io_cache *cache,
+                                           const klisp_limits *limits,
+                                           uint64_t fuel_spent,
+                                           klisp_step_outcome **out_outcome,
+                                           uint64_t *out_fuel_used,
+                                           klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * `klisp_compiled_fn_step` that stops at the frontier of io commands the
+ * journal does not record and returns them as one batch
+ * (`CompiledFn::step_batch`): the outcome is `KLISP_STEP_KIND_DONE` or
+ * `KLISP_STEP_KIND_COMMANDS`, written to `*out_outcome` as a new handle
+ * the caller frees with `klisp_batch_step_outcome_free`. The host runs
+ * the commands and pushes their entries in journal index order. Fuel and
+ * failures are those of `klisp_compiled_fn_step`.
+ *
+ * # Safety
+ *
+ * As for `klisp_compiled_fn_step`.
+ */
+klisp_status klisp_compiled_fn_step_batch(const klisp_compiled_fn *function,
+                                          const klisp_value *const *args,
+                                          size_t len,
+                                          const klisp_journal *journal,
+                                          const klisp_limits *limits,
+                                          uint64_t fuel_spent,
+                                          klisp_batch_step_outcome **out_outcome,
+                                          uint64_t *out_fuel_used,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Frees a step outcome and the views borrowed from it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_step_outcome_free(klisp_step_outcome *outcome);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * The kind of `outcome`: `KLISP_STEP_KIND_DONE` or
+ * `KLISP_STEP_KIND_COMMAND`, or `KLISP_STEP_KIND_INVALID` when `outcome`
+ * is null.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle.
+ */
+klisp_step_kind klisp_step_outcome_get_kind(const klisp_step_outcome *outcome);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to the function's result to `*out_value`; the
+ * caller frees it with `klisp_value_free`. An outcome that is not
+ * `KLISP_STEP_KIND_DONE` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * Like every `klisp_step_outcome_get_*` and
+ * `klisp_batch_step_outcome_get_*` accessor: a null argument returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`, a failure writes `NULL` or 0 to the
+ * non-null outputs, and `*out_error` receives a new `klisp_error` on
+ * failure and `NULL` on success when `out_error` is not null. The command
+ * accessors refuse an outcome that holds no command.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_step_outcome_get_value(const klisp_step_outcome *outcome,
+                                          klisp_value **out_value,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the journal index of the command the function waits on to
+ * `*out_index`: the position its entry takes when the host pushes it.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. `out_index` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_step_outcome_get_command_index(const klisp_step_outcome *outcome,
+                                                  size_t *out_index,
+                                                  klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a view of the command's name to `*out_text` and its byte length
+ * to `*out_len`: UTF-8, not NUL-terminated, borrowed from `outcome` until
+ * it is freed.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. Each output is null or
+ * valid for one write.
+ */
+klisp_status klisp_step_outcome_get_command_name(const klisp_step_outcome *outcome,
+                                                 const char **out_text,
+                                                 size_t *out_len,
+                                                 klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the number of the command's arguments to `*out_count`.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. `out_count` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_step_outcome_get_command_arg_count(const klisp_step_outcome *outcome,
+                                                      size_t *out_count,
+                                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to argument `arg` of the command to `*out_value`;
+ * the caller frees it with `klisp_value_free`. An index past the end
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_step_outcome_get_command_arg(const klisp_step_outcome *outcome,
+                                                size_t arg,
+                                                klisp_value **out_value,
+                                                klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Frees a batch step outcome and the views borrowed from it. Null is a
+ * no-op.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_batch_step_outcome_free(klisp_batch_step_outcome *outcome);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * The kind of `outcome`: `KLISP_STEP_KIND_DONE` or
+ * `KLISP_STEP_KIND_COMMANDS`, or `KLISP_STEP_KIND_INVALID` when `outcome`
+ * is null.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle.
+ */
+klisp_step_kind klisp_batch_step_outcome_get_kind(const klisp_batch_step_outcome *outcome);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to the function's result to `*out_value`, as
+ * `klisp_step_outcome_get_value` does.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_value(const klisp_batch_step_outcome *outcome,
+                                                klisp_value **out_value,
+                                                klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the number of commands in the frontier to `*out_count`; the
+ * command accessors take an index below it, in klisp's order.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_count` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_command_count(const klisp_batch_step_outcome *outcome,
+                                                        size_t *out_count,
+                                                        klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the journal index of command `index` of the frontier to
+ * `*out_index`. An `index` past the end returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_index` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_command_index(const klisp_batch_step_outcome *outcome,
+                                                        size_t index,
+                                                        size_t *out_index,
+                                                        klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a view of the name of command `index` of the frontier to
+ * `*out_text` and its byte length to `*out_len`, borrowed as
+ * `klisp_step_outcome_get_command_name` describes.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. Each output is
+ * null or valid for one write.
+ */
+klisp_status klisp_batch_step_outcome_get_command_name(const klisp_batch_step_outcome *outcome,
+                                                       size_t index,
+                                                       const char **out_text,
+                                                       size_t *out_len,
+                                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the number of arguments of command `index` of the frontier to
+ * `*out_count`.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_count` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_command_arg_count(const klisp_batch_step_outcome *outcome,
+                                                            size_t index,
+                                                            size_t *out_count,
+                                                            klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to argument `arg` of command `index` of the
+ * frontier to `*out_value`; the caller frees it with `klisp_value_free`.
+ * Either index past its end returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_command_arg(const klisp_batch_step_outcome *outcome,
+                                                      size_t index,
+                                                      size_t arg,
+                                                      klisp_value **out_value,
+                                                      klisp_error **out_error);
+#endif
 
 /**
  * Writes the string's UTF-8 text to `*out_text` and its length in bytes to

@@ -31,6 +31,10 @@ mod names;
 mod out;
 mod signature;
 mod status;
+#[cfg(feature = "io")]
+mod step;
+#[cfg(feature = "io")]
+mod step_outcome;
 mod string;
 mod string_list;
 mod syntax;
@@ -116,6 +120,8 @@ pub use limits::{
     klisp_limits_set_cancel, klisp_limits_set_fuel, klisp_limits_set_max_depth,
     klisp_limits_set_memory_cap,
 };
+#[cfg(feature = "io")]
+pub use limits::{KLISP_DEFAULT_MAX_STEPS, klisp_limits_set_max_steps};
 #[cfg(feature = "include")]
 pub use loader::{
     klisp_dialect_builder_set_loader, klisp_loader_fn, klisp_loader_result,
@@ -138,6 +144,22 @@ pub use status::{
     KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
     KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
+};
+#[cfg(feature = "io")]
+pub use step::{
+    klisp_compiled_fn_step, klisp_compiled_fn_step_batch, klisp_compiled_fn_step_cached,
+};
+#[cfg(feature = "io")]
+pub use step_outcome::{
+    KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_COMMANDS, KLISP_STEP_KIND_DONE,
+    KLISP_STEP_KIND_INVALID, KLISP_STEP_KIND_UNKNOWN, klisp_batch_step_outcome,
+    klisp_batch_step_outcome_free, klisp_batch_step_outcome_get_command_arg,
+    klisp_batch_step_outcome_get_command_arg_count, klisp_batch_step_outcome_get_command_count,
+    klisp_batch_step_outcome_get_command_index, klisp_batch_step_outcome_get_command_name,
+    klisp_batch_step_outcome_get_kind, klisp_batch_step_outcome_get_value, klisp_step_kind,
+    klisp_step_outcome, klisp_step_outcome_free, klisp_step_outcome_get_command_arg,
+    klisp_step_outcome_get_command_arg_count, klisp_step_outcome_get_command_index,
+    klisp_step_outcome_get_command_name, klisp_step_outcome_get_kind, klisp_step_outcome_get_value,
 };
 pub use string::{klisp_string, klisp_string_free, klisp_string_get_text};
 pub use string_list::{

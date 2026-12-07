@@ -46,16 +46,16 @@ impl Drop for Args {
 
 /// A failed call as the C API reports it.
 #[derive(Debug, PartialEq)]
-struct CallFailure {
-    status: klisp_status,
-    variant: klisp_call_error,
-    message: String,
-    position: Option<(u32, u32)>,
-    failed: Option<Value>,
+pub(crate) struct CallFailure {
+    pub(crate) status: klisp_status,
+    pub(crate) variant: klisp_call_error,
+    pub(crate) message: String,
+    pub(crate) position: Option<(u32, u32)>,
+    pub(crate) failed: Option<Value>,
 }
 
 impl CallFailure {
-    fn read(status: klisp_status, error: *mut klisp_error) -> CallFailure {
+    pub(crate) fn read(status: klisp_status, error: *mut klisp_error) -> CallFailure {
         assert!(!error.is_null(), "a failed call reports an error");
         let (mut view, mut len) = (ptr::null(), 0);
         let (mut has_position, mut line, mut column) = (false, 0, 0);
@@ -82,7 +82,7 @@ impl CallFailure {
         }
     }
 
-    fn of(error: CallError) -> CallFailure {
+    pub(crate) fn of(error: CallError) -> CallFailure {
         let error = Box::into_raw(Box::new(klisp_error::from(error)));
         CallFailure::read(KLISP_STATUS_CALL_ERROR, error)
     }

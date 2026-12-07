@@ -32,6 +32,10 @@ impl klisp_journal {
         Box::into_raw(Box::new(klisp_journal { journal }))
     }
 
+    pub(crate) fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
     fn entry(&self, index: usize) -> Result<&JournalEntry, klisp_error> {
         at(self.journal.entries().get(index), index, self.journal.len())
     }

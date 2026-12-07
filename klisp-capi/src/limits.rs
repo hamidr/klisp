@@ -2,6 +2,8 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
+#[cfg(feature = "io")]
+use klisp::ChainLimits;
 use klisp::{Budget, BudgetExceeded, Limits};
 
 use crate::error::klisp_error;
@@ -17,11 +19,16 @@ pub const KLISP_DEFAULT_FUEL: u64 = 1_000_000;
 /// `DEFAULT_MAX_DEPTH`.
 pub const KLISP_DEFAULT_MAX_DEPTH: usize = 250;
 
+/// The io commands a new `klisp_limits` lets one chain of steps issue,
+/// klisp's `DEFAULT_MAX_STEPS` (`io` feature).
+#[cfg(feature = "io")]
+pub const KLISP_DEFAULT_MAX_STEPS: usize = 16;
+
 /// A cancel check: called with the `user_data` given to
 /// `klisp_limits_set_cancel` every few thousand evaluation steps of a call;
 /// returning `true` stops the call with `KLISP_CALL_ERROR_CANCELLED`. It
-/// runs only on the thread that called `klisp_compiled_fn_call`, during
-/// that call, and must not unwind. It may call klisp functions, including
+/// runs only on the thread that called `klisp_compiled_fn_call` or a
+/// `klisp_compiled_fn_step*` call, during that call, and must not unwind. It may call klisp functions, including
 /// `klisp_compiled_fn_call` under other limits, but must not change the
 /// limits the outer call uses.
 #[allow(non_camel_case_types)]
@@ -36,8 +43,8 @@ pub type klisp_budget_charge_fn =
     Option<unsafe extern "C" fn(user_data: *mut c_void, bytes: usize) -> bool>;
 
 /// A memory budget's release: called with the budget's `user_data` when a
-/// call gives back `bytes` it was granted. By the time
-/// `klisp_compiled_fn_call` returns, every granted byte has been released.
+/// call gives back `bytes` it was granted. By the time a call or step
+/// returns, every granted byte has been released.
 /// Same thread and reentry rules as `klisp_cancel_fn`.
 #[allow(non_camel_case_types)]
 pub type klisp_budget_release_fn =
@@ -56,19 +63,20 @@ struct HostBudget {
     user_data: *mut c_void,
 }
 
-/// What `klisp_compiled_fn_call` runs under: fuel, recursion depth, a
-/// built-in memory cap, and optional cancel and memory budget callbacks.
-/// Opaque and mutable. Create one with `klisp_limits_new`, change it with
+/// What `klisp_compiled_fn_call` and the `klisp_compiled_fn_step*` calls
+/// run under: fuel, recursion depth, a built-in memory cap, optional cancel
+/// and memory budget callbacks, and for steps the io command limit of a
+/// chain (`klisp_limits_set_max_steps`). Opaque and mutable. Create one with `klisp_limits_new`, change it with
 /// the `klisp_limits_set_*` setters, pass it to any number of calls and
 /// free it with `klisp_limits_free`.
 ///
 /// Thread rules: a setter or `klisp_limits_free` must not race with any
-/// other use of the same handle. `klisp_compiled_fn_call` only reads the
-/// handle, and each call counts its memory cap afresh, so calls on several
+/// other use of the same handle. Calls and steps only read the handle,
+/// and each counts its memory cap afresh, so calls on several
 /// threads may share one handle when its callbacks are safe to run
 /// concurrently with the same `user_data`; otherwise use one handle per
-/// thread. Callbacks run only on the thread that called
-/// `klisp_compiled_fn_call`, during that call.
+/// thread. Callbacks run only on the thread that made the call or step,
+/// during it.
 ///
 /// The limits borrow each callback's `user_data`: klisp never frees it, so
 /// it needs no destructor; the host keeps it valid while a call may use it
@@ -80,6 +88,8 @@ pub struct klisp_limits {
     memory_cap: usize,
     cancel: Option<HostCancel>,
     budget: Option<HostBudget>,
+    #[cfg(feature = "io")]
+    max_steps: usize,
 }
 
 impl Default for klisp_limits {
@@ -90,6 +100,8 @@ impl Default for klisp_limits {
             memory_cap: usize::MAX,
             cancel: None,
             budget: None,
+            #[cfg(feature = "io")]
+            max_steps: KLISP_DEFAULT_MAX_STEPS,
         }
     }
 }
@@ -108,6 +120,24 @@ impl klisp_limits {
             .with_cancel(&cancel)
             .with_budget(&budget);
         call(&limits)
+    }
+
+    /// Runs `step` under klisp `ChainLimits` built from these settings,
+    /// with `fuel_spent` counted against the fuel as already used by the
+    /// chain's earlier steps.
+    #[cfg(feature = "io")]
+    pub(crate) fn apply_chain<R>(
+        &self,
+        fuel_spent: u64,
+        step: impl FnOnce(&ChainLimits<'_>) -> R,
+    ) -> R {
+        self.apply(|limits| {
+            step(
+                &ChainLimits::new(*limits)
+                    .with_max_steps(self.max_steps)
+                    .with_fuel_spent(fuel_spent),
+            )
+        })
     }
 }
 
@@ -199,8 +229,9 @@ unsafe fn change_limits(
 }
 
 /// Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
-/// memory cap, no cancel check and no memory budget: what
-/// `klisp_compiled_fn_call` uses when given `NULL` limits. Writes them to
+/// memory cap, no cancel check, no memory budget and, with `io`,
+/// `KLISP_DEFAULT_MAX_STEPS`: what `klisp_compiled_fn_call` and the
+/// `klisp_compiled_fn_step*` calls use when given `NULL` limits. Writes them to
 /// `*out_limits`; the caller frees them with `klisp_limits_free`.
 ///
 /// # Safety
@@ -300,6 +331,29 @@ pub unsafe extern "C" fn klisp_limits_set_memory_cap(
     unsafe {
         change_limits(limits, out_error, |limits| {
             limits.memory_cap = bytes;
+            Ok(())
+        })
+    }
+}
+
+/// Sets the io commands one chain of steps may issue, counted by journal
+/// index: a step that reaches command `max_steps` fails with
+/// `KLISP_CALL_ERROR_STEPS`. New limits hold `KLISP_DEFAULT_MAX_STEPS`;
+/// `klisp_compiled_fn_call` ignores it (`io` feature).
+///
+/// # Safety
+///
+/// As for `klisp_limits_set_fuel`.
+#[cfg(feature = "io")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_limits_set_max_steps(
+    limits: *mut klisp_limits,
+    max_steps: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_limits(limits, out_error, |limits| {
+            limits.max_steps = max_steps;
             Ok(())
         })
     }

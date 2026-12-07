@@ -15,7 +15,7 @@ impl Owned {
         Owned(produced(|out, error| unsafe { klisp_io_cache_new(out, error) }).expect("a cache"))
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         owned_text(|out, error| unsafe { klisp_io_cache_to_text(self.0, out, error) })
     }
 }

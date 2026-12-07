@@ -42,6 +42,12 @@ impl OwnedLimits {
         self
     }
 
+    #[cfg(feature = "io")]
+    pub(crate) fn max_steps(self, max_steps: usize) -> OwnedLimits {
+        succeeds(|error| unsafe { klisp_limits_set_max_steps(self.0, max_steps, error) });
+        self
+    }
+
     pub(crate) fn budget(
         self,
         charge: klisp_budget_charge_fn,
@@ -79,6 +85,22 @@ unsafe extern "C" fn give_back(_: *mut c_void, _: usize) {}
 fn given_the_default_limit_constants_then_they_equal_klisps_defaults() {
     assert_eq!(KLISP_DEFAULT_FUEL, klisp::DEFAULT_FUEL);
     assert_eq!(KLISP_DEFAULT_MAX_DEPTH, klisp::DEFAULT_MAX_DEPTH);
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn given_the_default_max_steps_constant_then_it_equals_klisps_and_new_limits_hold_it() {
+    assert_eq!(KLISP_DEFAULT_MAX_STEPS, klisp::DEFAULT_MAX_STEPS);
+    assert_eq!(KLISP_DEFAULT_MAX_STEPS, 16);
+    assert_eq!(OwnedLimits::new().get().max_steps, KLISP_DEFAULT_MAX_STEPS);
+}
+
+#[cfg(feature = "io")]
+#[test]
+fn given_limits_when_max_steps_is_set_then_they_hold_it_and_null_limits_are_refused() {
+    assert_eq!(OwnedLimits::new().max_steps(3).get().max_steps, 3);
+    let message = refused(|error| unsafe { klisp_limits_set_max_steps(ptr::null_mut(), 1, error) });
+    assert_eq!(message, "limits is null");
 }
 
 #[test]
