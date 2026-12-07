@@ -483,6 +483,128 @@ fn given_a_repeated_empty_or_invalid_field_name_when_a_record_is_built_then_it_i
 }
 
 #[test]
+fn given_a_null_names_lens_or_types_array_when_a_record_is_built_then_the_first_null_array_is_named()
+ {
+    let a = int();
+    let bad = [0xff_u8];
+    let names = [bad.as_ptr().cast::<c_char>()];
+    let lens = [1];
+    let types = [a.ptr()];
+    let cases: [(
+        *const *const c_char,
+        *const usize,
+        *const *const klisp_type,
+        &str,
+    ); 3] = [
+        (
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            "names is null but its length is 1",
+        ),
+        (
+            names.as_ptr(),
+            ptr::null(),
+            types.as_ptr(),
+            "name_lens is null but its length is 1",
+        ),
+        (
+            names.as_ptr(),
+            lens.as_ptr(),
+            ptr::null(),
+            "types is null but its length is 1",
+        ),
+    ];
+    for make in [
+        klisp_type_new_record as RecordConstructor,
+        klisp_type_new_open_record,
+    ] {
+        for (names, lens, types, expected) in cases {
+            let message = refused(Box::new(|out, err| unsafe {
+                make(names, lens, types, 1, out, err)
+            }));
+            assert_eq!(message, expected);
+        }
+    }
+}
+
+#[test]
+fn given_a_repeated_name_before_an_invalid_one_when_a_record_is_built_then_the_repeat_is_reported()
+{
+    let (a, b, c) = (int(), int(), int());
+    let bad = [0xff_u8];
+    let names = [
+        "x".as_ptr().cast::<c_char>(),
+        "x".as_ptr().cast(),
+        bad.as_ptr().cast(),
+    ];
+    let lens = [1, 1, 1];
+    let types = [a.ptr(), b.ptr(), c.ptr()];
+    for make in [
+        klisp_type_new_record as RecordConstructor,
+        klisp_type_new_open_record,
+    ] {
+        let message = refused(Box::new(|out, err| unsafe {
+            make(names.as_ptr(), lens.as_ptr(), types.as_ptr(), 3, out, err)
+        }));
+        assert_eq!(message, "names[1] repeats the field name `x`");
+    }
+}
+
+#[test]
+fn given_null_tag_arrays_or_an_invalid_tag_when_an_enum_is_built_then_it_is_refused() {
+    let bad = [0xff_u8];
+    let tags = ["A".as_ptr().cast::<c_char>(), bad.as_ptr().cast()];
+    let lens = [1, 1];
+    let repeated = [
+        "A".as_ptr().cast::<c_char>(),
+        "A".as_ptr().cast(),
+        bad.as_ptr().cast(),
+    ];
+    let cases: [(*const *const c_char, *const usize, usize, &str); 4] = [
+        (
+            ptr::null(),
+            ptr::null(),
+            2,
+            "tags is null but its length is 2",
+        ),
+        (
+            tags.as_ptr(),
+            ptr::null(),
+            2,
+            "tag_lens is null but its length is 2",
+        ),
+        (
+            tags.as_ptr(),
+            lens.as_ptr(),
+            2,
+            "tags[1] is not valid UTF-8",
+        ),
+        (
+            repeated.as_ptr(),
+            [1, 1, 1].as_ptr(),
+            3,
+            "tags[1] repeats the variant tag `A`",
+        ),
+    ];
+    for (tags, lens, len, expected) in cases {
+        let message = refused(Box::new(|out, err| unsafe {
+            klisp_type_new_enum(
+                "E".as_ptr().cast(),
+                1,
+                tags,
+                lens,
+                ptr::null(),
+                len,
+                out,
+                err,
+            )
+        }));
+        assert_eq!(message, expected);
+    }
+}
+
+#[test]
 fn given_no_fields_when_a_record_or_open_record_is_built_then_it_is_refused() {
     let message = refused(Box::new(|out, err| unsafe {
         klisp_type_new_record(ptr::null(), ptr::null(), ptr::null(), 0, out, err)

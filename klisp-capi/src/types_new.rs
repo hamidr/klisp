@@ -1,6 +1,6 @@
 use std::ffi::c_char;
 
-use crate::args::{non_empty, slice_arg, text_arg};
+use crate::args::{names_arg, non_empty, slice_arg, text_arg};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
 use crate::type_node::{Fields, TypeNode, Variants};
@@ -223,16 +223,12 @@ unsafe fn fields_arg(
     types: *const *const klisp_type,
     len: usize,
 ) -> Result<Fields, klisp_error> {
-    let names = unsafe { slice_arg(names, len, "names") }?;
-    let name_lens = unsafe { slice_arg(name_lens, len, "name_lens") }?;
+    let names = unsafe { names_arg(names, name_lens, len, "name") }?;
     let types = unsafe { types_arg(types, len, "types") }?;
     let mut fields = Fields::new();
-    for (index, ty) in types.into_iter().enumerate() {
-        let what = format!("names[{index}]");
-        let name = non_empty(
-            unsafe { text_arg(names[index], name_lens[index], &what) }?,
-            &what,
-        )?;
+    for (name, ty) in names.zip(types) {
+        let (what, name) = name?;
+        let name = non_empty(name, &what)?;
         if fields.insert(name.to_string(), ty).is_some() {
             return Err(klisp_error::invalid_argument(format!(
                 "{what} repeats the field name `{name}`"
@@ -348,20 +344,16 @@ unsafe fn variants_arg(
     payloads: *const *const klisp_type,
     len: usize,
 ) -> Result<Variants, klisp_error> {
-    let tags = unsafe { slice_arg(tags, len, "tags") }?;
-    let tag_lens = unsafe { slice_arg(tag_lens, len, "tag_lens") }?;
+    let tags = unsafe { names_arg(tags, tag_lens, len, "tag") }?;
     let payloads = if payloads.is_null() {
         &[]
     } else {
         unsafe { slice_arg(payloads, len, "payloads") }?
     };
     let mut variants = Variants::new();
-    for index in 0..len {
-        let what = format!("tags[{index}]");
-        let tag = non_empty(
-            unsafe { text_arg(tags[index], tag_lens[index], &what) }?,
-            &what,
-        )?;
+    for (index, tag) in tags.enumerate() {
+        let (what, tag) = tag?;
+        let tag = non_empty(tag, &what)?;
         let payload = match payloads.get(index) {
             Some(payload) if !payload.is_null() => Some(unsafe { type_arg(*payload, "payload") }?),
             _ => None,

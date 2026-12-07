@@ -650,6 +650,73 @@ fn given_an_invalid_utf8_field_name_when_a_record_is_built_then_it_is_refused() 
 }
 
 #[test]
+fn given_an_empty_field_name_when_a_record_is_built_then_it_is_accepted() {
+    let a = int(1);
+    let value = record(&[("", &a)]);
+    assert_eq!(length(&value), 1);
+    assert_eq!(field_name(&value, 0), "");
+}
+
+#[test]
+fn given_a_null_names_lens_or_values_array_when_a_record_is_built_then_the_first_null_array_is_named()
+ {
+    let a = int(1);
+    let bad = [0xff_u8];
+    let names = [bad.as_ptr().cast::<c_char>()];
+    let lens = [1];
+    let values = [a.ptr()];
+    let cases: [(
+        *const *const c_char,
+        *const usize,
+        *const *const klisp_value,
+        &str,
+    ); 3] = [
+        (
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            "names is null but its length is 1",
+        ),
+        (
+            names.as_ptr(),
+            ptr::null(),
+            values.as_ptr(),
+            "name_lens is null but its length is 1",
+        ),
+        (
+            names.as_ptr(),
+            lens.as_ptr(),
+            ptr::null(),
+            "values is null but its length is 1",
+        ),
+    ];
+    for (names, lens, values, expected) in cases {
+        let message = refused(Box::new(|out, err| unsafe {
+            klisp_value_new_record(names, lens, values, 1, out, err)
+        }));
+        assert_eq!(message, expected);
+    }
+}
+
+#[test]
+fn given_a_repeated_name_before_an_invalid_one_when_a_record_is_built_then_the_repeat_is_reported()
+{
+    let (a, b, c) = (int(1), int(2), int(3));
+    let bad = [0xff_u8];
+    let names = [
+        "x".as_ptr().cast::<c_char>(),
+        "x".as_ptr().cast(),
+        bad.as_ptr().cast(),
+    ];
+    let lens = [1, 1, 1];
+    let values = [a.ptr(), b.ptr(), c.ptr()];
+    let message = refused(Box::new(|out, err| unsafe {
+        klisp_value_new_record(names.as_ptr(), lens.as_ptr(), values.as_ptr(), 3, out, err)
+    }));
+    assert_eq!(message, "names[1] repeats the field name `x`");
+}
+
+#[test]
 fn given_a_variant_with_a_payload_when_built_then_its_parts_read_back() {
     let payload = int(42);
     let value = variant("Event", "Deleted", Some(&payload));

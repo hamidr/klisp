@@ -309,6 +309,38 @@ fn given_an_invalid_name_when_reserving_then_the_call_is_refused_and_no_name_is_
 }
 
 #[test]
+fn given_null_lengths_or_an_invalid_name_when_reserving_then_the_call_is_refused_naming_it() {
+    let builder = Builder::new();
+    let bad = [0xff_u8];
+    let names = ["check".as_ptr().cast::<c_char>(), bad.as_ptr().cast()];
+    let lens = [5usize, 1];
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_reserve_names(
+                builder.ptr(),
+                names.as_ptr(),
+                ptr::null(),
+                2,
+                error,
+            )
+        }),
+        "name_lens is null but its length is 2"
+    );
+    assert_eq!(
+        refused(|error| unsafe {
+            klisp_dialect_builder_reserve_names(
+                builder.ptr(),
+                names.as_ptr(),
+                lens.as_ptr(),
+                2,
+                error,
+            )
+        }),
+        "names[1] is not valid UTF-8"
+    );
+}
+
+#[test]
 fn given_no_names_when_reserving_then_the_call_succeeds_with_null_arrays() {
     let builder = Builder::new();
     succeeds(|error| unsafe {

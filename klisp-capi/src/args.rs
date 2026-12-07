@@ -46,6 +46,37 @@ pub(crate) unsafe fn text_arg<'a>(
         .map_err(|_| klisp_error::invalid_argument(format!("{what} is not valid UTF-8")))
 }
 
+/// Borrows `len` UTF-8 names given as pointer plus length: name `i` is the
+/// `lens[i]` bytes at `names[i]`. The two arrays, named `{noun}s` and
+/// `{noun}_lens` in errors, are checked now; each name is read only when the
+/// iterator reaches it and comes with its label `{noun}s[i]`, so a caller's
+/// checks on one name run before the next name is read. The arrays may be
+/// null when `len` is 0.
+///
+/// # Safety
+///
+/// When `len` is not 0, `names` and `lens` are null or valid for reading
+/// `len` items, and each `names[i]` is null or valid for reading `lens[i]`
+/// bytes, all alive and unchanged for `'a`.
+pub(crate) unsafe fn names_arg<'a>(
+    names: *const *const c_char,
+    lens: *const usize,
+    len: usize,
+    noun: &'static str,
+) -> Result<impl Iterator<Item = Result<(String, &'a str), klisp_error>>, klisp_error> {
+    let names = unsafe { slice_arg(names, len, &format!("{noun}s")) }?;
+    let lens = unsafe { slice_arg(lens, len, &format!("{noun}_lens")) }?;
+    Ok(names
+        .iter()
+        .zip(lens)
+        .enumerate()
+        .map(move |(index, (name, name_len))| {
+            let what = format!("{noun}s[{index}]");
+            let name = unsafe { text_arg(*name, *name_len, &what) }?;
+            Ok((what, name))
+        }))
+}
+
 pub(crate) fn non_empty<'a>(text: &'a str, what: &str) -> Result<&'a str, klisp_error> {
     if text.is_empty() {
         Err(klisp_error::invalid_argument(format!("{what} is empty")))

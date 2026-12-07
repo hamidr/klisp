@@ -4,7 +4,9 @@ use std::ffi::c_char;
 use klisp::ExpansionLimits;
 use klisp::SourceLimits;
 
-use crate::args::{non_empty, slice_arg, text_arg};
+#[cfg(any(feature = "macros", feature = "fs-loader"))]
+use crate::args::text_arg;
+use crate::args::{names_arg, non_empty};
 use crate::dialect::{change_builder, klisp_dialect_builder};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
@@ -230,35 +232,16 @@ pub unsafe extern "C" fn klisp_dialect_builder_reserve_names(
 ) -> klisp_status {
     unsafe {
         change_builder(builder, out_error, |builder| {
-            let names = names_arg(names, name_lens, len)?;
+            let names = names_arg(names, name_lens, len, "name")?
+                .map(|name| {
+                    let (what, name) = name?;
+                    Ok(non_empty(name, &what)?.to_string())
+                })
+                .collect::<Result<Vec<_>, klisp_error>>()?;
             builder.update(|dialect| dialect.reserve_names(names));
             Ok(())
         })
     }
-}
-
-/// Copies `len` non-empty UTF-8 names.
-///
-/// # Safety
-///
-/// As for `klisp_dialect_builder_reserve_names`.
-unsafe fn names_arg(
-    names: *const *const c_char,
-    name_lens: *const usize,
-    len: usize,
-) -> Result<Vec<String>, klisp_error> {
-    let names = unsafe { slice_arg(names, len, "names") }?;
-    let name_lens = unsafe { slice_arg(name_lens, len, "name_lens") }?;
-    names
-        .iter()
-        .zip(name_lens)
-        .enumerate()
-        .map(|(index, (name, name_len))| {
-            let what = format!("names[{index}]");
-            let name = unsafe { text_arg(*name, *name_len, &what) }?;
-            Ok(non_empty(name, &what)?.to_string())
-        })
-        .collect()
 }
 
 /// Sets the include loader to klisp's confined file-system loader rooted at

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use klisp::{Key, OrdMap, Value};
 
-use crate::args::{non_empty, slice_arg, text_arg};
+use crate::args::{names_arg, non_empty, text_arg};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
 use crate::value::{klisp_value, value_arg, value_status, values_arg};
@@ -317,13 +317,11 @@ pub unsafe extern "C" fn klisp_value_new_record(
 ) -> klisp_status {
     unsafe {
         value_status(out_value, out_error, || {
-            let names = slice_arg(names, len, "names")?;
-            let name_lens = slice_arg(name_lens, len, "name_lens")?;
+            let names = names_arg(names, name_lens, len, "name")?;
             let values = values_arg(values, len, "values")?;
             let mut fields = BTreeMap::new();
-            for (index, value) in values.into_iter().enumerate() {
-                let what = format!("names[{index}]");
-                let name = text_arg(names[index], name_lens[index], &what)?;
+            for (name, value) in names.zip(values) {
+                let (what, name) = name?;
                 if fields.insert(Arc::from(name), value).is_some() {
                     return Err(klisp_error::invalid_argument(format!(
                         "{what} repeats the field name `{name}`"
