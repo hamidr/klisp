@@ -29,9 +29,21 @@
             extensions = [ "clippy" "rustfmt" "rust-src" ];
           };
           rustNightly = pkgs.rust-bin.nightly.latest.minimal;
+          # compiler-rt 21 ASan deadlocks at startup on current macOS: its dyld
+          # lookup heap-copies a block before the allocator exists. 22 asks
+          # dyld for the header directly via _dyld_get_dyld_header.
+          sanitizerSafeShell =
+            if pkgs.stdenv.hostPlatform.isDarwin
+            then pkgs.mkShell.override { stdenv = pkgs.llvmPackages_22.stdenv; }
+            else pkgs.mkShell;
         in
         {
-          devShells.default = pkgs.mkShell {
+          devShells.default = sanitizerSafeShell {
+            # rustStable propagates the default stdenv's clang 21 ahead of
+            # NIX_CC on PATH; put the shell's own compiler first.
+            shellHook = ''
+              export PATH="$NIX_CC/bin:$PATH"
+            '';
             packages = [
               rustStable
               pkgs.cargo-hack
