@@ -13,6 +13,13 @@ application. For full type signatures and rustdoc comments, run
 - `declare_module(dialect, name, source) -> Result<Module, Diagnostic>`
   (`modules` feature): compile a multi-function module and return its exported
   boundary functions.
+- `declare_with_helpers(dialect, name, source, helpers) -> Result<CompiledFn, Diagnostic>`
+  (`modules` feature): compile a single target function `name` alongside
+  arbitrary-order `(helper_name, helper_source)` single-function declarations
+  without synthetic `(def ...)` wrapping. Helpers may cross-call, mutually
+  recurse, and remain polymorphic; `name` must infer a valid host `Signature`.
+  Compile-time `Diagnostic.source` and runtime `CallError::Body { source }`
+  both report `name`, the offending `helper_name`, or an `include` target.
 
 ## Language names
 
@@ -59,10 +66,10 @@ limits. Builder methods:
   `DEFAULT_MAX_EXPANSION_NODES`).
 - `forbid_user_macros(bool)` (`macros`): reject `defsyntax` in user source while
   still allowing host preludes.
-- `reserve_names(names)`: both `declare_with` and `declare_module` (`modules`)
-  refuse source that defines one of `names` (the top-level `name` passed to
-  `declare_with`, a module `def`, `defsyntax`, `deftype`, `defdata` type or
-  `Type/Variant` constructor) or binds one as a local (`let`, `loop`, `fn`
+- `reserve_names(names)`: `declare_with`, `declare_module` (`modules`), and
+  `declare_with_helpers` (`modules`) refuse source that defines one of `names`
+  (the top-level `name` or `helper_name`, a module `def`, `defsyntax`,
+  `deftype`, `defdata` type or `Type/Variant` constructor) or binds one as a local (`let`, `loop`, `fn`
   parameter, `match` or `recover` pattern, in any pattern shape and wherever
   klisp lowers the binding form as code), written or produced by a macro. A
   binder of a reserved name that a user macro template introduces itself is
@@ -142,9 +149,14 @@ or query language):
   klisp form in a larger buffer without running the full compiler.
 - `inspect_form(source, limits) -> Result<FormInfo, Diagnostic>`: inspect a
   form's head and shape before macro expansion.
-- `Diagnostic`: structured compile error carrying source position (`Pos`) with
-  offset framing helpers so host parsers can map klisp spans back to the outer
-  document.
+- `Diagnostic`: structured compile error carrying `message`, optional local
+  source position (`pos: Option<Pos>`), and optional source attribution
+  (`source: Option<String>`, settable with `Diagnostic::with_source`), plus
+  offset framing helpers (`with_base_pos`, `render_with_base`) so host parsers
+  can map klisp spans back to the outer document. `source` is `Some(...)` for
+  errors in `declare_with_helpers`, `declare_module`, and `include`d files in
+  `declare_with` / `free_symbols`, and `None` for single-source main-body
+  errors.
 
 ## Spec suite for hosts (`klisp-spec`)
 

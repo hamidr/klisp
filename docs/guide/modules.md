@@ -20,6 +20,42 @@ modules and local bindings cannot define or bind names starting with them.
 Unqualified names remain shadowable unless reserved by the host via
 `Dialect::reserve_names`.
 
+## Compiling a target function with named helpers (`declare_with_helpers`)
+
+For hosts that store functions individually in a catalog, `declare_with_helpers`
+(`modules` feature) compiles a single target `(name, source)` alongside an
+iterator of `(helper_name, helper_source)` entries without wrapping each body
+in synthetic `(def ...)` text:
+
+- Each source uses the single-function declaration shape (one function or role
+  form plus optional `include`, `deftype`, `defdata`, and `defsyntax` forms)
+  parsed in its own 1-based `(line, col)` frame.
+- Helpers may be passed in any order, may call one another or the target
+  recursively, and may stay polymorphic; the target must infer a valid host
+  `Signature`.
+- Compile-time `Diagnostic.source` and runtime `CallError::Body { source }`
+  both report `name`, `helper_name`, or the `include` target where the error
+  occurred.
+
+```rust
+use klisp::{declare_with_helpers, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let compiled = declare_with_helpers(
+    &Dialect::new(),
+    "entry",
+    "(fn ^int [^int n] (step_a n))",
+    [
+        ("step_a", "(fn [x] (step_b (+ x 1)))"),
+        ("step_b", "(fn [x] (* (id x) 2))"),
+        ("id", "(fn [x] x)"),
+    ],
+)
+.expect("valid helper compilation");
+
+let out = compiled.call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(10));
+```
+
 ## Sharing code with `include` and `fs-loader`
 
 - `include`: enables `(include "name")` via a host-supplied loader callback

@@ -5,6 +5,16 @@ and how to migrate host code.
 
 ## Upgrading to `0.9.0`
 
+### `klisp`
+
+- **`Diagnostic.source` field added (ADR-029)**: `Diagnostic` now carries a
+  public `source: Option<String>` field (alongside `Diagnostic::with_source`)
+  for compile-time source attribution across `declare_with_helpers`,
+  `declare_module`, and `include`d files in `declare_with` / `free_symbols`.
+  Downstream code constructing `Diagnostic { message, pos }` as a struct
+  literal must supply `source: None` (or `source: Some(...)`); destructuring
+  patterns must match `source` or use `..`.
+
 ### `klisp-lazyflow`
 
 - **`PipeLimits.budget` field added (ADR-030)**: `PipeLimits` now carries a

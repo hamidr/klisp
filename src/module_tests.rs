@@ -1370,3 +1370,452 @@ fn diag_source_declare_with_and_free_symbols_includes() {
     assert_eq!(d_free_main.source, None);
     assert_eq!(d_free_main.pos.unwrap().line, 2);
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn helper_compilation_ordering_mutual_recursion_polymorphic_and_runtime_source() {
+    use crate::{declare_with_helpers, CallError, Limits, Value, DEFAULT_FUEL};
+
+    let compiled = declare_with_helpers(
+        &Dialect::new(),
+        "entry",
+        "(fn ^text [^int n]\n  (if (is_even n)\n    (id (tag_even (step_a n)))\n    (id \"odd\")))",
+        [
+            ("step_a", "(fn [x] (step_b (+ x 1)))"),
+            ("is_even", "(fn [n] (if (= n 0) true (is_odd (- n 1))))"),
+            ("step_b", "(fn [x] (* (id x) 2))"),
+            ("is_odd", "(fn [n] (if (= n 0) false (is_even (- n 1))))"),
+            ("id", "(fn [x] x)"),
+            ("tag_even", "(fn [n] (if (= n 10) \"ten\" \"other\"))"),
+        ],
+    )
+    .expect("arbitrary ordering, transitive calls, mutual recursion, and polymorphic helpers");
+
+    assert_eq!(compiled.name(), "entry");
+    assert_eq!(compiled.signature().to_string(), "(int) -> text");
+
+    let out_even = compiled.call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out_even.result.unwrap(), Value::text("ten"));
+
+    let out_odd = compiled.call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out_odd.result.unwrap(), Value::text("odd"));
+
+    let div_fn = declare_with_helpers(
+        &Dialect::new(),
+        "run",
+        "(fn ^int [^int x] (div_helper x))",
+        [("div_helper", "(fn [n]\n  (/ n 0))")],
+    )
+    .expect("div_fn compiles");
+
+    let err = div_fn
+        .call(&[Value::Int(5)], &Limits::unbounded(DEFAULT_FUEL))
+        .result
+        .unwrap_err();
+    match err {
+        CallError::Body { pos, source, .. } => {
+            assert_eq!(source.as_deref(), Some("div_helper"));
+            assert_eq!(pos.line, 2);
+        }
+        other => panic!("expected CallError::Body, got {other:?}"),
+    }
+}
+
+#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[test]
+fn helper_compilation_error_attribution_all_stages() {
+    use crate::{declare_with_helpers, Pos};
+    use std::collections::BTreeMap;
+
+    let files: BTreeMap<String, String> = [
+        (
+            "inc_parse.klisp".to_string(),
+            "\n(def x (fn [a]".to_string(),
+        ),
+        (
+            "inc_macro.klisp".to_string(),
+            "\n(defsyntax broken)".to_string(),
+        ),
+        (
+            "inc_good_macro.klisp".to_string(),
+            "(defsyntax one ([?x] ?x))".to_string(),
+        ),
+        (
+            "inc_type.klisp".to_string(),
+            "\n(def bad_inc (fn ^int [^int x] (+ x \"no\")))".to_string(),
+        ),
+        (
+            "inc_deferred.klisp".to_string(),
+            "\n(def bad_part (fn [f] (partial f 1)))".to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let dialect = Dialect::new().with_loader(move |name| {
+        files
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing `{name}`"))
+    });
+
+    let d = declare_with_helpers(&dialect, "target", "\n  (fn [x]", []).unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+    assert_eq!(d.pos, Some(Pos { line: 2, col: 10 }));
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] x)",
+        [("helper_a", "\n (fn [y]")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("helper_a"));
+    assert_eq!(d.pos, Some(Pos { line: 2, col: 9 }));
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] x)",
+        [("helper_a", "(include \"inc_parse.klisp\")\n(fn [y] y)")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("inc_parse.klisp"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(include \"inc_good_macro.klisp\")\n(fn ^int [^int x] (one x x))",
+        [],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] (h x))",
+        [(
+            "h",
+            "(include \"inc_good_macro.klisp\")\n(fn [y] (one y y))",
+        )],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] x)",
+        [("h", "(include \"inc_macro.klisp\")\n(fn [y] y)")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("inc_macro.klisp"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let d = declare_with_helpers(&dialect, "target", "\n  42", []).unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+    assert_eq!(d.pos, Some(Pos { line: 2, col: 3 }));
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] x)",
+        [("h_lower", "\n   42")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h_lower"));
+    assert_eq!(d.pos, Some(Pos { line: 2, col: 4 }));
+
+    let d =
+        declare_with_helpers(&dialect, "target", "\n(fn [x]\n  (+ 1 \"bad\"))", []).unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+    assert_eq!(d.pos, Some(Pos { line: 3, col: 8 }));
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] (h_type x))",
+        [("h_type", "\n(fn [y]\n  (+ 1 \"bad\"))")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h_type"));
+    assert_eq!(d.pos, Some(Pos { line: 3, col: 8 }));
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(include \"inc_type.klisp\")\n(fn ^int [^int x] (bad_inc x))",
+        [],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("inc_type.klisp"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "\n(fn ^bool [^int x]\n  (< (fn [a] a) (fn [b] b)))",
+        [],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+    assert_eq!(d.pos.unwrap().line, 3);
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(fn ^int [^int x] (h_part 42))",
+        [("h_part", "\n(fn [f]\n  (partial f 1))")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h_part"));
+    assert_eq!(d.pos.unwrap().line, 3);
+
+    let d = declare_with_helpers(
+        &dialect,
+        "target",
+        "(include \"inc_deferred.klisp\")\n(fn ^int [^int x] (bad_part 42))",
+        [],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("inc_deferred.klisp"));
+    assert_eq!(d.pos.unwrap().line, 2);
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn helper_compilation_rejections_and_type_defs() {
+    use crate::{declare_with_helpers, Limits, SourceLimits, Value, DEFAULT_FUEL};
+
+    let d = declare_with_helpers(
+        &Dialect::new(),
+        "target",
+        "(fn ^int [^int x] (dup x))",
+        [("dup", "(fn [x] x)"), ("dup", "(fn [x] (+ x 1))")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("dup"));
+
+    let d = declare_with_helpers(
+        &Dialect::new(),
+        "target",
+        "(fn ^int [^int x] x)",
+        [("target", "(fn [x] (+ x 1))")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+
+    let reserved = Dialect::new().reserve_names(["secret"]);
+    let d = declare_with_helpers(&reserved, "secret", "(fn ^int [^int x] x)", []).unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("secret"));
+    assert!(d.message.contains("reserved"));
+
+    let d = declare_with_helpers(
+        &reserved,
+        "target",
+        "(fn ^int [^int x] x)",
+        [("secret", "(fn [x] x)")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("secret"));
+    assert!(d.message.contains("reserved"));
+
+    let d = declare_with_helpers(
+        &reserved,
+        "target",
+        "(fn ^int [^int x] (h x))",
+        [("h", "(fn [secret] secret)")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h"));
+    assert!(d.message.contains("reserved"));
+
+    let d = declare_with_helpers(&Dialect::new(), "target", "", []).unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+
+    let d = declare_with_helpers(
+        &Dialect::new(),
+        "target",
+        "(fn ^int [^int x] x)\n(fn ^int [^int y] y)",
+        [],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let d = declare_with_helpers(
+        &Dialect::new(),
+        "target",
+        "(fn ^int [^int x] x)",
+        [("h_empty", "(deftype OnlyType int)")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h_empty"));
+
+    let d = declare_with_helpers(
+        &Dialect::new(),
+        "target",
+        "(fn ^int [^int x] x)",
+        [("h_two", "(fn [x] x)\n(fn [y] y)")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h_two"));
+    assert_eq!(d.pos.unwrap().line, 2);
+
+    let tight = Dialect::new().with_source_limits(SourceLimits {
+        max_bytes: 32,
+        ..SourceLimits::default()
+    });
+    let d = declare_with_helpers(
+        &tight,
+        "target",
+        "(fn ^int [^int x] (h x))",
+        [("h", "(fn [x] (+ x 1))")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h"));
+
+    let d = declare_with_helpers(&Dialect::new(), "poly_target", "(fn [x] x)", []).unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("poly_target"));
+
+    let f = declare_with_helpers(
+        &Dialect::new(),
+        "describe",
+        "(defdata Status Ok (Err text))\n(fn ^text [^Status s] (fmt_status s))",
+        [(
+            "fmt_status",
+            "(deftype Label text)\n(fn ^Label [^Status s] (match s Status/Ok \"ok\" (Status/Err m) m))",
+        )],
+    )
+    .expect("deftype and defdata in target and helper sources");
+    assert_eq!(f.signature().to_string(), "(Status) -> text");
+    let res = f
+        .call(
+            &[Value::variant("Status", "Err", Some(Value::text("boom")))],
+            &Limits::unbounded(DEFAULT_FUEL),
+        )
+        .result
+        .unwrap();
+    assert_eq!(res, Value::text("boom"));
+}
+
+#[cfg(all(feature = "modules", feature = "macros"))]
+#[test]
+fn helper_compilation_forbid_user_macros_and_prelude_roles() {
+    use crate::{declare_with_helpers, Limits, Value, DEFAULT_FUEL};
+
+    let strict = Dialect::new().forbid_user_macros(true);
+    let d = declare_with_helpers(
+        &strict,
+        "target",
+        "(defsyntax m ([?x] ?x))\n(fn ^int [^int x] (m x))",
+        [],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("target"));
+
+    let d = declare_with_helpers(
+        &strict,
+        "target",
+        "(fn ^int [^int x] (h x))",
+        [("h", "(defsyntax m ([?x] ?x))\n(fn [x] (m x))")],
+    )
+    .unwrap_err();
+    assert_eq!(d.source.as_deref(), Some("h"));
+
+    let with_prelude = Dialect::new()
+        .with_standard_prelude()
+        .forbid_user_macros(true);
+    let is_pos = declare_with_helpers(
+        &with_prelude,
+        "is_pos",
+        "(pred [^int x] (gt_zero x))",
+        [("gt_zero", "(pred [n] (> n 0))")],
+    )
+    .expect("pred role macro allowed under forbid_user_macros");
+    assert_eq!(is_pos.signature().to_string(), "(int) -> bool");
+    assert_eq!(
+        is_pos
+            .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn helper_compilation_include_dedup_cycles_and_single_source_none() {
+    use crate::{declare, declare_with, declare_with_helpers, free_symbols};
+    use std::collections::BTreeMap;
+
+    let files: BTreeMap<String, String> = [
+        ("types.klisp".to_string(), "(deftype Age int)".to_string()),
+        (
+            "cyc_a.klisp".to_string(),
+            "(include \"cyc_b.klisp\")".to_string(),
+        ),
+        (
+            "cyc_b.klisp".to_string(),
+            "(include \"cyc_a.klisp\")".to_string(),
+        ),
+        ("h1".to_string(), "(deftype Tag text)".to_string()),
+        (
+            "inc_bad.klisp".to_string(),
+            "\n(def bad (fn ^int [^int x] (+ x \"x\")))".to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let dialect = Dialect::new().with_loader(move |name| {
+        files
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("missing `{name}`"))
+    });
+
+    let f = declare_with_helpers(
+        &dialect,
+        "main",
+        "(include \"types.klisp\")\n(fn ^Age [^Age x] (h1 x))",
+        [
+            ("h1", "(include \"types.klisp\")\n(fn [^Age x] (+ x 1))"),
+            ("h2", "(include \"h1\")\n(fn [^Tag t] t)"),
+        ],
+    )
+    .expect("shared include dedup and clean active_stack across siblings");
+    assert_eq!(f.signature().to_string(), "(int) -> int");
+
+    let d_cyc = declare_with_helpers(
+        &dialect,
+        "main",
+        "(fn ^int [^int x] x)",
+        [("h_cyc", "(include \"cyc_a.klisp\")\n(fn [x] x)")],
+    )
+    .unwrap_err();
+    assert_eq!(d_cyc.source.as_deref(), Some("cyc_b.klisp"));
+
+    let d_mod = declare_module(
+        &dialect,
+        "app",
+        "(include \"inc_bad.klisp\")\n(def main (fn ^int [^int x] (bad x)))",
+    )
+    .unwrap_err();
+    assert_eq!(d_mod.source.as_deref(), Some("inc_bad.klisp"));
+    assert_eq!(d_mod.pos.unwrap().line, 2);
+
+    assert_eq!(
+        declare("f", "(fn [x] (+ x \"a\"))").unwrap_err().source,
+        None
+    );
+    assert_eq!(
+        declare_with(&dialect, "f", "(fn [x] (+ x \"a\"))")
+            .unwrap_err()
+            .source,
+        None
+    );
+    assert_eq!(free_symbols(&dialect, "(fn [x]").unwrap_err().source, None);
+}

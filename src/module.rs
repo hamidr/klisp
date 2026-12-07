@@ -333,6 +333,7 @@ impl Module {
 #[cfg(feature = "modules")]
 struct RawForm {
     source_name: String,
+    pre_named: Option<Arc<str>>,
     form: Syntax,
 }
 
@@ -444,7 +445,210 @@ pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Mod
         raw_forms: Vec::new(),
     };
     collect_source(dialect, name, source, &mut state)?;
-    compile_collected(dialect, name, state)
+    compile_collected(dialect, name, state, None)
+}
+
+/// Declares and type-checks a single target function `name` against `dialect`
+/// alongside named in-memory helper functions without synthetic `(def ...)`
+/// wrapping.
+///
+/// Both `source` and each `(helper_name, helper_source)` use the single-function
+/// declaration shape (a function or role form plus optional `include`, `deftype`,
+/// `defdata`, and `defsyntax` forms when enabled) and are parsed in their own
+/// 1-based `(line, col)` coordinate frame. Helpers may be supplied in arbitrary
+/// order, may call each other or `name` recursively, and may be polymorphic; the
+/// target `name` must infer a valid host [`crate::Signature`].
+///
+/// Compile-time [`Diagnostic`]s carry [`Diagnostic::source`] set to `name`, the
+/// offending `helper_name`, or an `include` target, and runtime
+/// [`crate::CallError::Body`] errors report the same source attribution.
+///
+/// ```
+/// use klisp::{declare_with_helpers, Dialect, Limits, Value, DEFAULT_FUEL};
+///
+/// let compiled = declare_with_helpers(
+///     &Dialect::new(),
+///     "welcome",
+///     "(fn ^int [^int n] (id (add_one (double n))))",
+///     [
+///         ("add_one", "(fn [x] (+ (id x) 1))"),
+///         ("double", "(fn [x] (* x 2))"),
+///         ("id", "(fn [x] x)"),
+///     ],
+/// )
+/// .expect("valid target and helpers");
+///
+/// assert_eq!(compiled.signature().to_string(), "(int) -> int");
+/// let out = compiled.call(&[Value::Int(20)], &Limits::unbounded(DEFAULT_FUEL));
+/// assert_eq!(out.result.unwrap(), Value::Int(41));
+/// ```
+#[cfg(feature = "modules")]
+pub fn declare_with_helpers<'a, I>(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    helpers: I,
+) -> Result<CompiledFn, Diagnostic>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+{
+    let mut state = CollectState {
+        #[cfg(feature = "include")]
+        included: BTreeSet::new(),
+        #[cfg(feature = "include")]
+        active_stack: Vec::new(),
+        total_bytes: 0,
+        macro_defs: Vec::new(),
+        type_defs: Vec::new(),
+        sig_defs: Vec::new(),
+        raw_forms: Vec::new(),
+    };
+    collect_named_single_source(dialect, name, source, &mut state)?;
+    for (helper_name, helper_source) in helpers {
+        collect_named_single_source(dialect, helper_name, helper_source, &mut state)?;
+    }
+    let mut module = compile_collected(dialect, name, state, Some(name))?;
+    Ok(module
+        .public_fns
+        .remove(name)
+        .expect("required target export"))
+}
+
+#[cfg(feature = "modules")]
+fn collect_named_single_source(
+    dialect: &Dialect,
+    source_name: &str,
+    source: &str,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    #[cfg(feature = "include")]
+    state.active_stack.push(source_name.to_string());
+    let res = collect_single_fn_body(dialect, source_name, source, state);
+    #[cfg(feature = "include")]
+    state.active_stack.pop();
+    res
+}
+
+#[cfg(feature = "modules")]
+fn collect_single_fn_body(
+    dialect: &Dialect,
+    source_name: &str,
+    source: &str,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    lower::Reservation::new(&dialect.reserved_names, source_name)
+        .check(source_name, crate::ast::Pos { line: 1, col: 1 })
+        .map_err(|d| d.with_source_if_none(source_name))?;
+    state.total_bytes = state.total_bytes.saturating_add(source.len());
+    if state.total_bytes > dialect.source_limits.max_bytes {
+        return Err(Diagnostic::unplaced(format!(
+            "total module source exceeds {} bytes",
+            dialect.source_limits.max_bytes
+        ))
+        .with_source(source_name));
+    }
+    let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)
+        .map_err(|d| d.with_source_if_none(source_name))?;
+    let mut body_form: Option<Syntax> = None;
+    #[cfg(feature = "macros")]
+    let mut saw_macro = false;
+    let mut saw_include_or_type = false;
+    for form in forms {
+        if let Some(inc_res) = form.include_target() {
+            if body_form.is_some() {
+                return Err(Diagnostic::new(
+                    "a declaration is exactly one form; this starts a second one",
+                    form.pos,
+                )
+                .with_source(source_name));
+            }
+            let target = inc_res.map_err(|d| d.with_source_if_none(source_name))?;
+            handle_include(dialect, &target, form.pos, state)
+                .map_err(|d| d.with_source_if_none(source_name))?;
+            saw_include_or_type = true;
+            continue;
+        }
+        if form.is_defsyntax() {
+            #[cfg(feature = "macros")]
+            {
+                if dialect.forbid_user_macros {
+                    return Err(Diagnostic::new(
+                        "defsyntax is not allowed in declarations",
+                        form.pos,
+                    )
+                    .with_source(source_name));
+                }
+                if body_form.is_some() {
+                    return Err(Diagnostic::new(
+                        "a declaration is exactly one form; this starts a second one",
+                        form.pos,
+                    )
+                    .with_source(source_name));
+                }
+                state.macro_defs.push((source_name.to_string(), form));
+                saw_macro = true;
+                continue;
+            }
+            #[cfg(not(feature = "macros"))]
+            {
+                return Err(
+                    Diagnostic::new("defsyntax requires the `macros` feature", form.pos)
+                        .with_source(source_name),
+                );
+            }
+        }
+        if form.is_deftype() || form.is_defdata() {
+            if body_form.is_some() {
+                return Err(Diagnostic::new(
+                    "a declaration is exactly one form; this starts a second one",
+                    form.pos,
+                )
+                .with_source(source_name));
+            }
+            state.type_defs.push((source_name.to_string(), form));
+            saw_include_or_type = true;
+            continue;
+        }
+        #[cfg(feature = "macros")]
+        if dialect.forbid_user_macros {
+            if let Some(pos) = form.contains_defsyntax() {
+                return Err(
+                    Diagnostic::new("defsyntax is not allowed in declarations", pos)
+                        .with_source(source_name),
+                );
+            }
+        }
+        if body_form.is_some() {
+            return Err(Diagnostic::new(
+                "a declaration is exactly one form; this starts a second one",
+                form.pos,
+            )
+            .with_source(source_name));
+        }
+        body_form = Some(form);
+    }
+    let Some(body) = body_form else {
+        #[cfg(feature = "macros")]
+        if saw_macro {
+            return Err(Diagnostic::unplaced(
+                "the declaration has no function form after defsyntax",
+            )
+            .with_source(source_name));
+        }
+        if saw_include_or_type {
+            return Err(
+                Diagnostic::unplaced("the declaration has no function form after include")
+                    .with_source(source_name),
+            );
+        }
+        return Err(Diagnostic::unplaced("the declaration is empty").with_source(source_name));
+    };
+    state.raw_forms.push(RawForm {
+        source_name: source_name.to_string(),
+        pre_named: Some(Arc::from(source_name)),
+        form: body,
+    });
+    Ok(())
 }
 
 #[cfg(feature = "modules")]
@@ -511,6 +715,7 @@ fn collect_source(
         }
         state.raw_forms.push(RawForm {
             source_name: source_name.to_string(),
+            pre_named: None,
             form,
         });
     }
@@ -618,6 +823,7 @@ fn compile_collected(
     dialect: &Dialect,
     module_name: &str,
     state: CollectState,
+    required_export: Option<&str>,
 ) -> Result<Module, Diagnostic> {
     #[allow(unused_variables)]
     let CollectState {
@@ -678,16 +884,34 @@ fn compile_collected(
     let mut expanded_texts = BTreeMap::new();
     for raw in raw_forms {
         let written_at = raw.form.pos;
-        let (def_name, expanded_body) = expand_top_level_def(
-            dialect,
+        let (def_name, expanded_body, reserve_pos) = if let Some(def_name) = raw.pre_named {
             #[cfg(feature = "macros")]
-            &local_macros,
-            raw.form,
-        )
-        .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+            let expanded_body = crate::macros::expand_reserving(
+                &dialect.preludes,
+                local_macros
+                    .iter()
+                    .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
+                &dialect.reserved_names,
+                raw.form,
+                dialect.expansion_limits,
+            )
+            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+            #[cfg(not(feature = "macros"))]
+            let expanded_body = raw.form;
+            (def_name, expanded_body, crate::ast::Pos { line: 1, col: 1 })
+        } else {
+            let (def_name, expanded_body) = expand_top_level_def(
+                dialect,
+                #[cfg(feature = "macros")]
+                &local_macros,
+                raw.form,
+            )
+            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+            (def_name, expanded_body, written_at)
+        };
         let reservation = lower::Reservation::new(reserved, &raw.source_name);
         reservation
-            .check(&def_name, written_at)
+            .check(&def_name, reserve_pos)
             .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         if let Some(prev_src) =
             defined_owners.insert(Arc::clone(&def_name), raw.source_name.clone())
@@ -779,27 +1003,33 @@ fn compile_collected(
     let mut public_fns = BTreeMap::new();
     for (idx, (def_name, lambda)) in lowered_defs.into_iter().enumerate() {
         let inf = inferred_map.get(&def_name).expect("inferred");
-        if let Ok(sig) = signature::from_inferred(inf, &lambda) {
-            let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
-            let program = Program {
-                name: Arc::clone(&def_name),
-                #[cfg(feature = "io")]
-                commands: dialect.commands.clone(),
-                #[cfg(feature = "pipe")]
-                pipe_sources: dialect.pipe_sources.clone(),
-                chunks: Arc::clone(&shared_chunks),
-                #[cfg(feature = "io")]
-                chunks_digest: shared_digest,
-                entry_chunk: u32::try_from(idx).unwrap_or(0),
-            };
-            public_fns.insert(
-                def_name.to_string(),
-                CompiledFn {
-                    program,
-                    signature: sig,
-                    expanded,
-                },
-            );
+        match signature::from_inferred(inf, &lambda) {
+            Ok(sig) => {
+                let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
+                let program = Program {
+                    name: Arc::clone(&def_name),
+                    #[cfg(feature = "io")]
+                    commands: dialect.commands.clone(),
+                    #[cfg(feature = "pipe")]
+                    pipe_sources: dialect.pipe_sources.clone(),
+                    chunks: Arc::clone(&shared_chunks),
+                    #[cfg(feature = "io")]
+                    chunks_digest: shared_digest,
+                    entry_chunk: u32::try_from(idx).unwrap_or(0),
+                };
+                public_fns.insert(
+                    def_name.to_string(),
+                    CompiledFn {
+                        program,
+                        signature: sig,
+                        expanded,
+                    },
+                );
+            }
+            Err(d) if required_export == Some(def_name.as_ref()) => {
+                return Err(d.with_source_if_none(def_name.as_ref()));
+            }
+            Err(_) => {}
         }
     }
 

@@ -74,7 +74,7 @@ pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPAN
 #[cfg(feature = "fs-loader")]
 pub use module::read_confined_file;
 #[cfg(feature = "modules")]
-pub use module::{declare_module, Module};
+pub use module::{declare_module, declare_with_helpers, Module};
 pub use signature::{BoundaryType, Effects, KeyType, Signature};
 pub use syntax::{
     format_syntax, inspect_form, parse_form, scan_balanced_form, FormInfo, SourceLimits, Syntax,
