@@ -1170,3 +1170,46 @@ fn given_module_defsyntax_calling_module_helper_when_caller_let_shadows_helper_t
         Value::tuple(vec![Value::Int(26), Value::Int(500)])
     );
 }
+
+const TWICE_PRELUDE: &str = "(defsyntax twice ([?x] (* 2 ?x)))";
+
+#[test]
+fn given_a_dialect_with_preludes_when_declaring_repeatedly_then_its_preludes_compile_once() {
+    let dialect = Dialect::new().with_standard_prelude();
+    let before = crate::macros::prelude_compiles_on_this_thread();
+    for _ in 0..3 {
+        declared(&dialect, "f", "(fn [^int x] (-> x (+ 1)))");
+    }
+    assert_eq!(crate::macros::prelude_compiles_on_this_thread() - before, 1);
+}
+
+#[test]
+fn given_a_declared_dialect_when_a_prelude_is_added_then_its_macros_expand() {
+    let dialect = Dialect::new().with_core_prelude();
+    declared(&dialect, "f", "(fn [^int x] (-> x (+ 1)))");
+    let dialect = dialect.prelude(TWICE_PRELUDE);
+    let f = declared(&dialect, "g", "(fn [^int x] (twice x))");
+    let out = f.call(&[Value::Int(21)], &Limits::unbounded(1_000));
+    assert_eq!(out.result.unwrap(), Value::Int(42));
+}
+
+#[test]
+fn given_a_cloned_dialect_when_the_clone_adds_a_prelude_then_the_original_does_not_expand_it() {
+    let original = Dialect::new().with_core_prelude();
+    declared(&original, "f", "(fn [^int x] (-> x (+ 1)))");
+    let extended = original.clone().prelude(TWICE_PRELUDE);
+    declared(&extended, "g", "(fn [^int x] (twice x))");
+    refused(&original, "g", "(fn [^int x] (twice x))");
+}
+
+#[test]
+fn given_a_declared_dialect_when_source_limits_tighten_then_its_preludes_are_checked_again() {
+    let dialect = Dialect::new().prelude(TWICE_PRELUDE);
+    declared(&dialect, "f", "(fn [] 1)");
+    let dialect = dialect.with_source_limits(crate::SourceLimits {
+        max_bytes: 16,
+        ..crate::SourceLimits::default()
+    });
+    let err = refused(&dialect, "f", "(fn [] 1)");
+    assert!(err.contains("16"), "{err}");
+}

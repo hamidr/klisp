@@ -788,7 +788,7 @@ fn expand_top_level_def(
         if is_def_form(&form) {
             let (def_name, body) = lower::parse_def_header(&form)?;
             let expanded_body = crate::macros::expand_reserving(
-                &dialect.preludes,
+                dialect.prelude_macros()?,
                 local_macros
                     .iter()
                     .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
@@ -799,7 +799,7 @@ fn expand_top_level_def(
             Ok((def_name, expanded_body))
         } else {
             let expanded_form = crate::macros::expand_reserving(
-                &dialect.preludes,
+                dialect.prelude_macros()?,
                 local_macros
                     .iter()
                     .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
@@ -887,7 +887,7 @@ fn compile_collected(
         let (def_name, expanded_body, reserve_pos) = if let Some(def_name) = raw.pre_named {
             #[cfg(feature = "macros")]
             let expanded_body = crate::macros::expand_reserving(
-                &dialect.preludes,
+                dialect.prelude_macros()?,
                 local_macros
                     .iter()
                     .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),

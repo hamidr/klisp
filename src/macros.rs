@@ -80,7 +80,7 @@ enum Binding {
 type Bindings = HashMap<Arc<str>, Binding>;
 
 struct Expander<'a> {
-    prelude_macros: HashMap<Arc<str>, MacroDef>,
+    prelude_macros: &'a HashMap<Arc<str>, MacroDef>,
     user_macros: HashMap<Arc<str>, MacroDef>,
     reserved: &'a BTreeSet<String>,
     template_source: Option<Arc<str>>,
@@ -144,49 +144,77 @@ pub(crate) fn expand_declaration(
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
     let sources = local_defs.iter().map(|def| ("", None, def));
-    expand_reserving(preludes, sources, &BTreeSet::new(), form, limits)
+    let prelude_macros = PreludeMacros::compile(preludes, SourceLimits::default())?;
+    expand_reserving(&prelude_macros, sources, &BTreeSet::new(), form, limits)
 }
 
-fn compile_preludes(
-    preludes: &[String],
-    source_limits: SourceLimits,
-) -> Result<HashMap<Arc<str>, MacroDef>, Diagnostic> {
-    let mut prelude_macros = HashMap::new();
-    for prelude in preludes {
-        let forms = parse_prelude_forms_with(prelude, source_limits)?;
-        for item in forms {
-            if !item.is_defsyntax() {
-                return Err(Diagnostic::new(
-                    "prelude forms must be (defsyntax name ([pat ...] template) ...)",
-                    item.pos,
-                ));
+#[cfg(test)]
+thread_local! {
+    static PRELUDE_COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn prelude_compiles_on_this_thread() -> usize {
+    PRELUDE_COMPILES.with(std::cell::Cell::get)
+}
+
+/// The macros defined by a dialect's preludes, parsed and compiled.
+pub(crate) struct PreludeMacros {
+    defs: HashMap<Arc<str>, MacroDef>,
+}
+
+impl PreludeMacros {
+    fn compile(preludes: &[String], source_limits: SourceLimits) -> Result<Self, Diagnostic> {
+        #[cfg(test)]
+        PRELUDE_COMPILES.with(|c| c.set(c.get() + 1));
+        let mut defs = HashMap::new();
+        for prelude in preludes {
+            let forms = parse_prelude_forms_with(prelude, source_limits)?;
+            for item in forms {
+                if !item.is_defsyntax() {
+                    return Err(Diagnostic::new(
+                        "prelude forms must be (defsyntax name ([pat ...] template) ...)",
+                        item.pos,
+                    ));
+                }
+                let def = parse_defsyntax(&item, true)?;
+                defs.insert(Arc::clone(&def.name), def);
             }
-            let def = parse_defsyntax(&item, true)?;
-            prelude_macros.insert(Arc::clone(&def.name), def);
         }
+        Ok(PreludeMacros { defs })
     }
-    Ok(prelude_macros)
+
+    pub(crate) fn names(&self) -> BTreeSet<String> {
+        self.defs.keys().map(|name| name.to_string()).collect()
+    }
 }
 
-pub(crate) fn prelude_macro_names(
-    preludes: &[String],
-    source_limits: SourceLimits,
-) -> Result<BTreeSet<String>, Diagnostic> {
-    let prelude_macros = compile_preludes(preludes, source_limits)?;
-    Ok(prelude_macros
-        .into_keys()
-        .map(|name| name.to_string())
-        .collect())
+/// A dialect's compiled preludes, built on first use and shared by clones.
+/// Changing the preludes or their source limits must replace the cache.
+#[derive(Clone, Default)]
+pub(crate) struct PreludeCache(Arc<std::sync::OnceLock<Result<PreludeMacros, Diagnostic>>>);
+
+impl PreludeCache {
+    pub(crate) fn get_or_compile(
+        &self,
+        preludes: &[String],
+        source_limits: SourceLimits,
+    ) -> Result<&PreludeMacros, Diagnostic> {
+        self.0
+            .get_or_init(|| PreludeMacros::compile(preludes, source_limits))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 pub(crate) fn expand_reserving<'a>(
-    preludes: &[String],
+    prelude_macros: &PreludeMacros,
     local_defs: impl Iterator<Item = (&'a str, Option<&'a str>, &'a Syntax)>,
     reserved: &BTreeSet<String>,
     form: Syntax,
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
-    let prelude_macros = compile_preludes(preludes, SourceLimits::default())?;
+    let prelude_macros = &prelude_macros.defs;
     let mut user_macros = HashMap::new();
     for (source, diag_source, item) in local_defs {
         let mut def = parse_defsyntax(item, false).map_err(|d| {

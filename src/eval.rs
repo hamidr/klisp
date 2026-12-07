@@ -115,9 +115,9 @@ pub(crate) fn body_error<T>(msg: impl Into<String>, pos: Pos) -> Result<T, Stop>
 pub(crate) struct Program {
     pub(crate) name: Arc<str>,
     #[cfg(feature = "io")]
-    pub(crate) commands: Vec<crate::io::CommandSig>,
+    pub(crate) commands: Arc<Vec<crate::io::CommandSig>>,
     #[cfg(feature = "pipe")]
-    pub(crate) pipe_sources: Vec<crate::io::CommandSig>,
+    pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) chunks: Arc<Vec<Chunk>>,
     #[cfg(feature = "io")]
     pub(crate) chunks_digest: i64,
@@ -131,9 +131,13 @@ impl Program {
         partial_arities: &PartialArities,
         recover_pat_types: &RecoverPatTypes,
         effectful_lambdas: &EffectfulLambdas,
-        #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
-        #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
+        #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Self {
+        #[cfg(feature = "io")]
+        let commands = commands.into();
+        #[cfg(feature = "pipe")]
+        let pipe_sources = pipe_sources.into();
         let defs = [(Arc::clone(&name), Arc::clone(lambda))];
         let chunks = compile_functions(
             &defs,
@@ -164,17 +168,17 @@ impl Program {
         name: Arc<str>,
         chunks: Arc<Vec<Chunk>>,
         entry_chunk: u32,
-        #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
-        #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
+        #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Self {
         #[cfg(feature = "io")]
         let chunks_digest = crate::artifact::chunks_digest(&chunks);
         Program {
             name,
             #[cfg(feature = "io")]
-            commands,
+            commands: commands.into(),
             #[cfg(feature = "pipe")]
-            pipe_sources,
+            pipe_sources: pipe_sources.into(),
             chunks,
             #[cfg(feature = "io")]
             chunks_digest,
@@ -604,7 +608,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: Vec<Value>,
         pos: Pos,
     ) -> Result<CallFrame, Stop> {
-        self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())
+        let locals = std::mem::take(&mut self.spare_locals);
+        self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, locals)
     }
 
     fn make_frame_reusing(
@@ -684,9 +689,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     }
                 }
             }
-            if let Some(popped) = frames.pop() {
-                self.release_frame_owned(popped);
-            }
+            self.recycle_top_frame(frames);
         }
         self.depth = base_depth;
         Err(Stop::Failed(fail_val))
@@ -725,9 +728,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             let base = *stack_base;
             stack.truncate(base);
         }
-        if let Some(popped) = frames.pop() {
-            self.release_frame_owned(popped);
-        }
+        self.recycle_top_frame(frames);
         self.depth = base_depth + frames.len();
         if frames.is_empty() {
             return Ok(Some(VmStep::Done(Value::nil())));
@@ -755,6 +756,18 @@ impl<'p, 'l> Machine<'p, 'l> {
                 locals.clear();
                 self.spare_locals = locals;
             }
+        }
+    }
+
+    fn drop_top_frame(&mut self, frames: &mut Vec<CallFrame>) {
+        if let Some(popped) = frames.pop() {
+            self.release_frame(&popped);
+        }
+    }
+
+    fn recycle_top_frame(&mut self, frames: &mut Vec<CallFrame>) {
+        if let Some(popped) = frames.pop() {
+            self.release_frame_owned(popped);
         }
     }
 
@@ -883,9 +896,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         unreachable!();
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     let len = l.len();
                     self.alloc_values(len)?;
@@ -908,9 +919,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         unreachable!();
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     frames.push(CallFrame::FilterLoop {
                         func: f,
@@ -934,9 +943,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         unreachable!();
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     stack.push(init);
                     frames.push(CallFrame::FoldLoop {
@@ -964,9 +971,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     let Some(current) = m.get(&key).cloned() else {
                         let res = Value::Map(m);
                         if is_tail {
-                            if let Some(popped) = frames.pop() {
-                                self.release_frame(&popped);
-                            }
+                            self.drop_top_frame(frames);
                             self.depth = base_depth + frames.len();
                             if frames.is_empty() {
                                 return Ok(Some(res));
@@ -976,9 +981,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return Ok(None);
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     frames.push(CallFrame::UpdateMap {
                         map: m,
@@ -1007,9 +1010,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     };
                     let current = m.get(&key).cloned().unwrap_or(default);
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     frames.push(CallFrame::UpdateMap {
                         map: m,
@@ -1022,9 +1023,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 _ => {
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                         self.depth = base_depth + frames.len();
                     }
                     let res = self.builtin(b, args, pos)?;
@@ -1050,9 +1049,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     pos,
                 )?;
                 if is_tail {
-                    if let Some(popped) = frames.pop() {
-                        self.release_frame(&popped);
-                    }
+                    self.drop_top_frame(frames);
                     self.depth = base_depth + frames.len();
                     if frames.is_empty() {
                         return Ok(Some(res));
@@ -1148,8 +1145,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if base_depth + frames.len() >= self.limits.max_depth {
                     return body_error("recursion too deep", pos);
                 }
+                let locals = std::mem::take(&mut self.spare_locals);
                 let mut new_frame =
-                    self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())?;
+                    self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, locals)?;
                 if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
                     *stack_base = stack.len();
                 }
@@ -1206,9 +1204,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         if b.is_pipe_terminal() {
             let terminal = self.build_pipe_terminal(b, args, pos)?;
             if is_tail {
-                if let Some(popped) = frames.pop() {
-                    self.release_frame(&popped);
-                }
+                self.drop_top_frame(frames);
                 self.depth = base_depth + frames.len();
             }
             return Ok(Some(VmStep::Suspend {
@@ -1772,9 +1768,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 let res = res?;
                                 if is_tail {
                                     stack.truncate(split);
-                                    if let Some(popped) = frames.pop() {
-                                        self.release_frame_owned(popped);
-                                    }
+                                    self.recycle_top_frame(frames);
                                     self.depth = base_depth + frames.len();
                                     if frames.is_empty() {
                                         return Ok(Some(VmStep::Done(res)));
@@ -1822,9 +1816,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     let res = res?;
                                     stack.truncate(split - 1);
                                     if is_tail {
-                                        if let Some(popped) = frames.pop() {
-                                            self.release_frame(&popped);
-                                        }
+                                        self.drop_top_frame(frames);
                                         self.depth = base_depth + frames.len();
                                         if frames.is_empty() {
                                             return Ok(Some(VmStep::Done(res)));
@@ -1860,7 +1852,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     if base_depth + frames.len() >= self.limits.max_depth {
                                         return body_error("recursion too deep", pos);
                                     }
-                                    (Vec::new(), split - 1)
+                                    (std::mem::take(&mut self.spare_locals), split - 1)
                                 };
                                 let mut new_frame = self.make_frame_reusing(
                                     cid,
@@ -1891,9 +1883,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                         let name = Arc::clone(name);
                                         self.alloc_values(args.len() + 1)?;
                                         if is_tail {
-                                            if let Some(popped) = frames.pop() {
-                                                self.release_frame(&popped);
-                                            }
+                                            self.drop_top_frame(frames);
                                             self.depth = base_depth + frames.len();
                                         }
                                         return Ok(Some(VmStep::Suspend {
@@ -1923,9 +1913,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::Return => {
                             let res = stack.pop().expect("return value on stack");
-                            if let Some(popped) = frames.pop() {
-                                self.release_frame_owned(popped);
-                            }
+                            self.recycle_top_frame(frames);
                             self.depth = base_depth + frames.len();
                             if frames.is_empty() {
                                 return Ok(Some(VmStep::Done(res)));

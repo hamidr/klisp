@@ -132,11 +132,13 @@ type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
     #[cfg(feature = "io")]
-    commands: Vec<CommandSig>,
+    commands: Arc<Vec<CommandSig>>,
     #[cfg(feature = "pipe")]
-    pub(crate) pipe_sources: Vec<CommandSig>,
+    pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
     #[cfg(feature = "macros")]
     preludes: Vec<String>,
+    #[cfg(feature = "macros")]
+    compiled_preludes: macros::PreludeCache,
     #[cfg(feature = "macros")]
     expansion_limits: ExpansionLimits,
     #[cfg(feature = "macros")]
@@ -173,12 +175,16 @@ impl Dialect {
         Self::default()
     }
 
-    /// Sets the maximum source byte length and nesting depth for declarations,
-    /// where each open delimiter and each quote, tag or `#_` discard awaiting its
-    /// form counts one level (delimiters inside strings, character literals, and
-    /// comments do not).
+    /// Sets the maximum source byte length and nesting depth for declarations
+    /// and for each registered prelude, where each open delimiter and each
+    /// quote, tag or `#_` discard awaiting its form counts one level
+    /// (delimiters inside strings, character literals, and comments do not).
     pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
         self.source_limits = limits;
+        #[cfg(feature = "macros")]
+        {
+            self.compiled_preludes = macros::PreludeCache::default();
+        }
         self
     }
 
@@ -195,7 +201,7 @@ impl Dialect {
     /// allowed in parameter positions and rejected in return position.
     #[cfg(feature = "io")]
     pub fn command(mut self, sig: CommandSig) -> Self {
-        self.commands.push(sig);
+        Arc::make_mut(&mut self.commands).push(sig);
         self
     }
 
@@ -212,7 +218,7 @@ impl Dialect {
     /// in the stream element return type.
     #[cfg(feature = "pipe")]
     pub fn pipe_source(mut self, sig: CommandSig) -> Self {
-        self.pipe_sources.push(sig);
+        Arc::make_mut(&mut self.pipe_sources).push(sig);
         self
     }
 
@@ -226,6 +232,7 @@ impl Dialect {
     #[cfg(feature = "macros")]
     pub fn prelude(mut self, source: impl Into<String>) -> Self {
         self.preludes.push(source.into());
+        self.compiled_preludes = macros::PreludeCache::default();
         self
     }
 
@@ -279,7 +286,13 @@ impl Dialect {
     /// ```
     #[cfg(feature = "macros")]
     pub fn prelude_macro_names(&self) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
-        macros::prelude_macro_names(&self.preludes, self.source_limits)
+        Ok(self.prelude_macros()?.names())
+    }
+
+    #[cfg(feature = "macros")]
+    pub(crate) fn prelude_macros(&self) -> Result<&macros::PreludeMacros, Diagnostic> {
+        self.compiled_preludes
+            .get_or_compile(&self.preludes, self.source_limits)
     }
 
     /// Sets the nesting depth and node budget for macro expansion.
@@ -440,7 +453,7 @@ fn expand_declaration(
                 }
             }
             macros::expand_reserving(
-                &dialect.preludes,
+                dialect.prelude_macros()?,
                 parsed
                     .macro_defs
                     .iter()
@@ -486,7 +499,7 @@ fn expand_declaration(
                 }
             }
             macros::expand_reserving(
-                &dialect.preludes,
+                dialect.prelude_macros()?,
                 local_defs.iter().map(|d| (name, None, d)),
                 reserved,
                 body,
@@ -681,11 +694,11 @@ pub fn free_symbols(
         free.remove(builtin);
     }
     #[cfg(feature = "io")]
-    for cmd in &dialect.commands {
+    for cmd in dialect.commands.iter() {
         free.remove(cmd.name.as_str());
     }
     #[cfg(feature = "pipe")]
-    for src in &dialect.pipe_sources {
+    for src in dialect.pipe_sources.iter() {
         free.remove(src.name.as_str());
     }
     Ok(free)

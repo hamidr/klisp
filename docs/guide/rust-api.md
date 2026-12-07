@@ -53,7 +53,9 @@ limits. Builder methods:
   counts one nesting level, so `''(1)` and `#_ #a (1)` are three levels deep.
   Delimiters inside strings, character literals (`\(`), and comments do not
   count. The nesting error names the line and column of the delimiter, quote,
-  tag or discard that crosses the limit.
+  tag or discard that crosses the limit. The same limits bound each
+  registered prelude (`macros`), so a declaration under a prelude larger
+  than `max_bytes` fails with the diagnostic `prelude_macro_names` reports.
 - `command(CommandSig)` (`io`): register an IO command callable from klisp
   functions, introducing the `io` effect.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
