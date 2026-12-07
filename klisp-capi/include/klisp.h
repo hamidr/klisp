@@ -49,10 +49,137 @@
 #define KLISP_FEATURE_BIT_FS_LOADER (1 << 4)
 
 /**
+ * An error reported by a fallible klisp call through its optional
+ * `klisp_error **` out-parameter. Opaque. The caller owns it and frees it
+ * with `klisp_error_free`. It is immutable, so threads may read one handle
+ * concurrently; freeing it must not race with a read.
+ */
+typedef struct klisp_error klisp_error;
+
+/**
+ * What a `klisp_error` reports. Each kind equals the `klisp_status` the
+ * failing call returned with it, so a status other than `KLISP_STATUS_OK`
+ * is also the kind of the error the call wrote.
+ */
+typedef int32_t klisp_error_kind;
+
+/**
  * Result code of a fallible klisp call. `KLISP_STATUS_OK` is success; every
- * other value names the failure kind.
+ * other value names the failure and equals the `klisp_error_kind` of the
+ * error the call reports.
  */
 typedef int32_t klisp_status;
+
+/**
+ * The variant of a runtime call failure, mirroring klisp's `CallError`.
+ */
+typedef int32_t klisp_call_error;
+
+/**
+ * No error. `klisp_error_get_kind` returns it for a null handle; it equals
+ * `KLISP_STATUS_OK`.
+ */
+#define KLISP_ERROR_KIND_NONE KLISP_STATUS_OK
+
+/**
+ * An argument broke the call's contract, such as a null pointer.
+ */
+#define KLISP_ERROR_KIND_INVALID_ARGUMENT KLISP_STATUS_INVALID_ARGUMENT
+
+/**
+ * The library panicked inside the call; the message is the panic's text.
+ */
+#define KLISP_ERROR_KIND_PANIC KLISP_STATUS_PANIC
+
+/**
+ * klisp rejected source text. The error may carry a position and a source
+ * attribution.
+ */
+#define KLISP_ERROR_KIND_DIAGNOSTIC KLISP_STATUS_DIAGNOSTIC
+
+/**
+ * A compiled function failed while running; `klisp_error_get_call_error`
+ * names the variant.
+ */
+#define KLISP_ERROR_KIND_CALL KLISP_STATUS_CALL_ERROR
+
+/**
+ * A bytecode artifact or io cache text could not be decoded.
+ */
+#define KLISP_ERROR_KIND_ARTIFACT KLISP_STATUS_ARTIFACT_ERROR
+
+/**
+ * A journal text could not be decoded (`io` feature).
+ */
+#define KLISP_ERROR_KIND_JOURNAL KLISP_STATUS_JOURNAL_ERROR
+
+/**
+ * A value's EDN text could not be read.
+ */
+#define KLISP_ERROR_KIND_VALUE_TEXT KLISP_STATUS_VALUE_TEXT_ERROR
+
+/**
+ * Not a call error: the handle is null or its kind is not
+ * `KLISP_ERROR_KIND_CALL`.
+ */
+#define KLISP_CALL_ERROR_NONE 0
+
+/**
+ * The function was called with the wrong number of arguments.
+ */
+#define KLISP_CALL_ERROR_ARITY 1
+
+/**
+ * An argument does not match its parameter's boundary type.
+ */
+#define KLISP_CALL_ERROR_ARG_TYPE 2
+
+/**
+ * The call ran out of fuel.
+ */
+#define KLISP_CALL_ERROR_FUEL 3
+
+/**
+ * The cancel callback stopped the call.
+ */
+#define KLISP_CALL_ERROR_CANCELLED 4
+
+/**
+ * The memory budget refused an allocation.
+ */
+#define KLISP_CALL_ERROR_MEMORY 5
+
+/**
+ * The program called `fail`; the error holds the failed value.
+ */
+#define KLISP_CALL_ERROR_FAILED 6
+
+/**
+ * The io step limit was reached (`io` feature).
+ */
+#define KLISP_CALL_ERROR_STEPS 7
+
+/**
+ * A journal entry's result has the wrong type for its command (`io` feature).
+ */
+#define KLISP_CALL_ERROR_RESULT_TYPE 8
+
+/**
+ * The journal does not match the commands the program issued (`io` feature).
+ */
+#define KLISP_CALL_ERROR_JOURNAL 9
+
+/**
+ * The function body failed at a source position, such as a too-deep
+ * recursion; the error carries the position and any source attribution.
+ */
+#define KLISP_CALL_ERROR_BODY 10
+
+/**
+ * A call error variant this header does not name, from a newer klisp. Its
+ * value stays apart from the numbered variants so new ones never collide.
+ */
+#define KLISP_CALL_ERROR_UNKNOWN 255
 
 /**
  * The call succeeded.
@@ -71,6 +198,36 @@ typedef int32_t klisp_status;
  */
 #define KLISP_STATUS_PANIC 2
 
+/**
+ * klisp rejected source text: a parse, type or expansion diagnostic. The
+ * error is `KLISP_ERROR_KIND_DIAGNOSTIC`.
+ */
+#define KLISP_STATUS_DIAGNOSTIC 3
+
+/**
+ * A compiled function failed while running. The error is
+ * `KLISP_ERROR_KIND_CALL` and names the `klisp_call_error` variant.
+ */
+#define KLISP_STATUS_CALL_ERROR 4
+
+/**
+ * A bytecode artifact or io cache text could not be decoded. The error is
+ * `KLISP_ERROR_KIND_ARTIFACT`.
+ */
+#define KLISP_STATUS_ARTIFACT_ERROR 5
+
+/**
+ * A journal text could not be decoded (`io` feature). The error is
+ * `KLISP_ERROR_KIND_JOURNAL`.
+ */
+#define KLISP_STATUS_JOURNAL_ERROR 6
+
+/**
+ * A value's EDN text could not be read. The error is
+ * `KLISP_ERROR_KIND_VALUE_TEXT`.
+ */
+#define KLISP_STATUS_VALUE_TEXT_ERROR 7
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -87,6 +244,87 @@ uint32_t klisp_abi_version(void);
  * for each feature of the build it was generated from.
  */
 uint32_t klisp_features(void);
+
+/**
+ * The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
+ *
+ * # Safety
+ *
+ * `error` is null or a live handle from this library, not yet freed.
+ */
+klisp_error_kind klisp_error_get_kind(const klisp_error *error);
+
+/**
+ * Writes the error's UTF-8 message to `*out_text` and its length in bytes
+ * to `*out_len`. The text is borrowed from `error` and lives until
+ * `klisp_error_free(error)`. A NUL byte follows the text, so it also reads
+ * as a C string, but the length is authoritative. Returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`, writing `NULL` and 0 to the non-null
+ * outputs, when any argument is null.
+ *
+ * # Safety
+ *
+ * `error` is null or a live handle from this library. `out_text` and
+ * `out_len` are null or valid for one write each.
+ */
+klisp_status klisp_error_get_message(const klisp_error *error,
+                                     const char **out_text,
+                                     size_t *out_len);
+
+/**
+ * Writes whether the error has a source position to `*out_has_position`,
+ * and its 1-based line and column to `*out_line` and `*out_column` (0 and 0
+ * when it has none). Returns `KLISP_STATUS_INVALID_ARGUMENT`, writing
+ * `false` and zeros to the non-null outputs, when any argument is null.
+ *
+ * # Safety
+ *
+ * `error` is null or a live handle from this library. Each output is null
+ * or valid for one write.
+ */
+klisp_status klisp_error_get_position(const klisp_error *error,
+                                      bool *out_has_position,
+                                      uint32_t *out_line,
+                                      uint32_t *out_column);
+
+/**
+ * Writes the name of the source the error is attributed to, such as a
+ * module or included file, to `*out_text` and `*out_len`: UTF-8, borrowed
+ * from `error` until `klisp_error_free(error)`, followed by a NUL byte.
+ * Writes `NULL` and 0 when the error has no attribution; an attribution
+ * that is the empty name has a non-null text and length 0. Returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`, writing `NULL` and 0 to the non-null
+ * outputs, when any argument is null.
+ *
+ * # Safety
+ *
+ * `error` is null or a live handle from this library. `out_text` and
+ * `out_len` are null or valid for one write each.
+ */
+klisp_status klisp_error_get_source(const klisp_error *error,
+                                    const char **out_text,
+                                    size_t *out_len);
+
+/**
+ * The call error variant of a `KLISP_ERROR_KIND_CALL` error, or
+ * `KLISP_CALL_ERROR_NONE` for any other kind or a null handle. A variant
+ * this header does not name is `KLISP_CALL_ERROR_UNKNOWN`.
+ *
+ * # Safety
+ *
+ * `error` is null or a live handle from this library, not yet freed.
+ */
+klisp_call_error klisp_error_get_call_error(const klisp_error *error);
+
+/**
+ * Frees an error and every view borrowed from it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `error` is null or a handle from this library that is not freed again
+ * and not read after this call.
+ */
+void klisp_error_free(klisp_error *error);
 
 #ifdef __cplusplus
 }  // extern "C"

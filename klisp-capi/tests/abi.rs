@@ -1,8 +1,9 @@
 use klisp_capi::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES,
-    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_OK, KLISP_STATUS_PANIC, klisp_abi_version,
-    klisp_features,
+    KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
+    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
+    KLISP_STATUS_VALUE_TEXT_ERROR, klisp_abi_version, klisp_features,
 };
 
 fn compiled_feature_bits() -> u32 {
@@ -51,7 +52,28 @@ fn feature_bits_are_distinct_single_bits() {
 #[test]
 fn status_ok_is_zero_and_failure_statuses_are_distinct() {
     assert_eq!(KLISP_STATUS_OK, 0);
-    let failures = [KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_PANIC];
+    let mut failures = vec![
+        KLISP_STATUS_INVALID_ARGUMENT,
+        KLISP_STATUS_PANIC,
+        KLISP_STATUS_DIAGNOSTIC,
+        KLISP_STATUS_CALL_ERROR,
+        KLISP_STATUS_ARTIFACT_ERROR,
+        KLISP_STATUS_JOURNAL_ERROR,
+        KLISP_STATUS_VALUE_TEXT_ERROR,
+    ];
     assert!(failures.iter().all(|status| *status != KLISP_STATUS_OK));
-    assert_ne!(failures[0], failures[1]);
+    failures.sort();
+    failures.dedup();
+    assert_eq!(failures.len(), 7);
+}
+
+#[test]
+fn crate_version_equals_the_klisp_version_it_wraps() {
+    let klisp_manifest = include_str!("../../Cargo.toml");
+    let klisp_version = klisp_manifest
+        .lines()
+        .skip_while(|line| line.trim() != "[package]")
+        .find_map(|line| line.strip_prefix("version = "))
+        .map(|version| version.trim_matches('"'));
+    assert_eq!(klisp_version, Some(env!("CARGO_PKG_VERSION")));
 }
