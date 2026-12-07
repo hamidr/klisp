@@ -1,3 +1,4 @@
 /target
 /klisp-lazyflow/target
 /klisp-spec/target
+/klisp-capi/target

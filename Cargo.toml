@@ -7,7 +7,7 @@ license = "MIT"
 authors = ["Hamid"]
 description = "An embeddable, statically typed, pure Clojure-flavored Lisp for Rust hosts."
 repository = "https://github.com/hamidr/klisp"
-exclude = ["fuzz/", "klisp-lazyflow/"]
+exclude = ["fuzz/", "klisp-lazyflow/", "klisp-capi/"]
 
 [features]
 default = []
