@@ -97,9 +97,9 @@ header-only `klisp.hpp`.
    `#[non_exhaustive]`), and the failed value for `fail`.
 6. **io.** `step`, `step_cached`, `step_batch`, `Journal` and `IoCache` mirrored
    one-to-one; outcomes are handles (done value, one indexed command, or a batch).
-7. **Types.** `klisp_type*` constructor handles (`klisp_type_int`,
-   `klisp_type_list`, `klisp_type_record`, `klisp_type_enum`,
-   `klisp_type_any_record`, ...) register commands and inspect signatures,
+7. **Types.** `klisp_type*` constructor handles (`klisp_type_new_int`,
+   `klisp_type_new_list`, `klisp_type_new_record`, `klisp_type_new_enum`,
+   `klisp_type_new_any_record`, ...) register commands and inspect signatures,
    including the effects row (`io` flag and `fails` types, ADR-022);
    `klisp_signature_to_text` renders them.
 8. **Callbacks.** C function pointer plus `void* user_data`; the loader also takes
@@ -114,8 +114,11 @@ header-only `klisp.hpp`.
    per-allocation callback.
 9. **Naming.** C functions are `klisp_<noun>_<verb>` in snake_case; opaque types
    are `klisp_<noun>` (`klisp_value`, `klisp_compiled_fn`,
-   `klisp_dialect_builder`); lifecycle calls end in `_new`, `_clone`, `_free`
-   and text conversions in `_to_*`/`_from_*`. Enum constants are
+   `klisp_dialect_builder`); the lifecycle verbs are `new`, `clone` and
+   `free`, optionally followed by a qualifier (`klisp_value_new_int`), field
+   reads are `klisp_<noun>_get_<field>` (a plain `klisp_error_kind` function
+   would clash with the typedef of that name), and text conversions use
+   `_to_*`/`_from_*`. Owned text returns as a `klisp_string` handle. Enum constants are
    `KLISP_<ENUM>_<NAME>` and every enum is a `typedef int32_t` so its size is
    fixed across compilers. C++ uses namespace `klisp` with Rust's type names
    (`klisp::Value`, `klisp::CompiledFn`, `klisp::DialectBuilder`).
