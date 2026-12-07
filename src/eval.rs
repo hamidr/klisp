@@ -688,9 +688,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     }
                 }
             }
-            if let Some(popped) = frames.pop() {
-                self.release_frame_owned(popped);
-            }
+            self.recycle_top_frame(frames);
         }
         self.depth = base_depth;
         Err(Stop::Failed(fail_val))
@@ -729,9 +727,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             let base = *stack_base;
             stack.truncate(base);
         }
-        if let Some(popped) = frames.pop() {
-            self.release_frame_owned(popped);
-        }
+        self.recycle_top_frame(frames);
         self.depth = base_depth + frames.len();
         if frames.is_empty() {
             return Ok(Some(VmStep::Done(Value::nil())));
@@ -759,6 +755,18 @@ impl<'p, 'l> Machine<'p, 'l> {
                 locals.clear();
                 self.spare_locals = locals;
             }
+        }
+    }
+
+    fn drop_top_frame(&mut self, frames: &mut Vec<CallFrame>) {
+        if let Some(popped) = frames.pop() {
+            self.release_frame(&popped);
+        }
+    }
+
+    fn recycle_top_frame(&mut self, frames: &mut Vec<CallFrame>) {
+        if let Some(popped) = frames.pop() {
+            self.release_frame_owned(popped);
         }
     }
 
@@ -887,9 +895,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         unreachable!();
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     let len = l.len();
                     self.alloc_values(len)?;
@@ -912,9 +918,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         unreachable!();
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     frames.push(CallFrame::FilterLoop {
                         func: f,
@@ -938,9 +942,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         unreachable!();
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     stack.push(init);
                     frames.push(CallFrame::FoldLoop {
@@ -968,9 +970,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     let Some(current) = m.get(&key).cloned() else {
                         let res = Value::Map(m);
                         if is_tail {
-                            if let Some(popped) = frames.pop() {
-                                self.release_frame(&popped);
-                            }
+                            self.drop_top_frame(frames);
                             self.depth = base_depth + frames.len();
                             if frames.is_empty() {
                                 return Ok(Some(res));
@@ -980,9 +980,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return Ok(None);
                     };
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     frames.push(CallFrame::UpdateMap {
                         map: m,
@@ -1011,9 +1009,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     };
                     let current = m.get(&key).cloned().unwrap_or(default);
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                     }
                     frames.push(CallFrame::UpdateMap {
                         map: m,
@@ -1026,9 +1022,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 _ => {
                     if is_tail {
-                        if let Some(popped) = frames.pop() {
-                            self.release_frame(&popped);
-                        }
+                        self.drop_top_frame(frames);
                         self.depth = base_depth + frames.len();
                     }
                     let res = self.builtin(b, args, pos)?;
@@ -1054,9 +1048,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     pos,
                 )?;
                 if is_tail {
-                    if let Some(popped) = frames.pop() {
-                        self.release_frame(&popped);
-                    }
+                    self.drop_top_frame(frames);
                     self.depth = base_depth + frames.len();
                     if frames.is_empty() {
                         return Ok(Some(res));
@@ -1210,9 +1202,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         if b.is_pipe_terminal() {
             let terminal = self.build_pipe_terminal(b, args, pos)?;
             if is_tail {
-                if let Some(popped) = frames.pop() {
-                    self.release_frame(&popped);
-                }
+                self.drop_top_frame(frames);
                 self.depth = base_depth + frames.len();
             }
             return Ok(Some(VmStep::Suspend {
@@ -1776,9 +1766,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 let res = res?;
                                 if is_tail {
                                     stack.truncate(split);
-                                    if let Some(popped) = frames.pop() {
-                                        self.release_frame_owned(popped);
-                                    }
+                                    self.recycle_top_frame(frames);
                                     self.depth = base_depth + frames.len();
                                     if frames.is_empty() {
                                         return Ok(Some(VmStep::Done(res)));
@@ -1826,9 +1814,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     let res = res?;
                                     stack.truncate(split - 1);
                                     if is_tail {
-                                        if let Some(popped) = frames.pop() {
-                                            self.release_frame(&popped);
-                                        }
+                                        self.drop_top_frame(frames);
                                         self.depth = base_depth + frames.len();
                                         if frames.is_empty() {
                                             return Ok(Some(VmStep::Done(res)));
@@ -1895,9 +1881,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                         let name = Arc::clone(name);
                                         self.alloc_values(args.len() + 1)?;
                                         if is_tail {
-                                            if let Some(popped) = frames.pop() {
-                                                self.release_frame(&popped);
-                                            }
+                                            self.drop_top_frame(frames);
                                             self.depth = base_depth + frames.len();
                                         }
                                         return Ok(Some(VmStep::Suspend {
@@ -1927,9 +1911,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::Return => {
                             let res = stack.pop().expect("return value on stack");
-                            if let Some(popped) = frames.pop() {
-                                self.release_frame_owned(popped);
-                            }
+                            self.recycle_top_frame(frames);
                             self.depth = base_depth + frames.len();
                             if frames.is_empty() {
                                 return Ok(Some(VmStep::Done(res)));

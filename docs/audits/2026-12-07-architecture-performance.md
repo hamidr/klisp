@@ -206,8 +206,12 @@ the artifact format or the public API and needs an ADR first.
 
 ### Phase B: structural changes inside the crate
 
-- [ ] B1. Extract `pop_tail_frame` from the 14 tail-call sites in
-  `eval.rs` (D2), as a behavior-preserving commit.
+- [x] B1. Extract `pop_tail_frame` from the 14 tail-call sites in
+  `eval.rs` (D2), as a behavior-preserving commit. Done as two helpers:
+  `drop_top_frame` (11 pop-and-release sites) and `recycle_top_frame` (4
+  sites that also recycle the locals buffer). The surrounding "pop, reset
+  depth, return if empty" shape differs in return type per site and was
+  left as is.
 - [ ] B2. Replace per-frame `locals` vectors with one contiguous locals
   stack (P2), keeping `IoCache` snapshot text unchanged; compare with A1.
 - [ ] B3. Move `Op` payloads into per-chunk side tables (P3) without
