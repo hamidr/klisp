@@ -195,8 +195,9 @@ the artifact format or the public API and needs an ADR first.
 - [x] A3. Replace the per-op division in `Machine::spend` with a `next_poll`
   threshold (P1); cancellation tests stay green; compare with A1. Dropped:
   measured no gain (see P1).
-- [ ] A4. Cache compiled prelude macros per `Dialect` (P5, first bullet),
+- [x] A4. Cache compiled prelude macros per `Dialect` (P5, first bullet),
   invalidated when a prelude is added; compare compile time with A1.
+  Result: `compile/standard_prelude_adult` 34.4 us -> 2.52 us (-92.7%).
 - [ ] A5. Share `commands` and `pipe_sources` as `Arc<[CommandSig]>` (D5).
 
 ### Phase B: structural changes inside the crate

@@ -138,6 +138,8 @@ pub struct Dialect {
     #[cfg(feature = "macros")]
     preludes: Vec<String>,
     #[cfg(feature = "macros")]
+    compiled_preludes: macros::PreludeCache,
+    #[cfg(feature = "macros")]
     expansion_limits: ExpansionLimits,
     #[cfg(feature = "macros")]
     pub(crate) forbid_user_macros: bool,
@@ -179,6 +181,10 @@ impl Dialect {
     /// (delimiters inside strings, character literals, and comments do not).
     pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
         self.source_limits = limits;
+        #[cfg(feature = "macros")]
+        {
+            self.compiled_preludes = macros::PreludeCache::default();
+        }
         self
     }
 
@@ -226,6 +232,7 @@ impl Dialect {
     #[cfg(feature = "macros")]
     pub fn prelude(mut self, source: impl Into<String>) -> Self {
         self.preludes.push(source.into());
+        self.compiled_preludes = macros::PreludeCache::default();
         self
     }
 
@@ -279,7 +286,13 @@ impl Dialect {
     /// ```
     #[cfg(feature = "macros")]
     pub fn prelude_macro_names(&self) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
-        macros::prelude_macro_names(&self.preludes, self.source_limits)
+        Ok(self.prelude_macros()?.names())
+    }
+
+    #[cfg(feature = "macros")]
+    pub(crate) fn prelude_macros(&self) -> Result<&macros::PreludeMacros, Diagnostic> {
+        self.compiled_preludes
+            .get_or_compile(&self.preludes, self.source_limits)
     }
 
     /// Sets the nesting depth and node budget for macro expansion.
@@ -440,8 +453,7 @@ fn expand_declaration(
                 }
             }
             macros::expand_reserving(
-                &dialect.preludes,
-                dialect.source_limits,
+                dialect.prelude_macros()?,
                 parsed
                     .macro_defs
                     .iter()
@@ -487,8 +499,7 @@ fn expand_declaration(
                 }
             }
             macros::expand_reserving(
-                &dialect.preludes,
-                dialect.source_limits,
+                dialect.prelude_macros()?,
                 local_defs.iter().map(|d| (name, None, d)),
                 reserved,
                 body,
