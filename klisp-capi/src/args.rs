@@ -63,12 +63,12 @@ pub(crate) unsafe fn declaration_arg<'a>(
     Ok((name, source))
 }
 
-/// Borrows `len` UTF-8 names given as pointer plus length: name `i` is the
-/// `lens[i]` bytes at `names[i]`. The two arrays, named `{noun}s` and
-/// `{noun}_lens` in errors, are checked now; each name is read only when the
-/// iterator reaches it and comes with its label `{noun}s[i]`, so a caller's
-/// checks on one name run before the next name is read. The arrays may be
-/// null when `len` is 0.
+/// Borrows `len` UTF-8 texts given as pointer plus length, such as names
+/// or helper sources: text `i` is the `lens[i]` bytes at `names[i]`. The
+/// two arrays, named `{noun}s` and `{noun}_lens` in errors, are checked
+/// now; each text is read only when the iterator reaches it and comes with
+/// its label `{noun}s[i]`, so a caller's checks on one text run before the
+/// next is read. The arrays may be null when `len` is 0.
 ///
 /// # Safety
 ///

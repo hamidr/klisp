@@ -9,6 +9,7 @@
 
 mod args;
 mod build_info;
+mod call;
 mod compiled_fn;
 mod declare;
 mod dialect;
@@ -16,6 +17,7 @@ mod dialect_set;
 mod error;
 mod guard;
 mod handle;
+mod limits;
 #[cfg(feature = "include")]
 mod loader;
 #[cfg(feature = "modules")]
@@ -38,6 +40,7 @@ pub use build_info::{
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES, klisp_abi_version,
     klisp_features,
 };
+pub use call::klisp_call;
 pub use compiled_fn::{
     klisp_compiled_fn, klisp_compiled_fn_clone, klisp_compiled_fn_free,
     klisp_compiled_fn_get_expanded, klisp_compiled_fn_get_name, klisp_compiled_fn_get_signature,
@@ -77,6 +80,12 @@ pub use error::{
     klisp_error_free, klisp_error_get_call_error, klisp_error_get_failed_value,
     klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
     klisp_error_get_source, klisp_error_kind,
+};
+pub use limits::{
+    KLISP_DEFAULT_FUEL, KLISP_DEFAULT_MAX_DEPTH, klisp_budget_charge_fn, klisp_budget_release_fn,
+    klisp_cancel_fn, klisp_limits, klisp_limits_free, klisp_limits_new, klisp_limits_set_budget,
+    klisp_limits_set_cancel, klisp_limits_set_fuel, klisp_limits_set_max_depth,
+    klisp_limits_set_memory_cap,
 };
 #[cfg(feature = "include")]
 pub use loader::{

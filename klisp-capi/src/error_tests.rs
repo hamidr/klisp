@@ -169,6 +169,17 @@ fn given_a_body_error_then_its_reason_position_and_source_are_reported() {
 }
 
 #[test]
+fn given_a_body_error_at_the_default_position_then_no_position_is_reported() {
+    let error = klisp_error::from(CallError::Body {
+        reason: "IO function must be run with step".into(),
+        pos: Pos::default(),
+        source: None,
+    });
+    assert_eq!(call_variant(&error), KLISP_CALL_ERROR_BODY);
+    assert_eq!(position(&error), None);
+}
+
+#[test]
 fn given_each_call_error_variant_then_it_maps_to_its_c_constant_and_message() {
     let mut cases = vec![
         (

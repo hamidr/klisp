@@ -66,6 +66,17 @@
 #endif
 
 /**
+ * The fuel a new `klisp_limits` grants a call, klisp's `DEFAULT_FUEL`.
+ */
+#define KLISP_DEFAULT_FUEL 1000000
+
+/**
+ * The non-tail recursion depth a new `klisp_limits` allows, klisp's
+ * `DEFAULT_MAX_DEPTH`.
+ */
+#define KLISP_DEFAULT_MAX_DEPTH 250
+
+/**
  * The byte length `klisp_value_from_edn` accepts, klisp's default
  * `SourceLimits::max_bytes`.
  */
@@ -120,6 +131,26 @@ typedef struct klisp_dialect_builder klisp_dialect_builder;
  * concurrently; freeing it must not race with a read.
  */
 typedef struct klisp_error klisp_error;
+
+/**
+ * What `klisp_call` runs under: fuel, recursion depth, a built-in memory
+ * cap, and optional cancel and memory budget callbacks. Opaque and
+ * mutable. Create one with `klisp_limits_new`, change it with the
+ * `klisp_limits_set_*` setters, pass it to any number of calls and free it
+ * with `klisp_limits_free`.
+ *
+ * Thread rules: a setter or `klisp_limits_free` must not race with any
+ * other use of the same handle. `klisp_call` only reads the handle, and
+ * each call counts its memory cap afresh, so calls on several threads may
+ * share one handle when its callbacks are safe to run concurrently with
+ * the same `user_data`; otherwise use one handle per thread. Callbacks run
+ * only on the thread that called `klisp_call`, during that call.
+ *
+ * The limits borrow each callback's `user_data`: klisp never frees it, so
+ * it needs no destructor; the host keeps it valid while a call may use it
+ * and releases it after the last such call returns.
+ */
+typedef struct klisp_limits klisp_limits;
 
 #if defined(KLISP_FEATURE_INCLUDE)
 /**
@@ -209,6 +240,32 @@ typedef int32_t klisp_error_kind;
  * The variant of a runtime call failure, mirroring klisp's `CallError`.
  */
 typedef int32_t klisp_call_error;
+
+/**
+ * A cancel check: called with the `user_data` given to
+ * `klisp_limits_set_cancel` every few thousand evaluation steps of a call;
+ * returning `true` stops the call with `KLISP_CALL_ERROR_CANCELLED`. It
+ * runs only on the thread that called `klisp_call`, during that call, and
+ * must not unwind. It may call klisp functions, including `klisp_call`
+ * under other limits, but must not change the limits the outer call uses.
+ */
+typedef bool (*klisp_cancel_fn)(void *user_data);
+
+/**
+ * A memory budget's charge: called with the budget's `user_data` before a
+ * call allocates `bytes` of heap; returning `true` grants them and `false`
+ * stops the call with `KLISP_CALL_ERROR_MEMORY`. A refused charge is not
+ * released later. Same thread and reentry rules as `klisp_cancel_fn`.
+ */
+typedef bool (*klisp_budget_charge_fn)(void *user_data, size_t bytes);
+
+/**
+ * A memory budget's release: called with the budget's `user_data` when a
+ * call gives back `bytes` it was granted. By the time `klisp_call`
+ * returns, every granted byte has been released. Same thread and reentry
+ * rules as `klisp_cancel_fn`.
+ */
+typedef void (*klisp_budget_release_fn)(void *user_data, size_t bytes);
 
 #if defined(KLISP_FEATURE_INCLUDE)
 /**
@@ -349,8 +406,9 @@ typedef int32_t klisp_value_kind;
 #define KLISP_CALL_ERROR_JOURNAL 9
 
 /**
- * The function body failed at a source position, such as a too-deep
- * recursion; the error carries the position and any source attribution.
+ * The function body failed, such as a too-deep recursion or an `io`
+ * function given to `klisp_call`; the error carries the source position
+ * when known and any source attribution.
  */
 #define KLISP_CALL_ERROR_BODY 10
 
@@ -613,6 +671,50 @@ uint32_t klisp_abi_version(void);
  * for each feature of the build it was generated from.
  */
 uint32_t klisp_features(void);
+
+/**
+ * Calls a pure compiled function with `len` argument values under
+ * `limits`, as `CompiledFn::call` does. `args` holds `len` borrowed value
+ * handles and may be null when `len` is 0; `limits` may be null for
+ * `klisp_limits_new`'s defaults. Neither is kept past the call.
+ *
+ * On success writes the result to `*out_result` as a new handle the
+ * caller frees with `klisp_value_free`. A failure while running returns
+ * `KLISP_STATUS_CALL_ERROR` with an error naming the variant
+ * (`klisp_error_get_call_error`): `ARITY` and `ARG_TYPE` for arguments
+ * that do not fit the signature, `FUEL`, `CANCELLED` and `MEMORY` for the
+ * limits, `FAILED` for `fail` (its value through
+ * `klisp_error_get_failed_value`), and `BODY` for a body failure such as
+ * recursion deeper than the limits allow (`recursion too deep`). A
+ * function with the `io` effect cannot be called: it fails with `BODY`
+ * and the message `IO function must be run with step`.
+ *
+ * `*out_fuel_used` receives the evaluation steps the call took, on success
+ * and on a call error alike, when `out_fuel_used` is not null; a call
+ * refused before running reports 0. A null `function`, a null `args` with
+ * a non-zero `len`, a null `args[i]` or a null `out_result` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` naming it. On failure a non-null
+ * `out_result` receives `NULL`.
+ *
+ * The limits' callbacks run on the calling thread during the call and
+ * may re-enter klisp. Threads may call one function concurrently.
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. When `len` is
+ * not 0, `args` is null or valid for reading `len` pointers, each null or
+ * a live value handle. `limits` is null or a live limits handle no other
+ * call changes meanwhile, whose callbacks meet their contracts.
+ * `out_result`, `out_fuel_used` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_call(const klisp_compiled_fn *function,
+                        const klisp_value *const *args,
+                        size_t len,
+                        const klisp_limits *limits,
+                        klisp_value **out_result,
+                        uint64_t *out_fuel_used,
+                        klisp_error **out_error);
 
 /**
  * Writes the function's declared name to `*out_text` and its length in
@@ -1151,6 +1253,108 @@ klisp_status klisp_error_get_failed_value(const klisp_error *error, klisp_value 
  * and not read after this call.
  */
 void klisp_error_free(klisp_error *error);
+
+/**
+ * Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
+ * memory cap, no cancel check and no memory budget: what `klisp_call`
+ * uses when given `NULL` limits. Writes them to `*out_limits`; the caller
+ * frees them with `klisp_limits_free`.
+ *
+ * # Safety
+ *
+ * `out_limits` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_limits_new(klisp_limits **out_limits, klisp_error **out_error);
+
+/**
+ * Frees limits. Callback `user_data` stays with the host. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `limits` is null or a handle from this library that is not freed again
+ * and not used after this call, nor by a call still running.
+ */
+void klisp_limits_free(klisp_limits *limits);
+
+/**
+ * Sets the evaluation steps a call may take; a call that runs out fails
+ * with `KLISP_CALL_ERROR_FUEL`. Zero is accepted and stops every call
+ * that takes a step. Like every `klisp_limits_set_*` setter: a null
+ * `limits` returns `KLISP_STATUS_INVALID_ARGUMENT`, and `*out_error`
+ * receives a new `klisp_error` on failure and `NULL` on success when
+ * `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `limits` is null or a live limits handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_limits_set_fuel(klisp_limits *limits, uint64_t fuel, klisp_error **out_error);
+
+/**
+ * Sets the deepest non-tail recursion a call may reach; a deeper call
+ * fails with `KLISP_CALL_ERROR_BODY` and the message `recursion too deep`.
+ * Tail calls do not count.
+ *
+ * # Safety
+ *
+ * As for `klisp_limits_set_fuel`.
+ */
+klisp_status klisp_limits_set_max_depth(klisp_limits *limits,
+                                        size_t max_depth,
+                                        klisp_error **out_error);
+
+/**
+ * Sets the built-in memory cap: a call may hold at most `bytes` of heap
+ * its evaluation allocates at once, counted by klisp without calling the
+ * host; past it the call fails with `KLISP_CALL_ERROR_MEMORY`. Each call
+ * counts from zero. `SIZE_MAX`, the value of new limits, means no cap. The
+ * cap and a memory budget callback both apply: an allocation must fit
+ * the cap first, and the budget is charged only for bytes the cap grants.
+ *
+ * # Safety
+ *
+ * As for `klisp_limits_set_fuel`.
+ */
+klisp_status klisp_limits_set_memory_cap(klisp_limits *limits,
+                                         size_t bytes,
+                                         klisp_error **out_error);
+
+/**
+ * Sets the cancel check (see `klisp_cancel_fn`), replacing any set
+ * before; a null `cancel` removes it. klisp borrows `user_data` and never
+ * frees it.
+ *
+ * # Safety
+ *
+ * As for `klisp_limits_set_fuel`. `cancel` is null or a function meeting
+ * the `klisp_cancel_fn` contract with `user_data` for as long as these
+ * limits are used.
+ */
+klisp_status klisp_limits_set_cancel(klisp_limits *limits,
+                                     klisp_cancel_fn cancel,
+                                     void *user_data,
+                                     klisp_error **out_error);
+
+/**
+ * Sets the memory budget callbacks (see `klisp_budget_charge_fn` and
+ * `klisp_budget_release_fn`), replacing any set before; both null removes
+ * it. Exactly one null returns `KLISP_STATUS_INVALID_ARGUMENT` and leaves
+ * the limits unchanged. The budget applies with the built-in memory cap
+ * (see `klisp_limits_set_memory_cap`). klisp borrows `user_data` and never
+ * frees it.
+ *
+ * # Safety
+ *
+ * As for `klisp_limits_set_fuel`. `charge` and `release` are null or
+ * functions meeting their contracts with `user_data` for as long as these
+ * limits are used.
+ */
+klisp_status klisp_limits_set_budget(klisp_limits *limits,
+                                     klisp_budget_charge_fn charge,
+                                     klisp_budget_release_fn release,
+                                     void *user_data,
+                                     klisp_error **out_error);
 
 #if defined(KLISP_FEATURE_INCLUDE)
 /**
@@ -2027,7 +2231,9 @@ klisp_status klisp_value_from_edn_with(const char *text,
  * Writes the EDN text of `value` to `*out_text` as a new `klisp_string`;
  * the caller frees it with `klisp_string_free`. The text reads back to an
  * equal value with `klisp_value_from_edn`, except that an empty record
- * reads back as an empty map.
+ * reads back as an empty map, and that functions and pipes, which are not
+ * data, are written as `nil`, so a `KLISP_VALUE_KIND_UNKNOWN` value reads
+ * back as `none`.
  *
  * # Safety
  *

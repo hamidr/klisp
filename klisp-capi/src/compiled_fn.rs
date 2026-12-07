@@ -33,6 +33,10 @@ impl klisp_compiled_fn {
     pub(crate) fn into_raw(handle: Arc<klisp_compiled_fn>) -> *mut klisp_compiled_fn {
         Arc::into_raw(handle).cast_mut()
     }
+
+    pub(crate) fn function(&self) -> &CompiledFn {
+        &self.function
+    }
 }
 
 /// Runs `body` under the status guard and writes the function it compiles

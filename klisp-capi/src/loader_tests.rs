@@ -6,20 +6,23 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::*;
-use crate::compiled_fn::tests::Failure;
+use crate::call::klisp_call;
+use crate::compiled_fn::tests::{Compiled, Failure};
 use crate::declare::tests::declared_with;
 use crate::dialect::tests::{Builder, Built, refused, succeeds};
 use crate::dialect::{
     klisp_dialect_build, klisp_dialect_builder_free, klisp_dialect_builder_new, klisp_dialect_clone,
 };
 use crate::dialect_set::klisp_dialect_builder_set_source_limits;
-use crate::guard::status_guard;
+use crate::guard::{guard_depth, status_guard};
+use crate::limits::{klisp_limits_free, klisp_limits_new};
 use crate::status::{
     KLISP_STATUS_DIAGNOSTIC, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
 };
 use crate::string::{klisp_string_free, klisp_string_get_text};
 use crate::value::klisp_value_free;
 use crate::value_edn::klisp_value_to_edn;
+use crate::value_get::klisp_value_get_int;
 use crate::value_new::{klisp_value_new_int, klisp_value_new_text};
 
 type Load = unsafe extern "C" fn(*mut c_void, *const c_char, usize, *mut klisp_loader_result);
@@ -34,6 +37,7 @@ struct Host {
     names: Mutex<Vec<(String, bool)>>,
     statuses: Mutex<Vec<klisp_status>>,
     reentered: Mutex<Vec<String>>,
+    depths: Mutex<Vec<u32>>,
     frees: Arc<AtomicUsize>,
 }
 
@@ -134,7 +138,9 @@ unsafe extern "C" fn reenter_then_serve(
     result: *mut klisp_loader_result,
 ) {
     let host = unsafe { host(user_data) };
+    let before = guard_depth();
     let entries = [reenter_values(), reenter_dialect()];
+    host.depths.lock().unwrap().extend([before, guard_depth()]);
     host.reentered
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -168,9 +174,40 @@ fn reenter_dialect() -> String {
         klisp_dialect_builder_free(builder);
     }
     let inner = Built(dialect);
-    inner
-        .declare("(fn [^int x] (* x 2))")
-        .unwrap_or_else(|message| message)
+    match declared_with(&inner, "double", b"(fn [^int x] (* x 2))") {
+        Ok(compiled) => format!(
+            "{} = {}",
+            compiled.signature_text(),
+            call_with_21(&compiled)
+        ),
+        Err(failure) => failure.message,
+    }
+}
+
+fn call_with_21(compiled: &Compiled) -> i64 {
+    let (mut arg, mut limits, mut out) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    let mut result = 0;
+    unsafe {
+        klisp_value_new_int(21, &mut arg, ptr::null_mut());
+        klisp_limits_new(&mut limits, ptr::null_mut());
+        let args = [arg.cast_const()];
+        let status = klisp_call(
+            compiled.0,
+            args.as_ptr(),
+            1,
+            limits,
+            &mut out,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        );
+        if status == KLISP_STATUS_OK {
+            klisp_value_get_int(out, &mut result, ptr::null_mut());
+        }
+        klisp_value_free(out);
+        klisp_limits_free(limits);
+        klisp_value_free(arg);
+    }
+    result
 }
 
 fn declared(dialect: &klisp::Dialect, source: &str) -> Result<String, String> {
@@ -419,13 +456,18 @@ fn given_one_dialect_when_many_threads_declare_includes_concurrently_then_the_lo
 }
 
 #[test]
-fn given_a_loader_that_reenters_klisp_when_declaring_then_both_the_inner_and_outer_work_succeed() {
+fn given_a_loader_that_declares_and_calls_through_the_c_api_when_declaring_then_inner_and_outer_work_succeed_inside_one_guard()
+ {
     let (built, installed) = built_with(reenter_then_serve);
+    assert_eq!(guard_depth(), 0);
     assert_eq!(built.declare(USES_TYPES), Ok("(int) -> int".to_string()));
+    assert_eq!(guard_depth(), 0);
+    let host = installed.host();
     assert_eq!(
-        *installed.host().reentered.lock().unwrap(),
-        vec!["41".to_string(), "(int) -> int".to_string()]
+        *host.reentered.lock().unwrap(),
+        vec!["41".to_string(), "(int) -> int = 42".to_string()]
     );
+    assert_eq!(*host.depths.lock().unwrap(), vec![1, 1]);
 }
 
 unsafe extern "C" fn nest_guarded_calls(

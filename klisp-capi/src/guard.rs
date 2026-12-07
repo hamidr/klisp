@@ -42,6 +42,11 @@ fn inside_guard() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(test)]
+pub(crate) fn guard_depth() -> u32 {
+    GUARD_DEPTH.try_with(Cell::get).unwrap_or(0)
+}
+
 fn install_quiet_hook() {
     if !thread::panicking() {
         QUIET_HOOK.call_once(chain_quiet_hook);
