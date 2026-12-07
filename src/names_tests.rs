@@ -361,4 +361,21 @@ mod prelude_macros {
             err.message
         );
     }
+
+    #[test]
+    fn given_strict_source_limits_when_declaring_then_oversized_prelude_is_rejected_like_names_query(
+    ) {
+        let dialect = Dialect::new()
+            .with_source_limits(SourceLimits {
+                max_bytes: 16,
+                ..SourceLimits::default()
+            })
+            .prelude("(defsyntax too-long ([?x] ?x))");
+        let names_err = dialect
+            .prelude_macro_names()
+            .expect_err("oversized prelude must fail source limits");
+        let declare_err = crate::declare_with(&dialect, "f", "(fn [] 1)")
+            .expect_err("declaring under an oversized prelude must fail source limits");
+        assert_eq!(declare_err.message, names_err.message);
+    }
 }

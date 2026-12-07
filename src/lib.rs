@@ -173,10 +173,10 @@ impl Dialect {
         Self::default()
     }
 
-    /// Sets the maximum source byte length and nesting depth for declarations,
-    /// where each open delimiter and each quote, tag or `#_` discard awaiting its
-    /// form counts one level (delimiters inside strings, character literals, and
-    /// comments do not).
+    /// Sets the maximum source byte length and nesting depth for declarations
+    /// and for each registered prelude, where each open delimiter and each
+    /// quote, tag or `#_` discard awaiting its form counts one level
+    /// (delimiters inside strings, character literals, and comments do not).
     pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
         self.source_limits = limits;
         self
@@ -441,6 +441,7 @@ fn expand_declaration(
             }
             macros::expand_reserving(
                 &dialect.preludes,
+                dialect.source_limits,
                 parsed
                     .macro_defs
                     .iter()
@@ -487,6 +488,7 @@ fn expand_declaration(
             }
             macros::expand_reserving(
                 &dialect.preludes,
+                dialect.source_limits,
                 local_defs.iter().map(|d| (name, None, d)),
                 reserved,
                 body,

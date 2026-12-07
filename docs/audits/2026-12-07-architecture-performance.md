@@ -165,7 +165,10 @@ application.
 - `expand_reserving` parses preludes under `SourceLimits::default()`
   (`src/macros.rs:189`), while `prelude_macro_names` honors the dialect's
   limits (`src/macros.rs:175`). A dialect with tighter source limits gets
-  them ignored for its preludes at declaration time.
+  them ignored for its preludes at declaration time. Resolved by A2: the
+  tested contract of `prelude_macro_names` (`src/names_tests.rs`, strict
+  limits reject an oversized prelude) was taken as the intended one, and
+  declarations now apply the same limits to preludes.
 - Each compile clones the dialect's `commands` and `pipe_sources` vectors
   into the `Program` (`src/lib.rs:532`, `src/module.rs:1012`).
   `Arc<[CommandSig]>` would share them.
@@ -181,7 +184,7 @@ the artifact format or the public API and needs an ADR first.
   hot loops and compile workloads, measure `size_of` for `Op`, `Value` and
   `CallFrame`, and record both under "Baseline". A size-bound test belongs
   with B3, the change that lowers the bound.
-- [ ] A2. Fix D5 limits: reproduce with a failing test (dialect with tight
+- [x] A2. Fix D5 limits: reproduce with a failing test (dialect with tight
   `SourceLimits` and an oversized prelude declares successfully), then pass
   the dialect's limits into `expand_reserving`.
 - [ ] A3. Replace the per-op division in `Machine::spend` with a `next_poll`

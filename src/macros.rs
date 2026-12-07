@@ -144,7 +144,14 @@ pub(crate) fn expand_declaration(
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
     let sources = local_defs.iter().map(|def| ("", None, def));
-    expand_reserving(preludes, sources, &BTreeSet::new(), form, limits)
+    expand_reserving(
+        preludes,
+        SourceLimits::default(),
+        sources,
+        &BTreeSet::new(),
+        form,
+        limits,
+    )
 }
 
 fn compile_preludes(
@@ -181,12 +188,13 @@ pub(crate) fn prelude_macro_names(
 
 pub(crate) fn expand_reserving<'a>(
     preludes: &[String],
+    prelude_limits: SourceLimits,
     local_defs: impl Iterator<Item = (&'a str, Option<&'a str>, &'a Syntax)>,
     reserved: &BTreeSet<String>,
     form: Syntax,
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
-    let prelude_macros = compile_preludes(preludes, SourceLimits::default())?;
+    let prelude_macros = compile_preludes(preludes, prelude_limits)?;
     let mut user_macros = HashMap::new();
     for (source, diag_source, item) in local_defs {
         let mut def = parse_defsyntax(item, false).map_err(|d| {
