@@ -1,0 +1,217 @@
+# Audit: architecture, design and performance (2026-12-07)
+
+Scope: the core `klisp` crate at commit 69bb30d (`src/`). Not reviewed in
+depth: `src/io.rs` replay, `src/module.rs`, `klisp-lazyflow`, `klisp-capi`.
+
+Method: read-only code reading of the compile pipeline (`lib.rs`,
+`macros.rs`, `typer.rs`, `types.rs`, `bytecode.rs`, `artifact.rs`) and the
+runtime (`eval.rs`, `value.rs`, `budget.rs`).
+
+Status of the evidence: every finding below is grounded in the cited code.
+No performance claim has been measured yet. Sizes marked "estimate" were
+derived from field layouts, not from `size_of`. Task A1 produces the
+baseline that every performance task is judged against.
+
+## Summary
+
+The cheapest large wins are in the VM hot loop (fuel polling, per-call
+allocation) and in compile-time caching (preludes re-parsed on every
+declaration). The deeper wins (record shapes, interned variant tags, a
+compact `Op`) are blocked by `Value` exposing its internal representation
+in the public API, which ADR-031 (C ABI and C++ wrapper) is about to build
+a second public surface on.
+
+## Findings: performance
+
+### P1. Fuel accounting divides twice per instruction
+
+`Machine::spend` (`src/eval.rs:517`) runs before every op and computes
+`self.used / CANCEL_POLL_STEPS` before and after the add.
+`CANCEL_POLL_STEPS` is `10_000` (`src/budget.rs:28`), not a power of two, so
+this is two 64-bit integer divisions per instruction.
+
+Fix: keep a `next_poll` threshold in `Machine`; poll cancellation when
+`used >= next_poll`, then advance it. One compare per op, same observable
+polling cadence.
+
+### P2. Every non-tail closure call heap-allocates its locals
+
+Non-tail calls build the frame with a fresh `Vec::new()` for locals
+(`src/eval.rs:1863`, `src/eval.rs:1152`, `make_frame` at
+`src/eval.rs:600`). `release_frame_owned` (`src/eval.rs:747`) keeps a
+single spare buffer, and only when its capacity is at most
+`MAX_SCRATCH_CAP` (64), so recursion allocates and frees one `Vec` per
+level. Each call also copies the closure's captures into the new locals
+(`src/eval.rs:637`).
+
+Fix: one contiguous locals stack owned by the machine, with a per-frame
+base offset, the same way the operand stack already uses `stack_base`.
+Captures can be read through the closure's `Arc` instead of copied.
+
+Interaction: IO suspension snapshots `Vec<CallFrame>` (`VmStep::Suspend`,
+`IoCache`), so frames must still be extractable as owned data at a
+suspension point. The artifact text format of cached frames must not
+change, or the cache format version must be bumped.
+
+### P3. `Op` is a fat enum
+
+`Op` (`src/bytecode.rs:33`) carries an inline `Value` (`LoadConst`), a full
+`PatRule` tree (`TryMatch`), two `Vec`s (`MakeClosure`) and
+`Vec<Arc<str>>` (`MakeRecord`, `SetFields`). Estimate: 56 bytes or more
+per op, so the dispatch loop walks several cache lines per handful of ops.
+
+Fix: move payloads into per-chunk side tables (constants, patterns,
+closure descriptors, field lists) and keep `Op` at 8 to 16 bytes.
+
+Related: calling a top-level function emits `LoadGlobal` (builds a
+`Value::Func` with `empty_captures()`, one `Arc` bump, `src/eval.rs:1506`)
+and `Call`, which clones the captures `Arc` again (`src/eval.rs:1845`). A
+`CallGlobal(gid, argc)` op skips both. A new opcode changes the artifact
+format (ADR-006, bytecode VM and serialization), so it needs a version
+bump.
+
+### P4. Records and variants are string-keyed at run time
+
+- `GetField` is a `BTreeMap<Arc<str>, Value>` lookup with string
+  comparison (`src/eval.rs:1614`).
+- `MakeRecord` allocates B-tree nodes and bumps one `Arc<str>` refcount per
+  field per record (`src/eval.rs:1586`).
+- A variant `match` compiles to one `TryMatch` per arm, and each compares
+  the enum name and tag strings (`match_rule`, `src/eval.rs:1943`), so
+  dispatch is linear in arms with string compares.
+- A nullary variant allocates a fresh `Arc<VariantVal>` every time
+  (`src/eval.rs:1597`).
+
+The typer already knows record shapes and enum definitions. Candidate
+design: records as a shared sorted shape (`Arc<[Arc<str>]>`) plus
+`Arc<[Value]>`; variants as interned `(enum id, tag index)` with a `Switch`
+op over the tag; nullary variants as constants. Open records (row
+polymorphism, ADR-018) still need a run-time lookup, but a binary search
+over a shared shape with a pointer-equality fast path is cheaper than
+B-tree node chasing.
+
+Blocked by D1: `Value::Record` and `Value::Variant` are public.
+
+### P5. Compile path repeats work
+
+- Prelude macros are re-parsed and re-compiled on every declaration:
+  `expand_reserving` calls `compile_preludes` (`src/macros.rs:189`) with no
+  cache. With `with_standard_prelude` this is about 170 lines of prelude
+  per `declare`.
+- `generalize_let` (`src/typer.rs`, `fn generalize_let`) calls
+  `env_free_vars`, which resolves and scans every scheme in scope, every
+  recur target and every pending partial constraint. That is quadratic in
+  the length of a `let` chain. Level-based generalization makes it linear.
+- `chunks_digest` (`src/artifact.rs:316`) serializes all bytecode to text
+  to hash it, on every compile with `io`. Caution: the digest is persisted
+  in `IoCache` snapshots, so changing the hash input invalidates every
+  stored cache. Only change it together with a cache format bump.
+- `compile_core_with` always builds the expanded source text with
+  `format_syntax` (`src/lib.rs:515`), even for hosts that never ask for an
+  artifact.
+
+## Findings: architecture and design
+
+### D1. `Value` exposes its representation
+
+`pub enum Value` (`src/value.rs:1126`) has public variants
+`Record(Arc<BTreeMap<Arc<str>, Value>>)`, `Map(imbl::OrdMap<Key, Value>)`,
+`Set(imbl::OrdSet<Key>)` and `Tuple(Arc<Vec<Value>>)`, and is not
+`#[non_exhaustive]`. Consequences:
+
+- P4 is a semver-breaking change.
+- An `imbl` major upgrade is a `klisp` breaking change.
+- ADR-031 (C ABI, currently implementing) builds accessors over this
+  surface; every representation baked in there doubles the migration cost.
+
+Recommendation: decide before ADR-031 ships whether `Value` becomes
+opaque behind constructors and accessors (several already exist:
+`Value::record`, `Value::map`, `Value::variant`), or at least
+`#[non_exhaustive]` with representation-neutral accessors.
+
+### D2. The VM step function is one large state machine
+
+`step_one_frame` (`src/eval.rs:1280`) is about 660 lines, and `push_call`
+(`src/eval.rs:864`) repeats the tail-call frame-pop sequence: there are 14
+`if is_tail {` sites in `eval.rs`. A `can_await` flag is threaded through
+every call path, there are two drivers (`exec_frames` and
+`exec_frames_step`), and `eval.rs` has 49 `cfg(feature = "io")` sites.
+
+Seams:
+
+- A `pop_tail_frame` helper for the repeated sequence (well past the third
+  case).
+- The builtin continuation frames (`MapLoop`, `FilterLoop`, `FoldLoop`,
+  `UpdateMap`, `UpdateRecord`) separated from the bytecode interpreter.
+
+### D3. Every new opcode is a three-file edit
+
+`artifact.rs` is 4,406 lines, a hand-written text codec with 175 `Op::`
+references that mirror `bytecode.rs` (95) and `eval.rs` (110). A single op
+description table that generates the encoder, decoder and mnemonics would
+keep the three from drifting and shrink the codec.
+
+### D4. The typer copies nominal enum definitions into every type
+
+`Type::Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>)`
+(`src/types.rs:173`) carries the full variant map in every occurrence, and
+`Infer::resolve` (`src/types.rs:680`) deep-clones it. Nominal enums should
+be an id into a type-definition table. Separately, `typer.rs` (4,628 lines)
+splits along inference core, effects, exhaustiveness and partial
+application.
+
+### D5. Wiring inconsistencies
+
+- `expand_reserving` parses preludes under `SourceLimits::default()`
+  (`src/macros.rs:189`), while `prelude_macro_names` honors the dialect's
+  limits (`src/macros.rs:175`). A dialect with tighter source limits gets
+  them ignored for its preludes at declaration time.
+- Each compile clones the dialect's `commands` and `pipe_sources` vectors
+  into the `Program` (`src/lib.rs:532`, `src/module.rs:1012`).
+  `Arc<[CommandSig]>` would share them.
+
+## Actionable tasks
+
+Each task is one bounded change. "ADR" marks work whose decision crosses
+the artifact format or the public API and needs an ADR first.
+
+### Phase A: baseline and quick wins
+
+- [ ] A1. Record a baseline: `KLISP_RUN_BENCH=1 cargo bench --bench
+  function_cost` and `--bench step_replay`, plus a unit test that pins
+  `size_of` for `Op`, `Value` and `CallFrame` so later changes show their
+  effect.
+- [ ] A2. Fix D5 limits: reproduce with a failing test (dialect with tight
+  `SourceLimits` and an oversized prelude declares successfully), then pass
+  the dialect's limits into `expand_reserving`.
+- [ ] A3. Replace the per-op division in `Machine::spend` with a `next_poll`
+  threshold (P1); cancellation tests stay green; compare with A1.
+- [ ] A4. Cache compiled prelude macros per `Dialect` (P5, first bullet),
+  invalidated when a prelude is added; compare compile time with A1.
+- [ ] A5. Share `commands` and `pipe_sources` as `Arc<[CommandSig]>` (D5).
+
+### Phase B: structural changes inside the crate
+
+- [ ] B1. Extract `pop_tail_frame` from the 14 tail-call sites in
+  `eval.rs` (D2), as a behavior-preserving commit.
+- [ ] B2. Replace per-frame `locals` vectors with one contiguous locals
+  stack (P2), keeping `IoCache` snapshot text unchanged; compare with A1.
+- [ ] B3. Move `Op` payloads into per-chunk side tables (P3) without
+  changing the artifact text; compare with A1.
+- [ ] B4. Level-based let-generalization in the typer (P5, second
+  bullet), with a test that compiles a long `let` chain under a time
+  bound.
+- [ ] B5. Make nominal enums an id into a type-definition table in the
+  typer (D4).
+
+### Phase C: decisions that need an ADR
+
+- [ ] C1. ADR: `Value` encapsulation (D1), decided before ADR-031 freezes
+  its value accessors.
+- [ ] C2. ADR: record shapes, interned variant tags, `Switch` and constant
+  nullary variants (P4); depends on C1.
+- [ ] C3. ADR: `CallGlobal` and any other new opcodes, with the artifact
+  version bump (P3).
+- [ ] C4. ADR: a generated op table for the artifact codec (D3), and a
+  digest computed without text serialization together with a cache format
+  bump (P5, third bullet).
