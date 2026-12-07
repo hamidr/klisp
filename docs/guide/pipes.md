@@ -91,14 +91,35 @@ klisp callbacks per element under explicit fuel, depth, and memory limits.
 ## Driving pipes with `klisp-lazyflow`
 
 The companion crate `klisp-lazyflow/` lowers `PipeVal` and `PipeTerminal`
-blueprints onto `lazyflow` `Pipe<Value>` streams on Tokio:
+blueprints onto `lazyflow` 0.15 `Pipe<Value>` streams on Tokio:
 
 - **`PipeRegistry`**: registers host stream source factories
   (`with_source` / `register_source`) and async IO command handlers
   (`with_command` / `register_command`).
 - **`PipeLimits`**: bounds `per_element_fuel`, `max_total_fuel`,
-  `max_elements`, `max_memory_bytes`, `max_depth`, `max_pipe_operators`,
-  `max_steps_per_element`, and cooperative cancellation via `CancelToken`.
+  `max_elements`, `max_memory_bytes`, `budget`, `max_depth`,
+  `max_pipe_operators`, `max_steps_per_element`, and cooperative cancellation
+  via `CancelToken`.
 - **`compile_pipe` / `compile_pipe_with_state`**: lowers a `PipeVal` into a
   `Pipe<Value>` stream with optional `StreamBudgetState` accounting across
   nested streams.
+
+### Live shared memory budgets
+
+`PipeLimits::with_budget(Arc<dyn Budget + Send + Sync>)` wires a single host
+memory budget end to end across `lazyflow` 0.15 buffering operators (`chunks`,
+`chunks_timeout`, `zip`, `flat_map`, `merge`, `collect`), per-element VM
+allocations, `pipe/fold` and `pipe/scan` accumulators, and effectful
+`eval_io_func` sub-journals. Multiple concurrent pipes can share the same
+atomic `Budget` handle to enforce one live host arena cap, with all charged
+bytes released on completion, error, cancellation, early `take`, or future
+drop.
+
+`PipeLimits::with_max_memory_bytes(n)` is a convenience wrapper that creates a
+single pipe-wide `ByteCapBudget` of `n` bytes shared across every stage and
+nested pipe in that execution. Calling `with_budget` clears `max_memory_bytes`,
+and calling `with_max_memory_bytes` clears `budget`. All memory-exhaustion
+paths (VM `CallError::Memory`, `lazyflow` 0.15 operators and `collect`, and
+accumulator or sub-journal `BudgetGuard` charges) return
+`PipeError::MemoryExceeded`; VM (`CallError::Memory`) and accumulator/sub-journal
+(`BudgetGuard`) exhaustion also cancel `PipeLimits::cancel`.

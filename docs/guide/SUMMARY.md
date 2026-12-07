@@ -16,3 +16,4 @@
 # Embedding
 
 - [Rust API Reference](rust-api.md)
+- [Upgrading](upgrading.md)
