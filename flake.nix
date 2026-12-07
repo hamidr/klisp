@@ -37,6 +37,9 @@
               pkgs.cargo-hack
               pkgs.cargo-msrv
               pkgs.cargo-fuzz
+              pkgs.rust-cbindgen
+              pkgs.pkg-config
+              pkgs.cmake
             ];
           };
 
