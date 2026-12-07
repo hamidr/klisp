@@ -138,7 +138,7 @@ Run from the `klisp` repository root inside `nix develop -c ...`. A
 
 ## Tasks
 
-- [ ] T1 Upgrade klisp-lazyflow to lazyflow 0.15.0 (6b427686), add PipeLimits.budget/with_budget with StreamBudgetState OnceLock resolution, wire KlispMemoryBudget + MemoryContext via Pipe::with_memory_budget and VM callbacks, and map CallError::Memory to PipeError::MemoryExceeded
+- [x] T1 Upgrade klisp-lazyflow to lazyflow 0.15.0 (6b427686), add PipeLimits.budget/with_budget with StreamBudgetState OnceLock resolution, wire KlispMemoryBudget + MemoryContext via Pipe::with_memory_budget and VM callbacks, and map CallError::Memory to PipeError::MemoryExceeded
 - [ ] T2 Add RAII BudgetGuard and wire accumulator accounting into PipeTerminal::Fold, PipeStage::Scan, and eval_io_func sub-journals (after: T1)
 - [ ] T3 Add shared_budget unit/concurrency tests in klisp-lazyflow and update docs/guide/upgrading.md and docs/guide/pipes.md (after: T2)
 - [ ] G1 Run cargo test --manifest-path klisp-lazyflow/Cargo.toml shared_budget (after: T3)

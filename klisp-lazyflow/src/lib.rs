@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use klisp::{
@@ -15,6 +15,7 @@ use klisp::{
     Value,
 };
 pub use lazyflow::prelude::{CancelToken, Pipe, PipeError, PullOperator};
+use lazyflow::prelude::{MemoryBudget, MemoryContext, MemoryExceeded};
 use lazyflow::pull::ChunkFut;
 
 type SourceFactory = dyn Fn(&[Value]) -> Result<Pipe<Value>, PipeError> + Send + Sync;
@@ -31,8 +32,10 @@ pub struct PipeLimits {
     pub max_total_fuel: u64,
     /// Maximum number of stream elements permitted across a stream terminal.
     pub max_elements: usize,
-    /// Optional per-call heap memory cap in bytes for per-element closure invocations.
+    /// Optional pipe-wide heap memory cap in bytes.
     pub max_memory_bytes: Option<usize>,
+    /// Optional shared host memory budget enforced across lazyflow operators and VM calls.
+    pub budget: Option<Arc<dyn Budget + Send + Sync>>,
     /// Maximum non-tail recursion stack depth for per-element closure invocations.
     pub max_depth: usize,
     /// Maximum expanded operator count for pipes lowered or built during stream execution.
@@ -50,6 +53,7 @@ impl std::fmt::Debug for PipeLimits {
             .field("max_total_fuel", &self.max_total_fuel)
             .field("max_elements", &self.max_elements)
             .field("max_memory_bytes", &self.max_memory_bytes)
+            .field("has_budget", &self.budget.is_some())
             .field("max_depth", &self.max_depth)
             .field("max_pipe_operators", &self.max_pipe_operators)
             .field("max_steps_per_element", &self.max_steps_per_element)
@@ -65,6 +69,7 @@ impl Default for PipeLimits {
             max_total_fuel: DEFAULT_FUEL.saturating_mul(16),
             max_elements: 100_000,
             max_memory_bytes: None,
+            budget: None,
             max_depth: DEFAULT_MAX_DEPTH,
             max_pipe_operators: DEFAULT_MAX_PIPE_OPERATORS,
             max_steps_per_element: DEFAULT_MAX_STEPS,
@@ -97,9 +102,17 @@ impl PipeLimits {
         self
     }
 
-    /// Sets an optional heap memory cap in bytes for each per-element evaluation.
+    /// Sets an optional pipe-wide heap memory cap in bytes, clearing any shared [`Budget`].
     pub fn with_max_memory_bytes(mut self, max_bytes: usize) -> Self {
         self.max_memory_bytes = Some(max_bytes);
+        self.budget = None;
+        self
+    }
+
+    /// Attaches a shared host [`Budget`], clearing any `max_memory_bytes` cap.
+    pub fn with_budget(mut self, budget: Arc<dyn Budget + Send + Sync>) -> Self {
+        self.budget = Some(budget);
+        self.max_memory_bytes = None;
         self
     }
 
@@ -228,6 +241,29 @@ impl Budget for ByteCapBudget {
     }
 }
 
+struct KlispMemoryBudget(Arc<dyn Budget + Send + Sync>);
+
+impl MemoryBudget for KlispMemoryBudget {
+    fn charge(&self, bytes: usize) -> Result<(), MemoryExceeded> {
+        self.0
+            .charge(bytes)
+            .map_err(|BudgetExceeded| MemoryExceeded)
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.release(bytes);
+    }
+}
+
+fn memory_context(budget: Arc<dyn Budget + Send + Sync>) -> Arc<MemoryContext> {
+    Arc::new(
+        MemoryContext::new(Arc::new(KlispMemoryBudget(budget)))
+            .with_sizer::<Value>(|v| v.heap_bytes())
+            .with_vec_sizer::<Value>()
+            .with_pair_sizer::<Value, Value>(),
+    )
+}
+
 /// Typed klisp `fail` payload carried directly inside [`PipeError::Custom`].
 #[derive(Debug, Clone)]
 pub struct StageFailureError(pub Value);
@@ -240,11 +276,25 @@ impl std::fmt::Display for StageFailureError {
 
 impl std::error::Error for StageFailureError {}
 
-/// Shared atomic fuel and element counters across all stages of a single stream execution.
-#[derive(Debug, Default)]
+/// Shared atomic fuel, element, and memory budget state across all stages of a single stream execution.
+#[derive(Default)]
 pub struct StreamBudgetState {
     total_fuel: AtomicU64,
     total_elements: AtomicUsize,
+    budget: OnceLock<Option<Arc<dyn Budget + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for StreamBudgetState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamBudgetState")
+            .field("total_fuel", &self.total_fuel())
+            .field("total_elements", &self.total_elements())
+            .field(
+                "has_budget",
+                &self.budget.get().is_some_and(Option::is_some),
+            )
+            .finish()
+    }
 }
 
 impl StreamBudgetState {
@@ -261,6 +311,20 @@ impl StreamBudgetState {
     /// Returns the total elements produced across source stages so far.
     pub fn total_elements(&self) -> usize {
         self.total_elements.load(Ordering::Relaxed)
+    }
+
+    fn resolved_budget(&self, limits: &PipeLimits) -> Option<Arc<dyn Budget + Send + Sync>> {
+        self.budget
+            .get_or_init(|| {
+                if let Some(budget) = &limits.budget {
+                    Some(Arc::clone(budget))
+                } else {
+                    limits
+                        .max_memory_bytes
+                        .map(|n| Arc::new(ByteCapBudget::new(n)) as Arc<dyn Budget + Send + Sync>)
+                }
+            })
+            .clone()
     }
 
     fn check_cancel(&self, limits: &PipeLimits) -> Result<(), PipeError> {
@@ -302,7 +366,7 @@ fn call_error_to_pipe_error(err: CallError, limits: &PipeLimits) -> PipeError {
         }
         CallError::Memory => {
             limits.cancel.cancel();
-            PipeError::from("pipe budget exceeded: memory limit exceeded")
+            PipeError::MemoryExceeded
         }
         CallError::Steps => {
             limits.cancel.cancel();
@@ -332,8 +396,8 @@ fn eval_pure_func(
     let cancel_token = limits.cancel.clone();
     let cancel_fn = move || cancel_token.is_cancelled();
     let unlimited = Unlimited;
-    let byte_budget = limits.max_memory_bytes.map(ByteCapBudget::new);
-    let budget_ref: &dyn Budget = match &byte_budget {
+    let shared_budget = state.resolved_budget(limits);
+    let budget_ref: &dyn Budget = match shared_budget.as_deref() {
         Some(b) => b,
         None => &unlimited,
     };
@@ -363,6 +427,7 @@ fn eval_io_func<'a>(
     Box::pin(async move {
         let mut sub_journal = Journal::new();
         let mut elem_fuel_spent = 0u64;
+        let shared_budget = state.resolved_budget(&limits);
         loop {
             if state.total_fuel() > limits.max_total_fuel {
                 limits.cancel.cancel();
@@ -373,8 +438,7 @@ fn eval_io_func<'a>(
                 let cancel_token = limits.cancel.clone();
                 let cancel_fn = move || cancel_token.is_cancelled();
                 let unlimited = Unlimited;
-                let byte_budget = limits.max_memory_bytes.map(ByteCapBudget::new);
-                let budget_ref: &dyn Budget = match &byte_budget {
+                let budget_ref: &dyn Budget = match shared_budget.as_deref() {
                     Some(b) => b,
                     None => &unlimited,
                 };
@@ -640,7 +704,12 @@ pub fn compile_pipe_with_state(
     pipe_val
         .check_operator_limit(limits.max_pipe_operators)
         .map_err(PipeError::from)?;
-    Lowering::new(compiled, registry, limits, state).pipe(pipe_val)
+    let budget = state.resolved_budget(limits);
+    let pipe = Lowering::new(compiled, registry, limits, state).pipe(pipe_val)?;
+    Ok(match budget {
+        Some(budget) => pipe.with_memory_budget(memory_context(budget)),
+        None => pipe,
+    })
 }
 
 struct Lowering<'a> {
@@ -3160,5 +3229,188 @@ mod tests {
             .collect();
         ints.sort();
         assert_eq!(ints, vec![1001, 1002, 1003, 2004, 2005, 2006]);
+    }
+
+    struct TrackingBudget {
+        cap: usize,
+        used: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl TrackingBudget {
+        fn new(cap: usize) -> Arc<Self> {
+            Arc::new(Self {
+                cap,
+                used: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+            })
+        }
+
+        fn used(&self) -> usize {
+            self.used.load(Ordering::Relaxed)
+        }
+
+        fn peak(&self) -> usize {
+            self.peak.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Budget for TrackingBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let mut cur = self.used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.checked_add(bytes).ok_or(BudgetExceeded)?;
+                if next > self.cap {
+                    return Err(BudgetExceeded);
+                }
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        self.peak.fetch_max(next, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn given_pipe_limits_when_with_budget_and_with_max_memory_bytes_chained_then_last_call_wins() {
+        let budget = TrackingBudget::new(1024);
+        let with_budget = PipeLimits::new()
+            .with_max_memory_bytes(512)
+            .with_budget(Arc::clone(&budget) as Arc<dyn Budget + Send + Sync>);
+        assert!(with_budget.budget.is_some());
+        assert_eq!(with_budget.max_memory_bytes, None);
+
+        let with_bytes = with_budget.with_max_memory_bytes(256);
+        assert!(with_bytes.budget.is_none());
+        assert_eq!(with_bytes.max_memory_bytes, Some(256));
+    }
+
+    #[tokio::test]
+    async fn given_vm_memory_exhaustion_when_running_terminal_then_returns_memory_exceeded_and_cancels()
+     {
+        let f = Arc::new(
+            declare(
+                "vm_oom",
+                r#"(fn []
+                     (let [big (fn [x]
+                                 (let [s "0123456789abcdef0123456789abcdef"]
+                                   (str s (str s (str s s)))))]
+                       (pipe/collect (pipe/map (pipe/from_list '(1 2 3)) big))))"#,
+            )
+            .expect("vm_oom declares"),
+        );
+        let StepResult::Pipe { terminal, .. } = f
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+
+        let budget = TrackingBudget::new(64);
+        let limits =
+            PipeLimits::new().with_budget(Arc::clone(&budget) as Arc<dyn Budget + Send + Sync>);
+        let err = run_terminal(f, &terminal, Arc::new(PipeRegistry::new()), &limits)
+            .await
+            .expect_err("tight budget must fail");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
+        assert!(limits.cancel.is_cancelled());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn given_shared_budget_when_chunks_and_collect_run_then_operators_and_vm_share_cap() {
+        let f = Arc::new(
+            declare(
+                "chunks_collect_budget",
+                r#"(fn []
+                     (let [mk (fn [_] "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+                       (pipe/collect
+                         (pipe/chunks
+                           (pipe/map (pipe/from_list '(1 2 3 4 5 6 7 8)) mk)
+                           4))))"#,
+            )
+            .expect("chunks_collect_budget declares"),
+        );
+        let StepResult::Pipe { terminal, .. } = f
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+
+        let generous = TrackingBudget::new(1024 * 1024);
+        let limits =
+            PipeLimits::new().with_budget(Arc::clone(&generous) as Arc<dyn Budget + Send + Sync>);
+        let val = run_terminal(
+            Arc::clone(&f),
+            &terminal,
+            Arc::new(PipeRegistry::new()),
+            &limits,
+        )
+        .await
+        .expect("generous budget succeeds");
+        assert!(matches!(val, Value::List(_)));
+        assert!(generous.peak() > 0, "expected budget to be charged");
+        assert_eq!(generous.used(), 0, "all bytes must be released");
+
+        let tight = TrackingBudget::new(generous.peak() / 2);
+        let tight_limits =
+            PipeLimits::new().with_budget(Arc::clone(&tight) as Arc<dyn Budget + Send + Sync>);
+        let err = run_terminal(f, &terminal, Arc::new(PipeRegistry::new()), &tight_limits)
+            .await
+            .expect_err("half-peak budget must fail");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
+        assert_eq!(tight.used(), 0, "all bytes must be released on error");
+    }
+
+    #[tokio::test]
+    async fn given_with_max_memory_bytes_when_collect_exceeds_pipe_wide_cap_then_returns_memory_exceeded()
+     {
+        let f = Arc::new(
+            declare(
+                "max_mem_pipe_wide",
+                r#"(fn []
+                     (let [mk (fn [_] "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
+                       (pipe/collect
+                         (pipe/map (pipe/from_list '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) mk))))"#,
+            )
+            .expect("max_mem_pipe_wide declares"),
+        );
+        let StepResult::Pipe { terminal, .. } = f
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+
+        let limits = PipeLimits::new().with_max_memory_bytes(256);
+        let err = run_terminal(f, &terminal, Arc::new(PipeRegistry::new()), &limits)
+            .await
+            .expect_err("pipe-wide cap must fail during collect");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
     }
 }
