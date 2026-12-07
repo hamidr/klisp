@@ -1,7 +1,7 @@
 ---
 id: ADR-029
 title: Order-independent helper compilation and compile-time Diagnostic source attribution
-status: proposed
+status: accepted
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Add declare_with_helpers and Diagnostic.source for order-independent helper builds and include error attribution
@@ -50,17 +50,19 @@ Extend `Diagnostic` with optional source attribution and expose
    - Populate `Diagnostic.source` as:
      - `Some(source_name)` for errors in `declare_with_helpers` (naming `name`,
        `helper_name`, or an `include` target), `declare_module` (naming the
-       module or an `include` target), and `include`d files in `declare_with`.
-     - `None` for single-source `declare`, `declare_with` (error in the main
-       body), `parse_form`, and `scan_balanced_form`.
+       module or an `include` target), and `include`d files in `declare_with`
+       and `free_symbols`.
+     - `None` for single-source `declare`, `declare_with` and `free_symbols`
+       (error in the main body), `parse_form`, and `scan_balanced_form`.
 2. **Public entrypoint (`src/module.rs`, `src/lib.rs`, `#[cfg(feature = "modules")]`).**
    - Expose:
      `pub fn declare_with_helpers<'a, I>(dialect: &Dialect, name: &str, source: &str, helpers: I) -> Result<CompiledFn, Diagnostic>`
      where `I: IntoIterator<Item = (&'a str, &'a str)>`.
    - `source` and each `helper_source` use the same single-function declaration
-     shape as `declare_with` (a function/role form plus optional `include` and
-     `defsyntax` when enabled), each parsed in its own 1-based `(line, col)`
-     coordinate frame without synthetic `(def ...)` wrapping.
+     shape as `declare_with` (a function/role form plus optional `include`,
+     `deftype`, `defdata`, and `defsyntax` when enabled), each parsed in its
+     own 1-based `(line, col)` coordinate frame without synthetic `(def ...)`
+     wrapping.
    - Helpers may be supplied in arbitrary order and participate in `klisp`'s
      existing module cross-call and mutual-recursion rules (`scc_order`).
    - Polymorphic helpers are permitted (matching private helpers in
