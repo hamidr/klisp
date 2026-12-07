@@ -264,6 +264,105 @@ fn memory_context(budget: Arc<dyn Budget + Send + Sync>) -> Arc<MemoryContext> {
     )
 }
 
+pub(crate) struct BudgetGuard {
+    budget: Option<Arc<dyn Budget + Send + Sync>>,
+    charged: usize,
+}
+
+impl BudgetGuard {
+    pub(crate) fn new(budget: Option<Arc<dyn Budget + Send + Sync>>) -> Self {
+        Self { budget, charged: 0 }
+    }
+
+    pub(crate) fn charge(&mut self, bytes: usize, cancel: &CancelToken) -> Result<(), PipeError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(budget) = &self.budget else {
+            return Ok(());
+        };
+        match budget.charge(bytes) {
+            Ok(()) => {
+                self.charged = self.charged.saturating_add(bytes);
+                Ok(())
+            }
+            Err(BudgetExceeded) => {
+                cancel.cancel();
+                Err(PipeError::MemoryExceeded)
+            }
+        }
+    }
+
+    pub(crate) fn set_bytes(
+        &mut self,
+        target: usize,
+        cancel: &CancelToken,
+    ) -> Result<(), PipeError> {
+        if self.budget.is_none() {
+            return Ok(());
+        }
+        if target > self.charged {
+            self.charge(target - self.charged, cancel)
+        } else if target < self.charged {
+            let delta = self.charged - target;
+            if let Some(budget) = &self.budget {
+                budget.release(delta);
+            }
+            self.charged = target;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        if self.charged > 0 {
+            if let Some(budget) = &self.budget {
+                budget.release(self.charged);
+            }
+            self.charged = 0;
+        }
+    }
+}
+
+fn values_heap_bytes(values: &[Value]) -> usize {
+    values
+        .iter()
+        .fold(0usize, |acc, v| acc.saturating_add(v.heap_bytes()))
+}
+
+struct ScanState {
+    acc: Value,
+    guard: BudgetGuard,
+    init_charged: bool,
+}
+
+impl ScanState {
+    fn new(acc: Value, budget: Option<Arc<dyn Budget + Send + Sync>>) -> Self {
+        Self {
+            acc,
+            guard: BudgetGuard::new(budget),
+            init_charged: false,
+        }
+    }
+
+    fn ensure_init_charged(&mut self, cancel: &CancelToken) -> Result<(), PipeError> {
+        if !self.init_charged {
+            self.guard.set_bytes(self.acc.heap_bytes(), cancel)?;
+            self.init_charged = true;
+        }
+        Ok(())
+    }
+}
+
+impl Clone for ScanState {
+    fn clone(&self) -> Self {
+        Self::new(self.acc.clone(), self.guard.budget.clone())
+    }
+}
+
 /// Typed klisp `fail` payload carried directly inside [`PipeError::Custom`].
 #[derive(Debug, Clone)]
 pub struct StageFailureError(pub Value);
@@ -428,6 +527,7 @@ fn eval_io_func<'a>(
         let mut sub_journal = Journal::new();
         let mut elem_fuel_spent = 0u64;
         let shared_budget = state.resolved_budget(&limits);
+        let mut journal_guard = BudgetGuard::new(shared_budget.clone());
         loop {
             if state.total_fuel() > limits.max_total_fuel {
                 limits.cancel.cancel();
@@ -466,9 +566,20 @@ fn eval_io_func<'a>(
                         )));
                     };
                     let fut = (handler)(command.args.clone());
+                    let args_bytes = values_heap_bytes(&command.args);
                     match fut.await {
-                        Ok(res) => sub_journal.push(command.name, command.args, res),
-                        Err(err) => sub_journal.push_error(command.name, command.args, err),
+                        Ok(res) => {
+                            journal_guard.charge(
+                                args_bytes.saturating_add(res.heap_bytes()),
+                                &limits.cancel,
+                            )?;
+                            sub_journal.push(command.name, command.args, res);
+                        }
+                        Err(err) => {
+                            journal_guard
+                                .charge(args_bytes.saturating_add(err.len()), &limits.cancel)?;
+                            sub_journal.push_error(command.name, command.args, err);
+                        }
                     }
                 }
                 Ok(StepResult::Pipe { terminal, .. }) => {
@@ -497,14 +608,28 @@ fn eval_io_func<'a>(
                             "nested pipe terminal task ended without a result",
                         )),
                     };
+                    let args_bytes = values_heap_bytes(&jcmd.args);
                     match outcome {
-                        Ok(res) => sub_journal.push(jcmd.name, jcmd.args, res),
+                        Ok(res) => {
+                            journal_guard.charge(
+                                args_bytes.saturating_add(res.heap_bytes()),
+                                &limits.cancel,
+                            )?;
+                            sub_journal.push(jcmd.name, jcmd.args, res);
+                        }
                         Err(err) => match err.downcast::<StageFailureError>() {
                             Ok(StageFailureError(fail_val)) => {
+                                journal_guard.charge(
+                                    args_bytes.saturating_add(fail_val.heap_bytes()),
+                                    &limits.cancel,
+                                )?;
                                 sub_journal.push_failed(jcmd.name, jcmd.args, fail_val);
                             }
                             Err(err) => {
-                                sub_journal.push_error(jcmd.name, jcmd.args, err.to_string());
+                                let msg = err.to_string();
+                                journal_guard
+                                    .charge(args_bytes.saturating_add(msg.len()), &limits.cancel)?;
+                                sub_journal.push_error(jcmd.name, jcmd.args, msg);
                             }
                         },
                     }
@@ -1425,27 +1550,44 @@ fn lower_stage(
             }
         }
         PipeStage::Scan { init, step } => {
-            let init = init.clone();
+            let init = ScanState::new(init.clone(), st.resolved_budget(&lim));
             let step = step.clone();
             if compiled.func_has_effects(&step) {
                 let registry = Arc::clone(registry);
-                up.eval_scan(init, move |acc, elem| {
+                up.eval_scan(init, move |mut scan_state, elem| {
                     let compiled = Arc::clone(&compiled);
                     let step = step.clone();
                     let registry = Arc::clone(&registry);
                     let lim = lim.clone();
                     let st = Arc::clone(&st);
                     async move {
-                        let next = eval_io_func(compiled, step, vec![acc, elem], registry, lim, st)
-                            .await?;
-                        Ok((next.clone(), next))
+                        scan_state.ensure_init_charged(&lim.cancel)?;
+                        let next = eval_io_func(
+                            compiled,
+                            step,
+                            vec![scan_state.acc.clone(), elem],
+                            registry,
+                            lim.clone(),
+                            st,
+                        )
+                        .await?;
+                        scan_state.guard.set_bytes(next.heap_bytes(), &lim.cancel)?;
+                        scan_state.acc = next.clone();
+                        Ok((scan_state, next))
                     }
                 })
             } else {
-                up.try_scan(init, move |acc_state, elem| {
-                    let next =
-                        eval_pure_func(&compiled, &step, &[acc_state.clone(), elem], &lim, &st)?;
-                    *acc_state = next.clone();
+                up.try_scan(init, move |scan_state, elem| {
+                    scan_state.ensure_init_charged(&lim.cancel)?;
+                    let next = eval_pure_func(
+                        &compiled,
+                        &step,
+                        &[scan_state.acc.clone(), elem],
+                        &lim,
+                        &st,
+                    )?;
+                    scan_state.guard.set_bytes(next.heap_bytes(), &lim.cancel)?;
+                    scan_state.acc = next.clone();
                     Ok(next)
                 })
             }
@@ -1577,16 +1719,32 @@ async fn run_terminal_with_state(
             let step = step.clone();
             let lim = limits.clone();
             let st = Arc::clone(&state);
+            let mut guard = BudgetGuard::new(st.resolved_budget(&lim));
+            guard.set_bytes(init.heap_bytes(), &lim.cancel)?;
             if compiled.func_has_effects(&step) {
-                up.eval_fold(init, move |acc, item| {
-                    let compiled = Arc::clone(&compiled);
-                    let step = step.clone();
-                    let registry = Arc::clone(&registry);
-                    let lim = lim.clone();
-                    let st = Arc::clone(&st);
-                    eval_io_func(compiled, step, vec![acc, item], registry, lim, st)
-                })
-                .await
+                let (acc, _guard) = up
+                    .eval_fold((init, guard), move |(acc, mut guard), item| {
+                        let compiled = Arc::clone(&compiled);
+                        let step = step.clone();
+                        let registry = Arc::clone(&registry);
+                        let lim = lim.clone();
+                        let st = Arc::clone(&st);
+                        async move {
+                            let next = eval_io_func(
+                                compiled,
+                                step,
+                                vec![acc, item],
+                                registry,
+                                lim.clone(),
+                                st,
+                            )
+                            .await?;
+                            guard.set_bytes(next.heap_bytes(), &lim.cancel)?;
+                            Ok((next, guard))
+                        }
+                    })
+                    .await?;
+                Ok(acc)
             } else {
                 up.try_fold_chunks(Ok(init), move |acc_res, chunk| {
                     let mut acc = match acc_res {
@@ -1595,7 +1753,12 @@ async fn run_terminal_with_state(
                     };
                     for item in chunk {
                         match eval_pure_func(&compiled, &step, &[acc, item], &lim, &st) {
-                            Ok(next) => acc = next,
+                            Ok(next) => {
+                                if let Err(e) = guard.set_bytes(next.heap_bytes(), &lim.cancel) {
+                                    return std::ops::ControlFlow::Break(Err(e));
+                                }
+                                acc = next;
+                            }
                             Err(e) => return std::ops::ControlFlow::Break(Err(e)),
                         }
                     }
@@ -3412,5 +3575,361 @@ mod tests {
             matches!(err, PipeError::MemoryExceeded),
             "expected PipeError::MemoryExceeded, got {err:?}"
         );
+    }
+
+    fn string_items_registry(count: usize, bytes_each: usize) -> Arc<PipeRegistry> {
+        let payload = "a".repeat(bytes_each);
+        Arc::new(
+            PipeRegistry::new()
+                .with_source("items", move |_| {
+                    let items = vec![Value::text(&payload); count];
+                    Ok(Pipe::from_iter(items))
+                })
+                .with_command("noop", |_| async move { Ok(Value::Int(0)) })
+                .with_command("blob", move |_| async move {
+                    Ok(Value::text(&"b".repeat(bytes_each)))
+                }),
+        )
+    }
+
+    fn step_to_terminal(name: &str, src: &str) -> (Arc<CompiledFn>, PipeTerminal) {
+        let dialect = Dialect::new()
+            .pipe_source(CommandSig::new(
+                "items",
+                vec![],
+                CommandType::Scalar(BoundaryType::Text),
+            ))
+            .command(CommandSig::new(
+                "noop",
+                vec![],
+                CommandType::Scalar(BoundaryType::Int),
+            ))
+            .command(CommandSig::new(
+                "blob",
+                vec![],
+                CommandType::Scalar(BoundaryType::Text),
+            ));
+        let f = Arc::new(declare_with(&dialect, name, src).expect("test program declares"));
+        let StepResult::Pipe { terminal, .. } = f
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+        (f, terminal)
+    }
+
+    #[tokio::test]
+    async fn given_fold_pure_accumulator_when_growing_past_budget_then_returns_memory_exceeded_and_releases()
+     {
+        let (f, terminal) = step_to_terminal(
+            "fold_pure_budget",
+            r#"(fn []
+                 (pipe/fold (items) '() (fn [acc x] (cons x acc))))"#,
+        );
+        let registry = string_items_registry(12, 64);
+
+        let generous = TrackingBudget::new(1024 * 1024);
+        let limits =
+            PipeLimits::new().with_budget(Arc::clone(&generous) as Arc<dyn Budget + Send + Sync>);
+        let val = run_terminal(Arc::clone(&f), &terminal, Arc::clone(&registry), &limits)
+            .await
+            .expect("generous budget succeeds");
+        assert!(matches!(val, Value::List(_)));
+        assert!(
+            generous.peak() >= 12 * 64,
+            "expected fold accumulator peak >= 768, got {}",
+            generous.peak()
+        );
+        assert_eq!(
+            generous.used(),
+            0,
+            "all bytes must be released on completion"
+        );
+
+        let tight = TrackingBudget::new(384);
+        let tight_limits =
+            PipeLimits::new().with_budget(Arc::clone(&tight) as Arc<dyn Budget + Send + Sync>);
+        let err = run_terminal(f, &terminal, registry, &tight_limits)
+            .await
+            .expect_err("tight budget must fail fold");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
+        assert!(tight_limits.cancel.is_cancelled());
+        assert_eq!(tight.used(), 0, "all bytes must be released on error");
+    }
+
+    #[tokio::test]
+    async fn given_fold_effectful_accumulator_when_growing_past_budget_then_returns_memory_exceeded_and_releases()
+     {
+        let (f, terminal) = step_to_terminal(
+            "fold_io_budget",
+            r#"(fn []
+                 (pipe/fold (items) '()
+                   (fn [acc x] (let [_ (noop)] (cons x acc)))))"#,
+        );
+        let registry = string_items_registry(12, 64);
+
+        let generous = TrackingBudget::new(1024 * 1024);
+        let limits =
+            PipeLimits::new().with_budget(Arc::clone(&generous) as Arc<dyn Budget + Send + Sync>);
+        let val = run_terminal(Arc::clone(&f), &terminal, Arc::clone(&registry), &limits)
+            .await
+            .expect("generous budget succeeds");
+        assert!(matches!(val, Value::List(_)));
+        assert!(
+            generous.peak() >= 12 * 64,
+            "expected effectful fold accumulator peak >= 768, got {}",
+            generous.peak()
+        );
+        assert_eq!(
+            generous.used(),
+            0,
+            "all bytes must be released on completion"
+        );
+
+        let tight = TrackingBudget::new(384);
+        let tight_limits =
+            PipeLimits::new().with_budget(Arc::clone(&tight) as Arc<dyn Budget + Send + Sync>);
+        let err = run_terminal(f, &terminal, registry, &tight_limits)
+            .await
+            .expect_err("tight budget must fail effectful fold");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
+        assert!(tight_limits.cancel.is_cancelled());
+        assert_eq!(tight.used(), 0, "all bytes must be released on error");
+    }
+
+    #[tokio::test]
+    async fn given_scan_pure_and_effectful_when_growing_past_budget_or_early_take_then_enforces_cap_and_releases()
+     {
+        let cases = [
+            (
+                "scan_pure_full",
+                r#"(fn []
+                     (pipe/count
+                       (pipe/scan (items) '() (fn [acc x] (cons x acc)))))"#,
+                "scan_pure_take",
+                r#"(fn []
+                     (pipe/count
+                       (pipe/take
+                         (pipe/scan (items) '() (fn [acc x] (cons x acc)))
+                         3)))"#,
+            ),
+            (
+                "scan_io_full",
+                r#"(fn []
+                     (pipe/count
+                       (pipe/scan (items) '()
+                         (fn [acc x] (let [_ (noop)] (cons x acc))))))"#,
+                "scan_io_take",
+                r#"(fn []
+                     (pipe/count
+                       (pipe/take
+                         (pipe/scan (items) '()
+                           (fn [acc x] (let [_ (noop)] (cons x acc))))
+                         3)))"#,
+            ),
+        ];
+
+        let registry = string_items_registry(12, 64);
+
+        for (full_name, full_src, take_name, take_src) in cases {
+            let (f_full, term_full) = step_to_terminal(full_name, full_src);
+            let generous = TrackingBudget::new(1024 * 1024);
+            let limits = PipeLimits::new()
+                .with_budget(Arc::clone(&generous) as Arc<dyn Budget + Send + Sync>);
+            let val = run_terminal(
+                Arc::clone(&f_full),
+                &term_full,
+                Arc::clone(&registry),
+                &limits,
+            )
+            .await
+            .expect("generous scan succeeds");
+            assert_eq!(val, Value::Int(12), "{full_name}");
+            assert!(
+                generous.peak() >= 12 * 64,
+                "{full_name}: expected peak >= 768, got {}",
+                generous.peak()
+            );
+            assert_eq!(generous.used(), 0, "{full_name}: released on completion");
+
+            let tight = TrackingBudget::new(384);
+            let tight_limits =
+                PipeLimits::new().with_budget(Arc::clone(&tight) as Arc<dyn Budget + Send + Sync>);
+            let err = run_terminal(f_full, &term_full, Arc::clone(&registry), &tight_limits)
+                .await
+                .expect_err("tight budget must fail scan");
+            assert!(
+                matches!(err, PipeError::MemoryExceeded),
+                "{full_name}: expected PipeError::MemoryExceeded, got {err:?}"
+            );
+            assert!(tight_limits.cancel.is_cancelled(), "{full_name}");
+            assert_eq!(tight.used(), 0, "{full_name}: released on error");
+
+            let (f_take, term_take) = step_to_terminal(take_name, take_src);
+            let early = TrackingBudget::new(1024 * 1024);
+            let early_limits =
+                PipeLimits::new().with_budget(Arc::clone(&early) as Arc<dyn Budget + Send + Sync>);
+            let val = run_terminal(f_take, &term_take, Arc::clone(&registry), &early_limits)
+                .await
+                .expect("early take scan succeeds");
+            assert_eq!(val, Value::Int(3), "{take_name}");
+            assert!(
+                early.peak() >= 3 * 64,
+                "{take_name}: expected peak >= 192, got {}",
+                early.peak()
+            );
+            assert_eq!(early.used(), 0, "{take_name}: released on early take drop");
+        }
+    }
+
+    #[tokio::test]
+    async fn given_eval_io_func_sub_journal_when_entries_exceed_budget_then_returns_memory_exceeded_and_releases()
+     {
+        let (f, terminal) = step_to_terminal(
+            "io_sub_journal_budget",
+            r#"(fn []
+                 (pipe/count
+                   (pipe/map (pipe/from_list '(1))
+                     (fn [_]
+                       (let [_ (blob) _ (blob) _ (blob) _ (blob)
+                             _ (blob) _ (blob) _ (blob) _ (blob)]
+                         1)))))"#,
+        );
+
+        let generous = TrackingBudget::new(1024 * 1024);
+        let observed_during_await = Arc::new(AtomicUsize::new(0));
+        let obs_clone = Arc::clone(&observed_during_await);
+        let gen_clone = Arc::clone(&generous);
+        let registry = Arc::new(PipeRegistry::new().with_command("blob", move |_| {
+            let obs_clone = Arc::clone(&obs_clone);
+            let gen_clone = Arc::clone(&gen_clone);
+            async move {
+                obs_clone.fetch_max(gen_clone.used(), Ordering::Relaxed);
+                Ok(Value::text(&"b".repeat(128)))
+            }
+        }));
+        let limits =
+            PipeLimits::new().with_budget(Arc::clone(&generous) as Arc<dyn Budget + Send + Sync>);
+        let val = run_terminal(Arc::clone(&f), &terminal, registry, &limits)
+            .await
+            .expect("generous budget succeeds");
+        assert_eq!(val, Value::Int(1));
+        assert!(
+            observed_during_await.load(Ordering::Relaxed) >= 7 * 128,
+            "expected live sub_journal charge >= 896 during handler await, got {}",
+            observed_during_await.load(Ordering::Relaxed)
+        );
+        assert_eq!(
+            generous.used(),
+            0,
+            "all bytes must be released on completion"
+        );
+
+        let tight = TrackingBudget::new(512);
+        let tight_registry = string_items_registry(1, 128);
+        let tight_limits =
+            PipeLimits::new().with_budget(Arc::clone(&tight) as Arc<dyn Budget + Send + Sync>);
+        let err = run_terminal(f, &terminal, tight_registry, &tight_limits)
+            .await
+            .expect_err("tight budget must fail sub_journal growth");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
+        assert!(tight_limits.cancel.is_cancelled());
+        assert_eq!(tight.used(), 0, "all bytes must be released on error");
+    }
+
+    #[test]
+    fn given_budget_guard_when_charging_shrinking_overshooting_and_dropping_then_tracks_exact_bytes()
+     {
+        let budget = TrackingBudget::new(100);
+        let cancel = CancelToken::new();
+        {
+            let mut guard =
+                BudgetGuard::new(Some(Arc::clone(&budget) as Arc<dyn Budget + Send + Sync>));
+            guard.charge(0, &cancel).expect("zero charge is a no-op");
+            assert_eq!(budget.used(), 0);
+
+            guard.charge(40, &cancel).expect("charge 40");
+            assert_eq!(budget.used(), 40);
+
+            guard.set_bytes(70, &cancel).expect("grow to 70");
+            assert_eq!(budget.used(), 70);
+
+            guard.set_bytes(70, &cancel).expect("same target is no-op");
+            assert_eq!(budget.used(), 70);
+
+            guard.set_bytes(25, &cancel).expect("shrink to 25");
+            assert_eq!(budget.used(), 25);
+
+            let err = guard
+                .set_bytes(120, &cancel)
+                .expect_err("overshoot must fail");
+            assert!(matches!(err, PipeError::MemoryExceeded));
+            assert!(cancel.is_cancelled());
+            assert_eq!(budget.used(), 25, "prior charge remains live until drop");
+        }
+        assert_eq!(budget.used(), 0, "drop must release all remaining bytes");
+
+        let mut none_guard = BudgetGuard::new(None);
+        let none_cancel = CancelToken::new();
+        none_guard.charge(1000, &none_cancel).expect("none charge");
+        none_guard
+            .set_bytes(500, &none_cancel)
+            .expect("none set_bytes");
+        assert!(!none_cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn given_eval_io_func_when_command_errors_or_future_drops_then_sub_journal_releases_bytes()
+     {
+        let dialect = Dialect::new().command(CommandSig::new(
+            "fail_cmd",
+            vec![],
+            CommandType::Scalar(BoundaryType::Text),
+        ));
+        let f = Arc::new(
+            declare_with(
+                &dialect,
+                "io_sub_journal_err",
+                r#"(fn []
+                     (pipe/count
+                       (pipe/map (pipe/from_list '(1))
+                         (fn [_] (let [_ (fail_cmd)] 1)))))"#,
+            )
+            .expect("declares"),
+        );
+        let StepResult::Pipe { terminal, .. } = f
+            .step(&[], &Journal::new(), &ChainLimits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+
+        let tight = TrackingBudget::new(64);
+        let registry = Arc::new(
+            PipeRegistry::new().with_command("fail_cmd", |_| async move { Err("e".repeat(128)) }),
+        );
+        let limits =
+            PipeLimits::new().with_budget(Arc::clone(&tight) as Arc<dyn Budget + Send + Sync>);
+        let err = run_terminal(f, &terminal, registry, &limits)
+            .await
+            .expect_err("oversized error string in sub_journal must fail");
+        assert!(
+            matches!(err, PipeError::MemoryExceeded),
+            "expected PipeError::MemoryExceeded, got {err:?}"
+        );
+        assert!(limits.cancel.is_cancelled());
+        assert_eq!(tight.used(), 0, "all bytes must be released on error");
     }
 }
