@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 004
 
-**Next ADR number:** 029
+**Next ADR number:** 030
 
 ## PRDs
 
@@ -48,3 +48,4 @@ document, then regenerate.
 | [ADR-026](architecture/ADR-026-definition-site-macro-hygiene.md) | Definition-site macro hygiene via origin-tagged template symbols | implemented | 8/8 | ADR-002, ADR-003, ADR-023 | Free symbols in macro templates resolve at their definition origin, preventing caller shadowing from hijacking macros |  |
 | [ADR-027](architecture/ADR-027-defsig-top-level-function-signatures.md) | Top-level defsig function signatures with rigid type variables | implemented | 8/8 | ADR-003, ADR-018, ADR-019, ADR-020, ADR-021, ADR-023 | Add Haskell-style top-level (defsig name [P...] -> R) signatures with function types and rigid type variables |  |
 | [ADR-028](architecture/ADR-028-dialect-aware-free-symbol-discovery.md) | Dialect-aware free-symbol discovery via permissive lowering | proposed | -- | ADR-002, ADR-010, ADR-020, ADR-021, ADR-022, ADR-026 | Add klisp::free_symbols reusing Lower in permissive mode to report unbound value symbols without scope-walker drift |  |
+| [ADR-029](architecture/ADR-029-multi-source-helper-compilation-and-diagnostic-attribution.md) | Order-independent helper compilation and compile-time Diagnostic source attribution | proposed | -- | ADR-003, ADR-010, ADR-022, ADR-027 | Add declare_with_helpers and Diagnostic.source for order-independent helper builds and include error attribution |  |
