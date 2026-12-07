@@ -1,7 +1,7 @@
 ---
 id: ADR-030
 title: End-to-end live shared memory budgets in klisp-lazyflow over lazyflow 0.15
-status: proposed
+status: accepted
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Adopt lazyflow 0.15 and wire a shared host Budget through klisp-lazyflow operators, VM calls, and accumulators
