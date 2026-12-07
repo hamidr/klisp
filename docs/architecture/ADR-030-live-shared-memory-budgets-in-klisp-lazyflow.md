@@ -1,7 +1,7 @@
 ---
 id: ADR-030
 title: End-to-end live shared memory budgets in klisp-lazyflow over lazyflow 0.15
-status: accepted
+status: implementing
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Adopt lazyflow 0.15 and wire a shared host Budget through klisp-lazyflow operators, VM calls, and accumulators
@@ -135,3 +135,12 @@ Run from the `klisp` repository root inside `nix develop -c ...`. A
 - **Static checks**: `cargo fmt --check`,
   `cargo clippy --manifest-path klisp-lazyflow/Cargo.toml --all-targets -- -D warnings`,
   and `docmeta-check docs` all pass cleanly.
+
+## Tasks
+
+- [ ] T1 Upgrade klisp-lazyflow to lazyflow 0.15.0 (6b427686), add PipeLimits.budget/with_budget with StreamBudgetState OnceLock resolution, wire KlispMemoryBudget + MemoryContext via Pipe::with_memory_budget and VM callbacks, and map CallError::Memory to PipeError::MemoryExceeded
+- [ ] T2 Add RAII BudgetGuard and wire accumulator accounting into PipeTerminal::Fold, PipeStage::Scan, and eval_io_func sub-journals (after: T1)
+- [ ] T3 Add shared_budget unit/concurrency tests in klisp-lazyflow and update docs/guide/upgrading.md and docs/guide/pipes.md (after: T2)
+- [ ] G1 Run cargo test --manifest-path klisp-lazyflow/Cargo.toml shared_budget (after: T3)
+- [ ] G2 Run klisp-lazyflow, klisp-spec --all-features, and klisp --all-features test suites (after: T3)
+- [ ] G3 Run cargo fmt --check, cargo clippy on klisp-lazyflow, and docmeta-check docs (after: T3)
