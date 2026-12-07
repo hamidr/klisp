@@ -3944,6 +3944,7 @@ mod shared_budget {
     use klisp::{
         BoundaryType, CommandSig, CommandType, Dialect, Journal, Value, declare, declare_with,
     };
+    use std::sync::atomic::AtomicBool;
 
     struct TrackingBudget {
         cap: usize,
@@ -4574,14 +4575,47 @@ mod shared_budget {
         );
     }
 
+    fn arrive_once(gate: &tokio::sync::watch::Sender<usize>, arrived: &AtomicBool) {
+        if !arrived.swap(true, Ordering::SeqCst) {
+            gate.send_modify(|n| *n += 1);
+        }
+    }
+
+    fn gated_items_registry(
+        gate: tokio::sync::watch::Sender<usize>,
+        arrived: Arc<AtomicBool>,
+        parties: usize,
+    ) -> Arc<PipeRegistry> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        Arc::new(
+            PipeRegistry::new()
+                .with_source("items", move |_| {
+                    Ok(Pipe::from_iter(vec![Value::text(&"z".repeat(128)); 8]))
+                })
+                .with_command("noop", move |_| {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let gate = gate.clone();
+                    let arrived = Arc::clone(&arrived);
+                    async move {
+                        if call == 1 {
+                            arrive_once(&gate, &arrived);
+                            let mut rx = gate.subscribe();
+                            let _ = rx.wait_for(|n| *n >= parties).await.map(|_| ());
+                        }
+                        Ok(Value::Int(0))
+                    }
+                }),
+        )
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_pipes_sharing_atomic_budget_never_exceed_cap_and_return_to_zero() {
+        const PIPES: usize = 8;
         let (f, terminal) = step_to_terminal(
             "concurrent_pipe",
             r#"(fn []
-                 (pipe/collect
-                   (pipe/map (items)
-                     (fn [x] (let [_ (noop)] x)))))"#,
+                 (pipe/fold (items) '()
+                   (fn [acc x] (let [_ (noop)] (cons x acc)))))"#,
         );
         let registry = items_registry(8, 128);
 
@@ -4600,9 +4634,9 @@ mod shared_budget {
 
         let generous_cap = single_peak * 16;
         let shared = TrackingBudget::new(generous_cap);
-        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let barrier = Arc::new(tokio::sync::Barrier::new(PIPES));
         let mut join_set = tokio::task::JoinSet::new();
-        for _ in 0..8 {
+        for _ in 0..PIPES {
             let f = Arc::clone(&f);
             let terminal = terminal.clone();
             let registry = Arc::clone(&registry);
@@ -4623,27 +4657,19 @@ mod shared_budget {
 
         let tight_cap = single_peak.saturating_add(128);
         let contended = TrackingBudget::new(tight_cap);
-        let barrier = Arc::new(tokio::sync::Barrier::new(8));
-        let slow_registry = Arc::new(
-            PipeRegistry::new()
-                .with_source("items", move |_| {
-                    Ok(Pipe::from_iter(vec![Value::text(&"z".repeat(128)); 8]))
-                })
-                .with_command("noop", |_| async move {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    Ok(Value::Int(0))
-                }),
-        );
+        let (gate, _) = tokio::sync::watch::channel(0usize);
         let mut join_set = tokio::task::JoinSet::new();
-        for _ in 0..8 {
+        for _ in 0..PIPES {
+            let arrived = Arc::new(AtomicBool::new(false));
+            let registry = gated_items_registry(gate.clone(), Arc::clone(&arrived), PIPES);
             let f = Arc::clone(&f);
             let terminal = terminal.clone();
-            let registry = Arc::clone(&slow_registry);
             let contended = Arc::clone(&contended);
-            let barrier = Arc::clone(&barrier);
+            let gate = gate.clone();
             join_set.spawn(async move {
-                barrier.wait().await;
-                run_terminal(f, &terminal, registry, &limits_with(&contended)).await
+                let res = run_terminal(f, &terminal, registry, &limits_with(&contended)).await;
+                arrive_once(&gate, &arrived);
+                res
             });
         }
         let mut oom_count = 0usize;
