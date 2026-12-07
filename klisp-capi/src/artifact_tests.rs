@@ -3,7 +3,7 @@ use std::ptr;
 use klisp::{ArtifactError, Limits, SourceLimits, Value};
 
 use super::*;
-use crate::call::klisp_call;
+use crate::call::klisp_compiled_fn_call;
 use crate::compiled_fn::tests::{Compiled, Failure, declared, produced, text};
 use crate::status::{KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_OK};
 use crate::string::{klisp_string_free, klisp_string_get_text};
@@ -103,7 +103,7 @@ fn called(compiled: &Compiled, args: &[Value]) -> Value {
     let handles: Vec<*mut klisp_value> = args.iter().cloned().map(klisp_value::into_raw).collect();
     let mut out = ptr::null_mut();
     let status = unsafe {
-        klisp_call(
+        klisp_compiled_fn_call(
             compiled.0,
             handles.as_ptr().cast(),
             handles.len(),

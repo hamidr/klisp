@@ -84,8 +84,8 @@ pub const KLISP_CALL_ERROR_RESULT_TYPE: klisp_call_error = 8;
 pub const KLISP_CALL_ERROR_JOURNAL: klisp_call_error = 9;
 
 /// The function body failed, such as a too-deep recursion or an `io`
-/// function given to `klisp_call`; the error carries the source position
-/// when known and any source attribution.
+/// function given to `klisp_compiled_fn_call`; the error carries the source
+/// position when known and any source attribution.
 pub const KLISP_CALL_ERROR_BODY: klisp_call_error = 10;
 
 /// A call error variant this header does not name, from a newer klisp. Its

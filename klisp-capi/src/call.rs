@@ -44,7 +44,7 @@ use crate::value::{klisp_value, values_arg};
 /// `out_result`, `out_fuel_used` and `out_error` are null or valid for one
 /// write each.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn klisp_call(
+pub unsafe extern "C" fn klisp_compiled_fn_call(
     function: *const klisp_compiled_fn,
     args: *const *const klisp_value,
     len: usize,

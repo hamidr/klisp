@@ -114,7 +114,7 @@ fn call_raw(
     let mut fuel_used = u64::MAX;
     let mut error = ptr::dangling_mut();
     let status = unsafe {
-        klisp_call(
+        klisp_compiled_fn_call(
             function,
             args,
             len,
@@ -517,7 +517,7 @@ fn given_null_outputs_when_called_then_a_null_result_is_refused_and_a_null_fuel_
     let mut fuel_used = 9;
     let mut error = ptr::null_mut();
     let status = unsafe {
-        klisp_call(
+        klisp_compiled_fn_call(
             compiled.0,
             args.ptr(),
             2,
@@ -533,7 +533,7 @@ fn given_null_outputs_when_called_then_a_null_result_is_refused_and_a_null_fuel_
     assert_eq!(fuel_used, 0);
     let mut out = ptr::null_mut();
     let status = unsafe {
-        klisp_call(
+        klisp_compiled_fn_call(
             compiled.0,
             args.ptr(),
             2,
@@ -593,7 +593,7 @@ fn given_one_function_and_shared_limits_when_many_threads_call_it_then_results_c
                 scope.spawn(move || {
                     let mut out = ptr::null_mut();
                     let status = unsafe {
-                        klisp_call(
+                        klisp_compiled_fn_call(
                             function as *const klisp_compiled_fn,
                             arg_ptrs as *const *const klisp_value,
                             2,

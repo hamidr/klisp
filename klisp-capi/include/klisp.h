@@ -143,18 +143,19 @@ typedef struct klisp_error klisp_error;
 typedef struct klisp_form_info klisp_form_info;
 
 /**
- * What `klisp_call` runs under: fuel, recursion depth, a built-in memory
- * cap, and optional cancel and memory budget callbacks. Opaque and
- * mutable. Create one with `klisp_limits_new`, change it with the
- * `klisp_limits_set_*` setters, pass it to any number of calls and free it
- * with `klisp_limits_free`.
+ * What `klisp_compiled_fn_call` runs under: fuel, recursion depth, a
+ * built-in memory cap, and optional cancel and memory budget callbacks.
+ * Opaque and mutable. Create one with `klisp_limits_new`, change it with
+ * the `klisp_limits_set_*` setters, pass it to any number of calls and
+ * free it with `klisp_limits_free`.
  *
  * Thread rules: a setter or `klisp_limits_free` must not race with any
- * other use of the same handle. `klisp_call` only reads the handle, and
- * each call counts its memory cap afresh, so calls on several threads may
- * share one handle when its callbacks are safe to run concurrently with
- * the same `user_data`; otherwise use one handle per thread. Callbacks run
- * only on the thread that called `klisp_call`, during that call.
+ * other use of the same handle. `klisp_compiled_fn_call` only reads the
+ * handle, and each call counts its memory cap afresh, so calls on several
+ * threads may share one handle when its callbacks are safe to run
+ * concurrently with the same `user_data`; otherwise use one handle per
+ * thread. Callbacks run only on the thread that called
+ * `klisp_compiled_fn_call`, during that call.
  *
  * The limits borrow each callback's `user_data`: klisp never frees it, so
  * it needs no destructor; the host keeps it valid while a call may use it
@@ -264,9 +265,10 @@ typedef int32_t klisp_call_error;
  * A cancel check: called with the `user_data` given to
  * `klisp_limits_set_cancel` every few thousand evaluation steps of a call;
  * returning `true` stops the call with `KLISP_CALL_ERROR_CANCELLED`. It
- * runs only on the thread that called `klisp_call`, during that call, and
- * must not unwind. It may call klisp functions, including `klisp_call`
- * under other limits, but must not change the limits the outer call uses.
+ * runs only on the thread that called `klisp_compiled_fn_call`, during
+ * that call, and must not unwind. It may call klisp functions, including
+ * `klisp_compiled_fn_call` under other limits, but must not change the
+ * limits the outer call uses.
  */
 typedef bool (*klisp_cancel_fn)(void *user_data);
 
@@ -280,9 +282,9 @@ typedef bool (*klisp_budget_charge_fn)(void *user_data, size_t bytes);
 
 /**
  * A memory budget's release: called with the budget's `user_data` when a
- * call gives back `bytes` it was granted. By the time `klisp_call`
- * returns, every granted byte has been released. Same thread and reentry
- * rules as `klisp_cancel_fn`.
+ * call gives back `bytes` it was granted. By the time
+ * `klisp_compiled_fn_call` returns, every granted byte has been released.
+ * Same thread and reentry rules as `klisp_cancel_fn`.
  */
 typedef void (*klisp_budget_release_fn)(void *user_data, size_t bytes);
 
@@ -426,8 +428,8 @@ typedef int32_t klisp_value_kind;
 
 /**
  * The function body failed, such as a too-deep recursion or an `io`
- * function given to `klisp_call`; the error carries the source position
- * when known and any source attribution.
+ * function given to `klisp_compiled_fn_call`; the error carries the source
+ * position when known and any source attribution.
  */
 #define KLISP_CALL_ERROR_BODY 10
 
@@ -833,13 +835,13 @@ uint32_t klisp_features(void);
  * `out_result`, `out_fuel_used` and `out_error` are null or valid for one
  * write each.
  */
-klisp_status klisp_call(const klisp_compiled_fn *function,
-                        const klisp_value *const *args,
-                        size_t len,
-                        const klisp_limits *limits,
-                        klisp_value **out_result,
-                        uint64_t *out_fuel_used,
-                        klisp_error **out_error);
+klisp_status klisp_compiled_fn_call(const klisp_compiled_fn *function,
+                                    const klisp_value *const *args,
+                                    size_t len,
+                                    const klisp_limits *limits,
+                                    klisp_value **out_result,
+                                    uint64_t *out_fuel_used,
+                                    klisp_error **out_error);
 
 /**
  * Writes the function's declared name to `*out_text` and its length in
@@ -1381,9 +1383,9 @@ void klisp_error_free(klisp_error *error);
 
 /**
  * Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
- * memory cap, no cancel check and no memory budget: what `klisp_call`
- * uses when given `NULL` limits. Writes them to `*out_limits`; the caller
- * frees them with `klisp_limits_free`.
+ * memory cap, no cancel check and no memory budget: what
+ * `klisp_compiled_fn_call` uses when given `NULL` limits. Writes them to
+ * `*out_limits`; the caller frees them with `klisp_limits_free`.
  *
  * # Safety
  *

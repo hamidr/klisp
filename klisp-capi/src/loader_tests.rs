@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::*;
-use crate::call::klisp_call;
+use crate::call::klisp_compiled_fn_call;
 use crate::compiled_fn::tests::{Compiled, Failure};
 use crate::declare::tests::declared_with;
 use crate::dialect::tests::{Builder, Built, refused, succeeds};
@@ -191,7 +191,7 @@ fn call_with_21(compiled: &Compiled) -> i64 {
         klisp_value_new_int(21, &mut arg, ptr::null_mut());
         klisp_limits_new(&mut limits, ptr::null_mut());
         let args = [arg.cast_const()];
-        let status = klisp_call(
+        let status = klisp_compiled_fn_call(
             compiled.0,
             args.as_ptr(),
             1,

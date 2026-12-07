@@ -19,9 +19,10 @@ pub const KLISP_DEFAULT_MAX_DEPTH: usize = 250;
 /// A cancel check: called with the `user_data` given to
 /// `klisp_limits_set_cancel` every few thousand evaluation steps of a call;
 /// returning `true` stops the call with `KLISP_CALL_ERROR_CANCELLED`. It
-/// runs only on the thread that called `klisp_call`, during that call, and
-/// must not unwind. It may call klisp functions, including `klisp_call`
-/// under other limits, but must not change the limits the outer call uses.
+/// runs only on the thread that called `klisp_compiled_fn_call`, during
+/// that call, and must not unwind. It may call klisp functions, including
+/// `klisp_compiled_fn_call` under other limits, but must not change the
+/// limits the outer call uses.
 #[allow(non_camel_case_types)]
 pub type klisp_cancel_fn = Option<unsafe extern "C" fn(user_data: *mut c_void) -> bool>;
 
@@ -34,9 +35,9 @@ pub type klisp_budget_charge_fn =
     Option<unsafe extern "C" fn(user_data: *mut c_void, bytes: usize) -> bool>;
 
 /// A memory budget's release: called with the budget's `user_data` when a
-/// call gives back `bytes` it was granted. By the time `klisp_call`
-/// returns, every granted byte has been released. Same thread and reentry
-/// rules as `klisp_cancel_fn`.
+/// call gives back `bytes` it was granted. By the time
+/// `klisp_compiled_fn_call` returns, every granted byte has been released.
+/// Same thread and reentry rules as `klisp_cancel_fn`.
 #[allow(non_camel_case_types)]
 pub type klisp_budget_release_fn =
     Option<unsafe extern "C" fn(user_data: *mut c_void, bytes: usize)>;
@@ -54,18 +55,19 @@ struct HostBudget {
     user_data: *mut c_void,
 }
 
-/// What `klisp_call` runs under: fuel, recursion depth, a built-in memory
-/// cap, and optional cancel and memory budget callbacks. Opaque and
-/// mutable. Create one with `klisp_limits_new`, change it with the
-/// `klisp_limits_set_*` setters, pass it to any number of calls and free it
-/// with `klisp_limits_free`.
+/// What `klisp_compiled_fn_call` runs under: fuel, recursion depth, a
+/// built-in memory cap, and optional cancel and memory budget callbacks.
+/// Opaque and mutable. Create one with `klisp_limits_new`, change it with
+/// the `klisp_limits_set_*` setters, pass it to any number of calls and
+/// free it with `klisp_limits_free`.
 ///
 /// Thread rules: a setter or `klisp_limits_free` must not race with any
-/// other use of the same handle. `klisp_call` only reads the handle, and
-/// each call counts its memory cap afresh, so calls on several threads may
-/// share one handle when its callbacks are safe to run concurrently with
-/// the same `user_data`; otherwise use one handle per thread. Callbacks run
-/// only on the thread that called `klisp_call`, during that call.
+/// other use of the same handle. `klisp_compiled_fn_call` only reads the
+/// handle, and each call counts its memory cap afresh, so calls on several
+/// threads may share one handle when its callbacks are safe to run
+/// concurrently with the same `user_data`; otherwise use one handle per
+/// thread. Callbacks run only on the thread that called
+/// `klisp_compiled_fn_call`, during that call.
 ///
 /// The limits borrow each callback's `user_data`: klisp never frees it, so
 /// it needs no destructor; the host keeps it valid while a call may use it
@@ -203,9 +205,9 @@ unsafe fn change_limits(
 }
 
 /// Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
-/// memory cap, no cancel check and no memory budget: what `klisp_call`
-/// uses when given `NULL` limits. Writes them to `*out_limits`; the caller
-/// frees them with `klisp_limits_free`.
+/// memory cap, no cancel check and no memory budget: what
+/// `klisp_compiled_fn_call` uses when given `NULL` limits. Writes them to
+/// `*out_limits`; the caller frees them with `klisp_limits_free`.
 ///
 /// # Safety
 ///
