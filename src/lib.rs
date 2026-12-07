@@ -132,9 +132,9 @@ type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
     #[cfg(feature = "io")]
-    commands: Vec<CommandSig>,
+    commands: Arc<Vec<CommandSig>>,
     #[cfg(feature = "pipe")]
-    pub(crate) pipe_sources: Vec<CommandSig>,
+    pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
     #[cfg(feature = "macros")]
     preludes: Vec<String>,
     #[cfg(feature = "macros")]
@@ -201,7 +201,7 @@ impl Dialect {
     /// allowed in parameter positions and rejected in return position.
     #[cfg(feature = "io")]
     pub fn command(mut self, sig: CommandSig) -> Self {
-        self.commands.push(sig);
+        Arc::make_mut(&mut self.commands).push(sig);
         self
     }
 
@@ -218,7 +218,7 @@ impl Dialect {
     /// in the stream element return type.
     #[cfg(feature = "pipe")]
     pub fn pipe_source(mut self, sig: CommandSig) -> Self {
-        self.pipe_sources.push(sig);
+        Arc::make_mut(&mut self.pipe_sources).push(sig);
         self
     }
 
@@ -694,11 +694,11 @@ pub fn free_symbols(
         free.remove(builtin);
     }
     #[cfg(feature = "io")]
-    for cmd in &dialect.commands {
+    for cmd in dialect.commands.iter() {
         free.remove(cmd.name.as_str());
     }
     #[cfg(feature = "pipe")]
-    for src in &dialect.pipe_sources {
+    for src in dialect.pipe_sources.iter() {
         free.remove(src.name.as_str());
     }
     Ok(free)

@@ -6006,3 +6006,27 @@ fn given_v1_io_cache_snapshot_when_resumed_on_v2_artifact_then_matching_digest_r
         Ok(StepResult::Done(Value::text("ok\ndone")))
     );
 }
+
+#[test]
+fn given_a_dialect_with_commands_when_declaring_then_the_function_shares_its_command_signatures() {
+    let dialect = post_dialect();
+    let f = declare_with(&dialect, "f", r#"(fn [url] (post url "hi"))"#).expect("declares");
+    assert!(Arc::ptr_eq(&dialect.commands, &f.program.commands));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_a_dialect_with_commands_when_declaring_a_module_then_every_function_shares_its_command_signatures(
+) {
+    let dialect = post_dialect();
+    let source = r#"(def a (fn [url] (post url "a")))
+(def b (fn [url] (post url "b")))"#;
+    let m = crate::declare_module(&dialect, "m", source).expect("declares");
+    for name in ["a", "b"] {
+        let f = m.get(name).expect("exported");
+        assert!(
+            Arc::ptr_eq(&dialect.commands, &f.program.commands),
+            "{name}"
+        );
+    }
+}

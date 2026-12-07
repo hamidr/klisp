@@ -115,9 +115,9 @@ pub(crate) fn body_error<T>(msg: impl Into<String>, pos: Pos) -> Result<T, Stop>
 pub(crate) struct Program {
     pub(crate) name: Arc<str>,
     #[cfg(feature = "io")]
-    pub(crate) commands: Vec<crate::io::CommandSig>,
+    pub(crate) commands: Arc<Vec<crate::io::CommandSig>>,
     #[cfg(feature = "pipe")]
-    pub(crate) pipe_sources: Vec<crate::io::CommandSig>,
+    pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) chunks: Arc<Vec<Chunk>>,
     #[cfg(feature = "io")]
     pub(crate) chunks_digest: i64,
@@ -131,9 +131,13 @@ impl Program {
         partial_arities: &PartialArities,
         recover_pat_types: &RecoverPatTypes,
         effectful_lambdas: &EffectfulLambdas,
-        #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
-        #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
+        #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Self {
+        #[cfg(feature = "io")]
+        let commands = commands.into();
+        #[cfg(feature = "pipe")]
+        let pipe_sources = pipe_sources.into();
         let defs = [(Arc::clone(&name), Arc::clone(lambda))];
         let chunks = compile_functions(
             &defs,
@@ -164,17 +168,17 @@ impl Program {
         name: Arc<str>,
         chunks: Arc<Vec<Chunk>>,
         entry_chunk: u32,
-        #[cfg(feature = "io")] commands: Vec<crate::io::CommandSig>,
-        #[cfg(feature = "pipe")] pipe_sources: Vec<crate::io::CommandSig>,
+        #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Self {
         #[cfg(feature = "io")]
         let chunks_digest = crate::artifact::chunks_digest(&chunks);
         Program {
             name,
             #[cfg(feature = "io")]
-            commands,
+            commands: commands.into(),
             #[cfg(feature = "pipe")]
-            pipe_sources,
+            pipe_sources: pipe_sources.into(),
             chunks,
             #[cfg(feature = "io")]
             chunks_digest,

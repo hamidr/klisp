@@ -198,7 +198,11 @@ the artifact format or the public API and needs an ADR first.
 - [x] A4. Cache compiled prelude macros per `Dialect` (P5, first bullet),
   invalidated when a prelude is added; compare compile time with A1.
   Result: `compile/standard_prelude_adult` 34.4 us -> 2.52 us (-92.7%).
-- [ ] A5. Share `commands` and `pipe_sources` as `Arc<[CommandSig]>` (D5).
+- [x] A5. Share `commands` and `pipe_sources` as `Arc<[CommandSig]>` (D5).
+  Done as `Arc<Vec<CommandSig>>` so the builders can still push. Result,
+  probe declaring `(fn [^int x] (+ x 1))` under a dialect with 50 commands:
+  7.52 us -> 5.01 us per declaration (no commands: 2.9 us). The remaining
+  cost is per-command setup in the typer and bytecode compiler.
 
 ### Phase B: structural changes inside the crate
 
