@@ -12,8 +12,8 @@
 pub mod app {
     use klisp::{
         declare_module, BatchStepResult, BoundaryType, Budget, BudgetExceeded, CallError,
-        ChainLimits, CommandSig, CommandType, CompiledFn, Dialect, IndexedCommand, IoCache,
-        Journal, Limits, Module, StepResult, Value, DEFAULT_FUEL,
+        ChainLimits, CommandSig, CommandType, CompiledFn, Diagnostic, Dialect, IndexedCommand,
+        IoCache, Journal, Limits, Module, StepResult, Value, DEFAULT_FUEL,
     };
     use std::cell::Cell;
 
@@ -93,6 +93,9 @@ pub mod app {
                   (record_audit order_id err)
                   (str "queued_retry:" err)))))
     "#;
+
+    const BAD_MODULE_SOURCE: &str =
+        "(def broken_total\n  (fn [^int amount]\n    (+ amount missing_rate)))\n";
 
     pub fn host_dialect() -> Dialect {
         Dialect::new()
@@ -257,36 +260,51 @@ pub mod app {
         }
     }
 
-    pub fn run_demo() {
+    pub fn reject_bad_module() -> Diagnostic {
+        match declare_module(&host_dialect(), "broken_engine", BAD_MODULE_SOURCE) {
+            Err(diagnostic) => diagnostic,
+            Ok(_) => panic!("bad source is rejected"),
+        }
+    }
+
+    /// Runs every demo scenario and returns its report, one line per result.
+    ///
+    /// `render_args` renders the arguments of a frontier command, each with its
+    /// leading space; it is the only place the Rust and C ports differ, since C
+    /// cannot reproduce `{:?}`.
+    pub fn render_demo(render_args: impl Fn(&[Value]) -> String) -> String {
+        let mut out = String::new();
         let module = compile_host_module();
-        println!(
-            "1. Compiled module `{}` with public functions:",
+        out += &format!(
+            "1. Compiled module `{}` with public functions:\n",
             module.name()
         );
         for (name, f) in module.functions() {
-            println!("   - {name} : {}", f.signature());
+            out += &format!("   - {name} : {}\n", f.signature());
         }
 
         let (approved, net) =
             evaluate_order_policy(&module, 200, true, 50_000, 8_192).expect("policy check");
-        println!(
-            "2. Policy check for (amount=200, vip=true): approved={approved}, net_total={net}"
+        out += &format!(
+            "2. Policy check for (amount=200, vip=true): approved={approved}, net_total={net}\n"
         );
 
         let enrich = module.get("enrich_order").expect("enrich_order");
         let batch = collect_enrichment_batch(enrich, "usr-42", 1001).expect("batch");
-        println!("3. Frontier command batch for `enrich_order`:");
+        out += "3. Frontier command batch for `enrich_order`:\n";
         for cmd in &batch {
-            println!(
-                "   - step {}: ({} {:?})",
-                cmd.index, cmd.command.name, cmd.command.args
+            out += &format!(
+                "   - step {}: ({}{})\n",
+                cmd.index,
+                cmd.command.name,
+                render_args(&cmd.command.args)
             );
         }
 
         let checkout = module.get("process_checkout").expect("process_checkout");
         let outbox = start_checkout_until_first_command(checkout, 1001, net).expect("start");
-        println!(
-            "4. Suspended `process_checkout` at `{}` (artifact={}B, cache={}B)",
+        out += &format!(
+            "4. Suspended `process_checkout` at `{}` (artifact={}B, cache={}B)\n",
             outbox.pending_command,
             outbox.artifact_text.len(),
             outbox.cache_text.len()
@@ -294,14 +312,26 @@ pub mod app {
 
         let (ok_status, _) =
             resume_checkout_from_outbox(&outbox, 1001, net, Ok(9001), true).expect("resume ok");
-        println!("5. Resumed from serialized outbox (payment succeeded) -> {ok_status}");
+        out += &format!("5. Resumed from serialized outbox (payment succeeded) -> {ok_status}\n");
 
         let (err_status, _) =
             resume_checkout_from_outbox(&outbox, 1001, net, Err("card_declined"), true)
                 .expect("resume err");
-        println!(
-            "6. Resumed from serialized outbox (payment failed, caught by recover) -> {err_status}"
+        out += &format!(
+            "6. Resumed from serialized outbox (payment failed, caught by recover) -> {err_status}\n"
         );
+
+        let diagnostic = reject_bad_module();
+        let pos = diagnostic.pos.expect("diagnostic has a position");
+        out += &format!(
+            "7. Rejected bad source of `broken_engine`: {} (line {}, column {})\n",
+            diagnostic.message, pos.line, pos.col
+        );
+        out
+    }
+
+    pub fn run_demo() {
+        print!("{}", render_demo(|args| format!(" {args:?}")));
     }
 }
 
@@ -369,6 +399,29 @@ mod tests {
                 .expect("resumed with catch recovery");
         assert_eq!(status_fallback, "queued_retry:card_declined");
         assert!(journal_err.contains(":failed \"card_declined\""));
+    }
+
+    #[test]
+    fn given_bad_module_source_when_declared_then_diagnostic_names_the_unknown_symbol_and_its_position(
+    ) {
+        let diagnostic = reject_bad_module();
+        assert_eq!(diagnostic.message, "unknown symbol `missing_rate`");
+        let pos = diagnostic.pos.expect("diagnostic has a position");
+        assert_eq!((pos.line, pos.col), (3, 15));
+    }
+
+    #[test]
+    fn given_an_args_renderer_when_demo_is_rendered_then_frontier_steps_use_it_and_all_seven_scenarios_appear(
+    ) {
+        let rendered = render_demo(|args| format!(" <{} args>", args.len()));
+        assert!(rendered.contains("\n   - step 0: (fetch_profile <1 args>)\n"));
+        let scenarios: Vec<&str> = rendered
+            .lines()
+            .filter(|line| !line.starts_with(' '))
+            .map(|line| &line[..2])
+            .collect();
+        assert_eq!(scenarios, ["1.", "2.", "3.", "4.", "5.", "6.", "7."]);
+        assert!(rendered.ends_with("(line 3, column 15)\n"));
     }
 }
 
