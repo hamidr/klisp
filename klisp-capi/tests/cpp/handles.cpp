@@ -32,8 +32,19 @@ template <class T>
 struct has_release<T, std::void_t<decltype(std::declval<T &>().release())>> : std::true_type {};
 
 static_assert(has_release<klisp::Value>::value);
+static_assert(has_release<klisp::Type>::value);
+static_assert(has_release<klisp::Signature>::value);
+static_assert(has_release<klisp::CompiledFn>::value);
+static_assert(has_release<klisp::Dialect>::value);
+static_assert(has_release<klisp::DialectBuilder>::value);
+#if defined(KLISP_FEATURE_MODULES)
+static_assert(has_release<klisp::Module>::value);
+#endif
 static_assert(!has_release<klisp::Limits>::value,
               "Limits::release would detach the C handle from the callbacks it points into");
+static_assert(!has_release<klisp::detail::handle_owner<
+                  klisp::Limits, klisp::detail::unique_handle<klisp_limits, klisp_limits_free>>>::value,
+              "naming the base must not reach Limits' C handle either");
 static_assert(std::is_convertible_v<int, klisp::result<long>>);
 static_assert(std::is_convertible_v<const char *, klisp::result<std::string>>);
 static_assert(!std::is_convertible_v<int, klisp::result<std::vector<int>>>,

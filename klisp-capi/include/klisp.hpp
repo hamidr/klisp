@@ -202,14 +202,16 @@ class handle_owner {
   /// The C handle, still owned by this wrapper; null when empty or moved from.
   raw_type *raw() const noexcept { return handle_.get(); }
 
-  /// Gives up ownership of the C handle; the caller frees it.
-  raw_type *release() noexcept { return handle_.release(); }
-
   /// False for a default-constructed or moved-from wrapper. Calls through an
   /// empty wrapper fail with `ErrorKind::InvalidArgument`.
   bool valid() const noexcept { return handle_.get() != nullptr; }
 
  protected:
+  /// Gives up ownership of the C handle; the caller frees it. Protected so a
+  /// wrapper whose handle points into state it owns cannot be bypassed by
+  /// naming this base; the others re-export it with `using`.
+  raw_type *release() noexcept { return handle_.release(); }
+
   Handle handle_;
 };
 
@@ -597,6 +599,8 @@ class Value
     : public detail::handle_owner<
           Value, detail::shared_handle<klisp_value, klisp_value_free, klisp_value_clone>> {
  public:
+  using handle_owner::release;
+
   Value() noexcept = default;
 
   static result<Value> integer(std::int64_t value) {
@@ -861,6 +865,8 @@ class Type
     : public detail::handle_owner<
           Type, detail::shared_handle<klisp_type, klisp_type_free, klisp_type_clone>> {
  public:
+  using handle_owner::release;
+
   Type() noexcept = default;
 
   static result<Type> integer() { return scalar(klisp_type_new_int); }
@@ -1043,6 +1049,8 @@ class Signature
     : public detail::handle_owner<Signature,
                                   detail::unique_handle<klisp_signature, klisp_signature_free>> {
  public:
+  using handle_owner::release;
+
   Signature() noexcept = default;
 
   result<std::vector<Type>> params() const {
@@ -1235,6 +1243,8 @@ class CompiledFn
           CompiledFn,
           detail::shared_handle<klisp_compiled_fn, klisp_compiled_fn_free, klisp_compiled_fn_clone>> {
  public:
+  using handle_owner::release;
+
   CompiledFn() noexcept = default;
 
   /// Restores a function from artifact text under the default source limits.
@@ -1350,6 +1360,8 @@ class Dialect
     : public detail::handle_owner<
           Dialect, detail::shared_handle<klisp_dialect, klisp_dialect_free, klisp_dialect_clone>> {
  public:
+  using handle_owner::release;
+
   Dialect() noexcept = default;
 
   result<SourceLimits> source_limits() const {
@@ -1382,6 +1394,8 @@ class DialectBuilder
     : public detail::handle_owner<
           DialectBuilder, detail::unique_handle<klisp_dialect_builder, klisp_dialect_builder_free>> {
  public:
+  using handle_owner::release;
+
   DialectBuilder() noexcept = default;
 
   /// Default limits, no preludes, no reserved names, no loader.
@@ -1604,6 +1618,8 @@ class Module
     : public detail::handle_owner<
           Module, detail::shared_handle<klisp_module, klisp_module_free, klisp_module_clone>> {
  public:
+  using handle_owner::release;
+
   Module() noexcept = default;
 
   /// The module name, valid only while this object lives.
