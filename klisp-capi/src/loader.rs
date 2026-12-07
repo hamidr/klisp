@@ -4,6 +4,7 @@ use crate::args::text_arg;
 use crate::dialect::{change_builder, klisp_dialect_builder};
 use crate::error::klisp_error;
 use crate::guard::status_guard;
+use crate::handle::handle_arg_mut;
 use crate::status::klisp_status;
 use crate::string::NulText;
 
@@ -178,9 +179,7 @@ unsafe fn answer<'a>(
 ) -> klisp_status {
     unsafe {
         status_guard(out_error, || {
-            let result = result
-                .as_mut()
-                .ok_or_else(|| klisp_error::invalid_argument("result is null"))?;
+            let result = handle_arg_mut(result, "result")?;
             let (outcome, refusal) = match body() {
                 Ok(answer) => (answer.map(str::to_string).map_err(str::to_string), None),
                 Err(error) => (Err(error.message_text().to_string()), Some(error)),

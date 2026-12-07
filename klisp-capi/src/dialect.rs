@@ -5,9 +5,9 @@ use klisp::Dialect;
 
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
-use crate::handle::handle_arg;
 #[cfg(feature = "macros")]
 use crate::handle::read;
+use crate::handle::{handle_arg, handle_arg_mut};
 use crate::out::{fill, fill_pair};
 #[cfg(feature = "macros")]
 use crate::out::{null_output, write_if_present};
@@ -61,19 +61,6 @@ pub(crate) unsafe fn dialect_arg<'a>(
     unsafe { handle_arg(dialect, "dialect") }.map(klisp_dialect::dialect)
 }
 
-/// Borrows the builder behind a handle for a change, refusing null as
-/// `builder is null`.
-///
-/// # Safety
-///
-/// `builder` is null or points to a live builder that no other call uses
-/// for `'a`.
-unsafe fn builder_arg<'a>(
-    builder: *mut klisp_dialect_builder,
-) -> Result<&'a mut klisp_dialect_builder, klisp_error> {
-    unsafe { builder.as_mut() }.ok_or_else(|| klisp_error::invalid_argument("builder is null"))
-}
-
 /// Runs `body` on the builder behind `builder` under the status guard.
 ///
 /// # Safety
@@ -85,7 +72,7 @@ pub(crate) unsafe fn change_builder(
     out_error: *mut *mut klisp_error,
     body: impl FnOnce(&mut klisp_dialect_builder) -> Result<(), klisp_error>,
 ) -> klisp_status {
-    unsafe { status_guard(out_error, || body(builder_arg(builder)?)) }
+    unsafe { status_guard(out_error, || body(handle_arg_mut(builder, "builder")?)) }
 }
 
 /// Creates an empty dialect builder: klisp's default source and expansion

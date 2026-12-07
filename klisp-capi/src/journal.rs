@@ -6,7 +6,7 @@ use klisp::{Journal, JournalEntry, Value};
 use crate::args::{source_limits, text_arg};
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
-use crate::handle::{at, read, read_text};
+use crate::handle::{at, handle_arg_mut, read, read_text};
 use crate::out::fill;
 use crate::status::klisp_status;
 use crate::string::klisp_string;
@@ -57,9 +57,7 @@ unsafe fn push_entry(
 ) -> klisp_status {
     unsafe {
         status_guard(out_error, || {
-            let journal = journal
-                .as_mut()
-                .ok_or_else(|| klisp_error::invalid_argument("journal is null"))?;
+            let journal = handle_arg_mut(journal, "journal")?;
             let command = text_arg(command, command_len, "command")?.to_string();
             let args = values_arg(args, len, "args")?;
             body(&mut journal.journal, command, args)

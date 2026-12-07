@@ -15,6 +15,20 @@ pub(crate) unsafe fn handle_arg<'a, H>(handle: *const H, what: &str) -> Result<&
         .ok_or_else(|| klisp_error::invalid_argument(format!("{what} is null")))
 }
 
+/// Borrows the object behind a handle for a change, refusing null as
+/// `{what} is null`.
+///
+/// # Safety
+///
+/// `handle` is null or points to a live `H` that no other call uses for `'a`.
+pub(crate) unsafe fn handle_arg_mut<'a, H>(
+    handle: *mut H,
+    what: &str,
+) -> Result<&'a mut H, klisp_error> {
+    unsafe { handle.as_mut() }
+        .ok_or_else(|| klisp_error::invalid_argument(format!("{what} is null")))
+}
+
 /// Unwraps item `index` of a sequence of length `len`, refusing an index
 /// past the end.
 pub(crate) fn at<T>(item: Option<T>, index: usize, len: usize) -> Result<T, klisp_error> {

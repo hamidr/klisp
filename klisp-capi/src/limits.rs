@@ -6,6 +6,7 @@ use klisp::{Budget, BudgetExceeded, Limits};
 
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
+use crate::handle::handle_arg_mut;
 use crate::out::fill;
 use crate::status::klisp_status;
 
@@ -194,14 +195,7 @@ unsafe fn change_limits(
     out_error: *mut *mut klisp_error,
     body: impl FnOnce(&mut klisp_limits) -> Result<(), klisp_error>,
 ) -> klisp_status {
-    unsafe {
-        status_guard(out_error, || {
-            let limits = limits
-                .as_mut()
-                .ok_or_else(|| klisp_error::invalid_argument("limits is null"))?;
-            body(limits)
-        })
-    }
+    unsafe { status_guard(out_error, || body(handle_arg_mut(limits, "limits")?)) }
 }
 
 /// Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
