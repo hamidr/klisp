@@ -1,7 +1,19 @@
 use std::ffi::c_char;
 use std::slice;
 
+use klisp::SourceLimits;
+
 use crate::error::klisp_error;
+
+/// klisp's default `SourceLimits` with the byte and nesting bounds a C
+/// caller passed.
+pub(crate) fn source_limits(max_bytes: usize, max_nesting: usize) -> SourceLimits {
+    SourceLimits {
+        max_bytes,
+        max_nesting,
+        ..SourceLimits::default()
+    }
+}
 
 /// Borrows `len` items from `items`. `items` may be null when `len` is 0.
 ///

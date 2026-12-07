@@ -1,9 +1,9 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use klisp::{SourceLimits, Value};
+use klisp::Value;
 
-use crate::args::text_arg;
+use crate::args::{source_limits, text_arg};
 use crate::error::klisp_error;
 use crate::guard::status_guard;
 use crate::out::fill;
@@ -74,14 +74,9 @@ pub unsafe extern "C" fn klisp_value_from_edn_with(
 ) -> klisp_status {
     unsafe {
         value_status(out_value, out_error, || {
-            let limits = SourceLimits {
-                max_bytes,
-                max_nesting,
-                ..SourceLimits::default()
-            };
             Ok(Value::from_edn_text_with(
                 text_arg(text, len, "text")?,
-                limits,
+                source_limits(max_bytes, max_nesting),
             )?)
         })
     }

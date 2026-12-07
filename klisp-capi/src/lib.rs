@@ -8,6 +8,7 @@
 //! into their optional `klisp_error **` out-parameter.
 
 mod args;
+mod artifact;
 mod build_info;
 mod call;
 mod compiled_fn;
@@ -22,10 +23,13 @@ mod limits;
 mod loader;
 #[cfg(feature = "modules")]
 mod module;
+mod names;
 mod out;
 mod signature;
 mod status;
 mod string;
+mod string_list;
+mod syntax;
 mod type_node;
 mod types;
 mod types_get;
@@ -35,6 +39,11 @@ mod value_edn;
 mod value_get;
 mod value_new;
 
+pub use artifact::{
+    klisp_artifact_expanded_text, klisp_artifact_expanded_text_with,
+    klisp_compiled_fn_from_artifact_text, klisp_compiled_fn_from_artifact_text_with,
+    klisp_compiled_fn_to_artifact_text,
+};
 pub use build_info::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES, klisp_abi_version,
@@ -98,6 +107,7 @@ pub use module::{
     klisp_module_get_function, klisp_module_get_function_by_name, klisp_module_get_function_count,
     klisp_module_get_function_name, klisp_module_get_name,
 };
+pub use names::{klisp_builtin_names, klisp_free_symbols, klisp_special_forms};
 pub use signature::{
     klisp_signature, klisp_signature_free, klisp_signature_get_fail,
     klisp_signature_get_fail_count, klisp_signature_get_io, klisp_signature_get_param,
@@ -110,6 +120,15 @@ pub use status::{
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
 pub use string::{klisp_string, klisp_string_free, klisp_string_get_text};
+pub use string_list::{
+    klisp_string_list, klisp_string_list_free, klisp_string_list_get_count,
+    klisp_string_list_get_item,
+};
+pub use syntax::{
+    klisp_form_info, klisp_form_info_free, klisp_form_info_get_byte_len,
+    klisp_form_info_get_form_position, klisp_form_info_get_has_defsyntax, klisp_form_info_get_head,
+    klisp_form_info_get_head_position, klisp_inspect_form, klisp_scan_balanced_form,
+};
 pub use types::{
     KLISP_KEY_KIND_BOOL, KLISP_KEY_KIND_INT, KLISP_KEY_KIND_INVALID, KLISP_KEY_KIND_TEXT,
     KLISP_TYPE_KIND_ANY, KLISP_TYPE_KIND_BOOL, KLISP_TYPE_KIND_ENUM, KLISP_TYPE_KIND_FLOAT,

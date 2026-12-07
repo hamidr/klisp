@@ -212,7 +212,7 @@ header-only `klisp.hpp`.
 - [x] T6 Add klisp_dialect_builder and klisp_dialect_build: source limits, preludes, expansion limits, forbid_user_macros, reserve_names, include loader callback with user_data destructor, fs loader (after: T3)
 - [x] T7 Add declare, declare_with, declare_module and declare_with_helpers over klisp_dialect, with klisp_compiled_fn and klisp_module handles (after: T5, T6)
 - [x] T8 Add klisp_limits (fuel, depth, built-in memory cap, cancel and budget callbacks) and klisp_call with call-outcome handles; test a loader that calls declare and a budget callback that reads values (after: T4, T7)
-- [ ] T9 Add artifacts (to_artifact_text, from_artifact_text, from_artifact_text_with, artifact_expanded_text), free_symbols, builtin_names, special_forms, inspect_form and scan_balanced_form (after: T7)
+- [x] T9 Add artifacts (to_artifact_text, from_artifact_text, from_artifact_text_with, artifact_expanded_text), free_symbols, builtin_names, special_forms, inspect_form and scan_balanced_form (after: T7)
 - [ ] T10 Add klisp_journal and klisp_io_cache handles (push, push_failed, push_error, to_text, from_text) and klisp_dialect_builder_add_command (after: T4, T5, T6)
 - [ ] T11 Add klisp_step, klisp_step_cached and klisp_step_batch with outcome handles (done, command, batch) and fuel used (after: T8, T10)
 - [ ] T12 Add klisp.hpp core and the CMake and ctest project with KLISP_SANITIZE: klisp::result, klisp::Error, klisp::Value, klisp::Type, klisp::DialectBuilder, klisp::Dialect, klisp::CompiledFn, klisp::Limits, call, callbacks as std::function with exception conversion (after: T9, T11)

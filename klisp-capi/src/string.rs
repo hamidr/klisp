@@ -24,7 +24,6 @@ impl NulText {
         self.0.len() - 1
     }
 
-    #[cfg(any(test, feature = "include"))]
     pub(crate) fn as_str(&self) -> &str {
         &self.0[..self.len()]
     }

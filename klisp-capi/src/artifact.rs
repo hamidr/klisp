@@ -1,0 +1,183 @@
+use std::ffi::c_char;
+use std::ptr;
+
+use klisp::CompiledFn;
+
+use crate::args::{source_limits, text_arg};
+use crate::compiled_fn::{compiled_status, klisp_compiled_fn};
+use crate::error::klisp_error;
+use crate::guard::status_guard;
+use crate::handle::read;
+use crate::out::fill;
+use crate::status::klisp_status;
+use crate::string::klisp_string;
+use crate::value_edn::{KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES};
+
+/// Writes the function as versioned EDN artifact text (its signature,
+/// expanded source and bytecode) to `*out_text` as a new `klisp_string`;
+/// the caller frees it with `klisp_string_free`
+/// (`CompiledFn::to_artifact_text`). `klisp_compiled_fn_from_artifact_text`
+/// restores it without expanding macros or inferring types again.
+///
+/// A null `function` or `out_text` returns `KLISP_STATUS_INVALID_ARGUMENT`;
+/// on failure a non-null `out_text` receives `NULL`, and `*out_error`
+/// receives a new `klisp_error` on failure and `NULL` on success when
+/// `out_error` is not null.
+///
+/// # Safety
+///
+/// `function` is null or a live compiled function handle. `out_text` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_to_artifact_text(
+    function: *const klisp_compiled_fn,
+    out_text: *mut *mut klisp_string,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(
+            function,
+            "function",
+            out_text,
+            ptr::null_mut(),
+            out_error,
+            |handle| Ok(klisp_string::into_raw(handle.function().to_artifact_text())),
+        )
+    }
+}
+
+/// Restores a compiled function from `len` bytes of UTF-8 artifact text at
+/// `text`, written by `klisp_compiled_fn_to_artifact_text`, under the
+/// default limits `KLISP_DEFAULT_MAX_SOURCE_BYTES` and
+/// `KLISP_DEFAULT_MAX_NESTING` (`CompiledFn::from_artifact_text`). Writes
+/// the new handle to `*out_fn`; the caller frees it with
+/// `klisp_compiled_fn_free`.
+///
+/// Text that is too long, nests too deep, is not well-formed, has another
+/// artifact format version or lacks a field returns
+/// `KLISP_STATUS_ARTIFACT_ERROR`; after a version mismatch,
+/// `klisp_artifact_expanded_text` still reads the source to declare again.
+/// Invalid UTF-8, a null `text` with a non-zero `len` or a null `out_fn`
+/// returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a non-null `out_fn`
+/// receives `NULL`.
+///
+/// # Safety
+///
+/// `text` is null or valid for reading `len` bytes. `out_fn` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_from_artifact_text(
+    text: *const c_char,
+    len: usize,
+    out_fn: *mut *mut klisp_compiled_fn,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        klisp_compiled_fn_from_artifact_text_with(
+            text,
+            len,
+            KLISP_DEFAULT_MAX_SOURCE_BYTES,
+            KLISP_DEFAULT_MAX_NESTING,
+            out_fn,
+            out_error,
+        )
+    }
+}
+
+/// `klisp_compiled_fn_from_artifact_text` under custom limits
+/// (`CompiledFn::from_artifact_text_with`): text longer than `max_bytes`
+/// bytes or nesting deeper than `max_nesting` levels returns
+/// `KLISP_STATUS_ARTIFACT_ERROR`.
+///
+/// # Safety
+///
+/// As for `klisp_compiled_fn_from_artifact_text`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_from_artifact_text_with(
+    text: *const c_char,
+    len: usize,
+    max_bytes: usize,
+    max_nesting: usize,
+    out_fn: *mut *mut klisp_compiled_fn,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        compiled_status(out_fn, out_error, || {
+            Ok(CompiledFn::from_artifact_text_with(
+                text_arg(text, len, "text")?,
+                source_limits(max_bytes, max_nesting),
+            )?)
+        })
+    }
+}
+
+/// Extracts the macro-free source from `len` bytes of UTF-8 artifact text
+/// at `text`, whatever its artifact format version, under the default
+/// limits (`klisp::artifact_expanded_text`). Writes it to `*out_text` as a
+/// new `klisp_string`; the caller frees it with `klisp_string_free`. A host
+/// whose stored artifact a newer klisp refuses with a version mismatch
+/// declares this source again.
+///
+/// The source is plain klisp text: a function that shadows a builtin around
+/// a prelude macro call may, declared again, let the shadowed local capture
+/// a name the macro introduced.
+///
+/// Failures and outputs are as for `klisp_compiled_fn_from_artifact_text`;
+/// on failure a non-null `out_text` receives `NULL`.
+///
+/// # Safety
+///
+/// `text` is null or valid for reading `len` bytes. `out_text` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_artifact_expanded_text(
+    text: *const c_char,
+    len: usize,
+    out_text: *mut *mut klisp_string,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        klisp_artifact_expanded_text_with(
+            text,
+            len,
+            KLISP_DEFAULT_MAX_SOURCE_BYTES,
+            KLISP_DEFAULT_MAX_NESTING,
+            out_text,
+            out_error,
+        )
+    }
+}
+
+/// `klisp_artifact_expanded_text` under custom limits
+/// (`klisp::artifact_expanded_text_with`): text longer than `max_bytes`
+/// bytes or nesting deeper than `max_nesting` levels returns
+/// `KLISP_STATUS_ARTIFACT_ERROR`.
+///
+/// # Safety
+///
+/// As for `klisp_artifact_expanded_text`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_artifact_expanded_text_with(
+    text: *const c_char,
+    len: usize,
+    max_bytes: usize,
+    max_nesting: usize,
+    out_text: *mut *mut klisp_string,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            fill(out_text, ptr::null_mut(), || {
+                let expanded = klisp::artifact_expanded_text_with(
+                    text_arg(text, len, "text")?,
+                    source_limits(max_bytes, max_nesting),
+                )?;
+                Ok(klisp_string::into_raw(expanded))
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "artifact_tests.rs"]
+mod tests;

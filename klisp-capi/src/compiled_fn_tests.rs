@@ -37,7 +37,7 @@ pub(crate) struct Failure {
 }
 
 impl Failure {
-    fn read(status: klisp_status, error: *mut klisp_error) -> Failure {
+    pub(crate) fn read(status: klisp_status, error: *mut klisp_error) -> Failure {
         assert!(!error.is_null(), "a failed call reports an error");
         let (mut view, mut len) = (ptr::null(), 0);
         let (mut has_position, mut line, mut column) = (false, 0, 0);

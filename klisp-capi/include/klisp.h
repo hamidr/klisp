@@ -133,6 +133,16 @@ typedef struct klisp_dialect_builder klisp_dialect_builder;
 typedef struct klisp_error klisp_error;
 
 /**
+ * The summary `klisp_inspect_form` reads from a declaration before macro
+ * expansion (`klisp::FormInfo`): its head symbol, the positions of the
+ * head and the form, whether it uses `defsyntax`, and where the form ends.
+ * Opaque and read-only. The caller owns it and frees it with
+ * `klisp_form_info_free`. Threads may read one handle concurrently;
+ * freeing it must not race with a read.
+ */
+typedef struct klisp_form_info klisp_form_info;
+
+/**
  * What `klisp_call` runs under: fuel, recursion depth, a built-in memory
  * cap, and optional cancel and memory budget callbacks. Opaque and
  * mutable. Create one with `klisp_limits_new`, change it with the
@@ -196,6 +206,15 @@ typedef struct klisp_signature klisp_signature;
  * handle concurrently; freeing it must not race with a read.
  */
 typedef struct klisp_string klisp_string;
+
+/**
+ * An owned, ordered list of UTF-8 texts returned by a klisp call, such as
+ * `klisp_free_symbols` or `klisp_builtin_names`. Opaque and read-only. The
+ * caller owns it and frees it with `klisp_string_list_free`; read it with
+ * `klisp_string_list_get_count` and `klisp_string_list_get_item`. Threads
+ * may read one handle concurrently; freeing it must not race with a read.
+ */
+typedef struct klisp_string_list klisp_string_list;
 
 /**
  * An immutable klisp type, used to declare io command signatures and to
@@ -658,6 +677,112 @@ typedef int32_t klisp_value_kind;
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+/**
+ * Writes the function as versioned EDN artifact text (its signature,
+ * expanded source and bytecode) to `*out_text` as a new `klisp_string`;
+ * the caller frees it with `klisp_string_free`
+ * (`CompiledFn::to_artifact_text`). `klisp_compiled_fn_from_artifact_text`
+ * restores it without expanding macros or inferring types again.
+ *
+ * A null `function` or `out_text` returns `KLISP_STATUS_INVALID_ARGUMENT`;
+ * on failure a non-null `out_text` receives `NULL`, and `*out_error`
+ * receives a new `klisp_error` on failure and `NULL` on success when
+ * `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. `out_text` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_to_artifact_text(const klisp_compiled_fn *function,
+                                                klisp_string **out_text,
+                                                klisp_error **out_error);
+
+/**
+ * Restores a compiled function from `len` bytes of UTF-8 artifact text at
+ * `text`, written by `klisp_compiled_fn_to_artifact_text`, under the
+ * default limits `KLISP_DEFAULT_MAX_SOURCE_BYTES` and
+ * `KLISP_DEFAULT_MAX_NESTING` (`CompiledFn::from_artifact_text`). Writes
+ * the new handle to `*out_fn`; the caller frees it with
+ * `klisp_compiled_fn_free`.
+ *
+ * Text that is too long, nests too deep, is not well-formed, has another
+ * artifact format version or lacks a field returns
+ * `KLISP_STATUS_ARTIFACT_ERROR`; after a version mismatch,
+ * `klisp_artifact_expanded_text` still reads the source to declare again.
+ * Invalid UTF-8, a null `text` with a non-zero `len` or a null `out_fn`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a non-null `out_fn`
+ * receives `NULL`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_fn` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_from_artifact_text(const char *text,
+                                                  size_t len,
+                                                  klisp_compiled_fn **out_fn,
+                                                  klisp_error **out_error);
+
+/**
+ * `klisp_compiled_fn_from_artifact_text` under custom limits
+ * (`CompiledFn::from_artifact_text_with`): text longer than `max_bytes`
+ * bytes or nesting deeper than `max_nesting` levels returns
+ * `KLISP_STATUS_ARTIFACT_ERROR`.
+ *
+ * # Safety
+ *
+ * As for `klisp_compiled_fn_from_artifact_text`.
+ */
+klisp_status klisp_compiled_fn_from_artifact_text_with(const char *text,
+                                                       size_t len,
+                                                       size_t max_bytes,
+                                                       size_t max_nesting,
+                                                       klisp_compiled_fn **out_fn,
+                                                       klisp_error **out_error);
+
+/**
+ * Extracts the macro-free source from `len` bytes of UTF-8 artifact text
+ * at `text`, whatever its artifact format version, under the default
+ * limits (`klisp::artifact_expanded_text`). Writes it to `*out_text` as a
+ * new `klisp_string`; the caller frees it with `klisp_string_free`. A host
+ * whose stored artifact a newer klisp refuses with a version mismatch
+ * declares this source again.
+ *
+ * The source is plain klisp text: a function that shadows a builtin around
+ * a prelude macro call may, declared again, let the shadowed local capture
+ * a name the macro introduced.
+ *
+ * Failures and outputs are as for `klisp_compiled_fn_from_artifact_text`;
+ * on failure a non-null `out_text` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_text` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_artifact_expanded_text(const char *text,
+                                          size_t len,
+                                          klisp_string **out_text,
+                                          klisp_error **out_error);
+
+/**
+ * `klisp_artifact_expanded_text` under custom limits
+ * (`klisp::artifact_expanded_text_with`): text longer than `max_bytes`
+ * bytes or nesting deeper than `max_nesting` levels returns
+ * `KLISP_STATUS_ARTIFACT_ERROR`.
+ *
+ * # Safety
+ *
+ * As for `klisp_artifact_expanded_text`.
+ */
+klisp_status klisp_artifact_expanded_text_with(const char *text,
+                                               size_t len,
+                                               size_t max_bytes,
+                                               size_t max_nesting,
+                                               klisp_string **out_text,
+                                               klisp_error **out_error);
 
 /**
  * The ABI version of the linked library. A host compares it with
@@ -1574,6 +1699,72 @@ void klisp_module_free(klisp_module *module);
 #endif
 
 /**
+ * Lists the unbound value and function symbols a single-function
+ * declaration refers to under `dialect`, in sorted order
+ * (`klisp::free_symbols`): `len` bytes of UTF-8 klisp source at `source`,
+ * borrowed for the call only. Writes the names to `*out_list` as a new
+ * `klisp_string_list`; the caller frees it with `klisp_string_list_free`.
+ *
+ * The dialect's source and expansion limits, macro preludes, user macro
+ * ban and include loader apply; its reserved names do not. Local bindings,
+ * special forms, builtins, the dialect's commands, in-scope `defdata`
+ * constructors and names a prelude macro introduces are left out; a
+ * self-recursive call stays in. Unknown `^Type` hints and `Enum/Tag`
+ * patterns are accepted, so one function can be inspected alone.
+ *
+ * Source klisp rejects returns `KLISP_STATUS_DIAGNOSTIC` with the message
+ * and, when known, its line and column. A null `dialect` or `out_list`, a
+ * null `source` with a non-zero `len` or invalid UTF-8 returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. On failure a non-null `out_list`
+ * receives `NULL`, and `*out_error` receives a new `klisp_error` on failure
+ * and `NULL` on success when `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. `source` is null or valid
+ * for reading `len` bytes. `out_list` and `out_error` are null or valid
+ * for one write each.
+ */
+klisp_status klisp_free_symbols(const klisp_dialect *dialect,
+                                const char *source,
+                                size_t len,
+                                klisp_string_list **out_list,
+                                klisp_error **out_error);
+
+/**
+ * Writes every builtin function name this build resolves, such as `+`,
+ * `car` or `set/conj`, in klisp's order to `*out_list` as a new
+ * `klisp_string_list` (`klisp::builtin_names`); the caller frees it with
+ * `klisp_string_list_free`. Only the names the build's features compile
+ * in are listed; prelude macros and host commands are not builtins.
+ *
+ * A null `out_list` returns `KLISP_STATUS_INVALID_ARGUMENT`; `*out_error`
+ * receives a new `klisp_error` on failure and `NULL` on success when
+ * `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `out_list` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_builtin_names(klisp_string_list **out_list, klisp_error **out_error);
+
+/**
+ * Writes every special form this build reads by name instead of calling,
+ * in klisp's order, to `*out_list` as a new `klisp_string_list`
+ * (`klisp::special_forms`): the expression forms such as `fn`, `let` and
+ * `if`, and the top-level forms the build's features compile in (`def`
+ * with `modules`, `deftype` and `defdata` with `modules` or `include`,
+ * `include` with `include`, `defsyntax` with `macros`). The caller frees
+ * it with `klisp_string_list_free`. Outputs are as for
+ * `klisp_builtin_names`.
+ *
+ * # Safety
+ *
+ * `out_list` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_special_forms(klisp_string_list **out_list, klisp_error **out_error);
+
+/**
  * Writes the number of parameters to `*out`.
  *
  * Like every `klisp_signature_get_*` accessor: a null argument or an index
@@ -1725,6 +1916,196 @@ klisp_status klisp_string_get_text(const klisp_string *string,
  * and not read after this call.
  */
 void klisp_string_free(klisp_string *string);
+
+/**
+ * Writes the number of texts in the list to `*out` (0 on failure).
+ *
+ * Like every `klisp_string_list_get_*` accessor: a null argument or an
+ * index past the end returns `KLISP_STATUS_INVALID_ARGUMENT` and sets the
+ * non-null outputs to zero or `NULL`. `*out_error` receives a new
+ * `klisp_error` on failure and `NULL` on success when `out_error` is not
+ * null.
+ *
+ * # Safety
+ *
+ * `list` is null or a live string list handle. `out` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_string_list_get_count(const klisp_string_list *list,
+                                         size_t *out,
+                                         klisp_error **out_error);
+
+/**
+ * Writes text `index` of the list to `*out_text` and its length in bytes
+ * to `*out_len`: UTF-8, borrowed from `list` until
+ * `klisp_string_list_free(list)`. A NUL byte follows the text, so it also
+ * reads as a C string, but the length is authoritative.
+ *
+ * # Safety
+ *
+ * `list` is null or a live string list handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_string_list_get_item(const klisp_string_list *list,
+                                        size_t index,
+                                        const char **out_text,
+                                        size_t *out_len,
+                                        klisp_error **out_error);
+
+/**
+ * Frees a string list and every text borrowed from it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `list` is null or a handle from this library that is not freed again
+ * and not read after this call.
+ */
+void klisp_string_list_free(klisp_string_list *list);
+
+/**
+ * Parses one declaration of `len` bytes of UTF-8 klisp source at `source`
+ * before macro expansion and summarizes it (`klisp::inspect_form`) under
+ * the given limits: source longer than `max_bytes` bytes or nesting deeper
+ * than `max_nesting` levels is refused. `defsyntax` forms before the
+ * declaration's main form are allowed. Writes the summary to `*out_info`
+ * as a new handle; the caller frees it with `klisp_form_info_free`.
+ * `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING` are
+ * klisp's defaults.
+ *
+ * Malformed or empty source, a second form, or a limit crossed returns
+ * `KLISP_STATUS_DIAGNOSTIC` with the message and, when known, its line and
+ * column. A null `source` with a non-zero `len`, invalid UTF-8 or a null
+ * `out_info` returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a
+ * non-null `out_info` receives `NULL`, and `*out_error` receives a new
+ * `klisp_error` on failure and `NULL` on success when `out_error` is not
+ * null.
+ *
+ * # Safety
+ *
+ * `source` is null or valid for reading `len` bytes. `out_info` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_inspect_form(const char *source,
+                                size_t len,
+                                size_t max_bytes,
+                                size_t max_nesting,
+                                klisp_form_info **out_info,
+                                klisp_error **out_error);
+
+/**
+ * Writes the declaration's head symbol, when its main form is a list
+ * starting with a symbol such as `fn`, to `*out_text` and its length in
+ * bytes to `*out_len`: UTF-8, borrowed from `info` until
+ * `klisp_form_info_free(info)`, followed by a NUL byte. Writes `NULL` and
+ * 0 when the form has no head symbol.
+ *
+ * Like every `klisp_form_info_get_*` accessor: a null argument returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and sets the non-null outputs to zero,
+ * false or `NULL`. `*out_error` receives a new `klisp_error` on failure
+ * and `NULL` on success when `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `info` is null or a live form info handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_form_info_get_head(const klisp_form_info *info,
+                                      const char **out_text,
+                                      size_t *out_len,
+                                      klisp_error **out_error);
+
+/**
+ * Writes the 1-based line and column of the head symbol, or of the form
+ * itself when it has none, to `*out_line` and `*out_column`.
+ *
+ * # Safety
+ *
+ * `info` is null or a live form info handle. `out_line`, `out_column` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_form_info_get_head_position(const klisp_form_info *info,
+                                               uint32_t *out_line,
+                                               uint32_t *out_column,
+                                               klisp_error **out_error);
+
+/**
+ * Writes the 1-based line and column of the declaration's main form to
+ * `*out_line` and `*out_column`.
+ *
+ * # Safety
+ *
+ * `info` is null or a live form info handle. `out_line`, `out_column` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_form_info_get_form_position(const klisp_form_info *info,
+                                               uint32_t *out_line,
+                                               uint32_t *out_column,
+                                               klisp_error **out_error);
+
+/**
+ * Writes whether the source has a list headed by `defsyntax`, at the top
+ * level or nested, to `*out`.
+ *
+ * # Safety
+ *
+ * `info` is null or a live form info handle. `out` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_form_info_get_has_defsyntax(const klisp_form_info *info,
+                                               bool *out,
+                                               klisp_error **out_error);
+
+/**
+ * Writes the byte offset in the source just after the declaration's main
+ * form to `*out`.
+ *
+ * # Safety
+ *
+ * `info` is null or a live form info handle. `out` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_form_info_get_byte_len(const klisp_form_info *info,
+                                          size_t *out,
+                                          klisp_error **out_error);
+
+/**
+ * Frees a form info and every text borrowed from it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `info` is null or a handle from this library that is not freed again
+ * and not read after this call.
+ */
+void klisp_form_info_free(klisp_form_info *info);
+
+/**
+ * Scans one balanced klisp form from the start of `len` bytes of UTF-8 at
+ * `input` and writes the byte offset just after it to `*out_end`
+ * (`klisp::scan_balanced_form`). Leading whitespace, commas and `;`
+ * comments are skipped; strings, character literals, quote and `^`
+ * metadata prefixes are respected. Input longer than `max_bytes` bytes or
+ * nesting deeper than `max_nesting` levels is refused. Nothing past the
+ * form is read, so trailing text may follow it.
+ *
+ * An unclosed opener, an unmatched or mismatched closer, an unterminated
+ * string or empty input returns `KLISP_STATUS_DIAGNOSTIC` with the message
+ * and, when known, its line and column. A null `input` with a non-zero
+ * `len`, invalid UTF-8 or a null `out_end` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. On failure a non-null `out_end`
+ * receives 0, and `*out_error` receives a new `klisp_error` on failure and
+ * `NULL` on success when `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `input` is null or valid for reading `len` bytes. `out_end` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_scan_balanced_form(const char *input,
+                                      size_t len,
+                                      size_t max_bytes,
+                                      size_t max_nesting,
+                                      size_t *out_end,
+                                      klisp_error **out_error);
 
 /**
  * The kind of `ty`, or `KLISP_TYPE_KIND_INVALID` when `ty` is null.
