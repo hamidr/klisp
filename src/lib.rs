@@ -43,7 +43,7 @@ mod macro_tests;
 mod module_tests;
 #[cfg(test)]
 mod names_tests;
-#[cfg(all(test, feature = "modules"))]
+#[cfg(test)]
 mod reserve_tests;
 #[cfg(test)]
 mod testkit;
@@ -138,7 +138,6 @@ pub struct Dialect {
     pub(crate) forbid_user_macros: bool,
     #[cfg(feature = "include")]
     loader: Option<IncludeLoader>,
-    #[cfg(feature = "modules")]
     pub(crate) reserved_names: std::collections::BTreeSet<String>,
 }
 
@@ -158,7 +157,6 @@ impl std::fmt::Debug for Dialect {
         }
         #[cfg(feature = "include")]
         s.field("has_loader", &self.loader.is_some());
-        #[cfg(feature = "modules")]
         s.field("reserved_names", &self.reserved_names);
         s.finish()
     }
@@ -259,6 +257,26 @@ impl Dialect {
         &self.preludes
     }
 
+    /// Parses every registered prelude source (respecting [`Dialect::source_limits`])
+    /// and returns the deterministic set of macro names defined by them.
+    ///
+    /// Returns [`Err`] with a [`Diagnostic`] if any registered prelude is malformed.
+    ///
+    /// ```
+    /// use klisp::Dialect;
+    ///
+    /// let dialect = Dialect::new()
+    ///     .with_core_prelude()
+    ///     .prelude("(defsyntax inc ([?x] (+ ?x 1)))");
+    /// let names = dialect.prelude_macro_names().expect("valid preludes");
+    /// assert!(names.contains("->"));
+    /// assert!(names.contains("inc"));
+    /// ```
+    #[cfg(feature = "macros")]
+    pub fn prelude_macro_names(&self) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
+        macros::prelude_macro_names(&self.preludes, self.source_limits)
+    }
+
     /// Sets the nesting depth and node budget for macro expansion.
     #[cfg(feature = "macros")]
     pub fn with_expansion_limits(mut self, limits: ExpansionLimits) -> Self {
@@ -288,45 +306,52 @@ impl Dialect {
     }
 
     /// Reserves `names` for the host, adding to any reserved before: under
-    /// this dialect [`declare_module`] refuses a module that defines or binds
-    /// one, written or produced by a macro, with a diagnostic naming the
-    /// name, the source (the module or an `include` target) and the line.
+    /// this dialect both [`declare_with`] and `declare_module` (`modules`)
+    /// refuse source that defines or binds one, written or produced by a
+    /// macro, with a diagnostic naming the name, the source (the declaration,
+    /// module, or `include` target) and the line.
     ///
-    /// Refused are a top-level `def` (including one a macro such as `defn`
-    /// expands to), a `defsyntax`, a `deftype`, a `defdata` type or
-    /// constructor (`Type/Variant`), and every local klisp binds: `let` and
-    /// `loop` bindings, `fn` parameters, and `match` pattern variables, in
-    /// every pattern shape and wherever the binding form is lowered as code
-    /// (inside a quoted list, behind a type hint or quote on its head or
-    /// binding vector, or expanded from `as->`, `if_let` and `when_let`).
-    /// A binder of a reserved name that a module's own macro template
-    /// introduces itself (in the module or an included source) is refused
-    /// too, at the template's line (or the call line for binders reaching
-    /// lowering through another macro), when the macro is used: hygiene would
-    /// otherwise rename it out of sight. Using a reserved name, such as
-    /// calling a macro of that name, stays allowed. The dialect's own
-    /// preludes are exempt: their `defsyntax` names are not module
-    /// definitions, and the binders their templates introduce are renamed
-    /// by hygiene. No names are reserved by default, and only
-    /// [`declare_module`] applies them: [`declare_with`] does not.
+    /// Refused are the top-level `name` passed to [`declare_with`], a
+    /// top-level `def` in a module (including one a macro such as `defn`
+    /// expands to), a `defsyntax` (`macros`), a `deftype`, a `defdata` type
+    /// or constructor (`Type/Variant`), and every local klisp binds: `let`
+    /// and `loop` bindings, `fn` parameters, and `match` and `recover`
+    /// pattern variables, in every pattern shape and wherever the binding
+    /// form is lowered as code (inside a quoted list, behind a type hint or
+    /// quote on its head or binding vector, or expanded from `as->`, `if_let`
+    /// and `when_let`). A binder of a reserved name that a user macro
+    /// template introduces itself (in the declaration, module, or an included
+    /// source) is refused too, at the template's line (or the call line for
+    /// binders reaching lowering through another macro), when the macro is
+    /// used: hygiene would otherwise rename it out of sight. Using a reserved
+    /// name, such as calling a builtin, command, or macro of that name, stays
+    /// allowed. The dialect's own preludes are exempt: their `defsyntax`
+    /// names are not user definitions, and the binders their templates
+    /// introduce are renamed by hygiene. No names are reserved by default.
     ///
-    /// A host reserves the names its own preludes and commands rely on, so
+    /// A host reserves the names its own preludes (queryable via
+    /// `Dialect::prelude_macro_names` with `macros`) and commands rely on, so
     /// that user source cannot shadow them; klisp-spec reserves the names its
     /// assertion macros expand to.
     ///
     /// ```
-    /// use klisp::{declare_module, Dialect};
+    /// use klisp::{declare_with, Dialect};
     ///
     /// let dialect = Dialect::new().reserve_names(["check"]);
-    /// let refused = declare_module(&dialect, "calc", "(def f (fn [check] check))")
+    /// let refused_fn = declare_with(&dialect, "check", "(fn [x] x)")
+    ///     .expect_err("declaring a reserved top-level name is refused");
+    /// assert_eq!(
+    ///     refused_fn.message,
+    ///     "`check` is a reserved name: `check` line 1 cannot define or bind it"
+    /// );
+    /// let refused_local = declare_with(&dialect, "calc", "(fn [check] check)")
     ///     .expect_err("binding a reserved name is refused");
     /// assert_eq!(
-    ///     refused.message,
+    ///     refused_local.message,
     ///     "`check` is a reserved name: `calc` line 1 cannot define or bind it"
     /// );
-    /// assert!(declare_module(&dialect, "calc", "(def f (fn [x] x))").is_ok());
+    /// assert!(declare_with(&dialect, "calc", "(fn [^int x] x)").is_ok());
     /// ```
-    #[cfg(feature = "modules")]
     pub fn reserve_names<I, S>(mut self, names: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -383,15 +408,16 @@ pub(crate) fn compile_core_with(
 ) -> Result<Core, Diagnostic> {
     #[cfg(test)]
     lower::bump_reads();
+    let reservation = lower::Reservation::new(&dialect.reserved_names, name);
+    reservation.check(name, Pos { line: 1, col: 1 })?;
     #[cfg(feature = "include")]
     let (expanded_node, lambda) = {
         let parsed = module::parse_declaration_with_includes(dialect, name, source)?;
-        let aliases =
-            lower::resolve_type_aliases(&parsed.type_defs, &std::collections::BTreeSet::new())?;
+        let aliases = lower::resolve_type_aliases(&parsed.type_defs, &dialect.reserved_names)?;
         #[cfg(feature = "macros")]
         let expanded_node = {
             if dialect.forbid_user_macros {
-                if let Some(def) = parsed.macro_defs.first() {
+                if let Some((_, def)) = parsed.macro_defs.first() {
                     return Err(Diagnostic::new(
                         "defsyntax is not allowed in declarations",
                         def.pos,
@@ -404,17 +430,17 @@ pub(crate) fn compile_core_with(
                     ));
                 }
             }
-            macros::expand_declaration(
+            macros::expand_reserving(
                 &dialect.preludes,
-                &parsed.macro_defs,
+                parsed.macro_defs.iter().map(|(s, d)| (s.as_str(), d)),
+                &dialect.reserved_names,
                 parsed.body,
                 dialect.expansion_limits,
             )?
         };
         #[cfg(not(feature = "macros"))]
         let expanded_node = parsed.body;
-        let lambda =
-            lower::lower_form_with_aliases(&expanded_node, &aliases, lower::Reservation::none())?;
+        let lambda = lower::lower_form_with_aliases(&expanded_node, &aliases, reservation)?;
         (expanded_node, lambda)
     };
     #[cfg(not(feature = "include"))]
@@ -440,16 +466,28 @@ pub(crate) fn compile_core_with(
                     ));
                 }
             }
-            macros::expand_declaration(
+            for mform in &local_defs {
+                if let syntax::SyntaxKind::List(items) = &mform.kind {
+                    if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
+                        reservation.check(mname, mform.pos)?;
+                    }
+                }
+            }
+            macros::expand_reserving(
                 &dialect.preludes,
-                &local_defs,
+                local_defs.iter().map(|d| (name, d)),
+                &dialect.reserved_names,
                 body,
                 dialect.expansion_limits,
             )?
         };
         #[cfg(not(feature = "macros"))]
         let expanded_node = syntax::parse_form(source, dialect.source_limits)?;
-        let lambda = lower::lower_form(&expanded_node)?;
+        let lambda = lower::lower_form_with_aliases(
+            &expanded_node,
+            &lower::TypeAliases::new(),
+            reservation,
+        )?;
         (expanded_node, lambda)
     };
     let expanded = syntax::format_syntax(&expanded_node);
@@ -554,8 +592,9 @@ pub struct CallOutcome {
 /// Every builtin function name this build resolves, such as `+`, `car`,
 /// `set/conj` or `pipe/map` (`pipe`): only the names the
 /// enabled Cargo features compile in. Prelude macros and host commands are
-/// not builtins; read a dialect's macros from `Dialect::preludes` (`macros`)
-/// and its commands from `Dialect::commands` (`io`).
+/// not builtins; query a dialect's prelude macro names with
+/// `Dialect::prelude_macro_names` (`macros`) and its commands from
+/// `Dialect::commands` (`io`).
 ///
 /// ```
 /// assert!(klisp::builtin_names().any(|name| name == "car"));

@@ -22,7 +22,8 @@ application. For full type signatures and rustdoc comments, run
   `let`, `if`, `match`, ... and, per feature, `def`, `deftype`, `defdata`,
   `include`, `defsyntax`).
 
-Prelude macros are not listed there: read them from `Dialect::preludes()`.
+Prelude macros are not listed there: query them from
+`Dialect::prelude_macro_names()` (`macros`).
 
 ## Configuring a `Dialect`
 
@@ -48,18 +49,18 @@ limits. Builder methods:
   `DEFAULT_MAX_EXPANSION_NODES`).
 - `forbid_user_macros(bool)` (`macros`): reject `defsyntax` in user source while
   still allowing host preludes.
-- `reserve_names(names)` (`modules`): `declare_module` refuses a module that
-  defines one of `names` (`def`, `defsyntax`, `deftype`, `defdata` type or
+- `reserve_names(names)`: both `declare_with` and `declare_module` (`modules`)
+  refuse source that defines one of `names` (the top-level `name` passed to
+  `declare_with`, a module `def`, `defsyntax`, `deftype`, `defdata` type or
   `Type/Variant` constructor) or binds one as a local (`let`, `loop`, `fn`
-  parameter, `match` pattern, in any pattern shape and wherever klisp lowers
-  the binding form as code), written or produced by a macro. A binder of a
-  reserved name that a module's own macro template introduces itself is
+  parameter, `match` or `recover` pattern, in any pattern shape and wherever
+  klisp lowers the binding form as code), written or produced by a macro. A
+  binder of a reserved name that a user macro template introduces itself is
   refused too, at the template's line (or the call line for binders reaching
-  lowering through another macro), when the macro is used. The
-  diagnostic names the name, the source (module or `include` target) and
+  lowering through another macro), when the macro is used. The diagnostic
+  names the name, the source (declaration, module, or `include` target) and
   the line. Calling or passing a reserved name stays allowed, and the
-  dialect's own preludes are exempt. Nothing is reserved by default;
-  `declare_with` does not apply reserved names.
+  dialect's own preludes are exempt. Nothing is reserved by default.
 - `with_loader(F)` (`include`) / `with_fs_loader(root)` (`fs-loader`): resolve
   `(include "name")` forms (including shared `(deftype ...)` and `(defdata ...)`
   type libraries in both `declare_module` and single-function `declare_with`

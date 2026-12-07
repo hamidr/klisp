@@ -272,3 +272,93 @@ mod drift {
         );
     }
 }
+
+#[cfg(feature = "macros")]
+mod prelude_macros {
+    use std::collections::BTreeSet;
+
+    use crate::{Dialect, SourceLimits};
+
+    #[test]
+    fn given_an_empty_dialect_when_querying_prelude_macro_names_then_set_is_empty() {
+        let names = Dialect::new()
+            .prelude_macro_names()
+            .expect("empty dialect has no malformed preludes");
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[test]
+    fn given_standard_prelude_when_querying_prelude_macro_names_then_enabled_slice_names_are_returned(
+    ) {
+        let names = Dialect::new()
+            .with_standard_prelude()
+            .prelude_macro_names()
+            .expect("standard prelude parses");
+        let mut expected: BTreeSet<String> = [
+            "->", "->>", "as->", "do", "if_let", "or-fail", "pred", "some->", "some->>", "try-opt",
+            "when_let",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        if cfg!(feature = "modules") {
+            expected.insert("defn".to_string());
+        }
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn given_custom_preludes_when_querying_prelude_macro_names_then_all_names_are_returned_deterministically(
+    ) {
+        let dialect = Dialect::new()
+            .prelude("(defsyntax zeta ([?x] ?x))\n(defsyntax alpha ([?x] ?x))")
+            .prelude("(defsyntax mid ([?x] ?x))\n(defsyntax alpha ([?x ?y] ?y))");
+        let names: Vec<String> = dialect
+            .prelude_macro_names()
+            .expect("custom preludes parse")
+            .into_iter()
+            .collect();
+        assert_eq!(names, vec!["alpha", "mid", "zeta"]);
+    }
+
+    #[test]
+    fn given_malformed_custom_prelude_when_querying_prelude_macro_names_then_diagnostic_is_returned(
+    ) {
+        let cases = [
+            ("(defsyntax broken ([?x] ?x", "unclosed delimiter"),
+            ("(fn [x] x)", "non-defsyntax form"),
+            ("(defsyntax no-rules)", "missing rules"),
+            ("(defsyntax bad (not-a-vector ?x))", "invalid rule pattern"),
+            (
+                "(defsyntax syntax/bad ([?x] ?x))",
+                "reserved syntax/ prefix",
+            ),
+        ];
+        for (source, label) in cases {
+            let err = Dialect::new()
+                .prelude(source)
+                .prelude_macro_names()
+                .expect_err(label);
+            assert!(!err.message.is_empty(), "{label}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn given_strict_source_limits_when_querying_prelude_macro_names_then_oversized_prelude_is_rejected(
+    ) {
+        let dialect = Dialect::new()
+            .with_source_limits(SourceLimits {
+                max_bytes: 16,
+                ..SourceLimits::default()
+            })
+            .prelude("(defsyntax too-long ([?x] ?x))");
+        let err = dialect
+            .prelude_macro_names()
+            .expect_err("oversized prelude must fail source limits");
+        assert!(
+            err.message.contains("16"),
+            "unexpected diagnostic: {}",
+            err.message
+        );
+    }
+}

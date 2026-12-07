@@ -13,7 +13,7 @@ struct Index;
 #[doc = include_str!("../docs/guide/rust-api.md")]
 struct RustApi;
 
-#[cfg(feature = "modules")]
+#[cfg(all(feature = "modules", feature = "macros"))]
 #[doc = include_str!("../docs/guide/language.md")]
 struct Language;
 

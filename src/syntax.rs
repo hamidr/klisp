@@ -978,11 +978,6 @@ pub fn parse_form(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnost
     Ok(form)
 }
 
-#[cfg(feature = "macros")]
-pub(crate) fn parse_prelude_forms(source: &str) -> Result<Vec<Syntax>, Diagnostic> {
-    parse_prelude_forms_with(source, SourceLimits::default())
-}
-
 #[cfg(any(feature = "macros", feature = "modules", feature = "include"))]
 pub(crate) fn parse_prelude_forms_with(
     source: &str,

@@ -42,7 +42,6 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl<'a> Reservation<'a> {
-    #[cfg(any(feature = "modules", feature = "include", feature = "macros"))]
     pub(crate) fn new(names: &'a BTreeSet<String>, source: &'a str) -> Self {
         Self { names, source }
     }

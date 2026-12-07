@@ -2,7 +2,7 @@
 use crate::diag::Diagnostic;
 #[cfg(feature = "modules")]
 use crate::eval::Program;
-#[cfg(feature = "modules")]
+#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
 use crate::lower;
 #[cfg(feature = "modules")]
 use crate::signature;
@@ -71,7 +71,7 @@ pub(crate) fn load_confined_file(root: &Path, name: &str) -> Result<String, Stri
 #[cfg(feature = "include")]
 pub(crate) struct ParsedDeclaration {
     #[cfg(feature = "macros")]
-    pub(crate) macro_defs: Vec<Syntax>,
+    pub(crate) macro_defs: Vec<(String, Syntax)>,
     pub(crate) type_defs: Vec<(String, Syntax)>,
     pub(crate) body: Syntax,
 }
@@ -130,6 +130,8 @@ pub(crate) fn parse_declaration_with_includes(
         for (src_name, mform) in state.macro_defs {
             if let syntax::SyntaxKind::List(items) = &mform.kind {
                 if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
+                    lower::Reservation::new(&dialect.reserved_names, &src_name)
+                        .check(mname, mform.pos)?;
                     if let Some(prev_src) =
                         defined_owners.insert(Arc::clone(mname), src_name.clone())
                     {
@@ -140,7 +142,7 @@ pub(crate) fn parse_declaration_with_includes(
                     }
                 }
             }
-            out_macros.push(mform);
+            out_macros.push((src_name, mform));
         }
         out_macros
     };
@@ -524,18 +526,18 @@ fn expand_top_level_def(
     {
         if is_def_form(&form) {
             let (def_name, body) = lower::parse_def_header(&form)?;
-            let expanded_body = crate::macros::expand_module_form(
+            let expanded_body = crate::macros::expand_reserving(
                 &dialect.preludes,
-                local_macros,
+                local_macros.iter().map(|(s, d)| (s.as_str(), d)),
                 &dialect.reserved_names,
                 body,
                 dialect.expansion_limits,
             )?;
             Ok((def_name, expanded_body))
         } else {
-            let expanded_form = crate::macros::expand_module_form(
+            let expanded_form = crate::macros::expand_reserving(
                 &dialect.preludes,
-                local_macros,
+                local_macros.iter().map(|(s, d)| (s.as_str(), d)),
                 &dialect.reserved_names,
                 form,
                 dialect.expansion_limits,

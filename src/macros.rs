@@ -1,6 +1,8 @@
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
-use crate::syntax::{parse_prelude_forms, SymbolOrigin, Syntax, SyntaxKind, DEFAULT_MAX_NESTING};
+use crate::syntax::{
+    parse_prelude_forms_with, SourceLimits, SymbolOrigin, Syntax, SyntaxKind, DEFAULT_MAX_NESTING,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -126,6 +128,7 @@ impl Expander<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn expand_declaration(
     preludes: &[String],
     local_defs: &[Syntax],
@@ -136,35 +139,13 @@ pub(crate) fn expand_declaration(
     expand_reserving(preludes, sources, &BTreeSet::new(), form, limits)
 }
 
-/// Expands `form` like [`expand_declaration`], with each user macro paired
-/// with the source it is written in: a binder of a `reserved` name that a
-/// user macro's template introduces itself is refused when the macro is
-/// used, naming that source and the binder's line. Prelude templates are
-/// exempt.
-#[cfg(feature = "modules")]
-pub(crate) fn expand_module_form(
+fn compile_preludes(
     preludes: &[String],
-    local_defs: &[(String, Syntax)],
-    reserved: &BTreeSet<String>,
-    form: Syntax,
-    limits: ExpansionLimits,
-) -> Result<Syntax, Diagnostic> {
-    let sources = local_defs
-        .iter()
-        .map(|(source, def)| (source.as_str(), def));
-    expand_reserving(preludes, sources, reserved, form, limits)
-}
-
-fn expand_reserving<'a>(
-    preludes: &[String],
-    local_defs: impl Iterator<Item = (&'a str, &'a Syntax)>,
-    reserved: &BTreeSet<String>,
-    form: Syntax,
-    limits: ExpansionLimits,
-) -> Result<Syntax, Diagnostic> {
+    source_limits: SourceLimits,
+) -> Result<HashMap<Arc<str>, MacroDef>, Diagnostic> {
     let mut prelude_macros = HashMap::new();
     for prelude in preludes {
-        let forms = parse_prelude_forms(prelude)?;
+        let forms = parse_prelude_forms_with(prelude, source_limits)?;
         for item in forms {
             if !item.is_defsyntax() {
                 return Err(Diagnostic::new(
@@ -176,6 +157,28 @@ fn expand_reserving<'a>(
             prelude_macros.insert(Arc::clone(&def.name), def);
         }
     }
+    Ok(prelude_macros)
+}
+
+pub(crate) fn prelude_macro_names(
+    preludes: &[String],
+    source_limits: SourceLimits,
+) -> Result<BTreeSet<String>, Diagnostic> {
+    let prelude_macros = compile_preludes(preludes, source_limits)?;
+    Ok(prelude_macros
+        .into_keys()
+        .map(|name| name.to_string())
+        .collect())
+}
+
+pub(crate) fn expand_reserving<'a>(
+    preludes: &[String],
+    local_defs: impl Iterator<Item = (&'a str, &'a Syntax)>,
+    reserved: &BTreeSet<String>,
+    form: Syntax,
+    limits: ExpansionLimits,
+) -> Result<Syntax, Diagnostic> {
+    let prelude_macros = compile_preludes(preludes, SourceLimits::default())?;
     let mut user_macros = HashMap::new();
     for (source, item) in local_defs {
         let mut def = parse_defsyntax(item, false)?;
@@ -566,7 +569,7 @@ fn hygiene_list(
             "fn" => return hygiene_fn(items, pos, renames, origin, state),
             "let" => return hygiene_let(items, pos, renames, origin, state),
             "loop" => return hygiene_loop(items, pos, renames, origin, state),
-            "match" => return hygiene_match(items, pos, renames, origin, state),
+            "match" | "recover" => return hygiene_match(items, pos, renames, origin, state),
             _ => {}
         }
     }
@@ -1161,7 +1164,7 @@ fn expand_list(
             match head.as_ref() {
                 "fn" => return expand_fn(items, pos, locals, depth, state),
                 "let" | "loop" => return expand_let(items, pos, locals, depth, state),
-                "match" => return expand_match(items, pos, locals, depth, state),
+                "match" | "recover" => return expand_match(items, pos, locals, depth, state),
                 _ => {}
             }
         }
