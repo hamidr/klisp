@@ -201,7 +201,7 @@ header-only `klisp.hpp`.
 
 ## Tasks
 
-- [ ] T1 Promote the journal value codec to public core API: Value::to_edn_text and from_edn_text with a SourceLimits variant, journal text unchanged, round-trip test over every boundary Value kind, docs/guide/rust-api.md updated
+- [x] T1 Promote the journal value codec to public core API: Value::to_edn_text and from_edn_text with a SourceLimits variant, journal text unchanged, round-trip test over every boundary Value kind, docs/guide/rust-api.md updated
 - [ ] T2 Scaffold klisp-capi: own workspace, staticlib and cdylib, forwarded features, panic = "unwind" profiles, klisp-capi in the klisp exclude list, KLISP_ABI_VERSION, klisp_abi_version, klisp_features, klisp_status, panic guard, KLISP_FEATURE_* macros, cbindgen config, committed klisp.h and a regeneration script (after: T1)
 - [ ] T3 Add the opaque klisp_error handle: kind, message, line and column, source attribution, call-error variant with KLISP_CALL_ERROR_UNKNOWN, failed value (after: T2)
 - [ ] T4 Add klisp_value handles: kind query, constructors, accessors, clone and free, klisp_value_from_edn and to_edn over the T1 codec (after: T1, T3)

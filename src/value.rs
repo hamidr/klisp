@@ -1229,6 +1229,65 @@ impl Value {
         }))
     }
 
+    /// Writes this value in its EDN text form, the same text a `Journal`
+    /// (`io` feature) stores for command arguments and results.
+    ///
+    /// Scalars are written as EDN literals (`42`, `1.5`, `true`, `"text"`,
+    /// `\a`), `Unit` as `unit`, options as `nil` and `(some v)`, lists as
+    /// `[...]`, tuples as `(tuple a b ...)`, maps as `{k v ...}`, sets as
+    /// `#{...}`, records as `{:field v ...}` (a field name that is not a bare
+    /// keyword is written `#klisp/key "name"`), and variants as
+    /// `(variant "Enum" "Tag")` or `(variant "Enum" "Tag" payload)`.
+    ///
+    /// Functions and pipes are not data and are written as `nil`. A
+    /// non-finite float is written as text that [`Value::from_edn_text`]
+    /// refuses, and an empty record is written `{}`, which reads back as an
+    /// empty map.
+    ///
+    /// ```
+    /// use klisp::Value;
+    ///
+    /// let v = Value::list(vec![Value::Int(1), Value::some(Value::text("a"))]);
+    /// assert_eq!(v.to_edn_text(), r#"[1 (some "a")]"#);
+    /// assert_eq!(Value::from_edn_text(&v.to_edn_text()), Ok(v));
+    /// ```
+    pub fn to_edn_text(&self) -> String {
+        crate::edn_codec::value_to_text(self)
+    }
+
+    /// Reads a value from the EDN text form written by
+    /// [`Value::to_edn_text`], under the default [`SourceLimits`].
+    ///
+    /// The text must hold exactly one value form; blanks, commas and `;`
+    /// comments around it are ignored.
+    ///
+    /// [`SourceLimits`]: crate::SourceLimits
+    pub fn from_edn_text(text: &str) -> Result<Value, crate::ValueTextError> {
+        Self::from_edn_text_with(text, crate::SourceLimits::default())
+    }
+
+    /// Reads a value from its EDN text form under custom [`SourceLimits`].
+    ///
+    /// Text longer than `limits.max_bytes` is refused as
+    /// [`ValueTextError::TooLarge`] and text nesting deeper than
+    /// `limits.max_nesting` as [`ValueTextError::TooDeep`], both before it is
+    /// parsed. Malformed EDN is [`ValueTextError::Parse`]; well-formed EDN
+    /// that is not one value form (a symbol, a keyword, a non-finite float,
+    /// trailing data, mixed record and map keys) is
+    /// [`ValueTextError::InvalidFormat`].
+    ///
+    /// [`SourceLimits`]: crate::SourceLimits
+    /// [`ValueTextError::TooLarge`]: crate::ValueTextError::TooLarge
+    /// [`ValueTextError::TooDeep`]: crate::ValueTextError::TooDeep
+    /// [`ValueTextError::Parse`]: crate::ValueTextError::Parse
+    /// [`ValueTextError::InvalidFormat`]: crate::ValueTextError::InvalidFormat
+    pub fn from_edn_text_with(
+        text: &str,
+        limits: crate::SourceLimits,
+    ) -> Result<Value, crate::ValueTextError> {
+        crate::edn_codec::value_from_text(text, limits)
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Int(_) => "int",

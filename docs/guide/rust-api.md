@@ -111,6 +111,17 @@ limits. Builder methods:
 - `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Unit`, `Nil`,
   `Some`, `List`, `Tuple`, `Record`, `Variant` via `Value::variant`, `Map`,
   `Set`, `Func`, `Pipe`, etc.).
+- `Value::to_edn_text() -> String`,
+  `Value::from_edn_text(text) -> Result<Value, ValueTextError>` and
+  `Value::from_edn_text_with(text, limits)`: the EDN text form of a value,
+  the same text a `Journal` stores for command arguments and results, so
+  hosts and journals share one form. Records are `{:field v}`, maps
+  `{k v}`, sets `#{...}`, options `nil` and `(some v)`, tuples
+  `(tuple a b)`, variants `(variant "Enum" "Tag" payload)` and unit `unit`.
+  Functions and pipes are written as `nil`; non-finite floats are refused
+  on read; an empty record reads back as an empty map. Reading takes
+  exactly one value form and refuses oversized, too-deep (`SourceLimits`),
+  malformed or non-value text with a `#[non_exhaustive]` `ValueTextError`.
 - `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
   `Text`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`,
   parameter-position `OpenRecord`, nominal tagged union `Enum` via
@@ -121,6 +132,15 @@ limits. Builder methods:
   `CommandType::unit()`, `CommandType::enum_type(name, variants)`, closed
   `Record`, parameter-position `OpenRecord` / `CommandType::any_record()`,
   parameter-position `Any`, lists, maps, options, tuples).
+
+```rust
+use klisp::{Key, Value};
+
+let v = Value::map([(Key::Int(1), Value::some(Value::text("a")))]);
+let text = v.to_edn_text();
+assert_eq!(text, r#"{1 (some "a")}"#);
+assert_eq!(Value::from_edn_text(&text), Ok(v));
+```
 
 ## Artifacts and version-agnostic fallback
 
@@ -134,8 +154,9 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   decoding bytecode, allowing hosts to recompile stored artifacts across
   bytecode format upgrades.
 
-Artifact, `Journal` and `IoCache` text loaders (the `from_text`,
-`from_artifact_text` and `artifact_expanded_text` families) apply the same
+Artifact, `Journal`, `IoCache` and `Value` text loaders (the `from_text`,
+`from_artifact_text`, `artifact_expanded_text` and `from_edn_text`
+families) apply the same
 `SourceLimits` as source: each open delimiter, quote, tag and discard counts
 one nesting level, brackets inside strings do not, and text past the limit
 is refused as `TooDeep` before it is read.

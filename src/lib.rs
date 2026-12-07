@@ -51,6 +51,8 @@ mod reserve_tests;
 mod testkit;
 #[cfg(test)]
 mod typing_tests;
+#[cfg(test)]
+mod value_text_tests;
 
 pub use artifact::{artifact_expanded_text, artifact_expanded_text_with, ArtifactError};
 pub use ast::Pos;
@@ -59,6 +61,7 @@ pub use budget::{
     DEFAULT_MAX_PIPE_OPERATORS,
 };
 pub use diag::Diagnostic;
+pub use edn_codec::ValueTextError;
 pub use imbl::{OrdMap, OrdSet};
 #[cfg(feature = "pipe")]
 pub use io::IndexedPipe;

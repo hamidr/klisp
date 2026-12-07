@@ -1,15 +1,11 @@
 use crate::edn_codec::{
-    check_text_limits, decode_record_key, decode_tuple_items, decode_variant_parts, find_field,
-    is_eof_blank, unescape_str, write_char, write_float, write_key, write_record_key, write_str,
-    write_tuple, write_variant,
+    check_text_limits, find_field, is_eof_blank, unescape_str, write_str, write_value,
 };
 use crate::io::Journal;
 use crate::syntax::SourceLimits;
 use crate::value::Value;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
-use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
 const JOURNAL_VERSION: i64 = 2;
 
@@ -69,78 +65,6 @@ pub(crate) fn to_text(journal: &Journal) -> String {
     }
     out.push_str("]}");
     out
-}
-
-fn write_value(out: &mut String, v: &Value) {
-    match v {
-        Value::Int(n) => out.push_str(&n.to_string()),
-        Value::Float(x) => write_float(out, *x),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Text(s) => write_str(out, s),
-        Value::Char(c) => write_char(out, *c),
-        Value::Unit => out.push_str("unit"),
-        Value::Option(None) => out.push_str("nil"),
-        Value::Option(Some(inner)) => {
-            out.push_str("(some ");
-            write_value(out, inner);
-            out.push(')');
-        }
-        Value::Variant(variant) => write_variant(
-            out,
-            &variant.enum_name,
-            &variant.tag,
-            variant.payload.as_ref(),
-            write_value,
-        ),
-        Value::List(l) => {
-            out.push('[');
-            for (i, item) in l.as_slice().iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_value(out, item);
-            }
-            out.push(']');
-        }
-        Value::Map(m) => {
-            out.push('{');
-            for (i, (k, val)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_key(out, k);
-                out.push(' ');
-                write_value(out, val);
-            }
-            out.push('}');
-        }
-        Value::Record(r) => {
-            out.push('{');
-            for (i, (k, val)) in r.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_record_key(out, k);
-                out.push(' ');
-                write_value(out, val);
-            }
-            out.push('}');
-        }
-        Value::Tuple(items) => write_tuple(out, items, write_value),
-        Value::Set(s) => {
-            out.push_str("#{");
-            for (i, k) in s.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_key(out, k);
-            }
-            out.push('}');
-        }
-        Value::Func(_) => out.push_str("nil"),
-        #[cfg(feature = "pipe")]
-        Value::Pipe(_) => out.push_str("nil"),
-    }
 }
 
 pub(crate) fn from_text(text: &str) -> Result<Journal, JournalError> {
@@ -264,113 +188,14 @@ fn decode_entry(node: &Node, version: i64) -> Result<DecodedEntry, JournalError>
 }
 
 fn decode_value(node: &Node) -> Result<Value, JournalError> {
-    match &node.kind {
-        NodeKind::Int(n) => Ok(Value::Int(*n)),
-        NodeKind::Double(x) => {
-            if !x.0.is_finite() {
-                return Err(JournalError::InvalidFormat(
-                    "float must be finite".to_string(),
-                ));
-            }
-            Ok(Value::Float(x.0))
-        }
-        NodeKind::Bool(b) => Ok(Value::Bool(*b)),
-        NodeKind::Str(s) => {
-            Ok(Value::Text(Arc::from(unescape_str(s).map_err(|e| {
-                JournalError::InvalidFormat(e.to_string())
-            })?)))
-        }
-        NodeKind::Char(c) => Ok(Value::Char(*c)),
-        NodeKind::Symbol("unit") => Ok(Value::Unit),
-        NodeKind::Nil => Ok(Value::nil()),
-        NodeKind::List(children, _) => match children.as_slice() {
-            [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
-                Ok(Value::some(decode_value(inner)?))
-            }
-            [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
-                let items = decode_tuple_items(items)
-                    .map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
-                let mut vals = Vec::with_capacity(items.len());
-                for item in items {
-                    vals.push(decode_value(item)?);
-                }
-                Ok(Value::tuple(vals))
-            }
-            [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
-                let (enum_name, tag, payload_node) = decode_variant_parts(items)
-                    .map_err(|e| JournalError::InvalidFormat(e.to_string()))?;
-                let payload = match payload_node {
-                    Some(node) => Some(decode_value(node)?),
-                    None => None,
-                };
-                Ok(Value::variant(enum_name, tag, payload))
-            }
-            _ => Err(JournalError::InvalidFormat(
-                "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])"
-                    .to_string(),
-            )),
-        },
-        NodeKind::Vector(items, _) => {
-            let mut vals = Vec::with_capacity(items.len());
-            for item in items {
-                vals.push(decode_value(item)?);
-            }
-            Ok(Value::list(vals))
-        }
-        NodeKind::Map(pairs, _) => {
-            if pairs.is_empty() {
-                return Ok(Value::Map(imbl::OrdMap::new()));
-            }
-            let first_is_record_key = decode_record_key(&pairs[0].0).is_some();
-            if first_is_record_key {
-                let mut rec = BTreeMap::new();
-                for (k, v) in pairs {
-                    let Some(field) = decode_record_key(k) else {
-                        return Err(JournalError::InvalidFormat(
-                            "mixed record and map keys".to_string(),
-                        ));
-                    };
-                    if rec.insert(Arc::from(field.as_str()), decode_value(v)?).is_some() {
-                        return Err(JournalError::InvalidFormat(format!(
-                            "duplicate record key :{field}"
-                        )));
-                    }
-                }
-                return Ok(Value::Record(Arc::new(rec)));
-            }
-            let mut map = imbl::OrdMap::new();
-            for (k, v) in pairs {
-                if decode_record_key(k).is_some() {
-                    return Err(JournalError::InvalidFormat(
-                        "mixed record and map keys".to_string(),
-                    ));
-                }
-                let key = decode_value(k)?
-                    .key()
-                    .ok_or_else(|| JournalError::InvalidFormat("invalid map key".to_string()))?;
-                map.insert(key, decode_value(v)?);
-            }
-            Ok(Value::Map(map))
-        }
-        NodeKind::Set(items, _) => {
-            let mut set = imbl::OrdSet::new();
-            for item in items {
-                let key = decode_value(item)?
-                    .key()
-                    .ok_or_else(|| JournalError::InvalidFormat("invalid set key".to_string()))?;
-                set.insert(key);
-            }
-            Ok(Value::Set(set))
-        }
-        _ => Err(JournalError::InvalidFormat(
-            "unsupported value in journal".to_string(),
-        )),
-    }
+    crate::edn_codec::decode_value(node).map_err(JournalError::InvalidFormat)
 }
 
 #[cfg(test)]
 mod record_journal_tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     #[test]
     fn given_journal_with_record_and_empty_map_when_round_tripped_then_record_and_empty_map_stay_distinct(
