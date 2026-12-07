@@ -107,6 +107,8 @@ Blocked by D1: `Value::Record` and `Value::Variant` are public.
   `env_free_vars`, which resolves and scans every scheme in scope, every
   recur target and every pending partial constraint. That is quadratic in
   the length of a `let` chain. Level-based generalization makes it linear.
+  Corrected by B4: for monomorphic bindings the quadratic term comes from
+  linear scope lookups in three phases, not from generalization.
 - `chunks_digest` (`src/artifact.rs:316`) serializes all bytecode to text
   to hash it, on every compile with `io`. Caution: the digest is persisted
   in `IoCache` snapshots, so changing the hash input invalidates every
@@ -220,10 +222,26 @@ the artifact format or the public API and needs an ADR first.
   allocation (tiny calls +7 to 13%) and was dropped. The contiguous stack
   is not justified: allocation is about 7% of a call-heavy profile.
 - [ ] B3. Move `Op` payloads into per-chunk side tables (P3) without
-  changing the artifact text; compare with A1.
+  changing the artifact text; compare with A1. Deferred: every benchmark
+  chunk fits in L1 (fib is about 11 ops, 700 bytes), so op size cannot
+  show in them, and the profile cannot attribute time inside
+  `step_one_frame`. Precondition: a benchmark over a script larger than
+  L1 (a few thousand ops) or a line-level profile showing cache misses
+  on `Op` loads. Touches about 380 `Op::` references across `bytecode.rs`,
+  `eval.rs` and `artifact.rs`.
 - [ ] B4. Level-based let-generalization in the typer (P5, second
   bullet), with a test that compiles a long `let` chain under a time
-  bound.
+  bound. Re-diagnosed and deferred. Measured compile time of an `int`
+  `let` chain: 400 lets 0.85 ms, 800 2.10 ms, 1600 5.98 ms, 3200 23.2 ms
+  (55 KB; the default 64 KiB source limit allows about 3,700, so about
+  30 ms worst case). The profile shows the cost is not generalization
+  (`int` bindings return before `env_free_vars`) but linear scope
+  lookups that miss for every builtin reference: `lower::is_bound_for`,
+  `bytecode::Compiler::lookup_local` (via `resolve_direct_builtin`) and
+  the typer's `vars` scan, plus the `memcmp` they drive. The fix is one
+  shared scope table (entries plus a name index, with mark and truncate)
+  replacing the three `Vec` scope stacks; it only changes the worst
+  case, since realistic declarations stay near 1 us per binding.
 - [ ] B5. Make nominal enums an id into a type-definition table in the
   typer (D4).
 
