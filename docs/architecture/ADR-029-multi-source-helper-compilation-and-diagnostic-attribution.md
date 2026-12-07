@@ -43,9 +43,10 @@ Extend `Diagnostic` with optional source attribution and expose
 
 1. **Source attribution on `Diagnostic` (`src/diag.rs`, `0.9.0` minor bump).**
    - Add `pub source: Option<String>` to `Diagnostic` (matching
-     `CallError::Body { source }`).
-   - Add an internal/public builder helper `with_source(self, source: impl Into<String>) -> Self`
-     so callers and internal stages attach attribution cleanly.
+     `CallError::Body { source }`) and
+     `pub fn with_source(mut self, source: impl Into<String>) -> Self`
+     (matching `Diagnostic::with_base_pos` in `src/diag.rs:44`). Existing
+     `render` and `render_with_base` methods stay unchanged.
    - Populate `Diagnostic.source` as:
      - `Some(source_name)` for errors in `declare_with_helpers` (naming `name`,
        `helper_name`, or an `include` target), `declare_module` (naming the
@@ -70,15 +71,17 @@ Extend `Diagnostic` with optional source attribution and expose
    - Enforce `dialect.source_limits` (cumulative byte cap across target,
      helpers, and `include`s), `dialect.expansion_limits`,
      `dialect.forbid_user_macros`, and `dialect.reserve_names` (including
-     `name`, every `helper_name`, and all binders).
+     `name`, every `helper_name`, and all binders). Shared `include`d types and
+     macros follow `declare_module`'s deduplication and conflict rules.
 3. **End-to-end source propagation (`src/module.rs`, `src/typer.rs`).**
    - Tag parse, `include`, macro-expansion, duplicate-definition, reservation,
      and lowering errors in `collect_source` and `compile_collected` with the
      originating `source_name`.
    - Propagate `source_name` through `typer::check_module_defs` by tagging
-     `TypeError` and deferred `Checker.constraints` with the originating def's
-     source index so both immediate type errors and deferred constraint errors
-     (`Num`, `Ord`, etc.) carry the exact `source_name` and local `pos`.
+     `TypeError`, `ClassConstraint`, and `PartialConstraint` (`src/typer.rs:142-145`)
+     with the originating def's index so immediate checks (`:728-735`),
+     `generalize_scc` (`:738-744`), and `instantiate_for_export` (`:750`) all
+     carry the exact `source_name` and local `pos`.
 
 ### Rejected alternatives
 
