@@ -33,6 +33,11 @@ Fix: keep a `next_poll` threshold in `Machine`; poll cancellation when
 `used >= next_poll`, then advance it. One compare per op, same observable
 polling cadence.
 
+Refuted by A3: the threshold version measured within noise of the
+baseline (loop dispatch +2%, non-tail calls -1%). Division by a
+compile-time constant is already strength-reduced to a multiply and shift,
+so the premise of two real divisions per op was wrong. Not changed.
+
 ### P2. Every non-tail closure call heap-allocates its locals
 
 Non-tail calls build the frame with a fresh `Vec::new()` for locals
@@ -187,8 +192,9 @@ the artifact format or the public API and needs an ADR first.
 - [x] A2. Fix D5 limits: reproduce with a failing test (dialect with tight
   `SourceLimits` and an oversized prelude declares successfully), then pass
   the dialect's limits into `expand_reserving`.
-- [ ] A3. Replace the per-op division in `Machine::spend` with a `next_poll`
-  threshold (P1); cancellation tests stay green; compare with A1.
+- [x] A3. Replace the per-op division in `Machine::spend` with a `next_poll`
+  threshold (P1); cancellation tests stay green; compare with A1. Dropped:
+  measured no gain (see P1).
 - [ ] A4. Cache compiled prelude macros per `Dialect` (P5, first bullet),
   invalidated when a prelude is added; compare compile time with A1.
 - [ ] A5. Share `commands` and `pipe_sources` as `Arc<[CommandSig]>` (D5).
