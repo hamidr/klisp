@@ -1,0 +1,376 @@
+use std::ffi::c_char;
+
+use crate::args::{non_empty, slice_arg, text_arg};
+use crate::error::klisp_error;
+use crate::status::klisp_status;
+use crate::type_node::{Fields, TypeNode, Variants};
+use crate::types::{key_type, klisp_key_kind, klisp_type, type_arg, type_status, types_arg};
+
+fn checked(node: Result<TypeNode, String>) -> Result<TypeNode, klisp_error> {
+    node.map_err(klisp_error::invalid_argument)
+}
+
+/// Builds `int` and writes the new handle to `*out_type`.
+///
+/// Like every `klisp_type_new_*` constructor: the caller owns the new handle
+/// and frees it with `klisp_type_free`; on failure `*out_type` is set to
+/// `NULL`. Returns `KLISP_STATUS_INVALID_ARGUMENT` when `out_type` is null.
+/// `*out_error` receives a new `klisp_error` on failure and `NULL` on
+/// success when `out_error` is not null.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_int(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Int)) }
+}
+
+/// Builds `float`.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_float(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Float)) }
+}
+
+/// Builds `bool`.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_bool(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Bool)) }
+}
+
+/// Builds `text`.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_text(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Text)) }
+}
+
+/// Builds `unit`, the return type of a fire-and-forget command.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_unit(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Unit)) }
+}
+
+/// Builds `any`, which accepts every serializable value. Only an io command
+/// parameter may use it; it never appears in a signature.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_any(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Any)) }
+}
+
+/// Builds the any-record `{...}`: an open record with no required fields
+/// that accepts any non-empty record. Only an io command parameter may use
+/// it. Its kind is `KLISP_TYPE_KIND_OPEN_RECORD` with length 0.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_any_record(
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::any_record())) }
+}
+
+/// Builds `(option inner)`. `inner` is borrowed. An `inner` that is or
+/// holds `any` or an any-record returns `KLISP_STATUS_INVALID_ARGUMENT`:
+/// klisp has no such option.
+///
+/// # Safety
+///
+/// `inner` is null or a live type handle. `out_type` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_option(
+    inner: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            checked(TypeNode::option(type_arg(inner, "inner")?))
+        })
+    }
+}
+
+/// Builds `(list element)`. `element` is borrowed.
+///
+/// # Safety
+///
+/// `element` is null or a live type handle. `out_type` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_list(
+    element: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            Ok(TypeNode::List(Box::new(type_arg(element, "element")?)))
+        })
+    }
+}
+
+/// Builds `(tuple items...)` from the `len` types at `items`, in order. The
+/// handles are borrowed. A tuple has at least two items: a smaller `len` or
+/// a null item returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `items` is null or valid for reading `len` pointers, each null or a live
+/// type handle. `out_type` and `out_error` are null or valid for one write
+/// each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_tuple(
+    items: *const *const klisp_type,
+    len: usize,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            checked(TypeNode::tuple(types_arg(items, len, "items")?))
+        })
+    }
+}
+
+/// Builds `(map key value)`: keys of the scalar kind `key`, values of the
+/// borrowed type `value`. A `key` other than `KLISP_KEY_KIND_INT`, `_BOOL`
+/// or `_TEXT` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `value` is null or a live type handle. `out_type` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_map(
+    key: klisp_key_kind,
+    value: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            let key = key_type(key)?;
+            Ok(TypeNode::Map(key, Box::new(type_arg(value, "value")?)))
+        })
+    }
+}
+
+/// Builds `(set key)` of the scalar kind `key`. A `key` other than
+/// `KLISP_KEY_KIND_INT`, `_BOOL` or `_TEXT` returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `out_type` and `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_set(
+    key: klisp_key_kind,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { type_status(out_type, out_error, || Ok(TypeNode::Set(key_type(key)?))) }
+}
+
+/// Collects `len` named fields, refusing empty, repeated or invalid names.
+///
+/// # Safety
+///
+/// As for `klisp_type_new_record`.
+unsafe fn fields_arg(
+    names: *const *const c_char,
+    name_lens: *const usize,
+    types: *const *const klisp_type,
+    len: usize,
+) -> Result<Fields, klisp_error> {
+    let names = unsafe { slice_arg(names, len, "names") }?;
+    let name_lens = unsafe { slice_arg(name_lens, len, "name_lens") }?;
+    let types = unsafe { types_arg(types, len, "types") }?;
+    let mut fields = Fields::new();
+    for (index, ty) in types.into_iter().enumerate() {
+        let what = format!("names[{index}]");
+        let name = non_empty(
+            unsafe { text_arg(names[index], name_lens[index], &what) }?,
+            &what,
+        )?;
+        if fields.insert(name.to_string(), ty).is_some() {
+            return Err(klisp_error::invalid_argument(format!(
+                "{what} repeats the field name `{name}`"
+            )));
+        }
+    }
+    Ok(fields)
+}
+
+/// Builds the closed record `{:name type ...}` of `len` fields: the field
+/// named by the `name_lens[i]` UTF-8 bytes at `names[i]` has the borrowed
+/// type `types[i]`. A record has at least one field. No fields, an empty,
+/// repeated or invalid UTF-8 name, or a null pointer returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `names`, `name_lens` and `types` are null or valid for reading `len`
+/// items; each `names[i]` is null or valid for reading `name_lens[i]` bytes
+/// and each `types[i]` is null or a live type handle. `out_type` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_record(
+    names: *const *const c_char,
+    name_lens: *const usize,
+    types: *const *const klisp_type,
+    len: usize,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            checked(TypeNode::record(fields_arg(names, name_lens, types, len)?))
+        })
+    }
+}
+
+/// Builds the open record `{:name type ..., ...}`: a record holding at
+/// least these fields, with any extra boundary-valid ones. Arguments and
+/// refusals are those of `klisp_type_new_record`; for a record with no
+/// required fields use `klisp_type_new_any_record`. klisp accepts open
+/// records only in parameter position, which the call that uses the type
+/// checks.
+///
+/// # Safety
+///
+/// As for `klisp_type_new_record`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_open_record(
+    names: *const *const c_char,
+    name_lens: *const usize,
+    types: *const *const klisp_type,
+    len: usize,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            checked(TypeNode::open_record(fields_arg(
+                names, name_lens, types, len,
+            )?))
+        })
+    }
+}
+
+/// Builds the nominal enum named by the `name_len` UTF-8 bytes at `name`,
+/// as a `defdata` declares it, with `len` variants: variant `i` is tagged by
+/// the `tag_lens[i]` bytes at `tags[i]` and carries a payload of the
+/// borrowed type `payloads[i]`, or none when that entry is null. `payloads`
+/// itself may be null when no variant has a payload.
+///
+/// An enum has a non-empty name and at least one variant. An empty or
+/// repeated tag, invalid UTF-8, or a payload that is not a closed boundary
+/// type (one holding `any`, an any-record or an open record) returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `name` is null or valid for reading `name_len` bytes. `tags` and
+/// `tag_lens` are null or valid for reading `len` items, each `tags[i]`
+/// null or valid for reading `tag_lens[i]` bytes. `payloads` is null or
+/// valid for reading `len` pointers, each null or a live type handle.
+/// `out_type` and `out_error` are null or valid for one write each.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_enum(
+    name: *const c_char,
+    name_len: usize,
+    tags: *const *const c_char,
+    tag_lens: *const usize,
+    payloads: *const *const klisp_type,
+    len: usize,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            let name = text_arg(name, name_len, "enum name")?;
+            let variants = variants_arg(tags, tag_lens, payloads, len)?;
+            checked(TypeNode::enum_type(name, variants))
+        })
+    }
+}
+
+/// Collects `len` enum variants, refusing empty, repeated or invalid tags.
+///
+/// # Safety
+///
+/// As for `klisp_type_new_enum`.
+unsafe fn variants_arg(
+    tags: *const *const c_char,
+    tag_lens: *const usize,
+    payloads: *const *const klisp_type,
+    len: usize,
+) -> Result<Variants, klisp_error> {
+    let tags = unsafe { slice_arg(tags, len, "tags") }?;
+    let tag_lens = unsafe { slice_arg(tag_lens, len, "tag_lens") }?;
+    let payloads = if payloads.is_null() {
+        &[]
+    } else {
+        unsafe { slice_arg(payloads, len, "payloads") }?
+    };
+    let mut variants = Variants::new();
+    for index in 0..len {
+        let what = format!("tags[{index}]");
+        let tag = non_empty(
+            unsafe { text_arg(tags[index], tag_lens[index], &what) }?,
+            &what,
+        )?;
+        let payload = match payloads.get(index) {
+            Some(payload) if !payload.is_null() => Some(unsafe { type_arg(*payload, "payload") }?),
+            _ => None,
+        };
+        if variants.insert(tag.to_string(), payload).is_some() {
+            return Err(klisp_error::invalid_argument(format!(
+                "{what} repeats the variant tag `{tag}`"
+            )));
+        }
+    }
+    Ok(variants)
+}

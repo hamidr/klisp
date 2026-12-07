@@ -6,49 +6,10 @@ use klisp::{Value, VariantVal};
 use crate::args::text_arg;
 use crate::error::klisp_error;
 use crate::guard::status_guard;
-use crate::out::{fill, fill_pair, fill_text};
+use crate::handle::{at, read, read_text};
+use crate::out::fill_pair;
 use crate::status::klisp_status;
 use crate::value::{key_value, klisp_value, value_arg, wrong_kind};
-
-/// Reads one output from the value behind `value` under the status guard.
-///
-/// # Safety
-///
-/// `value` is null or a live value handle. `out` and `out_error` are null or
-/// valid for one write each.
-unsafe fn read<T>(
-    value: *const klisp_value,
-    out: *mut T,
-    cleared: T,
-    out_error: *mut *mut klisp_error,
-    body: impl FnOnce(&klisp_value) -> Result<T, klisp_error>,
-) -> klisp_status {
-    unsafe {
-        status_guard(out_error, || {
-            fill(out, cleared, || body(value_arg(value, "value")?))
-        })
-    }
-}
-
-/// Reads a text view borrowed from the value behind `value`.
-///
-/// # Safety
-///
-/// As for [`read`], over both text outputs; the view lives as long as the
-/// handle.
-unsafe fn read_text<'a>(
-    value: *const klisp_value,
-    out_text: *mut *const c_char,
-    out_len: *mut usize,
-    out_error: *mut *mut klisp_error,
-    body: impl FnOnce(&'a klisp_value) -> Result<&'a str, klisp_error>,
-) -> klisp_status {
-    unsafe {
-        status_guard(out_error, || {
-            fill_text(out_text, out_len, || body(value_arg(value, "value")?))
-        })
-    }
-}
 
 /// Reads a part of the value behind `value` into a new owned handle.
 ///
@@ -62,16 +23,10 @@ unsafe fn read_value(
     body: impl FnOnce(&klisp_value) -> Result<Value, klisp_error>,
 ) -> klisp_status {
     unsafe {
-        read(value, out, ptr::null_mut(), out_error, |handle| {
+        read(value, "value", out, ptr::null_mut(), out_error, |handle| {
             body(handle).map(klisp_value::into_raw)
         })
     }
-}
-
-fn at<T>(item: Option<T>, index: usize, len: usize) -> Result<T, klisp_error> {
-    item.ok_or_else(|| {
-        klisp_error::invalid_argument(format!("index {index} is out of range for length {len}"))
-    })
 }
 
 fn variant(handle: &klisp_value) -> Result<&VariantVal, klisp_error> {
@@ -100,9 +55,11 @@ pub unsafe extern "C" fn klisp_value_get_int(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read(value, out, 0, out_error, |handle| match handle.value() {
-            Value::Int(n) => Ok(*n),
-            other => Err(wrong_kind("int", other)),
+        read(value, "value", out, 0, out_error, |handle| {
+            match handle.value() {
+                Value::Int(n) => Ok(*n),
+                other => Err(wrong_kind("int", other)),
+            }
         })
     }
 }
@@ -120,9 +77,11 @@ pub unsafe extern "C" fn klisp_value_get_float(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read(value, out, 0.0, out_error, |handle| match handle.value() {
-            Value::Float(x) => Ok(*x),
-            other => Err(wrong_kind("float", other)),
+        read(value, "value", out, 0.0, out_error, |handle| {
+            match handle.value() {
+                Value::Float(x) => Ok(*x),
+                other => Err(wrong_kind("float", other)),
+            }
         })
     }
 }
@@ -140,12 +99,17 @@ pub unsafe extern "C" fn klisp_value_get_bool(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read(value, out, false, out_error, |handle| {
-            match handle.value() {
+        read(
+            value,
+            "value",
+            out,
+            false,
+            out_error,
+            |handle| match handle.value() {
                 Value::Bool(b) => Ok(*b),
                 other => Err(wrong_kind("bool", other)),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -165,12 +129,17 @@ pub unsafe extern "C" fn klisp_value_get_text(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read_text(value, out_text, out_len, out_error, |handle| {
-            match handle.value() {
+        read_text(
+            value,
+            "value",
+            out_text,
+            out_len,
+            out_error,
+            |handle| match handle.value() {
                 Value::Text(text) => Ok(&**text),
                 other => Err(wrong_kind("text", other)),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -190,7 +159,7 @@ pub unsafe extern "C" fn klisp_value_get_char(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read_text(value, out_text, out_len, out_error, |handle| {
+        read_text(value, "value", out_text, out_len, out_error, |handle| {
             handle
                 .char_text()
                 .ok_or_else(|| wrong_kind("char", handle.value()))
@@ -212,13 +181,15 @@ pub unsafe extern "C" fn klisp_value_get_length(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read(value, out, 0, out_error, |handle| match handle.value() {
-            Value::List(items) => Ok(items.len()),
-            Value::Tuple(items) => Ok(items.len()),
-            Value::Map(entries) => Ok(entries.len()),
-            Value::Set(items) => Ok(items.len()),
-            Value::Record(fields) => Ok(fields.len()),
-            other => Err(wrong_kind("list, tuple, map, set or record", other)),
+        read(value, "value", out, 0, out_error, |handle| {
+            match handle.value() {
+                Value::List(items) => Ok(items.len()),
+                Value::Tuple(items) => Ok(items.len()),
+                Value::Map(entries) => Ok(entries.len()),
+                Value::Set(items) => Ok(items.len()),
+                Value::Record(fields) => Ok(fields.len()),
+                other => Err(wrong_kind("list, tuple, map, set or record", other)),
+            }
         })
     }
 }
@@ -310,14 +281,19 @@ pub unsafe extern "C" fn klisp_value_get_field_name(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read_text(value, out_text, out_len, out_error, |handle| {
-            match handle.value() {
+        read_text(
+            value,
+            "value",
+            out_text,
+            out_len,
+            out_error,
+            |handle| match handle.value() {
                 Value::Record(fields) => {
                     at(fields.keys().nth(index), index, fields.len()).map(|name| &**name)
                 }
                 other => Err(wrong_kind("record", other)),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -364,12 +340,17 @@ pub unsafe extern "C" fn klisp_value_get_is_some(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read(value, out, false, out_error, |handle| {
-            match handle.value() {
+        read(
+            value,
+            "value",
+            out,
+            false,
+            out_error,
+            |handle| match handle.value() {
                 Value::Option(inner) => Ok(inner.is_some()),
                 other => Err(wrong_kind("option", other)),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -413,7 +394,7 @@ pub unsafe extern "C" fn klisp_value_get_enum_name(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read_text(value, out_text, out_len, out_error, |handle| {
+        read_text(value, "value", out_text, out_len, out_error, |handle| {
             variant(handle).map(|variant| &*variant.enum_name)
         })
     }
@@ -434,7 +415,7 @@ pub unsafe extern "C" fn klisp_value_get_tag(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read_text(value, out_text, out_len, out_error, |handle| {
+        read_text(value, "value", out_text, out_len, out_error, |handle| {
             variant(handle).map(|variant| &*variant.tag)
         })
     }
@@ -453,7 +434,7 @@ pub unsafe extern "C" fn klisp_value_get_has_payload(
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
     unsafe {
-        read(value, out, false, out_error, |handle| {
+        read(value, "value", out, false, out_error, |handle| {
             variant(handle).map(|variant| variant.payload.is_some())
         })
     }

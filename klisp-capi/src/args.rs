@@ -45,3 +45,11 @@ pub(crate) unsafe fn text_arg<'a>(
     std::str::from_utf8(bytes)
         .map_err(|_| klisp_error::invalid_argument(format!("{what} is not valid UTF-8")))
 }
+
+pub(crate) fn non_empty<'a>(text: &'a str, what: &str) -> Result<&'a str, klisp_error> {
+    if text.is_empty() {
+        Err(klisp_error::invalid_argument(format!("{what} is empty")))
+    } else {
+        Ok(text)
+    }
+}

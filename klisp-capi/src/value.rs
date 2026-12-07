@@ -6,6 +6,7 @@ use klisp::{Key, Value};
 use crate::args::slice_arg;
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
+use crate::handle::handle_arg;
 use crate::out::fill;
 use crate::status::klisp_status;
 
@@ -124,8 +125,7 @@ pub(crate) unsafe fn value_arg<'a>(
     value: *const klisp_value,
     what: &str,
 ) -> Result<&'a klisp_value, klisp_error> {
-    unsafe { value.as_ref() }
-        .ok_or_else(|| klisp_error::invalid_argument(format!("{what} is null")))
+    unsafe { handle_arg(value, what) }
 }
 
 /// Clones the values behind `len` borrowed handles.

@@ -11,9 +11,15 @@ mod args;
 mod build_info;
 mod error;
 mod guard;
+mod handle;
 mod out;
+mod signature;
 mod status;
 mod string;
+mod type_node;
+mod types;
+mod types_get;
+mod types_new;
 mod value;
 mod value_edn;
 mod value_get;
@@ -36,12 +42,39 @@ pub use error::{
     klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
     klisp_error_get_source, klisp_error_kind,
 };
+pub use signature::{
+    klisp_signature, klisp_signature_free, klisp_signature_get_fail,
+    klisp_signature_get_fail_count, klisp_signature_get_io, klisp_signature_get_param,
+    klisp_signature_get_param_count, klisp_signature_get_return,
+    klisp_signature_get_return_optional, klisp_signature_to_text,
+};
 pub use status::{
     KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
     KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
 pub use string::{klisp_string, klisp_string_free, klisp_string_get_text};
+pub use types::{
+    KLISP_KEY_KIND_BOOL, KLISP_KEY_KIND_INT, KLISP_KEY_KIND_INVALID, KLISP_KEY_KIND_TEXT,
+    KLISP_TYPE_KIND_ANY, KLISP_TYPE_KIND_BOOL, KLISP_TYPE_KIND_ENUM, KLISP_TYPE_KIND_FLOAT,
+    KLISP_TYPE_KIND_INT, KLISP_TYPE_KIND_INVALID, KLISP_TYPE_KIND_LIST, KLISP_TYPE_KIND_MAP,
+    KLISP_TYPE_KIND_OPEN_RECORD, KLISP_TYPE_KIND_OPTION, KLISP_TYPE_KIND_RECORD,
+    KLISP_TYPE_KIND_SET, KLISP_TYPE_KIND_TEXT, KLISP_TYPE_KIND_TUPLE, KLISP_TYPE_KIND_UNIT,
+    KLISP_TYPE_KIND_UNKNOWN, klisp_key_kind, klisp_type, klisp_type_clone, klisp_type_free,
+    klisp_type_get_kind, klisp_type_kind, klisp_type_to_text,
+};
+pub use types_get::{
+    klisp_type_get_element, klisp_type_get_enum_name, klisp_type_get_field,
+    klisp_type_get_field_name, klisp_type_get_has_payload, klisp_type_get_inner,
+    klisp_type_get_item, klisp_type_get_key_kind, klisp_type_get_length, klisp_type_get_payload,
+    klisp_type_get_tag, klisp_type_get_value,
+};
+pub use types_new::{
+    klisp_type_new_any, klisp_type_new_any_record, klisp_type_new_bool, klisp_type_new_enum,
+    klisp_type_new_float, klisp_type_new_int, klisp_type_new_list, klisp_type_new_map,
+    klisp_type_new_open_record, klisp_type_new_option, klisp_type_new_record, klisp_type_new_set,
+    klisp_type_new_text, klisp_type_new_tuple, klisp_type_new_unit,
+};
 pub use value::{
     KLISP_VALUE_KIND_BOOL, KLISP_VALUE_KIND_CHAR, KLISP_VALUE_KIND_FLOAT, KLISP_VALUE_KIND_INT,
     KLISP_VALUE_KIND_INVALID, KLISP_VALUE_KIND_LIST, KLISP_VALUE_KIND_MAP, KLISP_VALUE_KIND_OPTION,

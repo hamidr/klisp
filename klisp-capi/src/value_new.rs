@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use klisp::{Key, OrdMap, Value};
 
-use crate::args::{slice_arg, text_arg};
+use crate::args::{non_empty, slice_arg, text_arg};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
 use crate::value::{klisp_value, value_arg, value_status, values_arg};
@@ -25,14 +25,6 @@ fn single_char(text: &str) -> Result<char, klisp_error> {
         _ => Err(klisp_error::invalid_argument(
             "char text must hold exactly one Unicode scalar value",
         )),
-    }
-}
-
-fn non_empty<'a>(text: &'a str, what: &str) -> Result<&'a str, klisp_error> {
-    if text.is_empty() {
-        Err(klisp_error::invalid_argument(format!("{what} is empty")))
-    } else {
-        Ok(text)
     }
 }
 

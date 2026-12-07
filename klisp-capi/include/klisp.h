@@ -69,12 +69,34 @@
 typedef struct klisp_error klisp_error;
 
 /**
+ * The inferred signature of a compiled function: parameter types, return
+ * type and effects row (`io` and the types it may `fail` with). Opaque and
+ * read-only. The caller owns it and frees it with `klisp_signature_free`;
+ * the types read from it are new handles that outlive it. Threads may read
+ * one handle concurrently; freeing it must not race with a read.
+ */
+typedef struct klisp_signature klisp_signature;
+
+/**
  * Owned UTF-8 text returned by a klisp call, such as `klisp_value_to_edn`.
  * Opaque. The caller owns it and frees it with `klisp_string_free`; read it
  * with `klisp_string_get_text`. It is immutable, so threads may read one
  * handle concurrently; freeing it must not race with a read.
  */
 typedef struct klisp_string klisp_string;
+
+/**
+ * An immutable klisp type, used to declare io command signatures and to
+ * read the parameter, return and failure types of a `klisp_signature`.
+ * Opaque and reference-counted like `klisp_value`: every handle a call
+ * returns is owned by the caller and released with `klisp_type_free`;
+ * `klisp_type_clone` adds a reference without copying. Constructors borrow
+ * the handles they are given. Threads may read, clone and free handles to
+ * the same type concurrently; only freeing a handle must not race with a
+ * read through it. Text views an accessor borrows from a handle (field
+ * names, enum names and tags) stay valid until that handle is freed.
+ */
+typedef struct klisp_type klisp_type;
 
 /**
  * An immutable klisp value. Opaque and reference-counted: every handle a
@@ -106,6 +128,16 @@ typedef int32_t klisp_status;
  * The variant of a runtime call failure, mirroring klisp's `CallError`.
  */
 typedef int32_t klisp_call_error;
+
+/**
+ * The kind of a `klisp_type`: which shape of klisp type it describes.
+ */
+typedef int32_t klisp_type_kind;
+
+/**
+ * The scalar type of a map key or set element.
+ */
+typedef int32_t klisp_key_kind;
 
 /**
  * The kind of a `klisp_value`: which variant of klisp's `Value` it holds.
@@ -264,6 +296,112 @@ typedef int32_t klisp_value_kind;
  * `KLISP_ERROR_KIND_VALUE_TEXT`.
  */
 #define KLISP_STATUS_VALUE_TEXT_ERROR 7
+
+/**
+ * Not a type: `klisp_type_get_kind` returns it for a null handle.
+ */
+#define KLISP_TYPE_KIND_INVALID 0
+
+/**
+ * `int`.
+ */
+#define KLISP_TYPE_KIND_INT 1
+
+/**
+ * `float`.
+ */
+#define KLISP_TYPE_KIND_FLOAT 2
+
+/**
+ * `bool`.
+ */
+#define KLISP_TYPE_KIND_BOOL 3
+
+/**
+ * `text`.
+ */
+#define KLISP_TYPE_KIND_TEXT 4
+
+/**
+ * `unit`.
+ */
+#define KLISP_TYPE_KIND_UNIT 5
+
+/**
+ * `(option T)` (`klisp_type_get_inner`).
+ */
+#define KLISP_TYPE_KIND_OPTION 6
+
+/**
+ * `(list T)` (`klisp_type_get_element`).
+ */
+#define KLISP_TYPE_KIND_LIST 7
+
+/**
+ * `(tuple T1 T2 ...)` (`klisp_type_get_length`, `klisp_type_get_item`).
+ */
+#define KLISP_TYPE_KIND_TUPLE 8
+
+/**
+ * `(map K V)` (`klisp_type_get_key_kind`, `klisp_type_get_value`).
+ */
+#define KLISP_TYPE_KIND_MAP 9
+
+/**
+ * `(set K)` (`klisp_type_get_key_kind`).
+ */
+#define KLISP_TYPE_KIND_SET 10
+
+/**
+ * A closed record `{:name T ...}` (`klisp_type_get_length`,
+ * `klisp_type_get_field_name`, `klisp_type_get_field`).
+ */
+#define KLISP_TYPE_KIND_RECORD 11
+
+/**
+ * An open record `{:name T ..., ...}` that requires its fields and
+ * accepts more, read like a closed record. With no required fields it is
+ * the command-only any-record `{...}` from `klisp_type_new_any_record`.
+ */
+#define KLISP_TYPE_KIND_OPEN_RECORD 12
+
+/**
+ * A nominal enum from `defdata` (`klisp_type_get_enum_name`,
+ * `klisp_type_get_length`, `klisp_type_get_tag`,
+ * `klisp_type_get_has_payload`, `klisp_type_get_payload`).
+ */
+#define KLISP_TYPE_KIND_ENUM 13
+
+/**
+ * The command-only `any`, which accepts every serializable value.
+ */
+#define KLISP_TYPE_KIND_ANY 14
+
+/**
+ * A type this header does not name, from a newer klisp. Its value stays
+ * apart from the named kinds so new ones never collide.
+ */
+#define KLISP_TYPE_KIND_UNKNOWN 255
+
+/**
+ * Not a key kind: accessors write it when they fail.
+ */
+#define KLISP_KEY_KIND_INVALID 0
+
+/**
+ * `int` keys.
+ */
+#define KLISP_KEY_KIND_INT 1
+
+/**
+ * `bool` keys.
+ */
+#define KLISP_KEY_KIND_BOOL 2
+
+/**
+ * `text` keys.
+ */
+#define KLISP_KEY_KIND_TEXT 3
 
 /**
  * Not a value: `klisp_value_get_kind` returns it for a null handle.
@@ -463,6 +601,132 @@ klisp_status klisp_error_get_failed_value(const klisp_error *error, klisp_value 
 void klisp_error_free(klisp_error *error);
 
 /**
+ * Writes the number of parameters to `*out`.
+ *
+ * Like every `klisp_signature_get_*` accessor: a null argument or an index
+ * past the end returns `KLISP_STATUS_INVALID_ARGUMENT` and sets the
+ * non-null outputs to zero, false or `NULL`. `*out_error` receives a new
+ * `klisp_error` on failure and `NULL` on success when `out_error` is not
+ * null.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_param_count(const klisp_signature *signature,
+                                             size_t *out,
+                                             klisp_error **out_error);
+
+/**
+ * Writes a new handle to the type of parameter `index` to `*out_type`;
+ * the caller frees it with `klisp_type_free`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out_type` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_param(const klisp_signature *signature,
+                                       size_t index,
+                                       klisp_type **out_type,
+                                       klisp_error **out_error);
+
+/**
+ * Writes a new handle to the return type to `*out_type`; the caller frees
+ * it. When the return is optional (`klisp_signature_get_return_optional`)
+ * this is the type inside the option, as the text form `T?` shows.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out_type` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_return(const klisp_signature *signature,
+                                        klisp_type **out_type,
+                                        klisp_error **out_error);
+
+/**
+ * Writes whether the function may return `none`, so that it returns an
+ * option of `klisp_signature_get_return`, to `*out`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_return_optional(const klisp_signature *signature,
+                                                 bool *out,
+                                                 klisp_error **out_error);
+
+/**
+ * Writes whether the effects row holds `io`, so the function issues host
+ * commands and runs through the step API rather than a plain call, to
+ * `*out`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_io(const klisp_signature *signature,
+                                    bool *out,
+                                    klisp_error **out_error);
+
+/**
+ * Writes the number of failure types in the effects row, the distinct
+ * types the function may raise with `fail`, to `*out`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_fail_count(const klisp_signature *signature,
+                                            size_t *out,
+                                            klisp_error **out_error);
+
+/**
+ * Writes a new handle to failure type `index` of the effects row to
+ * `*out_type`; the caller frees it. Failure types come ordered by their
+ * text form, as in `klisp_signature_to_text`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out_type` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_signature_get_fail(const klisp_signature *signature,
+                                      size_t index,
+                                      klisp_type **out_type,
+                                      klisp_error **out_error);
+
+/**
+ * Writes klisp's text form of the signature to `*out_text` as a new
+ * `klisp_string`; the caller frees it with `klisp_string_free`. The form
+ * is `(params) -> ret`, with `?` after an optional return and, unless the
+ * function is pure, the effects row, such as `(int) -> text ! {io, fail Err}`.
+ *
+ * # Safety
+ *
+ * `signature` is null or a live signature handle. `out_text` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_signature_to_text(const klisp_signature *signature,
+                                     klisp_string **out_text,
+                                     klisp_error **out_error);
+
+/**
+ * Frees a signature. Types read from it stay valid. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `signature` is null or a handle from this library that is not freed
+ * again and not read after this call.
+ */
+void klisp_signature_free(klisp_signature *signature);
+
+/**
  * Writes the string's UTF-8 text to `*out_text` and its length in bytes to
  * `*out_len`. The text is borrowed from `string` and lives until
  * `klisp_string_free(string)`. A NUL byte follows the text, so it also
@@ -488,6 +752,435 @@ klisp_status klisp_string_get_text(const klisp_string *string,
  * and not read after this call.
  */
 void klisp_string_free(klisp_string *string);
+
+/**
+ * The kind of `ty`, or `KLISP_TYPE_KIND_INVALID` when `ty` is null.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live handle from this library, not yet freed.
+ */
+klisp_type_kind klisp_type_get_kind(const klisp_type *ty);
+
+/**
+ * Writes klisp's text form of `ty` to `*out_text` as a new `klisp_string`;
+ * the caller frees it with `klisp_string_free`. The text is the one klisp
+ * prints in signatures, such as `(list {:id int :name text})`; an enum
+ * prints as its name, `any` as `any` and an any-record as `{...}`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_text` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_to_text(const klisp_type *ty,
+                                klisp_string **out_text,
+                                klisp_error **out_error);
+
+/**
+ * Returns a new handle to the same type, adding a reference without
+ * copying; free it with `klisp_type_free`. The returned pointer may equal
+ * `ty`. Returns `NULL` when `ty` is null.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live handle from this library, not yet freed.
+ */
+klisp_type *klisp_type_clone(const klisp_type *ty);
+
+/**
+ * Releases one handle to a type. The type and the views borrowed from it
+ * are freed with its last handle. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `ty` is null or a handle from this library that is not freed again and
+ * not read through after this call.
+ */
+void klisp_type_free(klisp_type *ty);
+
+/**
+ * Writes a new handle to the inner type of an option to `*out_inner`; the
+ * caller frees it with `klisp_type_free`.
+ *
+ * Like every `klisp_type_get_*` accessor that returns a status: a null
+ * argument, a type of another kind or an index past the end returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and sets the non-null outputs to zero,
+ * false, `KLISP_KEY_KIND_INVALID` or `NULL`. `*out_error` receives a new
+ * `klisp_error` on failure and `NULL` on success when `out_error` is not
+ * null.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_inner` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_inner(const klisp_type *ty,
+                                  klisp_type **out_inner,
+                                  klisp_error **out_error);
+
+/**
+ * Writes a new handle to the element type of a list to `*out_element`; the
+ * caller frees it.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_element` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_type_get_element(const klisp_type *ty,
+                                    klisp_type **out_element,
+                                    klisp_error **out_error);
+
+/**
+ * Writes the number of items of a tuple, of fields of a record or open
+ * record (0 for an any-record), or of variants of an enum to `*out`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_type_get_length(const klisp_type *ty, size_t *out, klisp_error **out_error);
+
+/**
+ * Writes a new handle to item `index` of a tuple to `*out_item`; the
+ * caller frees it.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_item` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_item(const klisp_type *ty,
+                                 size_t index,
+                                 klisp_type **out_item,
+                                 klisp_error **out_error);
+
+/**
+ * Writes the key kind of a map or the element kind of a set to `*out`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_type_get_key_kind(const klisp_type *ty,
+                                     klisp_key_kind *out,
+                                     klisp_error **out_error);
+
+/**
+ * Writes a new handle to the value type of a map to `*out_value`; the
+ * caller frees it.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_value` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_value(const klisp_type *ty,
+                                  klisp_type **out_value,
+                                  klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 name of field `index` of a record or open record to
+ * `*out_text` and `*out_len`. Fields come sorted by name, bytewise. The
+ * name is borrowed from `ty` until that handle is freed and is not
+ * NUL-terminated.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_get_field_name(const klisp_type *ty,
+                                       size_t index,
+                                       const char **out_text,
+                                       size_t *out_len,
+                                       klisp_error **out_error);
+
+/**
+ * Writes a new handle to the type of field `index` of a record or open
+ * record, in the order of `klisp_type_get_field_name`, to `*out_field`;
+ * the caller frees it.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_field` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_type_get_field(const klisp_type *ty,
+                                  size_t index,
+                                  klisp_type **out_field,
+                                  klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 name of an enum to `*out_text` and `*out_len`, borrowed
+ * from `ty` until that handle is freed and not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_get_enum_name(const klisp_type *ty,
+                                      const char **out_text,
+                                      size_t *out_len,
+                                      klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 tag of variant `index` of an enum to `*out_text` and
+ * `*out_len`. Variants come sorted by tag, bytewise. The tag is borrowed
+ * from `ty` until that handle is freed and is not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_get_tag(const klisp_type *ty,
+                                size_t index,
+                                const char **out_text,
+                                size_t *out_len,
+                                klisp_error **out_error);
+
+/**
+ * Writes whether variant `index` of an enum carries a payload to `*out`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_type_get_has_payload(const klisp_type *ty,
+                                        size_t index,
+                                        bool *out,
+                                        klisp_error **out_error);
+
+/**
+ * Writes a new handle to the payload type of variant `index` of an enum
+ * to `*out_payload`; the caller frees it. A variant without a payload
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
+ * `klisp_type_get_has_payload`.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_payload` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_type_get_payload(const klisp_type *ty,
+                                    size_t index,
+                                    klisp_type **out_payload,
+                                    klisp_error **out_error);
+
+/**
+ * Builds `int` and writes the new handle to `*out_type`.
+ *
+ * Like every `klisp_type_new_*` constructor: the caller owns the new handle
+ * and frees it with `klisp_type_free`; on failure `*out_type` is set to
+ * `NULL`. Returns `KLISP_STATUS_INVALID_ARGUMENT` when `out_type` is null.
+ * `*out_error` receives a new `klisp_error` on failure and `NULL` on
+ * success when `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_int(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds `float`.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_float(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds `bool`.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_bool(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds `text`.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_text(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds `unit`, the return type of a fire-and-forget command.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_unit(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds `any`, which accepts every serializable value. Only an io command
+ * parameter may use it; it never appears in a signature.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_any(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds the any-record `{...}`: an open record with no required fields
+ * that accepts any non-empty record. Only an io command parameter may use
+ * it. Its kind is `KLISP_TYPE_KIND_OPEN_RECORD` with length 0.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_any_record(klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds `(option inner)`. `inner` is borrowed. An `inner` that is or
+ * holds `any` or an any-record returns `KLISP_STATUS_INVALID_ARGUMENT`:
+ * klisp has no such option.
+ *
+ * # Safety
+ *
+ * `inner` is null or a live type handle. `out_type` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_type_new_option(const klisp_type *inner,
+                                   klisp_type **out_type,
+                                   klisp_error **out_error);
+
+/**
+ * Builds `(list element)`. `element` is borrowed.
+ *
+ * # Safety
+ *
+ * `element` is null or a live type handle. `out_type` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_type_new_list(const klisp_type *element,
+                                 klisp_type **out_type,
+                                 klisp_error **out_error);
+
+/**
+ * Builds `(tuple items...)` from the `len` types at `items`, in order. The
+ * handles are borrowed. A tuple has at least two items: a smaller `len` or
+ * a null item returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `items` is null or valid for reading `len` pointers, each null or a live
+ * type handle. `out_type` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_type_new_tuple(const klisp_type *const *items,
+                                  size_t len,
+                                  klisp_type **out_type,
+                                  klisp_error **out_error);
+
+/**
+ * Builds `(map key value)`: keys of the scalar kind `key`, values of the
+ * borrowed type `value`. A `key` other than `KLISP_KEY_KIND_INT`, `_BOOL`
+ * or `_TEXT` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live type handle. `out_type` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_type_new_map(klisp_key_kind key,
+                                const klisp_type *value,
+                                klisp_type **out_type,
+                                klisp_error **out_error);
+
+/**
+ * Builds `(set key)` of the scalar kind `key`. A `key` other than
+ * `KLISP_KEY_KIND_INT`, `_BOOL` or `_TEXT` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_set(klisp_key_kind key, klisp_type **out_type, klisp_error **out_error);
+
+/**
+ * Builds the closed record `{:name type ...}` of `len` fields: the field
+ * named by the `name_lens[i]` UTF-8 bytes at `names[i]` has the borrowed
+ * type `types[i]`. A record has at least one field. No fields, an empty,
+ * repeated or invalid UTF-8 name, or a null pointer returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `names`, `name_lens` and `types` are null or valid for reading `len`
+ * items; each `names[i]` is null or valid for reading `name_lens[i]` bytes
+ * and each `types[i]` is null or a live type handle. `out_type` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_record(const char *const *names,
+                                   const size_t *name_lens,
+                                   const klisp_type *const *types,
+                                   size_t len,
+                                   klisp_type **out_type,
+                                   klisp_error **out_error);
+
+/**
+ * Builds the open record `{:name type ..., ...}`: a record holding at
+ * least these fields, with any extra boundary-valid ones. Arguments and
+ * refusals are those of `klisp_type_new_record`; for a record with no
+ * required fields use `klisp_type_new_any_record`. klisp accepts open
+ * records only in parameter position, which the call that uses the type
+ * checks.
+ *
+ * # Safety
+ *
+ * As for `klisp_type_new_record`.
+ */
+klisp_status klisp_type_new_open_record(const char *const *names,
+                                        const size_t *name_lens,
+                                        const klisp_type *const *types,
+                                        size_t len,
+                                        klisp_type **out_type,
+                                        klisp_error **out_error);
+
+/**
+ * Builds the nominal enum named by the `name_len` UTF-8 bytes at `name`,
+ * as a `defdata` declares it, with `len` variants: variant `i` is tagged by
+ * the `tag_lens[i]` bytes at `tags[i]` and carries a payload of the
+ * borrowed type `payloads[i]`, or none when that entry is null. `payloads`
+ * itself may be null when no variant has a payload.
+ *
+ * An enum has a non-empty name and at least one variant. An empty or
+ * repeated tag, invalid UTF-8, or a payload that is not a closed boundary
+ * type (one holding `any`, an any-record or an open record) returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `name` is null or valid for reading `name_len` bytes. `tags` and
+ * `tag_lens` are null or valid for reading `len` items, each `tags[i]`
+ * null or valid for reading `tag_lens[i]` bytes. `payloads` is null or
+ * valid for reading `len` pointers, each null or a live type handle.
+ * `out_type` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_enum(const char *name,
+                                 size_t name_len,
+                                 const char *const *tags,
+                                 const size_t *tag_lens,
+                                 const klisp_type *const *payloads,
+                                 size_t len,
+                                 klisp_type **out_type,
+                                 klisp_error **out_error);
 
 /**
  * The kind of `value`, or `KLISP_VALUE_KIND_INVALID` when `value` is null.
