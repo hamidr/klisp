@@ -1,4 +1,4 @@
-set(klisp_cpp_suites values types declare artifacts dialect limits handles)
+set(klisp_cpp_suites values types declare artifacts dialect limits handles io)
 set(klisp_cpp_warnings -Wall -Wextra -Werror -pedantic)
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   list(APPEND klisp_cpp_warnings -Wno-unused-command-line-argument)

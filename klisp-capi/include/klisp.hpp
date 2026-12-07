@@ -1236,6 +1236,13 @@ struct [[nodiscard]] CallOutcome {
   std::uint64_t fuel_used = 0;
 };
 
+#if defined(KLISP_FEATURE_IO)
+class Journal;
+class IoCache;
+struct StepOutcome;
+struct BatchStepOutcome;
+#endif
+
 /// A type-checked function compiled to bytecode (`klisp_compiled_fn`).
 /// Immutable and shareable across threads; copying adds a reference.
 class CompiledFn
@@ -1291,6 +1298,31 @@ class CompiledFn
   CallOutcome call(const std::vector<Value> &args, const Limits &limits) const {
     return invoke(args, limits.raw());
   }
+
+#if defined(KLISP_FEATURE_IO)
+  /// Runs an io function until it finishes or issues a command `journal`
+  /// does not record (`CompiledFn::step`). The host runs the command, pushes
+  /// its entry and steps again with the same arguments. `limits` (empty for
+  /// the defaults) bounds the whole chain; `fuel_spent` is the sum of the
+  /// chain's earlier `fuel_used`.
+  [[nodiscard]] StepOutcome step(const std::vector<Value> &args, const Journal &journal,
+                                 const Limits &limits = Limits(),
+                                 std::uint64_t fuel_spent = 0) const;
+
+  /// `step` that resumes from `cache` instead of replaying when `journal`
+  /// extends the journal the cache last suspended on by one entry, and
+  /// leaves `cache` holding this step's suspension.
+  [[nodiscard]] StepOutcome step_cached(const std::vector<Value> &args, const Journal &journal,
+                                        IoCache &cache, const Limits &limits = Limits(),
+                                        std::uint64_t fuel_spent = 0) const;
+
+  /// `step` that stops at the frontier of commands `journal` does not record
+  /// and returns them together; the host pushes their entries in index order.
+  [[nodiscard]] BatchStepOutcome step_batch(const std::vector<Value> &args,
+                                            const Journal &journal,
+                                            const Limits &limits = Limits(),
+                                            std::uint64_t fuel_spent = 0) const;
+#endif
 
   /// Versioned EDN artifact text: signature, expanded source and bytecode.
   result<std::string> to_artifact_text() const {
@@ -1710,6 +1742,415 @@ inline result<CompiledFn> declare_with_helpers(
                                       name_arrays.lens.data(), source_arrays.data.data(),
                                       source_arrays.lens.data(), helpers.size(), out, error);
   });
+}
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/// The ordered log of completed io commands a stepped function replays
+/// (`klisp_journal`, Rust's `Journal`). Move-only and not thread-safe: the
+/// host serializes every call on one journal while any call pushes to it.
+/// Views it returns are valid until it is changed or destroyed.
+class Journal
+    : public detail::handle_owner<Journal,
+                                  detail::unique_handle<klisp_journal, klisp_journal_free>> {
+ public:
+  using handle_owner::release;
+
+  Journal() noexcept = default;
+
+  static result<Journal> create() {
+    return detail::make<Journal>(
+        [](klisp_journal **out, klisp_error **error) { return klisp_journal_new(out, error); });
+  }
+
+  /// Reads a journal written by `to_text` under the default source limits.
+  static result<Journal> from_text(std::string_view text) {
+    return detail::make<Journal>([&](klisp_journal **out, klisp_error **error) {
+      return klisp_journal_from_text(text.data(), text.size(), out, error);
+    });
+  }
+
+  /// Reads a journal from text no longer than `max_bytes` and nesting no
+  /// deeper than `max_nesting`.
+  static result<Journal> from_text_with(std::string_view text, std::size_t max_bytes,
+                                        std::size_t max_nesting) {
+    return detail::make<Journal>([&](klisp_journal **out, klisp_error **error) {
+      return klisp_journal_from_text_with(text.data(), text.size(), max_bytes, max_nesting, out,
+                                          error);
+    });
+  }
+
+  /// Appends a completed command and the value the host produced for it. A
+  /// value of the wrong type is not refused here but by the step replaying it.
+  result<void> push(std::string_view command, const std::vector<Value> &args,
+                    const Value &value) {
+    auto handles = detail::raws(args);
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_journal_push(raw(), command.data(), command.size(),
+                                                handles.data(), handles.size(), value.raw(),
+                                                &error),
+                             error);
+  }
+
+  /// Appends a command that failed with a typed value, which the program's
+  /// `recover` or `match` sees on replay.
+  result<void> push_failed(std::string_view command, const std::vector<Value> &args,
+                           const Value &failed) {
+    auto handles = detail::raws(args);
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_journal_push_failed(raw(), command.data(), command.size(),
+                                                       handles.data(), handles.size(),
+                                                       failed.raw(), &error),
+                             error);
+  }
+
+  /// Appends a command that failed with a text message.
+  result<void> push_error(std::string_view command, const std::vector<Value> &args,
+                          std::string_view message) {
+    auto handles = detail::raws(args);
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_journal_push_error(raw(), command.data(), command.size(),
+                                                      handles.data(), handles.size(),
+                                                      message.data(), message.size(), &error),
+                             error);
+  }
+
+  /// The number of entries.
+  result<std::size_t> size() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_journal_get_length(raw(), out, error);
+    });
+  }
+
+  /// The command name of entry `index`, in execution order.
+  result<std::string_view> entry_command(std::size_t index) const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_journal_get_entry_command(raw(), index, text, len, error);
+    });
+  }
+
+  /// The arguments of entry `index`.
+  result<std::vector<Value>> entry_args(std::size_t index) const {
+    result<std::size_t> count = detail::read<std::size_t>(
+        [&](std::size_t *out, klisp_error **error) {
+          return klisp_journal_get_entry_arg_count(raw(), index, out, error);
+        });
+    if (!count) {
+      return unexpected<Error>(std::move(count).error());
+    }
+    std::vector<Value> args;
+    args.reserve(*count);
+    for (std::size_t i = 0; i < *count; ++i) {
+      result<Value> arg = detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+        return klisp_journal_get_entry_arg(raw(), index, i, out, error);
+      });
+      if (!arg) {
+        return unexpected<Error>(std::move(arg).error());
+      }
+      args.push_back(std::move(arg).value());
+    }
+    return args;
+  }
+
+  /// The result of entry `index`; `nil` for a failed entry.
+  result<Value> entry_result(std::size_t index) const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_journal_get_entry_result(raw(), index, out, error);
+    });
+  }
+
+  /// Whether entry `index` records a failure.
+  result<bool> entry_has_failed(std::size_t index) const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_journal_get_entry_has_failed(raw(), index, out, error);
+    });
+  }
+
+  /// The failure of entry `index`: the value given to `push_failed`, the
+  /// message of `push_error` as text, or nothing for an entry that succeeded.
+  result<std::optional<Value>> entry_failed(std::size_t index) const {
+    result<bool> failed = entry_has_failed(index);
+    if (!failed) {
+      return unexpected<Error>(std::move(failed).error());
+    }
+    if (!*failed) {
+      return std::optional<Value>();
+    }
+    result<Value> value = detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_journal_get_entry_failed(raw(), index, out, error);
+    });
+    if (!value) {
+      return unexpected<Error>(std::move(value).error());
+    }
+    return std::optional<Value>(std::move(value).value());
+  }
+
+  /// Versioned klisp data text, with values in `Value::to_edn`'s form.
+  result<std::string> to_text() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_journal_to_text(raw(), out, error);
+    });
+  }
+};
+
+/// The continuation cache a cached step keeps between calls so it resumes a
+/// suspended function without replaying its journal (`klisp_io_cache`,
+/// Rust's `IoCache`). Move-only and not thread-safe.
+class IoCache
+    : public detail::handle_owner<IoCache,
+                                  detail::unique_handle<klisp_io_cache, klisp_io_cache_free>> {
+ public:
+  using handle_owner::release;
+
+  IoCache() noexcept = default;
+
+  static result<IoCache> create() {
+    return detail::make<IoCache>(
+        [](klisp_io_cache **out, klisp_error **error) { return klisp_io_cache_new(out, error); });
+  }
+
+  /// Restores a cache written by `to_text` under the default source limits.
+  static result<IoCache> from_text(std::string_view text) {
+    return detail::make<IoCache>([&](klisp_io_cache **out, klisp_error **error) {
+      return klisp_io_cache_from_text(text.data(), text.size(), out, error);
+    });
+  }
+
+  /// Restores a cache from text no longer than `max_bytes` and nesting no
+  /// deeper than `max_nesting`.
+  static result<IoCache> from_text_with(std::string_view text, std::size_t max_bytes,
+                                        std::size_t max_nesting) {
+    return detail::make<IoCache>([&](klisp_io_cache **out, klisp_error **error) {
+      return klisp_io_cache_from_text_with(text.data(), text.size(), max_bytes, max_nesting,
+                                           out, error);
+    });
+  }
+
+  /// The suspended state as versioned EDN text.
+  result<std::string> to_text() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_io_cache_to_text(raw(), out, error);
+    });
+  }
+};
+
+/// What a step produced.
+enum class StepKind : std::int32_t {
+  Invalid = KLISP_STEP_KIND_INVALID,
+  /// The function finished; `value` holds its result.
+  Done = KLISP_STEP_KIND_DONE,
+  /// A `step` or `step_cached` waits on the one `command`.
+  Command = KLISP_STEP_KIND_COMMAND,
+  /// A `step_batch` waits on the frontier `commands`.
+  Commands = KLISP_STEP_KIND_COMMANDS,
+  /// An outcome this header does not name, from a newer klisp.
+  Unknown = KLISP_STEP_KIND_UNKNOWN,
+};
+
+/// An io command a function issued: its name and arguments.
+struct Command {
+  std::string name;
+  std::vector<Value> args;
+};
+
+/// A command with its journal index: the position its entry takes when the
+/// host pushes it.
+struct IndexedCommand {
+  std::size_t index = 0;
+  Command command;
+};
+
+/// What one `step` or `step_cached` produced, copied out of the C outcome.
+struct StepResult {
+  StepKind kind = StepKind::Invalid;
+  /// Set when `kind` is `StepKind::Done`.
+  std::optional<Value> value;
+  /// Set when `kind` is `StepKind::Command`.
+  std::optional<IndexedCommand> command;
+};
+
+/// What one `step_batch` produced, copied out of the C outcome.
+struct BatchStepResult {
+  StepKind kind = StepKind::Invalid;
+  /// Set when `kind` is `StepKind::Done`.
+  std::optional<Value> value;
+  /// The frontier in klisp's order when `kind` is `StepKind::Commands`.
+  std::vector<IndexedCommand> commands;
+};
+
+/// The result of one `step` or `step_cached` and the fuel it used (0 when
+/// refused before running), to add to the chain's `fuel_spent`.
+struct [[nodiscard]] StepOutcome {
+  ::klisp::result<StepResult> result;
+  std::uint64_t fuel_used = 0;
+};
+
+/// The result of one `step_batch` and the fuel it used.
+struct [[nodiscard]] BatchStepOutcome {
+  ::klisp::result<BatchStepResult> result;
+  std::uint64_t fuel_used = 0;
+};
+
+namespace detail {
+
+/// Reads one indexed command through C accessors bound to its outcome.
+template <class Index, class Name, class Count, class Arg>
+result<IndexedCommand> read_indexed(Index &&index_of, Name &&name_of, Count &&count_of,
+                                    Arg &&arg_of) {
+  result<std::size_t> index = read<std::size_t>(index_of);
+  if (!index) {
+    return unexpected<Error>(std::move(index).error());
+  }
+  result<std::string_view> name = read_text(name_of);
+  if (!name) {
+    return unexpected<Error>(std::move(name).error());
+  }
+  result<std::size_t> count = read<std::size_t>(count_of);
+  if (!count) {
+    return unexpected<Error>(std::move(count).error());
+  }
+  IndexedCommand indexed{*index, Command{std::string(*name), {}}};
+  indexed.command.args.reserve(*count);
+  for (std::size_t i = 0; i < *count; ++i) {
+    result<Value> arg = make<Value>(
+        [&](klisp_value **out, klisp_error **error) { return arg_of(i, out, error); });
+    if (!arg) {
+      return unexpected<Error>(std::move(arg).error());
+    }
+    indexed.command.args.push_back(std::move(arg).value());
+  }
+  return indexed;
+}
+
+inline result<StepResult> read_step(klisp_step_outcome *raw) {
+  unique_handle<klisp_step_outcome, klisp_step_outcome_free> owned(raw);
+  const klisp_step_outcome *outcome = owned.get();
+  StepResult step;
+  step.kind = static_cast<StepKind>(klisp_step_outcome_get_kind(outcome));
+  if (step.kind == StepKind::Done) {
+    result<Value> value = make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_step_outcome_get_value(outcome, out, error);
+    });
+    if (!value) {
+      return unexpected<Error>(std::move(value).error());
+    }
+    step.value = std::move(value).value();
+  } else if (step.kind == StepKind::Command) {
+    result<IndexedCommand> command = read_indexed(
+        [&](std::size_t *out, klisp_error **error) {
+          return klisp_step_outcome_get_command_index(outcome, out, error);
+        },
+        [&](const char **text, std::size_t *len, klisp_error **error) {
+          return klisp_step_outcome_get_command_name(outcome, text, len, error);
+        },
+        [&](std::size_t *out, klisp_error **error) {
+          return klisp_step_outcome_get_command_arg_count(outcome, out, error);
+        },
+        [&](std::size_t arg, klisp_value **out, klisp_error **error) {
+          return klisp_step_outcome_get_command_arg(outcome, arg, out, error);
+        });
+    if (!command) {
+      return unexpected<Error>(std::move(command).error());
+    }
+    step.command = std::move(command).value();
+  }
+  return step;
+}
+
+inline result<BatchStepResult> read_batch(klisp_batch_step_outcome *raw) {
+  unique_handle<klisp_batch_step_outcome, klisp_batch_step_outcome_free> owned(raw);
+  const klisp_batch_step_outcome *outcome = owned.get();
+  BatchStepResult batch;
+  batch.kind = static_cast<StepKind>(klisp_batch_step_outcome_get_kind(outcome));
+  if (batch.kind == StepKind::Done) {
+    result<Value> value = make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_batch_step_outcome_get_value(outcome, out, error);
+    });
+    if (!value) {
+      return unexpected<Error>(std::move(value).error());
+    }
+    batch.value = std::move(value).value();
+  } else if (batch.kind == StepKind::Commands) {
+    result<std::size_t> count = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_batch_step_outcome_get_command_count(outcome, out, error);
+    });
+    if (!count) {
+      return unexpected<Error>(std::move(count).error());
+    }
+    batch.commands.reserve(*count);
+    for (std::size_t i = 0; i < *count; ++i) {
+      result<IndexedCommand> command = read_indexed(
+          [&](std::size_t *out, klisp_error **error) {
+            return klisp_batch_step_outcome_get_command_index(outcome, i, out, error);
+          },
+          [&](const char **text, std::size_t *len, klisp_error **error) {
+            return klisp_batch_step_outcome_get_command_name(outcome, i, text, len, error);
+          },
+          [&](std::size_t *out, klisp_error **error) {
+            return klisp_batch_step_outcome_get_command_arg_count(outcome, i, out, error);
+          },
+          [&](std::size_t arg, klisp_value **out, klisp_error **error) {
+            return klisp_batch_step_outcome_get_command_arg(outcome, i, arg, out, error);
+          });
+      if (!command) {
+        return unexpected<Error>(std::move(command).error());
+      }
+      batch.commands.push_back(std::move(command).value());
+    }
+  }
+  return batch;
+}
+
+/// Runs `call(&out, &fuel_used, &error)` for a C step function and reads its
+/// outcome handle with `read`.
+template <class Outcome, class Raw, class Call, class Read>
+Outcome run_step(Call &&call, Read &&read) {
+  Raw *out = nullptr;
+  std::uint64_t fuel_used = 0;
+  klisp_error *error = nullptr;
+  klisp_status status = call(&out, &fuel_used, &error);
+  if (status != KLISP_STATUS_OK) {
+    return Outcome{failure(status, error), fuel_used};
+  }
+  return Outcome{read(out), fuel_used};
+}
+
+}
+
+inline StepOutcome CompiledFn::step(const std::vector<Value> &args, const Journal &journal,
+                                    const Limits &limits, std::uint64_t fuel_spent) const {
+  auto handles = detail::raws(args);
+  return detail::run_step<StepOutcome, klisp_step_outcome>(
+      [&](klisp_step_outcome **out, std::uint64_t *fuel_used, klisp_error **error) {
+        return klisp_compiled_fn_step(raw(), handles.data(), handles.size(), journal.raw(),
+                                      limits.raw(), fuel_spent, out, fuel_used, error);
+      },
+      detail::read_step);
+}
+
+inline StepOutcome CompiledFn::step_cached(const std::vector<Value> &args, const Journal &journal,
+                                           IoCache &cache, const Limits &limits,
+                                           std::uint64_t fuel_spent) const {
+  auto handles = detail::raws(args);
+  return detail::run_step<StepOutcome, klisp_step_outcome>(
+      [&](klisp_step_outcome **out, std::uint64_t *fuel_used, klisp_error **error) {
+        return klisp_compiled_fn_step_cached(raw(), handles.data(), handles.size(), journal.raw(),
+                                             cache.raw(), limits.raw(), fuel_spent, out,
+                                             fuel_used, error);
+      },
+      detail::read_step);
+}
+
+inline BatchStepOutcome CompiledFn::step_batch(const std::vector<Value> &args,
+                                               const Journal &journal, const Limits &limits,
+                                               std::uint64_t fuel_spent) const {
+  auto handles = detail::raws(args);
+  return detail::run_step<BatchStepOutcome, klisp_batch_step_outcome>(
+      [&](klisp_batch_step_outcome **out, std::uint64_t *fuel_used, klisp_error **error) {
+        return klisp_compiled_fn_step_batch(raw(), handles.data(), handles.size(), journal.raw(),
+                                            limits.raw(), fuel_spent, out, fuel_used, error);
+      },
+      detail::read_batch);
 }
 #endif
 

@@ -218,7 +218,7 @@ header-only `klisp.hpp`.
 - [x] T10 Add klisp_journal and klisp_io_cache handles (push, push_failed, push_error, to_text, from_text) and klisp_dialect_builder_add_command (after: T4, T5, T6)
 - [x] T11 Add klisp_compiled_fn_step, klisp_compiled_fn_step_cached and klisp_compiled_fn_step_batch with outcome handles (done, command, batch) and fuel used (after: T8, T10)
 - [x] T12 Add klisp.hpp core and the CMake and ctest project with KLISP_SANITIZE: klisp::result, klisp::Error, klisp::Value, klisp::Type, klisp::DialectBuilder, klisp::Dialect, klisp::CompiledFn, klisp::Limits, call, callbacks as std::function with exception conversion (after: T9, T11)
-- [ ] T13 Add the klisp.hpp io layer: klisp::Journal, klisp::IoCache and step wrappers (after: T12)
+- [x] T13 Add the klisp.hpp io layer: klisp::Journal, klisp::IoCache and step wrappers (after: T12)
 - [ ] T14 Port examples/host_app to examples/host_app.cpp and host_app.c with the committed host_app.expected and the bad-source diagnostic case (after: T13)
 - [ ] T15 Measure KLISP_MIN_STACK_BYTES by bisecting stack sizes, publish it in klisp.h, and add the exact-size thread run to ctest (after: T14)
 - [ ] T16 Add install rules, the CMake config package, the pkg-config file and packages.klisp-capi in flake.nix (after: T14)
