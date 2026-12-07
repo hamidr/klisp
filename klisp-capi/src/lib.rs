@@ -7,10 +7,17 @@
 //! Fallible entry points also write a `klisp_error` describing the failure
 //! into their optional `klisp_error **` out-parameter.
 
+mod args;
 mod build_info;
 mod error;
 mod guard;
+mod out;
 mod status;
+mod string;
+mod value;
+mod value_edn;
+mod value_get;
+mod value_new;
 
 pub use build_info::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
@@ -25,11 +32,37 @@ pub use error::{
     KLISP_ERROR_KIND_ARTIFACT, KLISP_ERROR_KIND_CALL, KLISP_ERROR_KIND_DIAGNOSTIC,
     KLISP_ERROR_KIND_INVALID_ARGUMENT, KLISP_ERROR_KIND_JOURNAL, KLISP_ERROR_KIND_NONE,
     KLISP_ERROR_KIND_PANIC, KLISP_ERROR_KIND_VALUE_TEXT, klisp_call_error, klisp_error,
-    klisp_error_free, klisp_error_get_call_error, klisp_error_get_kind, klisp_error_get_message,
-    klisp_error_get_position, klisp_error_get_source, klisp_error_kind,
+    klisp_error_free, klisp_error_get_call_error, klisp_error_get_failed_value,
+    klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
+    klisp_error_get_source, klisp_error_kind,
 };
 pub use status::{
     KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
     KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
+};
+pub use string::{klisp_string, klisp_string_free, klisp_string_get_text};
+pub use value::{
+    KLISP_VALUE_KIND_BOOL, KLISP_VALUE_KIND_CHAR, KLISP_VALUE_KIND_FLOAT, KLISP_VALUE_KIND_INT,
+    KLISP_VALUE_KIND_INVALID, KLISP_VALUE_KIND_LIST, KLISP_VALUE_KIND_MAP, KLISP_VALUE_KIND_OPTION,
+    KLISP_VALUE_KIND_RECORD, KLISP_VALUE_KIND_SET, KLISP_VALUE_KIND_TEXT, KLISP_VALUE_KIND_TUPLE,
+    KLISP_VALUE_KIND_UNIT, KLISP_VALUE_KIND_UNKNOWN, KLISP_VALUE_KIND_VARIANT, klisp_value,
+    klisp_value_clone, klisp_value_free, klisp_value_get_kind, klisp_value_kind,
+};
+pub use value_edn::{
+    KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES, klisp_value_from_edn,
+    klisp_value_from_edn_with, klisp_value_to_edn,
+};
+pub use value_get::{
+    klisp_value_get_bool, klisp_value_get_char, klisp_value_get_entry, klisp_value_get_enum_name,
+    klisp_value_get_field, klisp_value_get_field_name, klisp_value_get_float,
+    klisp_value_get_has_payload, klisp_value_get_int, klisp_value_get_is_some,
+    klisp_value_get_item, klisp_value_get_length, klisp_value_get_payload, klisp_value_get_some,
+    klisp_value_get_tag, klisp_value_get_text,
+};
+pub use value_new::{
+    klisp_value_new_bool, klisp_value_new_char, klisp_value_new_float, klisp_value_new_int,
+    klisp_value_new_list, klisp_value_new_map, klisp_value_new_none, klisp_value_new_record,
+    klisp_value_new_set, klisp_value_new_some, klisp_value_new_text, klisp_value_new_tuple,
+    klisp_value_new_unit, klisp_value_new_variant,
 };

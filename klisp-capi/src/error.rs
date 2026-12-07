@@ -6,11 +6,14 @@ use klisp::JournalError;
 use klisp::{ArtifactError, CallError, Diagnostic, Pos, ValueTextError};
 
 use crate::guard::value_guard;
+use crate::out::{fill, write_if_present};
 use crate::status::{
     KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
     KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
+use crate::string::{NulText, get_text};
+use crate::value::klisp_value;
 
 /// What a `klisp_error` reports. Each kind equals the `klisp_status` the
 /// failing call returned with it, so a status other than `KLISP_STATUS_OK`
@@ -88,24 +91,6 @@ pub const KLISP_CALL_ERROR_BODY: klisp_call_error = 10;
 /// value stays apart from the numbered variants so new ones never collide.
 pub const KLISP_CALL_ERROR_UNKNOWN: klisp_call_error = 255;
 
-struct NulText(String);
-
-impl NulText {
-    fn new(text: impl Into<String>) -> NulText {
-        let mut text = text.into();
-        text.push('\0');
-        NulText(text)
-    }
-
-    fn as_ptr(&self) -> *const c_char {
-        self.0.as_ptr().cast()
-    }
-
-    fn len(&self) -> usize {
-        self.0.len() - 1
-    }
-}
-
 /// An error reported by a fallible klisp call through its optional
 /// `klisp_error **` out-parameter. Opaque. The caller owns it and frees it
 /// with `klisp_error_free`. It is immutable, so threads may read one handle
@@ -116,7 +101,6 @@ pub struct klisp_error {
     message: NulText,
     position: Option<Pos>,
     source: Option<NulText>,
-    // TODO: expose the failed value of `CallError::Failed` once value handles exist.
     call: Option<Box<CallError>>,
 }
 
@@ -137,10 +121,6 @@ impl klisp_error {
         self
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first used by the value handle entry points")
-    )]
     pub(crate) fn invalid_argument(message: impl Into<String>) -> klisp_error {
         klisp_error::new(KLISP_ERROR_KIND_INVALID_ARGUMENT, message)
     }
@@ -155,7 +135,7 @@ impl klisp_error {
 
     #[cfg(test)]
     pub(crate) fn message_text(&self) -> &str {
-        &self.message.0[..self.message.len()]
+        self.message.as_str()
     }
 
     #[cfg(test)]
@@ -253,30 +233,6 @@ fn call_error_variant(error: &CallError) -> klisp_call_error {
         CallError::Body { .. } => KLISP_CALL_ERROR_BODY,
         _ => KLISP_CALL_ERROR_UNKNOWN,
     }
-}
-
-unsafe fn write_if_present<T>(out: *mut T, value: T) {
-    if !out.is_null() {
-        unsafe { out.write(value) };
-    }
-}
-
-unsafe fn get_text(
-    error: *const klisp_error,
-    out_text: *mut *const c_char,
-    out_len: *mut usize,
-    pick: fn(&klisp_error) -> Option<&NulText>,
-) -> klisp_status {
-    let error = unsafe { error.as_ref() };
-    let (status, text) = match error {
-        Some(error) if !out_text.is_null() && !out_len.is_null() => (KLISP_STATUS_OK, pick(error)),
-        _ => (KLISP_STATUS_INVALID_ARGUMENT, None),
-    };
-    unsafe {
-        write_if_present(out_text, text.map_or(ptr::null(), NulText::as_ptr));
-        write_if_present(out_len, text.map_or(0, NulText::len));
-    }
-    status
 }
 
 /// The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
@@ -382,6 +338,35 @@ pub unsafe extern "C" fn klisp_error_get_call_error(error: *const klisp_error) -
         unsafe { error.as_ref() }
             .and_then(|error| error.call.as_deref())
             .map_or(KLISP_CALL_ERROR_NONE, call_error_variant)
+    })
+}
+
+/// Writes a new handle to the value a program passed to `fail` to
+/// `*out_value`, for an error whose call error is `KLISP_CALL_ERROR_FAILED`.
+/// The handle is a clone the caller owns and frees with `klisp_value_free`;
+/// it outlives `error`. Returns `KLISP_STATUS_INVALID_ARGUMENT`, writing
+/// `NULL` to a non-null `out_value`, when an argument is null or the error
+/// carries no failed value.
+///
+/// # Safety
+///
+/// `error` is null or a live handle from this library. `out_value` is null
+/// or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_error_get_failed_value(
+    error: *const klisp_error,
+    out_value: *mut *mut klisp_value,
+) -> klisp_status {
+    value_guard(KLISP_STATUS_PANIC, || {
+        let failed = unsafe {
+            fill(out_value, ptr::null_mut(), || {
+                match error.as_ref().and_then(|error| error.call.as_deref()) {
+                    Some(CallError::Failed(value)) => Ok(klisp_value::into_raw(value.clone())),
+                    _ => Err(klisp_error::invalid_argument("no failed value")),
+                }
+            })
+        };
+        failed.map_or_else(|error| error.status(), |()| KLISP_STATUS_OK)
     })
 }
 

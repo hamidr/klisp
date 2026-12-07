@@ -204,7 +204,7 @@ header-only `klisp.hpp`.
 - [x] T1 Promote the journal value codec to public core API: Value::to_edn_text and from_edn_text with a SourceLimits variant, journal text unchanged, round-trip test over every boundary Value kind, docs/guide/rust-api.md updated
 - [x] T2 Scaffold klisp-capi: own workspace, staticlib and cdylib, forwarded features, panic = "unwind" profiles, klisp-capi in the klisp exclude list, KLISP_ABI_VERSION, klisp_abi_version, klisp_features, klisp_status, panic guard, KLISP_FEATURE_* macros, cbindgen config, committed klisp.h and a regeneration script (after: T1)
 - [x] T3 Add the opaque klisp_error handle: kind, message, line and column, source attribution, call-error variant with KLISP_CALL_ERROR_UNKNOWN; the error stores the `fail` value for a later accessor (after: T2)
-- [ ] T4 Add klisp_value handles: kind query, constructors, accessors, clone and free, klisp_value_from_edn and to_edn over the T1 codec, klisp_error_get_failed_value (a clone of the `fail` value as a klisp_value) (after: T1, T3)
+- [x] T4 Add klisp_value handles: kind query, constructors, accessors, clone and free, klisp_value_from_edn and to_edn over the T1 codec, klisp_error_get_failed_value (a clone of the `fail` value as a klisp_value) (after: T1, T3)
 - [ ] T5 Add klisp_type constructor handles and signature inspection with effects row and klisp_signature_to_text (after: T3)
 - [ ] T6 Add klisp_dialect_builder and klisp_dialect_build: source limits, preludes, expansion limits, forbid_user_macros, reserve_names, include loader callback with user_data destructor, fs loader (after: T3)
 - [ ] T7 Add declare, declare_with, declare_module and declare_with_helpers over klisp_dialect, with klisp_compiled_fn and klisp_module handles (after: T5, T6)

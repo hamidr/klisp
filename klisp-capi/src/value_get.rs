@@ -1,0 +1,485 @@
+use std::ffi::c_char;
+use std::ptr;
+
+use klisp::{Value, VariantVal};
+
+use crate::args::text_arg;
+use crate::error::klisp_error;
+use crate::guard::status_guard;
+use crate::out::{fill, fill_pair, fill_text};
+use crate::status::klisp_status;
+use crate::value::{key_value, klisp_value, value_arg, wrong_kind};
+
+/// Reads one output from the value behind `value` under the status guard.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+unsafe fn read<T>(
+    value: *const klisp_value,
+    out: *mut T,
+    cleared: T,
+    out_error: *mut *mut klisp_error,
+    body: impl FnOnce(&klisp_value) -> Result<T, klisp_error>,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            fill(out, cleared, || body(value_arg(value, "value")?))
+        })
+    }
+}
+
+/// Reads a text view borrowed from the value behind `value`.
+///
+/// # Safety
+///
+/// As for [`read`], over both text outputs; the view lives as long as the
+/// handle.
+unsafe fn read_text<'a>(
+    value: *const klisp_value,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+    body: impl FnOnce(&'a klisp_value) -> Result<&'a str, klisp_error>,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            fill_text(out_text, out_len, || body(value_arg(value, "value")?))
+        })
+    }
+}
+
+/// Reads a part of the value behind `value` into a new owned handle.
+///
+/// # Safety
+///
+/// As for [`read`].
+unsafe fn read_value(
+    value: *const klisp_value,
+    out: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+    body: impl FnOnce(&klisp_value) -> Result<Value, klisp_error>,
+) -> klisp_status {
+    unsafe {
+        read(value, out, ptr::null_mut(), out_error, |handle| {
+            body(handle).map(klisp_value::into_raw)
+        })
+    }
+}
+
+fn at<T>(item: Option<T>, index: usize, len: usize) -> Result<T, klisp_error> {
+    item.ok_or_else(|| {
+        klisp_error::invalid_argument(format!("index {index} is out of range for length {len}"))
+    })
+}
+
+fn variant(handle: &klisp_value) -> Result<&VariantVal, klisp_error> {
+    match handle.value() {
+        Value::Variant(variant) => Ok(variant),
+        other => Err(wrong_kind("variant", other)),
+    }
+}
+
+/// Writes the int held by `value` to `*out`.
+///
+/// Like every `klisp_value_get_*` accessor that returns a status: a null
+/// argument, or a value of another kind, returns
+/// `KLISP_STATUS_INVALID_ARGUMENT` and sets the non-null outputs to zero,
+/// false or `NULL`. `*out_error` receives a new `klisp_error` on failure and
+/// `NULL` on success when `out_error` is not null.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_int(
+    value: *const klisp_value,
+    out: *mut i64,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(value, out, 0, out_error, |handle| match handle.value() {
+            Value::Int(n) => Ok(*n),
+            other => Err(wrong_kind("int", other)),
+        })
+    }
+}
+
+/// Writes the float held by `value` to `*out`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_float(
+    value: *const klisp_value,
+    out: *mut f64,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(value, out, 0.0, out_error, |handle| match handle.value() {
+            Value::Float(x) => Ok(*x),
+            other => Err(wrong_kind("float", other)),
+        })
+    }
+}
+
+/// Writes the bool held by `value` to `*out`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_bool(
+    value: *const klisp_value,
+    out: *mut bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(value, out, false, out_error, |handle| {
+            match handle.value() {
+                Value::Bool(b) => Ok(*b),
+                other => Err(wrong_kind("bool", other)),
+            }
+        })
+    }
+}
+
+/// Writes the UTF-8 text held by a text value to `*out_text` and its length
+/// in bytes to `*out_len`. The text is borrowed from `value` and stays valid
+/// until that handle is freed. It is not NUL-terminated.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_text`, `out_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_text(
+    value: *const klisp_value,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(value, out_text, out_len, out_error, |handle| {
+            match handle.value() {
+                Value::Text(text) => Ok(&**text),
+                other => Err(wrong_kind("text", other)),
+            }
+        })
+    }
+}
+
+/// Writes the UTF-8 encoding of the char held by `value` (1 to 4 bytes) to
+/// `*out_text` and `*out_len`. The bytes are borrowed from `value` and stay
+/// valid until that handle is freed. They are not NUL-terminated.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_text`, `out_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_char(
+    value: *const klisp_value,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(value, out_text, out_len, out_error, |handle| {
+            handle
+                .char_text()
+                .ok_or_else(|| wrong_kind("char", handle.value()))
+        })
+    }
+}
+
+/// Writes the number of items of a list, tuple or set, of entries of a map,
+/// or of fields of a record to `*out`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_length(
+    value: *const klisp_value,
+    out: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(value, out, 0, out_error, |handle| match handle.value() {
+            Value::List(items) => Ok(items.len()),
+            Value::Tuple(items) => Ok(items.len()),
+            Value::Map(entries) => Ok(entries.len()),
+            Value::Set(items) => Ok(items.len()),
+            Value::Record(fields) => Ok(fields.len()),
+            other => Err(wrong_kind("list, tuple, map, set or record", other)),
+        })
+    }
+}
+
+/// Writes a new handle to item `index` of a list, tuple or set to
+/// `*out_item`; the caller frees it with `klisp_value_free`. Set items come
+/// in klisp's key order: ints, then bools, then chars, then texts, each
+/// ascending. An `index` at or past the length returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`. A list or tuple item is reached in
+/// constant time; a set item in time linear in `index`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_item` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_item(
+    value: *const klisp_value,
+    index: usize,
+    out_item: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_value(value, out_item, out_error, |handle| match handle.value() {
+            Value::List(items) => at(items.as_slice().get(index).cloned(), index, items.len()),
+            Value::Tuple(items) => at(items.get(index).cloned(), index, items.len()),
+            Value::Set(items) => at(items.iter().nth(index).map(key_value), index, items.len()),
+            other => Err(wrong_kind("list, tuple or set", other)),
+        })
+    }
+}
+
+/// Writes new handles to the key and the value of entry `index` of a map to
+/// `*out_key` and `*out_value`; the caller frees both. Entries come in the
+/// key order `klisp_value_get_item` uses for sets. An `index` at or past the
+/// length returns `KLISP_STATUS_INVALID_ARGUMENT`. An entry is reached in
+/// time linear in `index`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_key`, `out_value` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_entry(
+    value: *const klisp_value,
+    index: usize,
+    out_key: *mut *mut klisp_value,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            fill_pair(
+                out_key,
+                out_value,
+                (ptr::null_mut(), ptr::null_mut()),
+                || {
+                    let (key, entry) = match value_arg(value, "value")?.value() {
+                        Value::Map(entries) => at(entries.iter().nth(index), index, entries.len()),
+                        other => Err(wrong_kind("map", other)),
+                    }?;
+                    Ok((
+                        klisp_value::into_raw(key_value(key)),
+                        klisp_value::into_raw(entry.clone()),
+                    ))
+                },
+            )
+        })
+    }
+}
+
+/// Writes the UTF-8 name of field `index` of a record to `*out_text` and
+/// `*out_len`. Fields come sorted by name, bytewise. The name is borrowed
+/// from `value` and stays valid until that handle is freed; it is not
+/// NUL-terminated. An `index` at or past the field count returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`. A name is reached in time linear in
+/// `index`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_text`, `out_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_field_name(
+    value: *const klisp_value,
+    index: usize,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(value, out_text, out_len, out_error, |handle| {
+            match handle.value() {
+                Value::Record(fields) => {
+                    at(fields.keys().nth(index), index, fields.len()).map(|name| &**name)
+                }
+                other => Err(wrong_kind("record", other)),
+            }
+        })
+    }
+}
+
+/// Writes a new handle to the record field named by the `name_len` UTF-8
+/// bytes at `name` to `*out_field`; the caller frees it. A record without
+/// that field returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `name` is null or valid for
+/// reading `name_len` bytes. `out_field` and `out_error` are null or valid
+/// for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_field(
+    value: *const klisp_value,
+    name: *const c_char,
+    name_len: usize,
+    out_field: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_value(value, out_field, out_error, |handle| {
+            let Value::Record(fields) = handle.value() else {
+                return Err(wrong_kind("record", handle.value()));
+            };
+            let name = text_arg(name, name_len, "name")?;
+            fields.get(name).cloned().ok_or_else(|| {
+                klisp_error::invalid_argument(format!("record has no field `{name}`"))
+            })
+        })
+    }
+}
+
+/// Writes whether an option value is `some` to `*out`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_is_some(
+    value: *const klisp_value,
+    out: *mut bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(value, out, false, out_error, |handle| {
+            match handle.value() {
+                Value::Option(inner) => Ok(inner.is_some()),
+                other => Err(wrong_kind("option", other)),
+            }
+        })
+    }
+}
+
+/// Writes a new handle to the value inside a `some` option to `*out_inner`;
+/// the caller frees it. A `none` option returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
+/// `klisp_value_get_is_some`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_inner` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_some(
+    value: *const klisp_value,
+    out_inner: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_value(value, out_inner, out_error, |handle| match handle.value() {
+            Value::Option(Some(inner)) => Ok((**inner).clone()),
+            Value::Option(None) => Err(klisp_error::invalid_argument("option is none")),
+            other => Err(wrong_kind("option", other)),
+        })
+    }
+}
+
+/// Writes the UTF-8 enum name of a variant value to `*out_text` and
+/// `*out_len`, borrowed from `value` until that handle is freed and not
+/// NUL-terminated.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_text`, `out_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_enum_name(
+    value: *const klisp_value,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(value, out_text, out_len, out_error, |handle| {
+            variant(handle).map(|variant| &*variant.enum_name)
+        })
+    }
+}
+
+/// Writes the UTF-8 tag of a variant value to `*out_text` and `*out_len`,
+/// borrowed from `value` until that handle is freed and not NUL-terminated.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_text`, `out_len` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_tag(
+    value: *const klisp_value,
+    out_text: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_text(value, out_text, out_len, out_error, |handle| {
+            variant(handle).map(|variant| &*variant.tag)
+        })
+    }
+}
+
+/// Writes whether a variant value carries a payload to `*out`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_has_payload(
+    value: *const klisp_value,
+    out: *mut bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(value, out, false, out_error, |handle| {
+            variant(handle).map(|variant| variant.payload.is_some())
+        })
+    }
+}
+
+/// Writes a new handle to the payload of a variant value to `*out_payload`;
+/// the caller frees it. A variant without a payload returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
+/// `klisp_value_get_has_payload`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_payload` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_payload(
+    value: *const klisp_value,
+    out_payload: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_value(value, out_payload, out_error, |handle| {
+            variant(handle)?
+                .payload
+                .clone()
+                .ok_or_else(|| klisp_error::invalid_argument("variant has no payload"))
+        })
+    }
+}

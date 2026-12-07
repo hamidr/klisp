@@ -49,12 +49,44 @@
 #define KLISP_FEATURE_BIT_FS_LOADER (1 << 4)
 
 /**
+ * The byte length `klisp_value_from_edn` accepts, klisp's default
+ * `SourceLimits::max_bytes`.
+ */
+#define KLISP_DEFAULT_MAX_SOURCE_BYTES 65536
+
+/**
+ * The nesting depth `klisp_value_from_edn` accepts, klisp's default
+ * `SourceLimits::max_nesting`.
+ */
+#define KLISP_DEFAULT_MAX_NESTING 100
+
+/**
  * An error reported by a fallible klisp call through its optional
  * `klisp_error **` out-parameter. Opaque. The caller owns it and frees it
  * with `klisp_error_free`. It is immutable, so threads may read one handle
  * concurrently; freeing it must not race with a read.
  */
 typedef struct klisp_error klisp_error;
+
+/**
+ * Owned UTF-8 text returned by a klisp call, such as `klisp_value_to_edn`.
+ * Opaque. The caller owns it and frees it with `klisp_string_free`; read it
+ * with `klisp_string_get_text`. It is immutable, so threads may read one
+ * handle concurrently; freeing it must not race with a read.
+ */
+typedef struct klisp_string klisp_string;
+
+/**
+ * An immutable klisp value. Opaque and reference-counted: every handle a
+ * call returns is owned by the caller and released with `klisp_value_free`;
+ * `klisp_value_clone` adds a reference without copying. Calls borrow the
+ * handles they are given and never consume them. A value never changes
+ * after it is built, so threads may read, clone and free handles to the
+ * same value concurrently; only freeing a handle must not race with a read
+ * through that same handle. Views an accessor borrows from a handle (text,
+ * field names, enum names and tags) stay valid until that handle is freed.
+ */
+typedef struct klisp_value klisp_value;
 
 /**
  * What a `klisp_error` reports. Each kind equals the `klisp_status` the
@@ -74,6 +106,11 @@ typedef int32_t klisp_status;
  * The variant of a runtime call failure, mirroring klisp's `CallError`.
  */
 typedef int32_t klisp_call_error;
+
+/**
+ * The kind of a `klisp_value`: which variant of klisp's `Value` it holds.
+ */
+typedef int32_t klisp_value_kind;
 
 /**
  * No error. `klisp_error_get_kind` returns it for a null handle; it equals
@@ -228,6 +265,90 @@ typedef int32_t klisp_call_error;
  */
 #define KLISP_STATUS_VALUE_TEXT_ERROR 7
 
+/**
+ * Not a value: `klisp_value_get_kind` returns it for a null handle.
+ */
+#define KLISP_VALUE_KIND_INVALID 0
+
+/**
+ * A 64-bit signed integer (`klisp_value_get_int`).
+ */
+#define KLISP_VALUE_KIND_INT 1
+
+/**
+ * A finite 64-bit float (`klisp_value_get_float`).
+ */
+#define KLISP_VALUE_KIND_FLOAT 2
+
+/**
+ * A boolean (`klisp_value_get_bool`).
+ */
+#define KLISP_VALUE_KIND_BOOL 3
+
+/**
+ * UTF-8 text (`klisp_value_get_text`).
+ */
+#define KLISP_VALUE_KIND_TEXT 4
+
+/**
+ * One Unicode scalar value (`klisp_value_get_char`). Chars are not a
+ * boundary type: a compiled function refuses them as arguments.
+ */
+#define KLISP_VALUE_KIND_CHAR 5
+
+/**
+ * The zero-payload `unit` value.
+ */
+#define KLISP_VALUE_KIND_UNIT 6
+
+/**
+ * A list (`klisp_value_get_length`, `klisp_value_get_item`).
+ */
+#define KLISP_VALUE_KIND_LIST 7
+
+/**
+ * A tuple of two or more items (`klisp_value_get_length`,
+ * `klisp_value_get_item`).
+ */
+#define KLISP_VALUE_KIND_TUPLE 8
+
+/**
+ * A map from scalar keys to values (`klisp_value_get_length`,
+ * `klisp_value_get_entry`).
+ */
+#define KLISP_VALUE_KIND_MAP 9
+
+/**
+ * A set of scalar keys (`klisp_value_get_length`, `klisp_value_get_item`).
+ */
+#define KLISP_VALUE_KIND_SET 10
+
+/**
+ * A structural record with named fields (`klisp_value_get_length`,
+ * `klisp_value_get_field_name`, `klisp_value_get_field`).
+ */
+#define KLISP_VALUE_KIND_RECORD 11
+
+/**
+ * An option, `none` or `some` (`klisp_value_get_is_some`,
+ * `klisp_value_get_some`).
+ */
+#define KLISP_VALUE_KIND_OPTION 12
+
+/**
+ * A nominal variant of an enum (`klisp_value_get_enum_name`,
+ * `klisp_value_get_tag`, `klisp_value_get_has_payload`,
+ * `klisp_value_get_payload`).
+ */
+#define KLISP_VALUE_KIND_VARIANT 13
+
+/**
+ * A value this header does not name, such as a function, which never
+ * crosses the C boundary in this version, or a variant from a newer klisp.
+ * Its value stays apart from the named kinds so new ones never collide.
+ */
+#define KLISP_VALUE_KIND_UNKNOWN 255
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -317,6 +438,21 @@ klisp_status klisp_error_get_source(const klisp_error *error,
 klisp_call_error klisp_error_get_call_error(const klisp_error *error);
 
 /**
+ * Writes a new handle to the value a program passed to `fail` to
+ * `*out_value`, for an error whose call error is `KLISP_CALL_ERROR_FAILED`.
+ * The handle is a clone the caller owns and frees with `klisp_value_free`;
+ * it outlives `error`. Returns `KLISP_STATUS_INVALID_ARGUMENT`, writing
+ * `NULL` to a non-null `out_value`, when an argument is null or the error
+ * carries no failed value.
+ *
+ * # Safety
+ *
+ * `error` is null or a live handle from this library. `out_value` is null
+ * or valid for one write.
+ */
+klisp_status klisp_error_get_failed_value(const klisp_error *error, klisp_value **out_value);
+
+/**
  * Frees an error and every view borrowed from it. Null is a no-op.
  *
  * # Safety
@@ -325,6 +461,555 @@ klisp_call_error klisp_error_get_call_error(const klisp_error *error);
  * and not read after this call.
  */
 void klisp_error_free(klisp_error *error);
+
+/**
+ * Writes the string's UTF-8 text to `*out_text` and its length in bytes to
+ * `*out_len`. The text is borrowed from `string` and lives until
+ * `klisp_string_free(string)`. A NUL byte follows the text, so it also
+ * reads as a C string, but the length is authoritative. Returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`, writing `NULL` and 0 to the non-null
+ * outputs, when any argument is null.
+ *
+ * # Safety
+ *
+ * `string` is null or a live handle from this library. `out_text` and
+ * `out_len` are null or valid for one write each.
+ */
+klisp_status klisp_string_get_text(const klisp_string *string,
+                                   const char **out_text,
+                                   size_t *out_len);
+
+/**
+ * Frees a string and the text borrowed from it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `string` is null or a handle from this library that is not freed again
+ * and not read after this call.
+ */
+void klisp_string_free(klisp_string *string);
+
+/**
+ * The kind of `value`, or `KLISP_VALUE_KIND_INVALID` when `value` is null.
+ *
+ * # Safety
+ *
+ * `value` is null or a live handle from this library, not yet freed.
+ */
+klisp_value_kind klisp_value_get_kind(const klisp_value *value);
+
+/**
+ * Returns a new handle to the same value, adding a reference without
+ * copying; free it with `klisp_value_free` like any other handle. The
+ * returned pointer may equal `value`. Returns `NULL` when `value` is null.
+ *
+ * # Safety
+ *
+ * `value` is null or a live handle from this library, not yet freed.
+ */
+klisp_value *klisp_value_clone(const klisp_value *value);
+
+/**
+ * Releases one handle to a value. The value and the views borrowed from it
+ * are freed with its last handle. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `value` is null or a handle from this library that is not freed again
+ * and not read through after this call.
+ */
+void klisp_value_free(klisp_value *value);
+
+/**
+ * Reads a value from `len` bytes of UTF-8 EDN text at `text`, the form
+ * `klisp_value_to_edn` writes and klisp journals store, under the default
+ * limits `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`.
+ * Writes the new handle to `*out_value`; the caller frees it.
+ *
+ * The text holds exactly one value form. An empty record has the same text
+ * as an empty map, `{}`, and reads back as an empty map.
+ *
+ * Returns `KLISP_STATUS_VALUE_TEXT_ERROR` when the text is too long, nests
+ * too deep, is not well-formed EDN or is not one value form, and
+ * `KLISP_STATUS_INVALID_ARGUMENT` for invalid UTF-8 or a null pointer
+ * (`text` may be null when `len` is 0). On failure `*out_value` is `NULL`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_from_edn(const char *text,
+                                  size_t len,
+                                  klisp_value **out_value,
+                                  klisp_error **out_error);
+
+/**
+ * `klisp_value_from_edn` under custom limits: text longer than `max_bytes`
+ * bytes or nesting deeper than `max_nesting` levels is refused with
+ * `KLISP_STATUS_VALUE_TEXT_ERROR` before it is parsed.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_from_edn_with(const char *text,
+                                       size_t len,
+                                       size_t max_bytes,
+                                       size_t max_nesting,
+                                       klisp_value **out_value,
+                                       klisp_error **out_error);
+
+/**
+ * Writes the EDN text of `value` to `*out_text` as a new `klisp_string`;
+ * the caller frees it with `klisp_string_free`. The text reads back to an
+ * equal value with `klisp_value_from_edn`, except that an empty record
+ * reads back as an empty map.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_to_edn(const klisp_value *value,
+                                klisp_string **out_text,
+                                klisp_error **out_error);
+
+/**
+ * Writes the int held by `value` to `*out`.
+ *
+ * Like every `klisp_value_get_*` accessor that returns a status: a null
+ * argument, or a value of another kind, returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and sets the non-null outputs to zero,
+ * false or `NULL`. `*out_error` receives a new `klisp_error` on failure and
+ * `NULL` on success when `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_int(const klisp_value *value, int64_t *out, klisp_error **out_error);
+
+/**
+ * Writes the float held by `value` to `*out`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_float(const klisp_value *value, double *out, klisp_error **out_error);
+
+/**
+ * Writes the bool held by `value` to `*out`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_bool(const klisp_value *value, bool *out, klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 text held by a text value to `*out_text` and its length
+ * in bytes to `*out_len`. The text is borrowed from `value` and stays valid
+ * until that handle is freed. It is not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_text(const klisp_value *value,
+                                  const char **out_text,
+                                  size_t *out_len,
+                                  klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 encoding of the char held by `value` (1 to 4 bytes) to
+ * `*out_text` and `*out_len`. The bytes are borrowed from `value` and stay
+ * valid until that handle is freed. They are not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_char(const klisp_value *value,
+                                  const char **out_text,
+                                  size_t *out_len,
+                                  klisp_error **out_error);
+
+/**
+ * Writes the number of items of a list, tuple or set, of entries of a map,
+ * or of fields of a record to `*out`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_length(const klisp_value *value, size_t *out, klisp_error **out_error);
+
+/**
+ * Writes a new handle to item `index` of a list, tuple or set to
+ * `*out_item`; the caller frees it with `klisp_value_free`. Set items come
+ * in klisp's key order: ints, then bools, then chars, then texts, each
+ * ascending. An `index` at or past the length returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. A list or tuple item is reached in
+ * constant time; a set item in time linear in `index`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_item` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_get_item(const klisp_value *value,
+                                  size_t index,
+                                  klisp_value **out_item,
+                                  klisp_error **out_error);
+
+/**
+ * Writes new handles to the key and the value of entry `index` of a map to
+ * `*out_key` and `*out_value`; the caller frees both. Entries come in the
+ * key order `klisp_value_get_item` uses for sets. An `index` at or past the
+ * length returns `KLISP_STATUS_INVALID_ARGUMENT`. An entry is reached in
+ * time linear in `index`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_key`, `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_entry(const klisp_value *value,
+                                   size_t index,
+                                   klisp_value **out_key,
+                                   klisp_value **out_value,
+                                   klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 name of field `index` of a record to `*out_text` and
+ * `*out_len`. Fields come sorted by name, bytewise. The name is borrowed
+ * from `value` and stays valid until that handle is freed; it is not
+ * NUL-terminated. An `index` at or past the field count returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. A name is reached in time linear in
+ * `index`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_field_name(const klisp_value *value,
+                                        size_t index,
+                                        const char **out_text,
+                                        size_t *out_len,
+                                        klisp_error **out_error);
+
+/**
+ * Writes a new handle to the record field named by the `name_len` UTF-8
+ * bytes at `name` to `*out_field`; the caller frees it. A record without
+ * that field returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `name` is null or valid for
+ * reading `name_len` bytes. `out_field` and `out_error` are null or valid
+ * for one write each.
+ */
+klisp_status klisp_value_get_field(const klisp_value *value,
+                                   const char *name,
+                                   size_t name_len,
+                                   klisp_value **out_field,
+                                   klisp_error **out_error);
+
+/**
+ * Writes whether an option value is `some` to `*out`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_is_some(const klisp_value *value, bool *out, klisp_error **out_error);
+
+/**
+ * Writes a new handle to the value inside a `some` option to `*out_inner`;
+ * the caller frees it. A `none` option returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
+ * `klisp_value_get_is_some`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_inner` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_get_some(const klisp_value *value,
+                                  klisp_value **out_inner,
+                                  klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 enum name of a variant value to `*out_text` and
+ * `*out_len`, borrowed from `value` until that handle is freed and not
+ * NUL-terminated.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_enum_name(const klisp_value *value,
+                                       const char **out_text,
+                                       size_t *out_len,
+                                       klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 tag of a variant value to `*out_text` and `*out_len`,
+ * borrowed from `value` until that handle is freed and not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_get_tag(const klisp_value *value,
+                                 const char **out_text,
+                                 size_t *out_len,
+                                 klisp_error **out_error);
+
+/**
+ * Writes whether a variant value carries a payload to `*out`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_has_payload(const klisp_value *value,
+                                         bool *out,
+                                         klisp_error **out_error);
+
+/**
+ * Writes a new handle to the payload of a variant value to `*out_payload`;
+ * the caller frees it. A variant without a payload returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
+ * `klisp_value_get_has_payload`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_payload` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_get_payload(const klisp_value *value,
+                                     klisp_value **out_payload,
+                                     klisp_error **out_error);
+
+/**
+ * Builds an int value and writes the new handle to `*out_value`.
+ *
+ * Like every `klisp_value_new_*` constructor: the caller owns the new
+ * handle and frees it with `klisp_value_free`; on failure `*out_value` is
+ * set to `NULL`. Returns `KLISP_STATUS_INVALID_ARGUMENT` when `out_value`
+ * is null. The status and the optional error out-parameter follow
+ * `klisp_status`: `*out_error` receives a new `klisp_error` on failure and
+ * `NULL` on success when `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `out_value` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_int(int64_t value, klisp_value **out_value, klisp_error **out_error);
+
+/**
+ * Builds a float value. A NaN or infinite `value` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`: klisp floats are finite.
+ *
+ * # Safety
+ *
+ * `out_value` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_float(double value, klisp_value **out_value, klisp_error **out_error);
+
+/**
+ * Builds a bool value.
+ *
+ * # Safety
+ *
+ * `out_value` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_bool(bool value, klisp_value **out_value, klisp_error **out_error);
+
+/**
+ * Builds a text value from `len` bytes of UTF-8 at `text`, copying them.
+ * `text` may be null when `len` is 0. Invalid UTF-8 returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_text(const char *text,
+                                  size_t len,
+                                  klisp_value **out_value,
+                                  klisp_error **out_error);
+
+/**
+ * Builds a char value from `len` bytes of UTF-8 at `text` that encode
+ * exactly one Unicode scalar value. Anything else, including invalid
+ * UTF-8, returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_char(const char *text,
+                                  size_t len,
+                                  klisp_value **out_value,
+                                  klisp_error **out_error);
+
+/**
+ * Builds the `unit` value.
+ *
+ * # Safety
+ *
+ * `out_value` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_unit(klisp_value **out_value, klisp_error **out_error);
+
+/**
+ * Builds the empty option, `none`.
+ *
+ * # Safety
+ *
+ * `out_value` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_none(klisp_value **out_value, klisp_error **out_error);
+
+/**
+ * Builds the option `(some inner)`. `inner` is borrowed.
+ *
+ * # Safety
+ *
+ * `inner` is null or a live value handle. `out_value` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_new_some(const klisp_value *inner,
+                                  klisp_value **out_value,
+                                  klisp_error **out_error);
+
+/**
+ * Builds a list of the `len` values at `items`, in order. The handles are
+ * borrowed; `items` may be null when `len` is 0. A null item returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `items` is null or valid for reading `len` pointers, each null or a live
+ * value handle. `out_value` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_value_new_list(const klisp_value *const *items,
+                                  size_t len,
+                                  klisp_value **out_value,
+                                  klisp_error **out_error);
+
+/**
+ * Builds a tuple of the `len` values at `items`, in order. The handles are
+ * borrowed. A tuple has at least two items: a smaller `len` or a null item
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `items` is null or valid for reading `len` pointers, each null or a live
+ * value handle. `out_value` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_value_new_tuple(const klisp_value *const *items,
+                                   size_t len,
+                                   klisp_value **out_value,
+                                   klisp_error **out_error);
+
+/**
+ * Builds a map from `len` entries: `keys[i]` maps to `values[i]`. The
+ * handles are borrowed; both arrays may be null when `len` is 0. Each key
+ * must be an int, bool, text or char value. A key of another kind, a
+ * repeated key or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ * Only int, bool and text keys cross a compiled function's boundary.
+ *
+ * # Safety
+ *
+ * `keys` and `values` are null or valid for reading `len` pointers, each
+ * null or a live value handle. `out_value` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_new_map(const klisp_value *const *keys,
+                                 const klisp_value *const *values,
+                                 size_t len,
+                                 klisp_value **out_value,
+                                 klisp_error **out_error);
+
+/**
+ * Builds a set of the `len` values at `items`. The handles are borrowed;
+ * `items` may be null when `len` is 0. Each item must be an int, bool,
+ * text or char value; repeated items collapse into one. An item of
+ * another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `items` is null or valid for reading `len` pointers, each null or a live
+ * value handle. `out_value` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_value_new_set(const klisp_value *const *items,
+                                 size_t len,
+                                 klisp_value **out_value,
+                                 klisp_error **out_error);
+
+/**
+ * Builds a record of `len` fields: the field named by the `name_lens[i]`
+ * UTF-8 bytes at `names[i]` holds `values[i]`. Names and handles are
+ * borrowed; the arrays may be null when `len` is 0. Invalid UTF-8, a
+ * repeated name or a null pointer returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ * A record with no fields is allowed, but its EDN text reads back as an
+ * empty map.
+ *
+ * # Safety
+ *
+ * `names`, `name_lens` and `values` are null or valid for reading `len`
+ * items; each `names[i]` is null or valid for reading `name_lens[i]` bytes
+ * and each `values[i]` is null or a live value handle. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_record(const char *const *names,
+                                    const size_t *name_lens,
+                                    const klisp_value *const *values,
+                                    size_t len,
+                                    klisp_value **out_value,
+                                    klisp_error **out_error);
+
+/**
+ * Builds the variant `tag` of the enum `enum_name`, both given as UTF-8
+ * pointer plus length, carrying `payload` when it is not null (borrowed)
+ * and no payload when it is null. An empty or invalid UTF-8 name or tag
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `enum_name` and `tag` are null or valid for reading `enum_name_len` and
+ * `tag_len` bytes. `payload` is null or a live value handle. `out_value`
+ * and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_value_new_variant(const char *enum_name,
+                                     size_t enum_name_len,
+                                     const char *tag,
+                                     size_t tag_len,
+                                     const klisp_value *payload,
+                                     klisp_value **out_value,
+                                     klisp_error **out_error);
 
 #ifdef __cplusplus
 }  // extern "C"

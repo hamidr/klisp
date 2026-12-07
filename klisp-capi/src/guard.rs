@@ -92,10 +92,6 @@ pub(crate) fn value_guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
 /// # Safety
 ///
 /// `out_error` is null or valid for writing one pointer.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first used by the value handle entry points")
-)]
 pub(crate) unsafe fn status_guard(
     out_error: *mut *mut klisp_error,
     body: impl FnOnce() -> Result<(), klisp_error>,
