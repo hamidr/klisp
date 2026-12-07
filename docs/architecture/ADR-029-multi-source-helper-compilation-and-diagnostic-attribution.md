@@ -1,7 +1,7 @@
 ---
 id: ADR-029
 title: Order-independent helper compilation and compile-time Diagnostic source attribution
-status: implementing
+status: implemented
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Add declare_with_helpers and Diagnostic.source for order-independent helper builds and include error attribution
@@ -140,6 +140,6 @@ Run from the `klisp` repository root inside `nix develop -c ...`. A
 
 - [x] T1 Add `pub source: Option<String>` and `with_source` to `Diagnostic` (`src/diag.rs`) and propagate `source_name` through `collect_source`, `parse_declaration_with_includes`, `compile_collected` (`src/module.rs`), and `typer::check_module_defs` (`src/typer.rs`) for `declare_module`, `declare_with`, and `free_symbols` includes with tests
 - [x] T2 Expose `klisp::declare_with_helpers` (`src/module.rs`, `src/lib.rs`, `#[cfg(feature = "modules")]`) over `compile_collected` with `helper_compilation` tests, rustdoc, guide docs, and `0.9.0` `Diagnostic.source` note in `docs/guide/upgrading.md` (after: T1)
-- [ ] G1 Helper compilation and attribution: `cargo test --all-features helper_compilation` runs at least one test and passes (after: T2)
-- [ ] G2 Feature matrix and docs: `cargo test --no-default-features`, `cargo test --features modules`, `cargo test --all-features`, `cargo test --doc --all-features`, and `cargo test --manifest-path klisp-spec/Cargo.toml --all-features` all pass (after: T2)
-- [ ] G3 Static checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, and `docmeta-check docs` all pass (after: T2)
+- [x] G1 Helper compilation and attribution: `cargo test --all-features helper_compilation` runs at least one test and passes (after: T2)
+- [x] G2 Feature matrix and docs: `cargo test --no-default-features`, `cargo test --features modules`, `cargo test --all-features`, `cargo test --doc --all-features`, and `cargo test --manifest-path klisp-spec/Cargo.toml --all-features` all pass (after: T2)
+- [x] G3 Static checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo clippy --all-targets --all-features -- -D warnings`, and `docmeta-check docs` all pass (after: T2)

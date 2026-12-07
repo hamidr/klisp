@@ -9,7 +9,7 @@ depends_on: [PRD-001]
 supersedes: []
 superseded_by: []
 phases_total: 5
-phases_done: 4
+phases_done: 5
 ---
 
 # PRD-003: Host embedding ergonomics for syntax inspection, helpers, and pipe budgets
@@ -178,5 +178,5 @@ force hosts to reimplement knowledge that `klisp` already owns:
 - [x] T1 Expose source byte spans on Syntax preserving structural equality
 - [x] T2 Add dialect prelude macro-name introspection and enforce reserve_names uniformly in declare_with and declare_module
 - [x] T3 Add dialect-aware free-symbol discovery tolerating unresolved external type hints
-- [ ] T4 Add order-independent multi-source helper compilation with per-source Diagnostic attribution
+- [x] T4 Add order-independent multi-source helper compilation with per-source Diagnostic attribution
 - [x] T5 Adopt lazyflow 0.15 and wire shared live host Budget across klisp-lazyflow operators, VM calls, and accumulators
