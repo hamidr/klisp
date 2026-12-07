@@ -608,7 +608,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         args: Vec<Value>,
         pos: Pos,
     ) -> Result<CallFrame, Stop> {
-        self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())
+        let locals = std::mem::take(&mut self.spare_locals);
+        self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, locals)
     }
 
     fn make_frame_reusing(
@@ -1144,8 +1145,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if base_depth + frames.len() >= self.limits.max_depth {
                     return body_error("recursion too deep", pos);
                 }
+                let locals = std::mem::take(&mut self.spare_locals);
                 let mut new_frame =
-                    self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, Vec::new())?;
+                    self.make_frame_reusing(chunk_id, captures, args.into_iter(), pos, locals)?;
                 if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
                     *stack_base = stack.len();
                 }
@@ -1850,7 +1852,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     if base_depth + frames.len() >= self.limits.max_depth {
                                         return body_error("recursion too deep", pos);
                                     }
-                                    (Vec::new(), split - 1)
+                                    (std::mem::take(&mut self.spare_locals), split - 1)
                                 };
                                 let mut new_frame = self.make_frame_reusing(
                                     cid,

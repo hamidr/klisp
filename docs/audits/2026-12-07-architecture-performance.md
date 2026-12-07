@@ -212,8 +212,13 @@ the artifact format or the public API and needs an ADR first.
   sites that also recycle the locals buffer). The surrounding "pop, reset
   depth, return if empty" shape differs in return type per site and was
   left as is.
-- [ ] B2. Replace per-frame `locals` vectors with one contiguous locals
+- [x] B2. Replace per-frame `locals` vectors with one contiguous locals
   stack (P2), keeping `IoCache` snapshot text unchanged; compare with A1.
+  Reduced scope after profiling (see "Profile"): non-tail calls now take
+  the machine's spare locals buffer instead of allocating, fib -4.7%. A
+  buffer pool reached fib -8% but cost every top-level call one pool
+  allocation (tiny calls +7 to 13%) and was dropped. The contiguous stack
+  is not justified: allocation is about 7% of a call-heavy profile.
 - [ ] B3. Move `Op` payloads into per-chunk side tables (P3) without
   changing the artifact text; compare with A1.
 - [ ] B4. Level-based let-generalization in the typer (P5, second
@@ -271,3 +276,29 @@ Readings:
 - A non-tail call costs about 93 ns, and a closure call inside a loop
   about 55 ns over the plain loop iteration. This confirms B2 as the
   largest VM target.
+
+Benchmark noise: later runs in this session shared the machine with other
+work (load average above 20), so differences under about 5% are not
+reliable unless repeated.
+
+## Profile
+
+`/usr/bin/sample` over a release build (with debug info) running
+`(fib 25)` 400 times, after B2's spare-buffer change, 3,306 samples:
+
+| Self time | Samples | Share |
+| --- | --- | --- |
+| `Machine::step_one_frame` (dispatch loop body, inlined ops) | 1,779 | 54% |
+| `Value` drop glue | 296 | 9% |
+| `try_builtin_slice` and `checked` (arithmetic fast path) | 335 | 10% |
+| malloc, free, `finish_grow` and `reserve` (locals buffers) | about 240 | 7% |
+| `release_frame_owned`, `make_frame_reusing`, `CallFrame` push | about 310 | 9% |
+
+Readings:
+
+- The interpreter loop itself dominates. That points at P3 (64-byte
+  `Op`, a cache line per instruction) and the per-call return to the
+  outer `exec_frames` loop, not at frame allocation.
+- `sample` gives no per-line attribution inside `step_one_frame`; a
+  line-level profiler (Instruments needs full Xcode, not installed here)
+  is the next step before B3.
