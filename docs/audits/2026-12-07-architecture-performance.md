@@ -136,6 +136,12 @@ opaque behind constructors and accessors (several already exist:
 `Value::record`, `Value::map`, `Value::variant`), or at least
 `#[non_exhaustive]` with representation-neutral accessors.
 
+Corrected by C1: ADR-031 already gives C hosts opaque refcounted
+`klisp_value*` handles, and its ABI may break in any 0.x minor, so a Rust
+`Value` representation change would touch `klisp-capi` internals, not
+the C surface. The urgency above was overstated; the question remains
+for the Rust API before 1.0.
+
 ### D2. The VM step function is one large state machine
 
 `step_one_frame` (`src/eval.rs:1280`) is about 660 lines, and `push_call`
@@ -243,19 +249,42 @@ the artifact format or the public API and needs an ADR first.
   replacing the three `Vec` scope stacks; it only changes the worst
   case, since realistic declarations stay near 1 us per binding.
 - [ ] B5. Make nominal enums an id into a type-definition table in the
-  typer (D4).
+  typer (D4). Deferred: neither compile profile (20-line function, long
+  `let` chain) shows enum cost, and the change touches 44 `Type::Enum`
+  sites across 7 files. Precondition: a profile of a declaration using a
+  large `defdata` showing `resolve` or enum cloning.
 
 ### Phase C: decisions that need an ADR
 
 - [ ] C1. ADR: `Value` encapsulation (D1), decided before ADR-031 freezes
-  its value accessors.
+  its value accessors. Deferred to before 1.0: ADR-031 values are opaque
+  C handles (see D1), klisp is 0.9 so a breaking change is allowed in a
+  minor, and its main motivation, C2, has a small payoff. Making `Value`
+  opaque or `#[non_exhaustive]` breaks hosts, so it stays the owner's
+  call.
 - [ ] C2. ADR: record shapes, interned variant tags, `Switch` and constant
-  nullary variants (P4); depends on C1.
+  nullary variants (P4); depends on C1. Deferred: a record field read
+  costs at most about 11 ns over a plain loop iteration
+  (`record_reads` 55 ns against `loop_sum` 44 ns per iteration). A local
+  `Arc::ptr_eq` fast path on variant tag comparison needs no ADR and is
+  the cheaper first step if variant-heavy matching shows up in a profile.
 - [ ] C3. ADR: `CallGlobal` and any other new opcodes, with the artifact
-  version bump (P3).
+  version bump (P3). Deferred with B3: the `LoadGlobal` closure build and
+  `Arc` bumps do not appear separately in the fib profile, and a new
+  opcode forces an artifact version bump.
 - [ ] C4. ADR: a generated op table for the artifact codec (D3), and a
   digest computed without text serialization together with a cache format
-  bump (P5, third bullet).
+  bump (P5, third bullet). Deferred: no recorded drift between the codec
+  and the VM, and the digest change would invalidate every stored
+  `IoCache`. Revisit when the next opcode lands (C3 or B3).
+
+### Outcome
+
+Done: A1 baseline, A2 prelude limits, A4 prelude cache (declare under the
+standard prelude 34.4 us -> 2.5 us), A5 shared command signatures (50
+commands: 7.5 us -> 5.0 us), B1 frame helpers, B2 reduced to spare-buffer
+reuse (fib -4.7%). Refuted by measurement: A3. Deferred with a recorded
+precondition: B3, B4 (re-diagnosed), B5, C1 to C4.
 
 ## Baseline
 
