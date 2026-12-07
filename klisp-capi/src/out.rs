@@ -9,7 +9,7 @@ pub(crate) unsafe fn write_if_present<T>(out: *mut T, value: T) {
     }
 }
 
-fn null_output() -> klisp_error {
+pub(crate) fn null_output() -> klisp_error {
     klisp_error::invalid_argument("an output pointer is null")
 }
 

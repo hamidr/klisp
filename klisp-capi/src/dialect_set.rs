@@ -1,0 +1,293 @@
+use std::ffi::c_char;
+
+#[cfg(feature = "macros")]
+use klisp::ExpansionLimits;
+use klisp::SourceLimits;
+
+use crate::args::{non_empty, slice_arg, text_arg};
+use crate::dialect::{change_builder, klisp_dialect_builder};
+use crate::error::klisp_error;
+use crate::status::klisp_status;
+
+/// The macro expansion depth a new builder allows, klisp's default
+/// `ExpansionLimits::max_depth`.
+#[cfg(feature = "macros")]
+pub const KLISP_DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
+
+/// The number of syntax nodes macro expansion may produce under a new
+/// builder, klisp's default `ExpansionLimits::max_nodes`. The default
+/// expanded nesting limit is `KLISP_DEFAULT_MAX_NESTING`.
+#[cfg(feature = "macros")]
+pub const KLISP_DEFAULT_MAX_EXPANSION_NODES: usize = 10_000;
+
+/// Sets the largest source, in bytes, and the deepest nesting a declaration
+/// may have, for declarations, their includes (combined) and each prelude
+/// (`Dialect::with_source_limits`). Each open delimiter and each quote, tag
+/// or `#_` discard awaiting its form counts one nesting level. A new
+/// builder has `KLISP_DEFAULT_MAX_SOURCE_BYTES` and
+/// `KLISP_DEFAULT_MAX_NESTING`. Zero is accepted and refuses every
+/// non-empty declaration.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_set_source_limits(
+    builder: *mut klisp_dialect_builder,
+    max_bytes: usize,
+    max_nesting: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            builder.update(|dialect| {
+                let limits = SourceLimits {
+                    max_bytes,
+                    max_nesting,
+                    ..dialect.source_limits()
+                };
+                dialect.with_source_limits(limits)
+            });
+            Ok(())
+        })
+    }
+}
+
+/// Adds a macro prelude, `len` bytes of UTF-8 klisp source holding
+/// `defsyntax` forms, after the preludes added before
+/// (`Dialect::prelude`). The text is copied. A malformed prelude is not
+/// reported here: every later declaration under a dialect built with it
+/// fails with its diagnostic. Invalid UTF-8 or a null `source` with a
+/// non-zero `len` returns `KLISP_STATUS_INVALID_ARGUMENT` and adds nothing.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `source` is null or valid for reading `len` bytes. `out_error` is null
+/// or valid for one write.
+#[cfg(feature = "macros")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_prelude(
+    builder: *mut klisp_dialect_builder,
+    source: *const c_char,
+    len: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let source = text_arg(source, len, "source")?.to_string();
+            builder.update(|dialect| dialect.prelude(source));
+            Ok(())
+        })
+    }
+}
+
+/// Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
+/// `if_let`, `when_let`, `do`, `or-fail`, `try-opt`), as
+/// `Dialect::with_core_prelude` does.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[cfg(feature = "macros")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_core_prelude(
+    builder: *mut klisp_dialect_builder,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { add_preludes(builder, out_error, klisp::Dialect::with_core_prelude) }
+}
+
+/// Adds klisp's module prelude (`defn`), as `Dialect::with_module_prelude`
+/// does.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[cfg(all(feature = "macros", feature = "modules"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_module_prelude(
+    builder: *mut klisp_dialect_builder,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { add_preludes(builder, out_error, klisp::Dialect::with_module_prelude) }
+}
+
+/// Adds klisp's standard prelude slices for this build's features: `pred`,
+/// the core prelude and, with `modules`, the module prelude, as
+/// `Dialect::with_standard_prelude` does.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[cfg(feature = "macros")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_standard_prelude(
+    builder: *mut klisp_dialect_builder,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { add_preludes(builder, out_error, klisp::Dialect::with_standard_prelude) }
+}
+
+/// # Safety
+///
+/// As for `klisp_dialect_builder_add_core_prelude`.
+#[cfg(feature = "macros")]
+unsafe fn add_preludes(
+    builder: *mut klisp_dialect_builder,
+    out_error: *mut *mut klisp_error,
+    add: fn(klisp::Dialect) -> klisp::Dialect,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            builder.update(add);
+            Ok(())
+        })
+    }
+}
+
+/// Sets the macro expansion bounds (`Dialect::with_expansion_limits`): the
+/// deepest nesting of macro calls expanding inside one another, the number
+/// of syntax nodes expansion may produce, and the delimiter nesting of the
+/// expanded form. A new builder has `KLISP_DEFAULT_MAX_EXPANSION_DEPTH`,
+/// `KLISP_DEFAULT_MAX_EXPANSION_NODES` and `KLISP_DEFAULT_MAX_NESTING`.
+/// Zero is accepted and refuses every macro use.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[cfg(feature = "macros")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_set_expansion_limits(
+    builder: *mut klisp_dialect_builder,
+    max_depth: usize,
+    max_nodes: usize,
+    max_nesting: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let limits = ExpansionLimits {
+                max_depth,
+                max_nodes,
+                max_nesting,
+            };
+            builder.update(|dialect| dialect.with_expansion_limits(limits));
+            Ok(())
+        })
+    }
+}
+
+/// When `forbid` is true, declarations and modules may not define macros
+/// with `defsyntax`; the dialect's preludes still expand
+/// (`Dialect::forbid_user_macros`). A new builder allows them.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[cfg(feature = "macros")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_set_forbid_user_macros(
+    builder: *mut klisp_dialect_builder,
+    forbid: bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            builder.update(|dialect| dialect.forbid_user_macros(forbid));
+            Ok(())
+        })
+    }
+}
+
+/// Reserves `len` names for the host, adding to those reserved before
+/// (`Dialect::reserve_names`): name `i` is the `name_lens[i]` UTF-8 bytes
+/// at `names[i]`, copied. User source under a dialect built from this
+/// builder may use a reserved name but not define or bind it. The arrays
+/// may be null when `len` is 0. An empty or invalid UTF-8 name or a null
+/// pointer returns `KLISP_STATUS_INVALID_ARGUMENT` and reserves none of
+/// the names.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `names` and `name_lens` are null or valid for reading `len` items; each
+/// `names[i]` is null or valid for reading `name_lens[i]` bytes.
+/// `out_error` is null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_reserve_names(
+    builder: *mut klisp_dialect_builder,
+    names: *const *const c_char,
+    name_lens: *const usize,
+    len: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let names = names_arg(names, name_lens, len)?;
+            builder.update(|dialect| dialect.reserve_names(names));
+            Ok(())
+        })
+    }
+}
+
+/// Copies `len` non-empty UTF-8 names.
+///
+/// # Safety
+///
+/// As for `klisp_dialect_builder_reserve_names`.
+unsafe fn names_arg(
+    names: *const *const c_char,
+    name_lens: *const usize,
+    len: usize,
+) -> Result<Vec<String>, klisp_error> {
+    let names = unsafe { slice_arg(names, len, "names") }?;
+    let name_lens = unsafe { slice_arg(name_lens, len, "name_lens") }?;
+    names
+        .iter()
+        .zip(name_lens)
+        .enumerate()
+        .map(|(index, (name, name_len))| {
+            let what = format!("names[{index}]");
+            let name = unsafe { text_arg(*name, *name_len, &what) }?;
+            Ok(non_empty(name, &what)?.to_string())
+        })
+        .collect()
+}
+
+/// Sets the include loader to klisp's confined file-system loader rooted at
+/// the directory named by the `root_len` UTF-8 bytes at `root`
+/// (`Dialect::with_fs_loader`), replacing any loader set before. An
+/// include then reads the file of that name under `root`; a name with
+/// `..`, an absolute name or a symbolic link escaping `root` is refused.
+/// The directory is resolved at each include, not here. An empty or
+/// invalid UTF-8 root returns `KLISP_STATUS_INVALID_ARGUMENT` and keeps the
+/// previous loader.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `root` is null or valid for reading `root_len` bytes. `out_error` is
+/// null or valid for one write.
+#[cfg(feature = "fs-loader")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_set_fs_loader(
+    builder: *mut klisp_dialect_builder,
+    root: *const c_char,
+    root_len: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let root = non_empty(text_arg(root, root_len, "root")?, "root")?.to_string();
+            builder.update(|dialect| dialect.with_fs_loader(root));
+            Ok(())
+        })
+    }
+}

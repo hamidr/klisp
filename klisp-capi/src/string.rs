@@ -16,15 +16,15 @@ impl NulText {
         NulText(text)
     }
 
-    fn as_ptr(&self) -> *const c_char {
+    pub(crate) fn as_ptr(&self) -> *const c_char {
         self.0.as_ptr().cast()
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.0.len() - 1
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "include"))]
     pub(crate) fn as_str(&self) -> &str {
         &self.0[..self.len()]
     }

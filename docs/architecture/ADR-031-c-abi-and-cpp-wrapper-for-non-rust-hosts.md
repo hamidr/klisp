@@ -209,7 +209,7 @@ header-only `klisp.hpp`.
 - [x] T3 Add the opaque klisp_error handle: kind, message, line and column, source attribution, call-error variant with KLISP_CALL_ERROR_UNKNOWN; the error stores the `fail` value for a later accessor (after: T2)
 - [x] T4 Add klisp_value handles: kind query, constructors, accessors, clone and free, klisp_value_from_edn and to_edn over the T1 codec, klisp_error_get_failed_value (a clone of the `fail` value as a klisp_value) (after: T1, T3)
 - [x] T5 Add klisp_type constructor handles and signature inspection with effects row and klisp_signature_to_text (after: T3)
-- [ ] T6 Add klisp_dialect_builder and klisp_dialect_build: source limits, preludes, expansion limits, forbid_user_macros, reserve_names, include loader callback with user_data destructor, fs loader (after: T3)
+- [x] T6 Add klisp_dialect_builder and klisp_dialect_build: source limits, preludes, expansion limits, forbid_user_macros, reserve_names, include loader callback with user_data destructor, fs loader (after: T3)
 - [ ] T7 Add declare, declare_with, declare_module and declare_with_helpers over klisp_dialect, with klisp_compiled_fn and klisp_module handles (after: T5, T6)
 - [ ] T8 Add klisp_limits (fuel, depth, built-in memory cap, cancel and budget callbacks) and klisp_call with call-outcome handles; test a loader that calls declare and a budget callback that reads values (after: T4, T7)
 - [ ] T9 Add artifacts (to_artifact_text, from_artifact_text, from_artifact_text_with, artifact_expanded_text), free_symbols, builtin_names, special_forms, inspect_form and scan_balanced_form (after: T7)

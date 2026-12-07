@@ -133,7 +133,7 @@ impl klisp_error {
         self.kind
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "include"))]
     pub(crate) fn message_text(&self) -> &str {
         self.message.as_str()
     }

@@ -9,9 +9,13 @@
 
 mod args;
 mod build_info;
+mod dialect;
+mod dialect_set;
 mod error;
 mod guard;
 mod handle;
+#[cfg(feature = "include")]
+mod loader;
 mod out;
 mod signature;
 mod status;
@@ -30,6 +34,27 @@ pub use build_info::{
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES, klisp_abi_version,
     klisp_features,
 };
+pub use dialect::{
+    klisp_dialect, klisp_dialect_build, klisp_dialect_builder, klisp_dialect_builder_free,
+    klisp_dialect_builder_new, klisp_dialect_clone, klisp_dialect_free,
+    klisp_dialect_get_source_limits,
+};
+#[cfg(feature = "macros")]
+pub use dialect::{klisp_dialect_get_expansion_limits, klisp_dialect_get_user_macros_forbidden};
+#[cfg(all(feature = "macros", feature = "modules"))]
+pub use dialect_set::klisp_dialect_builder_add_module_prelude;
+#[cfg(feature = "fs-loader")]
+pub use dialect_set::klisp_dialect_builder_set_fs_loader;
+#[cfg(feature = "macros")]
+pub use dialect_set::{
+    KLISP_DEFAULT_MAX_EXPANSION_DEPTH, KLISP_DEFAULT_MAX_EXPANSION_NODES,
+    klisp_dialect_builder_add_core_prelude, klisp_dialect_builder_add_prelude,
+    klisp_dialect_builder_add_standard_prelude, klisp_dialect_builder_set_expansion_limits,
+    klisp_dialect_builder_set_forbid_user_macros,
+};
+pub use dialect_set::{
+    klisp_dialect_builder_reserve_names, klisp_dialect_builder_set_source_limits,
+};
 pub use error::{
     KLISP_CALL_ERROR_ARG_TYPE, KLISP_CALL_ERROR_ARITY, KLISP_CALL_ERROR_BODY,
     KLISP_CALL_ERROR_CANCELLED, KLISP_CALL_ERROR_FAILED, KLISP_CALL_ERROR_FUEL,
@@ -41,6 +66,11 @@ pub use error::{
     klisp_error_free, klisp_error_get_call_error, klisp_error_get_failed_value,
     klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
     klisp_error_get_source, klisp_error_kind,
+};
+#[cfg(feature = "include")]
+pub use loader::{
+    klisp_dialect_builder_set_loader, klisp_loader_fn, klisp_loader_result,
+    klisp_loader_result_set_error, klisp_loader_result_set_text, klisp_user_data_free_fn,
 };
 pub use signature::{
     klisp_signature, klisp_signature_free, klisp_signature_get_fail,

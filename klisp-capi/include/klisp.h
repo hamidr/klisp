@@ -48,6 +48,23 @@
  */
 #define KLISP_FEATURE_BIT_FS_LOADER (1 << 4)
 
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * The macro expansion depth a new builder allows, klisp's default
+ * `ExpansionLimits::max_depth`.
+ */
+#define KLISP_DEFAULT_MAX_EXPANSION_DEPTH 128
+#endif
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * The number of syntax nodes macro expansion may produce under a new
+ * builder, klisp's default `ExpansionLimits::max_nodes`. The default
+ * expanded nesting limit is `KLISP_DEFAULT_MAX_NESTING`.
+ */
+#define KLISP_DEFAULT_MAX_EXPANSION_NODES 10000
+#endif
+
 /**
  * The byte length `klisp_value_from_edn` accepts, klisp's default
  * `SourceLimits::max_bytes`.
@@ -61,12 +78,47 @@
 #define KLISP_DEFAULT_MAX_NESTING 100
 
 /**
+ * An immutable dialect made by `klisp_dialect_build`, which every
+ * `declare` call takes. Opaque and reference-counted: the caller owns each
+ * handle a call returns and releases it with `klisp_dialect_free`;
+ * `klisp_dialect_clone` adds a reference without copying. A dialect never
+ * changes after it is built, so threads may declare with, read, clone and
+ * free handles to the same dialect concurrently; only freeing a handle
+ * must not race with a use of that same handle. Its include loader (if
+ * any) is then called from those threads.
+ */
+typedef struct klisp_dialect klisp_dialect;
+
+/**
+ * A mutable dialect under construction: source limits, macro preludes and
+ * expansion limits (`macros`), reserved names and an include loader
+ * (`include`). Opaque. Create one with `klisp_dialect_builder_new`, change
+ * it with the `klisp_dialect_builder_*` setters, turn it into an immutable
+ * `klisp_dialect` with `klisp_dialect_build` as often as needed, and free
+ * it with `klisp_dialect_builder_free`. A builder is not thread-safe: the
+ * host serializes every call on one builder, including `klisp_dialect_build`.
+ */
+typedef struct klisp_dialect_builder klisp_dialect_builder;
+
+/**
  * An error reported by a fallible klisp call through its optional
  * `klisp_error **` out-parameter. Opaque. The caller owns it and frees it
  * with `klisp_error_free`. It is immutable, so threads may read one handle
  * concurrently; freeing it must not race with a read.
  */
 typedef struct klisp_error klisp_error;
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/**
+ * Where an include loader puts its answer for one `(include "name")`.
+ * Opaque. klisp passes one to each call of a `klisp_loader_fn`; it is
+ * valid only during that call and only on that call's thread. The loader
+ * answers with `klisp_loader_result_set_text` or
+ * `klisp_loader_result_set_error`; the last answer wins, and no answer
+ * refuses the include.
+ */
+typedef struct klisp_loader_result klisp_loader_result;
+#endif
 
 /**
  * The inferred signature of a compiled function: parameter types, return
@@ -111,13 +163,6 @@ typedef struct klisp_type klisp_type;
 typedef struct klisp_value klisp_value;
 
 /**
- * What a `klisp_error` reports. Each kind equals the `klisp_status` the
- * failing call returned with it, so a status other than `KLISP_STATUS_OK`
- * is also the kind of the error the call wrote.
- */
-typedef int32_t klisp_error_kind;
-
-/**
  * Result code of a fallible klisp call. `KLISP_STATUS_OK` is success; every
  * other value names the failure and equals the `klisp_error_kind` of the
  * error the call reports.
@@ -125,9 +170,45 @@ typedef int32_t klisp_error_kind;
 typedef int32_t klisp_status;
 
 /**
+ * What a `klisp_error` reports. Each kind equals the `klisp_status` the
+ * failing call returned with it, so a status other than `KLISP_STATUS_OK`
+ * is also the kind of the error the call wrote.
+ */
+typedef int32_t klisp_error_kind;
+
+/**
  * The variant of a runtime call failure, mirroring klisp's `CallError`.
  */
 typedef int32_t klisp_call_error;
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/**
+ * An include loader: called with the `user_data` given to
+ * `klisp_dialect_builder_set_loader` and the included name as `name_len`
+ * bytes of UTF-8 at `name` (followed by a NUL byte, so it also reads as a
+ * C string, valid only during the call). It answers through `result`.
+ *
+ * klisp may call it from any thread that declares with a dialect holding
+ * it, concurrently, so it must be thread-safe. It must not unwind: a C++
+ * loader catches every exception and reports it with
+ * `klisp_loader_result_set_error`. It may call klisp functions, including
+ * declaring with another dialect, but must not change a handle the outer
+ * call is using, such as the builder the dialect came from.
+ */
+typedef void (*klisp_loader_fn)(void *user_data,
+                                const char *name,
+                                size_t name_len,
+                                klisp_loader_result *result);
+#endif
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/**
+ * Releases a loader's `user_data`. klisp calls it exactly once, on the
+ * thread that drops the last builder or dialect holding the loader. It
+ * must not unwind.
+ */
+typedef void (*klisp_user_data_free_fn)(void *user_data);
+#endif
 
 /**
  * The kind of a `klisp_type`: which shape of klisp type it describes.
@@ -505,6 +586,286 @@ uint32_t klisp_abi_version(void);
 uint32_t klisp_features(void);
 
 /**
+ * Creates an empty dialect builder: klisp's default source and expansion
+ * limits, no preludes, no reserved names, no include loader. Writes it to
+ * `*out_builder`; the caller frees it with `klisp_dialect_builder_free`.
+ *
+ * # Safety
+ *
+ * `out_builder` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_dialect_builder_new(klisp_dialect_builder **out_builder,
+                                       klisp_error **out_error);
+
+/**
+ * Frees a builder. Dialects built from it stay valid; an include loader's
+ * `user_data` is released once neither the builder nor any dialect holds
+ * it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `builder` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_dialect_builder_free(klisp_dialect_builder *builder);
+
+/**
+ * Builds an immutable dialect holding a copy of the builder's current
+ * settings and writes it to `*out_dialect`; the caller frees it with
+ * `klisp_dialect_free`. The builder is unchanged and stays usable: later
+ * changes to it never reach dialects built before, so one builder can
+ * produce variants. The new dialect shares the builder's include loader.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call changes
+ * meanwhile. `out_dialect` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_dialect_build(const klisp_dialect_builder *builder,
+                                 klisp_dialect **out_dialect,
+                                 klisp_error **out_error);
+
+/**
+ * Returns a new handle to the same dialect, adding a reference without
+ * copying; free it with `klisp_dialect_free`. The returned pointer may
+ * equal `dialect`. Returns `NULL` when `dialect` is null.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live handle from this library, not yet freed.
+ */
+klisp_dialect *klisp_dialect_clone(const klisp_dialect *dialect);
+
+/**
+ * Releases one handle to a dialect. The dialect is freed with its last
+ * handle, and with it its share of the include loader's `user_data`. Null
+ * is a no-op.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_dialect_free(klisp_dialect *dialect);
+
+/**
+ * Writes the dialect's source byte limit to `*out_max_bytes` and nesting
+ * limit to `*out_max_nesting`, as set by
+ * `klisp_dialect_builder_set_source_limits`. On failure both non-null
+ * outputs are 0.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. Each output is null or valid
+ * for one write.
+ */
+klisp_status klisp_dialect_get_source_limits(const klisp_dialect *dialect,
+                                             size_t *out_max_bytes,
+                                             size_t *out_max_nesting,
+                                             klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * Writes the dialect's macro expansion depth, node budget and expanded
+ * nesting limits, as set by `klisp_dialect_builder_set_expansion_limits`.
+ * On failure every non-null output is 0.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. Each output is null or valid
+ * for one write.
+ */
+klisp_status klisp_dialect_get_expansion_limits(const klisp_dialect *dialect,
+                                                size_t *out_max_depth,
+                                                size_t *out_max_nodes,
+                                                size_t *out_max_nesting,
+                                                klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * Writes whether the dialect refuses `defsyntax` in user source, as set by
+ * `klisp_dialect_builder_set_forbid_user_macros`, to `*out_forbidden`
+ * (`false` on failure).
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. `out_forbidden` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_dialect_get_user_macros_forbidden(const klisp_dialect *dialect,
+                                                     bool *out_forbidden,
+                                                     klisp_error **out_error);
+#endif
+
+/**
+ * Sets the largest source, in bytes, and the deepest nesting a declaration
+ * may have, for declarations, their includes (combined) and each prelude
+ * (`Dialect::with_source_limits`). Each open delimiter and each quote, tag
+ * or `#_` discard awaiting its form counts one nesting level. A new
+ * builder has `KLISP_DEFAULT_MAX_SOURCE_BYTES` and
+ * `KLISP_DEFAULT_MAX_NESTING`. Zero is accepted and refuses every
+ * non-empty declaration.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_set_source_limits(klisp_dialect_builder *builder,
+                                                     size_t max_bytes,
+                                                     size_t max_nesting,
+                                                     klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * Adds a macro prelude, `len` bytes of UTF-8 klisp source holding
+ * `defsyntax` forms, after the preludes added before
+ * (`Dialect::prelude`). The text is copied. A malformed prelude is not
+ * reported here: every later declaration under a dialect built with it
+ * fails with its diagnostic. Invalid UTF-8 or a null `source` with a
+ * non-zero `len` returns `KLISP_STATUS_INVALID_ARGUMENT` and adds nothing.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `source` is null or valid for reading `len` bytes. `out_error` is null
+ * or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_prelude(klisp_dialect_builder *builder,
+                                               const char *source,
+                                               size_t len,
+                                               klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
+ * `if_let`, `when_let`, `do`, `or-fail`, `try-opt`), as
+ * `Dialect::with_core_prelude` does.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_core_prelude(klisp_dialect_builder *builder,
+                                                    klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_MACROS) && defined(KLISP_FEATURE_MODULES))
+/**
+ * Adds klisp's module prelude (`defn`), as `Dialect::with_module_prelude`
+ * does.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_module_prelude(klisp_dialect_builder *builder,
+                                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * Adds klisp's standard prelude slices for this build's features: `pred`,
+ * the core prelude and, with `modules`, the module prelude, as
+ * `Dialect::with_standard_prelude` does.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_standard_prelude(klisp_dialect_builder *builder,
+                                                        klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * Sets the macro expansion bounds (`Dialect::with_expansion_limits`): the
+ * deepest nesting of macro calls expanding inside one another, the number
+ * of syntax nodes expansion may produce, and the delimiter nesting of the
+ * expanded form. A new builder has `KLISP_DEFAULT_MAX_EXPANSION_DEPTH`,
+ * `KLISP_DEFAULT_MAX_EXPANSION_NODES` and `KLISP_DEFAULT_MAX_NESTING`.
+ * Zero is accepted and refuses every macro use.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_set_expansion_limits(klisp_dialect_builder *builder,
+                                                        size_t max_depth,
+                                                        size_t max_nodes,
+                                                        size_t max_nesting,
+                                                        klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MACROS)
+/**
+ * When `forbid` is true, declarations and modules may not define macros
+ * with `defsyntax`; the dialect's preludes still expand
+ * (`Dialect::forbid_user_macros`). A new builder allows them.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_set_forbid_user_macros(klisp_dialect_builder *builder,
+                                                          bool forbid,
+                                                          klisp_error **out_error);
+#endif
+
+/**
+ * Reserves `len` names for the host, adding to those reserved before
+ * (`Dialect::reserve_names`): name `i` is the `name_lens[i]` UTF-8 bytes
+ * at `names[i]`, copied. User source under a dialect built from this
+ * builder may use a reserved name but not define or bind it. The arrays
+ * may be null when `len` is 0. An empty or invalid UTF-8 name or a null
+ * pointer returns `KLISP_STATUS_INVALID_ARGUMENT` and reserves none of
+ * the names.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `names` and `name_lens` are null or valid for reading `len` items; each
+ * `names[i]` is null or valid for reading `name_lens[i]` bytes.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_reserve_names(klisp_dialect_builder *builder,
+                                                 const char *const *names,
+                                                 const size_t *name_lens,
+                                                 size_t len,
+                                                 klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_FS_LOADER)
+/**
+ * Sets the include loader to klisp's confined file-system loader rooted at
+ * the directory named by the `root_len` UTF-8 bytes at `root`
+ * (`Dialect::with_fs_loader`), replacing any loader set before. An
+ * include then reads the file of that name under `root`; a name with
+ * `..`, an absolute name or a symbolic link escaping `root` is refused.
+ * The directory is resolved at each include, not here. An empty or
+ * invalid UTF-8 root returns `KLISP_STATUS_INVALID_ARGUMENT` and keeps the
+ * previous loader.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `root` is null or valid for reading `root_len` bytes. `out_error` is
+ * null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_set_fs_loader(klisp_dialect_builder *builder,
+                                                 const char *root,
+                                                 size_t root_len,
+                                                 klisp_error **out_error);
+#endif
+
+/**
  * The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
  *
  * # Safety
@@ -599,6 +960,72 @@ klisp_status klisp_error_get_failed_value(const klisp_error *error, klisp_value 
  * and not read after this call.
  */
 void klisp_error_free(klisp_error *error);
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/**
+ * Sets the include loader of the builder, replacing any loader set before:
+ * each `(include "name")` in source declared under a dialect built from it
+ * calls `load(user_data, name, ...)` (see `klisp_loader_fn`). On success
+ * klisp owns `user_data`: when the builder and every dialect built while
+ * this loader was set are freed, or the builder's loader is replaced and
+ * no dialect holds this one, klisp calls `free_user_data(user_data)` once
+ * (a null `free_user_data` leaves `user_data` to the host). On failure
+ * klisp takes nothing and never calls either function. A null `load`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * The host promises that `load` and `free_user_data` are thread-safe, may
+ * run on any thread with `user_data`, and never unwind.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `load` and `free_user_data` are null or functions meeting the contract
+ * above for as long as klisp holds them. `out_error` is null or valid for
+ * one write.
+ */
+klisp_status klisp_dialect_builder_set_loader(klisp_dialect_builder *builder,
+                                              klisp_loader_fn load,
+                                              void *user_data,
+                                              klisp_user_data_free_fn free_user_data,
+                                              klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/**
+ * Answers the include with `len` bytes of UTF-8 klisp source at `text`,
+ * copied. Invalid UTF-8 or a null `text` with a non-zero `len` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and answers with that refusal instead,
+ * so the include fails naming the problem.
+ *
+ * # Safety
+ *
+ * `result` is null or the result handle of the loader call running now.
+ * `text` is null or valid for reading `len` bytes. `out_error` is null or
+ * valid for one write.
+ */
+klisp_status klisp_loader_result_set_text(klisp_loader_result *result,
+                                          const char *text,
+                                          size_t len,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/**
+ * Refuses the include with the error message given as `len` bytes of
+ * UTF-8 at `message`, copied; the declaration then fails with a diagnostic
+ * `failed to include `name`: message`. Invalid UTF-8 or a null `message`
+ * with a non-zero `len` returns `KLISP_STATUS_INVALID_ARGUMENT` and
+ * refuses the include naming that problem instead.
+ *
+ * # Safety
+ *
+ * As for `klisp_loader_result_set_text`, over `message`.
+ */
+klisp_status klisp_loader_result_set_error(klisp_loader_result *result,
+                                           const char *message,
+                                           size_t len,
+                                           klisp_error **out_error);
+#endif
 
 /**
  * Writes the number of parameters to `*out`.
