@@ -1,0 +1,1702 @@
+/* klisp C++17 wrapper over klisp.h. See docs/architecture/ADR-031-c-abi-and-cpp-wrapper-for-non-rust-hosts.md. */
+#ifndef KLISP_HPP
+#define KLISP_HPP
+
+#include "klisp.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#ifndef KLISP_HPP_EXCEPTIONS
+#if defined(__cpp_exceptions)
+#define KLISP_HPP_EXCEPTIONS 1
+#else
+#define KLISP_HPP_EXCEPTIONS 0
+#endif
+#endif
+
+#if KLISP_HPP_EXCEPTIONS
+#include <exception>
+#endif
+
+/// The klisp C++ wrapper: RAII handles over the C ABI with Rust's type names.
+///
+/// Every fallible call returns `klisp::result<T>`, modeled on `std::expected`.
+/// Nothing here throws: reading the value of a failed result, or the error of a
+/// successful one, breaks a precondition and aborts the process with a message.
+/// Host callbacks are `std::function`s; with exceptions enabled, an exception a
+/// callback throws is caught before it reaches C and becomes an error status
+/// (see each setter). Built with `-fno-exceptions`, no `try` is compiled.
+///
+/// A `std::string_view` an accessor returns borrows from the wrapper object it
+/// came from and is valid only while that object lives: a copy of the wrapper
+/// does not keep it alive, and a view taken from a temporary dies at the end
+/// of the full expression.
+namespace klisp {
+
+/// `KLISP_ABI_VERSION` of the header this code was compiled against.
+inline constexpr std::uint32_t header_abi_version = KLISP_ABI_VERSION;
+
+/// The ABI version of the linked library.
+inline std::uint32_t abi_version() noexcept { return klisp_abi_version(); }
+
+/// Whether the linked library speaks this header's ABI.
+inline bool abi_matches() noexcept { return abi_version() == header_abi_version; }
+
+/// The Cargo features of the linked library, a bitwise OR of `KLISP_FEATURE_BIT_*`.
+inline std::uint32_t features() noexcept { return klisp_features(); }
+
+/// What an `Error` reports; equal to the C status of the failing call.
+enum class ErrorKind : std::int32_t {
+  None = KLISP_ERROR_KIND_NONE,
+  InvalidArgument = KLISP_ERROR_KIND_INVALID_ARGUMENT,
+  Panic = KLISP_ERROR_KIND_PANIC,
+  Diagnostic = KLISP_ERROR_KIND_DIAGNOSTIC,
+  Call = KLISP_ERROR_KIND_CALL,
+  Artifact = KLISP_ERROR_KIND_ARTIFACT,
+  Journal = KLISP_ERROR_KIND_JOURNAL,
+  ValueText = KLISP_ERROR_KIND_VALUE_TEXT,
+};
+
+/// The variant of a runtime call failure (`klisp::CallError` in Rust).
+enum class CallError : std::int32_t {
+  None = KLISP_CALL_ERROR_NONE,
+  Arity = KLISP_CALL_ERROR_ARITY,
+  ArgType = KLISP_CALL_ERROR_ARG_TYPE,
+  Fuel = KLISP_CALL_ERROR_FUEL,
+  Cancelled = KLISP_CALL_ERROR_CANCELLED,
+  Memory = KLISP_CALL_ERROR_MEMORY,
+  Failed = KLISP_CALL_ERROR_FAILED,
+  Steps = KLISP_CALL_ERROR_STEPS,
+  ResultType = KLISP_CALL_ERROR_RESULT_TYPE,
+  Journal = KLISP_CALL_ERROR_JOURNAL,
+  Body = KLISP_CALL_ERROR_BODY,
+  Unknown = KLISP_CALL_ERROR_UNKNOWN,
+};
+
+/// Which variant of klisp's `Value` a `Value` holds.
+enum class ValueKind : std::int32_t {
+  Invalid = KLISP_VALUE_KIND_INVALID,
+  Int = KLISP_VALUE_KIND_INT,
+  Float = KLISP_VALUE_KIND_FLOAT,
+  Bool = KLISP_VALUE_KIND_BOOL,
+  Text = KLISP_VALUE_KIND_TEXT,
+  Char = KLISP_VALUE_KIND_CHAR,
+  Unit = KLISP_VALUE_KIND_UNIT,
+  List = KLISP_VALUE_KIND_LIST,
+  Tuple = KLISP_VALUE_KIND_TUPLE,
+  Map = KLISP_VALUE_KIND_MAP,
+  Set = KLISP_VALUE_KIND_SET,
+  Record = KLISP_VALUE_KIND_RECORD,
+  Option = KLISP_VALUE_KIND_OPTION,
+  Variant = KLISP_VALUE_KIND_VARIANT,
+  Unknown = KLISP_VALUE_KIND_UNKNOWN,
+};
+
+/// Which shape of klisp type a `Type` describes.
+enum class TypeKind : std::int32_t {
+  Invalid = KLISP_TYPE_KIND_INVALID,
+  Int = KLISP_TYPE_KIND_INT,
+  Float = KLISP_TYPE_KIND_FLOAT,
+  Bool = KLISP_TYPE_KIND_BOOL,
+  Text = KLISP_TYPE_KIND_TEXT,
+  Unit = KLISP_TYPE_KIND_UNIT,
+  Option = KLISP_TYPE_KIND_OPTION,
+  List = KLISP_TYPE_KIND_LIST,
+  Tuple = KLISP_TYPE_KIND_TUPLE,
+  Map = KLISP_TYPE_KIND_MAP,
+  Set = KLISP_TYPE_KIND_SET,
+  Record = KLISP_TYPE_KIND_RECORD,
+  OpenRecord = KLISP_TYPE_KIND_OPEN_RECORD,
+  Enum = KLISP_TYPE_KIND_ENUM,
+  Any = KLISP_TYPE_KIND_ANY,
+  Unknown = KLISP_TYPE_KIND_UNKNOWN,
+};
+
+/// The scalar type of a map key or set element.
+enum class KeyKind : std::int32_t {
+  Invalid = KLISP_KEY_KIND_INVALID,
+  Int = KLISP_KEY_KIND_INT,
+  Bool = KLISP_KEY_KIND_BOOL,
+  Text = KLISP_KEY_KIND_TEXT,
+};
+
+namespace detail {
+
+[[noreturn]] inline void precondition_failed(const char *what) noexcept {
+  std::fprintf(stderr, "klisp.hpp: precondition violated: %s\n", what);
+  std::abort();
+}
+
+/// Owns one C handle released with `Free`; move-only. `Free(NULL)` must be a no-op.
+template <class Raw, void (*Free)(Raw *)>
+class unique_handle {
+ public:
+  using raw_type = Raw;
+
+  unique_handle() noexcept = default;
+  explicit unique_handle(Raw *owned) noexcept : raw_(owned) {}
+  unique_handle(const unique_handle &) = delete;
+  unique_handle &operator=(const unique_handle &) = delete;
+  unique_handle(unique_handle &&other) noexcept : raw_(other.release()) {}
+  unique_handle &operator=(unique_handle &&other) noexcept {
+    if (this != &other) {
+      reset(other.release());
+    }
+    return *this;
+  }
+  ~unique_handle() { Free(raw_); }
+
+  Raw *get() const noexcept { return raw_; }
+  Raw *release() noexcept { return std::exchange(raw_, nullptr); }
+  void reset(Raw *owned = nullptr) noexcept { Free(std::exchange(raw_, owned)); }
+
+ private:
+  Raw *raw_ = nullptr;
+};
+
+/// A reference-counted C handle: copying adds a reference through `Clone`.
+template <class Raw, void (*Free)(Raw *), Raw *(*Clone)(const Raw *)>
+class shared_handle : public unique_handle<Raw, Free> {
+ public:
+  shared_handle() noexcept = default;
+  explicit shared_handle(Raw *owned) noexcept : unique_handle<Raw, Free>(owned) {}
+  shared_handle(const shared_handle &other) noexcept
+      : unique_handle<Raw, Free>(Clone(other.get())) {}
+  shared_handle &operator=(const shared_handle &other) noexcept {
+    if (this != &other) {
+      this->reset(Clone(other.get()));
+    }
+    return *this;
+  }
+  shared_handle(shared_handle &&) noexcept = default;
+  shared_handle &operator=(shared_handle &&) noexcept = default;
+  ~shared_handle() = default;
+};
+
+/// Base of every wrapper class: holds the handle and exposes it to C code.
+template <class Derived, class Handle>
+class handle_owner {
+ public:
+  using raw_type = typename Handle::raw_type;
+
+  /// Wraps a handle the caller owns; the wrapper frees it.
+  static Derived adopt(raw_type *owned) noexcept {
+    Derived wrapper;
+    static_cast<handle_owner &>(wrapper).handle_.reset(owned);
+    return wrapper;
+  }
+
+  /// The C handle, still owned by this wrapper; null when empty or moved from.
+  raw_type *raw() const noexcept { return handle_.get(); }
+
+  /// Gives up ownership of the C handle; the caller frees it.
+  raw_type *release() noexcept { return handle_.release(); }
+
+  /// False for a default-constructed or moved-from wrapper. Calls through an
+  /// empty wrapper fail with `ErrorKind::InvalidArgument`.
+  bool valid() const noexcept { return handle_.get() != nullptr; }
+
+ protected:
+  Handle handle_;
+};
+
+template <class T>
+struct is_unexpected;
+
+}
+
+/// The error alternative of a `result`, as `std::unexpected`.
+template <class E>
+class unexpected {
+ public:
+  explicit unexpected(E error) noexcept(std::is_nothrow_move_constructible_v<E>)
+      : error_(std::move(error)) {}
+
+  E &error() & noexcept { return error_; }
+  const E &error() const & noexcept { return error_; }
+  E &&error() && noexcept { return std::move(error_); }
+
+ private:
+  E error_;
+};
+
+template <class E>
+unexpected(E) -> unexpected<E>;
+
+namespace detail {
+
+template <class T>
+struct is_unexpected : std::false_type {};
+
+template <class E>
+struct is_unexpected<unexpected<E>> : std::true_type {};
+
+}
+
+class Error;
+
+/// A value of type `T` or an error of type `E`, modeled on C++23 `std::expected`.
+///
+/// `value()`, `operator*` and `operator->` require `has_value()`, and `error()`
+/// requires `!has_value()`; a broken precondition aborts the process. None of
+/// them throws.
+template <class T, class E = Error>
+class [[nodiscard]] result {
+  template <class U, bool Implicit>
+  using enable_value = std::enable_if_t<
+      std::is_constructible_v<T, U &&> && std::is_convertible_v<U &&, T> == Implicit &&
+          !detail::is_unexpected<std::remove_cv_t<std::remove_reference_t<U>>>::value &&
+          !std::is_same_v<std::remove_cv_t<std::remove_reference_t<U>>, result>,
+      int>;
+
+ public:
+  /// Holds `value`; implicit exactly when `U` converts implicitly to `T`.
+  template <class U = T, enable_value<U, true> = 0>
+  result(U &&value) : storage_(std::in_place_index<0>, std::forward<U>(value)) {}
+
+  template <class U = T, enable_value<U, false> = 0>
+  explicit result(U &&value) : storage_(std::in_place_index<0>, std::forward<U>(value)) {}
+
+  template <class G>
+  result(unexpected<G> error) : storage_(std::in_place_index<1>, std::move(error).error()) {}
+
+  bool has_value() const noexcept { return storage_.index() == 0; }
+  explicit operator bool() const noexcept { return has_value(); }
+
+  T &value() & { return *value_ptr(); }
+  const T &value() const & { return *value_ptr(); }
+  T &&value() && { return std::move(*value_ptr()); }
+
+  T &operator*() & { return *value_ptr(); }
+  const T &operator*() const & { return *value_ptr(); }
+  T &&operator*() && { return std::move(*value_ptr()); }
+  T *operator->() { return value_ptr(); }
+  const T *operator->() const { return value_ptr(); }
+
+  E &error() & { return *error_ptr(); }
+  const E &error() const & { return *error_ptr(); }
+  E &&error() && { return std::move(*error_ptr()); }
+
+  /// The value, or `fallback` converted to `T` when this holds an error.
+  template <class U>
+  T value_or(U &&fallback) const & {
+    return has_value() ? value() : static_cast<T>(std::forward<U>(fallback));
+  }
+
+  template <class U>
+  T value_or(U &&fallback) && {
+    return has_value() ? std::move(*this).value() : static_cast<T>(std::forward<U>(fallback));
+  }
+
+ private:
+  T *value_ptr() const {
+    if (!has_value()) {
+      detail::precondition_failed("klisp::result::value() on an error");
+    }
+    return const_cast<T *>(std::get_if<0>(&storage_));
+  }
+
+  E *error_ptr() const {
+    if (has_value()) {
+      detail::precondition_failed("klisp::result::error() on a value");
+    }
+    return const_cast<E *>(std::get_if<1>(&storage_));
+  }
+
+  std::variant<T, E> storage_;
+};
+
+/// Success with no value, or an error of type `E`.
+template <class E>
+class [[nodiscard]] result<void, E> {
+ public:
+  result() noexcept = default;
+
+  template <class G>
+  result(unexpected<G> error) : error_(std::move(error).error()) {}
+
+  bool has_value() const noexcept { return !error_.has_value(); }
+  explicit operator bool() const noexcept { return has_value(); }
+
+  void value() const {
+    if (!has_value()) {
+      detail::precondition_failed("klisp::result<void>::value() on an error");
+    }
+  }
+
+  E &error() & { return *error_ptr(); }
+  const E &error() const & { return *error_ptr(); }
+  E &&error() && { return std::move(*error_ptr()); }
+
+ private:
+  E *error_ptr() const {
+    if (has_value()) {
+      detail::precondition_failed("klisp::result::error() on a value");
+    }
+    return const_cast<E *>(&*error_);
+  }
+
+  std::optional<E> error_;
+};
+
+/// A 1-based source position.
+struct Position {
+  std::uint32_t line = 0;
+  std::uint32_t column = 0;
+};
+
+class Value;
+
+/// An error a klisp call reported (`klisp_error`): kind, message, position,
+/// source attribution, call error variant and the value passed to `fail`.
+/// Owns its C handle; move-only. Views it returns are valid only while this
+/// object lives.
+class Error {
+ public:
+  /// Takes ownership of `owned` (may be null) for a call that returned `status`.
+  Error(klisp_status status, klisp_error *owned) noexcept : status_(status), handle_(owned) {}
+
+  /// The error's kind; without a handle, the status it was made with.
+  ErrorKind kind() const noexcept {
+    return static_cast<ErrorKind>(handle_.get() != nullptr ? klisp_error_get_kind(handle_.get())
+                                                           : status_);
+  }
+
+  /// The call error variant, or `CallError::None` unless `kind()` is `Call`.
+  CallError call_error() const noexcept {
+    return static_cast<CallError>(klisp_error_get_call_error(handle_.get()));
+  }
+
+  /// The UTF-8 message; empty without a handle.
+  std::string_view message() const noexcept {
+    const char *text = nullptr;
+    std::size_t len = 0;
+    if (klisp_error_get_message(handle_.get(), &text, &len) != KLISP_STATUS_OK ||
+        text == nullptr) {
+      return {};
+    }
+    return {text, len};
+  }
+
+  /// Where in the source the error is, when known.
+  std::optional<Position> position() const noexcept {
+    bool has_position = false;
+    Position position;
+    if (klisp_error_get_position(handle_.get(), &has_position, &position.line,
+                                 &position.column) != KLISP_STATUS_OK ||
+        !has_position) {
+      return std::nullopt;
+    }
+    return position;
+  }
+
+  /// The source the error is attributed to, such as a helper or include name.
+  std::optional<std::string_view> source() const noexcept {
+    const char *text = nullptr;
+    std::size_t len = 0;
+    if (klisp_error_get_source(handle_.get(), &text, &len) != KLISP_STATUS_OK ||
+        text == nullptr) {
+      return std::nullopt;
+    }
+    return std::string_view(text, len);
+  }
+
+  /// The value a program passed to `fail`, for `CallError::Failed`.
+  std::optional<Value> failed_value() const;
+
+  klisp_error *raw() const noexcept { return handle_.get(); }
+  klisp_error *release() noexcept { return handle_.release(); }
+
+ private:
+  klisp_status status_;
+  detail::unique_handle<klisp_error, klisp_error_free> handle_;
+};
+
+namespace detail {
+
+inline unexpected<Error> failure(klisp_status status, klisp_error *error) noexcept {
+  return unexpected<Error>(Error(status, error));
+}
+
+inline result<void> to_result(klisp_status status, klisp_error *error) noexcept {
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  return {};
+}
+
+/// Runs `call(&out, &error)` for a C function that writes a new handle and
+/// wraps the handle in `Wrapper`.
+template <class Wrapper, class Call>
+result<Wrapper> make(Call &&call) {
+  typename Wrapper::raw_type *out = nullptr;
+  klisp_error *error = nullptr;
+  klisp_status status = call(&out, &error);
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  return Wrapper::adopt(out);
+}
+
+/// Runs `call(&out, &error)` for a C accessor that writes a plain `T`.
+template <class T, class Call>
+result<T> read(Call &&call) {
+  T out{};
+  klisp_error *error = nullptr;
+  klisp_status status = call(&out, &error);
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  return out;
+}
+
+/// Runs `call(&text, &len, &error)` for a C accessor that lends UTF-8 text.
+template <class Call>
+result<std::string_view> read_text(Call &&call) {
+  const char *text = nullptr;
+  std::size_t len = 0;
+  klisp_error *error = nullptr;
+  klisp_status status = call(&text, &len, &error);
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  return text == nullptr ? std::string_view() : std::string_view(text, len);
+}
+
+/// Runs `call(&out, &error)` for a C function that writes a `klisp_string`
+/// and copies its text.
+template <class Call>
+result<std::string> take_string(Call &&call) {
+  klisp_string *out = nullptr;
+  klisp_error *error = nullptr;
+  klisp_status status = call(&out, &error);
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  unique_handle<klisp_string, klisp_string_free> owned(out);
+  const char *text = nullptr;
+  std::size_t len = 0;
+  if (klisp_string_get_text(owned.get(), &text, &len) != KLISP_STATUS_OK || text == nullptr) {
+    return std::string();
+  }
+  return std::string(text, len);
+}
+
+/// Runs `call(&out, &error)` for a C function that writes a
+/// `klisp_string_list` and copies its texts.
+template <class Call>
+result<std::vector<std::string>> take_strings(Call &&call) {
+  klisp_string_list *out = nullptr;
+  klisp_error *error = nullptr;
+  klisp_status status = call(&out, &error);
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  unique_handle<klisp_string_list, klisp_string_list_free> owned(out);
+  std::size_t count = 0;
+  status = klisp_string_list_get_count(owned.get(), &count, &error);
+  if (status != KLISP_STATUS_OK) {
+    return failure(status, error);
+  }
+  std::vector<std::string> texts;
+  texts.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    const char *text = nullptr;
+    std::size_t len = 0;
+    status = klisp_string_list_get_item(owned.get(), i, &text, &len, &error);
+    if (status != KLISP_STATUS_OK) {
+      return failure(status, error);
+    }
+    texts.emplace_back(text, len);
+  }
+  return texts;
+}
+
+/// The C handles of `items`, borrowed for one call.
+template <class Wrapper>
+std::vector<const typename Wrapper::raw_type *> raws(const std::vector<Wrapper> &items) {
+  std::vector<const typename Wrapper::raw_type *> handles;
+  handles.reserve(items.size());
+  for (const Wrapper &item : items) {
+    handles.push_back(item.raw());
+  }
+  return handles;
+}
+
+/// Names and handles of `(name, wrapper)` pairs as the parallel arrays C takes.
+template <class Wrapper>
+struct named_raws {
+  explicit named_raws(const std::vector<std::pair<std::string_view, Wrapper>> &fields) {
+    names.reserve(fields.size());
+    lens.reserve(fields.size());
+    handles.reserve(fields.size());
+    for (const auto &field : fields) {
+      names.push_back(field.first.data());
+      lens.push_back(field.first.size());
+      handles.push_back(field.second.raw());
+    }
+  }
+
+  std::vector<const char *> names;
+  std::vector<std::size_t> lens;
+  std::vector<const typename Wrapper::raw_type *> handles;
+};
+
+/// Texts as the pointer and length arrays C takes.
+struct text_arrays {
+  explicit text_arrays(const std::vector<std::string_view> &texts) {
+    data.reserve(texts.size());
+    lens.reserve(texts.size());
+    for (std::string_view text : texts) {
+      data.push_back(text.data());
+      lens.push_back(text.size());
+    }
+  }
+
+  std::vector<const char *> data;
+  std::vector<std::size_t> lens;
+};
+
+/// Runs `body`; with exceptions enabled, an exception it throws becomes
+/// `recover(message)` instead of leaving the callback.
+template <class Body, class Recover>
+auto guarded(Body &&body, Recover &&recover) noexcept -> decltype(body()) {
+#if KLISP_HPP_EXCEPTIONS
+  try {
+    return body();
+  } catch (const std::exception &caught) {
+    return recover(caught.what());
+  } catch (...) {
+    return recover("callback threw a non-standard exception");
+  }
+#else
+  static_cast<void>(recover);
+  return body();
+#endif
+}
+
+}
+
+/// An immutable klisp value (`klisp_value`). Copying adds a reference; moving
+/// leaves the source empty. Views it returns are valid only while this object
+/// lives, not while some copy of it does.
+class Value
+    : public detail::handle_owner<
+          Value, detail::shared_handle<klisp_value, klisp_value_free, klisp_value_clone>> {
+ public:
+  Value() noexcept = default;
+
+  static result<Value> integer(std::int64_t value) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_int(value, out, error);
+    });
+  }
+
+  /// A finite float; NaN and infinities are refused.
+  static result<Value> floating(double value) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_float(value, out, error);
+    });
+  }
+
+  static result<Value> boolean(bool value) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_bool(value, out, error);
+    });
+  }
+
+  /// UTF-8 text, copied; invalid UTF-8 is refused.
+  static result<Value> text(std::string_view text) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_text(text.data(), text.size(), out, error);
+    });
+  }
+
+  /// One Unicode scalar value given as its UTF-8 bytes.
+  static result<Value> character(std::string_view utf8) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_char(utf8.data(), utf8.size(), out, error);
+    });
+  }
+
+  static result<Value> unit() {
+    return detail::make<Value>(
+        [](klisp_value **out, klisp_error **error) { return klisp_value_new_unit(out, error); });
+  }
+
+  static result<Value> none() {
+    return detail::make<Value>(
+        [](klisp_value **out, klisp_error **error) { return klisp_value_new_none(out, error); });
+  }
+
+  static result<Value> some(const Value &inner) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_some(inner.raw(), out, error);
+    });
+  }
+
+  static result<Value> list(const std::vector<Value> &items) {
+    auto handles = detail::raws(items);
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_list(handles.data(), handles.size(), out, error);
+    });
+  }
+
+  /// Two or more items.
+  static result<Value> tuple(const std::vector<Value> &items) {
+    auto handles = detail::raws(items);
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_tuple(handles.data(), handles.size(), out, error);
+    });
+  }
+
+  /// Entries with int, bool, text or char keys; a repeated key is refused.
+  static result<Value> map(const std::vector<std::pair<Value, Value>> &entries) {
+    std::vector<const klisp_value *> keys;
+    std::vector<const klisp_value *> values;
+    keys.reserve(entries.size());
+    values.reserve(entries.size());
+    for (const auto &entry : entries) {
+      keys.push_back(entry.first.raw());
+      values.push_back(entry.second.raw());
+    }
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_map(keys.data(), values.data(), entries.size(), out, error);
+    });
+  }
+
+  /// Int, bool, text or char items; repeats collapse.
+  static result<Value> set(const std::vector<Value> &items) {
+    auto handles = detail::raws(items);
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_set(handles.data(), handles.size(), out, error);
+    });
+  }
+
+  /// Named fields; a repeated name is refused.
+  static result<Value> record(const std::vector<std::pair<std::string_view, Value>> &fields) {
+    detail::named_raws<Value> arrays(fields);
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_record(arrays.names.data(), arrays.lens.data(),
+                                    arrays.handles.data(), fields.size(), out, error);
+    });
+  }
+
+  /// The payload-free variant `tag` of the enum `enum_name`.
+  static result<Value> variant(std::string_view enum_name, std::string_view tag) {
+    return variant_of(enum_name, tag, nullptr);
+  }
+
+  /// The variant `tag` of the enum `enum_name` carrying `payload`.
+  static result<Value> variant(std::string_view enum_name, std::string_view tag,
+                               const Value &payload) {
+    return variant_of(enum_name, tag, payload.raw());
+  }
+
+  /// Reads one value from EDN text under the default source limits.
+  static result<Value> from_edn(std::string_view text) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_from_edn(text.data(), text.size(), out, error);
+    });
+  }
+
+  /// Reads one value from EDN text no longer than `max_bytes` and nesting no
+  /// deeper than `max_nesting`.
+  static result<Value> from_edn_with(std::string_view text, std::size_t max_bytes,
+                                     std::size_t max_nesting) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_from_edn_with(text.data(), text.size(), max_bytes, max_nesting, out,
+                                       error);
+    });
+  }
+
+  /// `ValueKind::Invalid` for an empty wrapper.
+  ValueKind kind() const noexcept { return static_cast<ValueKind>(klisp_value_get_kind(raw())); }
+
+  result<std::string> to_edn() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_value_to_edn(raw(), out, error);
+    });
+  }
+
+  result<std::int64_t> as_int() const {
+    return detail::read<std::int64_t>([&](std::int64_t *out, klisp_error **error) {
+      return klisp_value_get_int(raw(), out, error);
+    });
+  }
+
+  result<double> as_float() const {
+    return detail::read<double>(
+        [&](double *out, klisp_error **error) { return klisp_value_get_float(raw(), out, error); });
+  }
+
+  result<bool> as_bool() const {
+    return detail::read<bool>(
+        [&](bool *out, klisp_error **error) { return klisp_value_get_bool(raw(), out, error); });
+  }
+
+  result<std::string_view> as_text() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_value_get_text(raw(), text, len, error);
+    });
+  }
+
+  /// The char's UTF-8 bytes.
+  result<std::string_view> as_char() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_value_get_char(raw(), text, len, error);
+    });
+  }
+
+  /// Items of a list, tuple or set, entries of a map, or fields of a record.
+  result<std::size_t> size() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_value_get_length(raw(), out, error);
+    });
+  }
+
+  /// Item `index` of a list, tuple or set (sets in klisp's key order).
+  result<Value> item(std::size_t index) const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_get_item(raw(), index, out, error);
+    });
+  }
+
+  /// Key and value of map entry `index`, in key order.
+  result<std::pair<Value, Value>> entry(std::size_t index) const {
+    klisp_value *key = nullptr;
+    klisp_value *value = nullptr;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_value_get_entry(raw(), index, &key, &value, &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    return std::make_pair(Value::adopt(key), Value::adopt(value));
+  }
+
+  /// Name of record field `index`, in bytewise name order.
+  result<std::string_view> field_name(std::size_t index) const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_value_get_field_name(raw(), index, text, len, error);
+    });
+  }
+
+  result<Value> field(std::string_view name) const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_get_field(raw(), name.data(), name.size(), out, error);
+    });
+  }
+
+  result<bool> is_some() const {
+    return detail::read<bool>(
+        [&](bool *out, klisp_error **error) { return klisp_value_get_is_some(raw(), out, error); });
+  }
+
+  /// The value inside a `some` option.
+  result<Value> some_value() const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_get_some(raw(), out, error);
+    });
+  }
+
+  result<std::string_view> enum_name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_value_get_enum_name(raw(), text, len, error);
+    });
+  }
+
+  result<std::string_view> tag() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_value_get_tag(raw(), text, len, error);
+    });
+  }
+
+  result<bool> has_payload() const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_value_get_has_payload(raw(), out, error);
+    });
+  }
+
+  result<Value> payload() const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_get_payload(raw(), out, error);
+    });
+  }
+
+ private:
+  static result<Value> variant_of(std::string_view enum_name, std::string_view tag,
+                                  const klisp_value *payload) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_variant(enum_name.data(), enum_name.size(), tag.data(), tag.size(),
+                                     payload, out, error);
+    });
+  }
+};
+
+inline std::optional<Value> Error::failed_value() const {
+  klisp_value *value = nullptr;
+  if (klisp_error_get_failed_value(handle_.get(), &value) != KLISP_STATUS_OK) {
+    return std::nullopt;
+  }
+  return Value::adopt(value);
+}
+
+/// An immutable klisp type (`klisp_type`), for io command signatures and
+/// signature inspection. Copying adds a reference. Views it returns are valid
+/// only while this object lives.
+class Type
+    : public detail::handle_owner<
+          Type, detail::shared_handle<klisp_type, klisp_type_free, klisp_type_clone>> {
+ public:
+  Type() noexcept = default;
+
+  static result<Type> integer() { return scalar(klisp_type_new_int); }
+  static result<Type> floating() { return scalar(klisp_type_new_float); }
+  static result<Type> boolean() { return scalar(klisp_type_new_bool); }
+  static result<Type> text() { return scalar(klisp_type_new_text); }
+  static result<Type> unit() { return scalar(klisp_type_new_unit); }
+
+  /// `any`, for io command parameters only.
+  static result<Type> any() { return scalar(klisp_type_new_any); }
+
+  /// The any-record `{...}`, for io command parameters only.
+  static result<Type> any_record() { return scalar(klisp_type_new_any_record); }
+
+  static result<Type> option(const Type &inner) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_option(inner.raw(), out, error);
+    });
+  }
+
+  static result<Type> list(const Type &element) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_list(element.raw(), out, error);
+    });
+  }
+
+  /// Two or more items.
+  static result<Type> tuple(const std::vector<Type> &items) {
+    auto handles = detail::raws(items);
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_tuple(handles.data(), handles.size(), out, error);
+    });
+  }
+
+  static result<Type> map(KeyKind key, const Type &value) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_map(static_cast<klisp_key_kind>(key), value.raw(), out, error);
+    });
+  }
+
+  static result<Type> set(KeyKind key) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_set(static_cast<klisp_key_kind>(key), out, error);
+    });
+  }
+
+  /// A closed record of one or more uniquely named fields.
+  static result<Type> record(const std::vector<std::pair<std::string_view, Type>> &fields) {
+    detail::named_raws<Type> arrays(fields);
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_record(arrays.names.data(), arrays.lens.data(),
+                                   arrays.handles.data(), fields.size(), out, error);
+    });
+  }
+
+  /// A record holding at least these fields, for io command parameters only.
+  static result<Type> open_record(const std::vector<std::pair<std::string_view, Type>> &fields) {
+    detail::named_raws<Type> arrays(fields);
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_open_record(arrays.names.data(), arrays.lens.data(),
+                                        arrays.handles.data(), fields.size(), out, error);
+    });
+  }
+
+  /// The nominal enum `name` with tagged variants, each with an optional payload.
+  static result<Type> enumeration(
+      std::string_view name,
+      const std::vector<std::pair<std::string_view, std::optional<Type>>> &variants) {
+    std::vector<const char *> tags;
+    std::vector<std::size_t> tag_lens;
+    std::vector<const klisp_type *> payloads;
+    for (const auto &variant : variants) {
+      tags.push_back(variant.first.data());
+      tag_lens.push_back(variant.first.size());
+      payloads.push_back(variant.second ? variant.second->raw() : nullptr);
+    }
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_enum(name.data(), name.size(), tags.data(), tag_lens.data(),
+                                 payloads.data(), variants.size(), out, error);
+    });
+  }
+
+  /// `TypeKind::Invalid` for an empty wrapper.
+  TypeKind kind() const noexcept { return static_cast<TypeKind>(klisp_type_get_kind(raw())); }
+
+  /// klisp's text form, as signatures print it.
+  result<std::string> to_text() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_type_to_text(raw(), out, error);
+    });
+  }
+
+  /// The type inside an option.
+  result<Type> inner() const { return part(klisp_type_get_inner); }
+
+  /// The element type of a list.
+  result<Type> element() const { return part(klisp_type_get_element); }
+
+  /// The value type of a map.
+  result<Type> value_type() const { return part(klisp_type_get_value); }
+
+  /// Items of a tuple, fields of a record, or variants of an enum.
+  result<std::size_t> size() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_type_get_length(raw(), out, error);
+    });
+  }
+
+  result<Type> item(std::size_t index) const { return indexed(klisp_type_get_item, index); }
+
+  /// The key kind of a map or the element kind of a set.
+  result<KeyKind> key_kind() const {
+    return detail::read<KeyKind>([&](KeyKind *out, klisp_error **error) {
+      klisp_key_kind key = KLISP_KEY_KIND_INVALID;
+      klisp_status status = klisp_type_get_key_kind(raw(), &key, error);
+      *out = static_cast<KeyKind>(key);
+      return status;
+    });
+  }
+
+  /// Name of record field `index`, in bytewise name order.
+  result<std::string_view> field_name(std::size_t index) const {
+    return indexed_text(klisp_type_get_field_name, index);
+  }
+
+  result<Type> field(std::size_t index) const { return indexed(klisp_type_get_field, index); }
+
+  result<std::string_view> enum_name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_type_get_enum_name(raw(), text, len, error);
+    });
+  }
+
+  /// Tag of enum variant `index`, in bytewise tag order.
+  result<std::string_view> tag(std::size_t index) const {
+    return indexed_text(klisp_type_get_tag, index);
+  }
+
+  result<bool> has_payload(std::size_t index) const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_type_get_has_payload(raw(), index, out, error);
+    });
+  }
+
+  result<Type> payload(std::size_t index) const { return indexed(klisp_type_get_payload, index); }
+
+ private:
+  using new_fn = klisp_status (*)(klisp_type **, klisp_error **);
+  using part_fn = klisp_status (*)(const klisp_type *, klisp_type **, klisp_error **);
+  using indexed_fn = klisp_status (*)(const klisp_type *, std::size_t, klisp_type **,
+                                      klisp_error **);
+  using text_fn = klisp_status (*)(const klisp_type *, std::size_t, const char **, std::size_t *,
+                                   klisp_error **);
+
+  static result<Type> scalar(new_fn build) {
+    return detail::make<Type>(
+        [&](klisp_type **out, klisp_error **error) { return build(out, error); });
+  }
+
+  result<Type> part(part_fn get) const {
+    return detail::make<Type>(
+        [&](klisp_type **out, klisp_error **error) { return get(raw(), out, error); });
+  }
+
+  result<Type> indexed(indexed_fn get, std::size_t index) const {
+    return detail::make<Type>(
+        [&](klisp_type **out, klisp_error **error) { return get(raw(), index, out, error); });
+  }
+
+  result<std::string_view> indexed_text(text_fn get, std::size_t index) const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return get(raw(), index, text, len, error);
+    });
+  }
+};
+
+/// The inferred signature of a compiled function: parameter types, return
+/// type and effects row. Move-only.
+class Signature
+    : public detail::handle_owner<Signature,
+                                  detail::unique_handle<klisp_signature, klisp_signature_free>> {
+ public:
+  Signature() noexcept = default;
+
+  result<std::vector<Type>> params() const {
+    return types(klisp_signature_get_param_count, klisp_signature_get_param);
+  }
+
+  /// The return type; inside the option when `ret_optional()`.
+  result<Type> ret() const {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_signature_get_return(raw(), out, error);
+    });
+  }
+
+  /// Whether the function may return `none`.
+  result<bool> ret_optional() const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_signature_get_return_optional(raw(), out, error);
+    });
+  }
+
+  /// Whether the effects row holds `io`, so the function runs through steps.
+  result<bool> io() const {
+    return detail::read<bool>(
+        [&](bool *out, klisp_error **error) { return klisp_signature_get_io(raw(), out, error); });
+  }
+
+  /// The types the function may `fail` with, ordered by their text form.
+  result<std::vector<Type>> fails() const {
+    return types(klisp_signature_get_fail_count, klisp_signature_get_fail);
+  }
+
+  /// klisp's text form, such as `(int) -> text ! {io}`.
+  result<std::string> to_text() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_signature_to_text(raw(), out, error);
+    });
+  }
+
+ private:
+  using count_fn = klisp_status (*)(const klisp_signature *, std::size_t *, klisp_error **);
+  using item_fn = klisp_status (*)(const klisp_signature *, std::size_t, klisp_type **,
+                                   klisp_error **);
+
+  result<std::vector<Type>> types(count_fn count, item_fn item) const {
+    result<std::size_t> len = detail::read<std::size_t>(
+        [&](std::size_t *out, klisp_error **error) { return count(raw(), out, error); });
+    if (!len) {
+      return unexpected<Error>(std::move(len).error());
+    }
+    std::vector<Type> all;
+    all.reserve(*len);
+    for (std::size_t i = 0; i < *len; ++i) {
+      result<Type> one = detail::make<Type>(
+          [&](klisp_type **out, klisp_error **error) { return item(raw(), i, out, error); });
+      if (!one) {
+        return unexpected<Error>(std::move(one).error());
+      }
+      all.push_back(std::move(one).value());
+    }
+    return all;
+  }
+};
+
+/// What a call runs under (`klisp_limits`): fuel, recursion depth, a built-in
+/// memory cap, the io step limit, and optional cancel and memory budget
+/// callbacks. Move-only; the callbacks move with it.
+///
+/// Callbacks run only on the thread making the call, during it. A `Limits`
+/// shared by calls on several threads runs its callbacks concurrently, so
+/// they must then be thread-safe. A callback must not change the `Limits`
+/// in use: `set_cancel` or `set_budget` inside a callback destroys the
+/// running `std::function`. With exceptions enabled, a cancel check that
+/// throws cancels the call (`CallError::Cancelled`), a charge that throws
+/// refuses the bytes (`CallError::Memory`), and a release that throws is
+/// ignored.
+///
+/// `release()` is deleted: the C handle points into callbacks this wrapper
+/// owns, so it cannot outlive the wrapper.
+class Limits
+    : public detail::handle_owner<Limits, detail::unique_handle<klisp_limits, klisp_limits_free>> {
+ public:
+  raw_type *release() noexcept = delete;
+
+  /// Returns true to stop the call.
+  using Cancel = std::function<bool()>;
+  /// Returns true to grant `bytes`, false to refuse them.
+  using Charge = std::function<bool(std::size_t bytes)>;
+  /// Gives back `bytes` granted before.
+  using Release = std::function<void(std::size_t bytes)>;
+
+  Limits() noexcept = default;
+
+  /// `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no memory cap, no callbacks.
+  static result<Limits> create() {
+    return detail::make<Limits>(
+        [](klisp_limits **out, klisp_error **error) { return klisp_limits_new(out, error); });
+  }
+
+  result<void> set_fuel(std::uint64_t fuel) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_limits_set_fuel(raw(), fuel, &error), error);
+  }
+
+  result<void> set_max_depth(std::size_t max_depth) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_limits_set_max_depth(raw(), max_depth, &error), error);
+  }
+
+  /// At most `bytes` of heap at once per call; `SIZE_MAX` means no cap.
+  result<void> set_memory_cap(std::size_t bytes) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_limits_set_memory_cap(raw(), bytes, &error), error);
+  }
+
+#if defined(KLISP_FEATURE_IO)
+  /// The io commands one chain of steps may issue.
+  result<void> set_max_steps(std::size_t max_steps) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_limits_set_max_steps(raw(), max_steps, &error), error);
+  }
+#endif
+
+  /// Sets the cancel check, or removes it when `cancel` is empty.
+  result<void> set_cancel(Cancel cancel) {
+    std::unique_ptr<Cancel> owned = cancel ? std::make_unique<Cancel>(std::move(cancel)) : nullptr;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_limits_set_cancel(raw(), owned ? &cancel_trampoline : nullptr,
+                                                  owned.get(), &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    cancel_ = std::move(owned);
+    return {};
+  }
+
+  /// Sets the memory budget, or removes it when both are empty. Exactly one
+  /// empty is refused and keeps the budget set before.
+  result<void> set_budget(Charge charge, Release release) {
+    std::unique_ptr<Budget> owned;
+    if (charge || release) {
+      owned = std::make_unique<Budget>(Budget{std::move(charge), std::move(release)});
+    }
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_limits_set_budget(
+        raw(), owned && owned->charge ? &charge_trampoline : nullptr,
+        owned && owned->release ? &release_trampoline : nullptr, owned.get(), &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    budget_ = std::move(owned);
+    return {};
+  }
+
+ private:
+  struct Budget {
+    Charge charge;
+    Release release;
+  };
+
+  static bool cancel_trampoline(void *user_data) noexcept {
+    return detail::guarded([&] { return (*static_cast<Cancel *>(user_data))(); },
+                           [](const char *) { return true; });
+  }
+
+  static bool charge_trampoline(void *user_data, std::size_t bytes) noexcept {
+    return detail::guarded([&] { return static_cast<Budget *>(user_data)->charge(bytes); },
+                           [](const char *) { return false; });
+  }
+
+  static void release_trampoline(void *user_data, std::size_t bytes) noexcept {
+    detail::guarded([&] { static_cast<Budget *>(user_data)->release(bytes); },
+                    [](const char *) {});
+  }
+
+  std::unique_ptr<Cancel> cancel_;
+  std::unique_ptr<Budget> budget_;
+};
+
+/// The result of one `CompiledFn::call` and the evaluation steps it took
+/// (0 when the call was refused before running).
+struct [[nodiscard]] CallOutcome {
+  ::klisp::result<Value> result;
+  std::uint64_t fuel_used = 0;
+};
+
+/// A type-checked function compiled to bytecode (`klisp_compiled_fn`).
+/// Immutable and shareable across threads; copying adds a reference.
+class CompiledFn
+    : public detail::handle_owner<
+          CompiledFn,
+          detail::shared_handle<klisp_compiled_fn, klisp_compiled_fn_free, klisp_compiled_fn_clone>> {
+ public:
+  CompiledFn() noexcept = default;
+
+  /// Restores a function from artifact text under the default source limits.
+  static result<CompiledFn> from_artifact_text(std::string_view text) {
+    return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+      return klisp_compiled_fn_from_artifact_text(text.data(), text.size(), out, error);
+    });
+  }
+
+  /// Restores a function from artifact text no longer than `max_bytes` and
+  /// nesting no deeper than `max_nesting`.
+  static result<CompiledFn> from_artifact_text_with(std::string_view text, std::size_t max_bytes,
+                                                    std::size_t max_nesting) {
+    return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+      return klisp_compiled_fn_from_artifact_text_with(text.data(), text.size(), max_bytes,
+                                                       max_nesting, out, error);
+    });
+  }
+
+  /// The declared name, valid only while this object lives.
+  result<std::string_view> name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_compiled_fn_get_name(raw(), text, len, error);
+    });
+  }
+
+  /// The macro-free source, valid only while this object lives.
+  result<std::string_view> expanded() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_compiled_fn_get_expanded(raw(), text, len, error);
+    });
+  }
+
+  result<Signature> signature() const {
+    return detail::make<Signature>([&](klisp_signature **out, klisp_error **error) {
+      return klisp_compiled_fn_get_signature(raw(), out, error);
+    });
+  }
+
+  /// Calls a pure function under the default limits.
+  CallOutcome call(const std::vector<Value> &args) const { return invoke(args, nullptr); }
+
+  /// Calls a pure function under `limits`; an empty `limits` means the defaults.
+  CallOutcome call(const std::vector<Value> &args, const Limits &limits) const {
+    return invoke(args, limits.raw());
+  }
+
+  /// Versioned EDN artifact text: signature, expanded source and bytecode.
+  result<std::string> to_artifact_text() const {
+    return detail::take_string([&](klisp_string **out, klisp_error **error) {
+      return klisp_compiled_fn_to_artifact_text(raw(), out, error);
+    });
+  }
+
+ private:
+  CallOutcome invoke(const std::vector<Value> &args, const klisp_limits *limits) const {
+    auto handles = detail::raws(args);
+    klisp_value *out = nullptr;
+    std::uint64_t fuel_used = 0;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_compiled_fn_call(raw(), handles.data(), handles.size(), limits,
+                                                 &out, &fuel_used, &error);
+    if (status != KLISP_STATUS_OK) {
+      return CallOutcome{detail::failure(status, error), fuel_used};
+    }
+    return CallOutcome{Value::adopt(out), fuel_used};
+  }
+};
+
+/// The macro-free source in artifact text, whatever its format version.
+inline result<std::string> artifact_expanded_text(std::string_view text) {
+  return detail::take_string([&](klisp_string **out, klisp_error **error) {
+    return klisp_artifact_expanded_text(text.data(), text.size(), out, error);
+  });
+}
+
+/// `artifact_expanded_text` under custom source limits.
+inline result<std::string> artifact_expanded_text_with(std::string_view text,
+                                                       std::size_t max_bytes,
+                                                       std::size_t max_nesting) {
+  return detail::take_string([&](klisp_string **out, klisp_error **error) {
+    return klisp_artifact_expanded_text_with(text.data(), text.size(), max_bytes, max_nesting,
+                                             out, error);
+  });
+}
+
+/// The largest source and the deepest nesting a declaration may have.
+struct SourceLimits {
+  std::size_t max_bytes = KLISP_DEFAULT_MAX_SOURCE_BYTES;
+  std::size_t max_nesting = KLISP_DEFAULT_MAX_NESTING;
+};
+
+#if defined(KLISP_FEATURE_MACROS)
+/// Bounds on macro expansion.
+struct ExpansionLimits {
+  std::size_t max_depth = KLISP_DEFAULT_MAX_EXPANSION_DEPTH;
+  std::size_t max_nodes = KLISP_DEFAULT_MAX_EXPANSION_NODES;
+  std::size_t max_nesting = KLISP_DEFAULT_MAX_NESTING;
+};
+#endif
+
+#if defined(KLISP_FEATURE_INCLUDE)
+/// An include loader: the source text of the include `name`, or an error
+/// message that refuses it. klisp may call it from several threads at once,
+/// so it must be thread-safe. With exceptions enabled, an exception it throws
+/// refuses the include with the exception's message.
+using Loader = std::function<result<std::string, std::string>(std::string_view name)>;
+#endif
+
+/// An immutable dialect (`klisp_dialect`) every `declare_with*` takes.
+/// Shareable across threads; copying adds a reference.
+class Dialect
+    : public detail::handle_owner<
+          Dialect, detail::shared_handle<klisp_dialect, klisp_dialect_free, klisp_dialect_clone>> {
+ public:
+  Dialect() noexcept = default;
+
+  result<SourceLimits> source_limits() const {
+    return detail::read<SourceLimits>([&](SourceLimits *out, klisp_error **error) {
+      return klisp_dialect_get_source_limits(raw(), &out->max_bytes, &out->max_nesting, error);
+    });
+  }
+
+#if defined(KLISP_FEATURE_MACROS)
+  result<ExpansionLimits> expansion_limits() const {
+    return detail::read<ExpansionLimits>([&](ExpansionLimits *out, klisp_error **error) {
+      return klisp_dialect_get_expansion_limits(raw(), &out->max_depth, &out->max_nodes,
+                                                &out->max_nesting, error);
+    });
+  }
+
+  /// Whether user source may not define macros with `defsyntax`.
+  result<bool> user_macros_forbidden() const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_dialect_get_user_macros_forbidden(raw(), out, error);
+    });
+  }
+#endif
+};
+
+/// A mutable dialect under construction (`klisp_dialect_builder`, Rust's
+/// `Dialect` builder). Move-only and not thread-safe. `build()` copies its
+/// current settings into a new `Dialect` and leaves it usable for variants.
+class DialectBuilder
+    : public detail::handle_owner<
+          DialectBuilder, detail::unique_handle<klisp_dialect_builder, klisp_dialect_builder_free>> {
+ public:
+  DialectBuilder() noexcept = default;
+
+  /// Default limits, no preludes, no reserved names, no loader.
+  static result<DialectBuilder> create() {
+    return detail::make<DialectBuilder>([](klisp_dialect_builder **out, klisp_error **error) {
+      return klisp_dialect_builder_new(out, error);
+    });
+  }
+
+  result<Dialect> build() const {
+    return detail::make<Dialect>([&](klisp_dialect **out, klisp_error **error) {
+      return klisp_dialect_build(raw(), out, error);
+    });
+  }
+
+  result<void> with_source_limits(std::size_t max_bytes, std::size_t max_nesting) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_set_source_limits(raw(), max_bytes, max_nesting, &error), error);
+  }
+
+  /// Reserves names user source may use but not define or bind.
+  result<void> reserve_names(const std::vector<std::string_view> &names) {
+    detail::text_arrays arrays(names);
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_dialect_builder_reserve_names(raw(), arrays.data.data(),
+                                                                 arrays.lens.data(),
+                                                                 names.size(), &error),
+                             error);
+  }
+
+#if defined(KLISP_FEATURE_MACROS)
+  /// Adds a macro prelude of `defsyntax` forms after those added before.
+  result<void> prelude(std::string_view source) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_prelude(raw(), source.data(), source.size(), &error), error);
+  }
+
+  result<void> with_core_prelude() {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_dialect_builder_add_core_prelude(raw(), &error), error);
+  }
+
+  result<void> with_standard_prelude() {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_dialect_builder_add_standard_prelude(raw(), &error), error);
+  }
+
+  result<void> with_expansion_limits(std::size_t max_depth, std::size_t max_nodes,
+                                     std::size_t max_nesting) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_dialect_builder_set_expansion_limits(
+                                 raw(), max_depth, max_nodes, max_nesting, &error),
+                             error);
+  }
+
+  result<void> forbid_user_macros(bool forbid) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_set_forbid_user_macros(raw(), forbid, &error), error);
+  }
+#endif
+
+#if defined(KLISP_FEATURE_MACROS) && defined(KLISP_FEATURE_MODULES)
+  result<void> with_module_prelude() {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_dialect_builder_add_module_prelude(raw(), &error), error);
+  }
+#endif
+
+#if defined(KLISP_FEATURE_INCLUDE)
+  /// Sets the include loader, replacing any set before. klisp keeps `load`
+  /// until this builder and every dialect built with it are gone. An empty
+  /// `load` is refused.
+  result<void> with_loader(Loader load) {
+    std::unique_ptr<Loader> owned = load ? std::make_unique<Loader>(std::move(load)) : nullptr;
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_dialect_builder_set_loader(
+        raw(), owned ? &load_trampoline : nullptr, owned.get(), &free_loader, &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    owned.release();
+    return {};
+  }
+#endif
+
+#if defined(KLISP_FEATURE_FS_LOADER)
+  /// Sets klisp's confined file-system loader rooted at `root`.
+  result<void> with_fs_loader(std::string_view root) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_set_fs_loader(raw(), root.data(), root.size(), &error), error);
+  }
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+  /// Registers the host io command `name` with its parameter and return types.
+  result<void> command(std::string_view name, const std::vector<Type> &params, const Type &ret) {
+    auto handles = detail::raws(params);
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_command(raw(), name.data(), name.size(), handles.data(),
+                                          handles.size(), ret.raw(), &error),
+        error);
+  }
+#endif
+
+ private:
+#if defined(KLISP_FEATURE_INCLUDE)
+  static void load_trampoline(void *user_data, const char *name, std::size_t name_len,
+                              klisp_loader_result *answer) noexcept {
+    const Loader &load = *static_cast<const Loader *>(user_data);
+    detail::guarded(
+        [&] {
+          result<std::string, std::string> text = load(std::string_view(name, name_len));
+          if (text) {
+            klisp_loader_result_set_text(answer, text->data(), text->size(), nullptr);
+          } else {
+            klisp_loader_result_set_error(answer, text.error().data(), text.error().size(),
+                                          nullptr);
+          }
+        },
+        [&](const char *message) {
+          klisp_loader_result_set_error(answer, message, std::strlen(message), nullptr);
+        });
+  }
+
+  static void free_loader(void *user_data) noexcept { delete static_cast<Loader *>(user_data); }
+#endif
+};
+
+/// Declares a pure function under the empty dialect.
+inline result<CompiledFn> declare(std::string_view name, std::string_view source) {
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_declare(name.data(), name.size(), source.data(), source.size(), out, error);
+  });
+}
+
+/// Declares a function under `dialect`; its loader runs on this thread.
+inline result<CompiledFn> declare_with(const Dialect &dialect, std::string_view name,
+                                       std::string_view source) {
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_declare_with(dialect.raw(), name.data(), name.size(), source.data(),
+                              source.size(), out, error);
+  });
+}
+
+/// The unbound symbols a single-function declaration refers to, sorted.
+inline result<std::vector<std::string>> free_symbols(const Dialect &dialect,
+                                                     std::string_view source) {
+  return detail::take_strings([&](klisp_string_list **out, klisp_error **error) {
+    return klisp_free_symbols(dialect.raw(), source.data(), source.size(), out, error);
+  });
+}
+
+/// Every builtin function name this build resolves.
+inline result<std::vector<std::string>> builtin_names() {
+  return detail::take_strings(
+      [](klisp_string_list **out, klisp_error **error) { return klisp_builtin_names(out, error); });
+}
+
+/// Every special form this build reads by name.
+inline result<std::vector<std::string>> special_forms() {
+  return detail::take_strings(
+      [](klisp_string_list **out, klisp_error **error) { return klisp_special_forms(out, error); });
+}
+
+/// The pre-expansion summary of one declaration (`klisp::FormInfo`).
+struct FormInfo {
+  std::optional<std::string> head;
+  Position head_pos;
+  Position form_pos;
+  bool has_defsyntax = false;
+  std::size_t byte_len = 0;
+};
+
+/// Summarizes one declaration before macro expansion.
+inline result<FormInfo> inspect_form(std::string_view source,
+                                     std::size_t max_bytes = KLISP_DEFAULT_MAX_SOURCE_BYTES,
+                                     std::size_t max_nesting = KLISP_DEFAULT_MAX_NESTING) {
+  klisp_form_info *raw = nullptr;
+  klisp_error *error = nullptr;
+  klisp_status status =
+      klisp_inspect_form(source.data(), source.size(), max_bytes, max_nesting, &raw, &error);
+  if (status != KLISP_STATUS_OK) {
+    return detail::failure(status, error);
+  }
+  detail::unique_handle<klisp_form_info, klisp_form_info_free> owned(raw);
+  FormInfo info;
+  const char *head = nullptr;
+  std::size_t head_len = 0;
+  klisp_form_info_get_head(owned.get(), &head, &head_len, nullptr);
+  if (head != nullptr) {
+    info.head = std::string(head, head_len);
+  }
+  klisp_form_info_get_head_position(owned.get(), &info.head_pos.line, &info.head_pos.column,
+                                    nullptr);
+  klisp_form_info_get_form_position(owned.get(), &info.form_pos.line, &info.form_pos.column,
+                                    nullptr);
+  klisp_form_info_get_has_defsyntax(owned.get(), &info.has_defsyntax, nullptr);
+  klisp_form_info_get_byte_len(owned.get(), &info.byte_len, nullptr);
+  return info;
+}
+
+/// The byte offset just after the first balanced form of `input`.
+inline result<std::size_t> scan_balanced_form(std::string_view input, std::size_t max_bytes,
+                                              std::size_t max_nesting) {
+  return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+    return klisp_scan_balanced_form(input.data(), input.size(), max_bytes, max_nesting, out,
+                                    error);
+  });
+}
+
+#if defined(KLISP_FEATURE_MODULES)
+/// A compiled module of named functions (`klisp_module`). Immutable;
+/// copying adds a reference. Functions read from it outlive it.
+class Module
+    : public detail::handle_owner<
+          Module, detail::shared_handle<klisp_module, klisp_module_free, klisp_module_clone>> {
+ public:
+  Module() noexcept = default;
+
+  /// The module name, valid only while this object lives.
+  result<std::string_view> name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_module_get_name(raw(), text, len, error);
+    });
+  }
+
+  /// The number of boundary-typed functions.
+  result<std::size_t> size() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_module_get_function_count(raw(), out, error);
+    });
+  }
+
+  /// The function named `name`; an unlisted name is refused.
+  result<CompiledFn> get(std::string_view name) const {
+    return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+      return klisp_module_get_function_by_name(raw(), name.data(), name.size(), out, error);
+    });
+  }
+
+  /// Every boundary-typed function with its name, by name; the names are
+  /// valid only while this object lives.
+  result<std::vector<std::pair<std::string_view, CompiledFn>>> functions() const {
+    result<std::size_t> count = size();
+    if (!count) {
+      return unexpected<Error>(std::move(count).error());
+    }
+    std::vector<std::pair<std::string_view, CompiledFn>> all;
+    all.reserve(*count);
+    for (std::size_t i = 0; i < *count; ++i) {
+      result<std::pair<std::string_view, CompiledFn>> one = function_at(i);
+      if (!one) {
+        return unexpected<Error>(std::move(one).error());
+      }
+      all.push_back(std::move(one).value());
+    }
+    return all;
+  }
+
+ private:
+  result<std::pair<std::string_view, CompiledFn>> function_at(std::size_t index) const {
+    result<std::string_view> name =
+        detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+          return klisp_module_get_function_name(raw(), index, text, len, error);
+        });
+    if (!name) {
+      return unexpected<Error>(std::move(name).error());
+    }
+    result<CompiledFn> function =
+        detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+          return klisp_module_get_function(raw(), index, out, error);
+        });
+    if (!function) {
+      return unexpected<Error>(std::move(function).error());
+    }
+    return std::make_pair(*name, std::move(function).value());
+  }
+};
+
+/// Declares a module of named functions from `def` forms under `dialect`.
+inline result<Module> declare_module(const Dialect &dialect, std::string_view name,
+                                     std::string_view source) {
+  return detail::make<Module>([&](klisp_module **out, klisp_error **error) {
+    return klisp_declare_module(dialect.raw(), name.data(), name.size(), source.data(),
+                                source.size(), out, error);
+  });
+}
+
+/// Declares the target function beside named helper functions, given as
+/// `(name, source)` pairs; diagnostics inside a helper name it as their source.
+inline result<CompiledFn> declare_with_helpers(
+    const Dialect &dialect, std::string_view name, std::string_view source,
+    const std::vector<std::pair<std::string_view, std::string_view>> &helpers) {
+  std::vector<std::string_view> names;
+  std::vector<std::string_view> sources;
+  for (const auto &helper : helpers) {
+    names.push_back(helper.first);
+    sources.push_back(helper.second);
+  }
+  detail::text_arrays name_arrays(names);
+  detail::text_arrays source_arrays(sources);
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_declare_with_helpers(dialect.raw(), name.data(), name.size(), source.data(),
+                                      source.size(), name_arrays.data.data(),
+                                      name_arrays.lens.data(), source_arrays.data.data(),
+                                      source_arrays.lens.data(), helpers.size(), out, error);
+  });
+}
+#endif
+
+}
+
+#endif /* KLISP_HPP */
