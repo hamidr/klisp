@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Add klisp::free_symbols reusing Lower in permissive mode to report unbound value symbols without scope-walker drift
-depends_on: [ADR-002, ADR-010, ADR-021, ADR-022, ADR-026]
+depends_on: [ADR-002, ADR-010, ADR-020, ADR-021, ADR-022, ADR-026]
 supersedes: []
 superseded_by: []
 ---
@@ -32,10 +32,13 @@ arguments of `syntax/text` and `syntax/line`, and distinguishes
 However, running `Lower` directly on a single catalog function fails when the
 function references a `deftype` or `defdata` defined outside that single source:
 
-- Unknown `^MyType` hints fail in `resolve_alias` (`src/lower.rs:414`) and
-  `parse_atom_hint` (`src/lower.rs:1142`).
+- Unknown `^MyType` and compound hints (such as `^(list MyType)`) fail in
+  `resolve_alias` (`src/lower.rs:414`) and `resolve_symbol_hint`
+  (`src/lower.rs:1125-1152`, called from both `parse_hint` at `:1261` and
+  `items` at `:1308`).
 - Unknown `ExternalEnum/Tag` patterns in `match` and `recover` fail in
-  `parse_pat` (`src/lower.rs:2246-2285` and list-pattern variant lookup).
+  `pattern` (`src/lower.rs:2235-2285`) and `list_pattern`
+  (`src/lower.rs:2451-2498`).
 
 ## Decision
 
@@ -118,9 +121,9 @@ Run from the `klisp` repository root inside `nix develop -c ...`. A
     unevaluated `syntax/text` / `syntax/line` forms, and `SymbolOrigin::Prelude`
     symbols from hygienic prelude macros (`macros`) are excluded;
   - free helper references and self-recursive calls are returned deterministically;
-  - unresolved `^MyType` hints and unknown `ExternalEnum/Tag` /
-    `(ExternalEnum/Tag x)` patterns in `match` / `recover` do not fail and
-    still bind `x` locally;
+  - unresolved bare `^MyType` and compound `^(list MyType)` hints as well as
+    unknown `ExternalEnum/Tag` / `(ExternalEnum/Tag x)` patterns in `match` /
+    `recover` do not fail and still bind `x` locally;
   - `forbid_user_macros` and `source_limits` / `expansion_limits` are enforced
     while `reserve_names` does not block discovery.
 - **Feature matrix and docs**: `cargo test --no-default-features`,
