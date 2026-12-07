@@ -8,9 +8,8 @@ Method: read-only code reading of the compile pipeline (`lib.rs`,
 runtime (`eval.rs`, `value.rs`, `budget.rs`).
 
 Status of the evidence: every finding below is grounded in the cited code.
-No performance claim has been measured yet. Sizes marked "estimate" were
-derived from field layouts, not from `size_of`. Task A1 produces the
-baseline that every performance task is judged against.
+Task A1 measured the type sizes and the benchmark baseline recorded under
+"Baseline" at the end; every performance task is judged against it.
 
 ## Summary
 
@@ -57,8 +56,9 @@ change, or the cache format version must be bumped.
 
 `Op` (`src/bytecode.rs:33`) carries an inline `Value` (`LoadConst`), a full
 `PatRule` tree (`TryMatch`), two `Vec`s (`MakeClosure`) and
-`Vec<Arc<str>>` (`MakeRecord`, `SetFields`). Estimate: 56 bytes or more
-per op, so the dispatch loop walks several cache lines per handful of ops.
+`Vec<Arc<str>>` (`MakeRecord`, `SetFields`). Measured: `size_of::<Op>()`
+is 64 bytes (`PatRule` alone is 56), so every instruction occupies a full
+cache line. `Value` is 32 bytes and `CallFrame` 128.
 
 Fix: move payloads into per-chunk side tables (constants, patterns,
 closure descriptors, field lists) and keep `Op` at 8 to 16 bytes.
@@ -177,10 +177,10 @@ the artifact format or the public API and needs an ADR first.
 
 ### Phase A: baseline and quick wins
 
-- [ ] A1. Record a baseline: `KLISP_RUN_BENCH=1 cargo bench --bench
-  function_cost` and `--bench step_replay`, plus a unit test that pins
-  `size_of` for `Op`, `Value` and `CallFrame` so later changes show their
-  effect.
+- [x] A1. Record a baseline: extend `benches/function_cost.rs` with VM
+  hot loops and compile workloads, measure `size_of` for `Op`, `Value` and
+  `CallFrame`, and record both under "Baseline". A size-bound test belongs
+  with B3, the change that lowers the bound.
 - [ ] A2. Fix D5 limits: reproduce with a failing test (dialect with tight
   `SourceLimits` and an oversized prelude declares successfully), then pass
   the dialect's limits into `expand_reserving`.
@@ -215,3 +215,41 @@ the artifact format or the public API and needs an ADR first.
 - [ ] C4. ADR: a generated op table for the artifact codec (D3), and a
   digest computed without text serialization together with a cache format
   bump (P5, third bullet).
+
+## Baseline
+
+Measured at commit c66818e on an Apple M4 Max, Rust 1.100 from the flake
+dev shell, with
+`KLISP_RUN_BENCH=1 cargo bench --bench function_cost --features macros`.
+Criterion median of three estimates.
+
+| Benchmark | Median | Per unit |
+| --- | --- | --- |
+| `call/fn_tier_int_to_text` | 79.8 ns | |
+| `call/pred_adult_int_to_bool` | 55.7 ns | |
+| `call/fn_bmi_float_arithmetic` | 93.6 ns | |
+| `compile/parse_and_typecheck_20_lines` | 29.3 us | |
+| `compile/parse_and_typecheck_tier` | 4.55 us | |
+| `compile/let_chain_100` | 127.7 us | 1.28 us per `let` |
+| `compile/let_chain_400` | 708.8 us | 1.77 us per `let` |
+| `compile/standard_prelude_adult` | 34.4 us | |
+| `vm/fib_20_non_tail_calls` | 2.044 ms | 93 ns per call (21,891 calls) |
+| `vm/loop_sum_10k_dispatch` | 443.7 us | 44 ns per iteration |
+| `vm/closure_calls_10k` | 992.9 us | 99 ns per iteration |
+| `vm/record_reads_10k` | 548.1 us | 55 ns per iteration |
+
+Type sizes (`size_of`, identical with default and all features): `Op` 64,
+`PatRule` 56, `Value` 32, `CallFrame` 128 bytes.
+
+Readings:
+
+- A `let` chain four times longer costs 5.6 times as much: superlinear,
+  but far from the quadratic worst case at realistic sizes. This lowers
+  the priority of B4.
+- Declaring the one-line `adult` predicate under the standard prelude
+  takes 34.4 us, against 4.55 us for the larger `tier` declaration with no
+  prelude: about 30 us of every `declare` is prelude work. This confirms
+  A4.
+- A non-tail call costs about 93 ns, and a closure call inside a loop
+  about 55 ns over the plain loop iteration. This confirms B2 as the
+  largest VM target.
