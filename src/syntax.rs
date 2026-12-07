@@ -4,6 +4,7 @@ use crate::edn_codec::{is_blank, unescape_str, write_float, write_str};
 use clojure_reader::error::{Code, Error as ReadError};
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader, Span};
 use std::fmt::Write;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Default maximum byte length of a declaration (or module with includes).
@@ -370,14 +371,25 @@ pub(crate) enum SymbolOrigin {
     Prelude,
 }
 
-/// A parsed klisp s-expression node with its 1-based source position.
-#[derive(Clone, Debug, PartialEq)]
+/// A parsed klisp s-expression node with its 1-based source position and
+/// optional source byte span.
+///
+/// [`PartialEq`] compares nodes structurally (ignoring source position and
+/// byte span), so identical forms parsed at different offsets compare equal.
+#[derive(Clone, Debug)]
 pub struct Syntax {
     /// The syntactic form of this node.
     pub kind: SyntaxKind,
     /// 1-based line and column where this node starts.
     pub pos: Pos,
     pub(crate) origin: SymbolOrigin,
+    span: Option<Range<usize>>,
+}
+
+impl PartialEq for Syntax {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.origin == other.origin
+    }
 }
 
 /// The kind of a parsed [`Syntax`] node.
@@ -416,17 +428,40 @@ pub enum SyntaxKind {
 }
 
 impl Syntax {
+    /// Source byte range (`start..end`) of this node in the input text, or
+    /// `None` for nodes synthesized without a direct source slice (such as
+    /// macro-expanded syntax).
+    pub fn span(&self) -> Option<Range<usize>> {
+        self.span.clone()
+    }
+
+    #[cfg(any(feature = "macros", test))]
     pub(crate) fn new(kind: SyntaxKind, pos: Pos) -> Self {
         Self {
             kind,
             pos,
             origin: SymbolOrigin::User,
+            span: None,
+        }
+    }
+
+    fn with_span(kind: SyntaxKind, pos: Pos, span: Option<Range<usize>>) -> Self {
+        Self {
+            kind,
+            pos,
+            origin: SymbolOrigin::User,
+            span,
         }
     }
 
     #[cfg(feature = "macros")]
     pub(crate) fn with_origin(kind: SyntaxKind, pos: Pos, origin: SymbolOrigin) -> Self {
-        Self { kind, pos, origin }
+        Self {
+            kind,
+            pos,
+            origin,
+            span: None,
+        }
     }
 
     pub(crate) fn is_defsyntax(&self) -> bool {
@@ -559,10 +594,11 @@ fn is_token_boundary(c: char) -> bool {
     c.is_whitespace() || READER_DELIMITERS.contains(&c) || c == '"'
 }
 
-/// A standalone `'` reader prefix: its own position and the byte offset of
-/// the form it quotes.
+/// A standalone `'` reader prefix: its byte offset, its position, and the byte
+/// offset of the form it quotes.
 #[derive(Clone, Copy, Debug)]
 struct QuotePrefix {
+    offset: usize,
     target: usize,
     pos: Pos,
 }
@@ -640,7 +676,11 @@ fn quote_targets(source: &str, marks: &[(usize, Pos)]) -> Result<Vec<QuotePrefix
             Some((later_offset, later_target)) if later_offset == start => later_target,
             _ => start,
         };
-        quotes.push(QuotePrefix { target, pos });
+        quotes.push(QuotePrefix {
+            offset,
+            target,
+            pos,
+        });
         later = Some((offset, target));
     }
     quotes.reverse();
@@ -880,7 +920,8 @@ fn quote_wrapped(form: Syntax, start: usize, quotes: &[QuotePrefix]) -> Syntax {
     let first = quotes.partition_point(|q| q.target < start);
     let last = quotes.partition_point(|q| q.target <= start);
     quotes[first..last].iter().rev().fold(form, |inner, q| {
-        Syntax::new(SyntaxKind::Quote(Box::new(inner)), q.pos)
+        let span = inner.span.as_ref().map(|r| q.offset..r.end);
+        Syntax::with_span(SyntaxKind::Quote(Box::new(inner)), q.pos, span)
     })
 }
 
@@ -914,7 +955,7 @@ fn from_node(node: &Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnost
         _ => SyntaxKind::Unsupported,
     };
     Ok(quote_wrapped(
-        Syntax::new(kind, pos),
+        Syntax::with_span(kind, pos, Some(node.span.0.ptr..node.span.1.ptr)),
         node.span.0.ptr,
         quotes,
     ))

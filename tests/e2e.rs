@@ -595,3 +595,107 @@ fn given_invalid_or_multi_form_input_when_parsed_with_parse_form_then_rejects_wi
     )
     .is_err());
 }
+
+#[test]
+fn given_atoms_and_containers_when_parsed_with_parse_form_then_span_slices_exact_source() {
+    use klisp::{parse_form, SourceLimits, SyntaxKind};
+
+    let limits = SourceLimits::default();
+    let atom_cases = [
+        "42",
+        "-3.5",
+        "true",
+        "false",
+        r"\a",
+        r"\space",
+        r#""hello""#,
+        r#""a\"b\nc\\d""#,
+        "foo/bar",
+        ":status",
+        "unit",
+        "nil",
+        "(+ 1 2)",
+        "[1 2 3]",
+        "{:a 1 :b 2}",
+        "#{1 2}",
+        "'foo",
+        "'(1 2)",
+        "''(1)",
+        "' (1 2)",
+    ];
+    for source in atom_cases {
+        let form =
+            parse_form(source, limits).unwrap_or_else(|d| panic!("{}", d.render("span", source)));
+        let span = form
+            .span()
+            .unwrap_or_else(|| panic!("expected Some(span) for `{source}`"));
+        assert_eq!(&source[span], source, "slice mismatch for `{source}`");
+    }
+
+    let nested =
+        "(type/def account\n  (id int :key)\n  {:name \"a\\nb\" :tags #{:v1 :v2}}\n  '(1 [2 3]))";
+    let form =
+        parse_form(nested, limits).unwrap_or_else(|d| panic!("{}", d.render("nested", nested)));
+    assert_eq!(&nested[form.span().unwrap()], nested);
+
+    let SyntaxKind::List(items) = &form.kind else {
+        panic!("expected outer list");
+    };
+    assert_eq!(&nested[items[0].span().unwrap()], "type/def");
+    assert_eq!(&nested[items[1].span().unwrap()], "account");
+    assert_eq!(&nested[items[2].span().unwrap()], "(id int :key)");
+    assert_eq!(
+        &nested[items[3].span().unwrap()],
+        "{:name \"a\\nb\" :tags #{:v1 :v2}}"
+    );
+    assert_eq!(&nested[items[4].span().unwrap()], "'(1 [2 3])");
+
+    let SyntaxKind::Map(entries) = &items[3].kind else {
+        panic!("expected map");
+    };
+    assert_eq!(&nested[entries[0].0.span().unwrap()], ":name");
+    assert_eq!(&nested[entries[0].1.span().unwrap()], r#""a\nb""#);
+    assert_eq!(&nested[entries[1].0.span().unwrap()], ":tags");
+    assert_eq!(&nested[entries[1].1.span().unwrap()], "#{:v1 :v2}");
+
+    let SyntaxKind::Quote(quoted_list) = &items[4].kind else {
+        panic!("expected quote");
+    };
+    assert_eq!(&nested[quoted_list.span().unwrap()], "(1 [2 3])");
+    let SyntaxKind::List(q_items) = &quoted_list.kind else {
+        panic!("expected quoted list");
+    };
+    assert_eq!(&nested[q_items[1].span().unwrap()], "[2 3]");
+}
+
+#[test]
+fn given_leading_trivia_and_discards_when_parsed_then_span_excludes_trivia_and_discards() {
+    use klisp::{parse_form, SourceLimits};
+
+    let limits = SourceLimits::default();
+    let cases = [
+        ("   (+ 1 2)  ", "(+ 1 2)"),
+        ("; leading comment\n  [1 2]", "[1 2]"),
+        ("#_(ignored form) {:k \"v\"}", "{:k \"v\"}"),
+        ("  ; c1\n  #_[1 2] ; c2\n  '(a b)", "'(a b)"),
+    ];
+    for (source, expected) in cases {
+        let form =
+            parse_form(source, limits).unwrap_or_else(|d| panic!("{}", d.render("trivia", source)));
+        let span = form
+            .span()
+            .unwrap_or_else(|| panic!("expected Some(span) for `{source}`"));
+        assert_eq!(&source[span], expected, "slice mismatch for `{source}`");
+    }
+}
+
+#[test]
+fn given_identical_forms_at_different_offsets_when_compared_then_partial_eq_is_structural() {
+    use klisp::{parse_form, SourceLimits};
+
+    let limits = SourceLimits::default();
+    let a = parse_form("(+ 1 '(2 3))", limits).expect("parse a");
+    let b = parse_form("  ; comment\n  (+ 1 '(2 3))", limits).expect("parse b");
+    assert_ne!(a.span(), b.span());
+    assert_eq!(a, b);
+}

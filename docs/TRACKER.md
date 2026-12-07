@@ -14,7 +14,7 @@ document, then regenerate.
 | --- | --- | --- | --- | --- | --- | --- |
 | [PRD-001](product/PRD-001-klisp.md) | klisp, an embeddable Clojure-like Lisp for Rust hosts | accepted | 4/4 | -- | An embeddable Clojure-like Lisp for Rust: static types, pure by default, IO only through the host |  |
 | [PRD-002](product/PRD-002-effects.md) | Effects for IO, failure and optional values | proposed | 0/3 | PRD-001 | One effect model for IO, typed failure and optional short-circuit, replacing IO values and their combinators |  |
-| [PRD-003](product/PRD-003-host-embedding-ergonomics.md) | Host embedding ergonomics for syntax inspection, helpers, and pipe budgets | accepted | 0/5 | PRD-001 | Close five host gaps: free-symbol discovery, syntax spans, prelude/name parity, helper builds, and live pipe budgets |  |
+| [PRD-003](product/PRD-003-host-embedding-ergonomics.md) | Host embedding ergonomics for syntax inspection, helpers, and pipe budgets | accepted | 1/5 | PRD-001 | Close five host gaps: free-symbol discovery, syntax spans, prelude/name parity, helper builds, and live pipe budgets |  |
 
 ## ADRs
 

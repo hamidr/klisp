@@ -1665,3 +1665,40 @@ fn given_table_of_nesting_shapes_and_loaders_on_512k_stack_then_limits_hold_with
         .join()
         .unwrap();
 }
+
+#[test]
+fn given_synthetic_syntax_node_when_span_queried_then_returns_none_and_equals_parsed_form() {
+    let parsed_sym = parsed("   foo");
+    assert_eq!(parsed_sym.span(), Some(3..6));
+
+    let synthetic = crate::Syntax::new(
+        crate::SyntaxKind::Symbol(std::sync::Arc::from("foo")),
+        crate::Pos { line: 1, col: 1 },
+    );
+    assert_eq!(synthetic.span(), None);
+    assert_eq!(parsed_sym, synthetic);
+}
+
+#[cfg(feature = "macros")]
+#[test]
+fn given_macro_synthesized_nodes_when_expanded_then_span_is_none() {
+    let prelude = "(defsyntax double ([?x] (+ ?x ?x)))".to_string();
+    let form = parsed("(double 7)");
+    assert_eq!(form.span(), Some(0..10));
+
+    let expanded =
+        crate::macros::expand_declaration(&[prelude], &[], form, crate::ExpansionLimits::default())
+            .expect("expand_declaration");
+    assert_eq!(expanded.span(), None);
+    let crate::SyntaxKind::List(items) = &expanded.kind else {
+        panic!("expected expanded list, got {expanded:?}");
+    };
+    assert_eq!(items.len(), 3);
+    for item in items {
+        assert_eq!(
+            item.span(),
+            None,
+            "expected None span on expanded node {item:?}"
+        );
+    }
+}
