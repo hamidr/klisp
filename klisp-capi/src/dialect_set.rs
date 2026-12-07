@@ -3,13 +3,19 @@ use std::ffi::c_char;
 #[cfg(feature = "macros")]
 use klisp::ExpansionLimits;
 use klisp::SourceLimits;
+#[cfg(feature = "io")]
+use klisp::{CommandSig, CommandType};
 
-#[cfg(any(feature = "macros", feature = "fs-loader"))]
+#[cfg(any(feature = "macros", feature = "fs-loader", feature = "io"))]
 use crate::args::text_arg;
 use crate::args::{names_arg, non_empty};
 use crate::dialect::{change_builder, klisp_dialect_builder};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
+#[cfg(feature = "io")]
+use crate::type_node::TypeNode;
+#[cfg(feature = "io")]
+use crate::types::{klisp_type, type_arg, types_arg};
 
 /// The macro expansion depth a new builder allows, klisp's default
 /// `ExpansionLimits::max_depth`.
@@ -274,3 +280,67 @@ pub unsafe extern "C" fn klisp_dialect_builder_set_fs_loader(
         })
     }
 }
+
+/// Registers a host io command (`Dialect::command`, `io` feature): its
+/// name is the `name_len` bytes of UTF-8 at `name`, its parameter types
+/// the `len` types in `params`, and its return type `ret`, all copied.
+/// `params` may be null when `len` is 0. A function declared under a
+/// dialect built from this builder may call the command; its signature
+/// then carries `! {io}` and it runs through the step API instead of
+/// `klisp_compiled_fn_call`. A command of the same name added again is
+/// kept beside the first, as in Rust.
+///
+/// Each type must describe a command type: an open record inside an
+/// option is refused here. Open records (`klisp_type_new_open_record`,
+/// `klisp_type_new_any_record`) and `klisp_type_new_any` are allowed only
+/// in parameter position, but as in Rust that rule is checked when a
+/// declaration uses the dialect, not here: a return type holding one makes
+/// every later `declare*` under a dialect built with the command fail with
+/// `KLISP_STATUS_DIAGNOSTIC`.
+///
+/// An empty name, a null `builder`, `ret` or parameter handle, a null
+/// pointer with a non-zero length, invalid UTF-8 or a refused type returns
+/// `KLISP_STATUS_INVALID_ARGUMENT` and registers nothing.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `name` is null or valid for reading `name_len` bytes. `params` is null
+/// or valid for reading `len` pointers, each null or a live type handle.
+/// `ret` is null or a live type handle. `out_error` is null or valid for
+/// one write.
+#[cfg(feature = "io")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_command(
+    builder: *mut klisp_dialect_builder,
+    name: *const c_char,
+    name_len: usize,
+    params: *const *const klisp_type,
+    len: usize,
+    ret: *const klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let name = non_empty(text_arg(name, name_len, "name")?, "name")?.to_string();
+            let params = types_arg(params, len, "params")?
+                .iter()
+                .enumerate()
+                .map(|(index, param)| command_type(param, &format!("params[{index}]")))
+                .collect::<Result<Vec<_>, klisp_error>>()?;
+            let ret = command_type(&type_arg(ret, "ret")?, "ret")?;
+            builder.update(|dialect| dialect.command(CommandSig::new(name, params, ret)));
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "io")]
+fn command_type(node: &TypeNode, what: &str) -> Result<CommandType, klisp_error> {
+    node.to_command()
+        .map_err(|reason| klisp_error::invalid_argument(format!("{what}: {reason}")))
+}
+
+#[cfg(all(test, feature = "io"))]
+#[path = "command_tests.rs"]
+mod command_tests;

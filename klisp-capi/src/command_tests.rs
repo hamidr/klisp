@@ -1,0 +1,330 @@
+use std::collections::BTreeMap;
+use std::ptr;
+
+use klisp::{BoundaryType, CommandSig, CommandType, Dialect, KeyType};
+
+use super::*;
+use crate::compiled_fn::tests::Failure;
+use crate::declare::tests::declared_with;
+use crate::dialect::tests::{Builder, Built, refused, succeeds};
+use crate::status::KLISP_STATUS_DIAGNOSTIC;
+use crate::type_node::{Fields, TypeNode};
+use crate::types::klisp_type;
+use crate::types::tests::Ty;
+
+fn ty(node: TypeNode) -> Ty {
+    Ty(klisp_type::into_raw(node))
+}
+
+fn fields(items: &[(&str, TypeNode)]) -> Fields {
+    items
+        .iter()
+        .map(|(name, node)| (name.to_string(), node.clone()))
+        .collect()
+}
+
+fn add(
+    builder: &Builder,
+    name: &str,
+    params: &[&Ty],
+    ret: &Ty,
+    error: *mut *mut klisp_error,
+) -> klisp_status {
+    let pointers: Vec<*const klisp_type> = params.iter().map(|param| param.ptr()).collect();
+    unsafe {
+        klisp_dialect_builder_add_command(
+            builder.ptr(),
+            name.as_ptr().cast(),
+            name.len(),
+            pointers.as_ptr(),
+            pointers.len(),
+            ret.ptr(),
+            error,
+        )
+    }
+}
+
+fn user() -> TypeNode {
+    TypeNode::record(fields(&[("id", TypeNode::Int), ("name", TypeNode::Text)])).unwrap()
+}
+
+fn outcome() -> TypeNode {
+    TypeNode::enum_type(
+        "Outcome",
+        BTreeMap::from([
+            ("Ok".to_string(), None),
+            ("Err".to_string(), Some(TypeNode::Text)),
+        ]),
+    )
+    .unwrap()
+}
+
+fn scalar(ty: BoundaryType) -> CommandType {
+    CommandType::Scalar(ty)
+}
+
+fn command_fields(items: &[(&str, CommandType)]) -> BTreeMap<String, CommandType> {
+    items
+        .iter()
+        .map(|(name, ty)| (name.to_string(), ty.clone()))
+        .collect()
+}
+
+fn rust_outcome() -> CommandType {
+    CommandType::enum_type(
+        "Outcome",
+        BTreeMap::from([
+            ("Ok".to_string(), None),
+            ("Err".to_string(), Some(BoundaryType::Text)),
+        ]),
+    )
+}
+
+fn registered_shapes() -> (Builder, Vec<CommandSig>) {
+    let builder = Builder::new();
+    let (int, text, unit) = (ty(TypeNode::Int), ty(TypeNode::Text), ty(TypeNode::Unit));
+    let user = ty(user());
+    let open = ty(TypeNode::open_record(fields(&[("email", TypeNode::Text)])).unwrap());
+    let (any, any_record) = (ty(TypeNode::Any), ty(TypeNode::any_record()));
+    let outcome = ty(outcome());
+    let list_any = ty(TypeNode::List(Box::new(TypeNode::Any)));
+    let map_ints = ty(TypeNode::Map(
+        KeyType::Text,
+        Box::new(TypeNode::List(Box::new(TypeNode::Int))),
+    ));
+    let maybe_texts = ty(TypeNode::option(TypeNode::List(Box::new(TypeNode::Text))).unwrap());
+    let pair = ty(TypeNode::tuple(vec![TypeNode::Int, TypeNode::any_record()]).unwrap());
+    let commands: [(&str, Vec<&Ty>, &Ty); 5] = [
+        ("db/get", vec![&int], &user),
+        ("audit/write", vec![&text, &any_record], &unit),
+        ("mail/send", vec![&open, &any], &outcome),
+        (
+            "batch",
+            vec![&list_any, &map_ints, &maybe_texts, &pair],
+            &maybe_texts,
+        ),
+        ("tick", vec![], &int),
+    ];
+    for (name, params, ret) in commands {
+        succeeds(|error| add(&builder, name, &params, ret, error));
+    }
+    let rust_user = CommandType::record(command_fields(&[
+        ("id", scalar(BoundaryType::Int)),
+        ("name", scalar(BoundaryType::Text)),
+    ]));
+    let maybe_texts = CommandType::Option(BoundaryType::list(BoundaryType::Text));
+    let expected = vec![
+        CommandSig::new("db/get", vec![scalar(BoundaryType::Int)], rust_user),
+        CommandSig::new(
+            "audit/write",
+            vec![scalar(BoundaryType::Text), CommandType::any_record()],
+            CommandType::unit(),
+        ),
+        CommandSig::new(
+            "mail/send",
+            vec![
+                CommandType::open_record(command_fields(&[("email", scalar(BoundaryType::Text))])),
+                CommandType::Any,
+            ],
+            rust_outcome(),
+        ),
+        CommandSig::new(
+            "batch",
+            vec![
+                CommandType::list(CommandType::Any),
+                CommandType::map(KeyType::Text, CommandType::list(scalar(BoundaryType::Int))),
+                maybe_texts.clone(),
+                CommandType::tuple(vec![scalar(BoundaryType::Int), CommandType::any_record()]),
+            ],
+            maybe_texts,
+        ),
+        CommandSig::new("tick", vec![], scalar(BoundaryType::Int)),
+    ];
+    (builder, expected)
+}
+
+#[test]
+fn given_commands_of_each_shape_when_registered_then_the_dialect_holds_rusts_signatures() {
+    let (builder, expected) = registered_shapes();
+    assert_eq!(builder.build().dialect().commands(), expected.as_slice());
+}
+
+fn rust_dialect(commands: Vec<CommandSig>) -> Dialect {
+    commands
+        .into_iter()
+        .fold(Dialect::new(), |dialect, sig| dialect.command(sig))
+}
+
+fn declared_signature(built: &Built, source: &str) -> Result<String, Failure> {
+    declared_with(built, "f", source.as_bytes()).map(|compiled| compiled.signature_text())
+}
+
+fn rust_declared_signature(dialect: &Dialect, source: &str) -> Result<String, Failure> {
+    klisp::declare_with(dialect, "f", source)
+        .map(|compiled| compiled.signature().to_string())
+        .map_err(Failure::of)
+}
+
+#[test]
+fn given_registered_commands_when_functions_call_them_then_signatures_carry_io_as_in_rust() {
+    let (builder, expected) = registered_shapes();
+    let (built, dialect) = (builder.build(), rust_dialect(expected));
+    for source in [
+        "(fn [^int id] (:name (db/get id)))",
+        r#"(fn [ev] (audit/write "signup" {:email (str "" (:email ev)) :ok true}))"#,
+        r#"(fn [^text to] (mail/send {:email to :id 1} [1 2]))"#,
+        r#"(fn [] (batch '(1 2) {"k" '(1 2)} nil [1 {:x 1}]))"#,
+        "(fn [] (+ (tick) (tick)))",
+    ] {
+        let signature = declared_signature(&built, source);
+        assert_eq!(
+            signature,
+            rust_declared_signature(&dialect, source),
+            "{source}"
+        );
+        assert!(signature.unwrap().ends_with(" ! {io}"), "{source}");
+    }
+    assert_eq!(
+        declared_signature(&built, "(fn [^int id] (:name (db/get id)))"),
+        Ok("(int) -> text ! {io}".to_string())
+    );
+}
+
+#[test]
+fn given_an_open_record_or_any_in_return_position_when_declaring_then_the_diagnostic_equals_rusts()
+{
+    let open = TypeNode::open_record(fields(&[("a", TypeNode::Int)])).unwrap();
+    let returns = [
+        (
+            open.clone(),
+            CommandType::open_record(command_fields(&[("a", scalar(BoundaryType::Int))])),
+        ),
+        (TypeNode::any_record(), CommandType::any_record()),
+        (TypeNode::Any, CommandType::Any),
+        (
+            TypeNode::List(Box::new(TypeNode::Any)),
+            CommandType::list(CommandType::Any),
+        ),
+    ];
+    for (node, rust_ret) in returns {
+        let builder = Builder::new();
+        let ret = ty(node);
+        succeeds(|error| add(&builder, "bad", &[], &ret, error));
+        let dialect = rust_dialect(vec![CommandSig::new("bad", vec![], rust_ret)]);
+        let source = "(fn [^int x] (+ x 1))";
+        let failure = declared_signature(&builder.build(), source).expect_err("declare refuses");
+        assert_eq!(failure.status, KLISP_STATUS_DIAGNOSTIC);
+        assert!(
+            failure
+                .message
+                .contains("only allowed in parameter position"),
+            "{}",
+            failure.message
+        );
+        assert_eq!(Err(failure), rust_declared_signature(&dialect, source));
+    }
+}
+
+#[test]
+fn given_an_option_holding_an_open_record_when_registered_then_it_is_refused_and_nothing_is_added()
+{
+    let builder = Builder::new();
+    let open = TypeNode::open_record(fields(&[("a", TypeNode::Int)])).unwrap();
+    let maybe_open = ty(TypeNode::option(open.clone()).unwrap());
+    let nested = ty(TypeNode::List(Box::new(TypeNode::option(open).unwrap())));
+    let unit = ty(TypeNode::Unit);
+    let reason = "a command type cannot hold an open record inside an option";
+    assert_eq!(
+        refused(|error| add(&builder, "a", &[&unit, &maybe_open], &unit, error)),
+        format!("params[1]: {reason}")
+    );
+    assert_eq!(
+        refused(|error| add(&builder, "b", &[], &nested, error)),
+        format!("ret: {reason}")
+    );
+    assert!(builder.build().dialect().commands().is_empty());
+}
+
+#[test]
+fn given_null_or_invalid_arguments_when_adding_a_command_then_the_call_is_refused_naming_them() {
+    let builder = Builder::new();
+    let unit = ty(TypeNode::Unit);
+    let units: [*const klisp_type; 1] = [unit.ptr()];
+    let nulls: [*const klisp_type; 1] = [ptr::null()];
+    let name = b"cmd";
+    let call = |builder: *mut klisp_dialect_builder,
+                name: *const u8,
+                name_len: usize,
+                params: *const *const klisp_type,
+                len: usize,
+                ret: *const klisp_type| {
+        move |error| unsafe {
+            klisp_dialect_builder_add_command(
+                builder,
+                name.cast(),
+                name_len,
+                params,
+                len,
+                ret,
+                error,
+            )
+        }
+    };
+    let b = builder.ptr();
+    let cases = [
+        (
+            call(
+                ptr::null_mut(),
+                name.as_ptr(),
+                3,
+                units.as_ptr(),
+                1,
+                unit.ptr(),
+            ),
+            "builder is null",
+        ),
+        (
+            call(b, ptr::null(), 3, units.as_ptr(), 1, unit.ptr()),
+            "name is null but its length is 3",
+        ),
+        (
+            call(b, b"\xff".as_ptr(), 1, units.as_ptr(), 1, unit.ptr()),
+            "name is not valid UTF-8",
+        ),
+        (
+            call(b, name.as_ptr(), 0, units.as_ptr(), 1, unit.ptr()),
+            "name is empty",
+        ),
+        (
+            call(b, name.as_ptr(), 3, ptr::null(), 1, unit.ptr()),
+            "params is null but its length is 1",
+        ),
+        (
+            call(b, name.as_ptr(), 3, nulls.as_ptr(), 1, unit.ptr()),
+            "params[0] is null",
+        ),
+        (
+            call(b, name.as_ptr(), 3, units.as_ptr(), 1, ptr::null()),
+            "ret is null",
+        ),
+    ];
+    for (case, expected) in cases {
+        assert_eq!(refused(case), expected);
+    }
+    assert!(builder.build().dialect().commands().is_empty());
+    succeeds(call(b, name.as_ptr(), 3, ptr::null(), 0, unit.ptr()));
+    assert_eq!(
+        builder.build().dialect().commands(),
+        &[CommandSig::new("cmd", vec![], CommandType::unit())]
+    );
+}
+
+#[test]
+fn given_a_built_dialect_when_the_builder_adds_a_command_later_then_the_dialect_is_unchanged() {
+    let builder = Builder::new();
+    let before = builder.build();
+    let unit = ty(TypeNode::Unit);
+    succeeds(|error| add(&builder, "later", &[], &unit, error));
+    assert!(before.dialect().commands().is_empty());
+    assert_eq!(builder.build().dialect().commands().len(), 1);
+}

@@ -18,6 +18,10 @@ mod dialect_set;
 mod error;
 mod guard;
 mod handle;
+#[cfg(feature = "io")]
+mod io_cache;
+#[cfg(feature = "io")]
+mod journal;
 mod limits;
 #[cfg(feature = "include")]
 mod loader;
@@ -64,6 +68,8 @@ pub use dialect::{
 };
 #[cfg(feature = "macros")]
 pub use dialect::{klisp_dialect_get_expansion_limits, klisp_dialect_get_user_macros_forbidden};
+#[cfg(feature = "io")]
+pub use dialect_set::klisp_dialect_builder_add_command;
 #[cfg(all(feature = "macros", feature = "modules"))]
 pub use dialect_set::klisp_dialect_builder_add_module_prelude;
 #[cfg(feature = "fs-loader")]
@@ -89,6 +95,20 @@ pub use error::{
     klisp_error_free, klisp_error_get_call_error, klisp_error_get_failed_value,
     klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
     klisp_error_get_source, klisp_error_kind,
+};
+#[cfg(feature = "io")]
+pub use io_cache::{
+    klisp_io_cache, klisp_io_cache_free, klisp_io_cache_from_text, klisp_io_cache_from_text_with,
+    klisp_io_cache_new, klisp_io_cache_to_text,
+};
+#[cfg(feature = "io")]
+pub use journal::{
+    klisp_journal, klisp_journal_free, klisp_journal_from_text, klisp_journal_from_text_with,
+    klisp_journal_get_entry_arg, klisp_journal_get_entry_arg_count,
+    klisp_journal_get_entry_command, klisp_journal_get_entry_failed,
+    klisp_journal_get_entry_has_failed, klisp_journal_get_entry_result, klisp_journal_get_length,
+    klisp_journal_new, klisp_journal_push, klisp_journal_push_error, klisp_journal_push_failed,
+    klisp_journal_to_text,
 };
 pub use limits::{
     KLISP_DEFAULT_FUEL, KLISP_DEFAULT_MAX_DEPTH, klisp_budget_charge_fn, klisp_budget_release_fn,

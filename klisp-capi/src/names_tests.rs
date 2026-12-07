@@ -193,6 +193,35 @@ fn given_malformed_sources_when_querying_free_symbols_then_each_diagnostic_equal
     }
 }
 
+#[cfg(feature = "io")]
+#[test]
+fn given_registered_commands_when_querying_free_symbols_then_the_commands_are_left_out() {
+    use crate::type_node::TypeNode;
+    use crate::types::klisp_type;
+    use crate::types::tests::Ty;
+    let builder = Builder::new();
+    let text = Ty(klisp_type::into_raw(TypeNode::Text));
+    let params = [text.ptr()];
+    for name in ["send", "db/get"] {
+        succeeds(|error| unsafe {
+            crate::dialect_set::klisp_dialect_builder_add_command(
+                builder.ptr(),
+                name.as_ptr().cast(),
+                name.len(),
+                params.as_ptr(),
+                1,
+                text.ptr(),
+                error,
+            )
+        });
+    }
+    let built = builder.build();
+    let source = "(fn [x] (send (db/get (helper x))))";
+    let names = free_symbols_of(&built, source.as_bytes());
+    assert_eq!(names, Ok(vec!["helper".to_string()]));
+    assert_eq!(names, rust_free_symbols(built.dialect(), source));
+}
+
 #[test]
 fn given_source_limits_when_querying_free_symbols_then_an_oversized_source_is_a_diagnostic() {
     let builder = Builder::new();

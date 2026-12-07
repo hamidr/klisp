@@ -180,10 +180,6 @@ impl TypeNode {
     /// The `CommandType` this type describes. Refuses an open record inside
     /// an option, which `CommandType::Option` cannot hold.
     #[cfg(feature = "io")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "T10 registers commands through it")
-    )]
     pub(crate) fn to_command(&self) -> Result<CommandType, String> {
         Ok(match self {
             TypeNode::Option(inner) if inner.contains_open_record() => {

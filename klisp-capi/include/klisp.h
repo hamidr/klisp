@@ -142,6 +142,34 @@ typedef struct klisp_error klisp_error;
  */
 typedef struct klisp_form_info klisp_form_info;
 
+#if defined(KLISP_FEATURE_IO)
+/**
+ * The continuation cache a cached step keeps between calls so it resumes
+ * a suspended function without replaying its journal (`klisp::IoCache`,
+ * `io` feature). Opaque and mutable. Create one with
+ * `klisp_io_cache_new` or `klisp_io_cache_from_text`, save it with
+ * `klisp_io_cache_to_text`, and free it with `klisp_io_cache_free`. A
+ * cache is not thread-safe: the host serializes every call on one cache,
+ * reads included, while a step may change it.
+ */
+typedef struct klisp_io_cache klisp_io_cache;
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * The ordered log of completed io commands a stepped function replays to
+ * resume (`klisp::Journal`, `io` feature). Opaque and mutable. Create one
+ * with `klisp_journal_new` or `klisp_journal_from_text`, append an entry
+ * per executed command with `klisp_journal_push`,
+ * `klisp_journal_push_failed` or `klisp_journal_push_error`, and free it
+ * with `klisp_journal_free`. A journal is not thread-safe: the host
+ * serializes every call on one journal, reads included, while any call
+ * pushes to it. Text views borrowed from a journal stay valid until the
+ * journal is changed or freed.
+ */
+typedef struct klisp_journal klisp_journal;
+#endif
+
 /**
  * What `klisp_compiled_fn_call` runs under: fuel, recursion depth, a
  * built-in memory cap, and optional cancel and memory budget callbacks.
@@ -1285,6 +1313,46 @@ klisp_status klisp_dialect_builder_set_fs_loader(klisp_dialect_builder *builder,
                                                  klisp_error **out_error);
 #endif
 
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Registers a host io command (`Dialect::command`, `io` feature): its
+ * name is the `name_len` bytes of UTF-8 at `name`, its parameter types
+ * the `len` types in `params`, and its return type `ret`, all copied.
+ * `params` may be null when `len` is 0. A function declared under a
+ * dialect built from this builder may call the command; its signature
+ * then carries `! {io}` and it runs through the step API instead of
+ * `klisp_compiled_fn_call`. A command of the same name added again is
+ * kept beside the first, as in Rust.
+ *
+ * Each type must describe a command type: an open record inside an
+ * option is refused here. Open records (`klisp_type_new_open_record`,
+ * `klisp_type_new_any_record`) and `klisp_type_new_any` are allowed only
+ * in parameter position, but as in Rust that rule is checked when a
+ * declaration uses the dialect, not here: a return type holding one makes
+ * every later `declare*` under a dialect built with the command fail with
+ * `KLISP_STATUS_DIAGNOSTIC`.
+ *
+ * An empty name, a null `builder`, `ret` or parameter handle, a null
+ * pointer with a non-zero length, invalid UTF-8 or a refused type returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and registers nothing.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `name` is null or valid for reading `name_len` bytes. `params` is null
+ * or valid for reading `len` pointers, each null or a live type handle.
+ * `ret` is null or a live type handle. `out_error` is null or valid for
+ * one write.
+ */
+klisp_status klisp_dialect_builder_add_command(klisp_dialect_builder *builder,
+                                               const char *name,
+                                               size_t name_len,
+                                               const klisp_type *const *params,
+                                               size_t len,
+                                               const klisp_type *ret,
+                                               klisp_error **out_error);
+#endif
+
 /**
  * The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
  *
@@ -1380,6 +1448,382 @@ klisp_status klisp_error_get_failed_value(const klisp_error *error, klisp_value 
  * and not read after this call.
  */
 void klisp_error_free(klisp_error *error);
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Creates an empty cache (`IoCache::new`) and writes it to `*out_cache`;
+ * the caller frees it with `klisp_io_cache_free`. A null `out_cache`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `out_cache` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_io_cache_new(klisp_io_cache **out_cache, klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Frees a cache. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `cache` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_io_cache_free(klisp_io_cache *cache);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the cache's suspended state as versioned EDN text
+ * (`IoCache::to_text`) to `*out_text` as a new `klisp_string`; the
+ * caller frees it with `klisp_string_free`. A null `cache` or `out_text`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`; on failure a non-null
+ * `out_text` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `cache` is null or a live cache handle no other call changes meanwhile.
+ * `out_text` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_io_cache_to_text(const klisp_io_cache *cache,
+                                    klisp_string **out_text,
+                                    klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Restores a cache from `len` bytes of UTF-8 text at `text`, written by
+ * `klisp_io_cache_to_text`, under the default limits
+ * `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`
+ * (`IoCache::from_text`). Writes the new cache to `*out_cache`; the caller
+ * frees it with `klisp_io_cache_free`.
+ *
+ * Text that is too long, nests too deep, is not well-formed, has another
+ * format version or lacks a field returns `KLISP_STATUS_ARTIFACT_ERROR`.
+ * Invalid UTF-8, a null `text` with a non-zero `len` or a null
+ * `out_cache` returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a
+ * non-null `out_cache` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_cache` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_io_cache_from_text(const char *text,
+                                      size_t len,
+                                      klisp_io_cache **out_cache,
+                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * `klisp_io_cache_from_text` under custom limits
+ * (`IoCache::from_text_with`): text longer than `max_bytes` bytes or
+ * nesting deeper than `max_nesting` levels returns
+ * `KLISP_STATUS_ARTIFACT_ERROR`.
+ *
+ * # Safety
+ *
+ * As for `klisp_io_cache_from_text`.
+ */
+klisp_status klisp_io_cache_from_text_with(const char *text,
+                                           size_t len,
+                                           size_t max_bytes,
+                                           size_t max_nesting,
+                                           klisp_io_cache **out_cache,
+                                           klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Creates an empty journal (`Journal::new`) and writes it to
+ * `*out_journal`; the caller frees it with `klisp_journal_free`. A null
+ * `out_journal` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `out_journal` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_journal_new(klisp_journal **out_journal, klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Frees a journal and the text views borrowed from it. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `journal` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_journal_free(klisp_journal *journal);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Appends a completed command and its result (`Journal::push`): the
+ * command name is `command_len` bytes of UTF-8 at `command`, its
+ * arguments the `len` values in `args`, and `result` the value the host
+ * produced for it. Everything is copied; the handles stay the caller's.
+ * `args` may be null when `len` is 0. A null `journal`, `result` or
+ * argument handle, a null pointer with a non-zero length or invalid UTF-8
+ * returns `KLISP_STATUS_INVALID_ARGUMENT` and appends nothing. A result
+ * of the wrong type for the command is not refused here: the step that
+ * replays it fails with `KLISP_CALL_ERROR_RESULT_TYPE`.
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call uses
+ * meanwhile. `command` is null or valid for reading `command_len` bytes.
+ * `args` is null or valid for reading `len` pointers, each null or a live
+ * value handle. `result` is null or a live value handle. `out_error` is
+ * null or valid for one write.
+ */
+klisp_status klisp_journal_push(klisp_journal *journal,
+                                const char *command,
+                                size_t command_len,
+                                const klisp_value *const *args,
+                                size_t len,
+                                const klisp_value *result,
+                                klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Appends a command that failed with a typed failure value, such as a
+ * `defdata` variant (`Journal::push_failed`); replaying it makes the
+ * program's `try` or `match` see `failed`. Arguments and failures are as
+ * for `klisp_journal_push`, with `failed` in place of `result`.
+ *
+ * # Safety
+ *
+ * As for `klisp_journal_push`, with `failed` in place of `result`.
+ */
+klisp_status klisp_journal_push_failed(klisp_journal *journal,
+                                       const char *command,
+                                       size_t command_len,
+                                       const klisp_value *const *args,
+                                       size_t len,
+                                       const klisp_value *failed,
+                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Appends a command that failed with a text message
+ * (`Journal::push_error`): `message_len` bytes of UTF-8 at `message`,
+ * copied, which replaying the entry fails with as a text failure value.
+ * Arguments and failures are as for `klisp_journal_push`; `message` may be
+ * null when `message_len` is 0.
+ *
+ * # Safety
+ *
+ * As for `klisp_journal_push`, with `message` null or valid for reading
+ * `message_len` bytes in place of `result`.
+ */
+klisp_status klisp_journal_push_error(klisp_journal *journal,
+                                      const char *command,
+                                      size_t command_len,
+                                      const klisp_value *const *args,
+                                      size_t len,
+                                      const char *message,
+                                      size_t message_len,
+                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the number of entries in the journal to `*out_len` (0 on
+ * failure).
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call changes
+ * meanwhile. `out_len` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_journal_get_length(const klisp_journal *journal,
+                                      size_t *out_len,
+                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a view of the command name of entry `index` (in execution
+ * order) to `*out_text` and its byte length to `*out_len`. The view lives
+ * until the journal is changed or freed. An index past the end returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`; on failure the non-null outputs are
+ * `NULL` and 0.
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call changes
+ * meanwhile. Each output is null or valid for one write.
+ */
+klisp_status klisp_journal_get_entry_command(const klisp_journal *journal,
+                                             size_t index,
+                                             const char **out_text,
+                                             size_t *out_len,
+                                             klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the number of arguments of entry `index` to `*out_count` (0 on
+ * failure). An index past the end returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call changes
+ * meanwhile. `out_count` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_journal_get_entry_arg_count(const klisp_journal *journal,
+                                               size_t index,
+                                               size_t *out_count,
+                                               klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to argument `arg` of entry `index` to `*out_value`;
+ * the caller frees it with `klisp_value_free`. Either index past its end
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`; on failure a non-null
+ * `out_value` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call changes
+ * meanwhile. `out_value` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_journal_get_entry_arg(const klisp_journal *journal,
+                                         size_t index,
+                                         size_t arg,
+                                         klisp_value **out_value,
+                                         klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to the result of entry `index` to `*out_value`; the
+ * caller frees it with `klisp_value_free`. A failed entry's result is
+ * `nil` (an option without a value). Failures are as for
+ * `klisp_journal_get_entry_arg`.
+ *
+ * # Safety
+ *
+ * As for `klisp_journal_get_entry_arg`.
+ */
+klisp_status klisp_journal_get_entry_result(const klisp_journal *journal,
+                                            size_t index,
+                                            klisp_value **out_value,
+                                            klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes whether entry `index` records a failure, from
+ * `klisp_journal_push_failed` or `klisp_journal_push_error`, to `*out`
+ * (`false` on failure).
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call changes
+ * meanwhile. `out` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_journal_get_entry_has_failed(const klisp_journal *journal,
+                                                size_t index,
+                                                bool *out,
+                                                klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes a new handle to the failure value of entry `index` to
+ * `*out_value`: the value given to `klisp_journal_push_failed`, or the
+ * message of `klisp_journal_push_error` as text. The caller frees it with
+ * `klisp_value_free`. An entry that did not fail returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`: test it first with
+ * `klisp_journal_get_entry_has_failed`. Other failures are as for
+ * `klisp_journal_get_entry_arg`.
+ *
+ * # Safety
+ *
+ * As for `klisp_journal_get_entry_arg`.
+ */
+klisp_status klisp_journal_get_entry_failed(const klisp_journal *journal,
+                                            size_t index,
+                                            klisp_value **out_value,
+                                            klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Writes the journal as versioned klisp data text (`Journal::to_text`) to
+ * `*out_text` as a new `klisp_string`; the caller frees it with
+ * `klisp_string_free`. Values in it use the text form of
+ * `klisp_value_to_edn`. A null `journal` or `out_text` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`; on failure a non-null `out_text`
+ * receives `NULL`.
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call changes
+ * meanwhile. `out_text` and `out_error` are null or valid for one write
+ * each.
+ */
+klisp_status klisp_journal_to_text(const klisp_journal *journal,
+                                   klisp_string **out_text,
+                                   klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * Reads a journal from `len` bytes of UTF-8 text at `text`, written by
+ * `klisp_journal_to_text`, under the default limits
+ * `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`
+ * (`Journal::from_text`). Writes the new journal to `*out_journal`; the
+ * caller frees it with `klisp_journal_free`.
+ *
+ * Text that is too long, nests too deep, is not well-formed, has another
+ * journal format version or lacks a field returns
+ * `KLISP_STATUS_JOURNAL_ERROR`. Invalid UTF-8, a null `text` with a
+ * non-zero `len` or a null `out_journal` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. On failure a non-null `out_journal`
+ * receives `NULL`.
+ *
+ * # Safety
+ *
+ * `text` is null or valid for reading `len` bytes. `out_journal` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_journal_from_text(const char *text,
+                                     size_t len,
+                                     klisp_journal **out_journal,
+                                     klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_IO)
+/**
+ * `klisp_journal_from_text` under custom limits
+ * (`Journal::from_text_with`): text longer than `max_bytes` bytes or
+ * nesting deeper than `max_nesting` levels returns
+ * `KLISP_STATUS_JOURNAL_ERROR`.
+ *
+ * # Safety
+ *
+ * As for `klisp_journal_from_text`.
+ */
+klisp_status klisp_journal_from_text_with(const char *text,
+                                          size_t len,
+                                          size_t max_bytes,
+                                          size_t max_nesting,
+                                          klisp_journal **out_journal,
+                                          klisp_error **out_error);
+#endif
 
 /**
  * Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
