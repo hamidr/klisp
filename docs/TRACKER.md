@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 004
 
-**Next ADR number:** 031
+**Next ADR number:** 032
 
 ## PRDs
 
@@ -50,3 +50,4 @@ document, then regenerate.
 | [ADR-028](architecture/ADR-028-dialect-aware-free-symbol-discovery.md) | Dialect-aware free-symbol discovery via permissive lowering | implemented | 5/5 | ADR-002, ADR-010, ADR-020, ADR-021, ADR-022, ADR-026 | Add klisp::free_symbols reusing Lower in permissive mode to report unbound value symbols without scope-walker drift |  |
 | [ADR-029](architecture/ADR-029-multi-source-helper-compilation-and-diagnostic-attribution.md) | Order-independent helper compilation and compile-time Diagnostic source attribution | implemented | 5/5 | ADR-003, ADR-010, ADR-022, ADR-027 | Add declare_with_helpers and Diagnostic.source for order-independent helper builds and include error attribution |  |
 | [ADR-030](architecture/ADR-030-live-shared-memory-budgets-in-klisp-lazyflow.md) | End-to-end live shared memory budgets in klisp-lazyflow over lazyflow 0.15 | implemented | 6/6 | ADR-009, ADR-011, ADR-014, ADR-022 | Adopt lazyflow 0.15 and wire a shared host Budget through klisp-lazyflow operators, VM calls, and accumulators |  |
+| [ADR-031](architecture/ADR-031-c-abi-and-cpp-wrapper-for-non-rust-hosts.md) | C ABI and header-only C++ wrapper for non-Rust hosts | proposed | -- | ADR-004, ADR-005, ADR-006, ADR-008, ADR-022, ADR-029 | Add a klisp-capi crate exposing a stable-per-version C ABI plus a header-only C++17 wrapper for non-Rust hosts |  |
