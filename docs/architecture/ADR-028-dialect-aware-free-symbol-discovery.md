@@ -136,7 +136,7 @@ Run from the `klisp` repository root inside `nix develop -c ...`. A
 
 ## Tasks
 
-- [ ] T1 Add permissive lowering mode to `HintEnv` and `Lower` (`src/lower.rs`) resolving unknown type hints to `Hint::Unit`, lowering unknown `ExternalEnum/Tag` unit/payload patterns while binding payload locals, and collecting unbound non-prelude non-constructor value symbols with unit tests
+- [x] T1 Add permissive lowering mode to `HintEnv` and `Lower` (`src/lower.rs`) resolving unknown type hints to `Hint::Unit`, lowering unknown `ExternalEnum/Tag` unit/payload patterns while binding payload locals, and collecting unbound non-prelude non-constructor value symbols with unit tests
 - [ ] T2 Expose `klisp::free_symbols` in `src/lib.rs` (all feature builds) enforcing dialect limits/macros/loader without `reserve_names`, subtracting builtins/commands/pipe sources while keeping self-calls raw, with feature-matrix tests, rustdoc, and `docs/guide/rust-api.md` updates (after: T1)
 - [ ] G1 Core discovery and exclusions: `cargo test free_symbols` and `cargo test --all-features free_symbols` each run at least one test and pass (after: T2)
 - [ ] G2 Feature matrix and docs: `cargo test --no-default-features`, `cargo test --features macros`, `cargo test --features include`, `cargo test --all-features`, and `cargo test --doc --all-features` all pass (after: T2)

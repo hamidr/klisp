@@ -1702,3 +1702,182 @@ fn given_macro_synthesized_nodes_when_expanded_then_span_is_none() {
         );
     }
 }
+
+fn free_syms(
+    source: &str,
+    aliases: &crate::lower::TypeAliases,
+) -> std::collections::BTreeSet<String> {
+    let form = parsed(source);
+    crate::lower::collect_free_symbols(&form, aliases)
+        .unwrap_or_else(|d| panic!("{}", d.render("free", source)))
+}
+
+fn sample_enum_aliases() -> crate::lower::TypeAliases {
+    let mut variants = std::collections::BTreeMap::new();
+    variants.insert(std::sync::Arc::from("Ok"), None);
+    variants.insert(std::sync::Arc::from("Err"), Some(Hint::Text));
+    let mut aliases = crate::lower::TypeAliases::new();
+    aliases.insert(
+        std::sync::Arc::from("Status"),
+        Hint::Enum(
+            std::sync::Arc::from("Status"),
+            std::sync::Arc::new(variants),
+        ),
+    );
+    aliases
+}
+
+#[test]
+fn given_permissive_lowering_when_locals_bound_across_forms_then_excluded_and_free_collected() {
+    let source = r#"(fn [x [t1 t2] {:keys [k1 k2] :extra ex}]
+      (let [a (helper_a x t1)
+            [b1 b2] (helper_b t2 k1)
+            {:keys [r1]} (helper_c k2 ex)]
+        (loop [i 0 [acc _] [a b1]]
+          (if (> i 0)
+            (recur (- i 1) [(helper_d acc r1) b2])
+            (let [m (match (helper_e i)
+                      (some v) (helper_f v)
+                      (cons h t) (helper_g h t)
+                      {:keys [m1]} (helper_h m1)
+                      _ (helper_i))]
+              (recover (partial helper_j m)
+                err_val (helper_k err_val)))))))"#;
+    let found = free_syms(source, &crate::lower::TypeAliases::new());
+    let expected: std::collections::BTreeSet<String> = [
+        "-", ">", "helper_a", "helper_b", "helper_c", "helper_d", "helper_e", "helper_f",
+        "helper_g", "helper_h", "helper_i", "helper_j", "helper_k",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn given_permissive_lowering_when_prelude_defdata_and_syntax_literals_appear_then_excluded() {
+    let aliases = sample_enum_aliases();
+    let pos = crate::Pos { line: 1, col: 1 };
+    let sym = |name: &str, origin: crate::syntax::SymbolOrigin| {
+        let mut node =
+            crate::Syntax::new(crate::SyntaxKind::Symbol(std::sync::Arc::from(name)), pos);
+        node.origin = origin;
+        node
+    };
+    let form = crate::Syntax::new(
+        crate::SyntaxKind::List(vec![
+            sym("fn", crate::syntax::SymbolOrigin::User),
+            crate::Syntax::new(
+                crate::SyntaxKind::Vector(vec![sym("x", crate::syntax::SymbolOrigin::User)]),
+                pos,
+            ),
+            crate::Syntax::new(
+                crate::SyntaxKind::List(vec![
+                    sym("prelude_helper", crate::syntax::SymbolOrigin::Prelude),
+                    sym("user_helper", crate::syntax::SymbolOrigin::User),
+                    sym("x", crate::syntax::SymbolOrigin::User),
+                ]),
+                pos,
+            ),
+        ]),
+        pos,
+    );
+    let prelude_found = crate::lower::collect_free_symbols(&form, &aliases).expect("permissive");
+    assert_eq!(
+        prelude_found,
+        std::collections::BTreeSet::from(["user_helper".to_string()])
+    );
+
+    let source = r#"(fn [x]
+      (let [a Status/Ok
+            b (Status/Err x)
+            c Status/Err
+            d (syntax/text (unseen_in_text unseen_arg))
+            e (syntax/line unseen_in_line)]
+        (use_all a b c d e ExternalEnum/Tag)))"#;
+    let found = free_syms(source, &aliases);
+    let expected: std::collections::BTreeSet<String> = ["ExternalEnum/Tag", "use_all"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn given_permissive_lowering_when_unknown_type_hints_appear_then_succeeds() {
+    let source = r#"(fn ^MyReturn
+      [^MyType a
+       ^(list MyType) b
+       ^(option MyType) c
+       ^(map MyKey MyVal) d
+       ^(set MyKey) e
+       ^{:x MyType :y (list OtherType)} f
+       ^(open {:z MyType}) g
+       ^[MyType OtherType] h]
+      (let [inner (fn ^InnerRet [^InnerArg y] (inner_helper y))]
+        (outer_helper a b c d e f g h inner)))"#;
+    let found = free_syms(source, &crate::lower::TypeAliases::new());
+    let expected: std::collections::BTreeSet<String> = ["inner_helper", "outer_helper"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn given_permissive_lowering_when_unknown_external_enum_patterns_appear_then_binds_payload_locals()
+{
+    let aliases = sample_enum_aliases();
+    let source = r#"(fn [x]
+      (recover
+        (match x
+          Status/Ok (from_ok)
+          (Status/Err msg) (from_status_err msg)
+          ExternalEnum/Unit (from_ext_unit)
+          (ExternalEnum/Wrap v) (from_ext_wrap v)
+          (ExternalEnum/Pair [a {:keys [b]}]) (from_ext_pair a b))
+        ExternalErr/Timeout (on_timeout)
+        (ExternalErr/Detail detail) (on_detail detail)))"#;
+    let found = free_syms(source, &aliases);
+    let expected: std::collections::BTreeSet<String> = [
+        "from_ext_pair",
+        "from_ext_unit",
+        "from_ext_wrap",
+        "from_ok",
+        "from_status_err",
+        "on_detail",
+        "on_timeout",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(found, expected);
+
+    let bad_in_scope = parsed("(fn [x] (match x Status/Bogus 1))");
+    assert!(
+        crate::lower::collect_free_symbols(&bad_in_scope, &aliases).is_err(),
+        "known in-scope defdata enum should still reject unknown tags"
+    );
+}
+
+#[test]
+fn given_strict_lowering_when_unknown_hint_or_variant_pattern_appears_then_still_rejected() {
+    let aliases = crate::lower::TypeAliases::new();
+    for source in [
+        "(fn [^MyType x] x)",
+        "(fn [^(list MyType) x] x)",
+        "(fn [x] (match x ExternalEnum/Unit 1))",
+        "(fn [x] (recover x (ExternalErr/Detail d) d))",
+    ] {
+        let form = parsed(source);
+        assert!(
+            crate::lower::lower_form_with_aliases(
+                &form,
+                &aliases,
+                crate::lower::Reservation::none(),
+            )
+            .is_err(),
+            "expected strict lowering to reject `{source}`"
+        );
+    }
+}
