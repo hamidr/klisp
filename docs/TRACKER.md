@@ -14,7 +14,7 @@ document, then regenerate.
 | --- | --- | --- | --- | --- | --- | --- |
 | [PRD-001](product/PRD-001-klisp.md) | klisp, an embeddable Clojure-like Lisp for Rust hosts | accepted | 4/4 | -- | An embeddable Clojure-like Lisp for Rust: static types, pure by default, IO only through the host |  |
 | [PRD-002](product/PRD-002-effects.md) | Effects for IO, failure and optional values | proposed | 0/3 | PRD-001 | One effect model for IO, typed failure and optional short-circuit, replacing IO values and their combinators |  |
-| [PRD-003](product/PRD-003-host-embedding-ergonomics.md) | Host embedding ergonomics for syntax inspection, helpers, and pipe budgets | accepted | 2/5 | PRD-001 | Close five host gaps: free-symbol discovery, syntax spans, prelude/name parity, helper builds, and live pipe budgets |  |
+| [PRD-003](product/PRD-003-host-embedding-ergonomics.md) | Host embedding ergonomics for syntax inspection, helpers, and pipe budgets | accepted | 3/5 | PRD-001 | Close five host gaps: free-symbol discovery, syntax spans, prelude/name parity, helper builds, and live pipe budgets |  |
 
 ## ADRs
 
@@ -49,4 +49,4 @@ document, then regenerate.
 | [ADR-027](architecture/ADR-027-defsig-top-level-function-signatures.md) | Top-level defsig function signatures with rigid type variables | implemented | 8/8 | ADR-003, ADR-018, ADR-019, ADR-020, ADR-021, ADR-023 | Add Haskell-style top-level (defsig name [P...] -> R) signatures with function types and rigid type variables |  |
 | [ADR-028](architecture/ADR-028-dialect-aware-free-symbol-discovery.md) | Dialect-aware free-symbol discovery via permissive lowering | accepted | -- | ADR-002, ADR-010, ADR-020, ADR-021, ADR-022, ADR-026 | Add klisp::free_symbols reusing Lower in permissive mode to report unbound value symbols without scope-walker drift |  |
 | [ADR-029](architecture/ADR-029-multi-source-helper-compilation-and-diagnostic-attribution.md) | Order-independent helper compilation and compile-time Diagnostic source attribution | proposed | -- | ADR-003, ADR-010, ADR-022, ADR-027 | Add declare_with_helpers and Diagnostic.source for order-independent helper builds and include error attribution |  |
-| [ADR-030](architecture/ADR-030-live-shared-memory-budgets-in-klisp-lazyflow.md) | End-to-end live shared memory budgets in klisp-lazyflow over lazyflow 0.15 | implementing | 3/6 | ADR-009, ADR-011, ADR-014, ADR-022 | Adopt lazyflow 0.15 and wire a shared host Budget through klisp-lazyflow operators, VM calls, and accumulators |  |
+| [ADR-030](architecture/ADR-030-live-shared-memory-budgets-in-klisp-lazyflow.md) | End-to-end live shared memory budgets in klisp-lazyflow over lazyflow 0.15 | implemented | 6/6 | ADR-009, ADR-011, ADR-014, ADR-022 | Adopt lazyflow 0.15 and wire a shared host Budget through klisp-lazyflow operators, VM calls, and accumulators |  |
