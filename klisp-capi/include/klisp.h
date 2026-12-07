@@ -24,6 +24,36 @@
 #define KLISP_ABI_VERSION 9
 
 /**
+ * The measured stack floor, in bytes, for a host thread that calls klisp:
+ * the smallest host thread stack on which klisp's own C++ test suite passes,
+ * including its cases at the default nesting and depth limits
+ * (`KLISP_DEFAULT_MAX_NESTING`, `KLISP_DEFAULT_MAX_DEPTH`). It was measured
+ * on macOS arm64 by bisecting the thread stack size: the suite needed
+ * 240 KiB in an optimized build and 1840 KiB in an unoptimized build with
+ * AddressSanitizer; the larger figure was rounded up to a power of two.
+ * Linux was not measured. macOS secondary threads default to 512 KiB, below
+ * this; glibc threads default to 8 MiB and musl threads to 128 KiB.
+ *
+ * It is not a bound for arbitrary source. klisp does not yet limit the
+ * depth of the types and values a program derives (long `let` chains,
+ * `deftype` or `defdata` alias chains, and, with the `include` feature,
+ * `include` chains), so untrusted source can overflow the stack at any
+ * stack size, and a stack overflow aborts the process: no status reports
+ * it. Values and types a host builds with `klisp_value_new_*` and
+ * `klisp_type_new_*`, and call results, nested deeper than
+ * `KLISP_DEFAULT_MAX_NESTING` are likewise outside it.
+ *
+ * Each level of callback re-entry (a loader, cancel or budget callback that
+ * calls klisp again) needs another `KLISP_MIN_STACK_BYTES` on the same
+ * thread. Raising `max_nesting` in `klisp_value_from_edn_with` or
+ * `klisp_dialect_builder_set_source_limits` (and, with macros,
+ * `klisp_dialect_builder_set_expansion_limits`), or the depth in
+ * `klisp_limits_set_max_depth`, beyond the defaults voids even this
+ * measured floor.
+ */
+#define KLISP_MIN_STACK_BYTES 2097152
+
+/**
  * `klisp_features()` bit: the `io` feature (step, journal, io cache).
  */
 #define KLISP_FEATURE_BIT_IO (1 << 0)
@@ -3488,6 +3518,11 @@ klisp_status klisp_value_from_edn(const char *text,
  * `klisp_value_from_edn` under custom limits: text longer than `max_bytes`
  * bytes or nesting deeper than `max_nesting` levels is refused with
  * `KLISP_STATUS_VALUE_TEXT_ERROR` before it is parsed.
+ *
+ * Reading, writing, comparing and freeing a value recurse once per nesting
+ * level, so a `max_nesting` above `KLISP_DEFAULT_MAX_NESTING` voids the
+ * measured `KLISP_MIN_STACK_BYTES` floor: deep enough text overflows the stack, which
+ * aborts the process instead of returning a status.
  *
  * # Safety
  *

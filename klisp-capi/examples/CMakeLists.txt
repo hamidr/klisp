@@ -4,17 +4,25 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
 endif()
 set(klisp_host_app_expected "${PROJECT_SOURCE_DIR}/tests/host_app.expected")
 
+set(klisp_example_environment "ASAN_OPTIONS=detect_leaks=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+
 function(klisp_add_host_app target source)
   add_executable(${target} "${source}")
+  klisp_use_stack_runner(${target} "${source}")
   target_link_libraries(${target} PRIVATE klisp::klisp)
   target_compile_options(${target} PRIVATE ${klisp_example_warnings} ${ARGN})
-  add_test(NAME ${target}
-    COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${target}>"
-            "-DEXPECTED=${klisp_host_app_expected}"
-            -P "${PROJECT_SOURCE_DIR}/cmake/expect-output.cmake")
+  foreach(test IN ITEMS ${target} ${target}.min_stack)
+    add_test(NAME ${test}
+      COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${target}>"
+              "-DEXPECTED=${klisp_host_app_expected}"
+              -P "${PROJECT_SOURCE_DIR}/cmake/expect-output.cmake")
+  endforeach()
   set_tests_properties(${target} PROPERTIES
     TIMEOUT 120
-    ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1;UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1")
+    ENVIRONMENT "${klisp_example_environment}")
+  set_tests_properties(${target}.min_stack PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "${klisp_example_environment};${klisp_min_stack_environment}")
 endfunction()
 
 klisp_add_host_app(host_app_c host_app.c)

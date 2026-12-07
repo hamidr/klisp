@@ -59,6 +59,11 @@ pub unsafe extern "C" fn klisp_value_from_edn(
 /// bytes or nesting deeper than `max_nesting` levels is refused with
 /// `KLISP_STATUS_VALUE_TEXT_ERROR` before it is parsed.
 ///
+/// Reading, writing, comparing and freeing a value recurse once per nesting
+/// level, so a `max_nesting` above `KLISP_DEFAULT_MAX_NESTING` voids the
+/// measured `KLISP_MIN_STACK_BYTES` floor: deep enough text overflows the stack, which
+/// aborts the process instead of returning a status.
+///
 /// # Safety
 ///
 /// `text` is null or valid for reading `len` bytes. `out_value` and

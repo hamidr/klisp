@@ -48,6 +48,22 @@ if(KLISP_SANITIZE)
 endif()
 
 if(KLISP_BUILD_TESTS)
+  find_package(Threads REQUIRED)
+  set(klisp_min_stack_environment "KLISP_TEST_STACK_BYTES=min")
+
+  function(klisp_use_stack_runner target source)
+    set_source_files_properties("${source}" PROPERTIES COMPILE_DEFINITIONS main=klisp_sized_main)
+    target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/tests/cpp/stack_runner.cpp")
+    target_link_libraries(${target} PRIVATE Threads::Threads)
+    set_target_properties(${target} PROPERTIES
+      CXX_STANDARD 17
+      CXX_STANDARD_REQUIRED ON
+      CXX_EXTENSIONS OFF)
+    if(source MATCHES "\\.c$")
+      target_compile_definitions(${target} PRIVATE KLISP_STACK_RUNNER_C_MAIN=1)
+    endif()
+  endfunction()
+
   enable_testing()
   add_subdirectory(tests/cpp)
   add_subdirectory(examples)

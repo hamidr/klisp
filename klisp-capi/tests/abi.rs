@@ -1,9 +1,10 @@
 use klisp_capi::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES,
-    KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR, KLISP_STATUS_DIAGNOSTIC,
-    KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
-    KLISP_STATUS_VALUE_TEXT_ERROR, klisp_abi_version, klisp_features,
+    KLISP_MIN_STACK_BYTES, KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR,
+    KLISP_STATUS_DIAGNOSTIC, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR,
+    KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_VALUE_TEXT_ERROR, klisp_abi_version,
+    klisp_features,
 };
 
 fn compiled_feature_bits() -> u32 {
@@ -47,6 +48,12 @@ fn feature_bits_are_distinct_single_bits() {
     ];
     assert!(bits.iter().all(|bit| bit.count_ones() == 1));
     assert_eq!(bits.iter().fold(0, |all, bit| all | bit).count_ones(), 5);
+}
+
+#[test]
+fn min_stack_bytes_is_the_measured_floor_in_whole_64_kib_pages() {
+    assert_eq!(KLISP_MIN_STACK_BYTES, 2 * 1024 * 1024);
+    assert_eq!(KLISP_MIN_STACK_BYTES % (64 * 1024), 0);
 }
 
 #[test]
