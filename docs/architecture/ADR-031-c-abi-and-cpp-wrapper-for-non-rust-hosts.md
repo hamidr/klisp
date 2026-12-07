@@ -1,7 +1,7 @@
 ---
 id: ADR-031
 title: C ABI and header-only C++ wrapper for non-Rust hosts
-status: accepted
+status: implementing
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Add a klisp-capi crate exposing a stable-per-version C ABI plus a header-only C++17 wrapper for non-Rust hosts
@@ -198,3 +198,33 @@ header-only `klisp.hpp`.
 - G7 Packaging: `cmake --install` to `tmp/prefix`, then a consumer project using `find_package(klisp)` and one using `pkg-config --cflags --libs klisp` both build and run; `nix build .#klisp-capi` yields the libraries and headers.
 - G8 Stack floor: the ctest suite run with every call on a thread of exactly `KLISP_MIN_STACK_BYTES` passes, including a deeply nested value built, compared, encoded and dropped.
 - G9 Docs: every snippet in `docs/guide/c-api.md` compiles in CI.
+
+## Tasks
+
+- [ ] T1 Promote the journal value codec to public core API: Value::to_edn_text and from_edn_text with a SourceLimits variant, journal text unchanged, round-trip test over every boundary Value kind, docs/guide/rust-api.md updated
+- [ ] T2 Scaffold klisp-capi: own workspace, staticlib and cdylib, forwarded features, panic = "unwind" profiles, klisp-capi in the klisp exclude list, KLISP_ABI_VERSION, klisp_abi_version, klisp_features, klisp_status, panic guard, KLISP_FEATURE_* macros, cbindgen config, committed klisp.h and a regeneration script (after: T1)
+- [ ] T3 Add the opaque klisp_error handle: kind, message, line and column, source attribution, call-error variant with KLISP_CALL_ERROR_UNKNOWN, failed value (after: T2)
+- [ ] T4 Add klisp_value handles: kind query, constructors, accessors, clone and free, klisp_value_from_edn and to_edn over the T1 codec (after: T1, T3)
+- [ ] T5 Add klisp_type constructor handles and signature inspection with effects row and klisp_signature_to_text (after: T3)
+- [ ] T6 Add klisp_dialect_builder and klisp_dialect_build: source limits, preludes, expansion limits, forbid_user_macros, reserve_names, include loader callback with user_data destructor, fs loader (after: T3)
+- [ ] T7 Add declare, declare_with, declare_module and declare_with_helpers over klisp_dialect, with klisp_compiled_fn and klisp_module handles (after: T5, T6)
+- [ ] T8 Add klisp_limits (fuel, depth, built-in memory cap, cancel and budget callbacks) and klisp_call with call-outcome handles; test a loader that calls declare and a budget callback that reads values (after: T4, T7)
+- [ ] T9 Add artifacts (to_artifact_text, from_artifact_text, from_artifact_text_with, artifact_expanded_text), free_symbols, builtin_names, special_forms, inspect_form and scan_balanced_form (after: T7)
+- [ ] T10 Add klisp_journal and klisp_io_cache handles (push, push_failed, push_error, to_text, from_text) and klisp_dialect_builder_add_command (after: T4, T5, T6)
+- [ ] T11 Add klisp_step, klisp_step_cached and klisp_step_batch with outcome handles (done, command, batch) and fuel used (after: T8, T10)
+- [ ] T12 Add klisp.hpp core and the CMake and ctest project with KLISP_SANITIZE: klisp::result, klisp::Error, klisp::Value, klisp::Type, klisp::DialectBuilder, klisp::Dialect, klisp::CompiledFn, klisp::Limits, call, callbacks as std::function with exception conversion (after: T9, T11)
+- [ ] T13 Add the klisp.hpp io layer: klisp::Journal, klisp::IoCache and step wrappers (after: T12)
+- [ ] T14 Port examples/host_app to examples/host_app.cpp and host_app.c with the committed host_app.expected and the bad-source diagnostic case (after: T13)
+- [ ] T15 Measure KLISP_MIN_STACK_BYTES by bisecting stack sizes, publish it in klisp.h, and add the exact-size thread run to ctest (after: T14)
+- [ ] T16 Add install rules, the CMake config package, the pkg-config file and packages.klisp-capi in flake.nix (after: T14)
+- [ ] T17 Add CI for klisp-capi on ubuntu-latest and macos-latest: header drift check, C++17 builds with -fno-exceptions under clang and gcc, sanitizer ctest (after: T16)
+- [ ] T18 Write docs/guide/c-api.md with snippets compiled in CI, link it from docs/guide/SUMMARY.md and README.md (after: T14)
+- [ ] G1 Run the Objective check: sanitized CMake build, ctest, host_app_cpp and host_app_c against host_app.expected, diagnostic case (after: T14)
+- [ ] G2 Run cargo test --manifest-path klisp-capi/Cargo.toml: forced panic, ABI mismatch, Dialect Send + Sync, reentrant loader and budget callback (after: T11)
+- [ ] G3 Regenerate klisp.h with cbindgen into tmp/ and diff against the committed header (after: T17)
+- [ ] G4 Run cargo tree -p klisp -e normal --depth 1, the unsafe and extern search over src, and the core codec round-trip and journal-unchanged test (after: T11)
+- [ ] G5 Check C++17 -fno-exceptions -Wall -Wextra -Werror under clang and gcc, and G1 passing in CI on ubuntu-latest and macos-latest (after: T17)
+- [ ] G6 Build klisp-capi with --no-default-features and check header macros against klisp_features() (after: T11)
+- [ ] G7 Install to tmp/prefix, build find_package and pkg-config consumers, nix build .#klisp-capi (after: T16)
+- [ ] G8 Run the ctest suite on a thread of exactly KLISP_MIN_STACK_BYTES, including the deeply nested value case (after: T15)
+- [ ] G9 Check that every snippet in docs/guide/c-api.md compiles in CI (after: T18)
