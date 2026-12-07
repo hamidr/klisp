@@ -8,7 +8,7 @@ summary: Close five host gaps: free-symbol discovery, syntax spans, prelude/name
 depends_on: [PRD-001]
 supersedes: []
 superseded_by: []
-phases_total: 3
+phases_total: 5
 phases_done: 0
 ---
 
@@ -172,3 +172,11 @@ force hosts to reimplement knowledge that `klisp` already owns:
    no direct slice in the original source. Returning an optional range (`None`
    for macro-synthesized nodes) avoids misleading zero-length offsets at byte
    0; confirm whether any caller needs a non-optional fallback span.
+
+## Tasks
+
+- [ ] T1 Expose source byte spans on Syntax preserving structural equality
+- [ ] T2 Add dialect prelude macro-name introspection and enforce reserve_names uniformly in declare_with and declare_module
+- [ ] T3 Add dialect-aware free-symbol discovery tolerating unresolved external type hints
+- [ ] T4 Add order-independent multi-source helper compilation with per-source Diagnostic attribution
+- [ ] T5 Adopt lazyflow 0.15 and wire shared live host Budget across klisp-lazyflow operators, VM calls, and accumulators
