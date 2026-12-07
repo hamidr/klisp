@@ -45,11 +45,20 @@ pub struct klisp_dialect {
 }
 
 impl klisp_dialect {
-    // TODO: the declare entry points of ADR-031 T7 read this; drop the allow then.
-    #[allow(dead_code)]
     pub(crate) fn dialect(&self) -> &Dialect {
         &self.dialect
     }
+}
+
+/// Borrows the dialect behind a handle, refusing null as `dialect is null`.
+///
+/// # Safety
+///
+/// `dialect` is null or a live dialect handle that stays alive for `'a`.
+pub(crate) unsafe fn dialect_arg<'a>(
+    dialect: *const klisp_dialect,
+) -> Result<&'a Dialect, klisp_error> {
+    unsafe { handle_arg(dialect, "dialect") }.map(klisp_dialect::dialect)
 }
 
 /// Borrows the builder behind a handle for a change, refusing null as

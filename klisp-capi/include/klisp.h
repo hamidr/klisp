@@ -78,6 +78,19 @@
 #define KLISP_DEFAULT_MAX_NESTING 100
 
 /**
+ * A type-checked function compiled to bytecode by a `klisp_declare*`
+ * call or read from a `klisp_module`. Opaque, immutable and
+ * reference-counted: the caller owns every handle a call returns and
+ * releases it with `klisp_compiled_fn_free`; `klisp_compiled_fn_clone`
+ * adds a reference without copying. Threads may read, clone and free
+ * handles to the same function concurrently; only freeing a handle must
+ * not race with a use of that same handle. Text views borrowed from a
+ * handle (its name and expanded source) stay valid until that handle is
+ * freed.
+ */
+typedef struct klisp_compiled_fn klisp_compiled_fn;
+
+/**
  * An immutable dialect made by `klisp_dialect_build`, which every
  * `declare` call takes. Opaque and reference-counted: the caller owns each
  * handle a call returns and releases it with `klisp_dialect_free`;
@@ -118,6 +131,22 @@ typedef struct klisp_error klisp_error;
  * refuses the include.
  */
 typedef struct klisp_loader_result klisp_loader_result;
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * A compiled module of named functions declared with
+ * `klisp_declare_module` (`modules` feature). Opaque, immutable and
+ * reference-counted: the caller owns every handle a call returns and
+ * releases it with `klisp_module_free`; `klisp_module_clone` adds a
+ * reference without copying. Only the module's boundary-typed functions
+ * are listed, ordered by name; the functions read from it are new
+ * `klisp_compiled_fn` handles that outlive it. Threads may read, clone and
+ * free handles to the same module concurrently; only freeing a handle
+ * must not race with a use of that same handle. Text views borrowed from
+ * a handle stay valid until that handle is freed.
+ */
+typedef struct klisp_module klisp_module;
 #endif
 
 /**
@@ -586,6 +615,168 @@ uint32_t klisp_abi_version(void);
 uint32_t klisp_features(void);
 
 /**
+ * Writes the function's declared name to `*out_text` and its length in
+ * bytes to `*out_len`: UTF-8, borrowed from `function` until that handle
+ * is freed, not NUL-terminated. On failure writes `NULL` and 0 to the
+ * non-null outputs.
+ *
+ * Like every `klisp_compiled_fn_get_*` accessor: a null argument returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`, and `*out_error` receives a new
+ * `klisp_error` on failure and `NULL` on success when `out_error` is not
+ * null.
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. `out_text`,
+ * `out_len` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_get_name(const klisp_compiled_fn *function,
+                                        const char **out_text,
+                                        size_t *out_len,
+                                        klisp_error **out_error);
+
+/**
+ * Writes a new handle to the function's inferred signature (parameter
+ * types, return type and effects row) to `*out_signature`; the caller
+ * frees it with `klisp_signature_free`. It outlives `function`.
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. `out_signature`
+ * and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_get_signature(const klisp_compiled_fn *function,
+                                             klisp_signature **out_signature,
+                                             klisp_error **out_error);
+
+/**
+ * Writes the function's definition as macro-free klisp source to
+ * `*out_text` and its length in bytes to `*out_len`: UTF-8, borrowed from
+ * `function` until that handle is freed, not NUL-terminated. Declaring
+ * this text again needs no macro prelude and normally yields the same
+ * signature and behavior (`CompiledFn::expanded`).
+ *
+ * # Safety
+ *
+ * `function` is null or a live compiled function handle. `out_text`,
+ * `out_len` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_get_expanded(const klisp_compiled_fn *function,
+                                            const char **out_text,
+                                            size_t *out_len,
+                                            klisp_error **out_error);
+
+/**
+ * Returns a new handle to the same compiled function, adding a reference
+ * without copying; free it with `klisp_compiled_fn_free`. The returned
+ * pointer may equal `function`. Returns `NULL` when `function` is null.
+ *
+ * # Safety
+ *
+ * `function` is null or a live handle from this library, not yet freed.
+ */
+klisp_compiled_fn *klisp_compiled_fn_clone(const klisp_compiled_fn *function);
+
+/**
+ * Releases one handle to a compiled function. The function and the views
+ * borrowed from it are freed with its last handle; signatures read from
+ * it stay valid. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `function` is null or a handle from this library that is not freed
+ * again and not used after this call.
+ */
+void klisp_compiled_fn_free(klisp_compiled_fn *function);
+
+/**
+ * Declares and type-checks a pure function under the empty dialect, as
+ * `klisp::declare` does: `name_len` bytes of UTF-8 at `name` name it and
+ * `source_len` bytes of UTF-8 at `source` hold its definition, both
+ * borrowed for the call only. Writes the compiled function to `*out_fn`;
+ * the caller frees it with `klisp_compiled_fn_free`.
+ *
+ * Source klisp rejects returns `KLISP_STATUS_DIAGNOSTIC` with an error
+ * carrying the message, the 1-based line and column when known, and the
+ * source it is attributed to (`klisp_error_get_source`) for errors inside
+ * an include or helper. A null pointer with a non-zero length, invalid
+ * UTF-8 or a null `out_fn` returns `KLISP_STATUS_INVALID_ARGUMENT`. On
+ * failure a non-null `out_fn` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `name` and `source` are null or valid for reading `name_len` and
+ * `source_len` bytes. `out_fn` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_declare(const char *name,
+                           size_t name_len,
+                           const char *source,
+                           size_t source_len,
+                           klisp_compiled_fn **out_fn,
+                           klisp_error **out_error);
+
+/**
+ * Declares and type-checks a function under `dialect`, as
+ * `klisp::declare_with` does: the dialect's source and expansion limits,
+ * macro preludes, reserved names and include loader apply. The loader
+ * runs on the calling thread during this call. Arguments, outputs and
+ * failures are as for `klisp_declare`; a null `dialect` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. `name`, `source`, `out_fn`
+ * and `out_error` are as for `klisp_declare`.
+ */
+klisp_status klisp_declare_with(const klisp_dialect *dialect,
+                                const char *name,
+                                size_t name_len,
+                                const char *source,
+                                size_t source_len,
+                                klisp_compiled_fn **out_fn,
+                                klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Declares the target function `name` from `source` under `dialect`
+ * alongside `helper_count` named helper functions, as
+ * `klisp::declare_with_helpers` does (`modules` feature): helper `i` is
+ * named by the `helper_name_lens[i]` UTF-8 bytes at `helper_names[i]` and
+ * defined by the `helper_source_lens[i]` UTF-8 bytes at
+ * `helper_sources[i]`, all borrowed for the call only. Helpers may come
+ * in any order, call each other and the target, and stay polymorphic;
+ * the target must infer a host signature, and only it is returned.
+ *
+ * A diagnostic inside a helper is attributed to that helper's name
+ * (`klisp_error_get_source`), with a line and column within its own
+ * source. The arrays may be null when `helper_count` is 0. A null array,
+ * a null name or source with a non-zero length, or invalid UTF-8 returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` naming it, such as `helper_sources[1]`.
+ * Other arguments, outputs and failures are as for `klisp_declare_with`.
+ *
+ * # Safety
+ *
+ * As for `klisp_declare_with`. When `helper_count` is not 0, each of the
+ * four arrays is null or valid for reading `helper_count` items, and each
+ * `helper_names[i]` and `helper_sources[i]` is null or valid for reading
+ * its length in bytes.
+ */
+klisp_status klisp_declare_with_helpers(const klisp_dialect *dialect,
+                                        const char *name,
+                                        size_t name_len,
+                                        const char *source,
+                                        size_t source_len,
+                                        const char *const *helper_names,
+                                        const size_t *helper_name_lens,
+                                        const char *const *helper_sources,
+                                        const size_t *helper_source_lens,
+                                        size_t helper_count,
+                                        klisp_compiled_fn **out_fn,
+                                        klisp_error **out_error);
+#endif
+
+/**
  * Creates an empty dialect builder: klisp's default source and expansion
  * limits, no preludes, no reserved names, no include loader. Writes it to
  * `*out_builder`; the caller frees it with `klisp_dialect_builder_free`.
@@ -1025,6 +1216,157 @@ klisp_status klisp_loader_result_set_error(klisp_loader_result *result,
                                            const char *message,
                                            size_t len,
                                            klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Declares a module of named functions from `source` under `dialect`, as
+ * `klisp::declare_module` does: `name_len` bytes of UTF-8 at `name` name
+ * the module and `source_len` bytes of UTF-8 at `source` hold its `def`
+ * forms, both borrowed for the call only. Writes the module to
+ * `*out_module`; the caller frees it with `klisp_module_free`.
+ *
+ * Source klisp rejects returns `KLISP_STATUS_DIAGNOSTIC` with an error
+ * carrying the message, the line and column when known, and the source it
+ * is attributed to: the module name or an include target. A null
+ * `dialect` or `out_module`, a null pointer with a non-zero length or
+ * invalid UTF-8 returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a
+ * non-null `out_module` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. `name` and `source` are null
+ * or valid for reading `name_len` and `source_len` bytes. `out_module` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_declare_module(const klisp_dialect *dialect,
+                                  const char *name,
+                                  size_t name_len,
+                                  const char *source,
+                                  size_t source_len,
+                                  klisp_module **out_module,
+                                  klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Writes the module's name to `*out_text` and its length in bytes to
+ * `*out_len`: UTF-8, borrowed from `module` until that handle is freed,
+ * not NUL-terminated. On failure writes `NULL` and 0 to the non-null
+ * outputs.
+ *
+ * Like every `klisp_module_get_*` accessor: a null argument or an index
+ * past the end returns `KLISP_STATUS_INVALID_ARGUMENT`, and `*out_error`
+ * receives a new `klisp_error` on failure and `NULL` on success when
+ * `out_error` is not null.
+ *
+ * # Safety
+ *
+ * `module` is null or a live module handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_module_get_name(const klisp_module *module,
+                                   const char **out_text,
+                                   size_t *out_len,
+                                   klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Writes the number of the module's boundary-typed functions to `*out`
+ * (0 on failure).
+ *
+ * # Safety
+ *
+ * `module` is null or a live module handle. `out` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_module_get_function_count(const klisp_module *module,
+                                             size_t *out,
+                                             klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Writes the name of function `index`, in name order, to `*out_text` and
+ * its length in bytes to `*out_len`: UTF-8, borrowed from `module` until
+ * that handle is freed, not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `module` is null or a live module handle. `out_text`, `out_len` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_module_get_function_name(const klisp_module *module,
+                                            size_t index,
+                                            const char **out_text,
+                                            size_t *out_len,
+                                            klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Writes a new handle to function `index`, in name order, to `*out_fn`;
+ * the caller frees it with `klisp_compiled_fn_free`. It shares the
+ * compiled code with the module and outlives it.
+ *
+ * # Safety
+ *
+ * `module` is null or a live module handle. `out_fn` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_module_get_function(const klisp_module *module,
+                                       size_t index,
+                                       klisp_compiled_fn **out_fn,
+                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Writes a new handle to the function named by the `name_len` UTF-8 bytes
+ * at `name` to `*out_fn`; the caller frees it with
+ * `klisp_compiled_fn_free`. A name the module does not list returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`, as do module-private helpers, which
+ * are not boundary-typed.
+ *
+ * # Safety
+ *
+ * `module` is null or a live module handle. `name` is null or valid for
+ * reading `name_len` bytes. `out_fn` and `out_error` are null or valid for
+ * one write each.
+ */
+klisp_status klisp_module_get_function_by_name(const klisp_module *module,
+                                               const char *name,
+                                               size_t name_len,
+                                               klisp_compiled_fn **out_fn,
+                                               klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Returns a new handle to the same module, adding a reference without
+ * copying; free it with `klisp_module_free`. The returned pointer may
+ * equal `module`. Returns `NULL` when `module` is null.
+ *
+ * # Safety
+ *
+ * `module` is null or a live handle from this library, not yet freed.
+ */
+klisp_module *klisp_module_clone(const klisp_module *module);
+#endif
+
+#if defined(KLISP_FEATURE_MODULES)
+/**
+ * Releases one handle to a module. The module and the views borrowed from
+ * it are freed with its last handle; functions read from it stay valid.
+ * Null is a no-op.
+ *
+ * # Safety
+ *
+ * `module` is null or a handle from this library that is not freed again
+ * and not used after this call.
+ */
+void klisp_module_free(klisp_module *module);
 #endif
 
 /**

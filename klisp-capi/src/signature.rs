@@ -21,13 +21,6 @@ pub struct klisp_signature {
 }
 
 impl klisp_signature {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "T7 hands out the signatures of compiled functions"
-        )
-    )]
     pub(crate) fn into_raw(signature: Signature) -> *mut klisp_signature {
         Box::into_raw(Box::new(klisp_signature { signature }))
     }

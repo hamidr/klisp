@@ -9,6 +9,8 @@
 
 mod args;
 mod build_info;
+mod compiled_fn;
+mod declare;
 mod dialect;
 mod dialect_set;
 mod error;
@@ -16,6 +18,8 @@ mod guard;
 mod handle;
 #[cfg(feature = "include")]
 mod loader;
+#[cfg(feature = "modules")]
+mod module;
 mod out;
 mod signature;
 mod status;
@@ -34,6 +38,13 @@ pub use build_info::{
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES, klisp_abi_version,
     klisp_features,
 };
+pub use compiled_fn::{
+    klisp_compiled_fn, klisp_compiled_fn_clone, klisp_compiled_fn_free,
+    klisp_compiled_fn_get_expanded, klisp_compiled_fn_get_name, klisp_compiled_fn_get_signature,
+};
+#[cfg(feature = "modules")]
+pub use declare::klisp_declare_with_helpers;
+pub use declare::{klisp_declare, klisp_declare_with};
 pub use dialect::{
     klisp_dialect, klisp_dialect_build, klisp_dialect_builder, klisp_dialect_builder_free,
     klisp_dialect_builder_new, klisp_dialect_clone, klisp_dialect_free,
@@ -71,6 +82,12 @@ pub use error::{
 pub use loader::{
     klisp_dialect_builder_set_loader, klisp_loader_fn, klisp_loader_result,
     klisp_loader_result_set_error, klisp_loader_result_set_text, klisp_user_data_free_fn,
+};
+#[cfg(feature = "modules")]
+pub use module::{
+    klisp_declare_module, klisp_module, klisp_module_clone, klisp_module_free,
+    klisp_module_get_function, klisp_module_get_function_by_name, klisp_module_get_function_count,
+    klisp_module_get_function_name, klisp_module_get_name,
 };
 pub use signature::{
     klisp_signature, klisp_signature_free, klisp_signature_get_fail,

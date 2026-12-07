@@ -46,6 +46,23 @@ pub(crate) unsafe fn text_arg<'a>(
         .map_err(|_| klisp_error::invalid_argument(format!("{what} is not valid UTF-8")))
 }
 
+/// Borrows a declaration's `name` and `source` text, each refused as by
+/// [`text_arg`] under its own name.
+///
+/// # Safety
+///
+/// As for [`text_arg`] over each of `name` and `source`.
+pub(crate) unsafe fn declaration_arg<'a>(
+    name: *const c_char,
+    name_len: usize,
+    source: *const c_char,
+    source_len: usize,
+) -> Result<(&'a str, &'a str), klisp_error> {
+    let name = unsafe { text_arg(name, name_len, "name") }?;
+    let source = unsafe { text_arg(source, source_len, "source") }?;
+    Ok((name, source))
+}
+
 /// Borrows `len` UTF-8 names given as pointer plus length: name `i` is the
 /// `lens[i]` bytes at `names[i]`. The two arrays, named `{noun}s` and
 /// `{noun}_lens` in errors, are checked now; each name is read only when the

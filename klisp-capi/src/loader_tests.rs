@@ -6,20 +6,26 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use super::*;
-use crate::dialect::tests::{Builder, Built, declared, refused, succeeds};
+use crate::compiled_fn::tests::Failure;
+use crate::declare::tests::declared_with;
+use crate::dialect::tests::{Builder, Built, refused, succeeds};
 use crate::dialect::{
     klisp_dialect_build, klisp_dialect_builder_free, klisp_dialect_builder_new, klisp_dialect_clone,
 };
 use crate::dialect_set::klisp_dialect_builder_set_source_limits;
-use crate::status::{KLISP_STATUS_DIAGNOSTIC, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_OK};
+use crate::guard::status_guard;
+use crate::status::{
+    KLISP_STATUS_DIAGNOSTIC, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
+};
 use crate::string::{klisp_string_free, klisp_string_get_text};
 use crate::value::klisp_value_free;
 use crate::value_edn::klisp_value_to_edn;
-use crate::value_new::klisp_value_new_int;
+use crate::value_new::{klisp_value_new_int, klisp_value_new_text};
 
 type Load = unsafe extern "C" fn(*mut c_void, *const c_char, usize, *mut klisp_loader_result);
 
 const TYPES: &str = "(deftype Num int)";
+const BROKEN_TYPES: &str = "(deftype Num int)\n(deftype Bad (nope int))";
 const USES_TYPES: &str = r#"(include "types.klisp") (fn ^Num [^Num x] x)"#;
 
 #[derive(Default)]
@@ -81,10 +87,10 @@ unsafe extern "C" fn serve_types(
 ) {
     let host = unsafe { host(user_data) };
     let name = host.record(name, name_len);
-    let status = if name == "types.klisp" {
-        unsafe { set_text(result, TYPES.as_bytes()) }
-    } else {
-        unsafe { set_error(result, &format!("no file named {name}")) }
+    let status = match name.as_str() {
+        "types.klisp" => unsafe { set_text(result, TYPES.as_bytes()) },
+        "broken.klisp" => unsafe { set_text(result, BROKEN_TYPES.as_bytes()) },
+        _ => unsafe { set_error(result, &format!("no file named {name}")) },
     };
     host.push_status(status);
 }
@@ -165,6 +171,12 @@ fn reenter_dialect() -> String {
     inner
         .declare("(fn [^int x] (* x 2))")
         .unwrap_or_else(|message| message)
+}
+
+fn declared(dialect: &klisp::Dialect, source: &str) -> Result<String, String> {
+    klisp::declare_with(dialect, "f", source)
+        .map(|compiled| compiled.signature().to_string())
+        .map_err(|diagnostic| diagnostic.message)
 }
 
 unsafe extern "C" fn count_free(user_data: *mut c_void) {
@@ -414,4 +426,109 @@ fn given_a_loader_that_reenters_klisp_when_declaring_then_both_the_inner_and_out
         *installed.host().reentered.lock().unwrap(),
         vec!["41".to_string(), "(int) -> int".to_string()]
     );
+}
+
+unsafe extern "C" fn nest_guarded_calls(
+    user_data: *mut c_void,
+    name: *const c_char,
+    name_len: usize,
+    result: *mut klisp_loader_result,
+) {
+    let host = unsafe { host(user_data) };
+    let mut value = ptr::null_mut();
+    host.push_status(unsafe {
+        klisp_value_new_text(c"hi".as_ptr(), 2, &mut value, ptr::null_mut())
+    });
+    unsafe { klisp_value_free(value) };
+    let mut error = ptr::null_mut();
+    host.push_status(unsafe {
+        status_guard(&mut error, || -> Result<(), klisp_error> {
+            panic!("forced inner panic")
+        })
+    });
+    let message = unsafe { &*error }.message_text().to_string();
+    unsafe { crate::error::klisp_error_free(error) };
+    host.reentered.lock().unwrap().push(message);
+    unsafe { serve_types(user_data, name, name_len, result) };
+}
+
+#[test]
+fn given_a_c_loader_driven_through_declare_with_when_it_includes_then_the_c_entry_point_compiles_it()
+ {
+    let (built, installed) = built_with(serve_types);
+    let compiled = declared_with(&built, "uses_types", USES_TYPES.as_bytes()).unwrap();
+    assert_eq!(compiled.name(), "uses_types");
+    assert_eq!(compiled.signature_text(), "(int) -> int");
+    assert_eq!(installed.host().calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn given_an_include_with_a_type_error_when_declared_then_the_diagnostic_is_attributed_to_the_include()
+ {
+    let (built, _installed) = built_with(serve_types);
+    let source = r#"(include "broken.klisp") (fn [] 1)"#;
+    let failure = declared_with(&built, "f", source.as_bytes()).err().unwrap();
+    let rust = klisp::declare_with(built.dialect(), "f", source)
+        .err()
+        .unwrap();
+    assert_eq!(failure, Failure::of(rust));
+    assert_eq!(failure.status, KLISP_STATUS_DIAGNOSTIC);
+    assert_eq!(failure.source.as_deref(), Some("broken.klisp"));
+    assert_eq!(failure.position.map(|(line, _)| line), Some(2));
+}
+
+#[test]
+fn given_a_loader_whose_nested_guarded_call_panics_when_declaring_then_only_the_inner_call_reports_it()
+ {
+    let (built, installed) = built_with(nest_guarded_calls);
+    assert_eq!(built.declare(USES_TYPES), Ok("(int) -> int".to_string()));
+    let host = installed.host();
+    assert_eq!(
+        *host.statuses.lock().unwrap(),
+        vec![KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_OK]
+    );
+    assert_eq!(*host.reentered.lock().unwrap(), vec!["forced inner panic"]);
+    assert_eq!(built.declare(USES_TYPES), Ok("(int) -> int".to_string()));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_a_c_loader_when_a_module_includes_types_then_its_functions_use_them() {
+    let (built, installed) = built_with(serve_types);
+    let source = r#"(include "types.klisp") (def twice (fn ^Num [^Num x] (* x 2)))"#;
+    let owned = crate::module::tests::module(&built, b"m", source.as_bytes()).unwrap();
+    assert_eq!(owned.count(), 1);
+    assert_eq!(owned.function(0).unwrap().signature_text(), "(int) -> int");
+    assert_eq!(installed.host().calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(feature = "fs-loader")]
+#[test]
+fn given_a_c_loader_when_the_fs_loader_replaces_it_then_its_user_data_is_freed_once_and_files_are_read()
+ {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tmp")
+        .join(format!("capi_fs_replaces_c_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("types.klisp"), "(deftype Num float)\n").unwrap();
+    let builder = Builder::new();
+    let installed = install(&builder, serve_types);
+    let root_text = root.to_str().unwrap();
+    succeeds(|error| unsafe {
+        crate::dialect_set::klisp_dialect_builder_set_fs_loader(
+            builder.ptr(),
+            root_text.as_ptr().cast(),
+            root_text.len(),
+            error,
+        )
+    });
+    assert_eq!(installed.frees(), 1);
+    let built = builder.build();
+    let declared = built.declare(USES_TYPES);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(declared, Ok("(float) -> float".to_string()));
+    drop(built);
+    drop(builder);
+    assert_eq!(installed.frees(), 1);
 }

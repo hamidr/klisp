@@ -1,7 +1,7 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use klisp::{DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES, Dialect, declare_with};
+use klisp::{DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES, Dialect};
 
 use super::*;
 use crate::dialect_set::*;
@@ -44,7 +44,9 @@ impl Built {
     }
 
     pub(crate) fn declare(&self, source: &str) -> Result<String, String> {
-        declared(self.dialect(), source)
+        crate::declare::tests::declared_with(self, "f", source.as_bytes())
+            .map(|compiled| compiled.signature_text())
+            .map_err(|failure| failure.message)
     }
 }
 
@@ -52,12 +54,6 @@ impl Drop for Built {
     fn drop(&mut self) {
         unsafe { klisp_dialect_free(self.0) };
     }
-}
-
-pub(crate) fn declared(dialect: &Dialect, source: &str) -> Result<String, String> {
-    declare_with(dialect, "f", source)
-        .map(|compiled| compiled.signature().to_string())
-        .map_err(|diagnostic| diagnostic.message)
 }
 
 pub(crate) fn succeeds(call: impl FnOnce(*mut *mut klisp_error) -> klisp_status) {
