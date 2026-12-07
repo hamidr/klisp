@@ -1,7 +1,7 @@
 ---
 id: ADR-031
 title: C ABI and header-only C++ wrapper for non-Rust hosts
-status: proposed
+status: accepted
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Add a klisp-capi crate exposing a stable-per-version C ABI plus a header-only C++17 wrapper for non-Rust hosts
@@ -146,7 +146,7 @@ header-only `klisp.hpp`.
 - Type descriptors as text (`"(list int)"`): needs a command-type parser klisp lacks; `Any` and open records have no syntax.
 - A separate product record (a new PRD depending on PRD-001): this ADR's Demand carries the product reason instead; no PRD is written.
 - Widening PRD-001's users to non-Rust hosts: PRD-001 is accepted with every phase done, and reopening it mixes finished work with new scope.
-- Accepting the `host_app` port as the only validating consumer: a design checked only by its authors can miss real host demands.
+- Naming a real C++ host before accepting: none exists yet, and waiting would block the work indefinitely.
 - A second self-written reference host (a C++ REPL): more scope without an outside consumer.
 - Rust names verbatim in C (`klisp_CompiledFn_call`): mixed case is unusual in C, and C++ would see two spellings of one type.
 - A short `kl_` prefix: more likely to collide in a host's global namespace.
@@ -180,6 +180,8 @@ header-only `klisp.hpp`.
 - `unsafe` code now exists in the repository, confined to `klisp-capi/`.
 - The `Value` text form becomes public core API, bound to the journal's versioned
   text format: changing one changes the other, and Rust hosts gain it too.
+- The `host_app` port is the only validating consumer; the first real host may
+  reshape the ABI before 1.0, which the 0.x ABI promise allows.
 - A C host inherits Rust's stack-overflow abort: deep values or calls on a
   host thread below `KLISP_MIN_STACK_BYTES` end the process rather than
   return a status; the number must be re-measured when recursion changes.
@@ -196,7 +198,3 @@ header-only `klisp.hpp`.
 - G7 Packaging: `cmake --install` to `tmp/prefix`, then a consumer project using `find_package(klisp)` and one using `pkg-config --cflags --libs klisp` both build and run; `nix build .#klisp-capi` yields the libraries and headers.
 - G8 Stack floor: the ctest suite run with every call on a thread of exactly `KLISP_MIN_STACK_BYTES` passes, including a deeply nested value built, compared, encoded and dropped.
 - G9 Docs: every snippet in `docs/guide/c-api.md` compiles in CI.
-
-## Open questions
-
-- Blocks acceptance: name the first real C++ host and the part of the surface it needs; the Objective and the Surface item are re-checked against it before this ADR is accepted.
