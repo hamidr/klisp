@@ -364,6 +364,20 @@ pub(crate) fn resolve_type_aliases(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
 ) -> Res<TypeAliases> {
+    resolve_type_aliases_in(defs, reserved, false)
+}
+
+#[cfg(feature = "include")]
+pub(crate) fn resolve_type_aliases_permissive(defs: &[(String, Syntax)]) -> Res<TypeAliases> {
+    resolve_type_aliases_in(defs, &BTreeSet::new(), true)
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+fn resolve_type_aliases_in(
+    defs: &[(String, Syntax)],
+    reserved: &BTreeSet<String>,
+    permissive: bool,
+) -> Res<TypeAliases> {
     if defs.is_empty() {
         return Ok(TypeAliases::new());
     }
@@ -396,7 +410,7 @@ pub(crate) fn resolve_type_aliases(
         raw: &raw,
         visiting: Vec::new(),
         resolved: TypeAliases::new(),
-        permissive: false,
+        permissive,
     };
     for (name, (_, name_pos)) in &raw {
         resolve_alias(name, *name_pos, &mut env)?;
@@ -528,7 +542,6 @@ pub(crate) fn lower_form_with_aliases(
     Ok(lambda)
 }
 
-#[allow(dead_code)]
 pub(crate) fn collect_free_symbols(node: &Syntax, aliases: &TypeAliases) -> Res<BTreeSet<String>> {
     let (_, free) = lower_form_in(node, aliases, Reservation::none(), true)?;
     Ok(free)

@@ -33,6 +33,8 @@ mod call_tests;
 mod core_tests;
 #[cfg(test)]
 mod effects_tests;
+#[cfg(test)]
+mod free_symbols_tests;
 #[cfg(all(test, feature = "io"))]
 mod io_tests;
 #[cfg(test)]
@@ -401,19 +403,21 @@ pub(crate) fn compile_core(name: &str, source: &str) -> Result<Core, Diagnostic>
 }
 
 #[allow(unused_variables)]
-pub(crate) fn compile_core_with(
+fn expand_declaration(
     dialect: &Dialect,
     name: &str,
     source: &str,
-) -> Result<Core, Diagnostic> {
-    #[cfg(test)]
-    lower::bump_reads();
-    let reservation = lower::Reservation::new(&dialect.reserved_names, name);
-    reservation.check(name, Pos { line: 1, col: 1 })?;
+    reserved: &std::collections::BTreeSet<String>,
+    permissive_types: bool,
+) -> Result<(Syntax, lower::TypeAliases), Diagnostic> {
     #[cfg(feature = "include")]
-    let (expanded_node, lambda) = {
-        let parsed = module::parse_declaration_with_includes(dialect, name, source)?;
-        let aliases = lower::resolve_type_aliases(&parsed.type_defs, &dialect.reserved_names)?;
+    {
+        let parsed = module::parse_declaration_with_includes(dialect, name, source, reserved)?;
+        let aliases = if permissive_types {
+            lower::resolve_type_aliases_permissive(&parsed.type_defs)?
+        } else {
+            lower::resolve_type_aliases(&parsed.type_defs, reserved)?
+        };
         #[cfg(feature = "macros")]
         let expanded_node = {
             if dialect.forbid_user_macros {
@@ -433,18 +437,17 @@ pub(crate) fn compile_core_with(
             macros::expand_reserving(
                 &dialect.preludes,
                 parsed.macro_defs.iter().map(|(s, d)| (s.as_str(), d)),
-                &dialect.reserved_names,
+                reserved,
                 parsed.body,
                 dialect.expansion_limits,
             )?
         };
         #[cfg(not(feature = "macros"))]
         let expanded_node = parsed.body;
-        let lambda = lower::lower_form_with_aliases(&expanded_node, &aliases, reservation)?;
-        (expanded_node, lambda)
-    };
+        Ok((expanded_node, aliases))
+    }
     #[cfg(not(feature = "include"))]
-    let (expanded_node, lambda) = {
+    {
         #[cfg(feature = "macros")]
         let expanded_node = {
             let (local_defs, body) = syntax::parse_declaration_forms_with(
@@ -466,6 +469,7 @@ pub(crate) fn compile_core_with(
                     ));
                 }
             }
+            let reservation = lower::Reservation::new(reserved, name);
             for mform in &local_defs {
                 if let syntax::SyntaxKind::List(items) = &mform.kind {
                     if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
@@ -476,20 +480,30 @@ pub(crate) fn compile_core_with(
             macros::expand_reserving(
                 &dialect.preludes,
                 local_defs.iter().map(|d| (name, d)),
-                &dialect.reserved_names,
+                reserved,
                 body,
                 dialect.expansion_limits,
             )?
         };
         #[cfg(not(feature = "macros"))]
         let expanded_node = syntax::parse_form(source, dialect.source_limits)?;
-        let lambda = lower::lower_form_with_aliases(
-            &expanded_node,
-            &lower::TypeAliases::new(),
-            reservation,
-        )?;
-        (expanded_node, lambda)
-    };
+        Ok((expanded_node, lower::TypeAliases::new()))
+    }
+}
+
+#[allow(unused_variables)]
+pub(crate) fn compile_core_with(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+) -> Result<Core, Diagnostic> {
+    #[cfg(test)]
+    lower::bump_reads();
+    let reservation = lower::Reservation::new(&dialect.reserved_names, name);
+    reservation.check(name, Pos { line: 1, col: 1 })?;
+    let (expanded_node, aliases) =
+        expand_declaration(dialect, name, source, &dialect.reserved_names, false)?;
+    let lambda = lower::lower_form_with_aliases(&expanded_node, &aliases, reservation)?;
     let expanded = syntax::format_syntax(&expanded_node);
     let inferred = typer::check_lambda(
         name,
@@ -615,6 +629,58 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
 /// ```
 pub fn special_forms() -> impl Iterator<Item = &'static str> {
     lower::SPECIAL_FORMS.iter().copied()
+}
+
+/// Discovers unbound value/function symbols referenced by a single-function
+/// declaration under `dialect`.
+///
+/// Accepts the same single-function declaration shape as [`declare_with`]
+/// (a function or role form plus optional `include` and `defsyntax` when
+/// those features are enabled), enforces `dialect`'s `source_limits`,
+/// `expansion_limits` (`macros`), `forbid_user_macros` (`macros`), and
+/// `loader` (`include`), and skips `reserve_names` enforcement.
+///
+/// Unresolved external `^MyType` hints and unknown `ExternalEnum/Tag`
+/// patterns in `match` / `recover` are lowered permissively so catalog hosts
+/// can inspect a single function in isolation while still tracking payload
+/// bindings. Local bindings, special forms, [`builtin_names`], registered IO
+/// commands (`io`), pipe sources (`pipe`), in-scope `defdata` constructors
+/// (`include`), unevaluated `syntax/text` / `syntax/line` forms, and
+/// prelude-origin symbols from hygienic prelude macros (`macros`) are
+/// excluded. Self-recursive calls remain in the returned set raw.
+///
+/// ```
+/// use std::collections::BTreeSet;
+/// use klisp::{free_symbols, Dialect};
+///
+/// let source = r#"(fn [^Order ord]
+///   (let [sub (subtotal (:items ord))]
+///     (+ sub (apply_discount sub))))"#;
+/// let free = free_symbols(&Dialect::new(), source).expect("valid declaration");
+/// assert_eq!(
+///     free,
+///     BTreeSet::from(["apply_discount".to_string(), "subtotal".to_string()])
+/// );
+/// ```
+pub fn free_symbols(
+    dialect: &Dialect,
+    source: &str,
+) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
+    let empty = std::collections::BTreeSet::new();
+    let (expanded_node, aliases) = expand_declaration(dialect, "<source>", source, &empty, true)?;
+    let mut free = lower::collect_free_symbols(&expanded_node, &aliases)?;
+    for builtin in builtin_names() {
+        free.remove(builtin);
+    }
+    #[cfg(feature = "io")]
+    for cmd in &dialect.commands {
+        free.remove(cmd.name.as_str());
+    }
+    #[cfg(feature = "pipe")]
+    for src in &dialect.pipe_sources {
+        free.remove(src.name.as_str());
+    }
+    Ok(free)
 }
 
 /// Declares a pure function using the default empty [`Dialect`].

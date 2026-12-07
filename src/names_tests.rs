@@ -148,7 +148,7 @@ mod drift {
         ("macros.rs", include_str!("macros.rs")),
     ];
 
-    const HEAD_MATCHES: &[&str] = &["fn list_form(", "fn lower_form_with_aliases("];
+    const HEAD_MATCHES: &[&str] = &["fn list_form(", "fn lower_form_in("];
 
     const ITEM_STARTS: &[&str] = &[
         "\n    fn ",

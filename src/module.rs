@@ -88,10 +88,12 @@ struct SingleDeclState {
 }
 
 #[cfg(feature = "include")]
+#[cfg_attr(not(feature = "macros"), allow(unused_variables))]
 pub(crate) fn parse_declaration_with_includes(
     dialect: &Dialect,
     name: &str,
     source: &str,
+    reserved: &BTreeSet<String>,
 ) -> Result<ParsedDeclaration, Diagnostic> {
     let mut state = SingleDeclState {
         included: BTreeSet::new(),
@@ -130,8 +132,7 @@ pub(crate) fn parse_declaration_with_includes(
         for (src_name, mform) in state.macro_defs {
             if let syntax::SyntaxKind::List(items) = &mform.kind {
                 if let Some(syntax::SyntaxKind::Symbol(mname)) = items.get(1).map(|n| &n.kind) {
-                    lower::Reservation::new(&dialect.reserved_names, &src_name)
-                        .check(mname, mform.pos)?;
+                    lower::Reservation::new(reserved, &src_name).check(mname, mform.pos)?;
                     if let Some(prev_src) =
                         defined_owners.insert(Arc::clone(mname), src_name.clone())
                     {

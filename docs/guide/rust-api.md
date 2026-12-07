@@ -21,6 +21,16 @@ application. For full type signatures and rustdoc comments, run
 - `special_forms()`: every special form this build reads by name (`fn`,
   `let`, `if`, `match`, ... and, per feature, `def`, `deftype`, `defdata`,
   `include`, `defsyntax`).
+- `free_symbols(dialect, source) -> Result<BTreeSet<String>, Diagnostic>`:
+  discovers unbound value/function symbols referenced by a single-function
+  declaration under `dialect`. Enforces `source_limits`, `expansion_limits`
+  (`macros`), `forbid_user_macros` (`macros`), and `loader` (`include`) while
+  skipping `reserve_names`. Excludes locals, special forms, `builtin_names()`,
+  registered commands (`io`), pipe sources (`pipe`), in-scope `defdata`
+  constructors (`include`), unevaluated `syntax/text` / `syntax/line` forms,
+  and prelude-origin macro symbols (`macros`), while tolerating unresolved
+  external type hints and variant patterns and keeping self-recursive calls
+  raw.
 
 Prelude macros are not listed there: query them from
 `Dialect::prelude_macro_names()` (`macros`).
