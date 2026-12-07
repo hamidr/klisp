@@ -1,7 +1,7 @@
 ---
 id: ADR-028
 title: Dialect-aware free-symbol discovery via permissive lowering
-status: proposed
+status: accepted
 date: 2026-12-07
 status_date: 2026-12-07
 summary: Add klisp::free_symbols reusing Lower in permissive mode to report unbound value symbols without scope-walker drift
