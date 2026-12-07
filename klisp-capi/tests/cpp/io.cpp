@@ -306,20 +306,44 @@ static void given_a_function_needing_two_commands_when_stepped_one_at_a_time_the
   CHECK(is_text(last.value, "gold:low"));
 }
 
-static void given_a_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel() {
-  CompiledFn enrich = enrich_order();
-  Walked walked = walk_enrich(enrich);
-  std::uint64_t last = enrich.step(enrich_args(), walked.journal, Limits(), walked.spent).fuel_used;
+template <class LastStep>
+static void check_fuel_spent_bounds_the_last_step(std::uint64_t spent, LastStep &&last_step) {
+  std::uint64_t last = last_step(Limits()).fuel_used;
   Limits enough = OK(Limits::create());
-  OK(enough.set_fuel(walked.spent + last));
-  StepOutcome finished = enrich.step(enrich_args(), walked.journal, enough, walked.spent);
+  OK(enough.set_fuel(spent + last));
+  auto finished = last_step(enough);
   CHECK(finished.fuel_used == last);
   CHECK(is_text(OK(std::move(finished.result)).value, "gold:low"));
   Limits short_fuel = OK(Limits::create());
-  OK(short_fuel.set_fuel(walked.spent + last - 1));
-  StepOutcome starved = enrich.step(enrich_args(), walked.journal, short_fuel, walked.spent);
-  CHECK(starved.result.error().call_error() == CallError::Fuel);
+  OK(short_fuel.set_fuel(spent + last - 1));
+  auto starved = last_step(short_fuel);
+  CHECK(!starved.result && starved.result.error().call_error() == CallError::Fuel);
   CHECK(starved.fuel_used > 0);
+}
+
+static void given_a_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel() {
+  CompiledFn enrich = enrich_order();
+  Walked walked = walk_enrich(enrich);
+  check_fuel_spent_bounds_the_last_step(walked.spent, [&](const Limits &limits) {
+    return enrich.step(enrich_args(), walked.journal, limits, walked.spent);
+  });
+}
+
+static void given_a_cached_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel() {
+  CompiledFn enrich = enrich_order();
+  Walked walked = walk_enrich(enrich);
+  check_fuel_spent_bounds_the_last_step(walked.spent, [&](const Limits &limits) {
+    IoCache cache = OK(IoCache::create());
+    return enrich.step_cached(enrich_args(), walked.journal, cache, limits, walked.spent);
+  });
+}
+
+static void given_a_batch_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel() {
+  CompiledFn enrich = enrich_order();
+  Walked walked = walk_enrich(enrich);
+  check_fuel_spent_bounds_the_last_step(walked.spent, [&](const Limits &limits) {
+    return enrich.step_batch(enrich_args(), walked.journal, limits, walked.spent);
+  });
 }
 
 static void given_a_journal_naming_another_command_when_stepped_then_it_fails_with_journal() {
@@ -423,6 +447,8 @@ int main() {
   RUN(given_a_filled_cache_restored_from_text_when_resumed_then_it_uses_less_fuel_than_a_replay);
   RUN(given_a_function_needing_two_commands_when_stepped_one_at_a_time_then_it_is_done);
   RUN(given_a_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel);
+  RUN(given_a_cached_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel);
+  RUN(given_a_batch_chain_whose_fuel_runs_out_on_its_last_step_then_that_step_fails_with_fuel);
   RUN(given_a_journal_naming_another_command_when_stepped_then_it_fails_with_journal);
   RUN(given_max_steps_below_the_commands_needed_when_stepped_then_it_fails_with_steps);
   RUN(given_a_command_error_with_no_recover_when_stepped_then_the_fail_escapes_with_its_value);

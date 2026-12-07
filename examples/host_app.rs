@@ -9,7 +9,7 @@
     feature = "modules",
     feature = "include"
 ))]
-mod app {
+pub mod app {
     use klisp::{
         declare_module, BatchStepResult, BoundaryType, Budget, BudgetExceeded, CallError,
         ChainLimits, CommandSig, CommandType, CompiledFn, Dialect, IndexedCommand, IoCache,
