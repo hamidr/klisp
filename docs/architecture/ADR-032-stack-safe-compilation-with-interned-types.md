@@ -298,7 +298,7 @@ depend on it.
 - [x] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
 - [x] T6 Read stored text (journal, artifact, IO cache, value text) with klisp's own iterative reader for the EDN subset klisp writes, checked against clojure-reader on every text klisp writes, drop its nesting check, remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
 - [ ] T7 Classify every baseline cycle as drop-glue, std-log or to-remove, name each class's deep test, and make the gate print classes and fail on unclassified cycles outside the to-remove list (after: T3)
-- [ ] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
+- [x] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
 - [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
 - [ ] T10 Make the boundary walks in signature.rs and the io.rs checks iterative, with Drop, Clone, Eq, Display and Debug of BoundaryType and CommandType on the engine, and klisp-capi TypeNode's drop and Display on a work list (after: T3)
 - [ ] T11 Spike: port one inference path onto a TypeArena over a flat-IR prototype and report arena size, copy-out cost and speed against the ADR's claims (after: T3)

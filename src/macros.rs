@@ -1112,11 +1112,11 @@ fn expand_compound(
 ) -> Result<Syntax, Diagnostic> {
     let pos = node.pos;
     let origin = node.origin;
-    match node.kind {
+    match node.into_kind() {
         SyntaxKind::Quote(inner) => {
             let inner_pos = inner.pos;
             let inner_origin = inner.origin;
-            let expanded_inner = match inner.kind {
+            let expanded_inner = match inner.into_kind() {
                 SyntaxKind::List(elems) => Syntax::with_origin(
                     SyntaxKind::List(expand_seq(elems, locals, depth, state)?),
                     inner_pos,
@@ -1340,7 +1340,7 @@ fn expand_let(
     if let Some(binds_node) = iter.next() {
         let bpos = binds_node.pos;
         let borigin = binds_node.origin;
-        match binds_node.kind {
+        match binds_node.into_kind() {
             SyntaxKind::Vector(binds) => {
                 let mut new_binds = Vec::with_capacity(binds.len());
                 let mut b_iter = binds.into_iter();

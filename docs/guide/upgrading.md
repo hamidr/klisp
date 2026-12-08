@@ -21,6 +21,14 @@ and how to migrate host code.
   on a reference (`let Value::Text(s) = &value`, `Value::List(ref items)`)
   and clone what you keep; cloning a payload is a reference-count bump.
   `klisp-lazyflow` has no API change.
+- **`Syntax` implements `Drop` (ADR-032)**: dropping a `Syntax` tree nested
+  arbitrarily deep no longer recurses, so it cannot overflow the stack.
+  Because `Syntax` implements `Drop`, moving `node.kind` out of a `Syntax`
+  by value (such as `match node.kind { ... }` or `let Syntax { kind, .. } = node`)
+  no longer compiles (`E0509`). Match on `&node.kind`, or take ownership of
+  `SyntaxKind` with `Syntax::into_kind` (`SyntaxKind` itself does not
+  implement `Drop`). `Syntax` now also implements `std::fmt::Display`
+  (matching `format_syntax`).
 - **Stored text has no nesting limit (ADR-032)**: journal, artifact, IO
   cache and value text are read by klisp's own reader for the EDN subset
   klisp writes, in linear time and on a bounded stack, so values nested at

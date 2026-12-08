@@ -1,11 +1,16 @@
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
-use crate::edn_codec::{is_blank, unescape_str, write_float, write_str};
+use crate::edn_codec::{is_blank, unescape_str};
+use crate::stored_text::free_nodes;
+use crate::traverse::{Event, Traversal};
 use clojure_reader::error::{Code, Error as ReadError};
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader, Span};
-use std::fmt::Write;
+use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
 use std::ops::Range;
 use std::sync::Arc;
+
+mod render;
 
 /// Default maximum byte length of a declaration (or module with includes).
 pub const DEFAULT_MAX_SOURCE_BYTES: usize = 65_536;
@@ -381,7 +386,6 @@ pub(crate) enum SymbolOrigin {
 ///
 /// [`PartialEq`] compares nodes structurally (ignoring source position and
 /// byte span), so identical forms parsed at different offsets compare equal.
-#[derive(Clone, Debug)]
 pub struct Syntax {
     /// The syntactic form of this node.
     pub kind: SyntaxKind,
@@ -391,14 +395,7 @@ pub struct Syntax {
     span: Option<Range<usize>>,
 }
 
-impl PartialEq for Syntax {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind && self.origin == other.origin
-    }
-}
-
 /// The kind of a parsed [`Syntax`] node.
-#[derive(Clone, Debug, PartialEq)]
 pub enum SyntaxKind {
     /// Signed 64-bit integer literal.
     Int(i64),
@@ -430,6 +427,428 @@ pub enum SyntaxKind {
     Map(Vec<(Syntax, Syntax)>),
     /// Reader form not representable in klisp.
     Unsupported,
+}
+
+enum SyntaxOrphans {
+    Boxed(Box<Syntax>),
+    Items(Vec<Syntax>),
+    Entries(Vec<(Syntax, Syntax)>),
+}
+
+impl SyntaxOrphans {
+    fn release(self) {
+        let mut orphans = Some(self);
+        let _ = DRAIN.try_with(|drain| {
+            if let Some(orphans) = orphans.take() {
+                drain.free(orphans);
+            }
+        });
+        if let Some(orphans) = orphans {
+            orphans.free_without_drain();
+        }
+    }
+
+    fn free_without_drain(self) {
+        let mut pending: Traversal<SyntaxOrphans, Infallible> = Traversal::new();
+        let mut nodes = Vec::new();
+        pending.enter(self);
+        while let Some(event) = pending.next() {
+            let orphans = match event {
+                Event::Enter(orphans) => orphans,
+                Event::Exit(never) => match never {},
+            };
+            match orphans {
+                SyntaxOrphans::Boxed(mut boxed) => {
+                    if let Some(children) = boxed.take_orphans() {
+                        pending.enter(children);
+                    }
+                }
+                SyntaxOrphans::Items(items) => nodes.extend(items),
+                SyntaxOrphans::Entries(entries) => {
+                    for (k, v) in entries {
+                        nodes.push(k);
+                        nodes.push(v);
+                    }
+                }
+            }
+            for mut node in nodes.drain(..) {
+                if let Some(children) = node.take_orphans() {
+                    pending.enter(children);
+                }
+            }
+        }
+    }
+}
+
+struct Drain {
+    running: Cell<bool>,
+    pending: RefCell<Traversal<SyntaxOrphans, Infallible>>,
+}
+
+const DRAIN_KEPT_SLOTS: usize = 256;
+
+thread_local! {
+    static DRAIN: Drain = const {
+        Drain {
+            running: Cell::new(false),
+            pending: RefCell::new(Traversal::new()),
+        }
+    };
+}
+
+impl Drain {
+    fn free(&self, orphans: SyntaxOrphans) {
+        if self.running.get() {
+            self.pending.borrow_mut().enter(orphans);
+            return;
+        }
+        self.running.set(true);
+        let _running = Running(&self.running);
+        drop(orphans);
+        while let Some(event) = self.next() {
+            match event {
+                Event::Enter(orphans) => drop(orphans),
+                Event::Exit(never) => match never {},
+            }
+        }
+        self.pending.borrow_mut().shrink_to(DRAIN_KEPT_SLOTS);
+    }
+
+    fn next(&self) -> Option<Event<SyntaxOrphans, Infallible>> {
+        self.pending.borrow_mut().next()
+    }
+}
+
+struct Running<'a>(&'a Cell<bool>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+impl Drop for Syntax {
+    #[inline]
+    fn drop(&mut self) {
+        if self.has_children() {
+            self.release_orphans();
+        }
+    }
+}
+
+impl Syntax {
+    #[inline]
+    fn has_children(&self) -> bool {
+        match &self.kind {
+            SyntaxKind::Quote(_) => true,
+            SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+                !items.is_empty()
+            }
+            SyntaxKind::Map(entries) => !entries.is_empty(),
+            _ => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_orphans(&mut self) {
+        if let Some(orphans) = self.take_orphans() {
+            orphans.release();
+        }
+    }
+
+    fn take_orphans(&mut self) -> Option<SyntaxOrphans> {
+        match &mut self.kind {
+            SyntaxKind::Quote(_) => {
+                if let SyntaxKind::Quote(inner) = std::mem::replace(&mut self.kind, SyntaxKind::Nil)
+                {
+                    Some(SyntaxOrphans::Boxed(inner))
+                } else {
+                    None
+                }
+            }
+            SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items)
+                if !items.is_empty() =>
+            {
+                Some(SyntaxOrphans::Items(std::mem::take(items)))
+            }
+            SyntaxKind::Map(entries) if !entries.is_empty() => {
+                Some(SyntaxOrphans::Entries(std::mem::take(entries)))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SeqKind {
+    List,
+    Vector,
+    Set,
+}
+
+enum CloneExit {
+    Quote {
+        pos: Pos,
+        origin: SymbolOrigin,
+        span: Option<Range<usize>>,
+    },
+    Seq {
+        kind: SeqKind,
+        len: usize,
+        pos: Pos,
+        origin: SymbolOrigin,
+        span: Option<Range<usize>>,
+    },
+    Map {
+        pairs: usize,
+        pos: Pos,
+        origin: SymbolOrigin,
+        span: Option<Range<usize>>,
+    },
+}
+
+fn clone_leaf_kind(kind: &SyntaxKind) -> Option<SyntaxKind> {
+    Some(match kind {
+        SyntaxKind::Int(n) => SyntaxKind::Int(*n),
+        SyntaxKind::Float(x) => SyntaxKind::Float(*x),
+        SyntaxKind::Bool(b) => SyntaxKind::Bool(*b),
+        SyntaxKind::Char(c) => SyntaxKind::Char(*c),
+        SyntaxKind::Str(s) => SyntaxKind::Str(Arc::clone(s)),
+        SyntaxKind::Symbol(s) => SyntaxKind::Symbol(Arc::clone(s)),
+        SyntaxKind::Key(k) => SyntaxKind::Key(Arc::clone(k)),
+        SyntaxKind::Unit => SyntaxKind::Unit,
+        SyntaxKind::Nil => SyntaxKind::Nil,
+        SyntaxKind::Unsupported => SyntaxKind::Unsupported,
+        SyntaxKind::List(items) if items.is_empty() => SyntaxKind::List(Vec::new()),
+        SyntaxKind::Vector(items) if items.is_empty() => SyntaxKind::Vector(Vec::new()),
+        SyntaxKind::Set(items) if items.is_empty() => SyntaxKind::Set(Vec::new()),
+        SyntaxKind::Map(entries) if entries.is_empty() => SyntaxKind::Map(Vec::new()),
+        _ => return None,
+    })
+}
+
+fn drain_pairs(built: &mut Vec<Syntax>, pairs: usize) -> Vec<(Syntax, Syntax)> {
+    let start = built.len() - pairs * 2;
+    let mut iter = built.drain(start..);
+    let mut entries = Vec::with_capacity(pairs);
+    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+        entries.push((k, v));
+    }
+    entries
+}
+
+fn wrap_seq(kind: SeqKind, items: Vec<Syntax>) -> SyntaxKind {
+    match kind {
+        SeqKind::List => SyntaxKind::List(items),
+        SeqKind::Vector => SyntaxKind::Vector(items),
+        SeqKind::Set => SyntaxKind::Set(items),
+    }
+}
+
+impl Clone for Syntax {
+    fn clone(&self) -> Self {
+        let mut walk: Traversal<&Syntax, CloneExit> = Traversal::new();
+        let mut built: Vec<Syntax> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(node) => {
+                    if let Some(kind) = clone_leaf_kind(&node.kind) {
+                        built.push(Syntax {
+                            kind,
+                            pos: node.pos,
+                            origin: node.origin,
+                            span: node.span.clone(),
+                        });
+                        continue;
+                    }
+                    match &node.kind {
+                        SyntaxKind::Quote(inner) => {
+                            walk.exit(CloneExit::Quote {
+                                pos: node.pos,
+                                origin: node.origin,
+                                span: node.span.clone(),
+                            });
+                            walk.enter(inner);
+                        }
+                        SyntaxKind::List(items) => {
+                            walk.exit(CloneExit::Seq {
+                                kind: SeqKind::List,
+                                len: items.len(),
+                                pos: node.pos,
+                                origin: node.origin,
+                                span: node.span.clone(),
+                            });
+                            walk.enter_all(items.iter());
+                        }
+                        SyntaxKind::Vector(items) => {
+                            walk.exit(CloneExit::Seq {
+                                kind: SeqKind::Vector,
+                                len: items.len(),
+                                pos: node.pos,
+                                origin: node.origin,
+                                span: node.span.clone(),
+                            });
+                            walk.enter_all(items.iter());
+                        }
+                        SyntaxKind::Set(items) => {
+                            walk.exit(CloneExit::Seq {
+                                kind: SeqKind::Set,
+                                len: items.len(),
+                                pos: node.pos,
+                                origin: node.origin,
+                                span: node.span.clone(),
+                            });
+                            walk.enter_all(items.iter());
+                        }
+                        SyntaxKind::Map(entries) => {
+                            walk.exit(CloneExit::Map {
+                                pairs: entries.len(),
+                                pos: node.pos,
+                                origin: node.origin,
+                                span: node.span.clone(),
+                            });
+                            walk.enter_all(entries.iter().flat_map(|(k, v)| [k, v]));
+                        }
+                        _ => unreachable!("leaf kinds handled above"),
+                    }
+                }
+                Event::Exit(exit) => {
+                    let (kind, pos, origin, span) = match exit {
+                        CloneExit::Quote { pos, origin, span } => {
+                            let inner = built.pop().expect("quoted child");
+                            (SyntaxKind::Quote(Box::new(inner)), pos, origin, span)
+                        }
+                        CloneExit::Seq {
+                            kind,
+                            len,
+                            pos,
+                            origin,
+                            span,
+                        } => {
+                            let start = built.len() - len;
+                            let items: Vec<Syntax> = built.drain(start..).collect();
+                            (wrap_seq(kind, items), pos, origin, span)
+                        }
+                        CloneExit::Map {
+                            pairs,
+                            pos,
+                            origin,
+                            span,
+                        } => (
+                            SyntaxKind::Map(drain_pairs(&mut built, pairs)),
+                            pos,
+                            origin,
+                            span,
+                        ),
+                    };
+                    built.push(Syntax {
+                        kind,
+                        pos,
+                        origin,
+                        span,
+                    });
+                }
+            }
+        }
+        built.pop().expect("root syntax")
+    }
+}
+
+impl Clone for SyntaxKind {
+    fn clone(&self) -> Self {
+        if let Some(leaf) = clone_leaf_kind(self) {
+            return leaf;
+        }
+        match self {
+            SyntaxKind::Quote(inner) => SyntaxKind::Quote(Box::new((**inner).clone())),
+            SyntaxKind::List(items) => SyntaxKind::List(items.iter().map(Syntax::clone).collect()),
+            SyntaxKind::Vector(items) => {
+                SyntaxKind::Vector(items.iter().map(Syntax::clone).collect())
+            }
+            SyntaxKind::Set(items) => SyntaxKind::Set(items.iter().map(Syntax::clone).collect()),
+            SyntaxKind::Map(entries) => SyntaxKind::Map(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            _ => unreachable!("leaf kinds handled above"),
+        }
+    }
+}
+
+fn kind_eq_step<'a>(
+    a: &'a SyntaxKind,
+    b: &'a SyntaxKind,
+    walk: &mut Traversal<(&'a Syntax, &'a Syntax), Infallible>,
+) -> bool {
+    match (a, b) {
+        (SyntaxKind::Int(x), SyntaxKind::Int(y)) => x == y,
+        (SyntaxKind::Float(x), SyntaxKind::Float(y)) => x == y,
+        (SyntaxKind::Bool(x), SyntaxKind::Bool(y)) => x == y,
+        (SyntaxKind::Char(x), SyntaxKind::Char(y)) => x == y,
+        (SyntaxKind::Str(x), SyntaxKind::Str(y)) => x == y,
+        (SyntaxKind::Symbol(x), SyntaxKind::Symbol(y)) => x == y,
+        (SyntaxKind::Key(x), SyntaxKind::Key(y)) => x == y,
+        (SyntaxKind::Unit, SyntaxKind::Unit)
+        | (SyntaxKind::Nil, SyntaxKind::Nil)
+        | (SyntaxKind::Unsupported, SyntaxKind::Unsupported) => true,
+        (SyntaxKind::Quote(x), SyntaxKind::Quote(y)) => {
+            walk.enter((x, y));
+            true
+        }
+        (SyntaxKind::List(x), SyntaxKind::List(y))
+        | (SyntaxKind::Vector(x), SyntaxKind::Vector(y))
+        | (SyntaxKind::Set(x), SyntaxKind::Set(y)) => {
+            if x.len() != y.len() {
+                return false;
+            }
+            walk.enter_all(x.iter().zip(y.iter()));
+            true
+        }
+        (SyntaxKind::Map(x), SyntaxKind::Map(y)) => {
+            if x.len() != y.len() {
+                return false;
+            }
+            walk.enter_all(
+                x.iter()
+                    .zip(y.iter())
+                    .flat_map(|((k1, v1), (k2, v2))| [(k1, k2), (v1, v2)]),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+fn drain_eq_walk<'a>(walk: &mut Traversal<(&'a Syntax, &'a Syntax), Infallible>) -> bool {
+    while let Some(event) = walk.next() {
+        let (x, y) = match event {
+            Event::Enter(pair) => pair,
+            Event::Exit(never) => match never {},
+        };
+        if x.origin != y.origin || !kind_eq_step(&x.kind, &y.kind, walk) {
+            return false;
+        }
+    }
+    true
+}
+
+impl PartialEq for Syntax {
+    fn eq(&self, other: &Self) -> bool {
+        let mut walk: Traversal<(&Syntax, &Syntax), Infallible> = Traversal::new();
+        walk.enter((self, other));
+        drain_eq_walk(&mut walk)
+    }
+}
+
+impl PartialEq for SyntaxKind {
+    fn eq(&self, other: &Self) -> bool {
+        let mut walk: Traversal<(&Syntax, &Syntax), Infallible> = Traversal::new();
+        kind_eq_step(self, other, &mut walk) && drain_eq_walk(&mut walk)
+    }
 }
 
 impl Syntax {
@@ -469,6 +888,14 @@ impl Syntax {
         }
     }
 
+    /// Consumes this node and returns its [`SyntaxKind`].
+    ///
+    /// Because [`Syntax`] implements [`Drop`], Rust forbids moving `node.kind`
+    /// out directly (`E0509`); this method provides a zero-copy by-value path.
+    pub fn into_kind(mut self) -> SyntaxKind {
+        std::mem::replace(&mut self.kind, SyntaxKind::Nil)
+    }
+
     pub(crate) fn is_defsyntax(&self) -> bool {
         matches!(
             &self.kind,
@@ -478,19 +905,28 @@ impl Syntax {
     }
 
     pub(crate) fn contains_defsyntax(&self) -> Option<Pos> {
-        if self.is_defsyntax() {
-            return Some(self.pos);
-        }
-        match &self.kind {
-            SyntaxKind::Quote(inner) => inner.contains_defsyntax(),
-            SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
-                items.iter().find_map(Syntax::contains_defsyntax)
+        let mut walk: Traversal<&Syntax, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let node = match event {
+                Event::Enter(node) => node,
+                Event::Exit(never) => match never {},
+            };
+            if node.is_defsyntax() {
+                return Some(node.pos);
             }
-            SyntaxKind::Map(entries) => entries
-                .iter()
-                .find_map(|(k, v)| k.contains_defsyntax().or_else(|| v.contains_defsyntax())),
-            _ => None,
+            match &node.kind {
+                SyntaxKind::Quote(inner) => walk.enter(inner),
+                SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+                    walk.enter_all(items.iter());
+                }
+                SyntaxKind::Map(entries) => {
+                    walk.enter_all(entries.iter().flat_map(|(k, v)| [k, v]));
+                }
+                _ => {}
+            }
         }
+        None
     }
 
     #[cfg(any(feature = "modules", feature = "include"))]
@@ -654,9 +1090,13 @@ impl Forms<'_> {
     fn next_form(&mut self) -> Result<Option<(Syntax, usize)>, Diagnostic> {
         let node = parse(&mut self.reader).map_err(|e| read_error(&e))?;
         if is_eof_node(&node, self.text) {
+            free_nodes([node]);
             return Ok(None);
         }
-        Ok(Some((from_node(&node, self.quotes)?, node.span.1.ptr)))
+        let end = node.span.1.ptr;
+        let result = from_node(&node, self.quotes);
+        free_nodes([node]);
+        Ok(Some((result?, end)))
     }
 }
 
@@ -915,40 +1355,129 @@ fn quote_wrapped(form: Syntax, start: usize, quotes: &[QuotePrefix]) -> Syntax {
     })
 }
 
-fn from_nodes(nodes: &[Node<'_>], quotes: &[QuotePrefix]) -> Result<Vec<Syntax>, Diagnostic> {
-    nodes.iter().map(|node| from_node(node, quotes)).collect()
+enum NodeExit {
+    Seq {
+        kind: SeqKind,
+        len: usize,
+        pos: Pos,
+        span: Range<usize>,
+    },
+    Map {
+        pairs: usize,
+        pos: Pos,
+        span: Range<usize>,
+    },
 }
 
-fn from_node(node: &Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnostic> {
-    let pos = pos_of(node.span);
-    let kind = match &node.kind {
-        NodeKind::Int(n) => SyntaxKind::Int(*n),
-        NodeKind::Double(x) => SyntaxKind::Float(x.0),
-        NodeKind::Bool(b) => SyntaxKind::Bool(*b),
-        NodeKind::Char(c) => SyntaxKind::Char(*c),
-        NodeKind::Str(s) => SyntaxKind::Str(Arc::from(
-            unescape_str(s).map_err(|msg| Diagnostic::new(msg, pos))?,
-        )),
-        NodeKind::Symbol("unit") => SyntaxKind::Unit,
-        NodeKind::Symbol(s) => SyntaxKind::Symbol(Arc::from(*s)),
-        NodeKind::Key(k) => SyntaxKind::Key(Arc::from(*k)),
-        NodeKind::Nil => SyntaxKind::Nil,
-        NodeKind::List(children, _) => SyntaxKind::List(from_nodes(children, quotes)?),
-        NodeKind::Vector(children, _) => SyntaxKind::Vector(from_nodes(children, quotes)?),
-        NodeKind::Set(children, _) => SyntaxKind::Set(from_nodes(children, quotes)?),
-        NodeKind::Map(entries, _) => SyntaxKind::Map(
-            entries
-                .iter()
-                .map(|(k, v)| Ok((from_node(k, quotes)?, from_node(v, quotes)?)))
-                .collect::<Result<Vec<_>, Diagnostic>>()?,
-        ),
-        _ => SyntaxKind::Unsupported,
-    };
-    Ok(quote_wrapped(
-        Syntax::with_span(kind, pos, Some(node.span.0.ptr..node.span.1.ptr)),
-        node.span.0.ptr,
-        quotes,
-    ))
+fn from_node(root: &Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnostic> {
+    let mut walk: Traversal<&Node<'_>, NodeExit> = Traversal::new();
+    let mut built: Vec<Syntax> = Vec::new();
+    walk.enter(root);
+    while let Some(event) = walk.next() {
+        match event {
+            Event::Enter(node) => {
+                let pos = pos_of(node.span);
+                let start = node.span.0.ptr;
+                let end = node.span.1.ptr;
+                let leaf = match &node.kind {
+                    NodeKind::Int(n) => Some(SyntaxKind::Int(*n)),
+                    NodeKind::Double(x) => Some(SyntaxKind::Float(x.0)),
+                    NodeKind::Bool(b) => Some(SyntaxKind::Bool(*b)),
+                    NodeKind::Char(c) => Some(SyntaxKind::Char(*c)),
+                    NodeKind::Str(s) => Some(SyntaxKind::Str(Arc::from(
+                        unescape_str(s).map_err(|msg| Diagnostic::new(msg, pos))?,
+                    ))),
+                    NodeKind::Symbol("unit") => Some(SyntaxKind::Unit),
+                    NodeKind::Symbol(s) => Some(SyntaxKind::Symbol(Arc::from(*s))),
+                    NodeKind::Key(k) => Some(SyntaxKind::Key(Arc::from(*k))),
+                    NodeKind::Nil => Some(SyntaxKind::Nil),
+                    NodeKind::List(children, _) if children.is_empty() => {
+                        Some(SyntaxKind::List(Vec::new()))
+                    }
+                    NodeKind::Vector(children, _) if children.is_empty() => {
+                        Some(SyntaxKind::Vector(Vec::new()))
+                    }
+                    NodeKind::Set(children, _) if children.is_empty() => {
+                        Some(SyntaxKind::Set(Vec::new()))
+                    }
+                    NodeKind::Map(entries, _) if entries.is_empty() => {
+                        Some(SyntaxKind::Map(Vec::new()))
+                    }
+                    NodeKind::List(children, _) => {
+                        walk.exit(NodeExit::Seq {
+                            kind: SeqKind::List,
+                            len: children.len(),
+                            pos,
+                            span: start..end,
+                        });
+                        walk.enter_all(children.iter());
+                        None
+                    }
+                    NodeKind::Vector(children, _) => {
+                        walk.exit(NodeExit::Seq {
+                            kind: SeqKind::Vector,
+                            len: children.len(),
+                            pos,
+                            span: start..end,
+                        });
+                        walk.enter_all(children.iter());
+                        None
+                    }
+                    NodeKind::Set(children, _) => {
+                        walk.exit(NodeExit::Seq {
+                            kind: SeqKind::Set,
+                            len: children.len(),
+                            pos,
+                            span: start..end,
+                        });
+                        walk.enter_all(children.iter());
+                        None
+                    }
+                    NodeKind::Map(entries, _) => {
+                        walk.exit(NodeExit::Map {
+                            pairs: entries.len(),
+                            pos,
+                            span: start..end,
+                        });
+                        walk.enter_all(entries.iter().flat_map(|(k, v)| [k, v]));
+                        None
+                    }
+                    _ => Some(SyntaxKind::Unsupported),
+                };
+                if let Some(kind) = leaf {
+                    built.push(quote_wrapped(
+                        Syntax::with_span(kind, pos, Some(start..end)),
+                        start,
+                        quotes,
+                    ));
+                }
+            }
+            Event::Exit(exit) => {
+                let (kind, pos, span) = match exit {
+                    NodeExit::Seq {
+                        kind,
+                        len,
+                        pos,
+                        span,
+                    } => {
+                        let start = built.len() - len;
+                        let items: Vec<Syntax> = built.drain(start..).collect();
+                        (wrap_seq(kind, items), pos, span)
+                    }
+                    NodeExit::Map { pairs, pos, span } => {
+                        (SyntaxKind::Map(drain_pairs(&mut built, pairs)), pos, span)
+                    }
+                };
+                let start = span.start;
+                built.push(quote_wrapped(
+                    Syntax::with_span(kind, pos, Some(span)),
+                    start,
+                    quotes,
+                ));
+            }
+        }
+    }
+    Ok(built.pop().expect("root syntax"))
 }
 
 /// Parses exactly one klisp s-expression form from `source` under `limits`
@@ -1024,83 +1553,8 @@ pub(crate) fn parse_declaration_forms_with(
 /// Formats a parsed [`Syntax`] form into its canonical klisp text (the same
 /// representation produced by `(syntax/text ...)`).
 pub fn format_syntax(node: &Syntax) -> String {
-    let mut out = String::new();
-    write_syntax(&mut out, node);
-    out
+    node.to_string()
 }
 
-fn write_syntax(out: &mut String, node: &Syntax) {
-    match &node.kind {
-        SyntaxKind::Int(n) => {
-            let _ = write!(out, "{n}");
-        }
-        SyntaxKind::Float(x) => write_float(out, *x),
-        SyntaxKind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        SyntaxKind::Char(c) => write_char(out, *c),
-        SyntaxKind::Str(s) => write_str(out, s),
-        SyntaxKind::Symbol(s) => out.push_str(s),
-        SyntaxKind::Key(k) => write_key(out, k),
-        SyntaxKind::Unit => out.push_str("unit"),
-        SyntaxKind::Nil => out.push_str("nil"),
-        SyntaxKind::Quote(inner) => {
-            out.push('\'');
-            write_syntax(out, inner);
-        }
-        SyntaxKind::List(items) => write_delimited(out, "(", ")", items),
-        SyntaxKind::Vector(items) => write_delimited(out, "[", "]", items),
-        SyntaxKind::Set(items) => write_delimited(out, "#{", "}", items),
-        SyntaxKind::Map(entries) => write_map(out, entries),
-        SyntaxKind::Unsupported => out.push_str("nil"),
-    }
-}
-
-fn write_delimited(out: &mut String, open: &str, close: &str, items: &[Syntax]) {
-    out.push_str(open);
-    let mut attach_next = false;
-    for (i, item) in items.iter().enumerate() {
-        if i > 0 && !attach_next {
-            out.push(' ');
-        }
-        write_syntax(out, item);
-        attach_next = matches!(&item.kind, SyntaxKind::Symbol(s) if s.as_ref() == "^");
-    }
-    out.push_str(close);
-}
-
-fn write_map(out: &mut String, entries: &[(Syntax, Syntax)]) {
-    out.push('{');
-    for (i, (k, v)) in entries.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        write_syntax(out, k);
-        out.push(' ');
-        write_syntax(out, v);
-    }
-    out.push('}');
-}
-
-fn write_key(out: &mut String, k: &str) {
-    if !k.starts_with(':') {
-        out.push(':');
-    }
-    out.push_str(k);
-}
-
-fn write_char(out: &mut String, c: char) {
-    match c {
-        ' ' => out.push_str("\\space"),
-        '\n' => out.push_str("\\newline"),
-        '\t' => out.push_str("\\tab"),
-        '\r' => out.push_str("\\return"),
-        '\x08' => out.push_str("\\backspace"),
-        '\x0c' => out.push_str("\\formfeed"),
-        c if c.is_control() => {
-            let _ = write!(out, "\\u{:04x}", c as u32);
-        }
-        c => {
-            out.push('\\');
-            out.push(c);
-        }
-    }
-}
+#[cfg(test)]
+mod walk_tests;

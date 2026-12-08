@@ -545,27 +545,36 @@ impl Build {
     }
 }
 
-pub(crate) fn write_str(out: &mut String, s: &str) {
-    out.push('"');
+pub(crate) fn fmt_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
+    out.write_char('"')?;
     for c in s.chars() {
         match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
+            '\\' => out.write_str("\\\\")?,
+            '"' => out.write_str("\\\"")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            c => out.write_char(c)?,
         }
     }
-    out.push('"');
+    out.write_char('"')
+}
+
+pub(crate) fn write_str(out: &mut String, s: &str) {
+    let _ = fmt_str(out, s);
+}
+
+pub(crate) fn fmt_float(out: &mut impl fmt::Write, x: f64) -> fmt::Result {
+    let s = format!("{x}");
+    out.write_str(&s)?;
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        out.write_str(".0")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_float(out: &mut String, x: f64) {
-    let s = format!("{x}");
-    out.push_str(&s);
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        out.push_str(".0");
-    }
+    let _ = fmt_float(out, x);
 }
 
 pub(crate) fn write_char(out: &mut String, c: char) {

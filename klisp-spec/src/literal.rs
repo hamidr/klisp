@@ -20,7 +20,7 @@ pub(crate) fn text_literal(text: &str) -> Result<String, String> {
 }
 
 pub(crate) fn symbol_name(text: &str) -> Result<&str, String> {
-    match parse_form(text, SourceLimits::default()).map(|form| form.kind) {
+    match parse_form(text, SourceLimits::default()).map(Syntax::into_kind) {
         Ok(SyntaxKind::Symbol(_)) => Ok(text),
         _ => Err(format!("`{text}` is not a function name")),
     }

@@ -77,6 +77,7 @@ address	<klisp::macros::ExpansionLimits as core::fmt::Debug>::fmt
 address	<klisp::signature::BoundaryType as core::fmt::Display>::fmt
 address	<klisp::signature::Effects as core::fmt::Display>::fmt
 address	<klisp::signature::KeyType as core::fmt::Debug>::fmt
+address	<klisp::syntax::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::syntax::Drain>>,)>>::call_once
 address	<klisp::syntax::SourceLimits as core::fmt::Debug>::fmt
 address	<klisp::types::EffectRow as core::fmt::Display>::fmt
 address	<klisp::types::Type as core::fmt::Display>::fmt
@@ -105,6 +106,7 @@ address	core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}>
 address	klisp_capi::guard::chain_quiet_hook::{closure#0}
 address	klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}
+address	std::sys::thread_local::native::eager::destroy::<klisp::syntax::Drain>
 address	std::sys::thread_local::native::eager::destroy::<klisp::value::Drain>
 address	std::sys::thread_local::native::lazy::destroy::<core::cell::RefCell<klisp::eval::VmScratch>>
 dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueReader>::invalid
