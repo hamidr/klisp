@@ -1,7 +1,7 @@
 ---
 id: ADR-032
 title: Stack-safe compilation with interned types, one traversal engine and an acyclic call graph
-status: proposed
+status: accepted
 date: 2026-12-08
 status_date: 2026-12-08
 summary: Intern types, walk values and public trees on one engine, gate the call graph, so no input overflows the stack
