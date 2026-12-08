@@ -87,10 +87,14 @@ reintroduces either.
 2. **Declaration budget.** `TypeLimits { max_nodes }` (new; set with
    `Dialect::with_type_limits` and `klisp_dialect_builder_set_type_limits`)
    bounds arena nodes per declaration, default 100,000, kept at least 10x
-   above the largest arena the test suites produce. A public signature whose
-   expansion exceeds `max_nodes` is refused with a diagnostic at its
-   definition; diagnostics render shared subtrees with a size cutoff and
-   never fail. PRD-001 R12 is reworded to name this budget.
+   above the largest arena the test suites produce. Every copy-out from the
+   arena (public `Signature`/`BoundaryType`, module exports, artifact
+   signatures) first counts the tree nodes it would build, on the shared
+   graph with memoized subtree sizes so the count never expands anything,
+   and is refused with a diagnostic at its definition when the count
+   exceeds `max_nodes`: a 25-node doubling chain must not become 16 million
+   tree nodes on its way out. Diagnostics render shared subtrees with a
+   size cutoff and never fail. PRD-001 R12 is reworded to name this budget.
 3. **One traversal engine.** An internal engine walks trees on a heap stack
    with enter and exit events. `Value` (drop, equality, ordering, hashing,
    EDN encode and decode, size accounting) and the trees that stay trees
@@ -105,16 +109,23 @@ reintroduces either.
    the address of a local; at each remaining recursion point a helper compares
    it with the current address (safe Rust, stack growing down) and, once the
    budget minus a red zone is used, continues the work on a scoped thread
-   with an 8 MiB stack, which records its own entry. The numbers start as a
+   with an 8 MiB stack, which records its own entry. Hops nest at most
+   `max_hops` deep per entry call; past it the work stops with a depth
+   diagnostic instead of spawning, so a deep input costs a bounded number
+   of threads and stack bytes, not as many as its depth asks for. The
+   numbers start as a
    256 KiB budget and a 64 KiB red zone and are then set by measurement: the
    helper's reporting mode records the largest stack used between two
    consecutive checks across the G2 deep inputs in debug, release and ASan
-   builds; the red zone is at least twice that gap, and the budget stays at
-   or under 512 KiB, the macOS secondary-thread default. Hops happen
+   builds; the red zone is at least twice that gap, the budget stays at
+   or under 512 KiB, the macOS secondary-thread default, and `max_hops`
+   (starting at 64) is at least twice the deepest nesting G2 needs in ASan. Hops happen
    only where no host callback runs inside the moved work: declare,
    expansion, lowering, type checking, bytecode generation and artifact load.
    The loader may then run on a helper thread (it is already `Send + Sync`),
-   which amends ADR-031 Decision 8 for phase 1. The VM and value charging
+   which amends ADR-031 Decision 8 for phase 1; the C loader callback's doc
+   in `klisp.h` says so, since C hosts with thread-bound runtimes must not
+   assume the calling thread, and a ctest runs a C loader during a hop. The VM and value charging
    never hop. A panic on a helper thread is re-raised on the calling thread
    with `resume_unwind`, so `klisp-capi`'s panic guard and quiet hook see it
    where they expect it; a failed thread spawn is a diagnostic, never a
@@ -126,7 +137,9 @@ reintroduces either.
    value text keep byte limits only; `max_nesting` stays a source-text rule.
    `ValueTextError::TooDeep` and the C `max_nesting` parameter of
    `klisp_value_from_edn_with` go, in the same 0.x minor release, with an
-   upgrading entry and a `KLISP_ABI_VERSION` bump.
+   upgrading entry and a `KLISP_ABI_VERSION` bump. Decoded values may now be
+   deeper than a host's own walker expects, so the upgrading entry and the
+   C guide tell hosts to walk decoded values iteratively.
 6. **Call-graph gate.** A script in `scripts/gates.sh` and CI emits LLVM IR
    for `klisp` (all features but `pipe`) and `klisp-capi`, builds the call
    graph after monomorphization, and fails on any cycle that does not pass
@@ -208,12 +221,15 @@ reintroduces either.
   each Demand shape at 100,000 levels (let, alias and include chains, nested
   values, patterns, journal, artifact, cache and value text) on a thread of
   exactly `KLISP_MIN_STACK_BYTES`, in debug and release, with no abort; the
-  `.min_stack` ctest runs of ADR-031 pass.
+  `.min_stack` ctest runs of ADR-031 pass; an input deeper than `max_hops`
+  allows gets the depth diagnostic, with no abort and no spawn past the cap.
 - G3 Exponential shapes: the 592-byte alias doubling and a 64 KiB `let`
   doubling each finish declare in under 1 s and 100 MB peak RSS, compiled or
   refused with the budget or boundary diagnostic.
 - G4 Budget: a declaration over `TypeLimits.max_nodes` gets a diagnostic; a
-  test prints the largest arena across the suites and asserts the default is
+  public signature, a module export and an artifact signature whose tree
+  expansion exceeds it (a doubling alias chain) are each refused within 1 s
+  and 100 MB peak RSS; a test prints the largest arena across the suites and asserts the default is
   at least 10x above it.
 - G5 Stored text: 100,000-deep journal, artifact, cache and value text round
   trips; `KLISP_ABI_VERSION` is bumped and `docs/guide/upgrading.md` names
@@ -235,7 +251,7 @@ reintroduces either.
 - [ ] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
 - [ ] T5 Move EDN encode and decode, heap_bytes and value sizing onto the engine (after: T4)
-- [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md (after: T5)
+- [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
 - [ ] T7 Give Syntax an iterative Drop, Clone and Eq and make the reader walks iterative (after: T3)
 - [ ] T8 Give Expr, Pat, Hint and SigType an iterative Drop (after: T3)
 - [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
@@ -243,11 +259,11 @@ reintroduces either.
 - [ ] T11 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) onto it (after: T1, T3)
 - [ ] T12 Port typer.rs to TypeId, copy types out at the declare boundary and free the arena on return (after: T11)
 - [ ] T13 Port alias and hint resolution in lower.rs to the arena with memoized aliases (after: T12)
-- [ ] T14 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the public-signature expansion refusal and diagnostic cutoff, and reword PRD-001 R12 (after: T13)
-- [ ] T15 Add the stack helper (entry address, red-zone check, scoped-thread hop, panic re-raise, spawn-failure diagnostic, reporting mode) and wire it into the reader and macro expansion (after: T7, T8)
+- [ ] T14 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the size-counted copy-out refusal for public signatures, module exports and artifact signatures, and the diagnostic cutoff, and reword PRD-001 R12 (after: T13)
+- [ ] T15 Add the stack helper (entry address, red-zone check, scoped-thread hop, panic re-raise, spawn-failure diagnostic, max_hops cap with its depth diagnostic, reporting mode) and wire it into the reader and macro expansion (after: T7, T8)
 - [ ] T16 Wire the stack helper into lowering, the AST walks and the typer (after: T13, T15)
-- [ ] T17 Wire the stack helper into bytecode generation, include chains and artifact load, and shrink the gate baseline to cycles through the helper (after: T9, T10, T16)
-- [ ] T18 Measure the gap between helper checks, set the budget and red zone, publish the designed KLISP_MIN_STACK_BYTES, and amend ADR-031 Decisions 4 and 8 and the constant's doc (after: T17)
+- [ ] T17 Wire the stack helper into bytecode generation, include chains (klisp.h loader doc on helper threads, ctest of a C loader during a hop) and artifact load, and shrink the gate baseline to cycles through the helper (after: T9, T10, T16)
+- [ ] T18 Measure the gap between helper checks, set the budget, red zone and max_hops, publish the designed KLISP_MIN_STACK_BYTES, and amend ADR-031 Decisions 4 and 8 and the constant's doc (after: T17)
 - [ ] T19 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES to the Rust tests and the C++ ctest min_stack runs, in debug, release and ASan (after: T6, T18)
 - [ ] T20 Add the deep-shape generator to the nightly fuzz job (after: T19)
 - [ ] T21 Flatten lowering, Expr, Pat and Hint into per-compilation post-order arrays and remove their helper calls (after: T20)
@@ -258,9 +274,9 @@ reintroduces either.
 - [ ] T26 Compute KLISP_MIN_STACK_BYTES from the call graph and nightly frame sizes, and publish it only if it passes at that size in stable builds (after: T25)
 - [ ] T27 Charge arena bytes to the host Budget on the caller's thread (after: T25)
 - [ ] G1 Run the call-graph gate: exit 0 on main, exit 1 when a fixture adds a recursive function outside the helper (after: T17)
-- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in debug and release with no abort, and the ADR-031 min_stack ctest runs (after: T19)
+- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in debug and release with no abort, an input past max_hops gets the depth diagnostic, and the ADR-031 min_stack ctest runs (after: T19)
 - [ ] G3 Declare the 592-byte alias doubling and a 64 KiB let doubling in under 1 s and 100 MB peak RSS (after: T14)
-- [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic and the default is at least 10x the largest arena across the suites (after: T14)
+- [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic, a public signature, module export and artifact signature over it by expansion are refused within 1 s and 100 MB, and the default is at least 10x the largest arena across the suites (after: T14)
 - [ ] G5 Round-trip 100,000-deep journal, artifact, cache and value text; check the KLISP_ABI_VERSION bump and the upgrading entry (after: T6)
 - [ ] G6 Run scripts/gates.sh and the klisp-capi ctest, and check the declare, function_cost and step_replay benches regress by at most 10% (after: T20)
 - [ ] G7 Run the nightly deep-shape fuzz target for 300 s without a crash (after: T20)
