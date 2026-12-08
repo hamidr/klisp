@@ -16,39 +16,47 @@ superseded_by: []
 
 klisp stores everything the input shapes as owned trees: `Type` holds
 `Box<Type>` and derives `Clone`, `PartialEq` and `Debug` (`src/types.rs:172`),
-patterns hold `Box<Pat>` (`src/ast.rs:376`), `Syntax` holds `Vec<Syntax>`
-(`src/syntax.rs:417`), and `Value` holds `Arc` children. It walks them by
-recursion: a scan of `src/*.rs` finds 118 functions that call themselves
-directly, before counting mutual recursion and the `drop`, `clone` and `eq`
-the compiler generates for recursive types. `Infer::resolve` rebuilds a whole
+patterns hold `Box<Pat>` (`src/ast.rs:376`), `Syntax` holds `Box<Syntax>`
+and `Vec<Syntax>` (`src/syntax.rs:417-423`), and `Value` holds `Arc`
+children. It walks them by recursion: a name-based scan of the non-test
+`src/*.rs` matches 118 functions that call their own name, about a dozen of
+them other types' methods (`new`, `len`, `get`), so roughly 105 recurse
+directly. That is before mutual recursion and the `drop`, `clone` and `eq`
+the compiler generates for recursive types. The recursion is not confined to
+compilation: the VM's pattern matching and value sizing (`match_rule`,
+`value_bytes` in `src/eval.rs`), argument checks (`matches_value` in
+`src/signature.rs`) and io checks in `src/io.rs` recurse at call time. `Infer::resolve` rebuilds a whole
 tree per call (`src/types.rs:680`) and nothing shares subtrees.
 
 Every existing limit measures source text: 64 KiB of bytes and 100 levels of
 bracket nesting (`src/syntax.rs:11,16`), macro expansion depth and node count
-(`src/macros.rs:10,13`), and call depth 250 for the VM, whose frames already
-live on the heap (`src/eval.rs`). No limit or budget covers lowering or type
+(`src/macros.rs:10,13`), and call depth 250 (`src/budget.rs:32`) for the VM,
+whose call frames already live on the heap (`Vec<CallFrame>`, `src/eval.rs`). No limit or budget covers lowering or type
 checking: `rg budget` finds nothing in `lower.rs`, `typer.rs`, `types.rs` or
 `module.rs`. Value drop is already partly iterative: closure captures are
 freed on a heap worklist (`src/value.rs:133`), and ADR-014 made pipes
-stack-safe with trampolines. Only `Pos` and `Syntax` of the compiler are
-public (`src/lib.rs:58,82`); `ast`, `lower`, `typer`, `types` and `bytecode`
-are private.
+stack-safe with trampolines. Of the compiler, only `Pos` and the reader's
+types (`Syntax`, `SyntaxKind`, `FormInfo`, `SourceLimits` and the
+`parse_form` family) are public (`src/lib.rs:58,82-85`); `ast`, `lower`,
+`typer`, `types` and `bytecode` are private. The include loader is already
+`Send + Sync` (`src/lib.rs:128`).
 
 ## Demand
 
 Untrusted source within every default limit aborts the host process, and
-small source exhausts its memory. Shapes (debug build, 2 MiB thread, `main`
-at 5325d74, re-run 2026-12-08):
+small source exhausts its memory. Shapes, run 2026-12-08 against `main`
+(core unchanged since 5325d74) through `declare_module` with the default
+dialect:
 
-| Source | Size | Result |
-| --- | --- | --- |
-| `(let [a0 1 a1 [a0 0] ... a600 [a599 0]] a600)` | 8.2 KB | `has overflowed its stack`, exit 134 |
-| `(deftype A0 (list A1)) ... (deftype A250 int)` | 6.6 KB | `has overflowed its stack`, exit 134 |
-| `(deftype A1 [A0 A0]) ... (deftype A24 [A23 A23])`, release | 592 B | declare 30 s, 16 GB peak RSS |
-| `(let [a0 1 a1 [a0 a0] ... a26 [a25 a25]] 0)`, release | 369 B | declare time doubles per binding |
+| Source | Build, thread | Size | Result |
+| --- | --- | --- | --- |
+| `(let [a0 1 a1 [a0 0] ... a600 [a599 0]] a600)` | debug, 2 MiB | 8.2 KB | `has overflowed its stack`, exit 134 |
+| `(deftype A0 (list A1)) ... (deftype A250 int)` | debug, 2 MiB | 6.6 KB | `has overflowed its stack`, exit 134 |
+| `(let [a 1 a [a 0] ... ] a)`, 5000 bindings | release, 2 MiB | 40 KB | `has overflowed its stack` |
+| `(deftype A1 [A0 A0]) ... (deftype A24 [A23 A23])` | release, 64 MiB | 592 B | declare 30 s, 16 GB peak RSS |
+| `(let [a0 1 a1 [a0 a0] ... a26 [a25 a25]] 0)` | release, 64 MiB | 369 B | declare 658 ms, doubling per binding |
 
-The release build moves the overflow out (a `let` chain of 5000 at 40 KB) but
-does not remove it. A stack overflow cannot be caught by `Result`,
+An optimized build only moves the overflow out. A stack overflow cannot be caught by `Result`,
 `catch_unwind` or a C status. This breaks PRD-001 R12 ("Untrusted source
 cannot exhaust the host") for Rust and C hosts alike, and it is why ADR-031
 could publish `KLISP_MIN_STACK_BYTES` only as a measured floor that "is not a
@@ -88,17 +96,32 @@ reintroduces either.
    EDN encode and decode, size accounting) and the trees that stay trees
    (`Syntax`, `Expr`, `Pat`, `Hint`, `SigType`, `BoundaryType`) get
    hand-written iterative `Drop`, and `Clone`/`Eq` where they run outside a
-   helper region, on that engine.
+   helper region, on that engine. Every walk reachable from `call`, `step*`
+   or the value API is iterative on the engine in phase 1, since those paths
+   run host callbacks and never hop: runtime pattern matching and value
+   sizing (`src/eval.rs`), argument checks (`src/signature.rs`) and io
+   checks (`src/io.rs`).
 4. **Stack helper (phase 1 scaffolding).** Every public entry point records
    the address of a local; at each remaining recursion point a helper compares
-   it with the current address (safe Rust, stack growing down) and, once more
-   than 256 KiB minus a 64 KiB red zone is used, continues the work on a
-   scoped thread with an 8 MiB stack, which records its own entry. Hops happen
+   it with the current address (safe Rust, stack growing down) and, once the
+   budget minus a red zone is used, continues the work on a scoped thread
+   with an 8 MiB stack, which records its own entry. The numbers start as a
+   256 KiB budget and a 64 KiB red zone and are then set by measurement: the
+   helper's reporting mode records the largest stack used between two
+   consecutive checks across the G2 deep inputs in debug, release and ASan
+   builds; the red zone is at least twice that gap, and the budget stays at
+   or under 512 KiB, the macOS secondary-thread default. Hops happen
    only where no host callback runs inside the moved work: declare,
    expansion, lowering, type checking, bytecode generation and artifact load.
    The loader may then run on a helper thread (it is already `Send + Sync`),
    which amends ADR-031 Decision 8 for phase 1. The VM and value charging
-   never hop. `KLISP_MIN_STACK_BYTES` becomes this designed 256 KiB.
+   never hop. A panic on a helper thread is re-raised on the calling thread
+   with `resume_unwind`, so `klisp-capi`'s panic guard and quiet hook see it
+   where they expect it; a failed thread spawn is a diagnostic, never a
+   panic. `KLISP_MIN_STACK_BYTES` becomes this designed budget. The change
+   that ships this also amends ADR-031 Decisions 4 and 8 and the
+   `KLISP_MIN_STACK_BYTES` doc comment, so ADR-031 never describes behaviour
+   that is not built.
 5. **Stored text drops its nesting check.** Journal, artifact, IO cache and
    value text keep byte limits only; `max_nesting` stays a source-text rule.
    `ValueTextError::TooDeep` and the C `max_nesting` parameter of
@@ -117,7 +140,10 @@ reintroduces either.
    at a time (lowering, inference, bytecode, macros); each pass loses its
    helper calls. Phase 3 deletes the helper, meter and thread hops, flips the
    gate to zero cycles, computes `KLISP_MIN_STACK_BYTES` from the longest
-   call-graph path and frame sizes, charges arena bytes to the host `Budget`
+   call-graph path and nightly `-Z emit-stack-sizes` frame sizes plus a
+   red-zone margin, and publishes it only if the full suite and G2 pass at
+   exactly that size in stable debug, release and ASan builds (otherwise the
+   designed value stays), charges arena bytes to the host `Budget`
    on the caller's thread, and reverts the ADR-031 Decision 8 amendment.
 
 ### Rejected alternatives
@@ -142,6 +168,17 @@ reintroduces either.
 - A long-lived interner per `Dialect`: locking and memory that grows over the
   host's lifetime.
 - Flat IR first, without phase 1: 4 to 6 weeks before any crash is fixed.
+- Amending ADR-031 now: it would describe unbuilt behaviour while paused.
+- Superseding ADR-031: docmeta supersedes whole documents, and its C ABI
+  decisions still stand.
+- A designed and measured constant forever: tested, not derived, so a new
+  deep frame chain is caught only if a test reaches it.
+- Frame sizes from stable object code: a per-architecture analyzer that
+  breaks across LLVM versions.
+- Fixing 256 KiB and 64 KiB untested: an untested frame chain could outgrow
+  the red zone, and ASan frames run about 7x larger (ADR-031 T15).
+- A 1 MiB budget: above the 512 KiB macOS secondary-thread default, so hosts
+  on default threads would break the contract.
 
 ## Consequences
 
@@ -153,8 +190,14 @@ reintroduces either.
   `TooDeep`; C hosts recompile against the new ABI version.
 - `pipe` and `klisp-lazyflow` stay outside the gate until a later step.
 - ADR-031 resumes after phase 1 and publishes the designed constant.
-- Two thread-local counters (`src/macros.rs:153`, `src/lower.rs:19`) must not
-  be read across a hop.
+- Two test-only thread-local counters (`#[cfg(test)]`, `src/macros.rs:153`,
+  `src/lower.rs:19`) undercount once work hops threads; the tests that read
+  them must run below the hop threshold.
+- Hops are fork-join scoped threads that borrow the caller's state, so the
+  borrow checker rules out data races; no formal model is needed, and G2 and
+  G7 can falsify stack safety.
+- Hash-consing must keep distinct row variables of open records (ADR-018)
+  distinct; they are ids, not structure.
 
 ## Measurement plan
 
@@ -176,18 +219,10 @@ reintroduces either.
   trips; `KLISP_ABI_VERSION` is bumped and `docs/guide/upgrading.md` names
   the change.
 - G6 No regression: `scripts/gates.sh` (fmt, clippy, tests with all and zero
-  features, klisp-spec) and the klisp-capi ctest pass; declare benchmarks in
-  `benches/` regress by at most 10%.
+  features, klisp-spec) and the klisp-capi ctest pass; a new declare
+  benchmark in `benches/` and the existing `function_cost` and
+  `step_replay` benches regress by at most 10%.
 - G7 Fuzz: the nightly deep-shape fuzz target runs 300 s without a crash.
 - G8 Target: after phase 3 the gate finds zero cycles, the computed
   `KLISP_MIN_STACK_BYTES` passes G2 at exactly that size, and a declaration
   charged to a small host `Budget` is refused.
-
-## Open questions
-
-- Phase 3 computes the constant from `-Z emit-stack-sizes` in the nightly
-  shell: do nightly frame sizes match stable builds closely enough to
-  publish, or does the constant stay designed and measured?
-- The phase 1 budget of 256 KiB with a 64 KiB red zone is a design choice:
-  does it hold for the deepest frames between two recursion points in an
-  unoptimized ASan build, or must the red zone grow?
