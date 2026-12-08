@@ -1,7 +1,7 @@
 ---
 id: ADR-032
 title: Stack-safe compilation with interned types, one traversal engine and an acyclic call graph
-status: accepted
+status: implementing
 date: 2026-12-08
 status_date: 2026-12-08
 summary: Intern types, walk values and public trees on one engine, gate the call graph, so no input overflows the stack
@@ -226,3 +226,42 @@ reintroduces either.
 - G8 Target: after phase 3 the gate finds zero cycles, the computed
   `KLISP_MIN_STACK_BYTES` passes G2 at exactly that size, and a declaration
   charged to a small host `Budget` is refused.
+
+## Tasks
+
+- [ ] T1 Add a declare benchmark to benches/ and record its baseline for G6
+- [ ] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
+- [ ] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
+- [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
+- [ ] T5 Move EDN encode and decode, heap_bytes and value sizing onto the engine (after: T4)
+- [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md (after: T5)
+- [ ] T7 Give Syntax an iterative Drop, Clone and Eq and make the reader walks iterative (after: T3)
+- [ ] T8 Give Expr, Pat, Hint and SigType an iterative Drop (after: T3)
+- [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
+- [ ] T10 Make the boundary walks in signature.rs and the io.rs checks iterative (after: T3)
+- [ ] T11 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) onto it (after: T1, T3)
+- [ ] T12 Port typer.rs to TypeId, copy types out at the declare boundary and free the arena on return (after: T11)
+- [ ] T13 Port alias and hint resolution in lower.rs to the arena with memoized aliases (after: T12)
+- [ ] T14 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the public-signature expansion refusal and diagnostic cutoff, and reword PRD-001 R12 (after: T13)
+- [ ] T15 Add the stack helper (entry address, red-zone check, scoped-thread hop, panic re-raise, spawn-failure diagnostic, reporting mode) and wire it into the reader and macro expansion (after: T7, T8)
+- [ ] T16 Wire the stack helper into lowering, the AST walks and the typer (after: T13, T15)
+- [ ] T17 Wire the stack helper into bytecode generation, include chains and artifact load, and shrink the gate baseline to cycles through the helper (after: T9, T10, T16)
+- [ ] T18 Measure the gap between helper checks, set the budget and red zone, publish the designed KLISP_MIN_STACK_BYTES, and amend ADR-031 Decisions 4 and 8 and the constant's doc (after: T17)
+- [ ] T19 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES to the Rust tests and the C++ ctest min_stack runs, in debug, release and ASan (after: T6, T18)
+- [ ] T20 Add the deep-shape generator to the nightly fuzz job (after: T19)
+- [ ] T21 Flatten lowering, Expr, Pat and Hint into per-compilation post-order arrays and remove their helper calls (after: T20)
+- [ ] T22 Run type inference over the flat IR and remove the typer's helper calls (after: T21)
+- [ ] T23 Generate bytecode from the flat IR and remove its helper calls (after: T22)
+- [ ] T24 Make macro expansion iterative and remove its helper calls (after: T20)
+- [ ] T25 Delete the stack helper, flip the gate to zero cycles and revert the ADR-031 Decision 8 amendment (after: T23, T24)
+- [ ] T26 Compute KLISP_MIN_STACK_BYTES from the call graph and nightly frame sizes, and publish it only if it passes at that size in stable builds (after: T25)
+- [ ] T27 Charge arena bytes to the host Budget on the caller's thread (after: T25)
+- [ ] G1 Run the call-graph gate: exit 0 on main, exit 1 when a fixture adds a recursive function outside the helper (after: T17)
+- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in debug and release with no abort, and the ADR-031 min_stack ctest runs (after: T19)
+- [ ] G3 Declare the 592-byte alias doubling and a 64 KiB let doubling in under 1 s and 100 MB peak RSS (after: T14)
+- [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic and the default is at least 10x the largest arena across the suites (after: T14)
+- [ ] G5 Round-trip 100,000-deep journal, artifact, cache and value text; check the KLISP_ABI_VERSION bump and the upgrading entry (after: T6)
+- [ ] G6 Run scripts/gates.sh and the klisp-capi ctest, and check the declare, function_cost and step_replay benches regress by at most 10% (after: T20)
+- [ ] G7 Run the nightly deep-shape fuzz target for 300 s without a crash (after: T20)
+- [ ] G8 After phase 3: the gate finds zero cycles, the computed KLISP_MIN_STACK_BYTES passes G2 at exactly that size, and a declaration charged to a small host Budget is refused (after: T26, T27)
+- [ ] I1 Set ADR-032 implemented once every item is ticked and the last /adr-review passed (after: G1, G2, G3, G4, G5, G6, G7, G8)
