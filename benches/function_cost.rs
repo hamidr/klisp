@@ -1,12 +1,21 @@
 //! Per-call cost of compiled functions, VM hot loops (dispatch, calls,
-//! record reads), and parse plus typecheck of declarations (a 20-line
-//! function, a long `let` chain, and with `macros` the standard prelude).
+//! record reads), and parse plus typecheck of declarations: a 20-line
+//! function, a long `let` chain, a function built from nested `let`s over
+//! records, tuples and lists with a row-polymorphic helper, with `macros`
+//! the standard prelude, and with `modules` a `deftype` alias chain eight
+//! records deep and a 34-`def` order module (aliases over records, `defdata`
+//! enums with payloads and `match`, open-record functions, mutual
+//! recursion). The `compile/*` names are the ADR-032 G6 comparison keys.
 //! Local-only, gated on `KLISP_RUN_BENCH=1`; the binary returns immediately
 //! otherwise.
 //!
 //! Run with:
 //!   KLISP_RUN_BENCH=1 cargo bench --bench function_cost
 //!   KLISP_RUN_BENCH=1 cargo bench --bench function_cost --features macros
+//!   KLISP_RUN_BENCH=1 cargo bench --bench function_cost --features macros,modules
+//!
+//! Only the declare cases, all of them:
+//!   KLISP_RUN_BENCH=1 cargo bench --bench function_cost --features macros,modules -- compile/
 
 use criterion::{criterion_group, criterion_main, Criterion};
 use klisp::{declare, Limits, Value};
@@ -56,12 +65,162 @@ const RECORD_READS: &str = "(fn [n]
 
 const LOOP_ITERATIONS: i64 = 10_000;
 
+const TYPED_LETS: &str = r##"(fn [n name]
+  (let [money    (fn [c cur] {:cents c :currency cur})
+        add      (fn [a b] {:cents (+ (:cents a) (:cents b)) :currency (:currency a)})
+        label    (fn [x] (if (> (:id x) 0) (str (:name x) "#" (:ref x)) (:name x)))
+        item     (fn [sku qty c] {:sku sku :qty qty :price (money c "EUR")})
+        items    (cons (item "a" 1 100) (cons (item "b" 2 250) (cons (item "c" n 75) '())))
+        customer {:id n :ref "C-1" :name name :tags (cons "new" '())
+                  :address {:street "Main" :city "Oslo" :zip "0150"}}
+        order    {:id (+ n 1) :ref "O-1" :name "order" :customer customer :items items}
+        zero     (money 0 "EUR")
+        total    (fold (fn [li acc]
+                         (add acc (money (* (:qty li) (:cents (:price li))) "EUR")))
+                       zero items)
+        pairs    (map (fn [li] [(:sku li) (:qty li)]) items)
+        summary  [(label customer) (label order) total pairs]]
+    (let [[cl ol t ps] summary
+          counts (fold (fn [p acc] (let [[_ q] p] (+ acc q))) 0 ps)
+          city   (:city (:address (:customer order)))
+          tags   (map (fn [tag] [tag (:id customer)]) (:tags customer))]
+      (match tags
+        (cons [first_tag _] _)
+          (if (> (:cents t) counts) (str cl "/" ol "@" city ":" first_tag) city)
+        '() name))))"##;
+
+#[cfg(feature = "modules")]
+const ALIAS_CHAIN_DEPTH: usize = 8;
+
+#[cfg(feature = "modules")]
+const ORDER_MODULE: &str = r##"
+(deftype Money {:cents int :currency text})
+(deftype Address {:street text :city text :zip text :country text})
+(deftype Contact {:email text :phone (option text) :address Address})
+(deftype Customer {:id int :name text :contact Contact :tags (list text)})
+(deftype LineItem {:sku text :qty int :price Money})
+(deftype Order {:id int :customer Customer :items (list LineItem) :total Money})
+(deftype Ledger (map text (list Order)))
+(defdata Status
+  Pending
+  (Paid Money)
+  (Shipped {:carrier text :tracking text})
+  (Refunded [Money text]))
+(defdata Event (Placed Order) (Updated [int Status]) Cancelled)
+
+(def make_money (fn ^Money [cents currency] {:cents cents :currency currency}))
+(def zero_money (fn ^Money [currency] (make_money 0 currency)))
+(def add_money (fn ^Money [^Money a ^Money b]
+  (make_money (+ (:cents a) (:cents b)) (:currency a))))
+(def line_total (fn ^Money [^LineItem li]
+  (make_money (* (:qty li) (:cents (:price li))) (:currency (:price li)))))
+(def sum_lines (fn ^Money [items currency]
+  (match items
+    '() (zero_money currency)
+    (cons h t) (add_money (line_total h) (sum_lines t currency)))))
+(def order_total (fn ^Money [^Order o] (sum_lines (:items o) (:currency (:total o)))))
+(def label (fn ^text [^(open {:name text :id int}) x]
+  (if (> (:id x) 0) (str (:name x) "#") (:name x))))
+(def email_of (fn [c] (:email (:contact c))))
+(def city_of (fn [c] (:city (:address (:contact c)))))
+(def customer_label (fn ^text [^Customer c]
+  (str (label c) " <" (email_of c) "> " (city_of c))))
+(def address_line (fn ^text [^Address a]
+  (str (:street a) ", " (:zip a) " " (:city a) ", " (:country a))))
+(def ship_to (fn ^text [^Order o] (address_line (:address (:contact (:customer o))))))
+(def phone_or (fn ^text [^Contact c fallback]
+  (match (:phone c)
+    nil fallback
+    (some p) p)))
+(def relocate (fn ^Customer [^Customer c ^Address a]
+  (assoc c :contact (assoc (:contact c) :address a))))
+(def describe_status (fn ^text [^Status s]
+  (match s
+    Status/Pending "pending"
+    (Status/Paid m) (str "paid " (:currency m))
+    (Status/Shipped {:carrier c :tracking t}) (str c ":" t)
+    (Status/Refunded [m why]) (str "refunded " (:currency m) " " why))))
+(def status_amount (fn ^int [^Status s]
+  (match s
+    Status/Pending 0
+    (Status/Paid m) (:cents m)
+    (Status/Shipped _) 0
+    (Status/Refunded [m _]) (- 0 (:cents m)))))
+(def ship (fn ^Status [carrier tracking] (Status/Shipped {:carrier carrier :tracking tracking})))
+(def refund (fn ^Status [^Money m why] (Status/Refunded [m why])))
+(def update_event (fn ^Event [id ^Status s] (Event/Updated [id s])))
+(def describe_event (fn ^text [^Event e]
+  (match e
+    (Event/Placed o) (str "placed " (ship_to o))
+    (Event/Updated [_ s]) (describe_status s)
+    Event/Cancelled "cancelled")))
+(def events_for (fn [^Order o]
+  (cons (Event/Placed o)
+    (cons (update_event (:id o) (Status/Paid (order_total o)))
+      (cons (update_event (:id o) (ship "post" "T-1")) '())))))
+(def describe_all (fn [^Order o] (map describe_event (events_for o))))
+(def even_items (fn [xs] (match xs '() true (cons _ t) (odd_items t))))
+(def odd_items (fn [xs] (match xs '() false (cons _ t) (even_items t))))
+(def parity (fn ^text [^Order o] (if (even_items (:items o)) "even" "odd")))
+(def orders_for (fn [^Ledger l name] (get_or l name '())))
+(def big_orders (fn [os min]
+  (filter (fn [o] (> (:cents (order_total o)) min)) os)))
+(def ledger_cents (fn ^int [^Ledger l name]
+  (fold (fn [o acc] (+ acc (:cents (order_total o)))) 0 (orders_for l name))))
+(def order_summary (fn [^Order o]
+  [(:id o) (customer_label (:customer o)) (order_total o) (parity o)]))
+(def net_amount (fn ^int [^Order o]
+  (fold (fn [e acc]
+          (match e
+            (Event/Updated [_ s]) (+ acc (status_amount s))
+            _ acc))
+        0 (events_for o))))
+(def report (fn ^text [^Ledger l name ^Status s]
+  (let [orders (big_orders (orders_for l name) 0)
+        lines (map (fn [o]
+                     (let [[id who total p] (order_summary o)
+                           notes (describe_all o)]
+                       (str (if (> id 0) who "anon") " " (:currency total) " " p
+                            " " (fold (fn [n acc] (str acc ";" n)) "" notes)
+                            (if (> (net_amount o) 0) " credit" " debit"))))
+                   orders)]
+    (str (describe_status s) (if (> (ledger_cents l name) 0) " due " " clear ")
+         (fold (fn [line acc] (str acc "\n" line)) "" lines)))))
+(def refund_all (fn [^Ledger l name why]
+  (map (fn [o] (refund (order_total o) why)) (orders_for l name))))
+(def move_all (fn [^Ledger l name ^Address a]
+  (map (fn [o] (relocate (:customer o) a)) (orders_for l name))))
+(def contact_card (fn ^text [^Customer c]
+  (str (customer_label c) " " (phone_or (:contact c) "-"))))
+"##;
+
 fn let_chain(len: usize) -> String {
     let mut src = String::from("(fn [x] (let [a0 x");
     for i in 1..len {
         src.push_str(&format!(" a{i} (+ a{} 1)", i - 1));
     }
     src.push_str(&format!("] a{}))", len - 1));
+    src
+}
+
+#[cfg(feature = "modules")]
+fn alias_chain(depth: usize) -> String {
+    let mut src = String::from(
+        "(deftype L0 {:id int :name text :tags (list text)})\n\
+         (def read_0 (fn ^int [^L0 x] (:id x)))\n\
+         (def make_0 (fn ^L0 [n] {:id n :name \"leaf\" :tags (cons \"t\" '())}))\n",
+    );
+    for i in 1..=depth {
+        let p = i - 1;
+        src.push_str(&format!(
+            "(deftype L{i} {{:inner L{p} :depth int :label text}})\n\
+             (def read_{i} (fn ^int [^L{i} x] (+ (:depth x) (read_{p} (:inner x)))))\n\
+             (def make_{i} (fn ^L{i} [n] {{:inner (make_{p} (- n 1)) :depth n :label \"l{i}\"}}))\n"
+        ));
+    }
+    src.push_str(&format!(
+        "(def roundtrip (fn ^int [n] (read_{depth} (make_{depth} n))))\n"
+    ));
     src
 }
 
@@ -130,12 +289,30 @@ fn bench_function_cost(c: &mut Criterion) {
             b.iter(|| declare("chain", black_box(&src)).unwrap())
         });
     }
+    declare("typed_lets", TYPED_LETS).unwrap();
+    compile.bench_function("typed_lets_records_tuples_lists", |b| {
+        b.iter(|| declare("typed_lets", black_box(TYPED_LETS)).unwrap())
+    });
     #[cfg(feature = "macros")]
     {
         let dialect = klisp::Dialect::new().with_standard_prelude();
         klisp::declare_with(&dialect, "adult", ADULT).unwrap();
         compile.bench_function("standard_prelude_adult", |b| {
             b.iter(|| klisp::declare_with(&dialect, "adult", black_box(ADULT)).unwrap())
+        });
+    }
+    #[cfg(feature = "modules")]
+    {
+        let dialect = klisp::Dialect::new();
+        let chain = alias_chain(ALIAS_CHAIN_DEPTH);
+        klisp::declare_module(&dialect, "chain", &chain).unwrap();
+        compile.bench_function(format!("module_alias_chain_{ALIAS_CHAIN_DEPTH}"), |b| {
+            b.iter(|| klisp::declare_module(&dialect, "chain", black_box(&chain)).unwrap())
+        });
+        assert_eq!(ORDER_MODULE.matches("(def ").count(), 34);
+        klisp::declare_module(&dialect, "orders", ORDER_MODULE).unwrap();
+        compile.bench_function("module_orders_34_defs", |b| {
+            b.iter(|| klisp::declare_module(&dialect, "orders", black_box(ORDER_MODULE)).unwrap())
         });
     }
     compile.finish();
