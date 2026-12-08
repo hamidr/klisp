@@ -736,6 +736,32 @@ impl PipeVal {
         Ok(())
     }
 
+    pub(crate) fn unique_parts(&self) -> (Vec<&PipeHead>, Vec<&PipeStage>) {
+        let mut visited_pipes: std::collections::HashSet<*const PipeVal> =
+            std::collections::HashSet::new();
+        let mut visited_links: std::collections::HashSet<*const StageLink> =
+            std::collections::HashSet::new();
+        let mut heads = Vec::new();
+        let mut stages = Vec::new();
+        let mut dag = vec![self];
+        while let Some(cur) = dag.pop() {
+            if !visited_pipes.insert(std::ptr::from_ref(cur)) {
+                continue;
+            }
+            for input in cur.head.inputs() {
+                dag.push(input);
+            }
+            heads.push(cur.head.as_ref());
+            for link in cur.chain.links() {
+                if !visited_links.insert(std::ptr::from_ref(link)) {
+                    break;
+                }
+                stages.push(&link.stage);
+            }
+        }
+        (heads, stages)
+    }
+
     pub(crate) fn node_table(
         &self,
         mut head_form: impl FnMut(&PipeHead, &[usize]) -> String,

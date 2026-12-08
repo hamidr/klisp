@@ -580,67 +580,61 @@ fn int_param_artifact() -> String {
         .to_artifact_text()
 }
 
-fn too_deep(what: &str) -> ArtifactError {
-    ArtifactError::InvalidFormat(format!("{what} nests deeper than 100 levels"))
-}
-
-/// Checks that a tree `with(levels)` nests `levels` containers deep loads
-/// at the source nesting limit, is refused one level past it, and that the
-/// `crafted` text is refused on a 256 KiB thread.
-fn assert_tree_bounded(
-    what: &str,
-    with: impl Fn(usize) -> String,
-    crafted: String,
-    limits: SourceLimits,
-) {
-    assert_eq!(CompiledFn::from_artifact_text(&with(100)).err(), None);
-    assert_eq!(
-        CompiledFn::from_artifact_text(&with(101)).err(),
-        Some(too_deep(what))
-    );
-    let loaded =
-        on_small_stack(move || CompiledFn::from_artifact_text_with(&crafted, limits).err());
-    assert_eq!(loaded, Some(too_deep(what)));
-}
+const DEEP_TYPES: usize = 20_000;
 
 #[test]
-fn given_a_boundary_type_past_the_source_nesting_limit_in_64_kib_of_artifact_when_loaded_on_a_256_kib_thread_then_it_is_refused(
+fn given_a_deep_boundary_type_in_an_artifact_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
 ) {
     let base = int_param_artifact();
-    let with = |levels| {
-        let param = wrapped("[\"list\" ", "\"int\"", "]", levels);
-        base.replacen(":params [\"int\"]", &format!(":params [{param}]"), 1)
-    };
-    let crafted = with((64 * 1024 - base.len()) / "[\"list\" ]".len());
-    assert!(crafted.len() <= 64 * 1024);
-    assert_tree_bounded("boundary type", with, crafted, SourceLimits::default());
+    let param = (0..DEEP_TYPES).fold("\"int\"".to_string(), |acc, i| match i % 6 {
+        0 => format!("[\"list\" {acc}]"),
+        1 => format!("[\"option\" {acc}]"),
+        2 => format!("[\"tuple\" [\"int\" {acc}]]"),
+        3 => format!("[\"map\" \"text\" {acc}]"),
+        4 => format!("[\"record\" [[\"a\" {acc}]]]"),
+        _ => format!("[\"enum\" \"E\" [[\"V\" {acc}]]]"),
+    });
+    let param = format!("[\"open_record\" [[\"root\" {param}]]]");
+    let text = base.replacen(":params [\"int\"]", &format!(":params [{param}]"), 1);
+    let same = on_small_stack(move || {
+        let restored = CompiledFn::from_artifact_text_with(&text, unbounded())?;
+        Ok::<_, ArtifactError>(restored.to_artifact_text() == text)
+    });
+    assert_eq!(same, Ok(true));
 }
 
 #[test]
-fn given_a_pattern_past_the_source_nesting_limit_in_an_artifact_when_loaded_on_a_256_kib_thread_then_it_is_refused(
+fn given_a_deep_pattern_in_an_artifact_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
 ) {
     let base = match_artifact();
-    let with = |levels: usize| {
-        let rule = wrapped("[\"some\" ", "[\"wild\"]", "]", levels - 1);
-        base.replacen("[\"wild\"]", &rule, 1)
-    };
-    let crafted = with(DEEP);
-    assert_tree_bounded("pattern", with, crafted, unbounded());
+    let rule = wrapped("[\"some\" ", "[\"wild\"]", "]", DEEP_TYPES);
+    let text = base.replacen("[\"wild\"]", &rule, 1);
+    let same = on_small_stack(move || {
+        let restored = CompiledFn::from_artifact_text_with(&text, unbounded())?;
+        Ok::<_, ArtifactError>(restored.to_artifact_text() == text)
+    });
+    assert_eq!(same, Ok(true));
 }
 
 #[cfg(feature = "io")]
 #[test]
-fn given_a_command_type_past_the_source_nesting_limit_in_an_artifact_when_loaded_on_a_256_kib_thread_then_it_is_refused(
+fn given_a_deep_command_type_in_an_artifact_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
 ) {
     let base = int_param_artifact();
-    let with = |levels: usize| {
-        let param = wrapped("[\"list\" ", "[\"scalar\" \"int\"]", "]", levels - 1);
-        let sig =
-            format!(" :commands [{{:name \"c\" :params [{param}] :ret [\"scalar\" \"unit\"]}}]");
-        base.replacen(" :commands []", &sig, 1)
-    };
-    let crafted = with(DEEP);
-    assert_tree_bounded("command type", with, crafted, unbounded());
+    let param = (0..DEEP_TYPES).fold("[\"scalar\" \"int\"]".to_string(), |acc, i| match i % 5 {
+        0 => format!("[\"list\" {acc}]"),
+        1 => format!("[\"map\" \"text\" {acc}]"),
+        2 => format!("[\"tuple\" [[\"any\"] {acc}]]"),
+        3 => format!("[\"record\" [[\"a\" {acc}]]]"),
+        _ => format!("[\"open_record\" [[\"b\" {acc}]]]"),
+    });
+    let sig = format!(" :commands [{{:name \"c\" :params [{param}] :ret [\"scalar\" \"unit\"]}}]");
+    let text = base.replacen(" :commands []", &sig, 1);
+    let same = on_small_stack(move || {
+        let restored = CompiledFn::from_artifact_text_with(&text, unbounded())?;
+        Ok::<_, ArtifactError>(restored.to_artifact_text() == text)
+    });
+    assert_eq!(same, Ok(true));
 }
 
 #[cfg(feature = "io")]
@@ -788,24 +782,44 @@ mod io {
 
     #[cfg(feature = "pipe")]
     #[test]
-    fn given_pipes_nested_past_the_source_nesting_limit_in_an_io_cache_when_loaded_on_a_2_mib_thread_then_it_is_refused(
+    fn given_pipes_nested_deeply_in_an_io_cache_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
     ) {
         let base = snapshot_of(&[Value::Int(424_242)], Journal::new()).to_text();
         let with_stack =
             |inner: String| base.replacen(":stack [424242]", &format!(":stack [{inner}]"), 1);
-        let pipes = |levels| wrapped("(pipe [\"pipes\" [[\"once\" ", "1", "]] 0])", levels);
-        assert_eq!(
-            IoCache::from_text_with(&with_stack(pipes(100)), unbounded()).err(),
-            None
-        );
-        assert_eq!(
-            IoCache::from_text_with(&with_stack(pipes(101)), unbounded()).err(),
-            Some(too_deep("pipe"))
-        );
-        let crafted = with_stack(pipes(DEEP_MAPS));
-        let loaded = crate::value_drop_tests::on_stack(2 * 1024 * 1024, move || {
-            IoCache::from_text_with(&crafted, unbounded()).err()
+        let text = with_stack(wrapped("(pipe [\"pipes\" [[\"once\" ", "1", "]] 0])", 500));
+        let same = on_small_stack(move || {
+            let restored = IoCache::from_text_with(&text, unbounded())?;
+            Ok::<_, ArtifactError>(restored.to_text() == text)
         });
-        assert_eq!(loaded, Some(too_deep("pipe")));
+        assert_eq!(same, Ok(true));
+    }
+
+    #[cfg(feature = "pipe")]
+    #[test]
+    fn given_pipes_captured_in_nested_closures_in_an_io_cache_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
+    ) {
+        let base = snapshot_of(&[Value::Int(424_242)], Journal::new()).to_text();
+        let with_stack =
+            |inner: String| base.replacen(":stack [424242]", &format!(":stack [{inner}]"), 1);
+
+        let multi_hop = with_stack(
+            "(pipe [\"pipes\" [[\"once\" (func [\"closure\" 0 [(func [\"closure\" 1 [(pipe [\"pipes\" [[\"empty\"]] 0])]])]])]] 0])"
+                .to_string(),
+        );
+        let restored = IoCache::from_text_with(&multi_hop, unbounded()).expect("decode multi-hop");
+        assert_eq!(restored.to_text(), multi_hop);
+
+        let deep = with_stack(wrapped(
+            "(pipe [\"pipes\" [[\"once\" (func [\"closure\" 0 [",
+            "(pipe [\"pipes\" [[\"empty\"]] 0])",
+            "]])]] 0])",
+            500,
+        ));
+        let same = on_small_stack(move || {
+            let restored = IoCache::from_text_with(&deep, unbounded())?;
+            Ok::<_, ArtifactError>(restored.to_text() == deep)
+        });
+        assert_eq!(same, Ok(true));
     }
 }

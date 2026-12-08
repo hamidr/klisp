@@ -15,7 +15,6 @@ use crate::io::{CachedSnapshot, CommandSig, CommandType, IoCache, Journal};
 use crate::signature::{BoundaryType, Effects, KeyType, Signature};
 use crate::stored_text::{read_stored_form, StoredForm, StoredTextError};
 use crate::syntax::SourceLimits;
-use crate::traverse::{Event, Traversal};
 use crate::value::Value;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func};
@@ -30,7 +29,6 @@ use clojure_reader::parse::{Node, NodeKind};
 use std::collections::BTreeMap;
 #[cfg(feature = "pipe")]
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
@@ -136,89 +134,111 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
 }
 
 fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
-    match ty {
-        BoundaryType::Int => write_str(out, "int"),
-        BoundaryType::Float => write_str(out, "float"),
-        BoundaryType::Bool => write_str(out, "bool"),
-        BoundaryType::Text => write_str(out, "text"),
-        BoundaryType::Unit => write_str(out, "unit"),
-        BoundaryType::Option(inner) => {
-            out.push_str("[\"option\" ");
-            write_boundary_type(out, inner);
-            out.push(']');
-        }
-        BoundaryType::List(elem) => {
-            out.push_str("[\"list\" ");
-            write_boundary_type(out, elem);
-            out.push(']');
-        }
-        BoundaryType::Tuple(items) => {
-            out.push_str("[\"tuple\" [");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
+    enum Task<'a> {
+        Type(&'a BoundaryType),
+        Lit(&'static str),
+        Field(&'a str, &'a BoundaryType, bool),
+        Variant(&'a str, Option<&'a BoundaryType>, bool),
+    }
+    let mut stack = vec![Task::Type(ty)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Lit(s) => out.push_str(s),
+            Task::Field(k, v, needs_space) => {
+                if needs_space {
                     out.push(' ');
                 }
-                write_boundary_type(out, item);
+                out.push('[');
+                write_str(out, k);
+                out.push(' ');
+                stack.push(Task::Lit("]"));
+                stack.push(Task::Type(v));
             }
-            out.push_str("]]");
-        }
-        BoundaryType::Map(k, v) => {
-            out.push_str("[\"map\" ");
-            write_str(out, k.name());
-            out.push(' ');
-            write_boundary_type(out, v);
-            out.push(']');
-        }
-        BoundaryType::Set(k) => {
-            out.push_str("[\"set\" ");
-            write_str(out, k.name());
-            out.push(']');
-        }
-        BoundaryType::Record(fields) => write_boundary_record(out, "record", fields),
-        BoundaryType::OpenRecord(fields) => write_boundary_record(out, "open_record", fields),
-        BoundaryType::Enum { name, variants } => {
-            out.push_str("[\"enum\" ");
-            write_str(out, name);
-            out.push_str(" [");
-            for (i, (tag, payload)) in variants.iter().enumerate() {
-                if i > 0 {
+            Task::Variant(tag, payload, needs_space) => {
+                if needs_space {
                     out.push(' ');
                 }
                 out.push('[');
                 write_str(out, tag);
                 out.push(' ');
                 match payload {
-                    Some(ty) => write_boundary_type(out, ty),
-                    None => out.push_str("nil"),
+                    Some(v) => {
+                        stack.push(Task::Lit("]"));
+                        stack.push(Task::Type(v));
+                    }
+                    None => out.push_str("nil]"),
                 }
-                out.push(']');
             }
-            out.push_str("]]");
-        }
-        #[cfg(feature = "pipe")]
-        BoundaryType::Pipe(elem) => {
-            out.push_str("[\"pipe\" ");
-            write_boundary_type(out, elem);
-            out.push(']');
+            Task::Type(ty) => match ty {
+                BoundaryType::Int => write_str(out, "int"),
+                BoundaryType::Float => write_str(out, "float"),
+                BoundaryType::Bool => write_str(out, "bool"),
+                BoundaryType::Text => write_str(out, "text"),
+                BoundaryType::Unit => write_str(out, "unit"),
+                BoundaryType::Option(inner) => {
+                    out.push_str("[\"option\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(inner));
+                }
+                BoundaryType::List(elem) => {
+                    out.push_str("[\"list\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(elem));
+                }
+                BoundaryType::Tuple(items) => {
+                    out.push_str("[\"tuple\" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, item) in items.iter().enumerate().rev() {
+                        stack.push(Task::Type(item));
+                        if i > 0 {
+                            stack.push(Task::Lit(" "));
+                        }
+                    }
+                }
+                BoundaryType::Map(k, v) => {
+                    out.push_str("[\"map\" ");
+                    write_str(out, k.name());
+                    out.push(' ');
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(v));
+                }
+                BoundaryType::Set(k) => {
+                    out.push_str("[\"set\" ");
+                    write_str(out, k.name());
+                    out.push(']');
+                }
+                BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
+                    let tag = if matches!(ty, BoundaryType::Record(_)) {
+                        "record"
+                    } else {
+                        "open_record"
+                    };
+                    out.push('[');
+                    write_str(out, tag);
+                    out.push_str(" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, (k, v)) in fields.iter().enumerate().rev() {
+                        stack.push(Task::Field(k, v, i > 0));
+                    }
+                }
+                BoundaryType::Enum { name, variants } => {
+                    out.push_str("[\"enum\" ");
+                    write_str(out, name);
+                    out.push_str(" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, (tag, payload)) in variants.iter().enumerate().rev() {
+                        stack.push(Task::Variant(tag, payload.as_ref(), i > 0));
+                    }
+                }
+                #[cfg(feature = "pipe")]
+                BoundaryType::Pipe(elem) => {
+                    out.push_str("[\"pipe\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(elem));
+                }
+            },
         }
     }
-}
-
-fn write_boundary_record(out: &mut String, tag: &str, fields: &BTreeMap<String, BoundaryType>) {
-    out.push('[');
-    write_str(out, tag);
-    out.push_str(" [");
-    for (i, (k, v)) in fields.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push('[');
-        write_str(out, k);
-        out.push(' ');
-        write_boundary_type(out, v);
-        out.push(']');
-    }
-    out.push_str("]]");
 }
 
 #[cfg(feature = "io")]
@@ -239,66 +259,81 @@ fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
 
 #[cfg(feature = "io")]
 fn write_cmd_type(out: &mut String, ty: &CommandType) {
-    match ty {
-        CommandType::Scalar(b) => {
-            out.push_str("[\"scalar\" ");
-            write_boundary_type(out, b);
-            out.push(']');
-        }
-        CommandType::Option(b) => {
-            out.push_str("[\"option\" ");
-            write_boundary_type(out, b);
-            out.push(']');
-        }
-        CommandType::List(elem) => {
-            out.push_str("[\"list\" ");
-            write_cmd_type(out, elem);
-            out.push(']');
-        }
-        CommandType::Map(k, v) => {
-            out.push_str("[\"map\" ");
-            let kname = match k {
-                KeyType::Int => "int",
-                KeyType::Bool => "bool",
-                KeyType::Text => "text",
-            };
-            write_str(out, kname);
-            out.push(' ');
-            write_cmd_type(out, v);
-            out.push(']');
-        }
-        CommandType::Tuple(items) => {
-            out.push_str("[\"tuple\" [");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
+    enum Task<'a> {
+        Type(&'a CommandType),
+        Lit(&'static str),
+        Field(&'a str, &'a CommandType, bool),
+    }
+    let mut stack = vec![Task::Type(ty)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Lit(s) => out.push_str(s),
+            Task::Field(k, v, needs_space) => {
+                if needs_space {
                     out.push(' ');
                 }
-                write_cmd_type(out, item);
+                out.push('[');
+                write_str(out, k);
+                out.push(' ');
+                stack.push(Task::Lit("]"));
+                stack.push(Task::Type(v));
             }
-            out.push_str("]]");
+            Task::Type(ty) => match ty {
+                CommandType::Scalar(b) => {
+                    out.push_str("[\"scalar\" ");
+                    write_boundary_type(out, b);
+                    out.push(']');
+                }
+                CommandType::Option(b) => {
+                    out.push_str("[\"option\" ");
+                    write_boundary_type(out, b);
+                    out.push(']');
+                }
+                CommandType::List(elem) => {
+                    out.push_str("[\"list\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(elem));
+                }
+                CommandType::Map(k, v) => {
+                    out.push_str("[\"map\" ");
+                    let kname = match k {
+                        KeyType::Int => "int",
+                        KeyType::Bool => "bool",
+                        KeyType::Text => "text",
+                    };
+                    write_str(out, kname);
+                    out.push(' ');
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(v));
+                }
+                CommandType::Tuple(items) => {
+                    out.push_str("[\"tuple\" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, item) in items.iter().enumerate().rev() {
+                        stack.push(Task::Type(item));
+                        if i > 0 {
+                            stack.push(Task::Lit(" "));
+                        }
+                    }
+                }
+                CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                    let tag = if matches!(ty, CommandType::Record(_)) {
+                        "record"
+                    } else {
+                        "open_record"
+                    };
+                    out.push('[');
+                    write_str(out, tag);
+                    out.push_str(" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, (k, v)) in fields.iter().enumerate().rev() {
+                        stack.push(Task::Field(k, v, i > 0));
+                    }
+                }
+                CommandType::Any => out.push_str("[\"any\"]"),
+            },
         }
-        CommandType::Record(fields) => write_cmd_record(out, "record", fields),
-        CommandType::OpenRecord(fields) => write_cmd_record(out, "open_record", fields),
-        CommandType::Any => out.push_str("[\"any\"]"),
     }
-}
-
-#[cfg(feature = "io")]
-fn write_cmd_record(out: &mut String, tag: &str, fields: &BTreeMap<String, CommandType>) {
-    out.push('[');
-    write_str(out, tag);
-    out.push_str(" [");
-    for (i, (k, v)) in fields.iter().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
-        out.push('[');
-        write_str(out, k);
-        out.push(' ');
-        write_cmd_type(out, v);
-        out.push(']');
-    }
-    out.push_str("]]");
 }
 
 #[cfg(feature = "io")]
@@ -985,7 +1020,11 @@ fn write_closure_head(out: &mut String, chunk_id: u32) {
 }
 
 #[cfg(feature = "pipe")]
-fn write_func(out: &mut String, func: &Func) {
+fn write_func_with_pipes(
+    out: &mut String,
+    func: &Func,
+    pipes: Option<&HashMap<*const PipeVal, String>>,
+) {
     match &func.0 {
         Callable::Closure { chunk_id, captures } => {
             write_closure_head(out, *chunk_id);
@@ -993,12 +1032,17 @@ fn write_func(out: &mut String, func: &Func) {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_rt_value(out, v);
+                write_rt_value_with_pipes(out, v, pipes);
             }
             out.push_str("]]");
         }
         _ => write_named_func(out, func),
     }
+}
+
+#[cfg(feature = "pipe")]
+fn write_func(out: &mut String, func: &Func) {
+    write_func_with_pipes(out, func, None);
 }
 
 /// Writes a function that holds no values: a builtin, a command or a pipe
@@ -1034,7 +1078,99 @@ struct PipeFormCache {
 }
 
 #[cfg(feature = "pipe")]
+fn scan_value_pipes<'a>(roots: impl IntoIterator<Item = &'a Value>, out: &mut Vec<&'a PipeVal>) {
+    let mut stack: Vec<&'a Value> = roots.into_iter().collect();
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Pipe(p) => out.push(&p.0),
+            Value::Func(Func(Callable::Closure { captures, .. })) => {
+                stack.extend(captures.iter());
+            }
+            _ => {
+                if let Some(children) = v.children() {
+                    for child in children {
+                        stack.push(child.value());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn direct_child_pipes(pipe: &PipeVal) -> Vec<&PipeVal> {
+    let mut child_pipes = Vec::new();
+    let (heads, stages) = pipe.unique_parts();
+    for head in heads {
+        match head {
+            PipeHead::FromList(l) => scan_value_pipes(l.as_slice().iter(), &mut child_pipes),
+            PipeHead::Empty | PipeHead::Merge(_) | PipeHead::Zip(..) => {}
+            PipeHead::Once(v) => scan_value_pipes([v], &mut child_pipes),
+            PipeHead::Iterate { init, step } | PipeHead::Unfold { seed: init, step } => {
+                scan_value_pipes([init], &mut child_pipes);
+                if let Callable::Closure { captures, .. } = &step.0 {
+                    scan_value_pipes(captures.iter(), &mut child_pipes);
+                }
+            }
+            PipeHead::Source { args, .. } => scan_value_pipes(args.iter(), &mut child_pipes),
+        }
+    }
+    for stage in stages {
+        for arg in stage.args().as_slice() {
+            match *arg {
+                StageArg::Value(v) => scan_value_pipes([v], &mut child_pipes),
+                StageArg::Func(f) => {
+                    if let Callable::Closure { captures, .. } = &f.0 {
+                        scan_value_pipes(captures.iter(), &mut child_pipes);
+                    }
+                }
+                StageArg::Int(_) => {}
+            }
+        }
+    }
+    child_pipes
+}
+
+#[cfg(feature = "pipe")]
+fn serialize_nested_pipes(root: &PipeVal) -> HashMap<*const PipeVal, String> {
+    let mut cache: HashMap<*const PipeVal, String> = HashMap::new();
+    let mut stack: Vec<(&PipeVal, bool)> = direct_child_pipes(root)
+        .into_iter()
+        .map(|p| (p, false))
+        .collect();
+    while let Some((p, expanded)) = stack.pop() {
+        let ptr = std::ptr::from_ref(p);
+        if cache.contains_key(&ptr) {
+            continue;
+        }
+        if expanded {
+            let mut text = String::new();
+            write_pipe_val_with_cache(&mut text, p, &cache);
+            cache.insert(ptr, text);
+        } else {
+            stack.push((p, true));
+            for child in direct_child_pipes(p) {
+                if !cache.contains_key(&std::ptr::from_ref(child)) {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+    cache
+}
+
+#[cfg(feature = "pipe")]
 fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
+    let cache = serialize_nested_pipes(pipe);
+    write_pipe_val_with_cache(out, pipe, &cache);
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_val_with_cache(
+    out: &mut String,
+    pipe: &PipeVal,
+    pipes: &HashMap<*const PipeVal, String>,
+) {
     let mut forms = PipeFormCache {
         heads: HashMap::new(),
         stages: HashMap::new(),
@@ -1042,7 +1178,7 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
     let nodes = pipe.node_table(
         |head, inputs| {
             let mut form = String::new();
-            write_pipe_head(&mut form, head, inputs);
+            write_pipe_head(&mut form, head, inputs, Some(pipes));
             if inputs.is_empty() {
                 forms.heads.insert(std::ptr::from_ref(head), form.clone());
             }
@@ -1050,7 +1186,7 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
         },
         |stage| {
             let mut form = String::new();
-            write_pipe_stage(&mut form, stage);
+            write_pipe_stage(&mut form, stage, Some(pipes));
             forms.stages.insert(std::ptr::from_ref(stage), form.clone());
             form
         },
@@ -1060,7 +1196,7 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
         if i > 0 {
             out.push(' ');
         }
-        write_pipe_node(out, node, &forms);
+        write_pipe_node(out, node, &forms, Some(pipes));
     }
     out.push_str("] ");
     out.push_str(&(nodes.len() - 1).to_string());
@@ -1069,38 +1205,50 @@ fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
 
 #[cfg(feature = "pipe")]
 pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
+    let cache = serialize_nested_pipes(pipe);
     pipe.node_table(
         |head, inputs| {
             let mut form = String::new();
-            write_pipe_head(&mut form, head, inputs);
+            write_pipe_head(&mut form, head, inputs, Some(&cache));
             form
         },
         |stage| {
             let mut form = String::new();
-            write_pipe_stage(&mut form, stage);
+            write_pipe_stage(&mut form, stage, Some(&cache));
             form
         },
     )
 }
 
 #[cfg(feature = "pipe")]
-fn write_cached_head(out: &mut String, head: &PipeHead, inputs: &[usize], forms: &PipeFormCache) {
+fn write_cached_head(
+    out: &mut String,
+    head: &PipeHead,
+    inputs: &[usize],
+    forms: &PipeFormCache,
+    pipes: Option<&HashMap<*const PipeVal, String>>,
+) {
     if let Some(form) = forms.heads.get(&std::ptr::from_ref(head)) {
         out.push_str(form);
     } else {
-        write_pipe_head(out, head, inputs);
+        write_pipe_head(out, head, inputs, pipes);
     }
 }
 
 #[cfg(feature = "pipe")]
-fn write_pipe_node(out: &mut String, node: &PipeNode<'_>, forms: &PipeFormCache) {
+fn write_pipe_node(
+    out: &mut String,
+    node: &PipeNode<'_>,
+    forms: &PipeFormCache,
+    pipes: Option<&HashMap<*const PipeVal, String>>,
+) {
     let stages = match node {
         PipeNode::Chain {
             head,
             inputs,
             stages,
         } if stages.is_empty() => {
-            write_cached_head(out, head, inputs, forms);
+            write_cached_head(out, head, inputs, forms, pipes);
             return;
         }
         PipeNode::Chain {
@@ -1109,7 +1257,7 @@ fn write_pipe_node(out: &mut String, node: &PipeNode<'_>, forms: &PipeFormCache)
             stages,
         } => {
             out.push_str("[\"chain\" ");
-            write_cached_head(out, head, inputs, forms);
+            write_cached_head(out, head, inputs, forms, pipes);
             stages
         }
         PipeNode::Extend { base, stages } => {
@@ -1126,22 +1274,26 @@ fn write_pipe_node(out: &mut String, node: &PipeNode<'_>, forms: &PipeFormCache)
         if let Some(form) = forms.stages.get(&std::ptr::from_ref(*stage)) {
             out.push_str(form);
         } else {
-            write_pipe_stage(out, stage);
+            write_pipe_stage(out, stage, pipes);
         }
     }
     out.push_str("]]");
 }
 
 #[cfg(feature = "pipe")]
-fn write_pipe_stage(out: &mut String, stage: &PipeStage) {
+fn write_pipe_stage(
+    out: &mut String,
+    stage: &PipeStage,
+    pipes: Option<&HashMap<*const PipeVal, String>>,
+) {
     out.push_str("[\"");
     out.push_str(stage.tag());
     out.push('"');
     for arg in stage.args().as_slice() {
         out.push(' ');
         match *arg {
-            StageArg::Func(f) => write_func(out, f),
-            StageArg::Value(v) => write_rt_value(out, v),
+            StageArg::Func(f) => write_func_with_pipes(out, f, pipes),
+            StageArg::Value(v) => write_rt_value_with_pipes(out, v, pipes),
             StageArg::Int(n) => out.push_str(&n.to_string()),
         }
     }
@@ -1159,7 +1311,12 @@ fn write_node_indices(out: &mut String, indices: &[usize]) {
 }
 
 #[cfg(feature = "pipe")]
-fn write_pipe_head(out: &mut String, head: &PipeHead, inputs: &[usize]) {
+fn write_pipe_head(
+    out: &mut String,
+    head: &PipeHead,
+    inputs: &[usize],
+    pipes: Option<&HashMap<*const PipeVal, String>>,
+) {
     match head {
         PipeHead::FromList(l) => {
             out.push_str("[\"from_list\" [");
@@ -1167,28 +1324,28 @@ fn write_pipe_head(out: &mut String, head: &PipeHead, inputs: &[usize]) {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_rt_value(out, v);
+                write_rt_value_with_pipes(out, v, pipes);
             }
             out.push_str("]]");
         }
         PipeHead::Empty => out.push_str("[\"empty\"]"),
         PipeHead::Once(v) => {
             out.push_str("[\"once\" ");
-            write_rt_value(out, v);
+            write_rt_value_with_pipes(out, v, pipes);
             out.push(']');
         }
         PipeHead::Iterate { init, step } => {
             out.push_str("[\"iterate\" ");
-            write_rt_value(out, init);
+            write_rt_value_with_pipes(out, init, pipes);
             out.push(' ');
-            write_func(out, step);
+            write_func_with_pipes(out, step, pipes);
             out.push(']');
         }
         PipeHead::Unfold { seed, step } => {
             out.push_str("[\"unfold\" ");
-            write_rt_value(out, seed);
+            write_rt_value_with_pipes(out, seed, pipes);
             out.push(' ');
-            write_func(out, step);
+            write_func_with_pipes(out, step, pipes);
             out.push(']');
         }
         PipeHead::Source { name, args } => {
@@ -1199,7 +1356,7 @@ fn write_pipe_head(out: &mut String, head: &PipeHead, inputs: &[usize]) {
                 if i > 0 {
                     out.push(' ');
                 }
-                write_rt_value(out, a);
+                write_rt_value_with_pipes(out, a, pipes);
             }
             out.push_str("]]");
         }
@@ -1255,16 +1412,33 @@ fn write_pipe_terminal(out: &mut String, term: &PipeTerminal) {
 
 #[cfg(feature = "io")]
 fn write_rt_value(out: &mut String, v: &Value) {
+    #[cfg(feature = "pipe")]
+    write_rt_value_with_pipes(out, v, None);
+    #[cfg(not(feature = "pipe"))]
     write_with(out, v, &mut RuntimeText);
+}
+
+#[cfg(feature = "pipe")]
+fn write_rt_value_with_pipes(
+    out: &mut String,
+    v: &Value,
+    pipes: Option<&HashMap<*const PipeVal, String>>,
+) {
+    write_with(out, v, &mut RuntimeText { pipes });
 }
 
 /// The text form of runtime values in an IO cache: value text, with
 /// functions as `(func ...)` and pipes as `(pipe ...)`.
-#[cfg(feature = "io")]
+#[cfg(all(feature = "io", feature = "pipe"))]
+struct RuntimeText<'p> {
+    pipes: Option<&'p HashMap<*const PipeVal, String>>,
+}
+
+#[cfg(all(feature = "io", not(feature = "pipe")))]
 struct RuntimeText;
 
-#[cfg(feature = "io")]
-impl<'a> ValueWriter<'a> for RuntimeText {
+#[cfg(all(feature = "io", feature = "pipe"))]
+impl<'a> ValueWriter<'a> for RuntimeText<'_> {
     fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
         match v {
             Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
@@ -1282,10 +1456,48 @@ impl<'a> ValueWriter<'a> for RuntimeText {
                 out.push(')');
                 None
             }
-            #[cfg(feature = "pipe")]
             Value::Pipe(pipe) => {
                 out.push_str("(pipe ");
-                write_pipe_val(out, &pipe.0);
+                if let Some(cache) = self.pipes {
+                    let cached = cache
+                        .get(&std::ptr::from_ref(&*pipe.0))
+                        .expect("pre-serialized nested pipe");
+                    out.push_str(cached);
+                } else {
+                    write_pipe_val(out, &pipe.0);
+                }
+                out.push(')');
+                None
+            }
+            _ => open_value_text(out, v),
+        }
+    }
+
+    fn entry_key(&mut self, out: &mut String, key: &Key) {
+        write_key(out, key);
+    }
+
+    fn field_name(&mut self, out: &mut String, name: &str) {
+        write_record_key(out, name);
+    }
+}
+
+#[cfg(all(feature = "io", not(feature = "pipe")))]
+impl<'a> ValueWriter<'a> for RuntimeText {
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
+        match v {
+            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
+                out.push_str("(func ");
+                write_closure_head(out, *chunk_id);
+                Some(Level {
+                    children: Children::Items(captures.iter()),
+                    close: "]])",
+                    spaced: false,
+                })
+            }
+            Value::Func(func) => {
+                out.push_str("(func ");
+                write_named_func(out, func);
                 out.push(')');
                 None
             }
@@ -1324,54 +1536,6 @@ fn root_map<'f, 'e>(form: &'f StoredForm<'e>) -> Result<&'f [(Node<'e>, Node<'e>
             "root must be a map".to_string(),
         )),
     }
-}
-
-/// Refuses `node` when it nests deeper than `max_nesting` levels.
-///
-/// TODO: ADR-032 T18 walks artifact boundary-type, command-type, and
-/// pattern-rule codecs on the traversal engine; until then their decoders
-/// and writers recurse, so their stored trees keep the source nesting limit
-/// while stored values have none.
-fn check_tree_depth(node: &Node, what: &str, max_nesting: usize) -> Result<(), ArtifactError> {
-    let mut walk: Traversal<(&Node, usize), Infallible> = Traversal::new();
-    walk.enter((node, 1));
-    while let Some(event) = walk.next() {
-        let (node, depth) = match event {
-            Event::Enter(entered) => entered,
-            Event::Exit(never) => match never {},
-        };
-        let container = matches!(
-            node.kind,
-            NodeKind::Vector(..)
-                | NodeKind::List(..)
-                | NodeKind::Set(..)
-                | NodeKind::Map(..)
-                | NodeKind::Tagged(..)
-        );
-        if container && depth > max_nesting {
-            return Err(ArtifactError::InvalidFormat(format!(
-                "{what} nests deeper than {max_nesting} levels"
-            )));
-        }
-        match &node.kind {
-            NodeKind::Vector(items, _) | NodeKind::List(items, _) | NodeKind::Set(items, _) => {
-                walk.enter_all(items.iter().map(|item| (item, depth + 1)));
-            }
-            NodeKind::Map(pairs, _) => walk.enter_all(
-                pairs
-                    .iter()
-                    .flat_map(|(key, value)| [(key, depth + 1), (value, depth + 1)]),
-            ),
-            NodeKind::Tagged(_, _, inner) => walk.enter((inner, depth + 1)),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn decode_boundary_bounded(node: &Node, max_nesting: usize) -> Result<BoundaryType, ArtifactError> {
-    check_tree_depth(node, "boundary type", max_nesting)?;
-    decode_boundary_node(node)
 }
 
 fn decode_esc(s: &str) -> Result<String, ArtifactError> {
@@ -1442,187 +1606,288 @@ fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
     }
 }
 
-fn decode_boundary_node(node: &Node) -> Result<BoundaryType, ArtifactError> {
-    match &node.kind {
-        NodeKind::Str(s) => decode_boundary(&decode_esc(s)?),
-        NodeKind::Vector(items, _) => {
-            let Some(Node {
-                kind: NodeKind::Str(tag),
-                ..
-            }) = items.first()
-            else {
-                return Err(ArtifactError::InvalidFormat(
-                    "boundary type missing tag".to_string(),
-                ));
-            };
-            match *tag {
-                "option" if items.len() == 2 => {
-                    Ok(BoundaryType::option(decode_boundary_node(&items[1])?))
+fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
+    const HAS_OPEN_RECORD: u8 = 1;
+    const HAS_PIPE: u8 = 2;
+
+    enum Task<'a> {
+        Enter(&'a Node<'a>),
+        FinishOption,
+        FinishList,
+        FinishTuple(usize),
+        FinishMap(KeyType),
+        FinishRecord {
+            keys: Vec<String>,
+            open: bool,
+        },
+        FinishEnum {
+            name: String,
+            variants: Vec<(String, bool)>,
+        },
+        #[cfg(feature = "pipe")]
+        FinishPipe,
+    }
+
+    let mut stack = vec![Task::Enter(root)];
+    let mut results: Vec<(BoundaryType, u8)> = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node) => match &node.kind {
+                NodeKind::Str(s) => {
+                    results.push((decode_boundary(&decode_esc(s)?)?, 0));
                 }
-                "list" if items.len() == 2 => {
-                    Ok(BoundaryType::list(decode_boundary_node(&items[1])?))
-                }
-                "tuple" if items.len() == 2 => {
-                    let NodeKind::Vector(tnodes, _) = &items[1].kind else {
+                NodeKind::Vector(items, _) => {
+                    let Some(Node {
+                        kind: NodeKind::Str(tag),
+                        ..
+                    }) = items.first()
+                    else {
                         return Err(ArtifactError::InvalidFormat(
-                            "expected tuple element vector".into(),
+                            "boundary type missing tag".to_string(),
                         ));
                     };
-                    if tnodes.len() < 2 {
+                    match *tag {
+                        "option" if items.len() == 2 => {
+                            stack.push(Task::FinishOption);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        "list" if items.len() == 2 => {
+                            stack.push(Task::FinishList);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        "tuple" if items.len() == 2 => {
+                            let NodeKind::Vector(tnodes, _) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected tuple element vector".into(),
+                                ));
+                            };
+                            if tnodes.len() < 2 {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "tuple boundary type requires at least 2 elements".into(),
+                                ));
+                            }
+                            stack.push(Task::FinishTuple(tnodes.len()));
+                            for tn in tnodes.iter().rev() {
+                                stack.push(Task::Enter(tn));
+                            }
+                        }
+                        "map" if items.len() == 3 => {
+                            let k = decode_key_type(&items[1])?;
+                            stack.push(Task::FinishMap(k));
+                            stack.push(Task::Enter(&items[2]));
+                        }
+                        "set" if items.len() == 2 => {
+                            results.push((BoundaryType::set(decode_key_type(&items[1])?), 0));
+                        }
+                        "record" | "open_record" if items.len() == 2 => {
+                            let open = *tag == "open_record";
+                            let NodeKind::Vector(fnodes, _) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected record field vector".into(),
+                                ));
+                            };
+                            if fnodes.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "record boundary type requires at least 1 field".into(),
+                                ));
+                            }
+                            let mut keys = Vec::with_capacity(fnodes.len());
+                            let mut subnodes = Vec::with_capacity(fnodes.len());
+                            for fnode in fnodes {
+                                let NodeKind::Vector(pair, _) = &fnode.kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "expected record field [name type] pair".into(),
+                                    ));
+                                };
+                                if pair.len() != 2 {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "expected record field [name type] pair".into(),
+                                    ));
+                                }
+                                let NodeKind::Str(raw_k) = &pair[0].kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "expected record field name".into(),
+                                    ));
+                                };
+                                let k = decode_esc(raw_k)?;
+                                if k.is_empty() {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "record field name cannot be empty".into(),
+                                    ));
+                                }
+                                keys.push(k);
+                                subnodes.push(&pair[1]);
+                            }
+                            stack.push(Task::FinishRecord { keys, open });
+                            for sub in subnodes.into_iter().rev() {
+                                stack.push(Task::Enter(sub));
+                            }
+                        }
+                        "enum" if items.len() == 3 => {
+                            let NodeKind::Str(raw_name) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected enum name string".into(),
+                                ));
+                            };
+                            let name = decode_esc(raw_name)?;
+                            if name.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "enum boundary type name must be non-empty".into(),
+                                ));
+                            }
+                            let NodeKind::Vector(vnodes, _) = &items[2].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected enum variant vector".into(),
+                                ));
+                            };
+                            if vnodes.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "enum boundary type requires at least 1 variant".into(),
+                                ));
+                            }
+                            let mut variants = Vec::with_capacity(vnodes.len());
+                            let mut payload_nodes = Vec::new();
+                            for vnode in vnodes {
+                                let NodeKind::Vector(pair, _) = &vnode.kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "expected enum variant [tag payload] pair".into(),
+                                    ));
+                                };
+                                if pair.len() != 2 {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "expected enum variant [tag payload] pair".into(),
+                                    ));
+                                }
+                                let NodeKind::Str(raw_tag) = &pair[0].kind else {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "expected enum variant tag".into(),
+                                    ));
+                                };
+                                let tag = decode_esc(raw_tag)?;
+                                if tag.is_empty() {
+                                    return Err(ArtifactError::InvalidFormat(
+                                        "enum variant tag must be non-empty".into(),
+                                    ));
+                                }
+                                let has_payload = !matches!(pair[1].kind, NodeKind::Nil);
+                                if has_payload {
+                                    payload_nodes.push(&pair[1]);
+                                }
+                                variants.push((tag, has_payload));
+                            }
+                            stack.push(Task::FinishEnum { name, variants });
+                            for sub in payload_nodes.into_iter().rev() {
+                                stack.push(Task::Enter(sub));
+                            }
+                        }
+                        #[cfg(feature = "pipe")]
+                        "pipe" if items.len() == 2 => {
+                            stack.push(Task::FinishPipe);
+                            stack.push(Task::Enter(&items[1]));
+                        }
+                        _ => {
+                            return Err(ArtifactError::InvalidFormat(
+                                "invalid boundary type".to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "boundary type must be string or vector".to_string(),
+                    ));
+                }
+            },
+            Task::FinishOption => {
+                let (inner, flags) = results.pop().expect("option inner");
+                results.push((BoundaryType::option(inner), flags));
+            }
+            Task::FinishList => {
+                let (elem, flags) = results.pop().expect("list elem");
+                results.push((BoundaryType::list(elem), flags));
+            }
+            Task::FinishTuple(len) => {
+                let start = results.len() - len;
+                let mut tys = Vec::with_capacity(len);
+                let mut flags = 0u8;
+                for (ty, f) in results.drain(start..) {
+                    tys.push(ty);
+                    flags |= f;
+                }
+                results.push((BoundaryType::tuple(tys), flags));
+            }
+            Task::FinishMap(k) => {
+                let (v, flags) = results.pop().expect("map value");
+                results.push((BoundaryType::map(k, v), flags));
+            }
+            Task::FinishRecord { keys, open } => {
+                let start = results.len() - keys.len();
+                let mut fields = BTreeMap::new();
+                let mut flags = if open { HAS_OPEN_RECORD } else { 0 };
+                for (k, (v, f)) in keys.into_iter().zip(results.drain(start..)) {
+                    flags |= f;
+                    if fields.insert(k, v).is_some() {
                         return Err(ArtifactError::InvalidFormat(
-                            "tuple boundary type requires at least 2 elements".into(),
+                            "duplicate field in record boundary type".into(),
                         ));
                     }
-                    let mut tys = Vec::with_capacity(tnodes.len());
-                    for tn in tnodes {
-                        tys.push(decode_boundary_node(tn)?);
+                }
+                let ty = if open {
+                    BoundaryType::open_record(fields)
+                } else {
+                    BoundaryType::record(fields)
+                };
+                results.push((ty, flags));
+            }
+            Task::FinishEnum { name, variants } => {
+                let payload_count = variants.iter().filter(|(_, has)| *has).count();
+                let start = results.len() - payload_count;
+                let mut payloads = results.drain(start..);
+                let mut map = BTreeMap::new();
+                let mut flags = 0u8;
+                for (tag, has_payload) in variants {
+                    let payload = if has_payload {
+                        let (ty, f) = payloads.next().expect("enum payload");
+                        if (f & HAS_OPEN_RECORD) != 0 {
+                            return Err(ArtifactError::InvalidFormat(
+                                "enum variant payload cannot contain open record".into(),
+                            ));
+                        }
+                        if (f & HAS_PIPE) != 0 {
+                            return Err(ArtifactError::InvalidFormat(
+                                "enum variant payload cannot contain pipe".into(),
+                            ));
+                        }
+                        flags |= f;
+                        Some(ty)
+                    } else {
+                        None
+                    };
+                    if map.insert(tag, payload).is_some() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "duplicate enum variant tag".into(),
+                        ));
                     }
-                    Ok(BoundaryType::tuple(tys))
                 }
-                "map" if items.len() == 3 => Ok(BoundaryType::map(
-                    decode_key_type(&items[1])?,
-                    decode_boundary_node(&items[2])?,
-                )),
-                "set" if items.len() == 2 => Ok(BoundaryType::set(decode_key_type(&items[1])?)),
-                "record" if items.len() == 2 => Ok(BoundaryType::record(
-                    decode_boundary_record_fields(&items[1])?,
-                )),
-                "open_record" if items.len() == 2 => Ok(BoundaryType::open_record(
-                    decode_boundary_record_fields(&items[1])?,
-                )),
-                "enum" if items.len() == 3 => decode_boundary_enum(&items[1], &items[2]),
-                #[cfg(feature = "pipe")]
-                "pipe" if items.len() == 2 => {
-                    Ok(BoundaryType::pipe(decode_boundary_node(&items[1])?))
-                }
-                _ => Err(ArtifactError::InvalidFormat(
-                    "invalid boundary type".to_string(),
-                )),
+                drop(payloads);
+                results.push((
+                    BoundaryType::Enum {
+                        name,
+                        variants: map,
+                    },
+                    flags,
+                ));
+            }
+            #[cfg(feature = "pipe")]
+            Task::FinishPipe => {
+                let (elem, flags) = results.pop().expect("pipe elem");
+                results.push((BoundaryType::pipe(elem), flags | HAS_PIPE));
             }
         }
-        _ => Err(ArtifactError::InvalidFormat(
-            "boundary type must be string or vector".to_string(),
-        )),
     }
-}
 
-fn decode_boundary_record_fields(
-    node: &Node,
-) -> Result<BTreeMap<String, BoundaryType>, ArtifactError> {
-    let NodeKind::Vector(fnodes, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "expected record field vector".into(),
-        ));
-    };
-    if fnodes.is_empty() {
-        return Err(ArtifactError::InvalidFormat(
-            "record boundary type requires at least 1 field".into(),
-        ));
-    }
-    let mut fields = BTreeMap::new();
-    for fnode in fnodes {
-        let NodeKind::Vector(pair, _) = &fnode.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "expected record field [name type] pair".into(),
-            ));
-        };
-        if pair.len() != 2 {
-            return Err(ArtifactError::InvalidFormat(
-                "expected record field [name type] pair".into(),
-            ));
-        }
-        let NodeKind::Str(raw_k) = &pair[0].kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "expected record field name".into(),
-            ));
-        };
-        let k = decode_esc(raw_k)?;
-        if k.is_empty() {
-            return Err(ArtifactError::InvalidFormat(
-                "record field name cannot be empty".into(),
-            ));
-        }
-        if fields.insert(k, decode_boundary_node(&pair[1])?).is_some() {
-            return Err(ArtifactError::InvalidFormat(
-                "duplicate field in record boundary type".into(),
-            ));
-        }
-    }
-    Ok(fields)
-}
-
-fn decode_boundary_enum(
-    name_node: &Node,
-    variants_node: &Node,
-) -> Result<BoundaryType, ArtifactError> {
-    let NodeKind::Str(raw_name) = &name_node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "expected enum name string".into(),
-        ));
-    };
-    let name = decode_esc(raw_name)?;
-    if name.is_empty() {
-        return Err(ArtifactError::InvalidFormat(
-            "enum boundary type name must be non-empty".into(),
-        ));
-    }
-    let NodeKind::Vector(vnodes, _) = &variants_node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "expected enum variant vector".into(),
-        ));
-    };
-    if vnodes.is_empty() {
-        return Err(ArtifactError::InvalidFormat(
-            "enum boundary type requires at least 1 variant".into(),
-        ));
-    }
-    let mut variants = BTreeMap::new();
-    for vnode in vnodes {
-        let NodeKind::Vector(pair, _) = &vnode.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "expected enum variant [tag payload] pair".into(),
-            ));
-        };
-        if pair.len() != 2 {
-            return Err(ArtifactError::InvalidFormat(
-                "expected enum variant [tag payload] pair".into(),
-            ));
-        }
-        let NodeKind::Str(raw_tag) = &pair[0].kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "expected enum variant tag".into(),
-            ));
-        };
-        let tag = decode_esc(raw_tag)?;
-        if tag.is_empty() {
-            return Err(ArtifactError::InvalidFormat(
-                "enum variant tag must be non-empty".into(),
-            ));
-        }
-        let payload = match pair[1].kind {
-            NodeKind::Nil => None,
-            _ => {
-                let ty = decode_boundary_node(&pair[1])?;
-                if ty.contains_open_record() {
-                    return Err(ArtifactError::InvalidFormat(
-                        "enum variant payload cannot contain open record".into(),
-                    ));
-                }
-                if ty.contains_pipe() {
-                    return Err(ArtifactError::InvalidFormat(
-                        "enum variant payload cannot contain pipe".into(),
-                    ));
-                }
-                Some(ty)
-            }
-        };
-        if variants.insert(tag, payload).is_some() {
-            return Err(ArtifactError::InvalidFormat(
-                "duplicate enum variant tag".into(),
-            ));
-        }
-    }
-    Ok(BoundaryType::Enum { name, variants })
+    Ok(results.pop().expect("root boundary type").0)
 }
 
 /// Extracts the macro-free `:expanded` klisp source from a serialized
@@ -1685,14 +1950,14 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     };
     let mut params = Vec::with_capacity(param_nodes.len());
     for pn in param_nodes {
-        params.push(decode_boundary_bounded(pn, limits.max_nesting)?);
+        params.push(decode_boundary_node(pn)?);
     }
     let Some(ret_node) = find_field(sig_pairs, "ret") else {
         return Err(ArtifactError::InvalidFormat(
             "missing :ret in signature".to_string(),
         ));
     };
-    let ret = decode_boundary_bounded(ret_node, limits.max_nesting)?;
+    let ret = decode_boundary_node(ret_node)?;
     if ret.contains_open_record() {
         return Err(ArtifactError::InvalidFormat(
             "open record is not allowed in return position".to_string(),
@@ -1716,7 +1981,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
             };
             let mut fail_by_name = BTreeMap::new();
             for fn_node in fail_nodes {
-                let bt = decode_boundary_bounded(fn_node, limits.max_nesting)?;
+                let bt = decode_boundary_node(fn_node)?;
                 if bt.contains_open_record() || bt.contains_pipe() {
                     return Err(ArtifactError::InvalidFormat(
                         "invalid failure boundary type in :effects".to_string(),
@@ -1746,7 +2011,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         }) = find_field(pairs, "commands")
         {
             for cn in cmd_nodes {
-                cmds.push(decode_cmd_sig(cn, "command", limits.max_nesting)?);
+                cmds.push(decode_cmd_sig(cn, "command")?);
             }
         }
         cmds
@@ -1761,7 +2026,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         }) = find_field(pairs, "pipe_sources")
         {
             for sn in src_nodes {
-                srcs.push(decode_cmd_sig(sn, "pipe source", limits.max_nesting)?);
+                srcs.push(decode_cmd_sig(sn, "pipe source")?);
             }
         }
         srcs
@@ -1780,7 +2045,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     };
     let mut chunks = Vec::with_capacity(chunk_nodes.len());
     for cn in chunk_nodes {
-        chunks.push(decode_chunk(cn, limits.max_nesting)?);
+        chunks.push(decode_chunk(cn)?);
     }
     verify_chunks(&chunks, entry_chunk)?;
 
@@ -1807,11 +2072,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
 }
 
 #[cfg(feature = "io")]
-fn decode_cmd_sig(
-    node: &Node,
-    kind: &str,
-    max_nesting: usize,
-) -> Result<CommandSig, ArtifactError> {
+fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "command sig must be map".to_string(),
@@ -1829,7 +2090,6 @@ fn decode_cmd_sig(
     };
     let mut params = Vec::with_capacity(pnodes.len());
     for pn in pnodes {
-        check_tree_depth(pn, "command type", max_nesting)?;
         params.push(decode_cmd_type(pn)?);
     }
     let Some(ret_node) = find_field(pairs, "ret") else {
@@ -1837,7 +2097,6 @@ fn decode_cmd_sig(
             "command sig missing :ret".to_string(),
         ));
     };
-    check_tree_depth(ret_node, "command type", max_nesting)?;
     let ret = decode_cmd_type(ret_node)?;
     let sig = CommandSig::new(name, params, ret);
     sig.validate(kind).map_err(ArtifactError::InvalidFormat)?;
@@ -1845,119 +2104,168 @@ fn decode_cmd_sig(
 }
 
 #[cfg(feature = "io")]
-fn decode_cmd_type(node: &Node) -> Result<CommandType, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "command type must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "command type missing tag".to_string(),
-        ));
-    };
-    match *tag {
-        "scalar" if items.len() == 2 => Ok(CommandType::Scalar(decode_boundary_node(&items[1])?)),
-        "option" if items.len() == 2 => Ok(CommandType::Option(decode_boundary_node(&items[1])?)),
-        "list" if items.len() == 2 => Ok(CommandType::list(decode_cmd_type(&items[1])?)),
-        "map" if items.len() == 3 => {
-            let NodeKind::Str(k) = &items[1].kind else {
-                return Err(ArtifactError::InvalidFormat("expected key type".into()));
-            };
-            let kty = match decode_esc(k)?.as_str() {
-                "int" => KeyType::Int,
-                "bool" => KeyType::Bool,
-                "text" => KeyType::Text,
-                other => {
-                    return Err(ArtifactError::InvalidFormat(format!(
-                        "invalid map key type `{other}`"
-                    )))
+fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
+    enum Task<'a> {
+        Enter(&'a Node<'a>),
+        FinishList,
+        FinishMap(KeyType),
+        FinishTuple(usize),
+        FinishRecord { keys: Vec<String>, open: bool },
+    }
+
+    let mut stack = vec![Task::Enter(root)];
+    let mut results: Vec<CommandType> = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node) => {
+                let NodeKind::Vector(items, _) = &node.kind else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "command type must be vector".to_string(),
+                    ));
+                };
+                let Some(Node {
+                    kind: NodeKind::Str(tag),
+                    ..
+                }) = items.first()
+                else {
+                    return Err(ArtifactError::InvalidFormat(
+                        "command type missing tag".to_string(),
+                    ));
+                };
+                match *tag {
+                    "scalar" if items.len() == 2 => {
+                        results.push(CommandType::Scalar(decode_boundary_node(&items[1])?));
+                    }
+                    "option" if items.len() == 2 => {
+                        results.push(CommandType::Option(decode_boundary_node(&items[1])?));
+                    }
+                    "list" if items.len() == 2 => {
+                        stack.push(Task::FinishList);
+                        stack.push(Task::Enter(&items[1]));
+                    }
+                    "map" if items.len() == 3 => {
+                        let NodeKind::Str(k) = &items[1].kind else {
+                            return Err(ArtifactError::InvalidFormat("expected key type".into()));
+                        };
+                        let kty = match decode_esc(k)?.as_str() {
+                            "int" => KeyType::Int,
+                            "bool" => KeyType::Bool,
+                            "text" => KeyType::Text,
+                            other => {
+                                return Err(ArtifactError::InvalidFormat(format!(
+                                    "invalid map key type `{other}`"
+                                )))
+                            }
+                        };
+                        stack.push(Task::FinishMap(kty));
+                        stack.push(Task::Enter(&items[2]));
+                    }
+                    "tuple" if items.len() == 2 => {
+                        let NodeKind::Vector(tnodes, _) = &items[1].kind else {
+                            return Err(ArtifactError::InvalidFormat(
+                                "expected tuple element vector".into(),
+                            ));
+                        };
+                        if tnodes.len() < 2 {
+                            return Err(ArtifactError::InvalidFormat(
+                                "tuple command type requires at least 2 elements".into(),
+                            ));
+                        }
+                        stack.push(Task::FinishTuple(tnodes.len()));
+                        for tn in tnodes.iter().rev() {
+                            stack.push(Task::Enter(tn));
+                        }
+                    }
+                    "record" | "open_record" if items.len() == 2 => {
+                        let open = *tag == "open_record";
+                        let NodeKind::Vector(fnodes, _) = &items[1].kind else {
+                            return Err(ArtifactError::InvalidFormat(
+                                "expected record field vector".into(),
+                            ));
+                        };
+                        if !open && fnodes.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "record command type requires at least 1 field".into(),
+                            ));
+                        }
+                        let mut keys = Vec::with_capacity(fnodes.len());
+                        let mut subnodes = Vec::with_capacity(fnodes.len());
+                        for fnode in fnodes {
+                            let NodeKind::Vector(pair, _) = &fnode.kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected record field [name type] pair".into(),
+                                ));
+                            };
+                            if pair.len() != 2 {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected record field [name type] pair".into(),
+                                ));
+                            }
+                            let NodeKind::Str(raw_k) = &pair[0].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected record field name".into(),
+                                ));
+                            };
+                            let k = decode_esc(raw_k)?;
+                            if k.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "record field name cannot be empty".into(),
+                                ));
+                            }
+                            keys.push(k);
+                            subnodes.push(&pair[1]);
+                        }
+                        stack.push(Task::FinishRecord { keys, open });
+                        for sub in subnodes.into_iter().rev() {
+                            stack.push(Task::Enter(sub));
+                        }
+                    }
+                    "any" if items.len() == 1 => results.push(CommandType::Any),
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "invalid command type".to_string(),
+                        ));
+                    }
                 }
-            };
-            Ok(CommandType::map(kty, decode_cmd_type(&items[2])?))
-        }
-        "tuple" if items.len() == 2 => {
-            let NodeKind::Vector(tnodes, _) = &items[1].kind else {
-                return Err(ArtifactError::InvalidFormat(
-                    "expected tuple element vector".into(),
-                ));
-            };
-            if tnodes.len() < 2 {
-                return Err(ArtifactError::InvalidFormat(
-                    "tuple command type requires at least 2 elements".into(),
-                ));
             }
-            let mut tys = Vec::with_capacity(tnodes.len());
-            for tn in tnodes {
-                tys.push(decode_cmd_type(tn)?);
+            Task::FinishList => {
+                let elem = results.pop().expect("list elem");
+                results.push(CommandType::list(elem));
             }
-            Ok(CommandType::tuple(tys))
+            Task::FinishMap(kty) => {
+                let v = results.pop().expect("map val");
+                results.push(CommandType::map(kty, v));
+            }
+            Task::FinishTuple(len) => {
+                let start = results.len() - len;
+                let tys: Vec<CommandType> = results.drain(start..).collect();
+                results.push(CommandType::tuple(tys));
+            }
+            Task::FinishRecord { keys, open } => {
+                let start = results.len() - keys.len();
+                let mut fields = BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(results.drain(start..)) {
+                    if fields.insert(k, v).is_some() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "duplicate field in record command type".into(),
+                        ));
+                    }
+                }
+                let ty = if open {
+                    CommandType::OpenRecord(fields)
+                } else {
+                    CommandType::Record(fields)
+                };
+                results.push(ty);
+            }
         }
-        "record" if items.len() == 2 => Ok(CommandType::Record(decode_cmd_record_fields(
-            &items[1], false,
-        )?)),
-        "open_record" if items.len() == 2 => Ok(CommandType::OpenRecord(decode_cmd_record_fields(
-            &items[1], true,
-        )?)),
-        "any" if items.len() == 1 => Ok(CommandType::Any),
-        _ => Err(ArtifactError::InvalidFormat(
-            "invalid command type".to_string(),
-        )),
     }
+
+    Ok(results.pop().expect("root command type"))
 }
 
-#[cfg(feature = "io")]
-fn decode_cmd_record_fields(
-    node: &Node,
-    allow_empty: bool,
-) -> Result<BTreeMap<String, CommandType>, ArtifactError> {
-    let NodeKind::Vector(fnodes, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "expected record field vector".into(),
-        ));
-    };
-    if !allow_empty && fnodes.is_empty() {
-        return Err(ArtifactError::InvalidFormat(
-            "record command type requires at least 1 field".into(),
-        ));
-    }
-    let mut fields = BTreeMap::new();
-    for fnode in fnodes {
-        let NodeKind::Vector(pair, _) = &fnode.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "expected record field [name type] pair".into(),
-            ));
-        };
-        if pair.len() != 2 {
-            return Err(ArtifactError::InvalidFormat(
-                "expected record field [name type] pair".into(),
-            ));
-        }
-        let NodeKind::Str(raw_k) = &pair[0].kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "expected record field name".into(),
-            ));
-        };
-        let k = decode_esc(raw_k)?;
-        if k.is_empty() {
-            return Err(ArtifactError::InvalidFormat(
-                "record field name cannot be empty".into(),
-            ));
-        }
-        if fields.insert(k, decode_cmd_type(&pair[1])?).is_some() {
-            return Err(ArtifactError::InvalidFormat(
-                "duplicate field in record command type".into(),
-            ));
-        }
-    }
-    Ok(fields)
-}
-
-fn decode_chunk(node: &Node, max_nesting: usize) -> Result<Chunk, ArtifactError> {
+fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "chunk must be map".to_string(),
@@ -2000,7 +2308,7 @@ fn decode_chunk(node: &Node, max_nesting: usize) -> Result<Chunk, ArtifactError>
             line: u32::try_from(*line).unwrap_or(0),
             col: u32::try_from(*col).unwrap_or(0),
         });
-        code.push(decode_op(op_node, max_nesting)?);
+        code.push(decode_op(op_node)?);
     }
     let has_effects = find_field(pairs, "has_effects")
         .and_then(|n| match n.kind {
@@ -2321,7 +2629,7 @@ fn schedule_const_record<'a, 'e>(pairs: &'a [[Node<'e>; 2]], walk: &mut DecodeWa
     walk.enter_all(values(pairs));
 }
 
-fn decode_op(node: &Node, max_nesting: usize) -> Result<Op, ArtifactError> {
+fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
     let NodeKind::Vector(items, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "op must be vector".to_string(),
@@ -2558,10 +2866,7 @@ fn decode_op(node: &Node, max_nesting: usize) -> Result<Op, ArtifactError> {
         ("jump", [_, t]) => Ok(Op::Jump(decode_u32(t)?)),
         ("match", [_, t, r]) => Ok(Op::TryMatch {
             fail_target: decode_u32(t)?,
-            rule: {
-                check_tree_depth(r, "pattern", max_nesting)?;
-                decode_pat_rule(r)?
-            },
+            rule: decode_pat_rule(r)?,
         }),
         ("no_match", [_]) => Ok(Op::NoMatch),
         ("fail", [_]) => Ok(Op::Fail),
@@ -3164,15 +3469,17 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
     Ok(())
 }
 
-#[cfg(feature = "io")]
+#[cfg(all(feature = "io", feature = "pipe"))]
 #[derive(Clone, Copy)]
-struct SnapshotDecoder {
-    #[cfg(feature = "pipe")]
+struct SnapshotDecoder<'p> {
     max_pipe_operators: usize,
-    #[cfg(feature = "pipe")]
-    max_nesting: usize,
-    #[cfg(feature = "pipe")]
-    pipe_depth: usize,
+    decoded_pipes: Option<&'p HashMap<usize, Arc<PipeVal>>>,
+}
+
+#[cfg(all(feature = "io", not(feature = "pipe")))]
+#[derive(Clone, Copy)]
+struct SnapshotDecoder<'p> {
+    _marker: std::marker::PhantomData<&'p ()>,
 }
 
 #[cfg(feature = "io")]
@@ -3181,9 +3488,9 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         #[cfg(feature = "pipe")]
         max_pipe_operators: limits.max_pipe_operators,
         #[cfg(feature = "pipe")]
-        max_nesting: limits.max_nesting,
-        #[cfg(feature = "pipe")]
-        pipe_depth: 0,
+        decoded_pipes: None,
+        #[cfg(not(feature = "pipe"))]
+        _marker: std::marker::PhantomData,
     };
     let root = parse_single_root(text, limits)?;
     let pairs = root_map(&root)?;
@@ -3294,7 +3601,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
 }
 
 #[cfg(feature = "io")]
-impl SnapshotDecoder {
+impl SnapshotDecoder<'_> {
     fn decode_pending_command(
         self,
         spairs: &[(Node<'_>, Node<'_>)],
@@ -3735,13 +4042,13 @@ fn pipe_refused(msg: String) -> ArtifactError {
 }
 
 #[cfg(feature = "pipe")]
-struct ArtifactStageArgReader<'a, 'src> {
-    decoder: SnapshotDecoder,
+struct ArtifactStageArgReader<'a, 'src, 'p> {
+    decoder: SnapshotDecoder<'p>,
     args: std::slice::Iter<'a, Node<'src>>,
 }
 
 #[cfg(feature = "pipe")]
-impl<'a, 'src> ArtifactStageArgReader<'a, 'src> {
+impl<'a, 'src> ArtifactStageArgReader<'a, 'src, '_> {
     fn next_node(&mut self) -> Result<&'a Node<'src>, ArtifactError> {
         self.args
             .next()
@@ -3750,7 +4057,7 @@ impl<'a, 'src> ArtifactStageArgReader<'a, 'src> {
 }
 
 #[cfg(feature = "pipe")]
-impl StageArgReader for ArtifactStageArgReader<'_, '_> {
+impl StageArgReader for ArtifactStageArgReader<'_, '_, '_> {
     type Error = ArtifactError;
 
     fn next_func(&mut self) -> Result<Func, ArtifactError> {
@@ -3776,27 +4083,155 @@ impl StageArgReader for ArtifactStageArgReader<'_, '_> {
 }
 
 #[cfg(feature = "pipe")]
-impl SnapshotDecoder {
-    /// The decoder for a pipe inside the one being read: a pipe in a value,
-    /// or an input of a merge or zip.
-    ///
-    /// TODO: ADR-032 T18 reads pipes on the traversal engine; until then
-    /// pipes nest inside one another at most `max_nesting` levels deep.
-    fn nested_pipe(self) -> Result<Self, ArtifactError> {
-        if self.pipe_depth >= self.max_nesting {
-            return Err(ArtifactError::InvalidFormat(format!(
-                "pipe nests deeper than {} levels",
-                self.max_nesting
-            )));
+fn scan_value_node_for_pipes<'a, 'e>(root: &'a Node<'e>, out: &mut Vec<&'a Node<'e>>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            NodeKind::List(items, _) => {
+                if let [Node {
+                    kind: NodeKind::Symbol("pipe"),
+                    ..
+                }, inner] = items.as_slice()
+                {
+                    out.push(inner);
+                } else {
+                    for item in items.iter().rev() {
+                        stack.push(item);
+                    }
+                }
+            }
+            NodeKind::Vector(items, _) | NodeKind::Set(items, _) => {
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            NodeKind::Map(pairs, _) => {
+                for (k, v) in pairs.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
+            }
+            NodeKind::Tagged(_, _, inner) => stack.push(inner),
+            _ => {}
         }
-        Ok(SnapshotDecoder {
-            pipe_depth: self.pipe_depth + 1,
-            ..self
-        })
     }
+}
 
-    fn decode_top_pipe_val(self, node: &Node) -> Result<PipeVal, ArtifactError> {
-        let pipe = self.decode_pipe_val(node)?;
+#[cfg(feature = "pipe")]
+fn scan_pipe_node_for_child_pipes<'a, 'e>(pipe_node: &'a Node<'e>, out: &mut Vec<&'a Node<'e>>) {
+    match tagged_pipe_form(pipe_node) {
+        Ok((
+            "pipes",
+            [_, Node {
+                kind: NodeKind::Vector(node_forms, _),
+                ..
+            }, _],
+        )) => {
+            for form in node_forms {
+                scan_value_node_for_pipes(form, out);
+            }
+        }
+        Ok(_) => {
+            let mut cur = pipe_node;
+            while let Ok((tag, items)) = tagged_pipe_form(cur) {
+                match (tag, items) {
+                    (
+                        "chain",
+                        [_, head_node, Node {
+                            kind: NodeKind::Vector(stage_nodes, _),
+                            ..
+                        }],
+                    ) => {
+                        match tagged_pipe_form(head_node) {
+                            Ok((
+                                "merge",
+                                [_, Node {
+                                    kind: NodeKind::Vector(pnodes, _),
+                                    ..
+                                }],
+                            )) => out.extend(pnodes.iter()),
+                            Ok(("zip", [_, a, b])) => {
+                                out.push(a);
+                                out.push(b);
+                            }
+                            _ => scan_value_node_for_pipes(head_node, out),
+                        }
+                        for stage in stage_nodes {
+                            scan_value_node_for_pipes(stage, out);
+                        }
+                        break;
+                    }
+                    (
+                        "merge",
+                        [_, Node {
+                            kind: NodeKind::Vector(pnodes, _),
+                            ..
+                        }],
+                    ) => {
+                        out.extend(pnodes.iter());
+                        break;
+                    }
+                    ("zip", [_, a, b]) => {
+                        out.push(a);
+                        out.push(b);
+                        break;
+                    }
+                    ("from_list" | "empty" | "once" | "iterate" | "unfold" | "source", _) => {
+                        scan_value_node_for_pipes(cur, out);
+                        break;
+                    }
+                    (_, [_, up, args @ ..]) => {
+                        for arg in args {
+                            scan_value_node_for_pipes(arg, out);
+                        }
+                        cur = up;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl SnapshotDecoder<'_> {
+    fn decode_top_pipe_val(self, root: &Node) -> Result<PipeVal, ArtifactError> {
+        let mut decoded: HashMap<usize, Arc<PipeVal>> = HashMap::new();
+        let mut children = Vec::new();
+        scan_pipe_node_for_child_pipes(root, &mut children);
+        let mut stack: Vec<(&Node, bool)> =
+            children.into_iter().rev().map(|n| (n, false)).collect();
+        while let Some((node, expanded)) = stack.pop() {
+            let key = std::ptr::from_ref(node) as usize;
+            if decoded.contains_key(&key) {
+                continue;
+            }
+            if expanded {
+                let sub_decoder = SnapshotDecoder {
+                    max_pipe_operators: self.max_pipe_operators,
+                    decoded_pipes: Some(&decoded),
+                };
+                let pipe = sub_decoder.decode_pipe_val(node)?;
+                pipe.check_operator_limit(self.max_pipe_operators)
+                    .map_err(pipe_refused)?;
+                decoded.insert(key, Arc::new(pipe));
+            } else {
+                stack.push((node, true));
+                let mut grand = Vec::new();
+                scan_pipe_node_for_child_pipes(node, &mut grand);
+                for g in grand.into_iter().rev() {
+                    if !decoded.contains_key(&(std::ptr::from_ref(g) as usize)) {
+                        stack.push((g, false));
+                    }
+                }
+            }
+        }
+        let root_decoder = SnapshotDecoder {
+            max_pipe_operators: self.max_pipe_operators,
+            decoded_pipes: Some(&decoded),
+        };
+        let pipe = root_decoder.decode_pipe_val(root)?;
         pipe.check_operator_limit(self.max_pipe_operators)
             .map_err(pipe_refused)?;
         Ok(pipe)
@@ -3895,8 +4330,12 @@ impl SnapshotDecoder {
     fn decode_pipe_tree(self, node: &Node) -> Result<PipeVal, ArtifactError> {
         let mut nested_stages = Vec::new();
         let mut current = node;
-        let mut decode_tree_input =
-            |input: &Node| self.nested_pipe()?.decode_pipe_val(input).map(Arc::new);
+        let mut decode_tree_input = |input: &Node| {
+            self.decoded_pipes
+                .and_then(|cache| cache.get(&(std::ptr::from_ref(input) as usize)))
+                .cloned()
+                .ok_or_else(|| ArtifactError::InvalidFormat("invalid pipe_val".to_string()))
+        };
         let base = loop {
             let (tag, items) = tagged_pipe_form(current)?;
             if tag == "chain" {
@@ -4098,7 +4537,7 @@ fn tagged_pipe_form<'n, 'e>(
 }
 
 #[cfg(feature = "io")]
-impl SnapshotDecoder {
+impl SnapshotDecoder<'_> {
     fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
         decode_with(node, &self)
     }
@@ -4113,7 +4552,7 @@ enum FuncForm<'a, 'e> {
 }
 
 #[cfg(feature = "io")]
-impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder {
+impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder<'_> {
     type Error = ArtifactError;
 
     fn invalid(&self, message: String) -> ArtifactError {
@@ -4130,7 +4569,7 @@ impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder {
 }
 
 #[cfg(feature = "io")]
-impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder {
+impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_> {
     const UNSUPPORTED_LIST: &'static str = "unsupported list form in value";
     const UNSUPPORTED_VALUE: &'static str = "unsupported value in artifact";
 
@@ -4156,11 +4595,16 @@ impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder {
                 FuncForm::Whole(func) => Some(Value::Func(func)),
             })),
             #[cfg(feature = "pipe")]
-            "pipe" => Some(
-                self.nested_pipe()
-                    .and_then(|nested| nested.decode_top_pipe_val(inner))
-                    .map(|pipe| Some(Value::Pipe(Pipe(Arc::new(pipe))))),
-            ),
+            "pipe" => Some(if let Some(cache) = self.decoded_pipes {
+                cache
+                    .get(&(std::ptr::from_ref(inner) as usize))
+                    .cloned()
+                    .ok_or_else(|| ArtifactError::InvalidFormat("invalid pipe_val".to_string()))
+                    .map(|pipe| Some(Value::Pipe(Pipe(pipe))))
+            } else {
+                self.decode_top_pipe_val(inner)
+                    .map(|pipe| Some(Value::Pipe(Pipe(Arc::new(pipe)))))
+            }),
             _ => None,
         }
     }

@@ -43,13 +43,7 @@ and how to migrate host code.
   any depth are read. `ValueTextError::TooDeep`, `JournalError::TooDeep` and
   `ArtifactError::TooDeep` are removed; drop those match arms.
   `SourceLimits::max_nesting` is a source rule now: stored text keeps only
-  `max_bytes`, except that until ADR-032 T18 the boundary types,
-  command types and patterns of an artifact still nest at most
-  `max_nesting` brackets deep, and pipes in an IO cache nest inside one
-  another (a pipe in a value or a merge or zip input) at most `max_nesting`
-  levels, refused as
-  `ArtifactError::InvalidFormat("<boundary type|command type|pattern|pipe>
-  nests deeper than N levels")`. **Decoded values may be deeper than
+  `max_bytes`. **Decoded values may be deeper than
   before: walk them iteratively** (a work list, not recursion), or a value a
   host walks by recursion can overflow its stack.
 - **Stored text outside the subset klisp writes is a parse error**: a

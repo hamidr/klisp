@@ -415,15 +415,3 @@ to-remove	<klisp::eval::Machine>::apply	<klisp::eval::Machine>::run_closure_iter
 to-remove	<klisp::eval::Machine>::apply	<klisp::eval::Machine>::step_one_frame
 to-remove	<klisp::eval::Machine>::apply	<klisp::eval::Machine>::update_map
 to-remove	<klisp::eval::Machine>::apply	<klisp::eval::Machine>::update_or_map
-to-remove	klisp::artifact::decode_boundary_enum	klisp::artifact::decode_boundary_enum
-to-remove	klisp::artifact::decode_boundary_enum	klisp::artifact::decode_boundary_node
-to-remove	klisp::artifact::decode_boundary_enum	klisp::artifact::decode_boundary_record_fields
-to-remove	klisp::artifact::decode_cmd_record_fields	klisp::artifact::decode_cmd_record_fields
-to-remove	klisp::artifact::decode_cmd_record_fields	klisp::artifact::decode_cmd_type
-to-remove	klisp::artifact::write_boundary_record	klisp::artifact::write_boundary_record
-to-remove	klisp::artifact::write_boundary_record	klisp::artifact::write_boundary_type
-to-remove	klisp::artifact::write_cmd_record	klisp::artifact::write_cmd_record
-to-remove	klisp::artifact::write_cmd_record	klisp::artifact::write_cmd_type
-to-remove	klisp::module::collect_single_decl	klisp::module::collect_single_decl
-to-remove	klisp::module::collect_source	klisp::module::collect_source
-to-remove	klisp::module::collect_source	klisp::module::handle_include

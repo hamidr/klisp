@@ -79,12 +79,19 @@ pub(crate) struct ParsedDeclaration {
 #[cfg(feature = "include")]
 struct SingleDeclState {
     included: BTreeSet<String>,
-    active_stack: Vec<String>,
+    active_set: BTreeSet<String>,
     total_bytes: usize,
     #[cfg(feature = "macros")]
     macro_defs: Vec<(String, Option<String>, Syntax)>,
     type_defs: Vec<(String, Syntax)>,
     body_forms: Vec<Syntax>,
+}
+
+#[cfg(feature = "include")]
+struct SingleDeclFrame {
+    source_name: String,
+    is_root: bool,
+    forms: std::vec::IntoIter<Syntax>,
 }
 
 #[cfg(feature = "include")]
@@ -104,16 +111,18 @@ pub(crate) fn parse_declaration_with_includes(
     source: &str,
     reserved: &BTreeSet<String>,
 ) -> Result<ParsedDeclaration, Diagnostic> {
+    let mut active_set = BTreeSet::new();
+    active_set.insert(name.to_string());
     let mut state = SingleDeclState {
         included: BTreeSet::new(),
-        active_stack: vec![name.to_string()],
+        active_set,
         total_bytes: 0,
         #[cfg(feature = "macros")]
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
         body_forms: Vec::new(),
     };
-    collect_single_decl(dialect, name, source, true, &mut state)?;
+    collect_single_decl(dialect, name, source, &mut state)?;
     if state.body_forms.is_empty() {
         #[cfg(feature = "macros")]
         if !state.macro_defs.is_empty() {
@@ -174,13 +183,13 @@ pub(crate) fn parse_declaration_with_includes(
 }
 
 #[cfg(feature = "include")]
-fn collect_single_decl(
+fn open_single_decl_frame(
     dialect: &Dialect,
     source_name: &str,
     source: &str,
     is_root: bool,
     state: &mut SingleDeclState,
-) -> Result<(), Diagnostic> {
+) -> Result<SingleDeclFrame, Diagnostic> {
     state.total_bytes = state.total_bytes.saturating_add(source.len());
     if state.total_bytes > dialect.source_limits.max_bytes {
         return Err(tag_if_included(
@@ -194,7 +203,35 @@ fn collect_single_decl(
     }
     let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)
         .map_err(|d| tag_if_included(d, source_name, is_root))?;
-    for form in forms {
+    Ok(SingleDeclFrame {
+        source_name: source_name.to_string(),
+        is_root,
+        forms: forms.into_iter(),
+    })
+}
+
+#[cfg(feature = "include")]
+fn collect_single_decl(
+    dialect: &Dialect,
+    root_name: &str,
+    root_source: &str,
+    state: &mut SingleDeclState,
+) -> Result<(), Diagnostic> {
+    let mut frames = vec![open_single_decl_frame(
+        dialect,
+        root_name,
+        root_source,
+        true,
+        state,
+    )?];
+    while let Some(frame) = frames.last_mut() {
+        let Some(form) = frame.forms.next() else {
+            let done = frames.pop().expect("non-empty frame stack");
+            state.active_set.remove(&done.source_name);
+            continue;
+        };
+        let is_root = frame.is_root;
+        let source_name = frame.source_name.as_str();
         if let Some(inc_res) = form.include_target() {
             if !state.body_forms.is_empty() {
                 return Err(tag_if_included(
@@ -219,7 +256,7 @@ fn collect_single_decl(
                     is_root,
                 ));
             };
-            if state.active_stack.iter().any(|s| s == target.as_ref()) {
+            if state.active_set.contains(target.as_ref()) {
                 return Err(tag_if_included(
                     Diagnostic::new(
                         format!("include cycle detected involving `{target}`"),
@@ -237,9 +274,9 @@ fn collect_single_decl(
                         is_root,
                     )
                 })?;
-                state.active_stack.push(target.to_string());
-                collect_single_decl(dialect, &target, &loaded, false, state)?;
-                state.active_stack.pop();
+                let child = open_single_decl_frame(dialect, &target, &loaded, false, state)?;
+                state.active_set.insert(target.to_string());
+                frames.push(child);
             }
             continue;
         }
@@ -342,12 +379,18 @@ struct CollectState {
     #[cfg(feature = "include")]
     included: BTreeSet<String>,
     #[cfg(feature = "include")]
-    active_stack: Vec<String>,
+    active_set: BTreeSet<String>,
     total_bytes: usize,
     macro_defs: Vec<(String, Syntax)>,
     type_defs: Vec<(String, Syntax)>,
     sig_defs: Vec<(String, Syntax)>,
     raw_forms: Vec<RawForm>,
+}
+
+#[cfg(feature = "modules")]
+struct SourceFrame {
+    source_name: String,
+    forms: std::vec::IntoIter<Syntax>,
 }
 
 /// Declares and type-checks a multi-function module source against `dialect`.
@@ -433,11 +476,15 @@ struct CollectState {
 /// ```
 #[cfg(feature = "modules")]
 pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Module, Diagnostic> {
+    #[cfg(feature = "include")]
+    let mut active_set = BTreeSet::new();
+    #[cfg(feature = "include")]
+    active_set.insert(name.to_string());
     let mut state = CollectState {
         #[cfg(feature = "include")]
         included: BTreeSet::new(),
         #[cfg(feature = "include")]
-        active_stack: vec![name.to_string()],
+        active_set,
         total_bytes: 0,
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
@@ -496,7 +543,7 @@ where
         #[cfg(feature = "include")]
         included: BTreeSet::new(),
         #[cfg(feature = "include")]
-        active_stack: Vec::new(),
+        active_set: BTreeSet::new(),
         total_bytes: 0,
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
@@ -522,10 +569,10 @@ fn collect_named_single_source(
     state: &mut CollectState,
 ) -> Result<(), Diagnostic> {
     #[cfg(feature = "include")]
-    state.active_stack.push(source_name.to_string());
+    state.active_set.insert(source_name.to_string());
     let res = collect_single_fn_body(dialect, source_name, source, state);
     #[cfg(feature = "include")]
-    state.active_stack.pop();
+    state.active_set.remove(source_name);
     res
 }
 
@@ -652,12 +699,12 @@ fn collect_single_fn_body(
 }
 
 #[cfg(feature = "modules")]
-fn collect_source(
+fn open_source_frame(
     dialect: &Dialect,
     source_name: &str,
     source: &str,
     state: &mut CollectState,
-) -> Result<(), Diagnostic> {
+) -> Result<SourceFrame, Diagnostic> {
     state.total_bytes = state.total_bytes.saturating_add(source.len());
     if state.total_bytes > dialect.source_limits.max_bytes {
         return Err(Diagnostic::unplaced(format!(
@@ -668,11 +715,45 @@ fn collect_source(
     }
     let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)
         .map_err(|d| d.with_source_if_none(source_name))?;
-    for form in forms {
+    Ok(SourceFrame {
+        source_name: source_name.to_string(),
+        forms: forms.into_iter(),
+    })
+}
+
+#[cfg(feature = "modules")]
+fn collect_source(
+    dialect: &Dialect,
+    source_name: &str,
+    source: &str,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    let initial = open_source_frame(dialect, source_name, source, state)?;
+    collect_source_frames(dialect, initial, state)
+}
+
+#[cfg(feature = "modules")]
+fn collect_source_frames(
+    dialect: &Dialect,
+    initial: SourceFrame,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    let mut frames = vec![initial];
+    while let Some(frame) = frames.last_mut() {
+        let Some(form) = frame.forms.next() else {
+            let done = frames.pop().expect("non-empty frame stack");
+            #[cfg(feature = "include")]
+            state.active_set.remove(&done.source_name);
+            continue;
+        };
+        let source_name = frame.source_name.as_str();
         if let Some(inc_res) = form.include_target() {
             let target = inc_res.map_err(|d| d.with_source_if_none(source_name))?;
-            handle_include(dialect, &target, form.pos, state)
-                .map_err(|d| d.with_source_if_none(source_name))?;
+            if let Some(child) = open_include(dialect, &target, form.pos, state)
+                .map_err(|d| d.with_source_if_none(source_name))?
+            {
+                frames.push(child);
+            }
             continue;
         }
         if form.is_defsyntax() {
@@ -723,46 +804,58 @@ fn collect_source(
 }
 
 #[cfg(all(feature = "modules", feature = "include"))]
-fn handle_include(
+fn open_include(
     dialect: &Dialect,
     target: &str,
     pos: crate::ast::Pos,
     state: &mut CollectState,
-) -> Result<(), Diagnostic> {
+) -> Result<Option<SourceFrame>, Diagnostic> {
     let Some(loader) = &dialect.loader else {
         return Err(Diagnostic::new(
             format!("cannot include `{target}`: no include loader configured on Dialect"),
             pos,
         ));
     };
-    if state.active_stack.iter().any(|s| s == target) {
+    if state.active_set.contains(target) {
         return Err(Diagnostic::new(
             format!("include cycle detected involving `{target}`"),
             pos,
         ));
     }
     if !state.included.insert(target.to_string()) {
-        return Ok(());
+        return Ok(None);
     }
     let loaded = loader(target)
         .map_err(|e| Diagnostic::new(format!("failed to include `{target}`: {e}"), pos))?;
-    state.active_stack.push(target.to_string());
-    let res = collect_source(dialect, target, &loaded, state);
-    state.active_stack.pop();
-    res
+    let frame = open_source_frame(dialect, target, &loaded, state)?;
+    state.active_set.insert(target.to_string());
+    Ok(Some(frame))
 }
 
 #[cfg(all(feature = "modules", not(feature = "include")))]
-fn handle_include(
+fn open_include(
     _dialect: &Dialect,
     target: &str,
     pos: crate::ast::Pos,
     _state: &mut CollectState,
-) -> Result<(), Diagnostic> {
+) -> Result<Option<SourceFrame>, Diagnostic> {
     Err(Diagnostic::new(
         format!("cannot include `{target}`: the `include` feature is not enabled"),
         pos,
     ))
+}
+
+#[cfg(feature = "modules")]
+fn handle_include(
+    dialect: &Dialect,
+    target: &str,
+    pos: crate::ast::Pos,
+    state: &mut CollectState,
+) -> Result<(), Diagnostic> {
+    if let Some(frame) = open_include(dialect, target, pos, state)? {
+        collect_source_frames(dialect, frame, state)?;
+    }
+    Ok(())
 }
 
 #[cfg(all(feature = "modules", feature = "macros"))]

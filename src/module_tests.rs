@@ -1819,3 +1819,173 @@ fn helper_compilation_include_dedup_cycles_and_single_source_none() {
     );
     assert_eq!(free_symbols(&dialect, "(fn [x]").unwrap_err().source, None);
 }
+
+#[cfg(feature = "include")]
+#[test]
+fn given_deep_include_chain_when_declare_with_runs_on_256k_stack_then_it_succeeds_and_detects_cycles(
+) {
+    use crate::syntax::SourceLimits;
+    use crate::value_drop_tests::on_small_stack;
+
+    let depth: usize = 2_000;
+    let ok_dialect = Dialect::new()
+        .with_source_limits(SourceLimits {
+            max_bytes: usize::MAX,
+            ..SourceLimits::default()
+        })
+        .with_loader(move |name| {
+            let idx: usize = name
+                .strip_prefix('f')
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("unknown {name}"))?;
+            if idx + 1 < depth {
+                Ok(format!("(include \"f{}\")", idx + 1))
+            } else {
+                Ok("(deftype Answer int)".to_string())
+            }
+        });
+
+    let res = on_small_stack(move || {
+        let f = crate::declare_with(
+            &ok_dialect,
+            "entry",
+            "(include \"f0\")\n(fn ^Answer [^Answer x] (+ x 1))",
+        )
+        .expect("deep include chain should succeed");
+        f.call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("call succeeds")
+    });
+    assert_eq!(res, Value::Int(42));
+
+    let cyc_dialect = Dialect::new()
+        .with_source_limits(SourceLimits {
+            max_bytes: usize::MAX,
+            ..SourceLimits::default()
+        })
+        .with_loader(move |name| {
+            let idx: usize = name
+                .strip_prefix('f')
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("unknown {name}"))?;
+            if idx + 1 < depth {
+                Ok(format!("(include \"f{}\")", idx + 1))
+            } else {
+                Ok("(include \"f0\")".to_string())
+            }
+        });
+
+    let err = on_small_stack(move || {
+        crate::declare_with(&cyc_dialect, "entry", "(include \"f0\")\n(fn [x] x)").unwrap_err()
+    });
+    assert!(err.message.contains("cycle"), "{}", err.message);
+    assert_eq!(err.source.as_deref(), Some("f1999"));
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_deep_include_chain_when_declare_module_runs_on_256k_stack_then_it_succeeds_and_detects_cycles(
+) {
+    use crate::syntax::SourceLimits;
+    use crate::value_drop_tests::on_small_stack;
+
+    let depth: usize = 2_000;
+    let ok_dialect = Dialect::new()
+        .with_source_limits(SourceLimits {
+            max_bytes: usize::MAX,
+            ..SourceLimits::default()
+        })
+        .with_loader(move |name| {
+            let idx: usize = name
+                .strip_prefix('m')
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("unknown {name}"))?;
+            if idx + 1 < depth {
+                Ok(format!("(include \"m{}\")", idx + 1))
+            } else {
+                Ok("(def leaf (fn [^int x] (+ x 1)))".to_string())
+            }
+        });
+
+    let res = on_small_stack(move || {
+        let m = declare_module(
+            &ok_dialect,
+            "app",
+            "(include \"m0\")\n(def main (fn ^int [^int x] (leaf x)))",
+        )
+        .expect("deep module include chain should succeed");
+        m.get("main")
+            .unwrap()
+            .call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("call succeeds")
+    });
+    assert_eq!(res, Value::Int(42));
+
+    let cyc_dialect = Dialect::new()
+        .with_source_limits(SourceLimits {
+            max_bytes: usize::MAX,
+            ..SourceLimits::default()
+        })
+        .with_loader(move |name| {
+            let idx: usize = name
+                .strip_prefix('m')
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("unknown {name}"))?;
+            if idx + 1 < depth {
+                Ok(format!("(include \"m{}\")", idx + 1))
+            } else {
+                Ok("(include \"m0\")".to_string())
+            }
+        });
+
+    let err = on_small_stack(move || {
+        declare_module(
+            &cyc_dialect,
+            "app",
+            "(include \"m0\")\n(def main (fn [x] x))",
+        )
+        .unwrap_err()
+    });
+    assert!(err.message.contains("cycle"), "{}", err.message);
+    assert_eq!(err.source.as_deref(), Some("m1999"));
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_deep_include_chain_when_declare_with_helpers_runs_on_256k_stack_then_it_succeeds() {
+    use crate::syntax::SourceLimits;
+    use crate::value_drop_tests::on_small_stack;
+
+    let depth: usize = 2_000;
+    let dialect = Dialect::new()
+        .with_source_limits(SourceLimits {
+            max_bytes: usize::MAX,
+            ..SourceLimits::default()
+        })
+        .with_loader(move |name| {
+            let idx: usize = name
+                .strip_prefix('h')
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("unknown {name}"))?;
+            if idx + 1 < depth {
+                Ok(format!("(include \"h{}\")", idx + 1))
+            } else {
+                Ok("(def leaf (fn [^int x] (+ x 1)))".to_string())
+            }
+        });
+
+    let res = on_small_stack(move || {
+        let f = crate::declare_with_helpers(
+            &dialect,
+            "main",
+            "(include \"h0\")\n(fn ^int [^int x] (leaf x))",
+            std::iter::empty(),
+        )
+        .expect("deep helper include chain should succeed");
+        f.call(&[Value::Int(41)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .expect("call succeeds")
+    });
+    assert_eq!(res, Value::Int(42));
+}

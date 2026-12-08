@@ -99,7 +99,7 @@ klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::find_or_find_inse
 klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::rehash_in_place	1
 klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
 klisp::module::collect_single_decl	klisp::module::collect_single_decl	1
-klisp::module::handle_include	klisp::module::handle_include	1
+klisp::module::open_include	klisp::module::open_include	1
 klisp::signature::render::display_node	<core::fmt::Formatter>::write_fmt	1
 klisp::syntax::render::display_node	<core::fmt::Formatter>::write_fmt	1
 klisp::syntax::render::fmt_char::<core::fmt::Formatter>	<core::fmt::Formatter as core::fmt::Write>::write_fmt	1
