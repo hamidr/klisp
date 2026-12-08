@@ -129,6 +129,9 @@ fn run_check_cycles(args: &[String]) -> ExitCode {
             println!("+ {key}\t{member}");
         }
     }
+    for (key, count) in &report.to_remove_cycles {
+        println!("callgraph: forbidden to-remove cycle: {key} ({count} members)");
+    }
     for (class, key, member) in &report.new_members {
         println!(
             "callgraph: new member in {} cycle {key}: {member}",

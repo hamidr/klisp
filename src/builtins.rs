@@ -445,47 +445,11 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("argument is not text", pos),
             },
-            Builtin::Map => {
-                let [f, Value::List(l)] = args.as_slice() else {
-                    return body_error("arguments are not a function and a list", pos);
-                };
-                self.alloc_values(l.len())?;
-                let mut out = Vec::with_capacity(l.len());
-                for v in l.as_slice() {
-                    self.spend(1)?;
-                    out.push(self.apply(f, vec![v.clone()], pos)?);
-                }
-                Ok(Value::list(out))
-            }
-            Builtin::Filter => {
-                let [f, Value::List(l)] = args.as_slice() else {
-                    return body_error("arguments are not a function and a list", pos);
-                };
-                let mut out = Vec::new();
-                for v in l.as_slice() {
-                    self.spend(1)?;
-                    match self.apply(f, vec![v.clone()], pos)? {
-                        Value::Bool(true) => {
-                            self.alloc_values(1)?;
-                            out.push(v.clone());
-                        }
-                        Value::Bool(false) => {}
-                        _ => return body_error("filter function did not return a bool", pos),
-                    }
-                }
-                Ok(Value::list(out))
-            }
-            Builtin::Fold => {
-                let [f, init, Value::List(l)] = args.as_slice() else {
-                    return body_error("arguments are not a function, a seed and a list", pos);
-                };
-                let mut acc = init.clone();
-                for v in l.as_slice() {
-                    self.spend(1)?;
-                    acc = self.apply(f, vec![v.clone(), acc], pos)?;
-                }
-                Ok(acc)
-            }
+            Builtin::Map
+            | Builtin::Filter
+            | Builtin::Fold
+            | Builtin::Update
+            | Builtin::UpdateOr => unreachable!("handled by push_call"),
             Builtin::Reverse => {
                 if !matches!(args.as_slice(), [Value::List(_)]) {
                     return body_error("argument is not a list", pos);
@@ -525,8 +489,6 @@ impl Machine<'_, '_> {
             }
             Builtin::Assoc => self.assoc_map(args, pos),
             Builtin::Dissoc => self.dissoc_map(args, pos),
-            Builtin::Update => self.update_map(args, pos),
-            Builtin::UpdateOr => self.update_or_map(args, pos),
             Builtin::Merge => self.merge_maps(args, pos),
             Builtin::Keys => match args.as_slice() {
                 [Value::Map(m)] => {
@@ -983,54 +945,6 @@ impl Machine<'_, '_> {
         }
         map.insert(key, val);
         Ok(Value::Map(map))
-    }
-
-    fn update_map(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
-        if !matches!(args.as_slice(), [Value::Map(_), _, _]) {
-            return body_error("arguments are not a map, a key and a function", pos);
-        }
-        let mut iter = args.into_iter();
-        let (Some(m), Some(key_val), Some(f)) = (
-            iter.next().and_then(Value::into_map),
-            iter.next(),
-            iter.next(),
-        ) else {
-            unreachable!();
-        };
-        let Some(key) = key_val.key() else {
-            return body_error("map key is not a scalar", pos);
-        };
-        let Some(current) = m.get(&key).cloned() else {
-            return Ok(Value::Map(m));
-        };
-        self.spend(1)?;
-        let next = self.apply(&f, vec![current], pos)?;
-        self.insert_updated_map(m, key, next)
-    }
-
-    fn update_or_map(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
-        if !matches!(args.as_slice(), [Value::Map(_), _, _, _]) {
-            return body_error(
-                "arguments are not a map, a key, a default and a function",
-                pos,
-            );
-        }
-        let mut iter = args.into_iter();
-        let (Some(m), Some(key_val), Some(default), Some(f)) = (
-            iter.next().and_then(Value::into_map),
-            iter.next(),
-            iter.next(),
-            iter.next(),
-        ) else {
-            unreachable!();
-        };
-        let Some(key) = key_val.key() else {
-            return body_error("map key is not a scalar", pos);
-        };
-        let current = m.get(&key).cloned().unwrap_or(default);
-        self.spend(1)?;
-        let next = self.apply(&f, vec![current], pos)?;
-        self.insert_updated_map(m, key, next)
     }
 
     fn merge_maps(&mut self, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {

@@ -637,9 +637,38 @@ impl<'p, 'l> Machine<'p, 'l> {
         Ok(Value::Record(record))
     }
 
+    #[cfg(any(test, feature = "pipe"))]
     pub(crate) fn apply(&mut self, f: &Value, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
         match f {
-            Value::Func(Func(Callable::Builtin(b))) => self.builtin(*b, args, pos),
+            Value::Func(Func(Callable::Builtin(b))) => {
+                let mut scratch = ScratchGuard::take();
+                let base_depth = self.depth;
+                let res = match self.push_call(
+                    Value::Func(Func(Callable::Builtin(*b))),
+                    args,
+                    pos,
+                    &mut scratch.frames,
+                    &mut scratch.stack,
+                    base_depth,
+                    true,
+                    #[cfg(feature = "io")]
+                    false,
+                ) {
+                    Ok(Some(v)) => Ok(v),
+                    Ok(None) => self
+                        .exec_frames(&mut scratch.frames, &mut scratch.stack, base_depth)
+                        .map_err(|stop| self.attach_source(&scratch.frames, stop)),
+                    Err(stop) => Err(self.attach_source(&scratch.frames, stop)),
+                };
+                for f in scratch.frames.drain(..) {
+                    self.release_frame_owned(f);
+                }
+                if self.spare_locals.capacity() > scratch.locals.capacity() {
+                    scratch.locals = std::mem::take(&mut self.spare_locals);
+                }
+                self.depth = base_depth;
+                res
+            }
             #[cfg(feature = "io")]
             Value::Func(Func(Callable::Command(_))) => {
                 body_error("IO command requires step driver", pos)
@@ -832,6 +861,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
+    #[cfg(any(test, feature = "pipe"))]
     fn run_closure(
         &mut self,
         chunk_id: u32,
@@ -3034,6 +3064,245 @@ mod runtime_walk_tests {
             }
             assert!(func_has_effects(&prog, &effectful_closure));
             drop(effectful_closure);
+        });
+    }
+
+    #[test]
+    fn given_apply_on_higher_order_builtins_when_invoked_then_runs_on_vm_frames_with_fail_and_depth_limits(
+    ) {
+        let inc_chunk = Chunk {
+            params_count: 1,
+            locals_count: 1,
+            code: vec![
+                Op::LoadLocal(0),
+                Op::LoadInt(1),
+                Op::CallBuiltin(Builtin::Add, 2),
+                Op::Return,
+            ],
+            positions: vec![Pos::default(); 4],
+            source: None,
+            has_effects: false,
+        };
+        let is_even_chunk = Chunk {
+            params_count: 1,
+            locals_count: 1,
+            code: vec![
+                Op::LoadLocal(0),
+                Op::LoadInt(2),
+                Op::CallBuiltin(Builtin::Rem, 2),
+                Op::LoadInt(0),
+                Op::CallBuiltin(Builtin::Eq, 2),
+                Op::Return,
+            ],
+            positions: vec![Pos::default(); 6],
+            source: None,
+            has_effects: false,
+        };
+        let add2_chunk = Chunk {
+            params_count: 2,
+            locals_count: 2,
+            code: vec![
+                Op::LoadLocal(0),
+                Op::LoadLocal(1),
+                Op::CallBuiltin(Builtin::Add, 2),
+                Op::Return,
+            ],
+            positions: vec![Pos::default(); 4],
+            source: None,
+            has_effects: false,
+        };
+        let fail_chunk = Chunk {
+            params_count: 1,
+            locals_count: 1,
+            code: vec![Op::LoadLocal(0), Op::Fail],
+            positions: vec![Pos::default(); 2],
+            source: None,
+            has_effects: false,
+        };
+        let prog = Program::from_bytecode(
+            Arc::from("ho_apply"),
+            Arc::new(vec![inc_chunk, is_even_chunk, add2_chunk, fail_chunk]),
+            0,
+            #[cfg(feature = "io")]
+            Vec::new(),
+            #[cfg(feature = "pipe")]
+            Vec::new(),
+        );
+        let limits = Limits::unbounded(10_000);
+        let inc = Value::Func(Func(Callable::Closure {
+            chunk_id: 0,
+            captures: empty_captures(),
+        }));
+        let is_even = Value::Func(Func(Callable::Closure {
+            chunk_id: 1,
+            captures: empty_captures(),
+        }));
+        let add2 = Value::Func(Func(Callable::Closure {
+            chunk_id: 2,
+            captures: empty_captures(),
+        }));
+        let fail_fn = Value::Func(Func(Callable::Closure {
+            chunk_id: 3,
+            captures: empty_captures(),
+        }));
+
+        let mut m = Machine::with_used(&prog, &limits, 0);
+        let list = Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let mapped = m
+            .apply(
+                &Value::Func(Func(Callable::Builtin(Builtin::Map))),
+                vec![inc.clone(), list.clone()],
+                Pos::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            mapped,
+            Value::list(vec![Value::Int(2), Value::Int(3), Value::Int(4)])
+        );
+
+        let filtered = m
+            .apply(
+                &Value::Func(Func(Callable::Builtin(Builtin::Filter))),
+                vec![is_even, list.clone()],
+                Pos::default(),
+            )
+            .unwrap();
+        assert_eq!(filtered, Value::list(vec![Value::Int(2)]));
+
+        let folded = m
+            .apply(
+                &Value::Func(Func(Callable::Builtin(Builtin::Fold))),
+                vec![add2, Value::Int(10), list.clone()],
+                Pos::default(),
+            )
+            .unwrap();
+        assert_eq!(folded, Value::Int(16));
+
+        let mut map = OrdMap::new();
+        map.insert(Key::Text(Arc::from("a")), Value::Int(5));
+        let updated = m
+            .apply(
+                &Value::Func(Func(Callable::Builtin(Builtin::Update))),
+                vec![Value::Map(map.clone()), Value::text("a"), inc.clone()],
+                Pos::default(),
+            )
+            .unwrap();
+        let mut expected_map = OrdMap::new();
+        expected_map.insert(Key::Text(Arc::from("a")), Value::Int(6));
+        assert_eq!(updated, Value::Map(expected_map));
+
+        let unchanged = m
+            .apply(
+                &Value::Func(Func(Callable::Builtin(Builtin::Update))),
+                vec![Value::Map(map.clone()), Value::text("missing"), inc.clone()],
+                Pos::default(),
+            )
+            .unwrap();
+        assert_eq!(unchanged, Value::Map(map.clone()));
+
+        let updated_or = m
+            .apply(
+                &Value::Func(Func(Callable::Builtin(Builtin::UpdateOr))),
+                vec![
+                    Value::Map(map.clone()),
+                    Value::text("b"),
+                    Value::Int(10),
+                    inc.clone(),
+                ],
+                Pos::default(),
+            )
+            .unwrap();
+        let mut expected_or = map;
+        expected_or.insert(Key::Text(Arc::from("b")), Value::Int(11));
+        assert_eq!(updated_or, Value::Map(expected_or));
+
+        let failed = m.apply(
+            &Value::Func(Func(Callable::Builtin(Builtin::Map))),
+            vec![fail_fn, list.clone()],
+            Pos::default(),
+        );
+        assert!(matches!(failed, Err(Stop::Failed(Value::Int(1)))));
+        m.release_all();
+
+        let tight = Limits::unbounded(10_000).with_max_depth(1);
+        let mut m2 = Machine::with_used(&prog, &tight, 0);
+        let too_deep = m2.apply(
+            &Value::Func(Func(Callable::Builtin(Builtin::Map))),
+            vec![inc, list],
+            Pos::default(),
+        );
+        assert!(matches!(
+            too_deep,
+            Err(Stop::Body(msg, _, _)) if msg.contains("recursion too deep")
+        ));
+        m2.release_all();
+    }
+
+    #[test]
+    fn given_deeply_nested_higher_order_builtins_when_run_on_256_kib_thread_then_no_stack_overflow()
+    {
+        run_on_small_stack(|| {
+            const NESTING: i64 = 500;
+            let chunk0 = Chunk {
+                params_count: 1,
+                locals_count: 1,
+                code: vec![
+                    Op::LoadLocal(0),
+                    Op::LoadInt(0),
+                    Op::CallBuiltin(Builtin::Le, 2),
+                    Op::JumpIfFalse(6),
+                    Op::LoadInt(1),
+                    Op::Return,
+                    Op::LoadText(Arc::from("k")),
+                    Op::LoadLocal(0),
+                    Op::LoadInt(1),
+                    Op::CallBuiltin(Builtin::Sub, 2),
+                    Op::MakeMap(1),
+                    Op::LoadText(Arc::from("k")),
+                    Op::LoadGlobal(0),
+                    Op::CallBuiltin(Builtin::Update, 3),
+                    Op::LoadText(Arc::from("k")),
+                    Op::LoadInt(0),
+                    Op::CallBuiltin(Builtin::GetOr, 3),
+                    Op::LoadInt(1),
+                    Op::CallBuiltin(Builtin::Add, 2),
+                    Op::Return,
+                ],
+                positions: vec![Pos::default(); 20],
+                source: None,
+                has_effects: false,
+            };
+            let prog = Program::from_bytecode(
+                Arc::from("deep_ho"),
+                Arc::new(vec![chunk0]),
+                0,
+                #[cfg(feature = "io")]
+                Vec::new(),
+                #[cfg(feature = "pipe")]
+                Vec::new(),
+            );
+            let limits = Limits::unbounded(10_000_000).with_max_depth(5_000);
+            let mut m = Machine::with_used(&prog, &limits, 0);
+            let mut init_map = OrdMap::new();
+            init_map.insert(Key::Text(Arc::from("k")), Value::Int(NESTING));
+            let res = m
+                .apply(
+                    &Value::Func(Func(Callable::Builtin(Builtin::Update))),
+                    vec![
+                        Value::Map(init_map),
+                        Value::text("k"),
+                        Value::Func(Func(Callable::Closure {
+                            chunk_id: 0,
+                            captures: empty_captures(),
+                        })),
+                    ],
+                    Pos::default(),
+                )
+                .unwrap();
+            m.release_all();
+            let mut expected = OrdMap::new();
+            expected.insert(Key::Text(Arc::from("k")), Value::Int(NESTING + 1));
+            assert_eq!(res, Value::Map(expected));
         });
     }
 }

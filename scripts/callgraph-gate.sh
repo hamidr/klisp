@@ -287,6 +287,17 @@ self_test() {
     echo "$out"
     failed=1
   fi
+  sed 's/^drop-glue/to-remove/' "$work/fixture-baseline-cycles.txt" >"$work/fixture-baseline-to-remove.txt"
+  got=0
+  out="$(check "$work/fixture-base" "$work/fixture-baseline-to-remove.txt" \
+    "$work/fixture-baseline-indirect.txt" "$work/fixture-baseline-address-taken.txt" 2>&1)" || got=$?
+  if [[ "$got" == 1 ]] && grep -q "forbidden to-remove cycle" <<<"$out"; then
+    echo "PASS self-test to-remove-forbidden: exit $got"
+  else
+    echo "FAIL self-test to-remove-forbidden: exit $got, want 1"
+    echo "$out"
+    failed=1
+  fi
   cp "$work/fixture-baseline-cycles.txt" "$work/fixture-update-cycles.txt"
   "$analyzer" update-cycles "$work/fixture-update-cycles.txt" "$work/fixture-extra-self-cycles.txt" >/dev/null || failed=1
   "$analyzer" update-cycles "$work/fixture-update-cycles.txt" "$work/fixture-extra-self-cycles.txt" >/dev/null || failed=1

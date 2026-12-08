@@ -62,6 +62,7 @@ pub struct CheckReport {
     pub total_cycles: usize,
     pub total_members: usize,
     pub unclassified: Vec<(String, Vec<String>)>,
+    pub to_remove_cycles: Vec<(String, usize)>,
     pub new_members: Vec<(CycleClass, String, String)>,
     pub stale_members: Vec<(CycleClass, String, String)>,
     pub stale_cycles: Vec<(CycleClass, String, usize)>,
@@ -70,6 +71,7 @@ pub struct CheckReport {
 impl CheckReport {
     pub fn is_ok(&self) -> bool {
         self.unclassified.is_empty()
+            && self.to_remove_cycles.is_empty()
             && self.new_members.is_empty()
             && self.stale_members.is_empty()
             && self.stale_cycles.is_empty()
@@ -232,6 +234,11 @@ pub fn check_cycles(
             }
             Some((class, baseline_members)) => {
                 *report.counts.entry(*class).or_insert(0) += 1;
+                if *class == CycleClass::ToRemove {
+                    report
+                        .to_remove_cycles
+                        .push((key.clone(), current_members.len()));
+                }
                 for member in current_members.difference(baseline_members) {
                     report
                         .new_members
@@ -270,7 +277,9 @@ pub fn update_baseline(
             .unwrap_or(match class {
                 CycleClass::DropGlue => "",
                 CycleClass::StdLog => "",
-                CycleClass::ToRemove => "(temporary ratchet list; emptied in ADR-032 T22)",
+                CycleClass::ToRemove => {
+                    "(emptied in ADR-032 T22; any to-remove cycle fails the gate)"
+                }
             });
         out.push_str(&format!("# class {}: {detail}\n", class.as_str()));
     }
@@ -318,8 +327,30 @@ std-log\tsort_a\tsort_a
 to-remove\told_rec\told_rec
 ";
 
+    const CLEAN_BASELINE: &str = "\
+# class drop-glue: value_drop_tests::deep_drop
+# class std-log: value_drop_tests::large_btree
+# class to-remove: (emptied in ADR-032 T22; any to-remove cycle fails the gate)
+drop-glue\tdrop_a\tdrop_a
+drop-glue\tdrop_a\tdrop_b
+std-log\tsort_a\tsort_a
+";
+
     #[test]
     fn given_matching_classified_cycles_when_checked_then_report_is_ok_with_class_counts() {
+        let base = parse_baseline(CLEAN_BASELINE).expect("valid baseline");
+        let cur = current(&[("drop_a", &["drop_a", "drop_b"]), ("sort_a", &["sort_a"])]);
+        let report = check_cycles(&base, &cur);
+        assert!(report.is_ok(), "{report:?}");
+        assert_eq!(report.counts[&CycleClass::DropGlue], 1);
+        assert_eq!(report.counts[&CycleClass::StdLog], 1);
+        assert_eq!(report.counts[&CycleClass::ToRemove], 0);
+        assert_eq!(report.total_cycles, 2);
+        assert_eq!(report.total_members, 3);
+    }
+
+    #[test]
+    fn given_a_to_remove_cycle_when_checked_then_report_is_not_ok() {
         let base = parse_baseline(SAMPLE_BASELINE).expect("valid baseline");
         let cur = current(&[
             ("drop_a", &["drop_a", "drop_b"]),
@@ -327,12 +358,9 @@ to-remove\told_rec\told_rec
             ("old_rec", &["old_rec"]),
         ]);
         let report = check_cycles(&base, &cur);
-        assert!(report.is_ok(), "{report:?}");
-        assert_eq!(report.counts[&CycleClass::DropGlue], 1);
-        assert_eq!(report.counts[&CycleClass::StdLog], 1);
+        assert!(!report.is_ok(), "to-remove cycles must fail the gate");
         assert_eq!(report.counts[&CycleClass::ToRemove], 1);
-        assert_eq!(report.total_cycles, 3);
-        assert_eq!(report.total_members, 4);
+        assert_eq!(report.to_remove_cycles, vec![("old_rec".to_string(), 1)]);
     }
 
     #[test]
