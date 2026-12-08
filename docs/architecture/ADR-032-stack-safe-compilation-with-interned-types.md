@@ -219,9 +219,10 @@ reintroduces either.
   trips; `KLISP_ABI_VERSION` is bumped and `docs/guide/upgrading.md` names
   the change.
 - G6 No regression: `scripts/gates.sh` (fmt, clippy, tests with all and zero
-  features, klisp-spec) and the klisp-capi ctest pass; a new declare
-  benchmark in `benches/` and the existing `function_cost` and
-  `step_replay` benches regress by at most 10%.
+  features, klisp-spec) and the klisp-capi ctest pass; the declare cases in
+  `benches/function_cost.rs` (extended with type-heavy declarations), and the
+  `step_replay` bench, regress by at most 10% against a criterion baseline
+  saved on `main` before the type port.
 - G7 Fuzz: the nightly deep-shape fuzz target runs 300 s without a crash.
 - G8 Target: after phase 3 the gate finds zero cycles, the computed
   `KLISP_MIN_STACK_BYTES` passes G2 at exactly that size, and a declaration
@@ -229,7 +230,7 @@ reintroduces either.
 
 ## Tasks
 
-- [ ] T1 Add a declare benchmark to benches/ and record its baseline for G6
+- [ ] T1 Extend the declare cases in benches/function_cost.rs with type-heavy declarations (alias chains, records, modules) for the G6 baseline
 - [ ] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
 - [ ] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
