@@ -269,7 +269,10 @@ depend on it.
   features, klisp-spec) and the klisp-capi ctest pass; the declare cases in
   `benches/function_cost.rs` (extended with type-heavy declarations), and the
   `step_replay` bench, regress by at most 10% against the criterion baseline
-  `adr032-before`, saved on `main` after T1 and before T3.
+  `adr032-before`, saved on `main` after T1 and before T3 with
+  `cargo bench --bench function_cost --features macros,modules` and
+  `cargo bench --bench step_replay --features io` (compare with the same
+  features: `io` alone makes the call/ cases 25 to 37% slower).
 - G7 Fuzz: the nightly deep-shape fuzz target runs 300 s without a crash.
 - G8 Budget charge: a declaration charged to a small host `Budget` is
   refused.
