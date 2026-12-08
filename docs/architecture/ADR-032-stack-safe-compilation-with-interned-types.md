@@ -231,7 +231,7 @@ reintroduces either.
 ## Tasks
 
 - [x] T1 Extend the declare cases in benches/function_cost.rs with type-heavy declarations (alias chains, records, modules) for the G6 baseline
-- [ ] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
+- [x] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
 - [ ] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
 - [ ] T5 Move EDN encode and decode, heap_bytes and value sizing onto the engine (after: T4)

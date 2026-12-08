@@ -22,6 +22,8 @@ jobs:
             cargo fmt --all -- --check
             cargo fmt --manifest-path klisp-spec/Cargo.toml -- --check
             cargo fmt --manifest-path klisp-lazyflow/Cargo.toml -- --check
+            cargo fmt --manifest-path tools/callgraph/Cargo.toml -- --check
+            cargo fmt --manifest-path tools/callgraph/fixture/Cargo.toml -- --check
           '
 
       - name: Clippy
@@ -32,6 +34,14 @@ jobs:
             cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets -- -D warnings
             cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets --all-features -- -D warnings
             cargo clippy --manifest-path klisp-lazyflow/Cargo.toml --all-targets -- -D warnings
+            cargo clippy --manifest-path tools/callgraph/Cargo.toml --all-targets -- -D warnings
+          '
+
+      - name: Call-graph gate (ADR-032) and its fixture self-test
+        run: |
+          nix develop -c bash -euo pipefail -c '
+            scripts/callgraph-gate.sh
+            scripts/callgraph-gate.sh --self-test
           '
 
       - name: klisp tests (zero-feature and all-features)

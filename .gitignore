@@ -2,3 +2,5 @@
 /klisp-lazyflow/target
 /klisp-spec/target
 /klisp-capi/target
+/tools/callgraph/target
+/tools/callgraph/fixture/target

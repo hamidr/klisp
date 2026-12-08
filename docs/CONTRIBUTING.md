@@ -63,13 +63,33 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
   function_cost` (or `--bench step_replay --features io`).
 - **`klisp-lazyflow`**: test the bridge crate separately from
   `klisp-lazyflow/` (`cargo test`).
+- **Call-graph gate** (ADR-032): `scripts/callgraph-gate.sh` builds the call
+  graph of `klisp` (all features but `pipe`, and no features) and
+  `klisp-capi` from debug LLVM IR. Its edges are direct calls, the functions
+  a `catch_unwind` runs, and an edge from every function that hands out a
+  function's address (an argument, a store, a vtable or static it
+  references) to that function, so recursion through an indirect call inside
+  std (derived `Debug`, `Display`, `Once`, `OnceLock`, `LazyLock`, scoped
+  threads, `dyn` callbacks) is a cycle. It fails on any cycle, indirect-call
+  site (with its call count) or address-taken function missing from
+  `scripts/callgraph-baseline.txt`, `scripts/callgraph-indirect.txt` and
+  `scripts/callgraph-address-taken.txt`, and on any baseline entry that no
+  longer exists. Two shapes stay outside the cycles: a function pointer or
+  trait object handed out by a function off the recursive path (stored in a
+  field, static or thread_local, or passed down as an argument from above
+  the recursion), and a vtable a host builds downstream; a new address-taken or `dyn-impl` entry
+  is where a reviewer checks them. A change that removes a cycle runs
+  `scripts/callgraph-gate.sh --update` and commits the shrunken baseline;
+  adding an entry needs a reason in the commit. `--self-test` checks the gate
+  on the fixture crate `tools/callgraph/fixture`.
 
 ## CI
 
 - **Push / pull request** (`.github/workflows/ci.yml`): runs under Nix for
   formatting, clippy (zero-feature and all-features), `klisp` tests
   (zero-feature and all-features), `klisp-spec` (minimal and `--all-features`,
-  including `coverage` and `docs`), `klisp-lazyflow`, and rustdoc/doctests.
+  including `coverage` and `docs`), `klisp-lazyflow`, the call-graph gate and
+  its self-test, and rustdoc/doctests.
 - **Nightly** (`.github/workflows/nightly.yml`): runs the `cargo hack` feature
   powerset under the default Nix shell and a time-boxed `declare_and_step` fuzz
   run under `nix develop .#nightly`.

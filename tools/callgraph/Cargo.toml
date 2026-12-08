@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "klisp-callgraph"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+description = "Call-graph analyzer behind scripts/callgraph-gate.sh: cycles and indirect calls in LLVM IR."
+publish = false
+
+[dependencies]
+rustc-demangle = "=0.1.27"

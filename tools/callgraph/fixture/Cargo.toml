@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "callgraph-fixture"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+description = "Fixture for scripts/callgraph-gate.sh --self-test; each feature adds or removes one finding."
+publish = false
+
+[features]
+extra-self = []
+extra-mutual = []
+extra-indirect = []
+without-tree = []
+second-indirect = []
+dyn-second-impl = []
+debug-ref = []
+display-ref = []
+once = []
+once-lock = []
+lazy = []
+once-recursive = []
+display-recursive = []
+scope-recursive = []
+catch-recursive = []

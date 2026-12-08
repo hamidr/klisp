@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the local merge gates in one dev-shell session: fmt check, clippy
 # (all features and zero features), klisp tests (all features and zero
-# features), and klisp-spec tests (default and all features).
+# features), the call-graph gate and its fixture self-test
+# (scripts/callgraph-gate.sh), and klisp-spec tests (default and all features).
 #
 # Usage: scripts/gates.sh [--quick]
 # --quick skips the two klisp-spec runs. Prints one PASS/FAIL line per gate,
@@ -42,6 +43,8 @@ gate clippy-all cargo clippy --all-targets --all-features -- -D warnings
 gate clippy-none cargo clippy --all-targets -- -D warnings
 gate test-all cargo test --all-features
 gate test-none cargo test
+gate callgraph scripts/callgraph-gate.sh
+gate callgraph-selftest scripts/callgraph-gate.sh --self-test
 if [[ "$quick" == 0 ]]; then
   gate spec-default cargo test --manifest-path klisp-spec/Cargo.toml
   gate spec-all cargo test --manifest-path klisp-spec/Cargo.toml --all-features
