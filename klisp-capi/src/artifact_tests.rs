@@ -61,17 +61,12 @@ fn restored(artifact: &[u8]) -> Result<Compiled, Failure> {
     })
 }
 
-fn restored_with(
-    artifact: &[u8],
-    max_bytes: usize,
-    max_nesting: usize,
-) -> Result<Compiled, Failure> {
+fn restored_with(artifact: &[u8], max_bytes: usize) -> Result<Compiled, Failure> {
     Compiled::from(|out, error| unsafe {
         klisp_compiled_fn_from_artifact_text_with(
             artifact.as_ptr().cast(),
             artifact.len(),
             max_bytes,
-            max_nesting,
             out,
             error,
         )
@@ -85,13 +80,12 @@ fn expanded_of(artifact: &[u8]) -> Result<String, Failure> {
     .map(taken)
 }
 
-fn expanded_with(artifact: &[u8], max_bytes: usize, max_nesting: usize) -> Result<String, Failure> {
+fn expanded_with(artifact: &[u8], max_bytes: usize) -> Result<String, Failure> {
     produced(|out, error| unsafe {
         klisp_artifact_expanded_text_with(
             artifact.as_ptr().cast(),
             artifact.len(),
             max_bytes,
-            max_nesting,
             out,
             error,
         )
@@ -246,30 +240,24 @@ fn given_corrupted_text_when_extracting_its_expanded_text_then_it_is_an_artifact
 }
 
 #[test]
-fn given_limits_below_an_artifact_when_restored_with_them_then_too_large_and_too_deep_are_refused()
-{
+fn given_a_byte_limit_below_an_artifact_when_restored_with_it_then_it_is_refused_as_too_large() {
     let artifact = add_artifact();
-    let cases = [(artifact.len() - 1, 100), (artifact.len(), 1)];
-    for (max_bytes, max_nesting) in cases {
+    for max_bytes in [artifact.len() - 1, 0] {
         let limits = SourceLimits {
             max_bytes,
-            max_nesting,
             ..SourceLimits::default()
         };
         let expected = klisp::CompiledFn::from_artifact_text_with(&artifact, limits)
             .expect_err("rust refuses it");
-        assert!(matches!(
-            expected,
-            ArtifactError::TooLarge | ArtifactError::TooDeep
-        ));
-        let failure = restored_with(artifact.as_bytes(), max_bytes, max_nesting)
+        assert_eq!(expected, ArtifactError::TooLarge);
+        let failure = restored_with(artifact.as_bytes(), max_bytes)
             .err()
             .expect("refused");
         assert_eq!(failure, artifact_failure(expected.clone()));
         let expanded_expected = klisp::artifact_expanded_text_with(&artifact, limits).unwrap_err();
         assert_eq!(expanded_expected, expected);
         assert_eq!(
-            expanded_with(artifact.as_bytes(), max_bytes, max_nesting).unwrap_err(),
+            expanded_with(artifact.as_bytes(), max_bytes).unwrap_err(),
             artifact_failure(expanded_expected)
         );
     }
@@ -278,10 +266,10 @@ fn given_limits_below_an_artifact_when_restored_with_them_then_too_large_and_too
 #[test]
 fn given_limits_that_fit_an_artifact_when_restored_with_them_then_it_restores() {
     let artifact = add_artifact();
-    let restored = restored_with(artifact.as_bytes(), artifact.len(), 100).expect("fits");
+    let restored = restored_with(artifact.as_bytes(), artifact.len()).expect("fits");
     assert_eq!(called(&restored, &args_for("add")), Value::Int(42));
     assert_eq!(
-        expanded_with(artifact.as_bytes(), artifact.len(), 100).unwrap(),
+        expanded_with(artifact.as_bytes(), artifact.len()).unwrap(),
         klisp::artifact_expanded_text(&artifact).unwrap()
     );
 }
@@ -294,7 +282,7 @@ fn given_null_or_non_utf8_text_when_restoring_or_extracting_then_the_call_is_ref
     assert_eq!(message, "text is null but its length is 3");
     assert_eq!(invalid(restored(b"\xff")), "text is not valid UTF-8");
     assert_eq!(
-        invalid(restored_with(b"\xff", 10, 10)),
+        invalid(restored_with(b"\xff", 10)),
         "text is not valid UTF-8"
     );
     let message = invalid(produced(|out, error| unsafe {
@@ -303,7 +291,7 @@ fn given_null_or_non_utf8_text_when_restoring_or_extracting_then_the_call_is_ref
     assert_eq!(message, "text is null but its length is 2");
     assert_eq!(invalid(expanded_of(b"\xc3")), "text is not valid UTF-8");
     assert_eq!(
-        invalid(expanded_with(b"\xc3", 10, 10)),
+        invalid(expanded_with(b"\xc3", 10)),
         "text is not valid UTF-8"
     );
 }

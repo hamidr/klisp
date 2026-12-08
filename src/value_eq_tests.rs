@@ -3,7 +3,7 @@ use crate::value::{Callable, Func, Key, ListVal, Value};
 #[cfg(feature = "pipe")]
 use crate::value::{PipeHead, PipeStage, PipeVal};
 use crate::value_drop_tests::{
-    closure, nested, Kind, DEEP, DEEP_MAPS, ONE_DEEP_VALUE_AT_A_TIME, SMALL_STACK_BYTES,
+    closure, nested, on_small_stack, Kind, DEEP, DEEP_MAPS, ONE_DEEP_VALUE_AT_A_TIME,
 };
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
@@ -25,18 +25,6 @@ const ARC_KINDS: &[Kind] = &[
     Kind::Option,
     Kind::Variant,
 ];
-
-fn on_small_stack<T: Send>(compare: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("eq-on-256-kib".into())
-            .stack_size(SMALL_STACK_BYTES)
-            .spawn_scoped(scope, compare)
-            .expect("spawns a 256 KiB thread")
-            .join()
-            .expect("compares without overflowing a 256 KiB stack")
-    })
-}
 
 struct DeepTriple<T> {
     left: T,

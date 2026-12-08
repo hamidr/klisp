@@ -3,14 +3,14 @@ use std::ptr;
 
 use klisp::IoCache;
 
-use crate::args::{source_limits, text_arg};
+use crate::args::{stored_limits, text_arg};
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
 use crate::handle::read;
 use crate::out::fill;
 use crate::status::klisp_status;
 use crate::string::klisp_string;
-use crate::value_edn::{KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES};
+use crate::value_edn::KLISP_DEFAULT_MAX_SOURCE_BYTES;
 
 /// The continuation cache a cached step keeps between calls so it resumes
 /// a suspended function without replaying its journal (`klisp::IoCache`,
@@ -109,12 +109,15 @@ pub unsafe extern "C" fn klisp_io_cache_to_text(
 }
 
 /// Restores a cache from `len` bytes of UTF-8 text at `text`, written by
-/// `klisp_io_cache_to_text`, under the default limits
-/// `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`
-/// (`IoCache::from_text`). Writes the new cache to `*out_cache`; the caller
-/// frees it with `klisp_io_cache_free`.
+/// `klisp_io_cache_to_text`, under the default byte limit
+/// `KLISP_DEFAULT_MAX_SOURCE_BYTES` (`IoCache::from_text`). Writes the new
+/// cache to `*out_cache`; the caller frees it with `klisp_io_cache_free`.
+/// Values in the cache are read at any nesting depth, so walk them with an
+/// explicit stack of handles; pipes nest inside one another at most
+/// `KLISP_DEFAULT_MAX_NESTING` levels.
 ///
-/// Text that is too long, nests too deep, is not well-formed, has another
+/// Text that is too long, is not in the EDN subset klisp writes, has a pipe
+/// nested too deep, is not well-formed, has another
 /// format version or lacks a field returns `KLISP_STATUS_ARTIFACT_ERROR`.
 /// Invalid UTF-8, a null `text` with a non-zero `len` or a null
 /// `out_cache` returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a
@@ -136,17 +139,16 @@ pub unsafe extern "C" fn klisp_io_cache_from_text(
             text,
             len,
             KLISP_DEFAULT_MAX_SOURCE_BYTES,
-            KLISP_DEFAULT_MAX_NESTING,
             out_cache,
             out_error,
         )
     }
 }
 
-/// `klisp_io_cache_from_text` under custom limits
-/// (`IoCache::from_text_with`): text longer than `max_bytes` bytes or
-/// nesting deeper than `max_nesting` levels returns
-/// `KLISP_STATUS_ARTIFACT_ERROR`.
+/// `klisp_io_cache_from_text` under a custom byte limit
+/// (`IoCache::from_text_with`): text longer than `max_bytes` bytes returns
+/// `KLISP_STATUS_ARTIFACT_ERROR`. Values are read at any nesting depth;
+/// pipes nest inside one another at most `KLISP_DEFAULT_MAX_NESTING` levels.
 ///
 /// # Safety
 ///
@@ -156,7 +158,6 @@ pub unsafe extern "C" fn klisp_io_cache_from_text_with(
     text: *const c_char,
     len: usize,
     max_bytes: usize,
-    max_nesting: usize,
     out_cache: *mut *mut klisp_io_cache,
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
@@ -164,7 +165,7 @@ pub unsafe extern "C" fn klisp_io_cache_from_text_with(
         cache_status(out_cache, out_error, || {
             Ok(IoCache::from_text_with(
                 text_arg(text, len, "text")?,
-                source_limits(max_bytes, max_nesting),
+                stored_limits(max_bytes),
             )?)
         })
     }

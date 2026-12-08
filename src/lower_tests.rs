@@ -1134,42 +1134,33 @@ fn given_tens_of_thousands_of_tags_or_discards_when_declared_then_they_are_refus
 }
 
 #[test]
-fn given_101_stacked_tags_or_discards_in_an_artifact_when_loaded_then_it_is_too_deep() {
+fn given_a_tag_or_discard_before_an_artifact_when_loaded_then_it_is_a_parse_error() {
     use crate::{artifact_expanded_text, ArtifactError, CompiledFn};
 
     let artifact = crate::declare("one", "(fn [] 1)")
         .expect("declare one")
         .to_artifact_text();
-    let tagged = format!("{}{artifact}", "#a ".repeat(101));
-    let discarded = format!("{}{}{artifact}", "#_ ".repeat(101), "1 ".repeat(101));
-    for text in [tagged, discarded] {
-        assert_eq!(artifact_expanded_text(&text), Err(ArtifactError::TooDeep));
+    let invalid_tag = ArtifactError::Parse("InvalidTag".to_string());
+    for text in [format!("#a {artifact}"), format!("#_ 1 {artifact}")] {
+        assert_eq!(artifact_expanded_text(&text), Err(invalid_tag.clone()));
         assert_eq!(
             CompiledFn::from_artifact_text(&text).err(),
-            Some(ArtifactError::TooDeep)
+            Some(invalid_tag.clone())
         );
     }
 }
 
 #[test]
-fn given_100_levels_of_nested_vectors_in_an_artifact_when_its_expanded_text_is_read_then_it_loads_and_one_more_is_too_deep(
+fn given_nested_vectors_past_the_source_nesting_limit_in_an_artifact_when_its_expanded_text_is_read_then_it_loads(
 ) {
-    use crate::{artifact_expanded_text, ArtifactError};
-
-    let padded = |depth: usize| {
-        format!(
-            r#"{{:version 1 :expanded "x" :pad {}1{}}}"#,
-            "[".repeat(depth),
-            "]".repeat(depth)
-        )
-    };
-    assert_eq!(
-        artifact_expanded_text(&padded(99)).expect("the root map plus 99 vectors fit"),
-        "x"
+    let padded = format!(
+        r#"{{:version 1 :expanded "x" :pad {}1{}}}"#,
+        "[".repeat(5_000),
+        "]".repeat(5_000)
     );
     assert_eq!(
-        artifact_expanded_text(&padded(100)),
-        Err(ArtifactError::TooDeep)
+        crate::artifact_expanded_text(&padded).expect("stored text has no nesting limit"),
+        "x"
     );
 }
 
@@ -1201,11 +1192,12 @@ fn given_tens_of_thousands_of_tags_or_discards_when_an_artifact_is_loaded_then_i
 
     let tags = format!("{}{{}}", "#a ".repeat(21_000));
     let discards = format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
+    let invalid_tag = ArtifactError::Parse("InvalidTag".to_string());
     for text in [tags, discards] {
-        assert_eq!(artifact_expanded_text(&text), Err(ArtifactError::TooDeep));
+        assert_eq!(artifact_expanded_text(&text), Err(invalid_tag.clone()));
         assert_eq!(
             CompiledFn::from_artifact_text(&text).err(),
-            Some(ArtifactError::TooDeep)
+            Some(invalid_tag.clone())
         );
     }
 }
@@ -1488,13 +1480,6 @@ proptest::proptest! {
                 );
             }
         }
-        if crate::syntax::check_nesting(&src, max_nesting).is_ok() {
-            let loader_depth = reader_max_depth(&src);
-            proptest::prop_assert!(
-                loader_depth <= max_nesting,
-                "loader scanner undercounted: max_nesting={max_nesting} loader_depth={loader_depth} src={src:?}"
-            );
-        }
     }
 }
 
@@ -1567,96 +1552,46 @@ fn syntax_tree_depth(s: &crate::Syntax) -> usize {
 }
 
 #[test]
-fn given_table_of_nesting_shapes_and_loaders_on_512k_stack_then_limits_hold_without_overflow() {
+fn given_tag_discard_and_quote_chains_when_stored_text_loaders_read_them_on_a_512k_stack_then_they_are_refused_without_overflow(
+) {
     std::thread::Builder::new()
         .stack_size(512 * 1024)
         .spawn(|| {
-            let cap = 8usize;
-            let at_cap: Vec<(&str, String)> = vec![
-                ("list", format!("{}1{}", "(".repeat(cap), ")".repeat(cap))),
-                ("vector", format!("{}1{}", "[".repeat(cap), "]".repeat(cap))),
-                ("set", format!("{}1{}", "#{".repeat(cap), "}".repeat(cap))),
-                ("map", format!("{}1{}", "{:k ".repeat(cap), "}".repeat(cap))),
-                ("quote", format!("{}1", "' ".repeat(cap))),
-                ("tag", format!("{}1", "#a ".repeat(cap))),
-                (
-                    "discard",
-                    format!("{}{}2", "#_ ".repeat(cap), "1 ".repeat(cap)),
-                ),
-                (
-                    "string-brackets",
-                    format!("[{}]", "\"((([[[{{{\" ".repeat(cap * 4)),
-                ),
-                (
-                    "comment-brackets",
-                    format!(";{}\n[1]", "([{".repeat(cap * 4)),
-                ),
-                (
-                    "char-brackets",
-                    format!("[{}]", "\\( \\[ \\{ ".repeat(cap * 4)),
-                ),
-            ];
-            for (name, src) in at_cap {
-                assert!(
-                    crate::syntax::check_nesting(&src, cap).is_ok(),
-                    "{name} at cap={cap} should pass: {src}"
-                );
-            }
-            let over_cap: Vec<(&str, String)> = vec![
-                (
-                    "list",
-                    format!("{}1{}", "(".repeat(cap + 1), ")".repeat(cap + 1)),
-                ),
-                (
-                    "vector",
-                    format!("{}1{}", "[".repeat(cap + 1), "]".repeat(cap + 1)),
-                ),
-                (
-                    "set",
-                    format!("{}1{}", "#{".repeat(cap + 1), "}".repeat(cap + 1)),
-                ),
-                (
-                    "map",
-                    format!("{}1{}", "{:k ".repeat(cap + 1), "}".repeat(cap + 1)),
-                ),
-                ("quote", format!("{}1", "' ".repeat(cap + 1))),
-                ("tag", format!("{}1", "#a ".repeat(cap + 1))),
-                (
-                    "discard",
-                    format!("{}{}2", "#_ ".repeat(cap + 1), "1 ".repeat(cap + 1)),
-                ),
-            ];
-            for (name, src) in over_cap {
-                assert!(
-                    crate::syntax::check_nesting(&src, cap).is_err(),
-                    "{name} over cap={cap} should fail: {src}"
-                );
-            }
-
+            let invalid_tag = || crate::ArtifactError::Parse("InvalidTag".to_string());
+            let trailing =
+                || crate::ArtifactError::InvalidFormat("unexpected trailing data".to_string());
             let adversarial = [
-                format!("{}{{}}", "#a ".repeat(21_000)),
-                format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000)),
-                format!("{}1{}", "#a [".repeat(10_000), "]".repeat(10_000)),
-                format!("{} {{}}", "'".repeat(30_000)),
+                (format!("{}{{}}", "#a ".repeat(21_000)), invalid_tag()),
+                (
+                    format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000)),
+                    invalid_tag(),
+                ),
+                (
+                    format!("{}1{}", "#a [".repeat(10_000), "]".repeat(10_000)),
+                    invalid_tag(),
+                ),
+                (format!("{} {{}}", "'".repeat(30_000)), trailing()),
             ];
-            for text in &adversarial {
+            for (text, refused) in &adversarial {
+                assert_eq!(crate::artifact_expanded_text(text).as_ref(), Err(refused));
                 assert_eq!(
-                    crate::artifact_expanded_text(text),
-                    Err(crate::ArtifactError::TooDeep)
-                );
-                assert_eq!(
-                    crate::CompiledFn::from_artifact_text(text).err(),
-                    Some(crate::ArtifactError::TooDeep)
+                    crate::CompiledFn::from_artifact_text(text).err().as_ref(),
+                    Some(refused)
                 );
                 #[cfg(feature = "io")]
                 {
+                    let journal_refused = match refused {
+                        crate::ArtifactError::Parse(code) => {
+                            crate::JournalError::Parse(code.clone())
+                        }
+                        _ => crate::JournalError::InvalidFormat(
+                            "unexpected trailing data".to_string(),
+                        ),
+                    };
+                    assert_eq!(crate::Journal::from_text(text).err(), Some(journal_refused));
                     assert_eq!(
-                        crate::Journal::from_text(text),
-                        Err(crate::JournalError::TooDeep)
-                    );
-                    assert_eq!(
-                        crate::IoCache::from_text(text).err(),
-                        Some(crate::ArtifactError::TooDeep)
+                        crate::IoCache::from_text(text).err().as_ref(),
+                        Some(refused)
                     );
                 }
             }

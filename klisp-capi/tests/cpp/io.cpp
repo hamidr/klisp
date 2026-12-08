@@ -150,14 +150,14 @@ static void given_a_filled_journal_when_written_to_text_and_read_back_then_it_is
   CHECK(OK(restored.size()) == 3);
   CHECK(OK(restored.to_text()) == saved);
   CHECK(OK(OK(restored.entry_failed(1))->as_int()) == 7);
-  Journal bounded = OK(Journal::from_text_with(saved, saved.size(), KLISP_DEFAULT_MAX_NESTING));
+  Journal bounded = OK(Journal::from_text_with(saved, saved.size()));
   CHECK(OK(bounded.to_text()) == saved);
 }
 
 static void given_bad_or_oversized_journal_text_when_read_then_it_fails_with_a_journal_error() {
   CHECK(Journal::from_text("(not a journal").error().kind() == ErrorKind::Journal);
   std::string saved = OK(filled_journal().to_text());
-  auto oversized = Journal::from_text_with(saved, saved.size() - 1, KLISP_DEFAULT_MAX_NESTING);
+  auto oversized = Journal::from_text_with(saved, saved.size() - 1);
   CHECK(oversized.error().kind() == ErrorKind::Journal);
   CHECK(Journal::from_text("\xff").error().kind() == ErrorKind::InvalidArgument);
 }
@@ -166,7 +166,7 @@ static void given_bad_or_oversized_cache_text_when_read_then_it_fails_with_an_ar
   std::string empty = OK(OK(IoCache::create()).to_text());
   CHECK(OK(OK(IoCache::from_text(empty)).to_text()) == empty);
   CHECK(IoCache::from_text("{:bad").error().kind() == ErrorKind::Artifact);
-  auto oversized = IoCache::from_text_with(empty, empty.size() - 1, KLISP_DEFAULT_MAX_NESTING);
+  auto oversized = IoCache::from_text_with(empty, empty.size() - 1);
   CHECK(oversized.error().kind() == ErrorKind::Artifact);
 }
 

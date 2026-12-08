@@ -33,16 +33,9 @@ fn from_text(text: &[u8]) -> Result<Owned, Failure> {
     .map(Owned)
 }
 
-fn from_text_with(text: &[u8], max_bytes: usize, max_nesting: usize) -> Result<Owned, Failure> {
+fn from_text_with(text: &[u8], max_bytes: usize) -> Result<Owned, Failure> {
     produced(|out, error| unsafe {
-        klisp_io_cache_from_text_with(
-            text.as_ptr().cast(),
-            text.len(),
-            max_bytes,
-            max_nesting,
-            out,
-            error,
-        )
+        klisp_io_cache_from_text_with(text.as_ptr().cast(), text.len(), max_bytes, out, error)
     })
     .map(Owned)
 }
@@ -63,7 +56,7 @@ fn given_a_new_cache_when_rendered_then_the_text_equals_rusts_and_reads_back() {
     assert_eq!(text, IoCache::new().to_text());
     let restored = from_text(text.as_bytes()).expect("cache text reads back");
     assert_eq!(restored.text(), text);
-    let bounded = from_text_with(text.as_bytes(), text.len(), 4).expect("within limits");
+    let bounded = from_text_with(text.as_bytes(), text.len()).expect("within limits");
     assert_eq!(bounded.text(), text);
 }
 
@@ -78,17 +71,16 @@ fn given_malformed_cache_text_when_read_then_the_artifact_error_equals_rusts() {
 #[test]
 fn given_text_past_the_limits_when_read_with_them_then_the_artifact_error_equals_rusts() {
     let text = IoCache::new().to_text();
-    for (max_bytes, max_nesting) in [(text.len() - 1, 100), (text.len(), 0), (0, 0)] {
+    for max_bytes in [text.len() - 1, 0] {
         let limits = SourceLimits {
             max_bytes,
-            max_nesting,
             ..SourceLimits::default()
         };
         let expected = artifact_failure(IoCache::from_text_with(&text, limits).unwrap_err());
         assert_eq!(
-            from_text_with(text.as_bytes(), max_bytes, max_nesting).err(),
+            from_text_with(text.as_bytes(), max_bytes).err(),
             Some(expected),
-            "{max_bytes} {max_nesting}"
+            "{max_bytes}"
         );
     }
 }

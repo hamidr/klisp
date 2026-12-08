@@ -141,7 +141,8 @@ depend on it.
    keeps `clojure-reader` under its 100-level `max_nesting` limit.
    `ValueTextError::TooDeep` and the C `max_nesting` parameter of
    `klisp_value_from_edn_with` go, in the same 0.x minor release, with an
-   upgrading entry and a `KLISP_ABI_VERSION` bump. Decoded values may now be
+   upgrading entry and a `KLISP_ABI_VERSION` bump, which comes with the
+  0.10.0 crate bump because the ABI version tracks the 0.x minor. Decoded values may now be
    deeper than a host's own walker expects, so the upgrading entry and the
    C guide tell hosts to walk decoded values iteratively.
 6. **Call-graph gate with classified cycles.** A script in `scripts/gates.sh`
@@ -295,7 +296,7 @@ depend on it.
 - [x] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [x] T4 Move Value equality onto the engine (Value has no ordering or hashing) (after: T3)
 - [x] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
-- [ ] T6 Read stored text (journal, artifact, IO cache, value text) with klisp's own iterative reader for the EDN subset klisp writes, checked against clojure-reader on every text klisp writes, drop its nesting check, remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
+- [x] T6 Read stored text (journal, artifact, IO cache, value text) with klisp's own iterative reader for the EDN subset klisp writes, checked against clojure-reader on every text klisp writes, drop its nesting check, remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
 - [ ] T7 Classify every baseline cycle as drop-glue, std-log or to-remove, name each class's deep test, and make the gate print classes and fail on unclassified cycles outside the to-remove list (after: T3)
 - [ ] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
 - [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
@@ -312,6 +313,7 @@ depend on it.
 - [ ] T20 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES (times the published multiplier in debug and ASan) to the Rust tests and the C++ ctest min_stack runs (after: T6, T19)
 - [ ] T21 Add the deep-shape generator to the nightly fuzz job (after: T20)
 - [ ] T22 Empty the to-remove class: the gate passes with every cycle drop-glue or std-log (after: T5, T7, T16, T17, T18)
+- [ ] T24 Write nested pipe heads once in pipe_node_table so IO-cache text is linear in pipe nesting (after: T6)
 - [ ] T23 Charge arena bytes to the host Budget on the caller's thread (after: T14)
 - [ ] G1 Run the call-graph gate: exit 0 on main with every cycle classified, exit 1 when a fixture adds a recursive function or a new member to a classified cycle (after: T22)
 - [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in release, and that times the published multiplier in debug and ASan, with no abort, and the ADR-031 min_stack ctest runs (after: T20)

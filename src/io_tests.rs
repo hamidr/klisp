@@ -851,7 +851,7 @@ fn journal_with_arg(arg: &str) -> String {
 }
 
 #[test]
-fn given_101_stacked_tags_or_discards_in_a_journal_when_loaded_then_it_is_too_deep() {
+fn given_stacked_tags_or_discards_in_a_journal_when_loaded_then_it_is_a_parse_error() {
     let empty = "{:version 1 :entries []}";
     let tagged = format!("{}{empty}", "#a ".repeat(101));
     let discarded = format!("{}{}{empty}", "#_ ".repeat(101), "1 ".repeat(101));
@@ -860,20 +860,18 @@ fn given_101_stacked_tags_or_discards_in_a_journal_when_loaded_then_it_is_too_de
     for text in [tagged, discarded, tagged_arg, discarded_arg] {
         assert_eq!(
             Journal::from_text(&text),
-            Err(JournalError::TooDeep),
+            Err(JournalError::Parse("InvalidTag".to_string())),
             "{text}"
         );
     }
 }
 
 #[test]
-fn given_100_levels_of_nested_vectors_in_a_journal_when_loaded_then_it_loads_and_one_more_is_too_deep(
-) {
-    let nested =
-        |depth: usize| journal_with_arg(&format!("{}1{}", "[".repeat(depth), "]".repeat(depth)));
-    let journal = Journal::from_text(&nested(96)).expect("4 frame levels plus 96 vectors fit");
+fn given_nested_vectors_past_the_source_nesting_limit_in_a_journal_when_loaded_then_it_loads() {
+    let depth = 5_000;
+    let text = journal_with_arg(&format!("{}1{}", "[".repeat(depth), "]".repeat(depth)));
+    let journal = Journal::from_text(&text).expect("stored text has no nesting limit");
     assert_eq!(journal.entries().len(), 1);
-    assert_eq!(Journal::from_text(&nested(97)), Err(JournalError::TooDeep));
 }
 
 #[test]
@@ -895,10 +893,13 @@ fn given_tens_of_thousands_of_tags_or_discards_when_a_journal_or_cache_is_loaded
     let tags = format!("{}{{}}", "#a ".repeat(21_000));
     let discards = format!("{}{}{{}}", "#_ ".repeat(13_000), "1 ".repeat(13_000));
     for text in [tags, discards] {
-        assert_eq!(Journal::from_text(&text), Err(JournalError::TooDeep));
+        assert_eq!(
+            Journal::from_text(&text),
+            Err(JournalError::Parse("InvalidTag".to_string()))
+        );
         assert_eq!(
             IoCache::from_text(&text).err(),
-            Some(crate::ArtifactError::TooDeep)
+            Some(crate::ArtifactError::Parse("InvalidTag".to_string()))
         );
     }
 }
@@ -2042,13 +2043,13 @@ fn given_adr009_nested_encoding_when_decoded_then_flat() {
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_adr009_nested_encoding_deeper_than_the_nesting_cap_when_decoded_then_it_is_too_deep() {
+fn given_adr009_nested_encoding_deeper_than_the_source_nesting_limit_when_decoded_then_it_reads_as_the_flat_encoding(
+) {
     let (cache, _, nested, flat) = take_stages_snapshot(150);
-    let nested_text = cache.to_text().replace(&flat, &nested);
-    assert_eq!(
-        IoCache::from_text(&nested_text).err(),
-        Some(crate::ArtifactError::TooDeep)
-    );
+    let flat_text = cache.to_text();
+    let nested_text = flat_text.replace(&flat, &nested);
+    let decoded = IoCache::from_text(&nested_text).expect("stored text has no nesting limit");
+    assert_eq!(decoded.to_text(), flat_text);
 }
 
 #[cfg(feature = "pipe")]

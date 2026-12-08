@@ -924,28 +924,18 @@ fn given_a_nested_value_built_from_c_when_written_and_read_back_then_it_is_equal
 }
 
 #[test]
-fn given_a_deeply_nested_value_when_read_then_default_limits_refuse_it_and_raised_limits_accept_it()
-{
-    let deep = nested_list(150);
+fn given_a_value_nested_past_the_source_nesting_limit_when_read_with_the_default_limits_then_it_is_read()
+ {
+    let deep = nested_list(KLISP_DEFAULT_MAX_NESTING + 50);
     let text = to_edn(&deep);
-    let message = refused_with(
-        KLISP_STATUS_VALUE_TEXT_ERROR,
-        Box::new(|out, err| unsafe {
-            klisp_value_from_edn(text.as_ptr().cast(), text.len(), out, err)
-        }),
-    );
-    assert_eq!(message, "value text exceeds maximum nesting depth");
     let read = built(Box::new(|out, err| unsafe {
-        klisp_value_from_edn_with(
-            text.as_ptr().cast(),
-            text.len(),
-            KLISP_DEFAULT_MAX_SOURCE_BYTES,
-            200,
-            out,
-            err,
-        )
+        klisp_value_from_edn(text.as_ptr().cast(), text.len(), out, err)
     }));
     assert_eq!(read.value(), deep.value());
+    let bounded = built(Box::new(|out, err| unsafe {
+        klisp_value_from_edn_with(text.as_ptr().cast(), text.len(), text.len(), out, err)
+    }));
+    assert_eq!(bounded.value(), deep.value());
 }
 
 #[test]
@@ -953,7 +943,7 @@ fn given_text_longer_than_max_bytes_when_read_then_it_is_refused() {
     let message = refused_with(
         KLISP_STATUS_VALUE_TEXT_ERROR,
         Box::new(|out, err| unsafe {
-            klisp_value_from_edn_with("12345".as_ptr().cast(), 5, 4, 10, out, err)
+            klisp_value_from_edn_with("12345".as_ptr().cast(), 5, 4, out, err)
         }),
     );
     assert_eq!(message, "value text exceeds maximum byte length");

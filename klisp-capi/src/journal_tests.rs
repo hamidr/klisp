@@ -147,16 +147,9 @@ fn from_text(text: &[u8]) -> Result<Owned, Failure> {
     .map(Owned)
 }
 
-fn from_text_with(text: &[u8], max_bytes: usize, max_nesting: usize) -> Result<Owned, Failure> {
+fn from_text_with(text: &[u8], max_bytes: usize) -> Result<Owned, Failure> {
     produced(|out, error| unsafe {
-        klisp_journal_from_text_with(
-            text.as_ptr().cast(),
-            text.len(),
-            max_bytes,
-            max_nesting,
-            out,
-            error,
-        )
+        klisp_journal_from_text_with(text.as_ptr().cast(), text.len(), max_bytes, out, error)
     })
     .map(Owned)
 }
@@ -223,7 +216,7 @@ fn given_journal_text_when_read_back_then_the_journal_and_its_text_round_trip() 
     let restored = from_text(text.as_bytes()).expect("journal text reads back");
     assert_eq!(restored.journal(), &rust);
     assert_eq!(restored.text(), text);
-    let bounded = from_text_with(text.as_bytes(), text.len(), 8).expect("within limits");
+    let bounded = from_text_with(text.as_bytes(), text.len()).expect("within limits");
     assert_eq!(bounded.journal(), &rust);
 }
 
@@ -246,17 +239,16 @@ fn given_malformed_journal_text_when_read_then_the_journal_error_equals_rusts() 
 fn given_text_past_the_limits_when_read_with_them_then_the_journal_error_equals_rusts() {
     let (journal, _) = sample();
     let text = journal.text();
-    for (max_bytes, max_nesting) in [(text.len() - 1, 100), (text.len(), 2), (0, 0)] {
+    for max_bytes in [text.len() - 1, 0] {
         let limits = SourceLimits {
             max_bytes,
-            max_nesting,
             ..SourceLimits::default()
         };
         let expected = journal_failure(Journal::from_text_with(&text, limits).unwrap_err());
         assert_eq!(
-            from_text_with(text.as_bytes(), max_bytes, max_nesting).err(),
+            from_text_with(text.as_bytes(), max_bytes).err(),
             Some(expected),
-            "{max_bytes} {max_nesting}"
+            "{max_bytes}"
         );
     }
 }

@@ -21,12 +21,14 @@ pub const KLISP_ABI_VERSION: u32 = 9;
 /// `include` chains), so untrusted source can overflow the stack at any
 /// stack size, and a stack overflow aborts the process: no status reports
 /// it. Values and types a host builds with `klisp_value_new_*` and
-/// `klisp_type_new_*`, and call results, nested deeper than
-/// `KLISP_DEFAULT_MAX_NESTING` are likewise outside it.
+/// `klisp_type_new_*`, values read from stored text (which has no nesting
+/// limit), and call results, nested deeper than `KLISP_DEFAULT_MAX_NESTING`
+/// are likewise outside it, except that reading, writing, comparing and
+/// freeing a value use a bounded stack at any depth.
 ///
 /// Each level of callback re-entry (a loader, cancel or budget callback that
 /// calls klisp again) needs another `KLISP_MIN_STACK_BYTES` on the same
-/// thread. Raising `max_nesting` in `klisp_value_from_edn_with` or
+/// thread. Raising `max_nesting` in
 /// `klisp_dialect_builder_set_source_limits` (and, with macros,
 /// `klisp_dialect_builder_set_expansion_limits`), or the depth in
 /// `klisp_limits_set_max_depth`, beyond the defaults voids even this

@@ -2,30 +2,33 @@ use crate::ast::Pos;
 use crate::builtins::Builtin;
 use crate::bytecode::{Chunk, Op, PatRule};
 use crate::edn_codec::{
-    check_text_limits, find_field, is_eof_blank, unescape_str, write_char, write_float, write_str,
+    decode_with, find_field, unescape_str, write_char, write_float, write_str, write_with, Build,
+    DecodeWalk, Level, Read, ValueReader, ValueWriter,
 };
 #[cfg(feature = "io")]
-use crate::edn_codec::{
-    decode_record_key, decode_tuple_items, decode_variant_parts, write_key, write_record_key,
-    write_tuple, write_variant,
-};
+use crate::edn_codec::{open_value_text, read_edn_level, write_key, write_record_key, EdnDialect};
 use crate::eval::Program;
 #[cfg(feature = "io")]
 use crate::eval::{CallFrame, FinallyPending, HandlerFrame};
 #[cfg(feature = "io")]
 use crate::io::{CachedSnapshot, CommandSig, CommandType, IoCache, Journal};
 use crate::signature::{BoundaryType, Effects, KeyType, Signature};
+use crate::stored_text::{read_stored_form, StoredForm, StoredTextError};
 use crate::syntax::SourceLimits;
+use crate::traverse::{Event, Traversal};
 use crate::value::Value;
 #[cfg(feature = "io")]
 use crate::value::{Callable, Func};
+#[cfg(feature = "io")]
+use crate::value::{Children, Key};
 #[cfg(feature = "pipe")]
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
 };
 use crate::CompiledFn;
-use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
+use clojure_reader::parse::{Node, NodeKind};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
@@ -37,7 +40,6 @@ const CACHE_VERSION: i64 = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactError {
     TooLarge,
-    TooDeep,
     Parse(String),
     UnsupportedVersion(i64),
     InvalidFormat(String),
@@ -47,7 +49,6 @@ impl fmt::Display for ArtifactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ArtifactError::TooLarge => write!(f, "artifact exceeds maximum byte length"),
-            ArtifactError::TooDeep => write!(f, "artifact exceeds maximum nesting depth"),
             ArtifactError::Parse(msg) => write!(f, "artifact parse error: {msg}"),
             ArtifactError::UnsupportedVersion(v) => {
                 write!(f, "unsupported artifact format version {v}")
@@ -959,12 +960,17 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
 }
 
 #[cfg(feature = "io")]
+fn write_closure_head(out: &mut String, chunk_id: u32) {
+    out.push_str("[\"closure\" ");
+    out.push_str(&chunk_id.to_string());
+    out.push_str(" [");
+}
+
+#[cfg(feature = "pipe")]
 fn write_func(out: &mut String, func: &Func) {
     match &func.0 {
         Callable::Closure { chunk_id, captures } => {
-            out.push_str("[\"closure\" ");
-            out.push_str(&chunk_id.to_string());
-            out.push_str(" [");
+            write_closure_head(out, *chunk_id);
             for (i, v) in captures.iter().enumerate() {
                 if i > 0 {
                     out.push(' ');
@@ -973,6 +979,16 @@ fn write_func(out: &mut String, func: &Func) {
             }
             out.push_str("]]");
         }
+        _ => write_named_func(out, func),
+    }
+}
+
+/// Writes a function that holds no values: a builtin, a command or a pipe
+/// source.
+#[cfg(feature = "io")]
+fn write_named_func(out: &mut String, func: &Func) {
+    match &func.0 {
+        Callable::Closure { .. } => unreachable!("closures hold captured values"),
         Callable::Builtin(b) => {
             out.push_str("[\"builtin\" ");
             write_str(out, b.name());
@@ -1183,102 +1199,123 @@ fn write_pipe_terminal(out: &mut String, term: &PipeTerminal) {
 
 #[cfg(feature = "io")]
 fn write_rt_value(out: &mut String, v: &Value) {
-    match v {
-        Value::Int(n) => out.push_str(&n.to_string()),
-        Value::Float(x) => write_float(out, *x),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Text(s) => write_str(out, s),
-        Value::Char(c) => write_char(out, *c),
-        Value::Unit => out.push_str("unit"),
-        Value::Option(None) => out.push_str("nil"),
-        Value::Option(Some(inner)) => {
-            out.push_str("(some ");
-            write_rt_value(out, inner);
-            out.push(')');
-        }
-        Value::Variant(variant) => write_variant(
-            out,
-            &variant.enum_name,
-            &variant.tag,
-            variant.payload.as_ref(),
-            write_rt_value,
-        ),
-        Value::List(l) => {
-            out.push('[');
-            for (i, item) in l.as_slice().iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_rt_value(out, item);
+    write_with(out, v, &mut RuntimeText);
+}
+
+/// The text form of runtime values in an IO cache: value text, with
+/// functions as `(func ...)` and pipes as `(pipe ...)`.
+#[cfg(feature = "io")]
+struct RuntimeText;
+
+#[cfg(feature = "io")]
+impl<'a> ValueWriter<'a> for RuntimeText {
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
+        match v {
+            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
+                out.push_str("(func ");
+                write_closure_head(out, *chunk_id);
+                Some(Level {
+                    children: Children::Items(captures.iter()),
+                    close: "]])",
+                    spaced: false,
+                })
             }
-            out.push(']');
-        }
-        Value::Tuple(items) => write_tuple(out, items, write_rt_value),
-        Value::Map(m) => {
-            out.push('{');
-            for (i, (k, val)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_key(out, k);
-                out.push(' ');
-                write_rt_value(out, val);
+            Value::Func(func) => {
+                out.push_str("(func ");
+                write_named_func(out, func);
+                out.push(')');
+                None
             }
-            out.push('}');
-        }
-        Value::Record(r) => {
-            out.push('{');
-            for (i, (k, val)) in r.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_record_key(out, k);
-                out.push(' ');
-                write_rt_value(out, val);
+            #[cfg(feature = "pipe")]
+            Value::Pipe(pipe) => {
+                out.push_str("(pipe ");
+                write_pipe_val(out, &pipe.0);
+                out.push(')');
+                None
             }
-            out.push('}');
+            _ => open_value_text(out, v),
         }
-        Value::Set(s) => {
-            out.push_str("#{");
-            for (i, k) in s.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_key(out, k);
-            }
-            out.push('}');
-        }
-        Value::Func(func) => {
-            out.push_str("(func ");
-            write_func(out, func);
-            out.push(')');
-        }
-        #[cfg(feature = "pipe")]
-        Value::Pipe(pipe) => {
-            out.push_str("(pipe ");
-            write_pipe_val(out, &pipe.0);
-            out.push(')');
-        }
+    }
+
+    fn entry_key(&mut self, out: &mut String, key: &Key) {
+        write_key(out, key);
+    }
+
+    fn field_name(&mut self, out: &mut String, name: &str) {
+        write_record_key(out, name);
     }
 }
 
-fn parse_single_root<'a>(text: &'a str, limits: SourceLimits) -> Result<Node<'a>, ArtifactError> {
-    check_text_limits(text, limits.max_bytes, limits.max_nesting).map_err(|deep| {
-        if deep {
-            ArtifactError::TooDeep
-        } else {
-            ArtifactError::TooLarge
-        }
-    })?;
-    let mut reader = SourceReader::new(text);
-    let node = parse(&mut reader).map_err(|e| ArtifactError::Parse(format!("{:?}", e.code)))?;
-    let next = parse(&mut reader).map_err(|e| ArtifactError::Parse(format!("{:?}", e.code)))?;
-    if !is_eof_blank(&next, text) {
-        return Err(ArtifactError::InvalidFormat(
-            "unexpected trailing data".to_string(),
-        ));
+fn parse_single_root(text: &str, limits: SourceLimits) -> Result<StoredForm<'_>, ArtifactError> {
+    if text.len() > limits.max_bytes {
+        return Err(ArtifactError::TooLarge);
     }
-    Ok(node)
+    read_stored_form(text).map_err(|e| match e {
+        StoredTextError::Parse(code) => ArtifactError::Parse(code),
+        StoredTextError::Trailing => {
+            ArtifactError::InvalidFormat("unexpected trailing data".to_string())
+        }
+    })
+}
+
+fn root_map<'f, 'e>(form: &'f StoredForm<'e>) -> Result<&'f [(Node<'e>, Node<'e>)], ArtifactError> {
+    match form.root() {
+        Some(Node {
+            kind: NodeKind::Map(pairs, _),
+            ..
+        }) => Ok(pairs),
+        _ => Err(ArtifactError::InvalidFormat(
+            "root must be a map".to_string(),
+        )),
+    }
+}
+
+/// Refuses `node` when it nests deeper than `max_nesting` levels.
+///
+/// TODO: ADR-032 T9, T10 and T18 walk boundary types, command types, pattern
+/// rules on the traversal engine; until then their decoders and walks
+/// recurse, so their stored trees keep the source nesting limit while
+/// stored values have none.
+fn check_tree_depth(node: &Node, what: &str, max_nesting: usize) -> Result<(), ArtifactError> {
+    let mut walk: Traversal<(&Node, usize), Infallible> = Traversal::new();
+    walk.enter((node, 1));
+    while let Some(event) = walk.next() {
+        let (node, depth) = match event {
+            Event::Enter(entered) => entered,
+            Event::Exit(never) => match never {},
+        };
+        let container = matches!(
+            node.kind,
+            NodeKind::Vector(..)
+                | NodeKind::List(..)
+                | NodeKind::Set(..)
+                | NodeKind::Map(..)
+                | NodeKind::Tagged(..)
+        );
+        if container && depth > max_nesting {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "{what} nests deeper than {max_nesting} levels"
+            )));
+        }
+        match &node.kind {
+            NodeKind::Vector(items, _) | NodeKind::List(items, _) | NodeKind::Set(items, _) => {
+                walk.enter_all(items.iter().map(|item| (item, depth + 1)));
+            }
+            NodeKind::Map(pairs, _) => walk.enter_all(
+                pairs
+                    .iter()
+                    .flat_map(|(key, value)| [(key, depth + 1), (value, depth + 1)]),
+            ),
+            NodeKind::Tagged(_, _, inner) => walk.enter((inner, depth + 1)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn decode_boundary_bounded(node: &Node, max_nesting: usize) -> Result<BoundaryType, ArtifactError> {
+    check_tree_depth(node, "boundary type", max_nesting)?;
+    decode_boundary_node(node)
 }
 
 fn decode_esc(s: &str) -> Result<String, ArtifactError> {
@@ -1558,22 +1595,14 @@ pub fn artifact_expanded_text_with(
     limits: SourceLimits,
 ) -> Result<String, ArtifactError> {
     let root = parse_single_root(text, limits)?;
-    let NodeKind::Map(pairs, _) = &root.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "root must be a map".to_string(),
-        ));
-    };
+    let pairs = root_map(&root)?;
     let _ver = decode_int_field(pairs, "version")?;
     decode_str_field(pairs, "expanded")
 }
 
 pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledFn, ArtifactError> {
     let root = parse_single_root(text, limits)?;
-    let NodeKind::Map(pairs, _) = &root.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "root must be a map".to_string(),
-        ));
-    };
+    let pairs = root_map(&root)?;
     let ver = decode_int_field(pairs, "version")?;
     if ver != ARTIFACT_VERSION {
         return Err(ArtifactError::UnsupportedVersion(ver));
@@ -1600,14 +1629,14 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     };
     let mut params = Vec::with_capacity(param_nodes.len());
     for pn in param_nodes {
-        params.push(decode_boundary_node(pn)?);
+        params.push(decode_boundary_bounded(pn, limits.max_nesting)?);
     }
     let Some(ret_node) = find_field(sig_pairs, "ret") else {
         return Err(ArtifactError::InvalidFormat(
             "missing :ret in signature".to_string(),
         ));
     };
-    let ret = decode_boundary_node(ret_node)?;
+    let ret = decode_boundary_bounded(ret_node, limits.max_nesting)?;
     if ret.contains_open_record() {
         return Err(ArtifactError::InvalidFormat(
             "open record is not allowed in return position".to_string(),
@@ -1631,7 +1660,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
             };
             let mut fail_by_name = BTreeMap::new();
             for fn_node in fail_nodes {
-                let bt = decode_boundary_node(fn_node)?;
+                let bt = decode_boundary_bounded(fn_node, limits.max_nesting)?;
                 if bt.contains_open_record() || bt.contains_pipe() {
                     return Err(ArtifactError::InvalidFormat(
                         "invalid failure boundary type in :effects".to_string(),
@@ -1661,7 +1690,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         }) = find_field(pairs, "commands")
         {
             for cn in cmd_nodes {
-                cmds.push(decode_cmd_sig(cn, "command")?);
+                cmds.push(decode_cmd_sig(cn, "command", limits.max_nesting)?);
             }
         }
         cmds
@@ -1676,7 +1705,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         }) = find_field(pairs, "pipe_sources")
         {
             for sn in src_nodes {
-                srcs.push(decode_cmd_sig(sn, "pipe source")?);
+                srcs.push(decode_cmd_sig(sn, "pipe source", limits.max_nesting)?);
             }
         }
         srcs
@@ -1695,7 +1724,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     };
     let mut chunks = Vec::with_capacity(chunk_nodes.len());
     for cn in chunk_nodes {
-        chunks.push(decode_chunk(cn)?);
+        chunks.push(decode_chunk(cn, limits.max_nesting)?);
     }
     verify_chunks(&chunks, entry_chunk)?;
 
@@ -1722,7 +1751,11 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
 }
 
 #[cfg(feature = "io")]
-fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
+fn decode_cmd_sig(
+    node: &Node,
+    kind: &str,
+    max_nesting: usize,
+) -> Result<CommandSig, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "command sig must be map".to_string(),
@@ -1740,6 +1773,7 @@ fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> 
     };
     let mut params = Vec::with_capacity(pnodes.len());
     for pn in pnodes {
+        check_tree_depth(pn, "command type", max_nesting)?;
         params.push(decode_cmd_type(pn)?);
     }
     let Some(ret_node) = find_field(pairs, "ret") else {
@@ -1747,6 +1781,7 @@ fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> 
             "command sig missing :ret".to_string(),
         ));
     };
+    check_tree_depth(ret_node, "command type", max_nesting)?;
     let ret = decode_cmd_type(ret_node)?;
     let sig = CommandSig::new(name, params, ret);
     sig.validate(kind).map_err(ArtifactError::InvalidFormat)?;
@@ -1866,7 +1901,7 @@ fn decode_cmd_record_fields(
     Ok(fields)
 }
 
-fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
+fn decode_chunk(node: &Node, max_nesting: usize) -> Result<Chunk, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "chunk must be map".to_string(),
@@ -1909,7 +1944,7 @@ fn decode_chunk(node: &Node) -> Result<Chunk, ArtifactError> {
             line: u32::try_from(*line).unwrap_or(0),
             col: u32::try_from(*col).unwrap_or(0),
         });
-        code.push(decode_op(op_node)?);
+        code.push(decode_op(op_node, max_nesting)?);
     }
     let has_effects = find_field(pairs, "has_effects")
         .and_then(|n| match n.kind {
@@ -1942,6 +1977,76 @@ fn decode_u32(node: &Node) -> Result<u32, ArtifactError> {
 }
 
 fn write_const_value(out: &mut String, v: &Value) {
+    write_with(out, v, &mut ConstText);
+}
+
+/// The text form of a `LoadConst` constant: each value a vector tagged
+/// with its kind, `["list" [...]]`, `["int" 1]`.
+struct ConstText;
+
+impl<'a> ValueWriter<'a> for ConstText {
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
+        let (close, spaced) = match v {
+            Value::List(_) => {
+                out.push_str("[\"list\" [");
+                ("]]", false)
+            }
+            Value::Tuple(_) => {
+                out.push_str("[\"tuple\" [");
+                ("]]", false)
+            }
+            Value::Map(_) => {
+                out.push_str("[\"map\" [");
+                ("]]", false)
+            }
+            Value::Record(_) => {
+                out.push_str("[\"record\" [");
+                ("]]", false)
+            }
+            Value::Set(s) => {
+                out.push_str("[\"set\" [");
+                for (i, key) in s.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    write_const_scalar(out, &key.to_value());
+                }
+                out.push_str("]]");
+                return None;
+            }
+            Value::Variant(variant) => {
+                out.push_str("[\"variant\" ");
+                write_str(out, &variant.enum_name);
+                out.push(' ');
+                write_str(out, &variant.tag);
+                if variant.payload.is_none() {
+                    out.push(']');
+                    return None;
+                }
+                ("]", true)
+            }
+            scalar => {
+                write_const_scalar(out, scalar);
+                return None;
+            }
+        };
+        v.children().map(|children| Level {
+            children,
+            close,
+            spaced,
+        })
+    }
+
+    fn entry_key(&mut self, out: &mut String, key: &crate::value::Key) {
+        write_const_scalar(out, &key.to_value());
+    }
+
+    fn field_name(&mut self, out: &mut String, name: &str) {
+        write_str(out, name);
+    }
+}
+
+fn write_const_scalar(out: &mut String, v: &Value) {
     match v {
         Value::Int(n) => {
             out.push_str("[\"int\" ");
@@ -1970,263 +2075,197 @@ fn write_const_value(out: &mut String, v: &Value) {
         }
         Value::Unit => out.push_str("[\"unit\"]"),
         Value::Option(None) => out.push_str("[\"nil\"]"),
-        Value::List(l) => {
-            out.push_str("[\"list\" [");
-            for (i, item) in l.as_slice().iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_const_value(out, item);
-            }
-            out.push_str("]]");
-        }
-        Value::Tuple(items) => {
-            out.push_str("[\"tuple\" [");
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_const_value(out, item);
-            }
-            out.push_str("]]");
-        }
-        Value::Set(s) => {
-            out.push_str("[\"set\" [");
-            for (i, key) in s.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_const_value(out, &key.to_value());
-            }
-            out.push_str("]]");
-        }
-        Value::Map(m) => {
-            out.push_str("[\"map\" [");
-            for (i, (k, val)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_const_value(out, &k.to_value());
-                out.push(' ');
-                write_const_value(out, val);
-            }
-            out.push_str("]]");
-        }
-        Value::Record(r) => {
-            out.push_str("[\"record\" [");
-            for (i, (k, val)) in r.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_str(out, k);
-                out.push(' ');
-                write_const_value(out, val);
-            }
-            out.push_str("]]");
-        }
-        Value::Variant(variant) => {
-            out.push_str("[\"variant\" ");
-            write_str(out, &variant.enum_name);
-            out.push(' ');
-            write_str(out, &variant.tag);
-            if let Some(inner) = &variant.payload {
-                out.push(' ');
-                write_const_value(out, inner);
-            }
-            out.push(']');
-        }
         _ => unreachable!("non-ground value in LoadConst"),
     }
 }
 
 fn decode_const_value(node: &Node) -> Result<Value, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "const value must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "const value missing tag".to_string(),
-        ));
-    };
-    match (*tag, items.as_slice()) {
-        (
-            "int",
-            [_, Node {
-                kind: NodeKind::Int(n),
-                ..
-            }],
-        ) => Ok(Value::Int(*n)),
-        (
-            "float",
-            [_, Node {
-                kind: NodeKind::Double(x),
-                ..
-            }],
-        ) => Ok(Value::Float(x.0)),
-        (
-            "bool",
-            [_, Node {
-                kind: NodeKind::Bool(b),
-                ..
-            }],
-        ) => Ok(Value::Bool(*b)),
-        (
-            "char",
-            [_, Node {
-                kind: NodeKind::Char(c),
-                ..
-            }],
-        ) => Ok(Value::Char(*c)),
-        (
-            "text",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }],
-        ) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
-        ("unit", [_]) => Ok(Value::Unit),
-        ("nil", [_]) => Ok(Value::nil()),
-        (
-            "list",
-            [_, Node {
-                kind: NodeKind::Vector(elems, _),
-                ..
-            }],
-        ) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for elem in elems {
-                out.push(decode_const_value(elem)?);
+    decode_with(node, &ConstText)
+}
+
+impl<'a, 'e> ValueReader<'a, 'e> for ConstText {
+    type Error = ArtifactError;
+
+    fn invalid(&self, message: String) -> ArtifactError {
+        ArtifactError::InvalidFormat(message)
+    }
+
+    fn level(
+        &self,
+        node: &'a Node<'e>,
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Result<Option<Value>, ArtifactError> {
+        let NodeKind::Vector(items, _) = &node.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "const value must be vector".to_string(),
+            ));
+        };
+        let Some(Node {
+            kind: NodeKind::Str(tag),
+            ..
+        }) = items.first()
+        else {
+            return Err(ArtifactError::InvalidFormat(
+                "const value missing tag".to_string(),
+            ));
+        };
+        let value = match (*tag, items.as_slice()) {
+            (
+                "int",
+                [_, Node {
+                    kind: NodeKind::Int(n),
+                    ..
+                }],
+            ) => Value::Int(*n),
+            (
+                "float",
+                [_, Node {
+                    kind: NodeKind::Double(x),
+                    ..
+                }],
+            ) => Value::Float(x.0),
+            (
+                "bool",
+                [_, Node {
+                    kind: NodeKind::Bool(b),
+                    ..
+                }],
+            ) => Value::Bool(*b),
+            (
+                "char",
+                [_, Node {
+                    kind: NodeKind::Char(c),
+                    ..
+                }],
+            ) => Value::Char(*c),
+            (
+                "text",
+                [_, Node {
+                    kind: NodeKind::Str(s),
+                    ..
+                }],
+            ) => Value::Text(Arc::from(decode_esc(s)?)),
+            ("unit", [_]) => Value::Unit,
+            ("nil", [_]) => Value::nil(),
+            (
+                "list" | "tuple" | "set" | "map" | "record",
+                [_, Node {
+                    kind: NodeKind::Vector(elems, _),
+                    ..
+                }],
+            ) => {
+                schedule_const_container(tag, elems, walk)?;
+                return Ok(None);
             }
-            Ok(Value::list(out))
-        }
-        (
-            "tuple",
-            [_, Node {
-                kind: NodeKind::Vector(elems, _),
-                ..
-            }],
-        ) => {
-            let mut out = Vec::with_capacity(elems.len());
-            for elem in elems {
-                out.push(decode_const_value(elem)?);
-            }
-            Ok(Value::tuple(out))
-        }
-        (
-            "set",
-            [_, Node {
-                kind: NodeKind::Vector(elems, _),
-                ..
-            }],
-        ) => {
-            let mut out = imbl::OrdSet::new();
-            for elem in elems {
-                let key = decode_const_value(elem)?.key().ok_or_else(|| {
-                    ArtifactError::InvalidFormat("const set member is not a scalar".to_string())
-                })?;
-                out.insert(key);
-            }
-            Ok(Value::Set(out))
-        }
-        (
-            "map",
-            [_, Node {
-                kind: NodeKind::Vector(elems, _),
-                ..
-            }],
-        ) => {
-            if !elems.len().is_multiple_of(2) {
-                return Err(ArtifactError::InvalidFormat(
-                    "const map entries must be even".to_string(),
-                ));
-            }
-            let mut out = imbl::OrdMap::new();
-            for [k_node, v_node] in elems.as_chunks::<2>().0 {
-                let key = decode_const_value(k_node)?.key().ok_or_else(|| {
-                    ArtifactError::InvalidFormat("const map key is not a scalar".to_string())
-                })?;
-                let val = decode_const_value(v_node)?;
-                out.insert(key, val);
-            }
-            Ok(Value::Map(out))
-        }
-        (
-            "record",
-            [_, Node {
-                kind: NodeKind::Vector(elems, _),
-                ..
-            }],
-        ) => {
-            if !elems.len().is_multiple_of(2) {
-                return Err(ArtifactError::InvalidFormat(
-                    "const record entries must be even".to_string(),
-                ));
-            }
-            let mut out = BTreeMap::new();
-            for [k_node, v_node] in elems.as_chunks::<2>().0 {
-                let NodeKind::Str(k) = &k_node.kind else {
+            (
+                "variant",
+                [_, Node {
+                    kind: NodeKind::Str(raw_enum),
+                    ..
+                }, Node {
+                    kind: NodeKind::Str(raw_tag),
+                    ..
+                }, payload @ ..],
+            ) if payload.len() <= 1 => {
+                let enum_name = decode_esc(raw_enum)?;
+                let tag = decode_esc(raw_tag)?;
+                if enum_name.is_empty() || tag.is_empty() {
                     return Err(ArtifactError::InvalidFormat(
-                        "const record key must be string".to_string(),
+                        "const variant enum name and tag must be non-empty".to_string(),
                     ));
+                }
+                let Some(payload) = payload.first() else {
+                    return Ok(Some(Value::variant(enum_name, tag, None)));
                 };
-                let key = Arc::from(decode_esc(k)?);
-                let val = decode_const_value(v_node)?;
-                out.insert(key, val);
+                walk.exit(Build::Variant {
+                    enum_name,
+                    tag,
+                    payload: true,
+                });
+                walk.enter(Read::Node(payload));
+                return Ok(None);
             }
-            Ok(Value::Record(Arc::new(out)))
-        }
-        (
-            "variant",
-            [_, Node {
-                kind: NodeKind::Str(raw_enum),
-                ..
-            }, Node {
-                kind: NodeKind::Str(raw_tag),
-                ..
-            }],
-        ) => {
-            let enum_name = decode_esc(raw_enum)?;
-            let tag = decode_esc(raw_tag)?;
-            if enum_name.is_empty() || tag.is_empty() {
-                return Err(ArtifactError::InvalidFormat(
-                    "const variant enum name and tag must be non-empty".to_string(),
-                ));
+            _ => {
+                return Err(ArtifactError::InvalidFormat(format!(
+                    "unknown const value tag `{tag}`"
+                )))
             }
-            Ok(Value::variant(enum_name, tag, None))
-        }
-        (
-            "variant",
-            [_, Node {
-                kind: NodeKind::Str(raw_enum),
-                ..
-            }, Node {
-                kind: NodeKind::Str(raw_tag),
-                ..
-            }, payload_node],
-        ) => {
-            let enum_name = decode_esc(raw_enum)?;
-            let tag = decode_esc(raw_tag)?;
-            if enum_name.is_empty() || tag.is_empty() {
-                return Err(ArtifactError::InvalidFormat(
-                    "const variant enum name and tag must be non-empty".to_string(),
-                ));
-            }
-            let payload = decode_const_value(payload_node)?;
-            Ok(Value::variant(enum_name, tag, Some(payload)))
-        }
-        _ => Err(ArtifactError::InvalidFormat(format!(
-            "unknown const value tag `{tag}`"
-        ))),
+        };
+        Ok(Some(value))
     }
 }
 
-fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
+/// Schedules the elements of a constant list, tuple, set, map or record
+/// and its build; a malformed record key schedules the values a
+/// left-to-right reading decodes before it, then the error.
+fn schedule_const_container<'a, 'e>(
+    tag: &str,
+    elems: &'a [Node<'e>],
+    walk: &mut DecodeWalk<'a, 'e>,
+) -> Result<(), ArtifactError> {
+    let even = |what: &str| {
+        if elems.len().is_multiple_of(2) {
+            Ok(elems.as_chunks::<2>().0)
+        } else {
+            Err(ArtifactError::InvalidFormat(format!(
+                "const {what} entries must be even"
+            )))
+        }
+    };
+    match tag {
+        "list" | "tuple" => {
+            walk.exit(match tag {
+                "list" => Build::List(elems.len()),
+                _ => Build::Tuple(elems.len()),
+            });
+            walk.enter_all(elems.iter().map(Read::Node));
+        }
+        "set" => {
+            walk.exit(Build::Set(elems.len()));
+            walk.enter_all(elems.iter().flat_map(|elem| {
+                [
+                    Read::Node(elem),
+                    Read::Key("const set member is not a scalar"),
+                ]
+            }));
+        }
+        "map" => {
+            let pairs = even("map")?;
+            walk.exit(Build::Map(pairs.len()));
+            walk.enter_all(pairs.iter().flat_map(|[key, value]| {
+                [
+                    Read::Node(key),
+                    Read::Key("const map key is not a scalar"),
+                    Read::Node(value),
+                ]
+            }));
+        }
+        _ => schedule_const_record(even("record")?, walk),
+    }
+    Ok(())
+}
+
+fn schedule_const_record<'a, 'e>(pairs: &'a [[Node<'e>; 2]], walk: &mut DecodeWalk<'a, 'e>) {
+    let values = |pairs: &'a [[Node<'e>; 2]]| pairs.iter().map(|[_, value]| Read::Node(value));
+    let mut names = Vec::with_capacity(pairs.len());
+    for (index, [key, _]) in pairs.iter().enumerate() {
+        let name = match &key.kind {
+            NodeKind::Str(raw) => unescape_str(raw).map_err(str::to_string),
+            _ => Err("const record key must be string".to_string()),
+        };
+        match name {
+            Ok(name) => names.push(Arc::from(name)),
+            Err(error) => {
+                walk.enter_all(values(&pairs[..index]).chain([Read::Fail(error)]));
+                return;
+            }
+        }
+    }
+    walk.exit(Build::Record(names));
+    walk.enter_all(values(pairs));
+}
+
+fn decode_op(node: &Node, max_nesting: usize) -> Result<Op, ArtifactError> {
     let NodeKind::Vector(items, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
             "op must be vector".to_string(),
@@ -2463,7 +2502,10 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
         ("jump", [_, t]) => Ok(Op::Jump(decode_u32(t)?)),
         ("match", [_, t, r]) => Ok(Op::TryMatch {
             fail_target: decode_u32(t)?,
-            rule: decode_pat_rule(r)?,
+            rule: {
+                check_tree_depth(r, "pattern", max_nesting)?;
+                decode_pat_rule(r)?
+            },
         }),
         ("no_match", [_]) => Ok(Op::NoMatch),
         ("fail", [_]) => Ok(Op::Fail),
@@ -2941,6 +2983,10 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
 struct SnapshotDecoder {
     #[cfg(feature = "pipe")]
     max_pipe_operators: usize,
+    #[cfg(feature = "pipe")]
+    max_nesting: usize,
+    #[cfg(feature = "pipe")]
+    pipe_depth: usize,
 }
 
 #[cfg(feature = "io")]
@@ -2948,13 +2994,13 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     let decoder = SnapshotDecoder {
         #[cfg(feature = "pipe")]
         max_pipe_operators: limits.max_pipe_operators,
+        #[cfg(feature = "pipe")]
+        max_nesting: limits.max_nesting,
+        #[cfg(feature = "pipe")]
+        pipe_depth: 0,
     };
     let root = parse_single_root(text, limits)?;
-    let NodeKind::Map(pairs, _) = &root.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "root must be a map".to_string(),
-        ));
-    };
+    let pairs = root_map(&root)?;
     let ver = decode_int_field(pairs, "version")?;
     if ver != CACHE_VERSION {
         return Err(ArtifactError::UnsupportedVersion(ver));
@@ -3380,7 +3426,24 @@ impl SnapshotDecoder {
         }
     }
 
+    #[cfg(feature = "pipe")]
     fn decode_func(self, node: &Node) -> Result<Func, ArtifactError> {
+        match self.func_form(node)? {
+            FuncForm::Closure(chunk_id, capture_nodes) => {
+                let mut captures = Vec::with_capacity(capture_nodes.len());
+                for capture in capture_nodes {
+                    captures.push(self.decode_rt_value(capture)?);
+                }
+                Ok(Func(Callable::Closure {
+                    chunk_id,
+                    captures: Arc::new(captures),
+                }))
+            }
+            FuncForm::Whole(func) => Ok(func),
+        }
+    }
+
+    fn func_form<'a, 'e>(self, node: &'a Node<'e>) -> Result<FuncForm<'a, 'e>, ArtifactError> {
         let NodeKind::Vector(items, _) = &node.kind else {
             return Err(ArtifactError::InvalidFormat(
                 "func must be vector".to_string(),
@@ -3400,17 +3463,7 @@ impl SnapshotDecoder {
                     kind: NodeKind::Vector(cnodes, _),
                     ..
                 }],
-            ) => {
-                let chunk_id = decode_u32(cid)?;
-                let mut captures = Vec::with_capacity(cnodes.len());
-                for cn in cnodes {
-                    captures.push(self.decode_rt_value(cn)?);
-                }
-                Ok(Func(Callable::Closure {
-                    chunk_id,
-                    captures: Arc::new(captures),
-                }))
-            }
+            ) => Ok(FuncForm::Closure(decode_u32(cid)?, cnodes)),
             (
                 "builtin",
                 [_, Node {
@@ -3424,7 +3477,7 @@ impl SnapshotDecoder {
                         "unknown builtin `{bname}`"
                     )));
                 };
-                Ok(Func(Callable::Builtin(b)))
+                Ok(FuncForm::Whole(Func(Callable::Builtin(b))))
             }
             #[cfg(feature = "io")]
             (
@@ -3433,7 +3486,9 @@ impl SnapshotDecoder {
                     kind: NodeKind::Str(s),
                     ..
                 }],
-            ) => Ok(Func(Callable::Command(Arc::from(decode_esc(s)?)))),
+            ) => Ok(FuncForm::Whole(Func(Callable::Command(Arc::from(
+                decode_esc(s)?,
+            ))))),
             #[cfg(feature = "pipe")]
             (
                 "pipe_source",
@@ -3441,7 +3496,9 @@ impl SnapshotDecoder {
                     kind: NodeKind::Str(s),
                     ..
                 }],
-            ) => Ok(Func(Callable::PipeSource(Arc::from(decode_esc(s)?)))),
+            ) => Ok(FuncForm::Whole(Func(Callable::PipeSource(Arc::from(
+                decode_esc(s)?,
+            ))))),
             _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
         }
     }
@@ -3534,6 +3591,24 @@ impl StageArgReader for ArtifactStageArgReader<'_, '_> {
 
 #[cfg(feature = "pipe")]
 impl SnapshotDecoder {
+    /// The decoder for a pipe inside the one being read: a pipe in a value,
+    /// or an input of a merge or zip.
+    ///
+    /// TODO: ADR-032 T18 reads pipes on the traversal engine; until then
+    /// pipes nest inside one another at most `max_nesting` levels deep.
+    fn nested_pipe(self) -> Result<Self, ArtifactError> {
+        if self.pipe_depth >= self.max_nesting {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "pipe nests deeper than {} levels",
+                self.max_nesting
+            )));
+        }
+        Ok(SnapshotDecoder {
+            pipe_depth: self.pipe_depth + 1,
+            ..self
+        })
+    }
+
     fn decode_top_pipe_val(self, node: &Node) -> Result<PipeVal, ArtifactError> {
         let pipe = self.decode_pipe_val(node)?;
         pipe.check_operator_limit(self.max_pipe_operators)
@@ -3634,7 +3709,8 @@ impl SnapshotDecoder {
     fn decode_pipe_tree(self, node: &Node) -> Result<PipeVal, ArtifactError> {
         let mut nested_stages = Vec::new();
         let mut current = node;
-        let mut decode_tree_input = |input: &Node| self.decode_pipe_val(input).map(Arc::new);
+        let mut decode_tree_input =
+            |input: &Node| self.nested_pipe()?.decode_pipe_val(input).map(Arc::new);
         let base = loop {
             let (tag, items) = tagged_pipe_form(current)?;
             if tag == "chain" {
@@ -3838,112 +3914,68 @@ fn tagged_pipe_form<'n, 'e>(
 #[cfg(feature = "io")]
 impl SnapshotDecoder {
     fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
-        match &node.kind {
-            NodeKind::Int(n) => Ok(Value::Int(*n)),
-            NodeKind::Double(x) => {
-                if !x.0.is_finite() {
-                    return Err(ArtifactError::InvalidFormat(
-                        "float must be finite".to_string(),
-                    ));
+        decode_with(node, &self)
+    }
+}
+
+/// A stored function: a closure whose captures are still to read, or a
+/// function read whole.
+#[cfg(feature = "io")]
+enum FuncForm<'a, 'e> {
+    Closure(u32, &'a [Node<'e>]),
+    Whole(Func),
+}
+
+#[cfg(feature = "io")]
+impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder {
+    type Error = ArtifactError;
+
+    fn invalid(&self, message: String) -> ArtifactError {
+        ArtifactError::InvalidFormat(message)
+    }
+
+    fn level(
+        &self,
+        node: &'a Node<'e>,
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Result<Option<Value>, ArtifactError> {
+        read_edn_level(self, node, walk)
+    }
+}
+
+#[cfg(feature = "io")]
+impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder {
+    const UNSUPPORTED_LIST: &'static str = "unsupported list form in value";
+    const UNSUPPORTED_VALUE: &'static str = "unsupported value in artifact";
+
+    fn head_form(
+        &self,
+        head: &str,
+        args: &'a [Node<'e>],
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Option<Result<Option<Value>, ArtifactError>> {
+        let [inner] = args else {
+            return None;
+        };
+        match head {
+            "func" => Some(self.func_form(inner).map(|form| match form {
+                FuncForm::Closure(chunk_id, captures) => {
+                    walk.exit(Build::Closure {
+                        chunk_id,
+                        captures: captures.len(),
+                    });
+                    walk.enter_all(captures.iter().map(Read::Node));
+                    None
                 }
-                Ok(Value::Float(x.0))
-            }
-            NodeKind::Bool(b) => Ok(Value::Bool(*b)),
-            NodeKind::Str(s) => Ok(Value::Text(Arc::from(decode_esc(s)?))),
-            NodeKind::Char(c) => Ok(Value::Char(*c)),
-            NodeKind::Symbol("unit") => Ok(Value::Unit),
-            NodeKind::Nil => Ok(Value::nil()),
-            NodeKind::List(children, _) => match children.as_slice() {
-                [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
-                    Ok(Value::some(self.decode_rt_value(inner)?))
-                }
-                [head, inner] if matches!(head.kind, NodeKind::Symbol("func")) => {
-                    Ok(Value::Func(self.decode_func(inner)?))
-                }
-                #[cfg(feature = "pipe")]
-                [head, inner] if matches!(head.kind, NodeKind::Symbol("pipe")) => Ok(Value::Pipe(
-                    Pipe(Arc::new(self.decode_top_pipe_val(inner)?)),
-                )),
-                [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
-                    let items = decode_tuple_items(items)
-                        .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
-                    let mut vals = Vec::with_capacity(items.len());
-                    for item in items {
-                        vals.push(self.decode_rt_value(item)?);
-                    }
-                    Ok(Value::tuple(vals))
-                }
-                [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
-                    let (enum_name, tag, payload_node) = decode_variant_parts(items)
-                        .map_err(|e| ArtifactError::InvalidFormat(e.to_string()))?;
-                    let payload = match payload_node {
-                        Some(node) => Some(self.decode_rt_value(node)?),
-                        None => None,
-                    };
-                    Ok(Value::variant(enum_name, tag, payload))
-                }
-                _ => Err(ArtifactError::InvalidFormat(
-                    "unsupported list form in value".to_string(),
-                )),
-            },
-            NodeKind::Vector(items, _) => {
-                let mut vals = Vec::with_capacity(items.len());
-                for item in items {
-                    vals.push(self.decode_rt_value(item)?);
-                }
-                Ok(Value::list(vals))
-            }
-            NodeKind::Map(pairs, _) => {
-                if pairs.is_empty() {
-                    return Ok(Value::Map(imbl::OrdMap::new()));
-                }
-                let first_is_record_key = decode_record_key(&pairs[0].0).is_some();
-                if first_is_record_key {
-                    let mut rec = BTreeMap::new();
-                    for (k, v) in pairs {
-                        let Some(field) = decode_record_key(k) else {
-                            return Err(ArtifactError::InvalidFormat(
-                                "mixed record and map keys".to_string(),
-                            ));
-                        };
-                        if rec
-                            .insert(Arc::from(field.as_str()), self.decode_rt_value(v)?)
-                            .is_some()
-                        {
-                            return Err(ArtifactError::InvalidFormat(format!(
-                                "duplicate record key :{field}"
-                            )));
-                        }
-                    }
-                    return Ok(Value::Record(Arc::new(rec)));
-                }
-                let mut map = imbl::OrdMap::new();
-                for (k, v) in pairs {
-                    if decode_record_key(k).is_some() {
-                        return Err(ArtifactError::InvalidFormat(
-                            "mixed record and map keys".to_string(),
-                        ));
-                    }
-                    let key = self.decode_rt_value(k)?.key().ok_or_else(|| {
-                        ArtifactError::InvalidFormat("invalid map key".to_string())
-                    })?;
-                    map.insert(key, self.decode_rt_value(v)?);
-                }
-                Ok(Value::Map(map))
-            }
-            NodeKind::Set(items, _) => {
-                let mut set = imbl::OrdSet::new();
-                for item in items {
-                    let key = self.decode_rt_value(item)?.key().ok_or_else(|| {
-                        ArtifactError::InvalidFormat("invalid set key".to_string())
-                    })?;
-                    set.insert(key);
-                }
-                Ok(Value::Set(set))
-            }
-            _ => Err(ArtifactError::InvalidFormat(
-                "unsupported value in artifact".to_string(),
-            )),
+                FuncForm::Whole(func) => Some(Value::Func(func)),
+            })),
+            #[cfg(feature = "pipe")]
+            "pipe" => Some(
+                self.nested_pipe()
+                    .and_then(|nested| nested.decode_top_pipe_val(inner))
+                    .map(|pipe| Some(Value::Pipe(Pipe(Arc::new(pipe))))),
+            ),
+            _ => None,
         }
     }
 }

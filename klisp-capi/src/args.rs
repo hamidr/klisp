@@ -15,6 +15,15 @@ pub(crate) fn source_limits(max_bytes: usize, max_nesting: usize) -> SourceLimit
     }
 }
 
+/// klisp's default `SourceLimits` with the byte bound a C caller passed,
+/// for stored text, which has no nesting parameter.
+pub(crate) fn stored_limits(max_bytes: usize) -> SourceLimits {
+    SourceLimits {
+        max_bytes,
+        ..SourceLimits::default()
+    }
+}
+
 /// Borrows `len` items from `items`. `items` may be null when `len` is 0.
 ///
 /// # Safety

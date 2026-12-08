@@ -85,7 +85,7 @@ static void given_nested_rows_when_written_as_edn_and_read_back_then_the_text_is
   CHECK(!edn.empty());
   Value read = OK(Value::from_edn(edn));
   CHECK(OK(read.to_edn()) == edn);
-  Value bounded = OK(Value::from_edn_with("[1 2]", 64, 4));
+  Value bounded = OK(Value::from_edn_with("[1 2]", 5));
   CHECK(OK(bounded.size()) == 2);
 }
 
@@ -101,7 +101,8 @@ static void given_invalid_input_when_building_values_then_each_is_refused_with_a
   auto unclosed = Value::from_edn("(1 2");
   CHECK(!unclosed);
   CHECK(unclosed.error().kind() == klisp::ErrorKind::ValueText);
-  CHECK(!Value::from_edn_with("[[[1]]]", 64, 2));
+  CHECK(!Value::from_edn_with("[[[1]]]", 6));
+  CHECK(!Value::from_edn("#_ 1 2"));
 }
 
 static void given_a_value_of_another_kind_when_read_with_the_wrong_accessor_then_it_fails() {

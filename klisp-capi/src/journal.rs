@@ -3,7 +3,7 @@ use std::ptr;
 
 use klisp::{Journal, JournalEntry, Value};
 
-use crate::args::{source_limits, text_arg};
+use crate::args::{stored_limits, text_arg};
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
 use crate::handle::{at, handle_arg_mut, read, read_text};
@@ -11,7 +11,7 @@ use crate::out::fill;
 use crate::status::klisp_status;
 use crate::string::klisp_string;
 use crate::value::{klisp_value, value_arg, values_arg};
-use crate::value_edn::{KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES};
+use crate::value_edn::KLISP_DEFAULT_MAX_SOURCE_BYTES;
 
 /// The ordered log of completed io commands a stepped function replays to
 /// resume (`klisp::Journal`, `io` feature). Opaque and mutable. Create one
@@ -459,12 +459,14 @@ pub unsafe extern "C" fn klisp_journal_to_text(
 }
 
 /// Reads a journal from `len` bytes of UTF-8 text at `text`, written by
-/// `klisp_journal_to_text`, under the default limits
-/// `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`
-/// (`Journal::from_text`). Writes the new journal to `*out_journal`; the
-/// caller frees it with `klisp_journal_free`.
+/// `klisp_journal_to_text`, under the default byte limit
+/// `KLISP_DEFAULT_MAX_SOURCE_BYTES` (`Journal::from_text`). Writes the new
+/// journal to `*out_journal`; the caller frees it with `klisp_journal_free`.
+/// Values in the journal are read at any nesting depth, so walk them with
+/// an explicit stack of handles.
 ///
-/// Text that is too long, nests too deep, is not well-formed, has another
+/// Text that is too long, is not in the EDN subset klisp writes, is not
+/// well-formed, has another
 /// journal format version or lacks a field returns
 /// `KLISP_STATUS_JOURNAL_ERROR`. Invalid UTF-8, a null `text` with a
 /// non-zero `len` or a null `out_journal` returns
@@ -487,17 +489,15 @@ pub unsafe extern "C" fn klisp_journal_from_text(
             text,
             len,
             KLISP_DEFAULT_MAX_SOURCE_BYTES,
-            KLISP_DEFAULT_MAX_NESTING,
             out_journal,
             out_error,
         )
     }
 }
 
-/// `klisp_journal_from_text` under custom limits
-/// (`Journal::from_text_with`): text longer than `max_bytes` bytes or
-/// nesting deeper than `max_nesting` levels returns
-/// `KLISP_STATUS_JOURNAL_ERROR`.
+/// `klisp_journal_from_text` under a custom byte limit
+/// (`Journal::from_text_with`): text longer than `max_bytes` bytes returns
+/// `KLISP_STATUS_JOURNAL_ERROR`. Values are read at any nesting depth.
 ///
 /// # Safety
 ///
@@ -507,7 +507,6 @@ pub unsafe extern "C" fn klisp_journal_from_text_with(
     text: *const c_char,
     len: usize,
     max_bytes: usize,
-    max_nesting: usize,
     out_journal: *mut *mut klisp_journal,
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
@@ -515,7 +514,7 @@ pub unsafe extern "C" fn klisp_journal_from_text_with(
         journal_status(out_journal, out_error, || {
             Ok(Journal::from_text_with(
                 text_arg(text, len, "text")?,
-                source_limits(max_bytes, max_nesting),
+                stored_limits(max_bytes),
             )?)
         })
     }

@@ -34,8 +34,13 @@ pub struct SourceLimits {
     /// each quote (`'`), tag (`#tag`) or discard (`#_`) still waiting for its
     /// form counts one level. Delimiters inside strings, character literals,
     /// and comments do not count, and the error is placed at the delimiter,
-    /// quote, tag or discard that crosses the limit. Stored journal, artifact
-    /// and IO cache text is bounded by the same count and reports `TooDeep`.
+    /// quote, tag or discard that crosses the limit. This is a rule for
+    /// source text: values in stored journal, artifact, IO cache and value
+    /// text are read at any depth, within `max_bytes`. Until their walks run
+    /// on the traversal engine (ADR-032 T9, T10 and T18), the boundary types,
+    /// command types and patterns of an artifact still nest at most this
+    /// many brackets deep, and the pipes of an IO cache at most this many
+    /// pipes inside one another.
     pub max_nesting: usize,
     /// Maximum expanded operator count for pipes decoded from text snapshots.
     pub max_pipe_operators: usize,
@@ -836,21 +841,6 @@ impl FormDepth {
         }
         self.form_done();
     }
-}
-
-/// Checks that `text` nests forms at most `max_nesting` levels deep, counting
-/// levels as [`SourceLimits::max_nesting`] describes, and places the error at
-/// the delimiter, quote, tag or discard that crosses the limit.
-///
-/// Stored-text loaders (`edn_codec::check_text_limits` for artifacts,
-/// `CompiledFn`, `Journal`, and `IoCache`) call this check and reduce its
-/// `Diagnostic` error to their own `TooDeep` variant.
-///
-/// `clojure_reader` reads a standalone `'` as a symbol, so for text read
-/// without `ReaderInput` a quote counts one level more than the reader
-/// nests, never fewer.
-pub(crate) fn check_nesting(text: &str, max_nesting: usize) -> Result<(), Diagnostic> {
-    scan_levels(text, max_nesting, |_| {})
 }
 
 fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos)>, Diagnostic> {

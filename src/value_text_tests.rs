@@ -164,23 +164,22 @@ fn given_non_finite_float_value_when_written_then_its_text_is_refused_on_read() 
 }
 
 #[test]
-fn given_text_nested_past_the_limit_when_read_with_limits_then_too_deep() {
+fn given_text_nested_past_the_source_nesting_limit_when_read_with_limits_then_it_is_read() {
     let limits = SourceLimits {
         max_nesting: 3,
         ..SourceLimits::default()
     };
     assert_eq!(
-        Value::from_edn_text_with("[[[1]]]", limits),
+        Value::from_edn_text_with("[[[[1]]]]", limits),
         Ok(Value::list(vec![Value::list(vec![Value::list(vec![
-            Value::Int(1)
+            Value::list(vec![Value::Int(1)])
         ])])]))
     );
-    assert_eq!(
-        Value::from_edn_text_with("[[[[1]]]]", limits),
-        Err(ValueTextError::TooDeep)
-    );
     let deep = format!("{}1{}", "[".repeat(10_000), "]".repeat(10_000));
-    assert_eq!(Value::from_edn_text(&deep), Err(ValueTextError::TooDeep));
+    assert_eq!(
+        Value::from_edn_text(&deep).map(|v| v.to_edn_text()),
+        Ok(deep)
+    );
 }
 
 #[test]
@@ -243,10 +242,6 @@ fn given_value_text_errors_when_displayed_then_messages_name_the_value_text() {
     assert_eq!(
         ValueTextError::TooLarge.to_string(),
         "value text exceeds maximum byte length"
-    );
-    assert_eq!(
-        ValueTextError::TooDeep.to_string(),
-        "value text exceeds maximum nesting depth"
     );
     assert_eq!(
         ValueTextError::InvalidFormat("x".into()).to_string(),

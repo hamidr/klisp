@@ -40,12 +40,14 @@
  * `include` chains), so untrusted source can overflow the stack at any
  * stack size, and a stack overflow aborts the process: no status reports
  * it. Values and types a host builds with `klisp_value_new_*` and
- * `klisp_type_new_*`, and call results, nested deeper than
- * `KLISP_DEFAULT_MAX_NESTING` are likewise outside it.
+ * `klisp_type_new_*`, values read from stored text (which has no nesting
+ * limit), and call results, nested deeper than `KLISP_DEFAULT_MAX_NESTING`
+ * are likewise outside it, except that reading, writing, comparing and
+ * freeing a value use a bounded stack at any depth.
  *
  * Each level of callback re-entry (a loader, cancel or budget callback that
  * calls klisp again) needs another `KLISP_MIN_STACK_BYTES` on the same
- * thread. Raising `max_nesting` in `klisp_value_from_edn_with` or
+ * thread. Raising `max_nesting` in
  * `klisp_dialect_builder_set_source_limits` (and, with macros,
  * `klisp_dialect_builder_set_expansion_limits`), or the depth in
  * `klisp_limits_set_max_depth`, beyond the defaults voids even this
@@ -121,8 +123,8 @@
 #define KLISP_DEFAULT_MAX_SOURCE_BYTES 65536
 
 /**
- * The nesting depth `klisp_value_from_edn` accepts, klisp's default
- * `SourceLimits::max_nesting`.
+ * klisp's default `SourceLimits::max_nesting`, the nesting depth source
+ * text may reach. Stored value text has no nesting limit.
  */
 #define KLISP_DEFAULT_MAX_NESTING 100
 
@@ -840,12 +842,14 @@ klisp_status klisp_compiled_fn_to_artifact_text(const klisp_compiled_fn *functio
 /**
  * Restores a compiled function from `len` bytes of UTF-8 artifact text at
  * `text`, written by `klisp_compiled_fn_to_artifact_text`, under the
- * default limits `KLISP_DEFAULT_MAX_SOURCE_BYTES` and
- * `KLISP_DEFAULT_MAX_NESTING` (`CompiledFn::from_artifact_text`). Writes
- * the new handle to `*out_fn`; the caller frees it with
- * `klisp_compiled_fn_free`.
+ * default byte limit `KLISP_DEFAULT_MAX_SOURCE_BYTES`
+ * (`CompiledFn::from_artifact_text`). Writes the new handle to `*out_fn`;
+ * the caller frees it with `klisp_compiled_fn_free`. Constants in the
+ * artifact are read at any nesting depth; its boundary types, command
+ * types and patterns nest at most `KLISP_DEFAULT_MAX_NESTING` levels.
  *
- * Text that is too long, nests too deep, is not well-formed, has another
+ * Text that is too long, is not in the EDN subset klisp writes, has a type
+ * or pattern nested too deep, is not well-formed, has another
  * artifact format version or lacks a field returns
  * `KLISP_STATUS_ARTIFACT_ERROR`; after a version mismatch,
  * `klisp_artifact_expanded_text` still reads the source to declare again.
@@ -864,10 +868,11 @@ klisp_status klisp_compiled_fn_from_artifact_text(const char *text,
                                                   klisp_error **out_error);
 
 /**
- * `klisp_compiled_fn_from_artifact_text` under custom limits
+ * `klisp_compiled_fn_from_artifact_text` under a custom byte limit
  * (`CompiledFn::from_artifact_text_with`): text longer than `max_bytes`
- * bytes or nesting deeper than `max_nesting` levels returns
- * `KLISP_STATUS_ARTIFACT_ERROR`.
+ * bytes returns `KLISP_STATUS_ARTIFACT_ERROR`. Stored text has no nesting
+ * limit for values; the boundary types, command types and patterns in it
+ * nest at most `KLISP_DEFAULT_MAX_NESTING` levels.
  *
  * # Safety
  *
@@ -876,7 +881,6 @@ klisp_status klisp_compiled_fn_from_artifact_text(const char *text,
 klisp_status klisp_compiled_fn_from_artifact_text_with(const char *text,
                                                        size_t len,
                                                        size_t max_bytes,
-                                                       size_t max_nesting,
                                                        klisp_compiled_fn **out_fn,
                                                        klisp_error **out_error);
 
@@ -906,10 +910,9 @@ klisp_status klisp_artifact_expanded_text(const char *text,
                                           klisp_error **out_error);
 
 /**
- * `klisp_artifact_expanded_text` under custom limits
+ * `klisp_artifact_expanded_text` under a custom byte limit
  * (`klisp::artifact_expanded_text_with`): text longer than `max_bytes`
- * bytes or nesting deeper than `max_nesting` levels returns
- * `KLISP_STATUS_ARTIFACT_ERROR`.
+ * bytes returns `KLISP_STATUS_ARTIFACT_ERROR`, at any nesting depth.
  *
  * # Safety
  *
@@ -918,7 +921,6 @@ klisp_status klisp_artifact_expanded_text(const char *text,
 klisp_status klisp_artifact_expanded_text_with(const char *text,
                                                size_t len,
                                                size_t max_bytes,
-                                               size_t max_nesting,
                                                klisp_string **out_text,
                                                klisp_error **out_error);
 
@@ -1603,12 +1605,15 @@ klisp_status klisp_io_cache_to_text(const klisp_io_cache *cache,
 #if defined(KLISP_FEATURE_IO)
 /**
  * Restores a cache from `len` bytes of UTF-8 text at `text`, written by
- * `klisp_io_cache_to_text`, under the default limits
- * `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`
- * (`IoCache::from_text`). Writes the new cache to `*out_cache`; the caller
- * frees it with `klisp_io_cache_free`.
+ * `klisp_io_cache_to_text`, under the default byte limit
+ * `KLISP_DEFAULT_MAX_SOURCE_BYTES` (`IoCache::from_text`). Writes the new
+ * cache to `*out_cache`; the caller frees it with `klisp_io_cache_free`.
+ * Values in the cache are read at any nesting depth, so walk them with an
+ * explicit stack of handles; pipes nest inside one another at most
+ * `KLISP_DEFAULT_MAX_NESTING` levels.
  *
- * Text that is too long, nests too deep, is not well-formed, has another
+ * Text that is too long, is not in the EDN subset klisp writes, has a pipe
+ * nested too deep, is not well-formed, has another
  * format version or lacks a field returns `KLISP_STATUS_ARTIFACT_ERROR`.
  * Invalid UTF-8, a null `text` with a non-zero `len` or a null
  * `out_cache` returns `KLISP_STATUS_INVALID_ARGUMENT`. On failure a
@@ -1627,10 +1632,10 @@ klisp_status klisp_io_cache_from_text(const char *text,
 
 #if defined(KLISP_FEATURE_IO)
 /**
- * `klisp_io_cache_from_text` under custom limits
- * (`IoCache::from_text_with`): text longer than `max_bytes` bytes or
- * nesting deeper than `max_nesting` levels returns
- * `KLISP_STATUS_ARTIFACT_ERROR`.
+ * `klisp_io_cache_from_text` under a custom byte limit
+ * (`IoCache::from_text_with`): text longer than `max_bytes` bytes returns
+ * `KLISP_STATUS_ARTIFACT_ERROR`. Values are read at any nesting depth;
+ * pipes nest inside one another at most `KLISP_DEFAULT_MAX_NESTING` levels.
  *
  * # Safety
  *
@@ -1639,7 +1644,6 @@ klisp_status klisp_io_cache_from_text(const char *text,
 klisp_status klisp_io_cache_from_text_with(const char *text,
                                            size_t len,
                                            size_t max_bytes,
-                                           size_t max_nesting,
                                            klisp_io_cache **out_cache,
                                            klisp_error **out_error);
 #endif
@@ -1891,12 +1895,14 @@ klisp_status klisp_journal_to_text(const klisp_journal *journal,
 #if defined(KLISP_FEATURE_IO)
 /**
  * Reads a journal from `len` bytes of UTF-8 text at `text`, written by
- * `klisp_journal_to_text`, under the default limits
- * `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`
- * (`Journal::from_text`). Writes the new journal to `*out_journal`; the
- * caller frees it with `klisp_journal_free`.
+ * `klisp_journal_to_text`, under the default byte limit
+ * `KLISP_DEFAULT_MAX_SOURCE_BYTES` (`Journal::from_text`). Writes the new
+ * journal to `*out_journal`; the caller frees it with `klisp_journal_free`.
+ * Values in the journal are read at any nesting depth, so walk them with
+ * an explicit stack of handles.
  *
- * Text that is too long, nests too deep, is not well-formed, has another
+ * Text that is too long, is not in the EDN subset klisp writes, is not
+ * well-formed, has another
  * journal format version or lacks a field returns
  * `KLISP_STATUS_JOURNAL_ERROR`. Invalid UTF-8, a null `text` with a
  * non-zero `len` or a null `out_journal` returns
@@ -1916,10 +1922,9 @@ klisp_status klisp_journal_from_text(const char *text,
 
 #if defined(KLISP_FEATURE_IO)
 /**
- * `klisp_journal_from_text` under custom limits
- * (`Journal::from_text_with`): text longer than `max_bytes` bytes or
- * nesting deeper than `max_nesting` levels returns
- * `KLISP_STATUS_JOURNAL_ERROR`.
+ * `klisp_journal_from_text` under a custom byte limit
+ * (`Journal::from_text_with`): text longer than `max_bytes` bytes returns
+ * `KLISP_STATUS_JOURNAL_ERROR`. Values are read at any nesting depth.
  *
  * # Safety
  *
@@ -1928,7 +1933,6 @@ klisp_status klisp_journal_from_text(const char *text,
 klisp_status klisp_journal_from_text_with(const char *text,
                                           size_t len,
                                           size_t max_bytes,
-                                          size_t max_nesting,
                                           klisp_journal **out_journal,
                                           klisp_error **out_error);
 #endif
@@ -3493,14 +3497,18 @@ void klisp_value_free(klisp_value *value);
 /**
  * Reads a value from `len` bytes of UTF-8 EDN text at `text`, the form
  * `klisp_value_to_edn` writes and klisp journals store, under the default
- * limits `KLISP_DEFAULT_MAX_SOURCE_BYTES` and `KLISP_DEFAULT_MAX_NESTING`.
- * Writes the new handle to `*out_value`; the caller frees it.
+ * byte limit `KLISP_DEFAULT_MAX_SOURCE_BYTES`. Writes the new handle to
+ * `*out_value`; the caller frees it.
  *
  * The text holds exactly one value form. An empty record has the same text
  * as an empty map, `{}`, and reads back as an empty map.
  *
- * Returns `KLISP_STATUS_VALUE_TEXT_ERROR` when the text is too long, nests
- * too deep, is not well-formed EDN or is not one value form, and
+ * The value may nest at any depth: reading, writing, comparing and freeing
+ * it use a bounded stack, so walk it with an explicit stack of handles,
+ * not recursion.
+ *
+ * Returns `KLISP_STATUS_VALUE_TEXT_ERROR` when the text is too long, is
+ * not in the EDN subset klisp writes or is not one value form, and
  * `KLISP_STATUS_INVALID_ARGUMENT` for invalid UTF-8 or a null pointer
  * (`text` may be null when `len` is 0). On failure `*out_value` is `NULL`.
  *
@@ -3515,14 +3523,9 @@ klisp_status klisp_value_from_edn(const char *text,
                                   klisp_error **out_error);
 
 /**
- * `klisp_value_from_edn` under custom limits: text longer than `max_bytes`
- * bytes or nesting deeper than `max_nesting` levels is refused with
- * `KLISP_STATUS_VALUE_TEXT_ERROR` before it is parsed.
- *
- * Reading, writing, comparing and freeing a value recurse once per nesting
- * level, so a `max_nesting` above `KLISP_DEFAULT_MAX_NESTING` voids the
- * measured `KLISP_MIN_STACK_BYTES` floor: deep enough text overflows the stack, which
- * aborts the process instead of returning a status.
+ * `klisp_value_from_edn` under a custom byte limit: text longer than
+ * `max_bytes` bytes is refused with `KLISP_STATUS_VALUE_TEXT_ERROR` before
+ * it is parsed. There is no nesting limit.
  *
  * # Safety
  *
@@ -3532,7 +3535,6 @@ klisp_status klisp_value_from_edn(const char *text,
 klisp_status klisp_value_from_edn_with(const char *text,
                                        size_t len,
                                        size_t max_bytes,
-                                       size_t max_nesting,
                                        klisp_value **out_value,
                                        klisp_error **out_error);
 

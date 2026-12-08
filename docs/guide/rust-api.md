@@ -158,10 +158,16 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
 
 Artifact, `Journal`, `IoCache` and `Value` text loaders (the `from_text`,
 `from_artifact_text`, `artifact_expanded_text` and `from_edn_text`
-families) apply the same
-`SourceLimits` as source: each open delimiter, quote, tag and discard counts
-one nesting level, brackets inside strings do not, and text past the limit
-is refused as `TooDeep` before it is read.
+families) read the EDN subset klisp writes with klisp's own reader, on a
+bounded stack and in linear time. They apply `SourceLimits::max_bytes`, and
+values in stored text are read at any depth: walk the values you get back
+iteratively, since a value may nest deeper than a recursive walker in your
+host can follow. Until ADR-032 T9, T10 and T18 land, the boundary types, command
+types and patterns of an artifact still nest at most
+`SourceLimits::max_nesting` brackets deep, and pipes in an IO cache nest
+inside one another at most that many levels. Text outside the subset (a
+discard `#_`, a tag other than `#klisp/key`, `\return`, a hex, radix, ratio
+or `+`-signed number) is a `Parse` error.
 
 ## Host parser composition
 

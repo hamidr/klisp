@@ -10,6 +10,22 @@ pub(crate) const DEEP_MAPS: usize = 100_000;
 
 pub(crate) static ONE_DEEP_VALUE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+pub(crate) fn on_small_stack<T: Send>(walk: impl FnOnce() -> T + Send) -> T {
+    on_stack(SMALL_STACK_BYTES, walk)
+}
+
+pub(crate) fn on_stack<T: Send>(bytes: usize, walk: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name(format!("walk-on-{}-kib", bytes / 1024))
+            .stack_size(bytes)
+            .spawn_scoped(scope, walk)
+            .expect("spawns a walk thread")
+            .join()
+            .expect("walks without overflowing its stack")
+    })
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     List,

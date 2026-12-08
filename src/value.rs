@@ -1378,16 +1378,19 @@ impl Value {
     /// Reads a value from its EDN text form under custom [`SourceLimits`].
     ///
     /// Text longer than `limits.max_bytes` is refused as
-    /// [`ValueTextError::TooLarge`] and text nesting deeper than
-    /// `limits.max_nesting` as [`ValueTextError::TooDeep`], both before it is
-    /// parsed. Malformed EDN is [`ValueTextError::Parse`]; well-formed EDN
-    /// that is not one value form (a symbol, a keyword, a non-finite float,
-    /// trailing data, mixed record and map keys) is
-    /// [`ValueTextError::InvalidFormat`].
+    /// [`ValueTextError::TooLarge`] before it is parsed; only the byte limit
+    /// applies, so a value nested at any depth is read, on a bounded stack.
+    /// Hosts that walk the value they get back should walk it iteratively.
+    ///
+    /// Text outside the EDN subset klisp writes is
+    /// [`ValueTextError::Parse`]: a discard (`#_`), a tag other than
+    /// `#klisp/key`, `\return`, or a number that is not a decimal integer or
+    /// float. Text in the subset that is not one value form (a symbol, a
+    /// keyword, a non-finite float, trailing data, mixed record and map
+    /// keys) is [`ValueTextError::InvalidFormat`].
     ///
     /// [`SourceLimits`]: crate::SourceLimits
     /// [`ValueTextError::TooLarge`]: crate::ValueTextError::TooLarge
-    /// [`ValueTextError::TooDeep`]: crate::ValueTextError::TooDeep
     /// [`ValueTextError::Parse`]: crate::ValueTextError::Parse
     /// [`ValueTextError::InvalidFormat`]: crate::ValueTextError::InvalidFormat
     pub fn from_edn_text_with(

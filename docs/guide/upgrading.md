@@ -21,6 +21,34 @@ and how to migrate host code.
   on a reference (`let Value::Text(s) = &value`, `Value::List(ref items)`)
   and clone what you keep; cloning a payload is a reference-count bump.
   `klisp-lazyflow` has no API change.
+- **Stored text has no nesting limit (ADR-032)**: journal, artifact, IO
+  cache and value text are read by klisp's own reader for the EDN subset
+  klisp writes, in linear time and on a bounded stack, so values nested at
+  any depth are read. `ValueTextError::TooDeep`, `JournalError::TooDeep` and
+  `ArtifactError::TooDeep` are removed; drop those match arms.
+  `SourceLimits::max_nesting` is a source rule now: stored text keeps only
+  `max_bytes`, except that until ADR-032 T9, T10 and T18 the boundary types,
+  command types and patterns of an artifact still nest at most
+  `max_nesting` brackets deep, and pipes in an IO cache nest inside one
+  another (a pipe in a value or a merge or zip input) at most `max_nesting`
+  levels, refused as
+  `ArtifactError::InvalidFormat("<boundary type|command type|pattern|pipe>
+  nests deeper than N levels")`. **Decoded values may be deeper than
+  before: walk them iteratively** (a work list, not recursion), or a value a
+  host walks by recursion can overflow its stack.
+- **Stored text outside the subset klisp writes is a parse error**: a
+  discard (`#_`) or a tag other than `#klisp/key` is now
+  `Parse("InvalidTag")` (a discard used to be skipped, and other tags were
+  `InvalidFormat("unsupported value form")`); `\return` is
+  `Parse("InvalidChar")` (it read as a carriage return); hex (`0x10`), radix
+  (`2r101`), ratio (`1/2`) and `+`-signed (`+5`) numbers are
+  `Parse("InvalidNumber")` (the first, second and fourth read as integers,
+  ratios were `InvalidFormat`). `#klisp/key` must be followed by a string;
+  anything else is `Parse("InvalidTag")`. Every other text klisp could read
+  reads the same; text that was already invalid is still refused, though
+  its error can differ (a radix-looking token is `InvalidNumber`, not
+  `InvalidRadix`, and an unsupported tag is reported before any later
+  error).
 
 ## Upgrading to `0.9.0`
 

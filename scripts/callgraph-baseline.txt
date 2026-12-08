@@ -220,13 +220,6 @@
 <imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>::insert	<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>::insert
 <imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>::remove::<klisp::value::Key>	<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>::remove::<klisp::value::Key>
 <imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push::<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>	<imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push::<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>
-<klisp::artifact::SnapshotDecoder>::decode_func	<klisp::artifact::SnapshotDecoder>::decode_func
-<klisp::artifact::SnapshotDecoder>::decode_func	<klisp::artifact::SnapshotDecoder>::decode_rt_value
-<klisp::artifact::write_rt_value as core::ops::function::FnMut<(&mut alloc::string::String, &klisp::value::Value)>>::call_mut	<klisp::artifact::write_rt_value as core::ops::function::FnMut<(&mut alloc::string::String, &klisp::value::Value)>>::call_mut
-<klisp::artifact::write_rt_value as core::ops::function::FnMut<(&mut alloc::string::String, &klisp::value::Value)>>::call_mut	klisp::artifact::write_func
-<klisp::artifact::write_rt_value as core::ops::function::FnMut<(&mut alloc::string::String, &klisp::value::Value)>>::call_mut	klisp::artifact::write_rt_value
-<klisp::artifact::write_rt_value as core::ops::function::FnMut<(&mut alloc::string::String, &klisp::value::Value)>>::call_mut	klisp::edn_codec::write_tuple::<klisp::value::Value, klisp::artifact::write_rt_value>
-<klisp::artifact::write_rt_value as core::ops::function::FnMut<(&mut alloc::string::String, &klisp::value::Value)>>::call_mut	klisp::edn_codec::write_variant::<klisp::artifact::write_rt_value>
 <klisp::ast::Hint as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global>	<alloc::boxed::Box<klisp::ast::Hint> as core::clone::Clone>::clone
 <klisp::ast::Hint as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global>	<alloc::collections::btree::map::BTreeMap<_, _, _> as core::clone::Clone>::clone::clone_subtree::<alloc::sync::Arc<str>, klisp::ast::Hint, alloc::alloc::Global>
 <klisp::ast::Hint as <[_]>::to_vec_in::ConvertVec>::to_vec::<alloc::alloc::Global>	<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::ast::Hint> as core::clone::Clone>::clone
@@ -1357,14 +1350,12 @@ klisp::artifact::decode_boundary_enum	klisp::artifact::decode_boundary_node
 klisp::artifact::decode_boundary_enum	klisp::artifact::decode_boundary_record_fields
 klisp::artifact::decode_cmd_record_fields	klisp::artifact::decode_cmd_record_fields
 klisp::artifact::decode_cmd_record_fields	klisp::artifact::decode_cmd_type
-klisp::artifact::decode_const_value	klisp::artifact::decode_const_value
 klisp::artifact::decode_pat_rule	klisp::artifact::decode_pat_rule
 klisp::artifact::verify_pat_rule	klisp::artifact::verify_pat_rule
 klisp::artifact::write_boundary_record	klisp::artifact::write_boundary_record
 klisp::artifact::write_boundary_record	klisp::artifact::write_boundary_type
 klisp::artifact::write_cmd_record	klisp::artifact::write_cmd_record
 klisp::artifact::write_cmd_record	klisp::artifact::write_cmd_type
-klisp::artifact::write_const_value	klisp::artifact::write_const_value
 klisp::artifact::write_pat_rule	klisp::artifact::write_pat_rule
 klisp::bytecode::collect_lambda_captures	klisp::bytecode::collect_lambda_captures
 klisp::bytecode::collect_pat_names	klisp::bytecode::collect_pat_names

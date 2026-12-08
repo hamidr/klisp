@@ -23,7 +23,7 @@ static void given_an_artifact_when_its_expanded_text_is_read_then_it_declares_ag
   CHECK(source == OK(add.expanded()));
   CompiledFn again = OK(klisp::declare("add", source));
   CHECK(OK(OK(again.call({OK(Value::integer(1)), OK(Value::integer(1))}).result).as_int()) == 2);
-  CHECK(OK(klisp::artifact_expanded_text_with(artifact, artifact.size(), 100)) == source);
+  CHECK(OK(klisp::artifact_expanded_text_with(artifact, artifact.size())) == source);
 }
 
 static void given_damaged_or_oversized_artifact_text_when_restored_then_it_is_refused() {
@@ -32,11 +32,11 @@ static void given_damaged_or_oversized_artifact_text_when_restored_then_it_is_re
   auto truncated = CompiledFn::from_artifact_text(std::string_view(artifact).substr(0, artifact.size() / 2));
   CHECK(!truncated);
   CHECK(truncated.error().kind() == klisp::ErrorKind::Artifact);
-  auto oversized = CompiledFn::from_artifact_text_with(artifact, 8, 100);
+  auto oversized = CompiledFn::from_artifact_text_with(artifact, 8);
   CHECK(!oversized);
   CHECK(oversized.error().kind() == klisp::ErrorKind::Artifact);
   CHECK(!klisp::artifact_expanded_text("not an artifact"));
-  CHECK(!klisp::artifact_expanded_text_with(artifact, 8, 100));
+  CHECK(!klisp::artifact_expanded_text_with(artifact, 8));
 }
 
 int main() {

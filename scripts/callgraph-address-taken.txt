@@ -107,8 +107,27 @@ address	klisp_capi::guard::chain_quiet_hook::{closure#0}
 address	klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}
 address	std::sys::thread_local::native::eager::destroy::<klisp::value::Drain>
 address	std::sys::thread_local::native::lazy::destroy::<core::cell::RefCell<klisp::eval::VmScratch>>
+dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueReader>::invalid
+dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueReader>::level
+dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueWriter>::entry_key
+dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueWriter>::field_name
+dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueWriter>::open
+dyn-impl	<klisp::artifact::ConstText as klisp::edn_codec::ValueWriter>::open::{closure#0}
+dyn-impl	<klisp::artifact::RuntimeText as klisp::edn_codec::ValueWriter>::entry_key
+dyn-impl	<klisp::artifact::RuntimeText as klisp::edn_codec::ValueWriter>::field_name
+dyn-impl	<klisp::artifact::RuntimeText as klisp::edn_codec::ValueWriter>::open
+dyn-impl	<klisp::artifact::SnapshotDecoder as klisp::edn_codec::EdnDialect>::head_form
+dyn-impl	<klisp::artifact::SnapshotDecoder as klisp::edn_codec::EdnDialect>::head_form::{closure#0}
+dyn-impl	<klisp::artifact::SnapshotDecoder as klisp::edn_codec::ValueReader>::invalid
+dyn-impl	<klisp::artifact::SnapshotDecoder as klisp::edn_codec::ValueReader>::level
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::charge
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::release
+dyn-impl	<klisp::edn_codec::ValueText as klisp::edn_codec::EdnDialect>::head_form
+dyn-impl	<klisp::edn_codec::ValueText as klisp::edn_codec::ValueReader>::invalid
+dyn-impl	<klisp::edn_codec::ValueText as klisp::edn_codec::ValueReader>::level
+dyn-impl	<klisp::edn_codec::ValueText as klisp::edn_codec::ValueWriter>::entry_key
+dyn-impl	<klisp::edn_codec::ValueText as klisp::edn_codec::ValueWriter>::field_name
+dyn-impl	<klisp::edn_codec::ValueText as klisp::edn_codec::ValueWriter>::open
 dyn-impl	<klisp_capi::limits::ByteCap as klisp::budget::Budget>::charge
 dyn-impl	<klisp_capi::limits::ByteCap as klisp::budget::Budget>::release
 dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::charge

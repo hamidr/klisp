@@ -20,6 +20,7 @@ mod macros;
 #[cfg(any(feature = "modules", feature = "include"))]
 mod module;
 mod signature;
+mod stored_text;
 mod syntax;
 mod traverse;
 mod typer;
@@ -48,6 +49,8 @@ mod module_tests;
 mod names_tests;
 #[cfg(test)]
 mod reserve_tests;
+#[cfg(test)]
+mod stored_text_tests;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]

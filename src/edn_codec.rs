@@ -1,7 +1,8 @@
-use crate::syntax::{check_nesting, SourceLimits};
+use crate::stored_text::{read_stored_form, StoredTextError};
+use crate::syntax::SourceLimits;
 use crate::traverse::{Event, Traversal};
 use crate::value::{Child, Children, Key, Value};
-use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
+use clojure_reader::parse::{Node, NodeKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -13,9 +14,7 @@ use std::sync::Arc;
 pub enum ValueTextError {
     /// The text is longer than [`SourceLimits::max_bytes`].
     TooLarge,
-    /// The text nests deeper than [`SourceLimits::max_nesting`].
-    TooDeep,
-    /// The text is not well-formed EDN.
+    /// The text is not in the EDN subset klisp writes.
     Parse(String),
     /// The text is well-formed EDN but not exactly one value form.
     InvalidFormat(String),
@@ -25,7 +24,6 @@ impl fmt::Display for ValueTextError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ValueTextError::TooLarge => write!(f, "value text exceeds maximum byte length"),
-            ValueTextError::TooDeep => write!(f, "value text exceeds maximum nesting depth"),
             ValueTextError::Parse(msg) => write!(f, "value text parse error: {msg}"),
             ValueTextError::InvalidFormat(msg) => write!(f, "invalid value text: {msg}"),
         }
@@ -41,134 +39,140 @@ pub(crate) fn value_to_text(v: &Value) -> String {
 }
 
 pub(crate) fn value_from_text(text: &str, limits: SourceLimits) -> Result<Value, ValueTextError> {
-    check_text_limits(text, limits.max_bytes, limits.max_nesting).map_err(|deep| {
-        if deep {
-            ValueTextError::TooDeep
-        } else {
-            ValueTextError::TooLarge
+    if text.len() > limits.max_bytes {
+        return Err(ValueTextError::TooLarge);
+    }
+    let form = read_stored_form(text).map_err(|e| match e {
+        StoredTextError::Parse(code) => ValueTextError::Parse(code),
+        StoredTextError::Trailing => {
+            ValueTextError::InvalidFormat("unexpected trailing data".to_string())
         }
     })?;
-    let mut reader = SourceReader::new(text);
-    let node =
-        OwnedNode(parse(&mut reader).map_err(|e| ValueTextError::Parse(format!("{:?}", e.code)))?);
-    if is_eof_blank(&node.0, text) {
+    let Some(root) = form.root() else {
         return Err(ValueTextError::InvalidFormat(
             "empty value text".to_string(),
         ));
-    }
-    let next =
-        OwnedNode(parse(&mut reader).map_err(|e| ValueTextError::Parse(format!("{:?}", e.code)))?);
-    if !is_eof_blank(&next.0, text) {
-        return Err(ValueTextError::InvalidFormat(
-            "unexpected trailing data".to_string(),
-        ));
-    }
-    decode_value(&node.0).map_err(ValueTextError::InvalidFormat)
+    };
+    decode_value(root).map_err(ValueTextError::InvalidFormat)
 }
 
-/// A parsed tree that [`free_node`] frees when it drops, so a tree of any
-/// depth is freed without recursion on every return path.
-struct OwnedNode<'e>(Node<'e>);
-
-impl Drop for OwnedNode<'_> {
-    fn drop(&mut self) {
-        free_node(std::mem::take(&mut self.0));
-    }
+/// A container a text walk is inside, resumed after each child: the
+/// children still to write and the text that closes it.
+pub(crate) struct Level<'a> {
+    pub(crate) children: Children<'a>,
+    pub(crate) close: &'static str,
+    pub(crate) spaced: bool,
 }
 
-/// Frees a parsed tree on a walk of the traversal engine: each node gives up
-/// its children, discards included, before it drops, so the drop glue of
-/// `Node` never recurses.
-pub(crate) fn free_node(node: Node<'_>) {
-    let mut walk: Traversal<Node<'_>, Infallible> = Traversal::new();
-    walk.enter(node);
+/// How one stored-text format writes values, for [`write_with`].
+pub(crate) trait ValueWriter<'a> {
+    /// Writes `v` when its text has no children to visit and returns
+    /// `None`, or writes its opening and returns the level that the walk
+    /// finishes.
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>>;
+
+    /// Writes the key of a map entry, before its value.
+    fn entry_key(&mut self, out: &mut String, key: &Key);
+
+    /// Writes the name of a record field, before its value.
+    fn field_name(&mut self, out: &mut String, name: &str);
+}
+
+/// Writes `v` in `writer`'s text form on a walk of the traversal engine, so
+/// a value nested at any depth is written with no stack per level.
+pub(crate) fn write_with<'a>(out: &mut String, v: &'a Value, writer: &mut impl ValueWriter<'a>) {
+    let mut walk: Traversal<Level<'a>, Infallible> = Traversal::new();
+    walk.enter_all(writer.open(out, v));
     while let Some(event) = walk.next() {
-        let mut node = match event {
-            Event::Enter(node) => node,
+        let mut level = match event {
+            Event::Enter(level) => level,
             Event::Exit(never) => match never {},
         };
-        let mut discards = std::mem::take(&mut node.leading_discards);
-        match &mut node.kind {
-            NodeKind::Vector(items, trailing)
-            | NodeKind::List(items, trailing)
-            | NodeKind::Set(items, trailing) => {
-                std::mem::take(items)
-                    .into_iter()
-                    .for_each(|n| walk.enter(n));
-                discards.append(trailing);
-            }
-            NodeKind::Map(entries, trailing) => {
-                for (key, value) in std::mem::take(entries) {
-                    walk.enter(key);
-                    walk.enter(value);
-                }
-                discards.append(trailing);
-            }
-            NodeKind::Tagged(_, _, inner) => walk.enter(std::mem::take(&mut **inner)),
-            _ => {}
-        }
-        discards
-            .into_iter()
-            .for_each(|discard| walk.enter(discard.0));
-    }
-}
-
-/// A container an EDN writer is inside, resumed after each child.
-struct Written<'a> {
-    children: Children<'a>,
-    close: char,
-    spaced: bool,
-}
-
-/// Writes `v` in its EDN text form on a walk of the traversal engine, so a
-/// value nested at any depth is written with no stack per level.
-pub(crate) fn write_value(out: &mut String, v: &Value) {
-    let mut walk: Traversal<Written<'_>, Infallible> = Traversal::new();
-    write_level(out, v, &mut walk);
-    while let Some(event) = walk.next() {
-        let mut written = match event {
-            Event::Enter(written) => written,
-            Event::Exit(never) => match never {},
-        };
-        let Some(child) = written.children.next() else {
-            out.push(written.close);
+        let Some(child) = level.children.next() else {
+            out.push_str(level.close);
             continue;
         };
-        if written.spaced {
+        if level.spaced {
             out.push(' ');
         }
         match child {
             Child::Item(_) => {}
             Child::Entry(key, _) => {
-                write_key(out, key);
+                writer.entry_key(out, key);
                 out.push(' ');
             }
             Child::Field(name, _) => {
-                write_record_key(out, name);
+                writer.field_name(out, name);
                 out.push(' ');
             }
         }
-        walk.enter(Written {
+        walk.enter(Level {
             spaced: true,
-            ..written
+            ..level
         });
-        write_level(out, child.value(), &mut walk);
+        walk.enter_all(writer.open(out, child.value()));
     }
 }
 
-/// Writes `v` when it has no children, or its opening and schedules its
-/// children on `walk`.
-fn write_level<'a>(out: &mut String, v: &'a Value, walk: &mut Traversal<Written<'a>, Infallible>) {
+/// The value text form: functions and pipes are written as `nil`.
+pub(crate) struct ValueText;
+
+impl<'a> ValueWriter<'a> for ValueText {
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
+        open_value_text(out, v)
+    }
+
+    fn entry_key(&mut self, out: &mut String, key: &Key) {
+        write_key(out, key);
+    }
+
+    fn field_name(&mut self, out: &mut String, name: &str) {
+        write_record_key(out, name);
+    }
+}
+
+/// Writes `v` in its EDN text form.
+pub(crate) fn write_value(out: &mut String, v: &Value) {
+    write_with(out, v, &mut ValueText);
+}
+
+/// Opens `v` in the value text form, which writes functions and pipes as
+/// `nil`.
+pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Level<'a>> {
     let (close, spaced) = match v {
-        Value::Int(n) => return out.push_str(&n.to_string()),
-        Value::Float(x) => return write_float(out, *x),
-        Value::Bool(b) => return out.push_str(if *b { "true" } else { "false" }),
-        Value::Text(s) => return write_str(out, s),
-        Value::Char(c) => return write_char(out, *c),
-        Value::Unit => return out.push_str("unit"),
-        Value::Option(None) | Value::Func(_) => return out.push_str("nil"),
+        Value::Int(n) => {
+            out.push_str(&n.to_string());
+            return None;
+        }
+        Value::Float(x) => {
+            write_float(out, *x);
+            return None;
+        }
+        Value::Bool(b) => {
+            out.push_str(if *b { "true" } else { "false" });
+            return None;
+        }
+        Value::Text(s) => {
+            write_str(out, s);
+            return None;
+        }
+        Value::Char(c) => {
+            write_char(out, *c);
+            return None;
+        }
+        Value::Unit => {
+            out.push_str("unit");
+            return None;
+        }
+        Value::Option(None) | Value::Func(_) => {
+            out.push_str("nil");
+            return None;
+        }
         #[cfg(feature = "pipe")]
-        Value::Pipe(_) => return out.push_str("nil"),
+        Value::Pipe(_) => {
+            out.push_str("nil");
+            return None;
+        }
         Value::Set(s) => {
             out.push_str("#{");
             for (i, k) in s.iter().enumerate() {
@@ -177,11 +181,12 @@ fn write_level<'a>(out: &mut String, v: &'a Value, walk: &mut Traversal<Written<
                 }
                 write_key(out, k);
             }
-            return out.push('}');
+            out.push('}');
+            return None;
         }
         Value::Option(Some(_)) => {
             out.push_str("(some ");
-            (')', false)
+            (")", false)
         }
         Value::Variant(variant) => {
             out.push_str("(variant ");
@@ -189,35 +194,34 @@ fn write_level<'a>(out: &mut String, v: &'a Value, walk: &mut Traversal<Written<
             out.push(' ');
             write_str(out, &variant.tag);
             if variant.payload.is_none() {
-                return out.push(')');
+                out.push(')');
+                return None;
             }
-            (')', true)
+            (")", true)
         }
         Value::List(_) => {
             out.push('[');
-            (']', false)
+            ("]", false)
         }
         Value::Map(_) | Value::Record(_) => {
             out.push('{');
-            ('}', false)
+            ("}", false)
         }
         Value::Tuple(_) => {
             out.push_str("(tuple");
-            (')', true)
+            (")", true)
         }
     };
-    if let Some(children) = v.children() {
-        walk.enter(Written {
-            children,
-            close,
-            spaced,
-        });
-    }
+    v.children().map(|children| Level {
+        children,
+        close,
+        spaced,
+    })
 }
 
 /// A step of a decode walk: a node to read, or a check placed so that the
 /// walk reports the error a left-to-right reading meets first.
-enum Read<'a, 'e> {
+pub(crate) enum Read<'a, 'e> {
     Node(&'a Node<'e>),
     NotRecordKey(&'a Node<'e>),
     Key(&'static str),
@@ -226,7 +230,7 @@ enum Read<'a, 'e> {
 
 /// A container a decode walk builds from the values its children left on
 /// the output stack, once they are all read.
-enum Build {
+pub(crate) enum Build {
     List(usize),
     Tuple(usize),
     Set(usize),
@@ -238,34 +242,60 @@ enum Build {
         tag: String,
         payload: bool,
     },
+    #[cfg(feature = "io")]
+    Closure {
+        chunk_id: u32,
+        captures: usize,
+    },
 }
 
-/// Reads a value from its parsed EDN form on a walk of the traversal engine:
+pub(crate) type DecodeWalk<'a, 'e> = Traversal<Read<'a, 'e>, Build>;
+
+/// How one stored-text format reads values, for [`decode_with`].
+pub(crate) trait ValueReader<'a, 'e> {
+    type Error;
+
+    /// The error for a form this format cannot read.
+    fn invalid(&self, message: String) -> Self::Error;
+
+    /// Reads `node` when it has no children, or schedules its children and
+    /// its build on `walk` and returns `None`.
+    fn level(
+        &self,
+        node: &'a Node<'e>,
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Result<Option<Value>, Self::Error>;
+}
+
+/// Reads a value from its parsed form on a walk of the traversal engine:
 /// each container schedules its children and an exit that builds it from
 /// their values, so a form nested at any depth is read with no stack per
 /// level. The error is the first one met reading left to right.
-pub(crate) fn decode_value(node: &Node) -> Result<Value, String> {
-    let mut walk: Traversal<Read<'_, '_>, Build> = Traversal::new();
+pub(crate) fn decode_with<'a, 'e, R: ValueReader<'a, 'e>>(
+    node: &'a Node<'e>,
+    reader: &R,
+) -> Result<Value, R::Error> {
+    let mut walk: DecodeWalk<'a, 'e> = Traversal::new();
     let mut built = Vec::new();
     walk.enter(Read::Node(node));
     while let Some(event) = walk.next() {
         match event {
             Event::Enter(Read::Node(node)) => {
-                if let Some(value) = read_level(node, &mut walk)? {
+                if let Some(value) = reader.level(node, &mut walk)? {
                     built.push(value);
                 }
             }
             Event::Enter(Read::NotRecordKey(key)) => {
                 if decode_record_key(key).is_some() {
-                    return Err("mixed record and map keys".to_string());
+                    return Err(reader.invalid("mixed record and map keys".to_string()));
                 }
             }
             Event::Enter(Read::Key(invalid)) => {
                 if built.last().and_then(Value::key).is_none() {
-                    return Err(invalid.to_string());
+                    return Err(reader.invalid(invalid.to_string()));
                 }
             }
-            Event::Enter(Read::Fail(error)) => return Err(error),
+            Event::Enter(Read::Fail(error)) => return Err(reader.invalid(error)),
             Event::Exit(build) => {
                 let value = build.finish(&mut built);
                 built.push(value);
@@ -275,23 +305,88 @@ pub(crate) fn decode_value(node: &Node) -> Result<Value, String> {
     Ok(built.pop().unwrap_or_else(Value::nil))
 }
 
-/// Reads `node` when it has no children, or schedules its children and its
-/// build on `walk` and returns `None`.
-fn read_level<'a, 'e>(
+/// A dialect of the EDN value form: value text, or the runtime values of an
+/// IO cache, which add list forms of their own.
+pub(crate) trait EdnDialect<'a, 'e>: ValueReader<'a, 'e> {
+    /// The error for a list form that is none of the dialect's.
+    const UNSUPPORTED_LIST: &'static str;
+    /// The error for a form that is no value at all.
+    const UNSUPPORTED_VALUE: &'static str;
+
+    /// Reads a list form `(head args...)` this dialect adds, or `None` when
+    /// `head` and `args` are not one.
+    fn head_form(
+        &self,
+        head: &str,
+        args: &'a [Node<'e>],
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Option<Result<Option<Value>, Self::Error>>;
+}
+
+impl<'a, 'e> ValueReader<'a, 'e> for ValueText {
+    type Error = String;
+
+    fn invalid(&self, message: String) -> String {
+        message
+    }
+
+    fn level(
+        &self,
+        node: &'a Node<'e>,
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Result<Option<Value>, String> {
+        read_edn_level(self, node, walk)
+    }
+}
+
+impl<'a, 'e> EdnDialect<'a, 'e> for ValueText {
+    const UNSUPPORTED_LIST: &'static str =
+        "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])";
+    const UNSUPPORTED_VALUE: &'static str = "unsupported value form";
+
+    fn head_form(
+        &self,
+        _head: &str,
+        _args: &'a [Node<'e>],
+        _walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Option<Result<Option<Value>, String>> {
+        None
+    }
+}
+
+/// Reads a value from its parsed value text form.
+pub(crate) fn decode_value(node: &Node) -> Result<Value, String> {
+    decode_with(node, &ValueText)
+}
+
+/// Reads `node` in `dialect`'s EDN value form when it has no children, or
+/// schedules its children and its build on `walk` and returns `None`.
+pub(crate) fn read_edn_level<'a, 'e, D: EdnDialect<'a, 'e>>(
+    dialect: &D,
     node: &'a Node<'e>,
-    walk: &mut Traversal<Read<'a, 'e>, Build>,
-) -> Result<Option<Value>, String> {
+    walk: &mut DecodeWalk<'a, 'e>,
+) -> Result<Option<Value>, D::Error> {
+    let invalid = |message: &str| dialect.invalid(message.to_string());
     let value = match &node.kind {
         NodeKind::Int(n) => Value::Int(*n),
         NodeKind::Double(x) if x.0.is_finite() => Value::Float(x.0),
-        NodeKind::Double(_) => return Err("float must be finite".to_string()),
+        NodeKind::Double(_) => return Err(invalid("float must be finite")),
         NodeKind::Bool(b) => Value::Bool(*b),
-        NodeKind::Str(s) => Value::Text(Arc::from(unescape_str(s).map_err(str::to_string)?)),
+        NodeKind::Str(s) => Value::Text(Arc::from(unescape_str(s).map_err(invalid)?)),
         NodeKind::Char(c) => Value::Char(*c),
         NodeKind::Symbol("unit") => Value::Unit,
         NodeKind::Nil => Value::nil(),
         NodeKind::List(children, _) => {
-            schedule_list_form(children, walk)?;
+            if let [Node {
+                kind: NodeKind::Symbol(head),
+                ..
+            }, args @ ..] = children.as_slice()
+            {
+                if let Some(read) = dialect.head_form(head, args, walk) {
+                    return read;
+                }
+            }
+            schedule_list_form(children, walk).map_err(|_| invalid(D::UNSUPPORTED_LIST))?;
             return Ok(None);
         }
         NodeKind::Vector(items, _) => {
@@ -299,7 +394,7 @@ fn read_level<'a, 'e>(
             walk.enter_all(items.iter().map(Read::Node));
             return Ok(None);
         }
-        NodeKind::Map(pairs, _) => return schedule_map_form(pairs, walk),
+        NodeKind::Map(pairs, _) => return Ok(schedule_map_form(pairs, walk)),
         NodeKind::Set(items, _) => {
             walk.exit(Build::Set(items.len()));
             walk.enter_all(
@@ -309,54 +404,59 @@ fn read_level<'a, 'e>(
             );
             return Ok(None);
         }
-        _ => return Err("unsupported value form".to_string()),
+        _ => return Err(invalid(D::UNSUPPORTED_VALUE)),
     };
     Ok(Some(value))
 }
 
+/// Schedules `(some v)`, `(tuple ...)` or `(variant ...)`; a malformed tuple
+/// or variant schedules its error, and any other list is `Err`.
 fn schedule_list_form<'a, 'e>(
     children: &'a [Node<'e>],
-    walk: &mut Traversal<Read<'a, 'e>, Build>,
-) -> Result<(), String> {
+    walk: &mut DecodeWalk<'a, 'e>,
+) -> Result<(), ()> {
     match children {
         [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
             walk.exit(Build::Some);
             walk.enter(Read::Node(inner));
         }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
-            let items = decode_tuple_items(items).map_err(str::to_string)?;
-            walk.exit(Build::Tuple(items.len()));
-            walk.enter_all(items.iter().map(Read::Node));
+            match decode_tuple_items(items) {
+                Ok(items) => {
+                    walk.exit(Build::Tuple(items.len()));
+                    walk.enter_all(items.iter().map(Read::Node));
+                }
+                Err(error) => walk.enter(Read::Fail(error.to_string())),
+            }
         }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
-            let (enum_name, tag, payload) = decode_variant_parts(items).map_err(str::to_string)?;
-            walk.exit(Build::Variant {
-                enum_name,
-                tag,
-                payload: payload.is_some(),
-            });
-            walk.enter_all(payload.map(Read::Node));
+            match decode_variant_parts(items) {
+                Ok((enum_name, tag, payload)) => {
+                    walk.exit(Build::Variant {
+                        enum_name,
+                        tag,
+                        payload: payload.is_some(),
+                    });
+                    walk.enter_all(payload.map(Read::Node));
+                }
+                Err(error) => walk.enter(Read::Fail(error.to_string())),
+            }
         }
-        _ => {
-            return Err(
-                "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])"
-                    .to_string(),
-            )
-        }
+        _ => return Err(()),
     }
     Ok(())
 }
 
 fn schedule_map_form<'a, 'e>(
     pairs: &'a [(Node<'e>, Node<'e>)],
-    walk: &mut Traversal<Read<'a, 'e>, Build>,
-) -> Result<Option<Value>, String> {
+    walk: &mut DecodeWalk<'a, 'e>,
+) -> Option<Value> {
     let Some((first_key, _)) = pairs.first() else {
-        return Ok(Some(Value::Map(imbl::OrdMap::new())));
+        return Some(Value::Map(imbl::OrdMap::new()));
     };
     if decode_record_key(first_key).is_some() {
         schedule_record(pairs, walk);
-        return Ok(None);
+        return None;
     }
     walk.exit(Build::Map(pairs.len()));
     walk.enter_all(pairs.iter().flat_map(|(key, value)| {
@@ -367,16 +467,13 @@ fn schedule_map_form<'a, 'e>(
             Read::Node(value),
         ]
     }));
-    Ok(None)
+    None
 }
 
 /// Schedules a record's values and its build, or, when a key is not a
 /// field name or repeats one, the values a left-to-right reading decodes
 /// before it meets that error and then the error.
-fn schedule_record<'a, 'e>(
-    pairs: &'a [(Node<'e>, Node<'e>)],
-    walk: &mut Traversal<Read<'a, 'e>, Build>,
-) {
+fn schedule_record<'a, 'e>(pairs: &'a [(Node<'e>, Node<'e>)], walk: &mut DecodeWalk<'a, 'e>) {
     let values =
         |pairs: &'a [(Node<'e>, Node<'e>)]| pairs.iter().map(|(_, value)| Read::Node(value));
     let mut names = Vec::with_capacity(pairs.len());
@@ -437,6 +534,13 @@ impl Build {
                 let payload = if payload { built.pop() } else { None };
                 Value::variant(enum_name, tag, payload)
             }
+            #[cfg(feature = "io")]
+            Build::Closure { chunk_id, captures } => {
+                Value::Func(crate::value::Func(crate::value::Callable::Closure {
+                    chunk_id,
+                    captures: Arc::new(take(built, captures)),
+                }))
+            }
         }
     }
 }
@@ -485,7 +589,7 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
     }
 }
 
-const ESCAPED_RECORD_KEY_TAG: &str = "klisp/key";
+pub(crate) const ESCAPED_RECORD_KEY_TAG: &str = "klisp/key";
 
 fn is_bare_record_key(key: &str) -> bool {
     let mut chars = key.chars();
@@ -541,19 +645,6 @@ pub(crate) fn decode_record_key(node: &Node<'_>) -> Option<String> {
     }
 }
 
-#[cfg(feature = "io")]
-pub(crate) fn write_tuple<T, F>(out: &mut String, items: &[T], mut write_item: F)
-where
-    F: FnMut(&mut String, &T),
-{
-    out.push_str("(tuple");
-    for item in items {
-        out.push(' ');
-        write_item(out, item);
-    }
-    out.push(')');
-}
-
 pub(crate) fn decode_tuple_items<'a, 'e>(
     items: &'a [Node<'e>],
 ) -> Result<&'a [Node<'e>], &'static str> {
@@ -561,27 +652,6 @@ pub(crate) fn decode_tuple_items<'a, 'e>(
         return Err("tuple value requires at least 2 elements");
     }
     Ok(items)
-}
-
-#[cfg(feature = "io")]
-pub(crate) fn write_variant<F>(
-    out: &mut String,
-    enum_name: &str,
-    tag: &str,
-    payload: Option<&crate::value::Value>,
-    mut write_val: F,
-) where
-    F: FnMut(&mut String, &crate::value::Value),
-{
-    out.push_str("(variant ");
-    write_str(out, enum_name);
-    out.push(' ');
-    write_str(out, tag);
-    if let Some(inner) = payload {
-        out.push(' ');
-        write_val(out, inner);
-    }
-    out.push(')');
 }
 
 pub(crate) fn decode_variant_parts<'a, 'e>(
@@ -648,19 +718,4 @@ pub(crate) fn unescape_str(s: &str) -> Result<String, &'static str> {
         }
     }
     Ok(out)
-}
-
-pub(crate) fn check_text_limits(
-    text: &str,
-    max_bytes: usize,
-    max_nesting: usize,
-) -> Result<(), bool> {
-    if text.len() > max_bytes {
-        return Err(false);
-    }
-    check_nesting(text, max_nesting).map_err(|_| true)
-}
-
-pub(crate) fn is_eof_blank(node: &Node<'_>, source: &str) -> bool {
-    matches!(node.kind, NodeKind::Nil) && is_blank(&source[node.span.0.ptr..node.span.1.ptr])
 }

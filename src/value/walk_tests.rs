@@ -3,10 +3,10 @@ use crate::edn_codec::{decode_record_key, decode_tuple_items, decode_variant_par
 #[cfg(feature = "pipe")]
 use crate::value_drop_tests::closure;
 use crate::value_drop_tests::{
-    nested, Kind, DEEP, DEEP_MAPS, ONE_DEEP_VALUE_AT_A_TIME, SMALL_STACK_BYTES,
+    nested, on_small_stack, on_stack, Kind, DEEP, DEEP_MAPS, ONE_DEEP_VALUE_AT_A_TIME,
 };
 use crate::value_eq_tests::corpus;
-use crate::{SourceLimits, ValueTextError};
+use crate::ValueTextError;
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader, Span};
 use std::sync::{MutexGuard, PoisonError};
 
@@ -22,28 +22,11 @@ const DATA_KINDS: &[Kind] = &[
 
 const REFERENCE_STACK_BYTES: usize = 64 * 1024 * 1024;
 const PRETTY_DEEP: usize = 250;
-const MAP_TEXT_DEEP: usize = 5_000;
 
 fn one_deep_value_at_a_time() -> MutexGuard<'static, ()> {
     ONE_DEEP_VALUE_AT_A_TIME
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-}
-
-fn on_small_stack<T: Send>(walk: impl FnOnce() -> T + Send) -> T {
-    on_stack(SMALL_STACK_BYTES, walk)
-}
-
-fn on_stack<T: Send>(bytes: usize, walk: impl FnOnce() -> T + Send) -> T {
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .name("value-walk".into())
-            .stack_size(bytes)
-            .spawn_scoped(scope, walk)
-            .expect("spawns a walk thread")
-            .join()
-            .expect("walks without overflowing its stack")
-    })
 }
 
 struct Forms {
@@ -193,47 +176,6 @@ fn given_values_of_every_kind_nested_a_million_deep_when_sized_on_a_256_kib_thre
     }
 }
 
-#[test]
-fn given_a_list_nested_a_million_deep_when_read_back_from_its_edn_text_on_a_256_kib_thread_then_it_round_trips(
-) {
-    assert_round_trips_through_text(DEEP, |_| Kind::List);
-}
-
-#[test]
-fn given_every_list_kind_nested_100000_deep_when_read_back_from_its_edn_text_on_a_256_kib_thread_then_it_round_trips(
-) {
-    for kind in [Kind::ListTail, Kind::Tuple, Kind::Option, Kind::Variant] {
-        assert_round_trips_through_text(DEEP_MAPS, move |_| kind);
-    }
-    assert_round_trips_through_text(DEEP_MAPS, |level| {
-        [Kind::List, Kind::Tuple, Kind::Option, Kind::Variant][level % 4]
-    });
-}
-
-#[test]
-fn given_maps_and_records_nested_5000_deep_when_read_back_from_their_edn_text_on_a_256_kib_thread_then_they_round_trip(
-) {
-    assert_round_trips_through_text(MAP_TEXT_DEEP, |_| Kind::Map);
-    assert_round_trips_through_text(MAP_TEXT_DEEP, |_| Kind::Record);
-    assert_round_trips_through_text(MAP_TEXT_DEEP, every_data_kind);
-}
-
-fn assert_round_trips_through_text(levels: usize, kind_at: impl Fn(usize) -> Kind + Send) {
-    let _one_at_a_time = one_deep_value_at_a_time();
-    let unbounded = SourceLimits {
-        max_bytes: usize::MAX,
-        max_nesting: usize::MAX,
-        ..SourceLimits::default()
-    };
-    let equal = on_small_stack(move || {
-        let value = nested(levels, Value::Int(1), kind_at);
-        let text = value.to_edn_text();
-        let read = Value::from_edn_text_with(&text, unbounded);
-        read.as_ref() == Ok(&value)
-    });
-    assert!(equal, "the value read back equals the value written");
-}
-
 fn node<'e>(kind: NodeKind<'e>) -> Node<'e> {
     Node::no_discards(kind, Span::default())
 }
@@ -270,7 +212,7 @@ fn given_record_and_map_nodes_nested_100000_deep_when_decoded_and_freed_on_a_256
         let equal = on_small_stack(move || {
             let tree = chain(DEEP_MAPS);
             let decoded = crate::edn_codec::decode_value(&tree);
-            crate::edn_codec::free_node(tree);
+            crate::stored_text::free_nodes([tree]);
             decoded == Ok(nested(DEEP_MAPS, Value::Int(1), |_| kind))
         });
         assert!(equal);
@@ -473,6 +415,10 @@ fn given_a_corpus_of_value_texts_when_read_then_values_and_errors_match_the_recu
         let expected = old_decode_value(&tree);
         assert_eq!(crate::edn_codec::decode_value(&tree), expected, "{text}");
         let read = Value::from_edn_text(&text);
+        if crate::stored_text::read_stored_form(&text).is_err() {
+            assert!(matches!(read, Err(ValueTextError::Parse(_))), "{text}");
+            continue;
+        }
         assert_eq!(
             read,
             expected.map_err(ValueTextError::InvalidFormat),

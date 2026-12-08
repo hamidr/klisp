@@ -710,20 +710,20 @@ class Value
     return variant_of(enum_name, tag, payload.raw());
   }
 
-  /// Reads one value from EDN text under the default source limits.
+  /// Reads one value from EDN text no longer than
+  /// `KLISP_DEFAULT_MAX_SOURCE_BYTES`, at any nesting depth: walk the value
+  /// with an explicit stack, not recursion.
   static result<Value> from_edn(std::string_view text) {
     return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
       return klisp_value_from_edn(text.data(), text.size(), out, error);
     });
   }
 
-  /// Reads one value from EDN text no longer than `max_bytes` and nesting no
-  /// deeper than `max_nesting`.
-  static result<Value> from_edn_with(std::string_view text, std::size_t max_bytes,
-                                     std::size_t max_nesting) {
+  /// Reads one value from EDN text no longer than `max_bytes`, at any
+  /// nesting depth.
+  static result<Value> from_edn_with(std::string_view text, std::size_t max_bytes) {
     return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
-      return klisp_value_from_edn_with(text.data(), text.size(), max_bytes, max_nesting, out,
-                                       error);
+      return klisp_value_from_edn_with(text.data(), text.size(), max_bytes, out, error);
     });
   }
 
@@ -1261,13 +1261,12 @@ class CompiledFn
     });
   }
 
-  /// Restores a function from artifact text no longer than `max_bytes` and
-  /// nesting no deeper than `max_nesting`.
-  static result<CompiledFn> from_artifact_text_with(std::string_view text, std::size_t max_bytes,
-                                                    std::size_t max_nesting) {
+  /// Restores a function from artifact text no longer than `max_bytes`.
+  static result<CompiledFn> from_artifact_text_with(std::string_view text,
+                                                    std::size_t max_bytes) {
     return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
-      return klisp_compiled_fn_from_artifact_text_with(text.data(), text.size(), max_bytes,
-                                                       max_nesting, out, error);
+      return klisp_compiled_fn_from_artifact_text_with(text.data(), text.size(), max_bytes, out,
+                                                       error);
     });
   }
 
@@ -1353,13 +1352,11 @@ inline result<std::string> artifact_expanded_text(std::string_view text) {
   });
 }
 
-/// `artifact_expanded_text` under custom source limits.
+/// `artifact_expanded_text` for text no longer than `max_bytes`.
 inline result<std::string> artifact_expanded_text_with(std::string_view text,
-                                                       std::size_t max_bytes,
-                                                       std::size_t max_nesting) {
+                                                       std::size_t max_bytes) {
   return detail::take_string([&](klisp_string **out, klisp_error **error) {
-    return klisp_artifact_expanded_text_with(text.data(), text.size(), max_bytes, max_nesting,
-                                             out, error);
+    return klisp_artifact_expanded_text_with(text.data(), text.size(), max_bytes, out, error);
   });
 }
 
@@ -1770,13 +1767,11 @@ class Journal
     });
   }
 
-  /// Reads a journal from text no longer than `max_bytes` and nesting no
-  /// deeper than `max_nesting`.
-  static result<Journal> from_text_with(std::string_view text, std::size_t max_bytes,
-                                        std::size_t max_nesting) {
+  /// Reads a journal from text no longer than `max_bytes`; its values may
+  /// nest at any depth.
+  static result<Journal> from_text_with(std::string_view text, std::size_t max_bytes) {
     return detail::make<Journal>([&](klisp_journal **out, klisp_error **error) {
-      return klisp_journal_from_text_with(text.data(), text.size(), max_bytes, max_nesting, out,
-                                          error);
+      return klisp_journal_from_text_with(text.data(), text.size(), max_bytes, out, error);
     });
   }
 
@@ -1916,13 +1911,11 @@ class IoCache
     });
   }
 
-  /// Restores a cache from text no longer than `max_bytes` and nesting no
-  /// deeper than `max_nesting`.
-  static result<IoCache> from_text_with(std::string_view text, std::size_t max_bytes,
-                                        std::size_t max_nesting) {
+  /// Restores a cache from text no longer than `max_bytes`; its values may
+  /// nest at any depth.
+  static result<IoCache> from_text_with(std::string_view text, std::size_t max_bytes) {
     return detail::make<IoCache>([&](klisp_io_cache **out, klisp_error **error) {
-      return klisp_io_cache_from_text_with(text.data(), text.size(), max_bytes, max_nesting,
-                                           out, error);
+      return klisp_io_cache_from_text_with(text.data(), text.size(), max_bytes, out, error);
     });
   }
 

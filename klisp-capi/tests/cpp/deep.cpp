@@ -81,15 +81,17 @@ static void given_a_value_nested_to_the_default_max_nesting_when_encoded_decoded
   CHECK(OK(nested(KLISP_DEFAULT_MAX_NESTING, all_kinds, 8).to_edn()) != edn);
 }
 
-static void given_text_one_level_past_the_default_max_nesting_when_read_then_it_is_refused_as_too_deep() {
+static void given_text_past_the_default_max_nesting_when_read_then_it_round_trips() {
   std::string edn = OK(nested(KLISP_DEFAULT_MAX_NESTING + 1, all_kinds, 7).to_edn());
-  auto refused = Value::from_edn(edn);
-  CHECK(!refused);
-  CHECK(refused.error().kind() == ErrorKind::ValueText);
-  CHECK(refused.error().message().find("nesting") != std::string_view::npos);
-  Value widened =
-      OK(Value::from_edn_with(edn, KLISP_DEFAULT_MAX_SOURCE_BYTES, KLISP_DEFAULT_MAX_NESTING + 1));
-  CHECK(OK(widened.to_edn()) == edn);
+  CHECK(OK(OK(Value::from_edn(edn)).to_edn()) == edn);
+}
+
+static void given_text_nested_a_hundred_thousand_deep_when_read_written_and_freed_then_it_round_trips() {
+  std::size_t levels = 100000;
+  std::string edn = std::string(levels, '[') + "1" + std::string(levels, ']');
+  CHECK(!Value::from_edn(edn));
+  Value read = OK(Value::from_edn_with(edn, edn.size()));
+  CHECK(OK(read.to_edn()) == edn);
 }
 
 static void given_a_value_nested_to_the_default_max_nesting_when_offered_as_a_map_key_or_set_item_then_it_is_refused() {
@@ -104,9 +106,7 @@ static void given_a_value_nested_to_the_default_max_nesting_when_offered_as_a_ma
   Value valued = OK(Value::map({{text, deep}, {OK(Value::text("j")), deep}}));
   std::string edn = OK(valued.to_edn());
   CHECK(OK(OK(valued.entry(1)).second.to_edn()) == OK(deep.to_edn()));
-  auto refused = Value::from_edn(edn);
-  CHECK(!refused);
-  CHECK(refused.error().kind() == ErrorKind::ValueText);
+  CHECK(OK(OK(Value::from_edn(edn)).to_edn()) == edn);
 }
 
 static void given_values_as_deep_as_a_declaration_can_type_when_passed_and_compared_in_klisp_then_equality_holds() {
@@ -147,7 +147,8 @@ static void given_source_nested_to_the_default_max_nesting_when_declared_and_cal
 
 int main() {
   RUN(given_a_value_nested_to_the_default_max_nesting_when_encoded_decoded_and_dropped_then_it_round_trips);
-  RUN(given_text_one_level_past_the_default_max_nesting_when_read_then_it_is_refused_as_too_deep);
+  RUN(given_text_past_the_default_max_nesting_when_read_then_it_round_trips);
+  RUN(given_text_nested_a_hundred_thousand_deep_when_read_written_and_freed_then_it_round_trips);
   RUN(given_a_value_nested_to_the_default_max_nesting_when_offered_as_a_map_key_or_set_item_then_it_is_refused);
   RUN(given_values_as_deep_as_a_declaration_can_type_when_passed_and_compared_in_klisp_then_equality_holds);
   RUN(given_recursion_to_the_default_max_depth_when_called_then_it_returns_and_one_more_level_fails);

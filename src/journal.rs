@@ -1,10 +1,9 @@
-use crate::edn_codec::{
-    check_text_limits, find_field, is_eof_blank, unescape_str, write_str, write_value,
-};
+use crate::edn_codec::{find_field, unescape_str, write_str, write_value};
 use crate::io::Journal;
+use crate::stored_text::{read_stored_form, StoredTextError};
 use crate::syntax::SourceLimits;
 use crate::value::Value;
-use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
+use clojure_reader::parse::{Node, NodeKind};
 use std::fmt;
 
 const JOURNAL_VERSION: i64 = 2;
@@ -13,7 +12,6 @@ const JOURNAL_VERSION: i64 = 2;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JournalError {
     TooLarge,
-    TooDeep,
     Parse(String),
     UnsupportedVersion(i64),
     InvalidFormat(String),
@@ -23,7 +21,6 @@ impl fmt::Display for JournalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             JournalError::TooLarge => write!(f, "journal exceeds maximum byte length"),
-            JournalError::TooDeep => write!(f, "journal exceeds maximum nesting depth"),
             JournalError::Parse(msg) => write!(f, "journal parse error: {msg}"),
             JournalError::UnsupportedVersion(v) => {
                 write!(f, "unsupported journal format version {v}")
@@ -72,26 +69,24 @@ pub(crate) fn from_text(text: &str) -> Result<Journal, JournalError> {
 }
 
 pub(crate) fn from_text_with(text: &str, limits: SourceLimits) -> Result<Journal, JournalError> {
-    check_text_limits(text, limits.max_bytes, limits.max_nesting).map_err(|deep| {
-        if deep {
-            JournalError::TooDeep
-        } else {
-            JournalError::TooLarge
+    if text.len() > limits.max_bytes {
+        return Err(JournalError::TooLarge);
+    }
+    let form = read_stored_form(text).map_err(|e| match e {
+        StoredTextError::Parse(code) => JournalError::Parse(code),
+        StoredTextError::Trailing => {
+            JournalError::InvalidFormat("unexpected trailing data".to_string())
         }
     })?;
-    let mut reader = SourceReader::new(text);
-    let node = parse(&mut reader).map_err(|e| JournalError::Parse(format!("{:?}", e.code)))?;
-    let next = parse(&mut reader).map_err(|e| JournalError::Parse(format!("{:?}", e.code)))?;
-    if !is_eof_blank(&next, text) {
-        return Err(JournalError::InvalidFormat(
-            "unexpected trailing data".to_string(),
-        ));
-    }
-    decode_root(&node)
+    decode_root(form.root())
 }
 
-fn decode_root(node: &Node) -> Result<Journal, JournalError> {
-    let NodeKind::Map(pairs, _) = &node.kind else {
+fn decode_root(node: Option<&Node>) -> Result<Journal, JournalError> {
+    let Some(Node {
+        kind: NodeKind::Map(pairs, _),
+        ..
+    }) = node
+    else {
         return Err(JournalError::InvalidFormat(
             "root must be a map".to_string(),
         ));
