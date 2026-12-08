@@ -12,6 +12,7 @@ mod eval;
 mod guide_doctests;
 #[cfg(feature = "io")]
 mod io;
+mod ir;
 #[cfg(feature = "io")]
 mod journal;
 mod lower;
@@ -39,6 +40,8 @@ mod effects_tests;
 mod free_symbols_tests;
 #[cfg(all(test, feature = "io"))]
 mod io_tests;
+#[cfg(test)]
+mod ir_tests;
 #[cfg(test)]
 mod lower_tests;
 #[cfg(all(test, feature = "macros"))]

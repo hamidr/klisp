@@ -1648,16 +1648,10 @@ fn free_syms(
 }
 
 fn sample_enum_aliases() -> crate::lower::TypeAliases {
-    let mut variants = std::collections::BTreeMap::new();
-    variants.insert(std::sync::Arc::from("Ok"), None);
-    variants.insert(std::sync::Arc::from("Err"), Some(Hint::Text));
     let mut aliases = crate::lower::TypeAliases::new();
-    aliases.insert(
-        std::sync::Arc::from("Status"),
-        Hint::Enum(
-            std::sync::Arc::from("Status"),
-            std::sync::Arc::new(variants),
-        ),
+    aliases.insert_test_enum(
+        "Status",
+        &[("Ok", None), ("Err", Some(crate::ir::HintNode::Text))],
     );
     aliases
 }

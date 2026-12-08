@@ -1,7 +1,5 @@
 use crate::syntax::SymbolOrigin;
 use std::collections::BTreeMap;
-#[cfg(feature = "modules")]
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// 1-based line and column position in a klisp source.
@@ -116,56 +114,12 @@ pub enum Hint {
     Pipe(Box<Hint>),
 }
 
-impl Hint {
-    pub(crate) fn is_key_type(&self) -> bool {
-        matches!(self, Hint::Int | Hint::Bool | Hint::Text)
-    }
-
-    pub(crate) fn contains_open_record(&self) -> bool {
-        match self {
-            Hint::OpenRecord(_) => true,
-            Hint::Option(h) | Hint::List(h) | Hint::Set(h) => h.contains_open_record(),
-            Hint::Map(k, v) => k.contains_open_record() || v.contains_open_record(),
-            Hint::Tuple(hs) => hs.iter().any(Hint::contains_open_record),
-            Hint::Record(fields) => fields.values().any(Hint::contains_open_record),
-            Hint::Enum(_, variants) => variants.values().flatten().any(Hint::contains_open_record),
-            #[cfg(feature = "pipe")]
-            Hint::Pipe(h) => h.contains_open_record(),
-            Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Char | Hint::Unit => false,
-        }
-    }
-
-    #[cfg(feature = "modules")]
-    pub(crate) fn is_concrete_boundary(&self) -> bool {
-        match self {
-            Hint::Int | Hint::Float | Hint::Text | Hint::Bool | Hint::Unit => true,
-            Hint::Char | Hint::OpenRecord(_) => false,
-            #[cfg(feature = "pipe")]
-            Hint::Pipe(_) => false,
-            Hint::Option(h) | Hint::List(h) | Hint::Set(h) => h.is_concrete_boundary(),
-            Hint::Map(k, v) => k.is_concrete_boundary() && v.is_concrete_boundary(),
-            Hint::Tuple(hs) => hs.iter().all(Hint::is_concrete_boundary),
-            Hint::Record(fields) => fields.values().all(Hint::is_concrete_boundary),
-            Hint::Enum(_, variants) => variants.values().flatten().all(Hint::is_concrete_boundary),
-        }
-    }
-}
-
 #[cfg(feature = "modules")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SigEffectRow {
     pub io: bool,
     pub fails: Vec<SigType>,
     pub tail: Option<Arc<str>>,
-}
-
-#[cfg(feature = "modules")]
-impl SigEffectRow {
-    pub(crate) fn collect_effect_vars(&self, out: &mut BTreeSet<Arc<str>>) {
-        if let Some(t) = &self.tail {
-            out.insert(Arc::clone(t));
-        }
-    }
 }
 
 #[cfg(feature = "modules")]
@@ -189,162 +143,6 @@ pub enum SigType {
     #[cfg(feature = "pipe")]
     Pipe(Box<SigType>),
     Fn(Vec<SigType>, Box<SigType>, SigEffectRow),
-}
-
-#[cfg(feature = "modules")]
-impl SigType {
-    pub(crate) fn from_hint(h: &Hint) -> Self {
-        match h {
-            Hint::Int => SigType::Int,
-            Hint::Float => SigType::Float,
-            Hint::Text => SigType::Text,
-            Hint::Bool => SigType::Bool,
-            Hint::Char => SigType::Char,
-            Hint::Unit => SigType::Unit,
-            Hint::Option(inner) => SigType::Option(Box::new(Self::from_hint(inner))),
-            Hint::List(inner) => SigType::List(Box::new(Self::from_hint(inner))),
-            Hint::Map(k, v) => {
-                SigType::Map(Box::new(Self::from_hint(k)), Box::new(Self::from_hint(v)))
-            }
-            Hint::Set(k) => SigType::Set(Box::new(Self::from_hint(k))),
-            Hint::Tuple(items) => SigType::Tuple(items.iter().map(Self::from_hint).collect()),
-            Hint::Record(fields) => SigType::Record(
-                fields
-                    .iter()
-                    .map(|(k, v)| (Arc::clone(k), Self::from_hint(v)))
-                    .collect(),
-            ),
-            Hint::OpenRecord(fields) => SigType::OpenRecord(
-                fields
-                    .iter()
-                    .map(|(k, v)| (Arc::clone(k), Self::from_hint(v)))
-                    .collect(),
-            ),
-            Hint::Enum(name, variants) => SigType::Enum(Arc::clone(name), Arc::clone(variants)),
-            #[cfg(feature = "pipe")]
-            Hint::Pipe(inner) => SigType::Pipe(Box::new(Self::from_hint(inner))),
-        }
-    }
-
-    pub(crate) fn is_key_type(&self) -> bool {
-        matches!(self, SigType::Int | SigType::Bool | SigType::Text)
-    }
-
-    pub(crate) fn contains_open_record(&self) -> bool {
-        match self {
-            SigType::OpenRecord(_) => true,
-            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.contains_open_record(),
-            SigType::Map(k, v) => k.contains_open_record() || v.contains_open_record(),
-            SigType::Tuple(hs) => hs.iter().any(SigType::contains_open_record),
-            SigType::Record(fields) => fields.values().any(SigType::contains_open_record),
-            SigType::Enum(_, variants) => {
-                variants.values().flatten().any(Hint::contains_open_record)
-            }
-            #[cfg(feature = "pipe")]
-            SigType::Pipe(h) => h.contains_open_record(),
-            SigType::Fn(args, ret, _) => {
-                args.iter().any(SigType::contains_open_record) || ret.contains_open_record()
-            }
-            SigType::Int
-            | SigType::Float
-            | SigType::Text
-            | SigType::Bool
-            | SigType::Char
-            | SigType::Unit
-            | SigType::Var(_) => false,
-        }
-    }
-
-    pub(crate) fn is_concrete_boundary(&self) -> bool {
-        match self {
-            SigType::Int | SigType::Float | SigType::Text | SigType::Bool | SigType::Unit => true,
-            SigType::Char | SigType::Var(_) | SigType::OpenRecord(_) | SigType::Fn(..) => false,
-            #[cfg(feature = "pipe")]
-            SigType::Pipe(_) => false,
-            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.is_concrete_boundary(),
-            SigType::Map(k, v) => k.is_concrete_boundary() && v.is_concrete_boundary(),
-            SigType::Tuple(hs) => hs.iter().all(SigType::is_concrete_boundary),
-            SigType::Record(fields) => fields.values().all(SigType::is_concrete_boundary),
-            SigType::Enum(_, variants) => {
-                variants.values().flatten().all(Hint::is_concrete_boundary)
-            }
-        }
-    }
-
-    pub(crate) fn collect_type_vars(&self, out: &mut BTreeSet<Arc<str>>) {
-        match self {
-            SigType::Var(name) => {
-                out.insert(Arc::clone(name));
-            }
-            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.collect_type_vars(out),
-            SigType::Map(k, v) => {
-                k.collect_type_vars(out);
-                v.collect_type_vars(out);
-            }
-            SigType::Tuple(hs) => {
-                for h in hs {
-                    h.collect_type_vars(out);
-                }
-            }
-            SigType::Record(fields) | SigType::OpenRecord(fields) => {
-                for v in fields.values() {
-                    v.collect_type_vars(out);
-                }
-            }
-            #[cfg(feature = "pipe")]
-            SigType::Pipe(h) => h.collect_type_vars(out),
-            SigType::Fn(args, ret, _) => {
-                for a in args {
-                    a.collect_type_vars(out);
-                }
-                ret.collect_type_vars(out);
-            }
-            SigType::Int
-            | SigType::Float
-            | SigType::Text
-            | SigType::Bool
-            | SigType::Char
-            | SigType::Unit
-            | SigType::Enum(..) => {}
-        }
-    }
-
-    pub(crate) fn collect_effect_vars(&self, out: &mut BTreeSet<Arc<str>>) {
-        match self {
-            SigType::Option(h) | SigType::List(h) | SigType::Set(h) => h.collect_effect_vars(out),
-            SigType::Map(k, v) => {
-                k.collect_effect_vars(out);
-                v.collect_effect_vars(out);
-            }
-            SigType::Tuple(hs) => {
-                for h in hs {
-                    h.collect_effect_vars(out);
-                }
-            }
-            SigType::Record(fields) | SigType::OpenRecord(fields) => {
-                for v in fields.values() {
-                    v.collect_effect_vars(out);
-                }
-            }
-            #[cfg(feature = "pipe")]
-            SigType::Pipe(h) => h.collect_effect_vars(out),
-            SigType::Fn(args, ret, eff) => {
-                for a in args {
-                    a.collect_effect_vars(out);
-                }
-                ret.collect_effect_vars(out);
-                eff.collect_effect_vars(out);
-            }
-            SigType::Int
-            | SigType::Float
-            | SigType::Text
-            | SigType::Bool
-            | SigType::Char
-            | SigType::Unit
-            | SigType::Var(_)
-            | SigType::Enum(..) => {}
-        }
-    }
 }
 
 #[cfg(feature = "modules")]
@@ -384,18 +182,4 @@ pub enum PatKind {
         variants: Arc<BTreeMap<Arc<str>, Option<Hint>>>,
         payload: Option<Box<Pat>>,
     },
-}
-
-impl Pat {
-    pub fn is_irrefutable(&self) -> bool {
-        match &self.kind {
-            PatKind::Wild | PatKind::Var(_, _) | PatKind::Unit => true,
-            PatKind::Tuple(pats) => pats.iter().all(Pat::is_irrefutable),
-            PatKind::Record(fields) => fields.iter().all(|(_, p)| p.is_irrefutable()),
-            PatKind::Variant {
-                variants, payload, ..
-            } => variants.len() == 1 && payload.as_deref().is_none_or(Pat::is_irrefutable),
-            _ => false,
-        }
-    }
 }
