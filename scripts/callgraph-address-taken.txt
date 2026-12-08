@@ -1,4 +1,3 @@
-address	<&klisp::ast::Pos as core::fmt::Debug>::fmt
 address	<&klisp::io::CommandSig as core::fmt::Debug>::fmt
 address	<&klisp::io::CommandType as core::fmt::Debug>::fmt
 address	<&klisp::signature::BoundaryType as core::fmt::Display>::fmt
@@ -37,7 +36,6 @@ address	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::v
 address	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, ()>>>::as_ptr
 address	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::as_ptr
 address	<alloc::vec::Vec<klisp::io::CommandType> as core::fmt::Debug>::fmt
-address	<core::option::Option<klisp::ast::Pos> as core::fmt::Debug>::fmt
 address	<hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::find::<hashbrown::map::equivalent_key<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ()>::{closure#0}>::{closure#0}
 address	<hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ()>::{closure#0}, hashbrown::map::make_hasher<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (), std::hash::random::RandomState>::{closure#0}>::{closure#0}
 address	<hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::reserve_rehash::<hashbrown::map::make_hasher<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (), std::hash::random::RandomState>::{closure#0}>::{closure#0}
@@ -59,7 +57,6 @@ address	<klisp::budget::Unlimited as klisp::budget::Budget>::release
 address	<klisp::budget::never_cancelled as core::ops::function::Fn<()>>::call
 address	<klisp::budget::never_cancelled as core::ops::function::FnMut<()>>::call_mut
 address	<klisp::budget::never_cancelled as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
-address	<klisp::diag::Diagnostic as core::fmt::Debug>::fmt
 address	<klisp::eval::VM_SCRATCH::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::RefCell<klisp::eval::VmScratch>>>,)>>::call_once
 address	<klisp::io::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>>,)>>::call_once
 address	<klisp::journal::JournalError as core::fmt::Display>::fmt
@@ -91,7 +88,6 @@ address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLo
 address	core::ptr::drop_glue::<<klisp::Dialect>::with_fs_loader<alloc::string::String>::{closure#0}>
 address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::io::CommandSig>>>
 address	core::ptr::drop_glue::<alloc::vec::Vec<klisp::io::CommandType>>
-address	core::ptr::drop_glue::<klisp::diag::Diagnostic>
 address	core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}>
 address	klisp_capi::guard::chain_quiet_hook::{closure#0}

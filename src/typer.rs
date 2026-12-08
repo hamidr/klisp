@@ -687,7 +687,12 @@ pub(crate) fn check_module_defs_with_limits(
         c.check_type_budget(ir.lambda(*lam_id).pos)?;
         if let Some(&defsig) = sigs.get(name) {
             let built =
-                sig_to_scheme_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo);
+                sig_to_scheme_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo)
+                    .map_err(|d| TypeError {
+                        msg: d.message,
+                        pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
+                        def_idx: Some(idx),
+                    })?;
             c.check_type_budget(ir.lambda(*lam_id).pos)?;
             if let Some(name_id) = def_name_ids[idx] {
                 c.defs.insert(name_id, built.scheme.clone());
@@ -723,7 +728,12 @@ pub(crate) fn check_module_defs_with_limits(
             if let Some(built) = sig_builds.get(&idx) {
                 let defsig = sigs[name];
                 let rigid =
-                    sig_to_rigid_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo);
+                    sig_to_rigid_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo)
+                        .map_err(|d| TypeError {
+                            msg: d.message,
+                            pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
+                            def_idx: Some(idx),
+                        })?;
                 #[cfg(feature = "io")]
                 if !rigid.rigid_rows.is_empty() {
                     if let Some(name_id) = def_name_ids[idx] {

@@ -1,7 +1,10 @@
 use super::Scheme;
+use crate::ast::Pos;
+use crate::diag::Diagnostic;
 use crate::ir::{
-    resolve_enum_into_arena, resolve_hint_into_arena, DefSigIr, ExprId, ExprNode, IrArena,
-    LambdaId, PatId, PatNode, SigEffectRowId, SigTypeId, SigTypeNode, StrId, TypeDefEntry,
+    check_arena_budget, resolve_enum_into_arena, resolve_hint_into_arena, DefSigIr, ExprId,
+    ExprNode, IrArena, LambdaId, PatId, PatNode, SigEffectRowId, SigTypeId, SigTypeNode, StrId,
+    TypeDefEntry,
 };
 use crate::lower::TypeAliases;
 use crate::syntax::SymbolOrigin;
@@ -119,13 +122,15 @@ fn eval_sig_tasks(
     closed_memo: &mut BTreeMap<StrId, TypeId>,
     mode: &mut SigMode<'_>,
     mut tasks: Vec<SigTask>,
-) -> (Vec<TypeId>, Vec<EffectRowId>) {
+    pos: Pos,
+) -> Result<(Vec<TypeId>, Vec<EffectRowId>), Diagnostic> {
     let mut ty_vals: Vec<TypeId> = Vec::new();
     let mut eff_vals: Vec<EffectRowId> = Vec::new();
     let alias_ir = aliases.ir();
     let resolved = aliases.resolved();
 
     while let Some(task) = tasks.pop() {
+        check_arena_budget(&infer.arena, tasks.len(), pos)?;
         match task {
             SigTask::EnterType(id) => match ir.sig_type(id) {
                 SigTypeNode::Int => ty_vals.push(TypeId::INT),
@@ -153,12 +158,12 @@ fn eval_sig_tasks(
                                 infer,
                                 closed_memo,
                                 mode,
-                            );
+                            )?;
                             closed_memo.insert(alias_id, built);
                             built
                         }
                     } else {
-                        resolve_alias_entry(alias_ir, resolved, alias_id, infer, closed_memo, mode)
+                        resolve_alias_entry(alias_ir, resolved, alias_id, infer, closed_memo, mode)?
                     };
                     ty_vals.push(ty);
                 }
@@ -172,8 +177,7 @@ fn eval_sig_tasks(
                         arena,
                         closed_memo,
                         &mut || mode.alloc_row_var_with(&mut alloc),
-                    )
-                    .expect("known enum");
+                    )?;
                     ty_vals.push(ty);
                 }
                 SigTypeNode::Option(inner) | SigTypeNode::List(inner) | SigTypeNode::Set(inner) => {
@@ -312,7 +316,8 @@ fn eval_sig_tasks(
         }
     }
 
-    (ty_vals, eff_vals)
+    check_arena_budget(&infer.arena, 0, pos)?;
+    Ok((ty_vals, eff_vals))
 }
 
 fn resolve_alias_entry(
@@ -322,7 +327,7 @@ fn resolve_alias_entry(
     infer: &mut Infer,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
     mode: &mut SigMode<'_>,
-) -> TypeId {
+) -> Result<TypeId, Diagnostic> {
     let (arena, mut alloc) = infer.split_arena_var_alloc();
     match alias_ir.type_defs.get(&alias_id).expect("alias def") {
         TypeDefEntry::Alias { rhs, .. } => resolve_hint_into_arena(
@@ -333,8 +338,7 @@ fn resolve_alias_entry(
             arena,
             closed_memo,
             &mut || mode.alloc_row_var_with(&mut alloc),
-        )
-        .expect("resolved alias"),
+        ),
         TypeDefEntry::Enum { enum_id, .. } => resolve_enum_into_arena(
             alias_ir,
             alias_ir,
@@ -343,8 +347,7 @@ fn resolve_alias_entry(
             arena,
             closed_memo,
             &mut || mode.alloc_row_var_with(&mut alloc),
-        )
-        .expect("resolved enum"),
+        ),
     }
 }
 
@@ -354,7 +357,7 @@ pub(super) fn sig_to_scheme_ir(
     infer: &mut Infer,
     sig: DefSigIr,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
-) -> SigSchemeBuild {
+) -> Result<SigSchemeBuild, Diagnostic> {
     let mut var_map = BTreeMap::new();
     let mut quantified = BTreeSet::new();
     let mut row_vars = Vec::new();
@@ -378,11 +381,12 @@ pub(super) fn sig_to_scheme_ir(
         tasks.push(SigTask::EnterType(p));
     }
     let (mut ty_vals, mut eff_vals) =
-        eval_sig_tasks(ir, aliases, infer, closed_memo, &mut mode, tasks);
+        eval_sig_tasks(ir, aliases, infer, closed_memo, &mut mode, tasks, sig.pos)?;
     let ret = ty_vals.pop().expect("sig ret");
     let eff = eff_vals.pop().expect("sig eff");
     let fn_ty = infer.arena.intern_fn(&ty_vals, ret, eff);
-    SigSchemeBuild {
+    check_arena_budget(&infer.arena, 0, sig.pos)?;
+    Ok(SigSchemeBuild {
         scheme: Scheme {
             quantified,
             quantified_effects,
@@ -390,7 +394,7 @@ pub(super) fn sig_to_scheme_ir(
             ty: fn_ty,
         },
         row_vars,
-    }
+    })
 }
 
 pub(super) fn sig_to_rigid_ir(
@@ -399,7 +403,7 @@ pub(super) fn sig_to_rigid_ir(
     infer: &mut Infer,
     sig: DefSigIr,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
-) -> SigRigidBuild {
+) -> Result<SigRigidBuild, Diagnostic> {
     let mut skolems = BTreeMap::new();
     let mut rigid_rows = Vec::new();
     let mut rigid_effs = BTreeMap::new();
@@ -419,15 +423,15 @@ pub(super) fn sig_to_rigid_ir(
         tasks.push(SigTask::EnterType(p));
     }
     let (mut ty_vals, mut eff_vals) =
-        eval_sig_tasks(ir, aliases, infer, closed_memo, &mut mode, tasks);
+        eval_sig_tasks(ir, aliases, infer, closed_memo, &mut mode, tasks, sig.pos)?;
     let ret = ty_vals.pop().expect("rigid ret");
     let effects = eff_vals.pop().expect("rigid eff");
-    SigRigidBuild {
+    Ok(SigRigidBuild {
         params: ty_vals,
         ret,
         effects,
         rigid_rows,
-    }
+    })
 }
 
 pub(super) fn scc_order_ir(ir: &IrArena, defs: &[(Arc<str>, LambdaId)]) -> Vec<Vec<usize>> {

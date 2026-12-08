@@ -1261,7 +1261,7 @@ pub(crate) fn resolve_type_defs_on_arena(
         });
         while let Some(frame) = frames.pop() {
             if let Some(limit) = arena.max_nodes() {
-                if arena.exceeds_max_nodes() {
+                if arena.exceeds_max_nodes() || frames.len() > limit.saturating_mul(4) {
                     return Err(Diagnostic::new(
                         format!("declaration exceeds maximum type nodes ({limit})"),
                         use_pos,
@@ -1685,6 +1685,22 @@ enum HintToTypeFrame {
     FinishEnum { enum_id: EnumId, name: StrId },
 }
 
+pub(crate) fn check_arena_budget(
+    arena: &TypeArena,
+    frames_len: usize,
+    pos: Pos,
+) -> Result<(), Diagnostic> {
+    if let Some(limit) = arena.max_nodes() {
+        if arena.exceeds_max_nodes() || frames_len > limit.saturating_mul(4) {
+            return Err(Diagnostic::new(
+                format!("declaration exceeds maximum type nodes ({limit})"),
+                pos,
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn resolve_hint_into_arena(
     hint_ir: &IrArena,
     alias_ir: &IrArena,
@@ -1694,6 +1710,7 @@ pub(crate) fn resolve_hint_into_arena(
     closed_memo: &mut BTreeMap<StrId, TypeId>,
     fresh_var: &mut impl FnMut() -> u32,
 ) -> Result<TypeId, Diagnostic> {
+    let root_pos = hint_ir.hint_pos(root);
     let mut frames = vec![HintToTypeFrame::Enter {
         src: HintSource::Local,
         hint: root,
@@ -1701,6 +1718,7 @@ pub(crate) fn resolve_hint_into_arena(
     let mut vals: Vec<TypeId> = Vec::new();
 
     while let Some(frame) = frames.pop() {
+        check_arena_budget(arena, frames.len(), root_pos)?;
         match frame {
             HintToTypeFrame::Enter { src, hint } => {
                 let ir = match src {
@@ -1883,6 +1901,7 @@ pub(crate) fn resolve_hint_into_arena(
             }
         }
     }
+    check_arena_budget(arena, 0, root_pos)?;
     Ok(vals.pop().expect("resolved hint type"))
 }
 
@@ -1919,136 +1938,129 @@ pub(crate) fn resolve_enum_into_arena(
         arena.name(a.0).cmp(arena.name(b.0))
     });
     let enum_name_id = arena.intern_arc_name(ir.str_arc(def.name));
-    Ok(arena.intern_enum_sorted(enum_name_id, &arena_variants))
+    let ty = arena.intern_enum_sorted(enum_name_id, &arena_variants);
+    check_arena_budget(arena, 0, Pos::default())?;
+    Ok(ty)
 }
 
 pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId) -> String {
-    enum Frame {
-        Enter(HintSource, HintId),
-        Exit(HintSource, HintId),
+    enum Task {
+        Hint(HintSource, HintId),
+        Lit(&'static str),
+        FieldKey(HintSource, StrId),
     }
-    let mut frames = vec![Frame::Enter(HintSource::Local, root)];
-    let mut parts: Vec<String> = Vec::new();
-    while let Some(frame) = frames.pop() {
-        match frame {
-            Frame::Enter(src, hint) => {
+    let max_chars = crate::types::DIAGNOSTIC_TYPE_MAX_CHARS;
+    let mut out = String::new();
+    let mut tasks = vec![Task::Hint(HintSource::Local, root)];
+    while let Some(task) = tasks.pop() {
+        if out.len() >= max_chars {
+            out.push_str("...");
+            return out;
+        }
+        match task {
+            Task::Lit(s) => out.push_str(s),
+            Task::FieldKey(src, k) => {
+                let ir = match src {
+                    HintSource::Local => hint_ir,
+                    HintSource::Alias => alias_ir,
+                };
+                out.push(':');
+                out.push_str(ir.str(k));
+                out.push(' ');
+            }
+            Task::Hint(src, hint) => {
                 let ir = match src {
                     HintSource::Local => hint_ir,
                     HintSource::Alias => alias_ir,
                 };
                 match ir.hint(hint) {
-                    HintNode::Int => parts.push("int".to_string()),
-                    HintNode::Float => parts.push("float".to_string()),
-                    HintNode::Text => parts.push("text".to_string()),
-                    HintNode::Bool => parts.push("bool".to_string()),
-                    HintNode::Char => parts.push("char".to_string()),
-                    HintNode::Unit => parts.push("unit".to_string()),
+                    HintNode::Int => out.push_str("int"),
+                    HintNode::Float => out.push_str("float"),
+                    HintNode::Text => out.push_str("text"),
+                    HintNode::Bool => out.push_str("bool"),
+                    HintNode::Char => out.push_str("char"),
+                    HintNode::Unit => out.push_str("unit"),
                     HintNode::Alias(name_id) => {
                         let name_str = ir.str(name_id);
                         if let Some(alias_name_id) = alias_ir.lookup_str(name_str) {
                             match alias_ir.type_defs.get(&alias_name_id) {
                                 Some(TypeDefEntry::Alias { rhs, .. }) => {
-                                    frames.push(Frame::Enter(HintSource::Alias, *rhs));
+                                    tasks.push(Task::Hint(HintSource::Alias, *rhs));
                                 }
-                                Some(TypeDefEntry::Enum { .. }) => {
-                                    parts.push(name_str.to_string());
-                                }
-                                None => parts.push(name_str.to_string()),
+                                Some(TypeDefEntry::Enum { .. }) | None => out.push_str(name_str),
                             }
                         } else {
-                            parts.push(name_str.to_string());
+                            out.push_str(name_str);
                         }
                     }
-                    HintNode::Option(inner) | HintNode::List(inner) | HintNode::Set(inner) => {
-                        frames.push(Frame::Exit(src, hint));
-                        frames.push(Frame::Enter(src, inner));
+                    HintNode::Option(inner) => {
+                        out.push_str("(option ");
+                        tasks.push(Task::Lit(")"));
+                        tasks.push(Task::Hint(src, inner));
+                    }
+                    HintNode::List(inner) => {
+                        out.push_str("(list ");
+                        tasks.push(Task::Lit(")"));
+                        tasks.push(Task::Hint(src, inner));
+                    }
+                    HintNode::Set(inner) => {
+                        out.push_str("(set ");
+                        tasks.push(Task::Lit(")"));
+                        tasks.push(Task::Hint(src, inner));
                     }
                     #[cfg(feature = "pipe")]
                     HintNode::Pipe(inner) => {
-                        frames.push(Frame::Exit(src, hint));
-                        frames.push(Frame::Enter(src, inner));
+                        out.push_str("(pipe ");
+                        tasks.push(Task::Lit(")"));
+                        tasks.push(Task::Hint(src, inner));
                     }
                     HintNode::Map(k, v) => {
-                        frames.push(Frame::Exit(src, hint));
-                        frames.push(Frame::Enter(src, v));
-                        frames.push(Frame::Enter(src, k));
+                        out.push_str("(map ");
+                        tasks.push(Task::Lit(")"));
+                        tasks.push(Task::Hint(src, v));
+                        tasks.push(Task::Lit(" "));
+                        tasks.push(Task::Hint(src, k));
                     }
                     HintNode::Tuple { start, len } => {
-                        frames.push(Frame::Exit(src, hint));
-                        for &e in ir.hint_slice(start, len).iter().rev() {
-                            frames.push(Frame::Enter(src, e));
+                        out.push('[');
+                        tasks.push(Task::Lit("]"));
+                        let elems = ir.hint_slice(start, len);
+                        for (i, &e) in elems.iter().enumerate().rev() {
+                            tasks.push(Task::Hint(src, e));
+                            if i > 0 {
+                                tasks.push(Task::Lit(" "));
+                            }
                         }
-                    }
-                    HintNode::Record { start, len } | HintNode::OpenRecord { start, len } => {
-                        frames.push(Frame::Exit(src, hint));
-                        for &(_, v) in ir.hint_field_slice(start, len).iter().rev() {
-                            frames.push(Frame::Enter(src, v));
-                        }
-                    }
-                }
-            }
-            Frame::Exit(src, hint) => {
-                let ir = match src {
-                    HintSource::Local => hint_ir,
-                    HintSource::Alias => alias_ir,
-                };
-                match ir.hint(hint) {
-                    HintNode::Option(_) => {
-                        let s = parts.pop().expect("option hint");
-                        parts.push(format!("(option {s})"));
-                    }
-                    HintNode::List(_) => {
-                        let s = parts.pop().expect("list hint");
-                        parts.push(format!("(list {s})"));
-                    }
-                    HintNode::Set(_) => {
-                        let s = parts.pop().expect("set hint");
-                        parts.push(format!("(set {s})"));
-                    }
-                    #[cfg(feature = "pipe")]
-                    HintNode::Pipe(_) => {
-                        let s = parts.pop().expect("pipe hint");
-                        parts.push(format!("(pipe {s})"));
-                    }
-                    HintNode::Map(_, _) => {
-                        let vs = parts.pop().expect("map v hint");
-                        let ks = parts.pop().expect("map k hint");
-                        parts.push(format!("(map {ks} {vs})"));
-                    }
-                    HintNode::Tuple { len, .. } => {
-                        let n = len as usize;
-                        let start = parts.len() - n;
-                        let elems: Vec<String> = parts.drain(start..).collect();
-                        parts.push(format!("[{}]", elems.join(" ")));
                     }
                     HintNode::Record { start, len } => {
-                        let n = len as usize;
-                        let drain_start = parts.len() - n;
-                        let vals: Vec<String> = parts.drain(drain_start..).collect();
+                        out.push('{');
+                        tasks.push(Task::Lit("}"));
                         let fields = ir.hint_field_slice(start, len);
-                        let mut rendered = Vec::with_capacity(n);
-                        for (&(k, _), v) in fields.iter().zip(vals) {
-                            rendered.push(format!(":{} {v}", ir.str(k)));
+                        for (i, &(k, v)) in fields.iter().enumerate().rev() {
+                            tasks.push(Task::Hint(src, v));
+                            tasks.push(Task::FieldKey(src, k));
+                            if i > 0 {
+                                tasks.push(Task::Lit(" "));
+                            }
                         }
-                        parts.push(format!("{{{}}}", rendered.join(" ")));
                     }
                     HintNode::OpenRecord { start, len } => {
-                        let n = len as usize;
-                        let drain_start = parts.len() - n;
-                        let vals: Vec<String> = parts.drain(drain_start..).collect();
+                        out.push_str("(open {");
+                        tasks.push(Task::Lit("})"));
                         let fields = ir.hint_field_slice(start, len);
-                        let mut rendered = Vec::with_capacity(n);
-                        for (&(k, _), v) in fields.iter().zip(vals) {
-                            rendered.push(format!(":{} {v}", ir.str(k)));
+                        for (i, &(k, v)) in fields.iter().enumerate().rev() {
+                            tasks.push(Task::Hint(src, v));
+                            tasks.push(Task::FieldKey(src, k));
+                            if i > 0 {
+                                tasks.push(Task::Lit(" "));
+                            }
                         }
-                        parts.push(format!("(open {{{}}})", rendered.join(" ")));
                     }
-                    _ => unreachable!(),
                 }
             }
         }
     }
-    parts.pop().expect("formatted hint")
+    out
 }
 
 #[cfg(feature = "modules")]
@@ -2119,7 +2131,9 @@ fn intern_enum_into_arena(
         arena.name(a.0).cmp(arena.name(b.0))
     });
     let enum_name_id = arena.intern_arc_name(alias_ir.str_arc(alias_name));
-    Ok(arena.intern_enum_sorted(enum_name_id, &arena_variants))
+    let ty = arena.intern_enum_sorted(enum_name_id, &arena_variants);
+    check_arena_budget(arena, 0, Pos::default())?;
+    Ok(ty)
 }
 
 #[cfg(feature = "modules")]
@@ -2140,6 +2154,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
     let mut dummy_var = 0u32;
 
     while let Some(frame) = frames.pop() {
+        check_arena_budget(arena, frames.len(), Pos::default())?;
         match frame {
             Frame::Enter(id) => match sig_ir.sig_type(id) {
                 SigTypeNode::Int => vals.push(TypeId::INT),
@@ -2278,6 +2293,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
             },
         }
     }
+    check_arena_budget(arena, 0, Pos::default())?;
     Ok(vals.pop().expect("resolved sig type"))
 }
 

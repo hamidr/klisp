@@ -316,3 +316,126 @@ fn given_representative_declarations_when_measuring_arena_then_default_is_at_lea
         "DEFAULT_MAX_TYPE_NODES ({DEFAULT_MAX_TYPE_NODES}) must be at least 10x largest arena ({largest_nodes} in {largest_name})"
     );
 }
+
+#[cfg(feature = "modules")]
+fn open_record_doubling_deftypes(levels: usize) -> String {
+    let mut s = String::from("(deftype A0 int)\n(deftype A1 {:l A0 :r A0})\n");
+    for i in 2..=levels {
+        s.push_str(&format!(
+            "(deftype A{i} (open {{:l A{} :r A{}}}))\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    s
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_open_record_doubling_alias_in_fn_hint_when_declared_then_refused_within_budget() {
+    let mut src = open_record_doubling_deftypes(27);
+    src.push_str("(def f (fn [^A27 x] 1))\n");
+
+    let tight = Dialect::new().with_type_limits(TypeLimits { max_nodes: 8192 });
+    let start = Instant::now();
+    let err = crate::declare_module(&tight, "open_alias_hint_tight", &src)
+        .expect_err("27-step open-record doubling alias must be refused under max_nodes=8192");
+    assert!(
+        start.elapsed().as_secs_f64() < 0.5,
+        "tight open-record doubling alias refusal took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.message.contains("maximum type nodes (8192)"),
+        "expected tight budget diagnostic, got: {}",
+        err.message
+    );
+
+    let start = Instant::now();
+    let err = crate::declare_module(&Dialect::new(), "open_alias_hint_default", &src)
+        .expect_err("27-step open-record doubling alias must be refused under default TypeLimits");
+    assert!(
+        start.elapsed().as_secs_f64() < 1.0,
+        "default open-record doubling alias refusal took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.message.contains("maximum type nodes"),
+        "expected default budget diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_open_record_doubling_alias_in_defsig_when_declared_then_refused_within_budget() {
+    let mut src = open_record_doubling_deftypes(27);
+    src.push_str("(defsig f [A27] -> int)\n(def f (fn [x] 1))\n");
+
+    let tight = Dialect::new().with_type_limits(TypeLimits { max_nodes: 8192 });
+    let start = Instant::now();
+    let err = crate::declare_module(&tight, "open_alias_defsig_tight", &src).expect_err(
+        "27-step open-record doubling alias in defsig must be refused under max_nodes=8192",
+    );
+    assert!(
+        start.elapsed().as_secs_f64() < 0.5,
+        "tight open-record defsig refusal took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.message.contains("maximum type nodes (8192)"),
+        "expected tight budget diagnostic, got: {}",
+        err.message
+    );
+
+    let start = Instant::now();
+    let err = crate::declare_module(&Dialect::new(), "open_alias_defsig_default", &src).expect_err(
+        "27-step open-record doubling alias in defsig must be refused under default TypeLimits",
+    );
+    assert!(
+        start.elapsed().as_secs_f64() < 1.0,
+        "default open-record defsig refusal took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.message.contains("maximum type nodes"),
+        "expected default budget diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_open_record_doubling_alias_hitting_budget_in_sig_rigid_when_declared_then_refused() {
+    let mut src = open_record_doubling_deftypes(12);
+    src.push_str("(defsig f [A12] -> int)\n(def f (fn [x] 1))\n");
+
+    let dialect = Dialect::new().with_type_limits(TypeLimits { max_nodes: 3000 });
+    let err = crate::declare_module(&dialect, "open_alias_rigid_budget", &src)
+        .expect_err("second expansion in sig_to_rigid_ir exceeding max_nodes must be refused");
+    assert!(
+        err.message.contains("maximum type nodes (3000)"),
+        "expected budget diagnostic, got: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_doubling_alias_hint_mismatch_when_declared_then_diagnostic_is_bounded() {
+    let mut src = doubling_deftypes(27);
+    src.push_str("(def f (fn [^A27 x] (+ x 1)))\n");
+    let start = Instant::now();
+    let err = crate::declare_module(&Dialect::new(), "hint_mismatch_doubling", &src)
+        .expect_err("hint mismatch against doubling alias must fail");
+    assert!(
+        start.elapsed().as_secs_f64() < 1.0,
+        "hint mismatch formatting took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err.message.len() < 1024,
+        "expected bounded hint mismatch diagnostic, got {} bytes",
+        err.message.len()
+    );
+}
