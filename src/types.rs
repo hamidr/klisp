@@ -1,7 +1,72 @@
 use crate::ast::Pos;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+
+const EMPTY_BUCKET: u32 = u32::MAX;
+const NO_ROW: u32 = u32::MAX;
+const NO_TYPE: u32 = u32::MAX;
+const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn fx_mix(h: u64, v: u64) -> u64 {
+    (h.rotate_left(5) ^ v).wrapping_mul(FX_SEED)
+}
+
+#[inline]
+fn fx_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h = fx_mix(h, u64::from(b));
+    }
+    h
+}
+
+fn heapsort_by<T, F>(slice: &mut [T], mut cmp: F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    let len = slice.len();
+    if len <= 1 {
+        return;
+    }
+    let mut start = len / 2;
+    while start > 0 {
+        start -= 1;
+        sift_down(slice, start, len, &mut cmp);
+    }
+    let mut end = len;
+    while end > 1 {
+        end -= 1;
+        slice.swap(0, end);
+        sift_down(slice, 0, end, &mut cmp);
+    }
+}
+
+fn sift_down<T, F>(slice: &mut [T], mut root: usize, end: usize, cmp: &mut F)
+where
+    F: FnMut(&T, &T) -> Ordering,
+{
+    loop {
+        let left = 2 * root + 1;
+        if left >= end {
+            break;
+        }
+        let right = left + 1;
+        let mut largest = root;
+        if cmp(&slice[left], &slice[largest]) == Ordering::Greater {
+            largest = left;
+        }
+        if right < end && cmp(&slice[right], &slice[largest]) == Ordering::Greater {
+            largest = right;
+        }
+        if largest == root {
+            break;
+        }
+        slice.swap(root, largest);
+        root = largest;
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EffectOrigin {
@@ -88,12 +153,7 @@ impl EffectRow {
         }
     }
 
-    pub(crate) fn union_concrete(&self, other: &EffectRow) -> EffectRow {
-        let mut out = self.clone();
-        out.union_concrete_in_place(other);
-        out
-    }
-
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn union_concrete_in_place(&mut self, other: &EffectRow) {
         if other.io {
             if !self.io {
@@ -136,36 +196,10 @@ impl EffectRow {
         let mut by_name: BTreeMap<String, Type> = BTreeMap::new();
         for f in &self.fails {
             by_name
-                .entry(f.ty.to_string())
+                .entry(format_owned_type(&f.ty))
                 .or_insert_with(|| f.ty.clone());
         }
         by_name.into_values().collect()
-    }
-}
-
-impl fmt::Display for EffectRow {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.is_pure() {
-            return Ok(());
-        }
-        let mut items: Vec<String> = Vec::new();
-        if self.io {
-            items.push("io".to_string());
-        }
-        let mut fail_names: BTreeSet<String> = BTreeSet::new();
-        for fe in &self.fails {
-            fail_names.insert(fe.ty.to_string());
-        }
-        for name in fail_names {
-            items.push(format!("fail {name}"));
-        }
-        if items.is_empty() {
-            write!(f, "! e")
-        } else if self.tail.is_none() {
-            write!(f, "! {{{}}}", items.join(", "))
-        } else {
-            write!(f, "! {{{} | e}}", items.join(", "))
-        }
     }
 }
 
@@ -206,203 +240,2551 @@ pub(crate) enum UnifyError {
     },
 }
 
+enum OwnedFmtTask<'a> {
+    Type(&'a Type),
+    Effect(&'a EffectRow),
+    Str(&'a str),
+    StartEffectFails,
+    StartFailItem,
+    FinishFailItem,
+    FinishEffectRow { io: bool, open: bool },
+}
+
+fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
+    let mut stack = vec![initial];
+    let mut bufs: Vec<String> = vec![String::new()];
+    let mut fail_sets: Vec<BTreeSet<String>> = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            OwnedFmtTask::Str(s) => {
+                if let Some(buf) = bufs.last_mut() {
+                    buf.push_str(s);
+                }
+            }
+            OwnedFmtTask::StartEffectFails => {
+                fail_sets.push(BTreeSet::new());
+            }
+            OwnedFmtTask::StartFailItem => {
+                bufs.push(String::new());
+            }
+            OwnedFmtTask::FinishFailItem => {
+                if let Some(item) = bufs.pop() {
+                    if let Some(set) = fail_sets.last_mut() {
+                        set.insert(item);
+                    }
+                }
+            }
+            OwnedFmtTask::FinishEffectRow { io, open } => {
+                let set = fail_sets.pop().unwrap_or_default();
+                if let Some(buf) = bufs.last_mut() {
+                    write_effect_row_parts(buf, io, open, &set);
+                }
+            }
+            OwnedFmtTask::Effect(eff) => {
+                if eff.is_pure() {
+                    continue;
+                }
+                stack.push(OwnedFmtTask::FinishEffectRow {
+                    io: eff.io,
+                    open: eff.tail.is_some(),
+                });
+                for fe in eff.fails.iter().rev() {
+                    stack.push(OwnedFmtTask::FinishFailItem);
+                    stack.push(OwnedFmtTask::Type(&fe.ty));
+                    stack.push(OwnedFmtTask::StartFailItem);
+                }
+                stack.push(OwnedFmtTask::StartEffectFails);
+            }
+            OwnedFmtTask::Type(ty) => match ty {
+                Type::Var(_) => bufs.last_mut().expect("buf").push('_'),
+                #[cfg(feature = "modules")]
+                Type::Skolem(_, name) => bufs.last_mut().expect("buf").push_str(name),
+                Type::Int => bufs.last_mut().expect("buf").push_str("int"),
+                Type::Float => bufs.last_mut().expect("buf").push_str("float"),
+                Type::Bool => bufs.last_mut().expect("buf").push_str("bool"),
+                Type::Text => bufs.last_mut().expect("buf").push_str("text"),
+                Type::Char => bufs.last_mut().expect("buf").push_str("char"),
+                Type::Unit => bufs.last_mut().expect("buf").push_str("unit"),
+                Type::List(t) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    stack.push(OwnedFmtTask::Type(t));
+                    stack.push(OwnedFmtTask::Str("(list "));
+                }
+                Type::Map(k, v) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    stack.push(OwnedFmtTask::Type(v));
+                    stack.push(OwnedFmtTask::Str(" "));
+                    stack.push(OwnedFmtTask::Type(k));
+                    stack.push(OwnedFmtTask::Str("(map "));
+                }
+                Type::Set(t) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    stack.push(OwnedFmtTask::Type(t));
+                    stack.push(OwnedFmtTask::Str("(set "));
+                }
+                Type::Tuple(ts) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    for t in ts.iter().rev() {
+                        stack.push(OwnedFmtTask::Type(t));
+                        stack.push(OwnedFmtTask::Str(" "));
+                    }
+                    stack.push(OwnedFmtTask::Str("(tuple"));
+                }
+                Type::Record(fields, tail) => {
+                    stack.push(OwnedFmtTask::Str("}"));
+                    if tail.is_some() {
+                        stack.push(OwnedFmtTask::Str("| _"));
+                        if !fields.is_empty() {
+                            stack.push(OwnedFmtTask::Str(" "));
+                        }
+                    }
+                    let count = fields.len();
+                    for (idx, (k, v)) in fields.iter().rev().enumerate() {
+                        stack.push(OwnedFmtTask::Type(v));
+                        stack.push(OwnedFmtTask::Str(" "));
+                        stack.push(OwnedFmtTask::Str(k));
+                        stack.push(OwnedFmtTask::Str(":"));
+                        if idx + 1 < count {
+                            stack.push(OwnedFmtTask::Str(" "));
+                        }
+                    }
+                    stack.push(OwnedFmtTask::Str("{"));
+                }
+                Type::Option(t) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    stack.push(OwnedFmtTask::Type(t));
+                    stack.push(OwnedFmtTask::Str("(option "));
+                }
+                Type::Enum(name, _) => bufs.last_mut().expect("buf").push_str(name),
+                #[cfg(feature = "pipe")]
+                Type::Pipe(t, _) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    stack.push(OwnedFmtTask::Type(t));
+                    stack.push(OwnedFmtTask::Str("(pipe "));
+                }
+                Type::Fn(args, ret, eff) => {
+                    stack.push(OwnedFmtTask::Str(")"));
+                    if let Some(e) = eff.as_deref() {
+                        if !e.is_pure() {
+                            stack.push(OwnedFmtTask::Effect(e));
+                            stack.push(OwnedFmtTask::Str(" "));
+                        }
+                    }
+                    stack.push(OwnedFmtTask::Type(ret));
+                    stack.push(OwnedFmtTask::Str(") "));
+                    for (idx, a) in args.iter().rev().enumerate() {
+                        stack.push(OwnedFmtTask::Type(a));
+                        if idx + 1 < args.len() {
+                            stack.push(OwnedFmtTask::Str(" "));
+                        }
+                    }
+                    stack.push(OwnedFmtTask::Str("(fn ("));
+                }
+            },
+        }
+    }
+
+    bufs.pop().unwrap_or_default()
+}
+
+fn write_effect_row_parts(buf: &mut String, io: bool, open: bool, fail_names: &BTreeSet<String>) {
+    if !io && fail_names.is_empty() {
+        buf.push_str("! e");
+        return;
+    }
+    buf.push_str("! {");
+    let mut first = true;
+    if io {
+        buf.push_str("io");
+        first = false;
+    }
+    for name in fail_names {
+        if !first {
+            buf.push_str(", ");
+        }
+        buf.push_str("fail ");
+        buf.push_str(name);
+        first = false;
+    }
+    if open {
+        buf.push_str(" | e}");
+    } else {
+        buf.push('}');
+    }
+}
+
+fn format_owned_type(t: &Type) -> String {
+    format_owned_tasks(OwnedFmtTask::Type(t))
+}
+
+fn format_owned_effect_row(eff: &EffectRow) -> String {
+    format_owned_tasks(OwnedFmtTask::Effect(eff))
+}
+
+impl fmt::Display for EffectRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_owned_effect_row(self))
+    }
+}
+
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Type::Var(_) => f.write_str("_"),
+        f.write_str(&format_owned_type(self))
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct TypeId(pub(crate) u32);
+
+impl TypeId {
+    pub(crate) const INT: TypeId = TypeId(0);
+    pub(crate) const FLOAT: TypeId = TypeId(1);
+    pub(crate) const BOOL: TypeId = TypeId(2);
+    pub(crate) const TEXT: TypeId = TypeId(3);
+    pub(crate) const CHAR: TypeId = TypeId(4);
+    pub(crate) const UNIT: TypeId = TypeId(5);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct EffectRowId(pub(crate) u32);
+
+impl EffectRowId {
+    pub(crate) const PURE: EffectRowId = EffectRowId(0);
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct NameId(pub(crate) u32);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TypeNode {
+    Int,
+    Float,
+    Bool,
+    Text,
+    Char,
+    Unit,
+    Var(u32),
+    #[cfg(feature = "modules")]
+    Skolem(u32, NameId),
+    List(TypeId),
+    Set(TypeId),
+    Option(TypeId),
+    Map(TypeId, TypeId),
+    Tuple {
+        start: u32,
+        len: u32,
+    },
+    Record {
+        start: u32,
+        len: u32,
+        tail: u32,
+    },
+    Enum {
+        name: NameId,
+        start: u32,
+        len: u32,
+    },
+    #[cfg(feature = "pipe")]
+    Pipe(TypeId, EffectRowId),
+    Fn {
+        start: u32,
+        args_len: u32,
+        eff: EffectRowId,
+    },
+}
+
+const _: () = assert!(std::mem::size_of::<TypeNode>() <= 16);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArenaFailEffect {
+    pub(crate) ty: TypeId,
+    pub(crate) origin: Option<EffectOrigin>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArenaEffectRow {
+    pub(crate) io: bool,
+    pub(crate) io_origin: Option<EffectOrigin>,
+    pub(crate) fails: Vec<ArenaFailEffect>,
+    pub(crate) tail: Option<u32>,
+    pub(crate) tail_origin: Option<EffectOrigin>,
+}
+
+impl ArenaEffectRow {
+    pub(crate) fn pure() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn open(tail: u32) -> Self {
+        ArenaEffectRow {
+            io: false,
+            io_origin: None,
+            fails: Vec::new(),
+            tail: Some(tail),
+            tail_origin: None,
+        }
+    }
+
+    pub(crate) fn is_pure(&self) -> bool {
+        !self.io && self.fails.is_empty() && self.tail.is_none()
+    }
+
+    fn union_concrete_in_place(&mut self, other: &ArenaEffectRow, arena: &TypeArena) {
+        if other.io {
+            if !self.io {
+                self.io = true;
+                self.io_origin = other.io_origin.clone();
+            } else if self.io_origin.is_none() {
+                self.io_origin = other.io_origin.clone();
+            }
+        }
+        for f in &other.fails {
+            if let Some(existing) = self
+                .fails
+                .iter_mut()
+                .find(|e| arena.types_structurally_eq(e.ty, f.ty))
+            {
+                if existing.origin.is_none() {
+                    existing.origin = f.origin.clone();
+                }
+            } else {
+                self.fails.push(f.clone());
+            }
+        }
+        if self.tail.is_none() {
+            self.tail = other.tail;
+            self.tail_origin = other.tail_origin.clone();
+        }
+    }
+}
+
+pub(crate) struct TypeArena {
+    nodes: Vec<TypeNode>,
+    buckets: Vec<u32>,
+    type_pool: Vec<TypeId>,
+    field_pool: Vec<(NameId, TypeId)>,
+    variant_pool: Vec<(NameId, u32)>,
+    names: Vec<Arc<str>>,
+    name_buckets: Vec<u32>,
+    effect_rows: Vec<ArenaEffectRow>,
+    effect_buckets: Vec<u32>,
+    seen: Vec<u32>,
+    seen_gen: u32,
+    max_nodes: Option<usize>,
+}
+
+impl Default for TypeArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TypeArena {
+    pub(crate) fn new() -> Self {
+        TypeArena {
+            nodes: vec![
+                TypeNode::Int,
+                TypeNode::Float,
+                TypeNode::Bool,
+                TypeNode::Text,
+                TypeNode::Char,
+                TypeNode::Unit,
+            ],
+            buckets: vec![EMPTY_BUCKET; 64],
+            type_pool: Vec::new(),
+            field_pool: Vec::new(),
+            variant_pool: Vec::new(),
+            names: Vec::new(),
+            name_buckets: vec![EMPTY_BUCKET; 32],
+            effect_rows: vec![ArenaEffectRow::pure()],
+            effect_buckets: vec![EMPTY_BUCKET; 16],
+            seen: Vec::new(),
+            seen_gen: 0,
+            max_nodes: None,
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_max_nodes(max_nodes: usize) -> Self {
+        let mut arena = Self::new();
+        arena.max_nodes = Some(max_nodes);
+        arena
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn max_nodes(&self) -> Option<usize> {
+        self.max_nodes
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_max_nodes(&mut self, limit: Option<usize>) {
+        self.max_nodes = limit;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn exceeds_max_nodes(&self) -> bool {
+        self.max_nodes.is_some_and(|m| self.nodes.len() > m)
+    }
+
+    #[inline]
+    pub(crate) fn node(&self, id: TypeId) -> TypeNode {
+        self.nodes[id.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn effect_row(&self, id: EffectRowId) -> &ArenaEffectRow {
+        &self.effect_rows[id.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn name(&self, id: NameId) -> &str {
+        &self.names[id.0 as usize]
+    }
+
+    #[inline]
+    pub(crate) fn name_arc(&self, id: NameId) -> Arc<str> {
+        Arc::clone(&self.names[id.0 as usize])
+    }
+
+    #[inline]
+    pub(crate) fn type_slice(&self, start: u32, len: u32) -> &[TypeId] {
+        let s = start as usize;
+        &self.type_pool[s..s + len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn field_slice(&self, start: u32, len: u32) -> &[(NameId, TypeId)] {
+        let s = start as usize;
+        &self.field_pool[s..s + len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn variant_slice(&self, start: u32, len: u32) -> &[(NameId, u32)] {
+        let s = start as usize;
+        &self.variant_pool[s..s + len as usize]
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn intern_name(&mut self, s: &str) -> NameId {
+        let h = fx_bytes(0, s.as_bytes());
+        let mask = self.name_buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.name_buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let id = u32::try_from(self.names.len()).expect("name table overflow");
+                self.names.push(Arc::from(s));
+                self.name_buckets[idx] = id;
+                if (self.names.len() + 1) * 10 >= self.name_buckets.len() * 7 {
+                    self.rehash_names();
+                }
+                return NameId(id);
+            }
+            if &*self.names[slot as usize] == s {
+                return NameId(slot);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    pub(crate) fn intern_arc_name(&mut self, s: Arc<str>) -> NameId {
+        let h = fx_bytes(0, s.as_bytes());
+        let mask = self.name_buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.name_buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let id = u32::try_from(self.names.len()).expect("name table overflow");
+                self.names.push(s);
+                self.name_buckets[idx] = id;
+                if (self.names.len() + 1) * 10 >= self.name_buckets.len() * 7 {
+                    self.rehash_names();
+                }
+                return NameId(id);
+            }
+            if *self.names[slot as usize] == *s {
+                return NameId(slot);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn rehash_names(&mut self) {
+        let new_cap = self.name_buckets.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_buckets = vec![EMPTY_BUCKET; new_cap];
+        for (i, name) in self.names.iter().enumerate() {
+            let h = fx_bytes(0, name.as_bytes());
+            let mut idx = (h as usize) & mask;
+            while new_buckets[idx] != EMPTY_BUCKET {
+                idx = (idx + 1) & mask;
+            }
+            new_buckets[idx] = i as u32;
+        }
+        self.name_buckets = new_buckets;
+    }
+
+    fn hash_origin(mut h: u64, origin: &Option<EffectOrigin>) -> u64 {
+        match origin {
+            None => fx_mix(h, 0),
+            Some(o) => {
+                h = fx_mix(h, 1);
+                h = fx_bytes(h, o.call.as_bytes());
+                h = fx_mix(h, o.pos.line as u64);
+                fx_mix(h, o.pos.col as u64)
+            }
+        }
+    }
+
+    fn hash_effect_row(row: &ArenaEffectRow) -> u64 {
+        let mut h = fx_mix(0x11, u64::from(row.io));
+        h = Self::hash_origin(h, &row.io_origin);
+        h = fx_mix(h, row.fails.len() as u64);
+        for fe in &row.fails {
+            h = fx_mix(h, u64::from(fe.ty.0));
+            h = Self::hash_origin(h, &fe.origin);
+        }
+        h = fx_mix(h, u64::from(row.tail.unwrap_or(NO_ROW)));
+        Self::hash_origin(h, &row.tail_origin)
+    }
+
+    pub(crate) fn intern_effect_row(&mut self, row: ArenaEffectRow) -> EffectRowId {
+        if row.is_pure() {
+            return EffectRowId::PURE;
+        }
+        let h = Self::hash_effect_row(&row);
+        let mask = self.effect_buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.effect_buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let id = u32::try_from(self.effect_rows.len()).expect("effect table overflow");
+                self.effect_rows.push(row);
+                self.effect_buckets[idx] = id;
+                if (self.effect_rows.len() + 1) * 10 >= self.effect_buckets.len() * 7 {
+                    self.rehash_effect_rows();
+                }
+                return EffectRowId(id);
+            }
+            if self.effect_rows[slot as usize] == row {
+                return EffectRowId(slot);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn rehash_effect_rows(&mut self) {
+        let new_cap = self.effect_buckets.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_buckets = vec![EMPTY_BUCKET; new_cap];
+        for (i, row) in self.effect_rows.iter().enumerate().skip(1) {
+            let h = Self::hash_effect_row(row);
+            let mut idx = (h as usize) & mask;
+            while new_buckets[idx] != EMPTY_BUCKET {
+                idx = (idx + 1) & mask;
+            }
+            new_buckets[idx] = i as u32;
+        }
+        self.effect_buckets = new_buckets;
+    }
+
+    fn hash_node(&self, node: TypeNode) -> u64 {
+        match node {
+            TypeNode::Int => 0,
+            TypeNode::Float => 1,
+            TypeNode::Bool => 2,
+            TypeNode::Text => 3,
+            TypeNode::Char => 4,
+            TypeNode::Unit => 5,
+            TypeNode::Var(v) => fx_mix(10, u64::from(v)),
             #[cfg(feature = "modules")]
-            Type::Skolem(_, name) => f.write_str(name),
-            Type::Int => f.write_str("int"),
-            Type::Float => f.write_str("float"),
-            Type::Bool => f.write_str("bool"),
-            Type::Text => f.write_str("text"),
-            Type::Char => f.write_str("char"),
-            Type::Unit => f.write_str("unit"),
-            Type::List(t) => write!(f, "(list {t})"),
-            Type::Map(k, v) => write!(f, "(map {k} {v})"),
-            Type::Set(t) => write!(f, "(set {t})"),
-            Type::Tuple(ts) => {
-                f.write_str("(tuple")?;
-                for t in ts {
-                    write!(f, " {t}")?;
+            TypeNode::Skolem(id, name) => fx_mix(fx_mix(11, u64::from(id)), u64::from(name.0)),
+            TypeNode::List(e) => fx_mix(12, u64::from(e.0)),
+            TypeNode::Set(e) => fx_mix(13, u64::from(e.0)),
+            TypeNode::Option(e) => fx_mix(14, u64::from(e.0)),
+            TypeNode::Map(k, v) => fx_mix(fx_mix(15, u64::from(k.0)), u64::from(v.0)),
+            TypeNode::Tuple { start, len } => {
+                let mut h = fx_mix(16, u64::from(len));
+                for &e in self.type_slice(start, len) {
+                    h = fx_mix(h, u64::from(e.0));
                 }
-                f.write_str(")")
+                h
             }
-            Type::Record(fields, tail) => {
-                f.write_str("{")?;
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, ":{k} {v}")?;
+            TypeNode::Record { start, len, tail } => {
+                let mut h = fx_mix(fx_mix(17, u64::from(len)), u64::from(tail));
+                for &(k, v) in self.field_slice(start, len) {
+                    h = fx_mix(h, u64::from(k.0));
+                    h = fx_mix(h, u64::from(v.0));
                 }
-                if tail.is_some() {
-                    if !fields.is_empty() {
-                        f.write_str(" ")?;
-                    }
-                    f.write_str("| _")?;
-                }
-                f.write_str("}")
+                h
             }
-            Type::Option(t) => write!(f, "(option {t})"),
-            Type::Enum(name, _) => f.write_str(name),
+            TypeNode::Enum { name, start, len } => {
+                let mut h = fx_mix(fx_mix(18, u64::from(name.0)), u64::from(len));
+                for &(tag, payload) in self.variant_slice(start, len) {
+                    h = fx_mix(h, u64::from(tag.0));
+                    h = fx_mix(h, u64::from(payload));
+                }
+                h
+            }
             #[cfg(feature = "pipe")]
-            Type::Pipe(t, _) => write!(f, "(pipe {t})"),
-            Type::Fn(args, ret, eff) => {
-                f.write_str("(fn (")?;
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{a}")?;
+            TypeNode::Pipe(e, eff) => fx_mix(fx_mix(19, u64::from(e.0)), u64::from(eff.0)),
+            TypeNode::Fn {
+                start,
+                args_len,
+                eff,
+            } => {
+                let mut h = fx_mix(fx_mix(20, u64::from(args_len)), u64::from(eff.0));
+                for &t in self.type_slice(start, args_len + 1) {
+                    h = fx_mix(h, u64::from(t.0));
                 }
-                match eff {
-                    Some(e) if !e.is_pure() => write!(f, ") {ret} {e})"),
-                    _ => write!(f, ") {ret})"),
+                h
+            }
+        }
+    }
+
+    fn rehash_nodes(&mut self) {
+        let new_cap = self.buckets.len() * 2;
+        let mask = new_cap - 1;
+        let mut new_buckets = vec![EMPTY_BUCKET; new_cap];
+        for i in 6..self.nodes.len() {
+            let h = self.hash_node(self.nodes[i]);
+            let mut idx = (h as usize) & mask;
+            while new_buckets[idx] != EMPTY_BUCKET {
+                idx = (idx + 1) & mask;
+            }
+            new_buckets[idx] = i as u32;
+        }
+        self.buckets = new_buckets;
+    }
+
+    fn insert_node_at(&mut self, bucket_idx: usize, node: TypeNode) -> TypeId {
+        let id = u32::try_from(self.nodes.len()).expect("type arena overflow");
+        self.nodes.push(node);
+        self.buckets[bucket_idx] = id;
+        if (self.nodes.len() + 1) * 10 >= self.buckets.len() * 7 {
+            self.rehash_nodes();
+        }
+        TypeId(id)
+    }
+
+    fn intern_fixed(&mut self, node: TypeNode) -> TypeId {
+        let h = self.hash_node(node);
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot == EMPTY_BUCKET {
+                return self.insert_node_at(idx, node);
+            }
+            if self.nodes[slot as usize] == node {
+                return TypeId(slot);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    pub(crate) fn intern_var(&mut self, id: u32) -> TypeId {
+        self.intern_fixed(TypeNode::Var(id))
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn intern_skolem(&mut self, id: u32, name: NameId) -> TypeId {
+        self.intern_fixed(TypeNode::Skolem(id, name))
+    }
+
+    pub(crate) fn intern_list(&mut self, elem: TypeId) -> TypeId {
+        self.intern_fixed(TypeNode::List(elem))
+    }
+
+    pub(crate) fn intern_set(&mut self, elem: TypeId) -> TypeId {
+        self.intern_fixed(TypeNode::Set(elem))
+    }
+
+    pub(crate) fn intern_option(&mut self, elem: TypeId) -> TypeId {
+        self.intern_fixed(TypeNode::Option(elem))
+    }
+
+    pub(crate) fn intern_map(&mut self, k: TypeId, v: TypeId) -> TypeId {
+        self.intern_fixed(TypeNode::Map(k, v))
+    }
+
+    #[cfg(feature = "pipe")]
+    pub(crate) fn intern_pipe(&mut self, elem: TypeId, eff: EffectRowId) -> TypeId {
+        self.intern_fixed(TypeNode::Pipe(elem, eff))
+    }
+
+    pub(crate) fn intern_tuple(&mut self, elems: &[TypeId]) -> TypeId {
+        let len = u32::try_from(elems.len()).expect("tuple too large");
+        let mut h = fx_mix(16, u64::from(len));
+        for &e in elems {
+            h = fx_mix(h, u64::from(e.0));
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let start = u32::try_from(self.type_pool.len()).expect("type pool overflow");
+                self.type_pool.extend_from_slice(elems);
+                return self.insert_node_at(idx, TypeNode::Tuple { start, len });
+            }
+            if let TypeNode::Tuple {
+                start,
+                len: slot_len,
+            } = self.nodes[slot as usize]
+            {
+                if slot_len == len && self.type_slice(start, slot_len) == elems {
+                    return TypeId(slot);
                 }
             }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn intern_record(
+        &mut self,
+        fields: &[(NameId, TypeId)],
+        tail: Option<u32>,
+    ) -> TypeId {
+        let sorted = fields
+            .windows(2)
+            .all(|w| self.name(w[0].0) < self.name(w[1].0));
+        if sorted {
+            return self.intern_record_sorted(fields, tail);
+        }
+        let mut owned = fields.to_vec();
+        heapsort_by(&mut owned, |a, b| self.name(a.0).cmp(self.name(b.0)));
+        self.intern_record_sorted(&owned, tail)
+    }
+
+    pub(crate) fn intern_record_sorted(
+        &mut self,
+        fields: &[(NameId, TypeId)],
+        tail: Option<u32>,
+    ) -> TypeId {
+        let len = u32::try_from(fields.len()).expect("record too large");
+        let tail_raw = tail.unwrap_or(NO_ROW);
+        let mut h = fx_mix(fx_mix(17, u64::from(len)), u64::from(tail_raw));
+        for &(k, v) in fields {
+            h = fx_mix(h, u64::from(k.0));
+            h = fx_mix(h, u64::from(v.0));
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let start = u32::try_from(self.field_pool.len()).expect("field pool overflow");
+                self.field_pool.extend_from_slice(fields);
+                return self.insert_node_at(
+                    idx,
+                    TypeNode::Record {
+                        start,
+                        len,
+                        tail: tail_raw,
+                    },
+                );
+            }
+            if let TypeNode::Record {
+                start,
+                len: slot_len,
+                tail: slot_tail,
+            } = self.nodes[slot as usize]
+            {
+                if slot_len == len
+                    && slot_tail == tail_raw
+                    && self.field_slice(start, slot_len) == fields
+                {
+                    return TypeId(slot);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    pub(crate) fn intern_enum_sorted(
+        &mut self,
+        name: NameId,
+        variants: &[(NameId, u32)],
+    ) -> TypeId {
+        let len = u32::try_from(variants.len()).expect("enum too large");
+        let mut h = fx_mix(fx_mix(18, u64::from(name.0)), u64::from(len));
+        for &(tag, payload) in variants {
+            h = fx_mix(h, u64::from(tag.0));
+            h = fx_mix(h, u64::from(payload));
+        }
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let start = u32::try_from(self.variant_pool.len()).expect("variant pool overflow");
+                self.variant_pool.extend_from_slice(variants);
+                return self.insert_node_at(idx, TypeNode::Enum { name, start, len });
+            }
+            if let TypeNode::Enum {
+                name: slot_name,
+                start,
+                len: slot_len,
+            } = self.nodes[slot as usize]
+            {
+                if slot_name == name
+                    && slot_len == len
+                    && self.variant_slice(start, slot_len) == variants
+                {
+                    return TypeId(slot);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    pub(crate) fn intern_fn(&mut self, args: &[TypeId], ret: TypeId, eff: EffectRowId) -> TypeId {
+        let args_len = u32::try_from(args.len()).expect("fn arity overflow");
+        let mut h = fx_mix(fx_mix(20, u64::from(args_len)), u64::from(eff.0));
+        for &a in args {
+            h = fx_mix(h, u64::from(a.0));
+        }
+        h = fx_mix(h, u64::from(ret.0));
+        let mask = self.buckets.len() - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = self.buckets[idx];
+            if slot == EMPTY_BUCKET {
+                let start = u32::try_from(self.type_pool.len()).expect("type pool overflow");
+                self.type_pool.extend_from_slice(args);
+                self.type_pool.push(ret);
+                return self.insert_node_at(
+                    idx,
+                    TypeNode::Fn {
+                        start,
+                        args_len,
+                        eff,
+                    },
+                );
+            }
+            if let TypeNode::Fn {
+                start,
+                args_len: slot_len,
+                eff: slot_eff,
+            } = self.nodes[slot as usize]
+            {
+                if slot_len == args_len && slot_eff == eff {
+                    let s = self.type_slice(start, slot_len + 1);
+                    if &s[..slot_len as usize] == args && s[slot_len as usize] == ret {
+                        return TypeId(slot);
+                    }
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        self.seen_gen = self.seen_gen.wrapping_add(1);
+        if self.seen_gen == 0 {
+            self.seen.fill(0);
+            self.seen_gen = 1;
+        }
+        if self.seen.len() < self.nodes.len() {
+            self.seen.resize(self.nodes.len(), 0);
+        }
+        self.seen_gen
+    }
+
+    pub(crate) fn types_structurally_eq(&self, a: TypeId, b: TypeId) -> bool {
+        if a == b {
+            return true;
+        }
+        let mut stack = vec![(a, b)];
+        while let Some((x, y)) = stack.pop() {
+            if x == y {
+                continue;
+            }
+            match (self.node(x), self.node(y)) {
+                (TypeNode::List(a), TypeNode::List(b))
+                | (TypeNode::Set(a), TypeNode::Set(b))
+                | (TypeNode::Option(a), TypeNode::Option(b)) => stack.push((a, b)),
+                (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2)) => {
+                    stack.push((v1, v2));
+                    stack.push((k1, k2));
+                }
+                (
+                    TypeNode::Tuple { start: s1, len: l1 },
+                    TypeNode::Tuple { start: s2, len: l2 },
+                ) => {
+                    if l1 != l2 {
+                        return false;
+                    }
+                    for (&a, &b) in self.type_slice(s1, l1).iter().zip(self.type_slice(s2, l2)) {
+                        stack.push((a, b));
+                    }
+                }
+                (
+                    TypeNode::Record {
+                        start: s1,
+                        len: l1,
+                        tail: t1,
+                    },
+                    TypeNode::Record {
+                        start: s2,
+                        len: l2,
+                        tail: t2,
+                    },
+                ) => {
+                    if l1 != l2 || t1 != t2 {
+                        return false;
+                    }
+                    for (&(k1, v1), &(k2, v2)) in self
+                        .field_slice(s1, l1)
+                        .iter()
+                        .zip(self.field_slice(s2, l2))
+                    {
+                        if k1 != k2 {
+                            return false;
+                        }
+                        stack.push((v1, v2));
+                    }
+                }
+                (
+                    TypeNode::Enum {
+                        name: n1,
+                        start: s1,
+                        len: l1,
+                    },
+                    TypeNode::Enum {
+                        name: n2,
+                        start: s2,
+                        len: l2,
+                    },
+                ) => {
+                    if n1 != n2 || l1 != l2 {
+                        return false;
+                    }
+                    for (&(t1, p1), &(t2, p2)) in self
+                        .variant_slice(s1, l1)
+                        .iter()
+                        .zip(self.variant_slice(s2, l2))
+                    {
+                        if t1 != t2 || (p1 == NO_TYPE) != (p2 == NO_TYPE) {
+                            return false;
+                        }
+                        if p1 != NO_TYPE {
+                            stack.push((TypeId(p1), TypeId(p2)));
+                        }
+                    }
+                }
+                #[cfg(feature = "pipe")]
+                (TypeNode::Pipe(a, ea), TypeNode::Pipe(b, eb)) => {
+                    let ra = self.effect_row(ea);
+                    let rb = self.effect_row(eb);
+                    if ra.io != rb.io || ra.tail != rb.tail || ra.fails.len() != rb.fails.len() {
+                        return false;
+                    }
+                    for (fa, fb) in ra.fails.iter().zip(&rb.fails) {
+                        stack.push((fa.ty, fb.ty));
+                    }
+                    stack.push((a, b));
+                }
+                (
+                    TypeNode::Fn {
+                        start: s1,
+                        args_len: l1,
+                        eff: e1,
+                    },
+                    TypeNode::Fn {
+                        start: s2,
+                        args_len: l2,
+                        eff: e2,
+                    },
+                ) => {
+                    if l1 != l2 {
+                        return false;
+                    }
+                    let ra = self.effect_row(e1);
+                    let rb = self.effect_row(e2);
+                    if ra.io != rb.io || ra.tail != rb.tail || ra.fails.len() != rb.fails.len() {
+                        return false;
+                    }
+                    for (fa, fb) in ra.fails.iter().zip(&rb.fails) {
+                        stack.push((fa.ty, fb.ty));
+                    }
+                    for (&a, &b) in self
+                        .type_slice(s1, l1 + 1)
+                        .iter()
+                        .zip(self.type_slice(s2, l2 + 1))
+                    {
+                        stack.push((a, b));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    pub(crate) fn intern_type(&mut self, root: &Type) -> TypeId {
+        enum Frame<'a> {
+            Enter(&'a Type),
+            BuildList,
+            BuildSet,
+            BuildOption,
+            BuildMap,
+            BuildTuple(usize),
+            BuildRecord {
+                keys: Vec<NameId>,
+                tail: Option<u32>,
+            },
+            BuildEnum {
+                name: NameId,
+                tags: Vec<(NameId, bool)>,
+            },
+            #[cfg(feature = "pipe")]
+            BuildPipe(OwnedEffectMeta),
+            BuildFn {
+                args_len: usize,
+                eff_meta: Option<OwnedEffectMeta>,
+            },
+        }
+
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<TypeId> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(ty) => match ty {
+                    Type::Int => results.push(TypeId::INT),
+                    Type::Float => results.push(TypeId::FLOAT),
+                    Type::Bool => results.push(TypeId::BOOL),
+                    Type::Text => results.push(TypeId::TEXT),
+                    Type::Char => results.push(TypeId::CHAR),
+                    Type::Unit => results.push(TypeId::UNIT),
+                    Type::Var(v) => results.push(self.intern_var(*v)),
+                    #[cfg(feature = "modules")]
+                    Type::Skolem(id, name) => {
+                        let nid = self.intern_arc_name(Arc::clone(name));
+                        results.push(self.intern_skolem(*id, nid));
+                    }
+                    Type::List(e) => {
+                        stack.push(Frame::BuildList);
+                        stack.push(Frame::Enter(e));
+                    }
+                    Type::Set(e) => {
+                        stack.push(Frame::BuildSet);
+                        stack.push(Frame::Enter(e));
+                    }
+                    Type::Option(e) => {
+                        stack.push(Frame::BuildOption);
+                        stack.push(Frame::Enter(e));
+                    }
+                    Type::Map(k, v) => {
+                        stack.push(Frame::BuildMap);
+                        stack.push(Frame::Enter(v));
+                        stack.push(Frame::Enter(k));
+                    }
+                    Type::Tuple(ts) => {
+                        stack.push(Frame::BuildTuple(ts.len()));
+                        for t in ts.iter().rev() {
+                            stack.push(Frame::Enter(t));
+                        }
+                    }
+                    Type::Record(fields, tail) => {
+                        let mut keys = Vec::with_capacity(fields.len());
+                        for k in fields.keys() {
+                            keys.push(self.intern_arc_name(Arc::clone(k)));
+                        }
+                        stack.push(Frame::BuildRecord { keys, tail: *tail });
+                        for v in fields.values().rev() {
+                            stack.push(Frame::Enter(v));
+                        }
+                    }
+                    Type::Enum(name, variants) => {
+                        let name_id = self.intern_arc_name(Arc::clone(name));
+                        let mut tags = Vec::with_capacity(variants.len());
+                        for (tag, payload) in variants {
+                            tags.push((self.intern_arc_name(Arc::clone(tag)), payload.is_some()));
+                        }
+                        stack.push(Frame::BuildEnum {
+                            name: name_id,
+                            tags,
+                        });
+                        for payload in variants.values().rev().flatten() {
+                            stack.push(Frame::Enter(payload));
+                        }
+                    }
+                    #[cfg(feature = "pipe")]
+                    Type::Pipe(e, eff) => {
+                        let meta = OwnedEffectMeta::from_row(eff);
+                        stack.push(Frame::BuildPipe(meta));
+                        for fe in eff.fails.iter().rev() {
+                            stack.push(Frame::Enter(&fe.ty));
+                        }
+                        stack.push(Frame::Enter(e));
+                    }
+                    Type::Fn(args, ret, eff) => {
+                        let eff_meta = eff
+                            .as_deref()
+                            .filter(|e| !e.is_pure())
+                            .map(OwnedEffectMeta::from_row);
+                        let has_eff = eff_meta.is_some();
+                        stack.push(Frame::BuildFn {
+                            args_len: args.len(),
+                            eff_meta,
+                        });
+                        if has_eff {
+                            if let Some(e) = eff.as_deref() {
+                                for fe in e.fails.iter().rev() {
+                                    stack.push(Frame::Enter(&fe.ty));
+                                }
+                            }
+                        }
+                        stack.push(Frame::Enter(ret));
+                        for a in args.iter().rev() {
+                            stack.push(Frame::Enter(a));
+                        }
+                    }
+                },
+                Frame::BuildList => {
+                    let e = results.pop().expect("list elem");
+                    results.push(self.intern_list(e));
+                }
+                Frame::BuildSet => {
+                    let e = results.pop().expect("set elem");
+                    results.push(self.intern_set(e));
+                }
+                Frame::BuildOption => {
+                    let e = results.pop().expect("option elem");
+                    results.push(self.intern_option(e));
+                }
+                Frame::BuildMap => {
+                    let v = results.pop().expect("map val");
+                    let k = results.pop().expect("map key");
+                    results.push(self.intern_map(k, v));
+                }
+                Frame::BuildTuple(len) => {
+                    let start = results.len() - len;
+                    let elems: Vec<TypeId> = results.drain(start..).collect();
+                    results.push(self.intern_tuple(&elems));
+                }
+                Frame::BuildRecord { keys, tail } => {
+                    let start = results.len() - keys.len();
+                    let pairs: Vec<(NameId, TypeId)> =
+                        keys.into_iter().zip(results.drain(start..)).collect();
+                    results.push(self.intern_record_sorted(&pairs, tail));
+                }
+                Frame::BuildEnum { name, tags } => {
+                    let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                    let start = results.len() - payload_count;
+                    let mut payloads = results.drain(start..);
+                    let mut variants = Vec::with_capacity(tags.len());
+                    for (tag, has) in tags {
+                        let p = if has {
+                            payloads.next().expect("variant payload").0
+                        } else {
+                            NO_TYPE
+                        };
+                        variants.push((tag, p));
+                    }
+                    drop(payloads);
+                    results.push(self.intern_enum_sorted(name, &variants));
+                }
+                #[cfg(feature = "pipe")]
+                Frame::BuildPipe(meta) => {
+                    let fail_start = results.len() - meta.fail_origins.len();
+                    let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
+                    let elem = results.pop().expect("pipe elem");
+                    let eff_id = self.intern_effect_row(meta.into_arena_row(fail_tys));
+                    results.push(self.intern_pipe(elem, eff_id));
+                }
+                Frame::BuildFn { args_len, eff_meta } => {
+                    let eff_id = if let Some(meta) = eff_meta {
+                        let fail_start = results.len() - meta.fail_origins.len();
+                        let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
+                        self.intern_effect_row(meta.into_arena_row(fail_tys))
+                    } else {
+                        EffectRowId::PURE
+                    };
+                    let ret = results.pop().expect("fn ret");
+                    let start = results.len() - args_len;
+                    let args: Vec<TypeId> = results.drain(start..).collect();
+                    results.push(self.intern_fn(&args, ret, eff_id));
+                }
+            }
+        }
+
+        results.pop().expect("intern_type result")
+    }
+
+    pub(crate) fn intern_effect_row_from_owned(&mut self, row: &EffectRow) -> EffectRowId {
+        if row.is_pure() {
+            return EffectRowId::PURE;
+        }
+        let fails = row
+            .fails
+            .iter()
+            .map(|fe| ArenaFailEffect {
+                ty: self.intern_type(&fe.ty),
+                origin: fe.origin.clone(),
+            })
+            .collect();
+        self.intern_effect_row(ArenaEffectRow {
+            io: row.io,
+            io_origin: row.io_origin.clone(),
+            fails,
+            tail: row.tail,
+            tail_origin: row.tail_origin.clone(),
+        })
+    }
+
+    pub(crate) fn to_type(&self, root: TypeId) -> Type {
+        enum Frame {
+            Enter(TypeId),
+            BuildList,
+            BuildSet,
+            BuildOption,
+            BuildMap,
+            BuildTuple(usize),
+            BuildRecord {
+                keys: Vec<Arc<str>>,
+                tail: Option<u32>,
+            },
+            BuildEnum {
+                name: Arc<str>,
+                tags: Vec<(Arc<str>, bool)>,
+            },
+            #[cfg(feature = "pipe")]
+            BuildPipe(OwnedEffectMeta),
+            BuildFn {
+                args_len: usize,
+                eff_meta: Option<OwnedEffectMeta>,
+            },
+        }
+
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<Type> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id) => match self.node(id) {
+                    TypeNode::Int => results.push(Type::Int),
+                    TypeNode::Float => results.push(Type::Float),
+                    TypeNode::Bool => results.push(Type::Bool),
+                    TypeNode::Text => results.push(Type::Text),
+                    TypeNode::Char => results.push(Type::Char),
+                    TypeNode::Unit => results.push(Type::Unit),
+                    TypeNode::Var(v) => results.push(Type::Var(v)),
+                    #[cfg(feature = "modules")]
+                    TypeNode::Skolem(id, name) => {
+                        results.push(Type::Skolem(id, self.name_arc(name)));
+                    }
+                    TypeNode::List(e) => {
+                        stack.push(Frame::BuildList);
+                        stack.push(Frame::Enter(e));
+                    }
+                    TypeNode::Set(e) => {
+                        stack.push(Frame::BuildSet);
+                        stack.push(Frame::Enter(e));
+                    }
+                    TypeNode::Option(e) => {
+                        stack.push(Frame::BuildOption);
+                        stack.push(Frame::Enter(e));
+                    }
+                    TypeNode::Map(k, v) => {
+                        stack.push(Frame::BuildMap);
+                        stack.push(Frame::Enter(v));
+                        stack.push(Frame::Enter(k));
+                    }
+                    TypeNode::Tuple { start, len } => {
+                        stack.push(Frame::BuildTuple(len as usize));
+                        for &t in self.type_slice(start, len).iter().rev() {
+                            stack.push(Frame::Enter(t));
+                        }
+                    }
+                    TypeNode::Record { start, len, tail } => {
+                        let slice = self.field_slice(start, len);
+                        let keys: Vec<Arc<str>> =
+                            slice.iter().map(|&(k, _)| self.name_arc(k)).collect();
+                        stack.push(Frame::BuildRecord {
+                            keys,
+                            tail: (tail != NO_ROW).then_some(tail),
+                        });
+                        for &(_, v) in slice.iter().rev() {
+                            stack.push(Frame::Enter(v));
+                        }
+                    }
+                    TypeNode::Enum { name, start, len } => {
+                        let slice = self.variant_slice(start, len);
+                        let tags: Vec<(Arc<str>, bool)> = slice
+                            .iter()
+                            .map(|&(t, p)| (self.name_arc(t), p != NO_TYPE))
+                            .collect();
+                        stack.push(Frame::BuildEnum {
+                            name: self.name_arc(name),
+                            tags,
+                        });
+                        for &(_, p) in slice.iter().rev() {
+                            if p != NO_TYPE {
+                                stack.push(Frame::Enter(TypeId(p)));
+                            }
+                        }
+                    }
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(e, eff_id) => {
+                        let eff = self.effect_row(eff_id);
+                        let meta = OwnedEffectMeta::from_arena_row(eff);
+                        stack.push(Frame::BuildPipe(meta));
+                        for fe in eff.fails.iter().rev() {
+                            stack.push(Frame::Enter(fe.ty));
+                        }
+                        stack.push(Frame::Enter(e));
+                    }
+                    TypeNode::Fn {
+                        start,
+                        args_len,
+                        eff: eff_id,
+                    } => {
+                        let eff = self.effect_row(eff_id);
+                        let eff_meta =
+                            (!eff.is_pure()).then(|| OwnedEffectMeta::from_arena_row(eff));
+                        stack.push(Frame::BuildFn {
+                            args_len: args_len as usize,
+                            eff_meta,
+                        });
+                        if !eff.is_pure() {
+                            for fe in eff.fails.iter().rev() {
+                                stack.push(Frame::Enter(fe.ty));
+                            }
+                        }
+                        let slice = self.type_slice(start, args_len + 1);
+                        stack.push(Frame::Enter(slice[args_len as usize]));
+                        for &a in slice[..args_len as usize].iter().rev() {
+                            stack.push(Frame::Enter(a));
+                        }
+                    }
+                },
+                Frame::BuildList => {
+                    let e = results.pop().expect("list elem");
+                    results.push(Type::List(Box::new(e)));
+                }
+                Frame::BuildSet => {
+                    let e = results.pop().expect("set elem");
+                    results.push(Type::Set(Box::new(e)));
+                }
+                Frame::BuildOption => {
+                    let e = results.pop().expect("option elem");
+                    results.push(Type::Option(Box::new(e)));
+                }
+                Frame::BuildMap => {
+                    let v = results.pop().expect("map val");
+                    let k = results.pop().expect("map key");
+                    results.push(Type::Map(Box::new(k), Box::new(v)));
+                }
+                Frame::BuildTuple(len) => {
+                    let start = results.len() - len;
+                    let elems = results.drain(start..).collect();
+                    results.push(Type::Tuple(elems));
+                }
+                Frame::BuildRecord { keys, tail } => {
+                    let start = results.len() - keys.len();
+                    let mut map = BTreeMap::new();
+                    for (k, v) in keys.into_iter().zip(results.drain(start..)) {
+                        map.insert(k, v);
+                    }
+                    results.push(Type::Record(map, tail));
+                }
+                Frame::BuildEnum { name, tags } => {
+                    let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                    let start = results.len() - payload_count;
+                    let mut payloads = results.drain(start..);
+                    let mut map = BTreeMap::new();
+                    for (tag, has) in tags {
+                        let p = if has {
+                            Some(payloads.next().expect("variant payload"))
+                        } else {
+                            None
+                        };
+                        map.insert(tag, p);
+                    }
+                    drop(payloads);
+                    results.push(Type::Enum(name, map));
+                }
+                #[cfg(feature = "pipe")]
+                Frame::BuildPipe(meta) => {
+                    let fail_start = results.len() - meta.fail_origins.len();
+                    let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
+                    let elem = results.pop().expect("pipe elem");
+                    results.push(Type::Pipe(
+                        Box::new(elem),
+                        Box::new(meta.into_owned_row(fail_tys)),
+                    ));
+                }
+                Frame::BuildFn { args_len, eff_meta } => {
+                    let eff = eff_meta.map(|meta| {
+                        let fail_start = results.len() - meta.fail_origins.len();
+                        let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
+                        Box::new(meta.into_owned_row(fail_tys))
+                    });
+                    let ret = results.pop().expect("fn ret");
+                    let start = results.len() - args_len;
+                    let args = results.drain(start..).collect();
+                    results.push(Type::Fn(args, Box::new(ret), eff));
+                }
+            }
+        }
+
+        results.pop().expect("to_type result")
+    }
+
+    pub(crate) fn to_effect_row(&self, id: EffectRowId) -> EffectRow {
+        let row = self.effect_row(id);
+        if row.is_pure() {
+            return EffectRow::pure();
+        }
+        EffectRow {
+            io: row.io,
+            io_origin: row.io_origin.clone(),
+            fails: row
+                .fails
+                .iter()
+                .map(|fe| FailEffect {
+                    ty: self.to_type(fe.ty),
+                    origin: fe.origin.clone(),
+                })
+                .collect(),
+            tail: row.tail,
+            tail_origin: row.tail_origin.clone(),
+        }
+    }
+
+    pub(crate) fn render_type(&self, root: TypeId) -> String {
+        self.render_tasks(ArenaFmtTask::Type(root), None)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn render_type_with_limit(&self, root: TypeId, max_chars: usize) -> String {
+        self.render_tasks(ArenaFmtTask::Type(root), Some(max_chars))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn render_effect_row(&self, id: EffectRowId) -> String {
+        self.render_tasks(ArenaFmtTask::Effect(id), None)
+    }
+
+    fn render_tasks(&self, initial: ArenaFmtTask, max_chars: Option<usize>) -> String {
+        let mut stack = vec![initial];
+        let mut bufs: Vec<String> = vec![String::new()];
+        let mut fail_sets: Vec<BTreeSet<String>> = Vec::new();
+        let mut total_len: usize = 0;
+        let mut truncated = false;
+
+        while let Some(task) = stack.pop() {
+            if let Some(limit) = max_chars {
+                if total_len >= limit {
+                    truncated = true;
+                    break;
+                }
+            }
+            match task {
+                ArenaFmtTask::Str(s) => {
+                    if let Some(buf) = bufs.last_mut() {
+                        buf.push_str(s);
+                        total_len += s.len();
+                    }
+                }
+                ArenaFmtTask::Name(nid) => {
+                    let s = self.name(nid);
+                    if let Some(buf) = bufs.last_mut() {
+                        buf.push_str(s);
+                        total_len += s.len();
+                    }
+                }
+                ArenaFmtTask::StartEffectFails => {
+                    fail_sets.push(BTreeSet::new());
+                }
+                ArenaFmtTask::StartFailItem => {
+                    bufs.push(String::new());
+                    total_len += 8;
+                }
+                ArenaFmtTask::FinishFailItem => {
+                    if let Some(item) = bufs.pop() {
+                        if let Some(set) = fail_sets.last_mut() {
+                            set.insert(item);
+                        }
+                    }
+                }
+                ArenaFmtTask::FinishEffectRow { io, open } => {
+                    let set = fail_sets.pop().unwrap_or_default();
+                    if let Some(buf) = bufs.last_mut() {
+                        let before = buf.len();
+                        write_effect_row_parts(buf, io, open, &set);
+                        total_len += buf.len().saturating_sub(before);
+                    }
+                }
+                ArenaFmtTask::Effect(eff_id) => {
+                    let eff = self.effect_row(eff_id);
+                    if eff.is_pure() {
+                        continue;
+                    }
+                    stack.push(ArenaFmtTask::FinishEffectRow {
+                        io: eff.io,
+                        open: eff.tail.is_some(),
+                    });
+                    for fe in eff.fails.iter().rev() {
+                        stack.push(ArenaFmtTask::FinishFailItem);
+                        stack.push(ArenaFmtTask::Type(fe.ty));
+                        stack.push(ArenaFmtTask::StartFailItem);
+                    }
+                    stack.push(ArenaFmtTask::StartEffectFails);
+                }
+                ArenaFmtTask::Type(id) => match self.node(id) {
+                    TypeNode::Var(_) => {
+                        bufs.last_mut().expect("buf").push('_');
+                        total_len += 1;
+                    }
+                    #[cfg(feature = "modules")]
+                    TypeNode::Skolem(_, name) => {
+                        let s = self.name(name);
+                        bufs.last_mut().expect("buf").push_str(s);
+                        total_len += s.len();
+                    }
+                    TypeNode::Int => {
+                        bufs.last_mut().expect("buf").push_str("int");
+                        total_len += 3;
+                    }
+                    TypeNode::Float => {
+                        bufs.last_mut().expect("buf").push_str("float");
+                        total_len += 5;
+                    }
+                    TypeNode::Bool => {
+                        bufs.last_mut().expect("buf").push_str("bool");
+                        total_len += 4;
+                    }
+                    TypeNode::Text => {
+                        bufs.last_mut().expect("buf").push_str("text");
+                        total_len += 4;
+                    }
+                    TypeNode::Char => {
+                        bufs.last_mut().expect("buf").push_str("char");
+                        total_len += 4;
+                    }
+                    TypeNode::Unit => {
+                        bufs.last_mut().expect("buf").push_str("unit");
+                        total_len += 4;
+                    }
+                    TypeNode::List(t) => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        stack.push(ArenaFmtTask::Type(t));
+                        stack.push(ArenaFmtTask::Str("(list "));
+                    }
+                    TypeNode::Map(k, v) => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        stack.push(ArenaFmtTask::Type(v));
+                        stack.push(ArenaFmtTask::Str(" "));
+                        stack.push(ArenaFmtTask::Type(k));
+                        stack.push(ArenaFmtTask::Str("(map "));
+                    }
+                    TypeNode::Set(t) => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        stack.push(ArenaFmtTask::Type(t));
+                        stack.push(ArenaFmtTask::Str("(set "));
+                    }
+                    TypeNode::Tuple { start, len } => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        for &t in self.type_slice(start, len).iter().rev() {
+                            stack.push(ArenaFmtTask::Type(t));
+                            stack.push(ArenaFmtTask::Str(" "));
+                        }
+                        stack.push(ArenaFmtTask::Str("(tuple"));
+                    }
+                    TypeNode::Record { start, len, tail } => {
+                        let fields = self.field_slice(start, len);
+                        stack.push(ArenaFmtTask::Str("}"));
+                        if tail != NO_ROW {
+                            stack.push(ArenaFmtTask::Str("| _"));
+                            if !fields.is_empty() {
+                                stack.push(ArenaFmtTask::Str(" "));
+                            }
+                        }
+                        let count = fields.len();
+                        for (idx, &(k, v)) in fields.iter().rev().enumerate() {
+                            stack.push(ArenaFmtTask::Type(v));
+                            stack.push(ArenaFmtTask::Str(" "));
+                            stack.push(ArenaFmtTask::Name(k));
+                            stack.push(ArenaFmtTask::Str(":"));
+                            if idx + 1 < count {
+                                stack.push(ArenaFmtTask::Str(" "));
+                            }
+                        }
+                        stack.push(ArenaFmtTask::Str("{"));
+                    }
+                    TypeNode::Option(t) => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        stack.push(ArenaFmtTask::Type(t));
+                        stack.push(ArenaFmtTask::Str("(option "));
+                    }
+                    TypeNode::Enum { name, .. } => {
+                        let s = self.name(name);
+                        bufs.last_mut().expect("buf").push_str(s);
+                        total_len += s.len();
+                    }
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(t, _) => {
+                        stack.push(ArenaFmtTask::Str(")"));
+                        stack.push(ArenaFmtTask::Type(t));
+                        stack.push(ArenaFmtTask::Str("(pipe "));
+                    }
+                    TypeNode::Fn {
+                        start,
+                        args_len,
+                        eff,
+                    } => {
+                        let slice = self.type_slice(start, args_len + 1);
+                        let ret = slice[args_len as usize];
+                        let args = &slice[..args_len as usize];
+                        stack.push(ArenaFmtTask::Str(")"));
+                        if !self.effect_row(eff).is_pure() {
+                            stack.push(ArenaFmtTask::Effect(eff));
+                            stack.push(ArenaFmtTask::Str(" "));
+                        }
+                        stack.push(ArenaFmtTask::Type(ret));
+                        stack.push(ArenaFmtTask::Str(") "));
+                        for (idx, &a) in args.iter().rev().enumerate() {
+                            stack.push(ArenaFmtTask::Type(a));
+                            if idx + 1 < args.len() {
+                                stack.push(ArenaFmtTask::Str(" "));
+                            }
+                        }
+                        stack.push(ArenaFmtTask::Str("(fn ("));
+                    }
+                },
+            }
+        }
+
+        let mut out = String::new();
+        for (i, part) in bufs.into_iter().enumerate() {
+            if i > 0 {
+                out.push_str("! {fail ");
+            }
+            out.push_str(&part);
+            if let Some(limit) = max_chars {
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        if truncated {
+            if let Some(limit) = max_chars {
+                if out.len() > limit {
+                    let mut end = limit;
+                    while end > 0 && !out.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    out.truncate(end);
+                }
+            }
+            out.push_str("...");
+        }
+        out
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn free_vars_id(&mut self, root: TypeId, out: &mut BTreeSet<u32>) {
+        let gen = self.next_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let idx = id.0 as usize;
+            if self.seen[idx] == gen {
+                continue;
+            }
+            self.seen[idx] = gen;
+            match self.node(id) {
+                TypeNode::Var(v) => {
+                    out.insert(v);
+                }
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(e, eff) => {
+                    stack.push(e);
+                    for fe in &self.effect_rows[eff.0 as usize].fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.type_slice(start, len));
+                }
+                TypeNode::Record { start, len, tail } => {
+                    for &(_, v) in self.field_slice(start, len) {
+                        stack.push(v);
+                    }
+                    if tail != NO_ROW {
+                        out.insert(tail);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    stack.extend_from_slice(self.type_slice(start, args_len + 1));
+                    for fe in &self.effect_rows[eff.0 as usize].fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                #[cfg(feature = "modules")]
+                TypeNode::Skolem(..) => {}
+                TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit => {}
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn free_effect_vars_id(&mut self, root: TypeId, out: &mut BTreeSet<u32>) {
+        let gen = self.next_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let idx = id.0 as usize;
+            if self.seen[idx] == gen {
+                continue;
+            }
+            self.seen[idx] = gen;
+            match self.node(id) {
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(e, eff) => {
+                    stack.push(e);
+                    let row = &self.effect_rows[eff.0 as usize];
+                    for fe in &row.fails {
+                        stack.push(fe.ty);
+                    }
+                    if let Some(t) = row.tail {
+                        out.insert(t);
+                    }
+                }
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.type_slice(start, len));
+                }
+                TypeNode::Record { start, len, .. } => {
+                    for &(_, v) in self.field_slice(start, len) {
+                        stack.push(v);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    stack.extend_from_slice(self.type_slice(start, args_len + 1));
+                    let row = &self.effect_rows[eff.0 as usize];
+                    for fe in &row.fails {
+                        stack.push(fe.ty);
+                    }
+                    if let Some(t) = row.tail {
+                        out.insert(t);
+                    }
+                }
+                #[cfg(feature = "modules")]
+                TypeNode::Skolem(..) => {}
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "modules")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn contains_skolem_id(&mut self, root: TypeId) -> bool {
+        let gen = self.next_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let idx = id.0 as usize;
+            if self.seen[idx] == gen {
+                continue;
+            }
+            self.seen[idx] = gen;
+            match self.node(id) {
+                TypeNode::Skolem(..) => return true,
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(e, eff) => {
+                    stack.push(e);
+                    for fe in &self.effect_rows[eff.0 as usize].fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.type_slice(start, len));
+                }
+                TypeNode::Record { start, len, .. } => {
+                    for &(_, v) in self.field_slice(start, len) {
+                        stack.push(v);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    stack.extend_from_slice(self.type_slice(start, args_len + 1));
+                    for fe in &self.effect_rows[eff.0 as usize].fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit => {}
+            }
+        }
+        false
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn substitute_id(
+        &mut self,
+        root: TypeId,
+        var_map: &BTreeMap<u32, u32>,
+        eff_map: &BTreeMap<u32, u32>,
+    ) -> TypeId {
+        if var_map.is_empty() && eff_map.is_empty() {
+            return root;
+        }
+
+        enum Frame {
+            Enter(TypeId),
+            BuildList(TypeId),
+            BuildSet(TypeId),
+            BuildOption(TypeId),
+            BuildMap(TypeId),
+            BuildTuple {
+                orig: TypeId,
+                len: usize,
+            },
+            BuildRecord {
+                orig: TypeId,
+                keys: Vec<NameId>,
+                tail: Option<u32>,
+            },
+            BuildEnum {
+                orig: TypeId,
+                name: NameId,
+                tags: Vec<(NameId, bool)>,
+            },
+            #[cfg(feature = "pipe")]
+            BuildPipe {
+                orig: TypeId,
+                eff_meta: OwnedEffectMeta,
+            },
+            BuildFn {
+                orig: TypeId,
+                args_len: usize,
+                eff_meta: Option<OwnedEffectMeta>,
+            },
+        }
+
+        let mut memo = vec![NO_TYPE; self.nodes.len()];
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<TypeId> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id) => {
+                    let idx = id.0 as usize;
+                    if idx < memo.len() && memo[idx] != NO_TYPE {
+                        results.push(TypeId(memo[idx]));
+                        continue;
+                    }
+                    match self.node(id) {
+                        TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                        | TypeNode::Char
+                        | TypeNode::Unit => results.push(id),
+                        #[cfg(feature = "modules")]
+                        TypeNode::Skolem(..) => results.push(id),
+                        TypeNode::Var(v) => {
+                            let mapped = var_map.get(&v).copied().unwrap_or(v);
+                            let out = if mapped == v {
+                                id
+                            } else {
+                                self.intern_var(mapped)
+                            };
+                            if idx < memo.len() {
+                                memo[idx] = out.0;
+                            }
+                            results.push(out);
+                        }
+                        TypeNode::List(e) => {
+                            stack.push(Frame::BuildList(id));
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Set(e) => {
+                            stack.push(Frame::BuildSet(id));
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Option(e) => {
+                            stack.push(Frame::BuildOption(id));
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Map(k, v) => {
+                            stack.push(Frame::BuildMap(id));
+                            stack.push(Frame::Enter(v));
+                            stack.push(Frame::Enter(k));
+                        }
+                        TypeNode::Tuple { start, len } => {
+                            let elems: Vec<TypeId> = self.type_slice(start, len).to_vec();
+                            stack.push(Frame::BuildTuple {
+                                orig: id,
+                                len: elems.len(),
+                            });
+                            for e in elems.into_iter().rev() {
+                                stack.push(Frame::Enter(e));
+                            }
+                        }
+                        TypeNode::Record { start, len, tail } => {
+                            let slice = self.field_slice(start, len);
+                            let keys: Vec<NameId> = slice.iter().map(|&(k, _)| k).collect();
+                            let vals: Vec<TypeId> = slice.iter().map(|&(_, v)| v).collect();
+                            let mapped_tail = if tail == NO_ROW {
+                                None
+                            } else {
+                                Some(eff_or_var_lookup(tail, var_map))
+                            };
+                            stack.push(Frame::BuildRecord {
+                                orig: id,
+                                keys,
+                                tail: mapped_tail,
+                            });
+                            for v in vals.into_iter().rev() {
+                                stack.push(Frame::Enter(v));
+                            }
+                        }
+                        TypeNode::Enum { name, start, len } => {
+                            let slice = self.variant_slice(start, len);
+                            let tags: Vec<(NameId, bool)> =
+                                slice.iter().map(|&(t, p)| (t, p != NO_TYPE)).collect();
+                            let payloads: Vec<TypeId> = slice
+                                .iter()
+                                .filter_map(|&(_, p)| (p != NO_TYPE).then_some(TypeId(p)))
+                                .collect();
+                            stack.push(Frame::BuildEnum {
+                                orig: id,
+                                name,
+                                tags,
+                            });
+                            for p in payloads.into_iter().rev() {
+                                stack.push(Frame::Enter(p));
+                            }
+                        }
+                        #[cfg(feature = "pipe")]
+                        TypeNode::Pipe(e, eff_id) => {
+                            let eff = self.effect_row(eff_id).clone();
+                            let mut meta = OwnedEffectMeta::from_arena_row(&eff);
+                            meta.tail = meta.tail.map(|t| eff_or_var_lookup(t, eff_map));
+                            stack.push(Frame::BuildPipe {
+                                orig: id,
+                                eff_meta: meta,
+                            });
+                            for fe in eff.fails.iter().rev() {
+                                stack.push(Frame::Enter(fe.ty));
+                            }
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff: eff_id,
+                        } => {
+                            let slice = self.type_slice(start, args_len + 1).to_vec();
+                            let eff = self.effect_row(eff_id).clone();
+                            let eff_meta = if eff.is_pure() {
+                                None
+                            } else {
+                                let mut meta = OwnedEffectMeta::from_arena_row(&eff);
+                                meta.tail = meta.tail.map(|t| eff_or_var_lookup(t, eff_map));
+                                Some(meta)
+                            };
+                            stack.push(Frame::BuildFn {
+                                orig: id,
+                                args_len: args_len as usize,
+                                eff_meta,
+                            });
+                            if !eff.is_pure() {
+                                for fe in eff.fails.iter().rev() {
+                                    stack.push(Frame::Enter(fe.ty));
+                                }
+                            }
+                            stack.push(Frame::Enter(slice[args_len as usize]));
+                            for &a in slice[..args_len as usize].iter().rev() {
+                                stack.push(Frame::Enter(a));
+                            }
+                        }
+                    }
+                }
+                Frame::BuildList(orig) => {
+                    let e = results.pop().expect("list elem");
+                    let out = self.intern_list(e);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildSet(orig) => {
+                    let e = results.pop().expect("set elem");
+                    let out = self.intern_set(e);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildOption(orig) => {
+                    let e = results.pop().expect("option elem");
+                    let out = self.intern_option(e);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildMap(orig) => {
+                    let v = results.pop().expect("map val");
+                    let k = results.pop().expect("map key");
+                    let out = self.intern_map(k, v);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildTuple { orig, len } => {
+                    let start = results.len() - len;
+                    let elems: Vec<TypeId> = results.drain(start..).collect();
+                    let out = self.intern_tuple(&elems);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildRecord { orig, keys, tail } => {
+                    let start = results.len() - keys.len();
+                    let pairs: Vec<(NameId, TypeId)> =
+                        keys.into_iter().zip(results.drain(start..)).collect();
+                    let out = self.intern_record_sorted(&pairs, tail);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildEnum { orig, name, tags } => {
+                    let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                    let start = results.len() - payload_count;
+                    let mut payloads = results.drain(start..);
+                    let mut variants = Vec::with_capacity(tags.len());
+                    for (tag, has) in tags {
+                        let p = if has {
+                            payloads.next().expect("variant payload").0
+                        } else {
+                            NO_TYPE
+                        };
+                        variants.push((tag, p));
+                    }
+                    drop(payloads);
+                    let out = self.intern_enum_sorted(name, &variants);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                #[cfg(feature = "pipe")]
+                Frame::BuildPipe { orig, eff_meta } => {
+                    let fail_start = results.len() - eff_meta.fail_origins.len();
+                    let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
+                    let elem = results.pop().expect("pipe elem");
+                    let eff_id = self.intern_effect_row(eff_meta.into_arena_row(fail_tys));
+                    let out = self.intern_pipe(elem, eff_id);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildFn {
+                    orig,
+                    args_len,
+                    eff_meta,
+                } => {
+                    let eff_id = if let Some(meta) = eff_meta {
+                        let fail_start = results.len() - meta.fail_origins.len();
+                        let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
+                        self.intern_effect_row(meta.into_arena_row(fail_tys))
+                    } else {
+                        EffectRowId::PURE
+                    };
+                    let ret = results.pop().expect("fn ret");
+                    let start = results.len() - args_len;
+                    let args: Vec<TypeId> = results.drain(start..).collect();
+                    let out = self.intern_fn(&args, ret, eff_id);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+            }
+        }
+
+        results.pop().expect("substitute_id result")
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn count_tree_nodes(&self, root: TypeId, limit: usize) -> Result<usize, usize> {
+        let mut memo = vec![0usize; self.nodes.len()];
+        self.count_tree_nodes_with_memo(root, limit, &mut memo)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn count_tree_nodes_with_memo(
+        &self,
+        root: TypeId,
+        limit: usize,
+        memo: &mut Vec<usize>,
+    ) -> Result<usize, usize> {
+        if memo.len() < self.nodes.len() {
+            memo.resize(self.nodes.len(), 0);
+        }
+        enum Frame {
+            Enter(TypeId),
+            Finish { id: TypeId, children: usize },
+        }
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<usize> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id) => {
+                    let cached = memo[id.0 as usize];
+                    if cached > 0 {
+                        if cached > limit {
+                            return Err(cached);
+                        }
+                        results.push(cached);
+                        continue;
+                    }
+                    match self.node(id) {
+                        TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                        | TypeNode::Char
+                        | TypeNode::Unit
+                        | TypeNode::Var(_) => {
+                            memo[id.0 as usize] = 1;
+                            if 1 > limit {
+                                return Err(1);
+                            }
+                            results.push(1);
+                        }
+                        #[cfg(feature = "modules")]
+                        TypeNode::Skolem(..) => {
+                            memo[id.0 as usize] = 1;
+                            if 1 > limit {
+                                return Err(1);
+                            }
+                            results.push(1);
+                        }
+                        TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => {
+                            stack.push(Frame::Finish { id, children: 1 });
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Map(k, v) => {
+                            stack.push(Frame::Finish { id, children: 2 });
+                            stack.push(Frame::Enter(v));
+                            stack.push(Frame::Enter(k));
+                        }
+                        TypeNode::Tuple { start, len } => {
+                            let slice = self.type_slice(start, len);
+                            stack.push(Frame::Finish {
+                                id,
+                                children: slice.len(),
+                            });
+                            for &e in slice.iter().rev() {
+                                stack.push(Frame::Enter(e));
+                            }
+                        }
+                        TypeNode::Record { start, len, .. } => {
+                            let slice = self.field_slice(start, len);
+                            stack.push(Frame::Finish {
+                                id,
+                                children: slice.len(),
+                            });
+                            for &(_, v) in slice.iter().rev() {
+                                stack.push(Frame::Enter(v));
+                            }
+                        }
+                        TypeNode::Enum { start, len, .. } => {
+                            let slice = self.variant_slice(start, len);
+                            let mut children = 0usize;
+                            for &(_, p) in slice {
+                                if p != NO_TYPE {
+                                    children += 1;
+                                }
+                            }
+                            stack.push(Frame::Finish { id, children });
+                            for &(_, p) in slice.iter().rev() {
+                                if p != NO_TYPE {
+                                    stack.push(Frame::Enter(TypeId(p)));
+                                }
+                            }
+                        }
+                        #[cfg(feature = "pipe")]
+                        TypeNode::Pipe(e, eff) => {
+                            let fails = &self.effect_row(eff).fails;
+                            stack.push(Frame::Finish {
+                                id,
+                                children: 1 + fails.len(),
+                            });
+                            for fe in fails.iter().rev() {
+                                stack.push(Frame::Enter(fe.ty));
+                            }
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff,
+                        } => {
+                            let slice = self.type_slice(start, args_len + 1);
+                            let fails = &self.effect_row(eff).fails;
+                            stack.push(Frame::Finish {
+                                id,
+                                children: slice.len() + fails.len(),
+                            });
+                            for fe in fails.iter().rev() {
+                                stack.push(Frame::Enter(fe.ty));
+                            }
+                            for &t in slice.iter().rev() {
+                                stack.push(Frame::Enter(t));
+                            }
+                        }
+                    }
+                }
+                Frame::Finish { id, children } => {
+                    let start = results.len() - children;
+                    let mut total = 1usize;
+                    for c in results.drain(start..) {
+                        total = total.saturating_add(c);
+                    }
+                    memo[id.0 as usize] = total;
+                    if total > limit {
+                        return Err(total);
+                    }
+                    results.push(total);
+                }
+            }
+        }
+
+        let total = results.pop().unwrap_or(0);
+        if total > limit {
+            Err(total)
+        } else {
+            Ok(total)
+        }
+    }
+}
+
+#[inline]
+fn eff_or_var_lookup(id: u32, map: &BTreeMap<u32, u32>) -> u32 {
+    map.get(&id).copied().unwrap_or(id)
+}
+
+enum ArenaFmtTask {
+    Type(TypeId),
+    Effect(EffectRowId),
+    Str(&'static str),
+    Name(NameId),
+    StartEffectFails,
+    StartFailItem,
+    FinishFailItem,
+    FinishEffectRow { io: bool, open: bool },
+}
+
+struct OwnedEffectMeta {
+    io: bool,
+    io_origin: Option<EffectOrigin>,
+    fail_origins: Vec<Option<EffectOrigin>>,
+    tail: Option<u32>,
+    tail_origin: Option<EffectOrigin>,
+}
+
+impl OwnedEffectMeta {
+    fn from_row(row: &EffectRow) -> Self {
+        OwnedEffectMeta {
+            io: row.io,
+            io_origin: row.io_origin.clone(),
+            fail_origins: row.fails.iter().map(|fe| fe.origin.clone()).collect(),
+            tail: row.tail,
+            tail_origin: row.tail_origin.clone(),
+        }
+    }
+
+    fn from_arena_row(row: &ArenaEffectRow) -> Self {
+        OwnedEffectMeta {
+            io: row.io,
+            io_origin: row.io_origin.clone(),
+            fail_origins: row.fails.iter().map(|fe| fe.origin.clone()).collect(),
+            tail: row.tail,
+            tail_origin: row.tail_origin.clone(),
+        }
+    }
+
+    fn into_arena_row(self, fail_tys: Vec<TypeId>) -> ArenaEffectRow {
+        ArenaEffectRow {
+            io: self.io,
+            io_origin: self.io_origin,
+            fails: fail_tys
+                .into_iter()
+                .zip(self.fail_origins)
+                .map(|(ty, origin)| ArenaFailEffect { ty, origin })
+                .collect(),
+            tail: self.tail,
+            tail_origin: self.tail_origin,
+        }
+    }
+
+    fn into_owned_row(self, fail_tys: Vec<Type>) -> EffectRow {
+        EffectRow {
+            io: self.io,
+            io_origin: self.io_origin,
+            fails: fail_tys
+                .into_iter()
+                .zip(self.fail_origins)
+                .map(|(ty, origin)| FailEffect { ty, origin })
+                .collect(),
+            tail: self.tail,
+            tail_origin: self.tail_origin,
         }
     }
 }
 
 pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
-    match t {
-        Type::Var(id) => {
-            out.insert(*id);
-        }
-        Type::List(e) | Type::Set(e) | Type::Option(e) => free_vars(e, out),
-        #[cfg(feature = "pipe")]
-        Type::Pipe(e, eff) => {
-            free_vars(e, out);
-            for fe in &eff.fails {
-                free_vars(&fe.ty, out);
-            }
-        }
-        Type::Map(k, v) => {
-            free_vars(k, out);
-            free_vars(v, out);
-        }
-        Type::Tuple(ts) => {
-            for e in ts {
-                free_vars(e, out);
-            }
-        }
-        Type::Record(fields, tail) => {
-            for v in fields.values() {
-                free_vars(v, out);
-            }
-            if let Some(id) = tail {
+    let mut stack = vec![t];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Var(id) => {
                 out.insert(*id);
             }
-        }
-        Type::Enum(_, variants) => {
-            for payload in variants.values().flatten() {
-                free_vars(payload, out);
-            }
-        }
-        Type::Fn(args, ret, eff) => {
-            for a in args {
-                free_vars(a, out);
-            }
-            free_vars(ret, out);
-            if let Some(eff) = eff {
+            Type::List(e) | Type::Set(e) | Type::Option(e) => stack.push(e),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(e, eff) => {
+                stack.push(e);
                 for fe in &eff.fails {
-                    free_vars(&fe.ty, out);
+                    stack.push(&fe.ty);
                 }
             }
+            Type::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Type::Tuple(ts) => {
+                for e in ts {
+                    stack.push(e);
+                }
+            }
+            Type::Record(fields, tail) => {
+                for v in fields.values() {
+                    stack.push(v);
+                }
+                if let Some(id) = tail {
+                    out.insert(*id);
+                }
+            }
+            Type::Enum(_, variants) => {
+                for payload in variants.values().flatten() {
+                    stack.push(payload);
+                }
+            }
+            Type::Fn(args, ret, eff) => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(ret);
+                if let Some(eff) = eff {
+                    for fe in &eff.fails {
+                        stack.push(&fe.ty);
+                    }
+                }
+            }
+            #[cfg(feature = "modules")]
+            Type::Skolem(..) => {}
+            Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => {}
         }
-        #[cfg(feature = "modules")]
-        Type::Skolem(..) => {}
-        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => {}
     }
 }
 
 pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
-    match t {
-        Type::List(e) | Type::Set(e) | Type::Option(e) => free_effect_vars(e, out),
-        #[cfg(feature = "pipe")]
-        Type::Pipe(e, eff) => {
-            free_effect_vars(e, out);
-            for fe in &eff.fails {
-                free_effect_vars(&fe.ty, out);
-            }
-            if let Some(id) = eff.tail {
-                out.insert(id);
-            }
-        }
-        Type::Map(k, v) => {
-            free_effect_vars(k, out);
-            free_effect_vars(v, out);
-        }
-        Type::Tuple(ts) => {
-            for e in ts {
-                free_effect_vars(e, out);
-            }
-        }
-        Type::Record(fields, _) => {
-            for v in fields.values() {
-                free_effect_vars(v, out);
-            }
-        }
-        Type::Enum(_, variants) => {
-            for payload in variants.values().flatten() {
-                free_effect_vars(payload, out);
-            }
-        }
-        Type::Fn(args, ret, eff) => {
-            for a in args {
-                free_effect_vars(a, out);
-            }
-            free_effect_vars(ret, out);
-            if let Some(eff) = eff {
+    let mut stack = vec![t];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::List(e) | Type::Set(e) | Type::Option(e) => stack.push(e),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(e, eff) => {
+                stack.push(e);
                 for fe in &eff.fails {
-                    free_effect_vars(&fe.ty, out);
+                    stack.push(&fe.ty);
                 }
                 if let Some(id) = eff.tail {
                     out.insert(id);
                 }
             }
+            Type::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Type::Tuple(ts) => {
+                for e in ts {
+                    stack.push(e);
+                }
+            }
+            Type::Record(fields, _) => {
+                for v in fields.values() {
+                    stack.push(v);
+                }
+            }
+            Type::Enum(_, variants) => {
+                for payload in variants.values().flatten() {
+                    stack.push(payload);
+                }
+            }
+            Type::Fn(args, ret, eff) => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(ret);
+                if let Some(eff) = eff {
+                    for fe in &eff.fails {
+                        stack.push(&fe.ty);
+                    }
+                    if let Some(id) = eff.tail {
+                        out.insert(id);
+                    }
+                }
+            }
+            #[cfg(feature = "modules")]
+            Type::Skolem(..) => {}
+            Type::Var(_)
+            | Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Text
+            | Type::Char
+            | Type::Unit => {}
         }
-        #[cfg(feature = "modules")]
-        Type::Skolem(..) => {}
-        Type::Var(_)
-        | Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit => {}
     }
 }
 
 #[cfg(feature = "modules")]
 pub(crate) fn contains_skolem(t: &Type) -> bool {
-    match t {
-        Type::Skolem(..) => true,
-        Type::List(e) | Type::Set(e) | Type::Option(e) => contains_skolem(e),
-        #[cfg(feature = "pipe")]
-        Type::Pipe(e, eff) => {
-            contains_skolem(e) || eff.fails.iter().any(|fe| contains_skolem(&fe.ty))
+    let mut stack = vec![t];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Type::Skolem(..) => return true,
+            Type::List(e) | Type::Set(e) | Type::Option(e) => stack.push(e),
+            #[cfg(feature = "pipe")]
+            Type::Pipe(e, eff) => {
+                stack.push(e);
+                for fe in &eff.fails {
+                    stack.push(&fe.ty);
+                }
+            }
+            Type::Map(k, v) => {
+                stack.push(k);
+                stack.push(v);
+            }
+            Type::Tuple(ts) => {
+                for e in ts {
+                    stack.push(e);
+                }
+            }
+            Type::Record(fields, _) => {
+                for v in fields.values() {
+                    stack.push(v);
+                }
+            }
+            Type::Enum(_, variants) => {
+                for payload in variants.values().flatten() {
+                    stack.push(payload);
+                }
+            }
+            Type::Fn(args, ret, eff) => {
+                for a in args {
+                    stack.push(a);
+                }
+                stack.push(ret);
+                if let Some(eff) = eff {
+                    for fe in &eff.fails {
+                        stack.push(&fe.ty);
+                    }
+                }
+            }
+            Type::Var(_)
+            | Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Text
+            | Type::Char
+            | Type::Unit => {}
         }
-        Type::Map(k, v) => contains_skolem(k) || contains_skolem(v),
-        Type::Tuple(ts) => ts.iter().any(contains_skolem),
-        Type::Record(fields, _) => fields.values().any(contains_skolem),
-        Type::Enum(_, variants) => variants.values().flatten().any(contains_skolem),
-        Type::Fn(args, ret, eff) => {
-            args.iter().any(contains_skolem)
-                || contains_skolem(ret)
-                || eff
-                    .as_deref()
-                    .is_some_and(|e| e.fails.iter().any(|fe| contains_skolem(&fe.ty)))
-        }
-        Type::Var(_)
-        | Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit => false,
     }
+    false
 }
 
 pub(crate) fn substitute_vars_and_effects(
@@ -410,85 +2792,193 @@ pub(crate) fn substitute_vars_and_effects(
     map: &BTreeMap<u32, u32>,
     eff_map: &BTreeMap<u32, u32>,
 ) -> Type {
-    match t {
-        Type::Var(id) => Type::Var(*map.get(id).unwrap_or(id)),
-        Type::List(e) => Type::List(Box::new(substitute_vars_and_effects(e, map, eff_map))),
-        Type::Map(k, v) => Type::Map(
-            Box::new(substitute_vars_and_effects(k, map, eff_map)),
-            Box::new(substitute_vars_and_effects(v, map, eff_map)),
-        ),
-        Type::Set(e) => Type::Set(Box::new(substitute_vars_and_effects(e, map, eff_map))),
-        Type::Tuple(ts) => Type::Tuple(
-            ts.iter()
-                .map(|e| substitute_vars_and_effects(e, map, eff_map))
-                .collect(),
-        ),
-        Type::Record(fields, tail) => Type::Record(
-            fields
-                .iter()
-                .map(|(k, v)| (Arc::clone(k), substitute_vars_and_effects(v, map, eff_map)))
-                .collect(),
-            tail.map(|id| *map.get(&id).unwrap_or(&id)),
-        ),
-        Type::Option(e) => Type::Option(Box::new(substitute_vars_and_effects(e, map, eff_map))),
-        Type::Enum(name, variants) => Type::Enum(
-            Arc::clone(name),
-            variants
-                .iter()
-                .map(|(tag, payload)| {
-                    (
-                        Arc::clone(tag),
-                        payload
-                            .as_ref()
-                            .map(|ty| substitute_vars_and_effects(ty, map, eff_map)),
-                    )
-                })
-                .collect(),
-        ),
+    enum Frame<'a> {
+        Enter(&'a Type),
+        BuildList,
+        BuildSet,
+        BuildOption,
+        BuildMap,
+        BuildTuple(usize),
+        BuildRecord {
+            keys: Vec<Arc<str>>,
+            tail: Option<u32>,
+        },
+        BuildEnum {
+            name: Arc<str>,
+            tags: Vec<(Arc<str>, bool)>,
+        },
         #[cfg(feature = "pipe")]
-        Type::Pipe(e, eff) => Type::Pipe(
-            Box::new(substitute_vars_and_effects(e, map, eff_map)),
-            Box::new(EffectRow {
-                io: eff.io,
-                io_origin: eff.io_origin.clone(),
-                fails: eff
-                    .fails
-                    .iter()
-                    .map(|fe| FailEffect {
-                        ty: substitute_vars_and_effects(&fe.ty, map, eff_map),
-                        origin: fe.origin.clone(),
-                    })
-                    .collect(),
-                tail: eff.tail.map(|id| *eff_map.get(&id).unwrap_or(&id)),
-                tail_origin: eff.tail_origin.clone(),
-            }),
-        ),
-        Type::Fn(args, ret, eff) => Type::Fn(
-            args.iter()
-                .map(|a| substitute_vars_and_effects(a, map, eff_map))
-                .collect(),
-            Box::new(substitute_vars_and_effects(ret, map, eff_map)),
-            eff.as_deref().map(|eff| {
-                Box::new(EffectRow {
-                    io: eff.io,
-                    io_origin: eff.io_origin.clone(),
-                    fails: eff
-                        .fails
-                        .iter()
-                        .map(|fe| FailEffect {
-                            ty: substitute_vars_and_effects(&fe.ty, map, eff_map),
-                            origin: fe.origin.clone(),
-                        })
-                        .collect(),
-                    tail: eff.tail.map(|id| *eff_map.get(&id).unwrap_or(&id)),
-                    tail_origin: eff.tail_origin.clone(),
-                })
-            }),
-        ),
-        #[cfg(feature = "modules")]
-        Type::Skolem(..) => t.clone(),
-        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => t.clone(),
+        BuildPipe(OwnedEffectMeta),
+        BuildFn {
+            args_len: usize,
+            eff_meta: Option<OwnedEffectMeta>,
+        },
     }
+
+    let mut stack = vec![Frame::Enter(t)];
+    let mut results: Vec<Type> = Vec::new();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter(cur) => match cur {
+                Type::Var(id) => results.push(Type::Var(*map.get(id).unwrap_or(id))),
+                #[cfg(feature = "modules")]
+                Type::Skolem(id, name) => results.push(Type::Skolem(*id, Arc::clone(name))),
+                Type::Int => results.push(Type::Int),
+                Type::Float => results.push(Type::Float),
+                Type::Bool => results.push(Type::Bool),
+                Type::Text => results.push(Type::Text),
+                Type::Char => results.push(Type::Char),
+                Type::Unit => results.push(Type::Unit),
+                Type::List(e) => {
+                    stack.push(Frame::BuildList);
+                    stack.push(Frame::Enter(e));
+                }
+                Type::Set(e) => {
+                    stack.push(Frame::BuildSet);
+                    stack.push(Frame::Enter(e));
+                }
+                Type::Option(e) => {
+                    stack.push(Frame::BuildOption);
+                    stack.push(Frame::Enter(e));
+                }
+                Type::Map(k, v) => {
+                    stack.push(Frame::BuildMap);
+                    stack.push(Frame::Enter(v));
+                    stack.push(Frame::Enter(k));
+                }
+                Type::Tuple(ts) => {
+                    stack.push(Frame::BuildTuple(ts.len()));
+                    for e in ts.iter().rev() {
+                        stack.push(Frame::Enter(e));
+                    }
+                }
+                Type::Record(fields, tail) => {
+                    let keys: Vec<Arc<str>> = fields.keys().map(Arc::clone).collect();
+                    let mapped_tail = tail.map(|id| *map.get(&id).unwrap_or(&id));
+                    stack.push(Frame::BuildRecord {
+                        keys,
+                        tail: mapped_tail,
+                    });
+                    for v in fields.values().rev() {
+                        stack.push(Frame::Enter(v));
+                    }
+                }
+                Type::Enum(name, variants) => {
+                    let tags: Vec<(Arc<str>, bool)> = variants
+                        .iter()
+                        .map(|(tag, p)| (Arc::clone(tag), p.is_some()))
+                        .collect();
+                    stack.push(Frame::BuildEnum {
+                        name: Arc::clone(name),
+                        tags,
+                    });
+                    for p in variants.values().rev().flatten() {
+                        stack.push(Frame::Enter(p));
+                    }
+                }
+                #[cfg(feature = "pipe")]
+                Type::Pipe(e, eff) => {
+                    let mut meta = OwnedEffectMeta::from_row(eff);
+                    meta.tail = meta.tail.map(|id| *eff_map.get(&id).unwrap_or(&id));
+                    stack.push(Frame::BuildPipe(meta));
+                    for fe in eff.fails.iter().rev() {
+                        stack.push(Frame::Enter(&fe.ty));
+                    }
+                    stack.push(Frame::Enter(e));
+                }
+                Type::Fn(args, ret, eff) => {
+                    let eff_meta = eff.as_deref().map(|e| {
+                        let mut meta = OwnedEffectMeta::from_row(e);
+                        meta.tail = meta.tail.map(|id| *eff_map.get(&id).unwrap_or(&id));
+                        meta
+                    });
+                    stack.push(Frame::BuildFn {
+                        args_len: args.len(),
+                        eff_meta,
+                    });
+                    if let Some(e) = eff.as_deref() {
+                        for fe in e.fails.iter().rev() {
+                            stack.push(Frame::Enter(&fe.ty));
+                        }
+                    }
+                    stack.push(Frame::Enter(ret));
+                    for a in args.iter().rev() {
+                        stack.push(Frame::Enter(a));
+                    }
+                }
+            },
+            Frame::BuildList => {
+                let e = results.pop().expect("list elem");
+                results.push(Type::List(Box::new(e)));
+            }
+            Frame::BuildSet => {
+                let e = results.pop().expect("set elem");
+                results.push(Type::Set(Box::new(e)));
+            }
+            Frame::BuildOption => {
+                let e = results.pop().expect("option elem");
+                results.push(Type::Option(Box::new(e)));
+            }
+            Frame::BuildMap => {
+                let v = results.pop().expect("map val");
+                let k = results.pop().expect("map key");
+                results.push(Type::Map(Box::new(k), Box::new(v)));
+            }
+            Frame::BuildTuple(len) => {
+                let start = results.len() - len;
+                let elems = results.drain(start..).collect();
+                results.push(Type::Tuple(elems));
+            }
+            Frame::BuildRecord { keys, tail } => {
+                let start = results.len() - keys.len();
+                let mut out = BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(results.drain(start..)) {
+                    out.insert(k, v);
+                }
+                results.push(Type::Record(out, tail));
+            }
+            Frame::BuildEnum { name, tags } => {
+                let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                let start = results.len() - payload_count;
+                let mut payloads = results.drain(start..);
+                let mut out = BTreeMap::new();
+                for (tag, has) in tags {
+                    let p = if has {
+                        Some(payloads.next().expect("variant payload"))
+                    } else {
+                        None
+                    };
+                    out.insert(tag, p);
+                }
+                drop(payloads);
+                results.push(Type::Enum(name, out));
+            }
+            #[cfg(feature = "pipe")]
+            Frame::BuildPipe(meta) => {
+                let fail_start = results.len() - meta.fail_origins.len();
+                let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
+                let elem = results.pop().expect("pipe elem");
+                results.push(Type::Pipe(
+                    Box::new(elem),
+                    Box::new(meta.into_owned_row(fail_tys)),
+                ));
+            }
+            Frame::BuildFn { args_len, eff_meta } => {
+                let eff = eff_meta.map(|meta| {
+                    let fail_start = results.len() - meta.fail_origins.len();
+                    let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
+                    Box::new(meta.into_owned_row(fail_tys))
+                });
+                let ret = results.pop().expect("fn ret");
+                let start = results.len() - args_len;
+                let args = results.drain(start..).collect();
+                results.push(Type::Fn(args, Box::new(ret), eff));
+            }
+        }
+    }
+
+    results.pop().expect("substitute_vars_and_effects result")
 }
 
 #[cfg(test)]
@@ -498,14 +2988,59 @@ pub(crate) fn substitute_vars(t: &Type, map: &BTreeMap<u32, u32>) -> Type {
 
 #[derive(Default)]
 pub(crate) struct Infer {
-    subst: Vec<Option<Type>>,
-    eff_subst: Vec<Option<EffectRow>>,
+    pub(crate) arena: TypeArena,
+    subst: Vec<Option<TypeId>>,
+    eff_subst: Vec<Option<EffectRowId>>,
+    seen: Vec<u32>,
+    seen_gen: u32,
     #[cfg(feature = "modules")]
     next_skolem: u32,
     #[cfg(feature = "modules")]
     rigid_rows: BTreeSet<u32>,
     #[cfg(feature = "modules")]
     rigid_effect_rows: BTreeMap<u32, Arc<str>>,
+}
+
+enum ResolveSrc<'a> {
+    Owned(&'a Type),
+    Arena(TypeId),
+}
+
+struct RawSrcEffect<'a> {
+    io: bool,
+    io_origin: Option<EffectOrigin>,
+    fails: Vec<(ResolveSrc<'a>, Option<EffectOrigin>)>,
+    tail: Option<u32>,
+    tail_origin: Option<EffectOrigin>,
+}
+
+struct RawArenaEffect {
+    io: bool,
+    io_origin: Option<EffectOrigin>,
+    fails: Vec<ArenaFailEffect>,
+    tail: Option<u32>,
+    tail_origin: Option<EffectOrigin>,
+}
+
+enum UnifyWork {
+    Pair(TypeId, TypeId),
+    EffectRows(EffectRowId, EffectRowId),
+    FinishRows {
+        a_fields: Vec<(NameId, TypeId)>,
+        a_tail: Option<u32>,
+        only_a: Vec<(NameId, TypeId)>,
+        b_fields: Vec<(NameId, TypeId)>,
+        b_tail: Option<u32>,
+        only_b: Vec<(NameId, TypeId)>,
+    },
+    FinishEffectRows {
+        a_tail: Option<u32>,
+        a_tail_origin: Option<EffectOrigin>,
+        b_tail: Option<u32>,
+        b_tail_origin: Option<EffectOrigin>,
+        only_a: ArenaEffectRow,
+        only_b: ArenaEffectRow,
+    },
 }
 
 impl Infer {
@@ -521,6 +3056,12 @@ impl Infer {
 
     pub(crate) fn fresh(&mut self) -> Type {
         Type::Var(self.fresh_var())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn fresh_id(&mut self) -> TypeId {
+        let v = self.fresh_var();
+        self.arena.intern_var(v)
     }
 
     #[cfg(feature = "modules")]
@@ -544,52 +3085,17 @@ impl Infer {
         id
     }
 
-    #[cfg(feature = "modules")]
-    pub(crate) fn contains_rigid_row(&self, t: &Type) -> bool {
-        match self.shallow(t) {
-            Type::List(e) | Type::Set(e) | Type::Option(e) => self.contains_rigid_row(&e),
-            #[cfg(feature = "pipe")]
-            Type::Pipe(e, eff) => {
-                let flat_eff = self.flatten_effect_row(&eff);
-                self.contains_rigid_row(&e)
-                    || flat_eff.tail.is_some_and(|id| self.is_rigid_effect_row(id))
-                    || flat_eff
-                        .fails
-                        .iter()
-                        .any(|fe| self.contains_rigid_row(&fe.ty))
-            }
-            Type::Map(k, v) => self.contains_rigid_row(&k) || self.contains_rigid_row(&v),
-            Type::Tuple(ts) => ts.iter().any(|e| self.contains_rigid_row(e)),
-            Type::Record(fields, tail) => {
-                let (flat_fields, flat_tail) = self.flatten_record(&fields, tail);
-                flat_tail.is_some_and(|id| self.is_rigid_row(id))
-                    || flat_fields.values().any(|v| self.contains_rigid_row(v))
-            }
-            Type::Enum(_, variants) => variants
-                .values()
-                .flatten()
-                .any(|ty| self.contains_rigid_row(ty)),
-            Type::Fn(args, ret, eff) => {
-                args.iter().any(|a| self.contains_rigid_row(a))
-                    || self.contains_rigid_row(&ret)
-                    || eff.as_deref().is_some_and(|eff| {
-                        let flat_eff = self.flatten_effect_row(eff);
-                        flat_eff.tail.is_some_and(|id| self.is_rigid_effect_row(id))
-                            || flat_eff
-                                .fails
-                                .iter()
-                                .any(|fe| self.contains_rigid_row(&fe.ty))
-                    })
-            }
-            Type::Var(_)
-            | Type::Skolem(..)
-            | Type::Int
-            | Type::Float
-            | Type::Bool
-            | Type::Text
-            | Type::Char
-            | Type::Unit => false,
+    fn next_seen_gen(&mut self) -> u32 {
+        self.seen_gen = self.seen_gen.wrapping_add(1);
+        if self.seen_gen == 0 {
+            self.seen.fill(0);
+            self.seen_gen = 1;
         }
+        let n = self.arena.nodes.len();
+        if self.seen.len() < n {
+            self.seen.resize(n, 0);
+        }
+        self.seen_gen
     }
 
     fn is_rigid_row(&self, id: u32) -> bool {
@@ -618,10 +3124,11 @@ impl Infer {
 
     #[cfg(feature = "modules")]
     pub(crate) fn close_effect_var(&mut self, id: u32) {
-        let flat = self.flatten_effect_row(&EffectRow::open(id));
-        if let Some(root) = flat.tail {
+        let open = self.arena.intern_effect_row(ArenaEffectRow::open(id));
+        let raw = self.collect_raw_effect_row_id(open);
+        if let Some(root) = raw.tail {
             if !self.is_rigid_effect_row(root) && self.eff_subst[root as usize].is_none() {
-                self.eff_subst[root as usize] = Some(EffectRow::pure());
+                self.eff_subst[root as usize] = Some(EffectRowId::PURE);
             }
         }
     }
@@ -640,118 +3147,129 @@ impl Infer {
         }
     }
 
-    pub(crate) fn shallow_ref<'a>(&'a self, mut t: &'a Type) -> &'a Type {
-        while let Type::Var(id) = t {
-            match self.subst.get(*id as usize).and_then(Option::as_ref) {
-                Some(next) => t = next,
+    pub(crate) fn shallow_id(&self, mut id: TypeId) -> TypeId {
+        while let TypeNode::Var(v) = self.arena.node(id) {
+            match self.subst.get(v as usize).and_then(|o| *o) {
+                Some(next) => id = next,
                 None => break,
             }
         }
-        t
+        id
     }
 
     pub(crate) fn shallow(&self, t: &Type) -> Type {
-        self.shallow_ref(t).clone()
+        if let Type::Var(id) = t {
+            if let Some(bound) = self.subst.get(*id as usize).and_then(|o| *o) {
+                let root = self.shallow_id(bound);
+                return self.arena.to_type(root);
+            }
+        }
+        t.clone()
     }
 
-    pub(crate) fn flatten_record(
-        &self,
-        fields: &BTreeMap<Arc<str>, Type>,
+    fn flatten_record_id(&self, id: TypeId) -> (Vec<(NameId, TypeId)>, Option<u32>) {
+        let TypeNode::Record { start, len, tail } = self.arena.node(id) else {
+            return (Vec::new(), None);
+        };
+        let mut fields = self.arena.field_slice(start, len).to_vec();
+        let mut cur_tail = (tail != NO_ROW).then_some(tail);
+        let mut changed = false;
+        while let Some(var) = cur_tail {
+            match self.subst.get(var as usize).and_then(|o| *o) {
+                None => break,
+                Some(bound) => {
+                    let root = self.shallow_id(bound);
+                    match self.arena.node(root) {
+                        TypeNode::Var(next) => cur_tail = Some(next),
+                        TypeNode::Record {
+                            start: s2,
+                            len: l2,
+                            tail: t2,
+                        } => {
+                            for &(k, v) in self.arena.field_slice(s2, l2) {
+                                if !fields.iter().any(|&(ek, _)| ek == k) {
+                                    fields.push((k, v));
+                                    changed = true;
+                                }
+                            }
+                            cur_tail = (t2 != NO_ROW).then_some(t2);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if changed {
+            heapsort_by(&mut fields, |a, b| {
+                self.arena.name(a.0).cmp(self.arena.name(b.0))
+            });
+        }
+        (fields, cur_tail)
+    }
+
+    fn flatten_record_src<'a>(
+        &'a self,
+        fields: &'a BTreeMap<Arc<str>, Type>,
         tail: Option<u32>,
-    ) -> (BTreeMap<Arc<str>, Type>, Option<u32>) {
-        let mut out = fields.clone();
+    ) -> (BTreeMap<Arc<str>, ResolveSrc<'a>>, Option<u32>) {
+        let mut out: BTreeMap<Arc<str>, ResolveSrc<'a>> = BTreeMap::new();
+        for (k, v) in fields {
+            out.insert(Arc::clone(k), ResolveSrc::Owned(v));
+        }
         let mut cur_tail = tail;
         while let Some(var) = cur_tail {
-            match self.subst.get(var as usize).and_then(Option::as_ref) {
+            match self.subst.get(var as usize).and_then(|o| *o) {
                 None => break,
-                Some(Type::Var(next)) => cur_tail = Some(*next),
-                Some(Type::Record(more, next_tail)) => {
-                    for (k, v) in more {
-                        out.entry(Arc::clone(k)).or_insert_with(|| v.clone());
+                Some(bound) => {
+                    let root = self.shallow_id(bound);
+                    match self.arena.node(root) {
+                        TypeNode::Var(next) => cur_tail = Some(next),
+                        TypeNode::Record { start, len, tail } => {
+                            for &(k, v) in self.arena.field_slice(start, len) {
+                                out.entry(self.arena.name_arc(k))
+                                    .or_insert(ResolveSrc::Arena(v));
+                            }
+                            cur_tail = (tail != NO_ROW).then_some(tail);
+                        }
+                        _ => break,
                     }
-                    cur_tail = *next_tail;
                 }
-                Some(_) => break,
             }
         }
         (out, cur_tail)
     }
 
-    pub(crate) fn resolve(&self, t: &Type) -> Type {
-        match self.shallow_ref(t) {
-            Type::List(e) => Type::List(Box::new(self.resolve(e))),
-            Type::Map(k, v) => Type::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
-            Type::Set(e) => Type::Set(Box::new(self.resolve(e))),
-            Type::Tuple(ts) => Type::Tuple(ts.iter().map(|e| self.resolve(e)).collect()),
-            Type::Record(fields, tail) => {
-                let (flat_fields, flat_tail) = self.flatten_record(fields, *tail);
-                let resolved = flat_fields
-                    .into_iter()
-                    .map(|(k, v)| (k, self.resolve(&v)))
-                    .collect();
-                Type::Record(resolved, flat_tail)
-            }
-            Type::Option(e) => Type::Option(Box::new(self.resolve(e))),
-            Type::Enum(name, variants) => Type::Enum(
-                Arc::clone(name),
-                variants
-                    .iter()
-                    .map(|(tag, payload)| {
-                        (Arc::clone(tag), payload.as_ref().map(|ty| self.resolve(ty)))
-                    })
-                    .collect(),
-            ),
-            #[cfg(feature = "pipe")]
-            Type::Pipe(e, eff) => Type::Pipe(
-                Box::new(self.resolve(e)),
-                Box::new(self.resolve_effect_row(eff)),
-            ),
-            Type::Fn(args, ret, eff) => Type::Fn(
-                args.iter().map(|a| self.resolve(a)).collect(),
-                Box::new(self.resolve(ret)),
-                eff.as_deref()
-                    .and_then(|e| self.resolve_effect_row(e).into_fn_eff()),
-            ),
-            other => other.clone(),
-        }
-    }
-
-    pub(crate) fn flatten_effect_row(&self, row: &EffectRow) -> EffectRow {
+    fn collect_raw_effect_row_id(&self, row_id: EffectRowId) -> RawArenaEffect {
+        let row = self.arena.effect_row(row_id);
         if row.is_pure() {
-            return EffectRow::pure();
+            return RawArenaEffect {
+                io: false,
+                io_origin: None,
+                fails: Vec::new(),
+                tail: None,
+                tail_origin: None,
+            };
         }
-        let mut out = EffectRow {
+        let mut out = RawArenaEffect {
             io: row.io,
             io_origin: row.io_origin.clone(),
-            fails: Vec::new(),
+            fails: row.fails.clone(),
             tail: None,
             tail_origin: row.tail_origin.clone(),
         };
-        for fe in &row.fails {
-            let resolved = self.resolve(&fe.ty);
-            if let Some(existing) = out.fails.iter_mut().find(|e| e.ty == resolved) {
-                if existing.origin.is_none() {
-                    existing.origin = fe.origin.clone();
-                }
-            } else {
-                out.fails.push(FailEffect {
-                    ty: resolved,
-                    origin: fe.origin.clone(),
-                });
-            }
-        }
         let mut cur_tail = row.tail;
         let mut visited: BTreeSet<u32> = BTreeSet::new();
         while let Some(var) = cur_tail {
             if !visited.insert(var) {
                 break;
             }
-            match self.eff_subst.get(var as usize).and_then(Option::as_ref) {
+            match self.eff_subst.get(var as usize).and_then(|o| *o) {
                 None => {
                     out.tail = Some(var);
                     break;
                 }
-                Some(bound) => {
+                Some(bound_id) => {
+                    let bound = self.arena.effect_row(bound_id);
                     if bound.io {
                         if !out.io {
                             out.io = true;
@@ -760,19 +3278,7 @@ impl Infer {
                             out.io_origin = bound.io_origin.clone();
                         }
                     }
-                    for fe in &bound.fails {
-                        let resolved = self.resolve(&fe.ty);
-                        if let Some(existing) = out.fails.iter_mut().find(|e| e.ty == resolved) {
-                            if existing.origin.is_none() {
-                                existing.origin = fe.origin.clone();
-                            }
-                        } else {
-                            out.fails.push(FailEffect {
-                                ty: resolved,
-                                origin: fe.origin.clone(),
-                            });
-                        }
-                    }
+                    out.fails.extend(bound.fails.iter().cloned());
                     if out.tail_origin.is_none() {
                         out.tail_origin = bound.tail_origin.clone();
                     }
@@ -786,6 +3292,911 @@ impl Infer {
         out
     }
 
+    fn collect_raw_effect_row_owned<'a>(&'a self, row: &'a EffectRow) -> RawSrcEffect<'a> {
+        if row.is_pure() {
+            return RawSrcEffect {
+                io: false,
+                io_origin: None,
+                fails: Vec::new(),
+                tail: None,
+                tail_origin: None,
+            };
+        }
+        let mut out = RawSrcEffect {
+            io: row.io,
+            io_origin: row.io_origin.clone(),
+            fails: row
+                .fails
+                .iter()
+                .map(|fe| (ResolveSrc::Owned(&fe.ty), fe.origin.clone()))
+                .collect(),
+            tail: None,
+            tail_origin: row.tail_origin.clone(),
+        };
+        self.append_effect_tail_src(row.tail, &mut out);
+        out
+    }
+
+    fn collect_raw_effect_row_arena_src<'a>(&'a self, row_id: EffectRowId) -> RawSrcEffect<'a> {
+        let raw = self.collect_raw_effect_row_id(row_id);
+        RawSrcEffect {
+            io: raw.io,
+            io_origin: raw.io_origin,
+            fails: raw
+                .fails
+                .into_iter()
+                .map(|fe| (ResolveSrc::Arena(fe.ty), fe.origin))
+                .collect(),
+            tail: raw.tail,
+            tail_origin: raw.tail_origin,
+        }
+    }
+
+    fn append_effect_tail_src<'a>(&'a self, mut cur_tail: Option<u32>, out: &mut RawSrcEffect<'a>) {
+        let mut visited: BTreeSet<u32> = BTreeSet::new();
+        while let Some(var) = cur_tail {
+            if !visited.insert(var) {
+                break;
+            }
+            match self.eff_subst.get(var as usize).and_then(|o| *o) {
+                None => {
+                    out.tail = Some(var);
+                    break;
+                }
+                Some(bound_id) => {
+                    let bound = self.arena.effect_row(bound_id);
+                    if bound.io {
+                        if !out.io {
+                            out.io = true;
+                            out.io_origin = bound.io_origin.clone();
+                        } else if out.io_origin.is_none() {
+                            out.io_origin = bound.io_origin.clone();
+                        }
+                    }
+                    for fe in &bound.fails {
+                        out.fails
+                            .push((ResolveSrc::Arena(fe.ty), fe.origin.clone()));
+                    }
+                    if out.tail_origin.is_none() {
+                        out.tail_origin = bound.tail_origin.clone();
+                    }
+                    cur_tail = bound.tail;
+                }
+            }
+        }
+        if out.tail.is_none() {
+            out.tail_origin = None;
+        }
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn contains_rigid_row(&self, t: &Type) -> bool {
+        let mut stack = vec![ResolveSrc::Owned(t)];
+        while let Some(src) = stack.pop() {
+            match src {
+                ResolveSrc::Owned(ty) => match ty {
+                    Type::Var(id) => {
+                        if let Some(bound) = self.subst.get(*id as usize).and_then(|o| *o) {
+                            stack.push(ResolveSrc::Arena(self.shallow_id(bound)));
+                        }
+                    }
+                    Type::List(e) | Type::Set(e) | Type::Option(e) => {
+                        stack.push(ResolveSrc::Owned(e));
+                    }
+                    #[cfg(feature = "pipe")]
+                    Type::Pipe(e, eff) => {
+                        let raw = self.collect_raw_effect_row_owned(eff);
+                        if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
+                            return true;
+                        }
+                        for (fe_src, _) in raw.fails {
+                            stack.push(fe_src);
+                        }
+                        stack.push(ResolveSrc::Owned(e));
+                    }
+                    Type::Map(k, v) => {
+                        stack.push(ResolveSrc::Owned(k));
+                        stack.push(ResolveSrc::Owned(v));
+                    }
+                    Type::Tuple(ts) => {
+                        for e in ts {
+                            stack.push(ResolveSrc::Owned(e));
+                        }
+                    }
+                    Type::Record(fields, tail) => {
+                        let (flat_fields, flat_tail) = self.flatten_record_src(fields, *tail);
+                        if flat_tail.is_some_and(|id| self.is_rigid_row(id)) {
+                            return true;
+                        }
+                        for v in flat_fields.into_values() {
+                            stack.push(v);
+                        }
+                    }
+                    Type::Enum(_, variants) => {
+                        for payload in variants.values().flatten() {
+                            stack.push(ResolveSrc::Owned(payload));
+                        }
+                    }
+                    Type::Fn(args, ret, eff) => {
+                        for a in args {
+                            stack.push(ResolveSrc::Owned(a));
+                        }
+                        stack.push(ResolveSrc::Owned(ret));
+                        if let Some(e) = eff.as_deref() {
+                            let raw = self.collect_raw_effect_row_owned(e);
+                            if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
+                                return true;
+                            }
+                            for (fe_src, _) in raw.fails {
+                                stack.push(fe_src);
+                            }
+                        }
+                    }
+                    Type::Skolem(..)
+                    | Type::Int
+                    | Type::Float
+                    | Type::Bool
+                    | Type::Text
+                    | Type::Char
+                    | Type::Unit => {}
+                },
+                ResolveSrc::Arena(id) => {
+                    let cur = self.shallow_id(id);
+                    match self.arena.node(cur) {
+                        TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => {
+                            stack.push(ResolveSrc::Arena(e));
+                        }
+                        #[cfg(feature = "pipe")]
+                        TypeNode::Pipe(e, eff) => {
+                            let raw = self.collect_raw_effect_row_id(eff);
+                            if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
+                                return true;
+                            }
+                            for fe in raw.fails {
+                                stack.push(ResolveSrc::Arena(fe.ty));
+                            }
+                            stack.push(ResolveSrc::Arena(e));
+                        }
+                        TypeNode::Map(k, v) => {
+                            stack.push(ResolveSrc::Arena(k));
+                            stack.push(ResolveSrc::Arena(v));
+                        }
+                        TypeNode::Tuple { start, len } => {
+                            for &e in self.arena.type_slice(start, len) {
+                                stack.push(ResolveSrc::Arena(e));
+                            }
+                        }
+                        TypeNode::Record { .. } => {
+                            let (flat_fields, flat_tail) = self.flatten_record_id(cur);
+                            if flat_tail.is_some_and(|id| self.is_rigid_row(id)) {
+                                return true;
+                            }
+                            for (_, v) in flat_fields {
+                                stack.push(ResolveSrc::Arena(v));
+                            }
+                        }
+                        TypeNode::Enum { start, len, .. } => {
+                            for &(_, p) in self.arena.variant_slice(start, len) {
+                                if p != NO_TYPE {
+                                    stack.push(ResolveSrc::Arena(TypeId(p)));
+                                }
+                            }
+                        }
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff,
+                        } => {
+                            for &t in self.arena.type_slice(start, args_len + 1) {
+                                stack.push(ResolveSrc::Arena(t));
+                            }
+                            let raw = self.collect_raw_effect_row_id(eff);
+                            if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
+                                return true;
+                            }
+                            for fe in raw.fails {
+                                stack.push(ResolveSrc::Arena(fe.ty));
+                            }
+                        }
+                        TypeNode::Var(_)
+                        | TypeNode::Skolem(..)
+                        | TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                        | TypeNode::Char
+                        | TypeNode::Unit => {}
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn resolve(&self, t: &Type) -> Type {
+        self.resolve_src(ResolveSrc::Owned(t))
+    }
+
+    fn resolve_src(&self, root: ResolveSrc<'_>) -> Type {
+        enum Frame<'a> {
+            Enter(ResolveSrc<'a>),
+            BuildList,
+            BuildSet,
+            BuildOption,
+            BuildMap,
+            BuildTuple(usize),
+            BuildRecord {
+                keys: Vec<Arc<str>>,
+                tail: Option<u32>,
+            },
+            BuildEnum {
+                name: Arc<str>,
+                tags: Vec<(Arc<str>, bool)>,
+            },
+            #[cfg(feature = "pipe")]
+            BuildPipe(OwnedEffectMeta),
+            BuildFn {
+                args_len: usize,
+                eff_meta: Option<OwnedEffectMeta>,
+            },
+        }
+
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<Type> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(ResolveSrc::Owned(ty)) => match ty {
+                    Type::Var(id) => {
+                        if let Some(bound) = self.subst.get(*id as usize).and_then(|o| *o) {
+                            stack.push(Frame::Enter(ResolveSrc::Arena(self.shallow_id(bound))));
+                        } else {
+                            results.push(Type::Var(*id));
+                        }
+                    }
+                    #[cfg(feature = "modules")]
+                    Type::Skolem(id, name) => results.push(Type::Skolem(*id, Arc::clone(name))),
+                    Type::Int => results.push(Type::Int),
+                    Type::Float => results.push(Type::Float),
+                    Type::Bool => results.push(Type::Bool),
+                    Type::Text => results.push(Type::Text),
+                    Type::Char => results.push(Type::Char),
+                    Type::Unit => results.push(Type::Unit),
+                    Type::List(e) => {
+                        stack.push(Frame::BuildList);
+                        stack.push(Frame::Enter(ResolveSrc::Owned(e)));
+                    }
+                    Type::Set(e) => {
+                        stack.push(Frame::BuildSet);
+                        stack.push(Frame::Enter(ResolveSrc::Owned(e)));
+                    }
+                    Type::Option(e) => {
+                        stack.push(Frame::BuildOption);
+                        stack.push(Frame::Enter(ResolveSrc::Owned(e)));
+                    }
+                    Type::Map(k, v) => {
+                        stack.push(Frame::BuildMap);
+                        stack.push(Frame::Enter(ResolveSrc::Owned(v)));
+                        stack.push(Frame::Enter(ResolveSrc::Owned(k)));
+                    }
+                    Type::Tuple(ts) => {
+                        stack.push(Frame::BuildTuple(ts.len()));
+                        for e in ts.iter().rev() {
+                            stack.push(Frame::Enter(ResolveSrc::Owned(e)));
+                        }
+                    }
+                    Type::Record(fields, tail) => {
+                        let (flat_fields, flat_tail) = self.flatten_record_src(fields, *tail);
+                        let mut keys = Vec::with_capacity(flat_fields.len());
+                        let mut vals = Vec::with_capacity(flat_fields.len());
+                        for (k, v) in flat_fields {
+                            keys.push(k);
+                            vals.push(v);
+                        }
+                        stack.push(Frame::BuildRecord {
+                            keys,
+                            tail: flat_tail,
+                        });
+                        for v in vals.into_iter().rev() {
+                            stack.push(Frame::Enter(v));
+                        }
+                    }
+                    Type::Enum(name, variants) => {
+                        let tags: Vec<(Arc<str>, bool)> = variants
+                            .iter()
+                            .map(|(tag, p)| (Arc::clone(tag), p.is_some()))
+                            .collect();
+                        stack.push(Frame::BuildEnum {
+                            name: Arc::clone(name),
+                            tags,
+                        });
+                        for p in variants.values().rev().flatten() {
+                            stack.push(Frame::Enter(ResolveSrc::Owned(p)));
+                        }
+                    }
+                    #[cfg(feature = "pipe")]
+                    Type::Pipe(e, eff) => {
+                        let raw = self.collect_raw_effect_row_owned(eff);
+                        let meta = OwnedEffectMeta {
+                            io: raw.io,
+                            io_origin: raw.io_origin,
+                            fail_origins: raw.fails.iter().map(|(_, o)| o.clone()).collect(),
+                            tail: raw.tail,
+                            tail_origin: raw.tail_origin,
+                        };
+                        stack.push(Frame::BuildPipe(meta));
+                        for (src, _) in raw.fails.into_iter().rev() {
+                            stack.push(Frame::Enter(src));
+                        }
+                        stack.push(Frame::Enter(ResolveSrc::Owned(e)));
+                    }
+                    Type::Fn(args, ret, eff) => {
+                        let raw = eff.as_deref().map(|e| self.collect_raw_effect_row_owned(e));
+                        let (eff_meta, fail_srcs) = match raw {
+                            Some(raw) if raw.io || !raw.fails.is_empty() || raw.tail.is_some() => {
+                                let meta = OwnedEffectMeta {
+                                    io: raw.io,
+                                    io_origin: raw.io_origin,
+                                    fail_origins: raw
+                                        .fails
+                                        .iter()
+                                        .map(|(_, o)| o.clone())
+                                        .collect(),
+                                    tail: raw.tail,
+                                    tail_origin: raw.tail_origin,
+                                };
+                                (Some(meta), raw.fails)
+                            }
+                            _ => (None, Vec::new()),
+                        };
+                        stack.push(Frame::BuildFn {
+                            args_len: args.len(),
+                            eff_meta,
+                        });
+                        for (src, _) in fail_srcs.into_iter().rev() {
+                            stack.push(Frame::Enter(src));
+                        }
+                        stack.push(Frame::Enter(ResolveSrc::Owned(ret)));
+                        for a in args.iter().rev() {
+                            stack.push(Frame::Enter(ResolveSrc::Owned(a)));
+                        }
+                    }
+                },
+                Frame::Enter(ResolveSrc::Arena(id)) => {
+                    let cur = self.shallow_id(id);
+                    match self.arena.node(cur) {
+                        TypeNode::Int => results.push(Type::Int),
+                        TypeNode::Float => results.push(Type::Float),
+                        TypeNode::Bool => results.push(Type::Bool),
+                        TypeNode::Text => results.push(Type::Text),
+                        TypeNode::Char => results.push(Type::Char),
+                        TypeNode::Unit => results.push(Type::Unit),
+                        TypeNode::Var(v) => results.push(Type::Var(v)),
+                        #[cfg(feature = "modules")]
+                        TypeNode::Skolem(id, name) => {
+                            results.push(Type::Skolem(id, self.arena.name_arc(name)));
+                        }
+                        TypeNode::List(e) => {
+                            stack.push(Frame::BuildList);
+                            stack.push(Frame::Enter(ResolveSrc::Arena(e)));
+                        }
+                        TypeNode::Set(e) => {
+                            stack.push(Frame::BuildSet);
+                            stack.push(Frame::Enter(ResolveSrc::Arena(e)));
+                        }
+                        TypeNode::Option(e) => {
+                            stack.push(Frame::BuildOption);
+                            stack.push(Frame::Enter(ResolveSrc::Arena(e)));
+                        }
+                        TypeNode::Map(k, v) => {
+                            stack.push(Frame::BuildMap);
+                            stack.push(Frame::Enter(ResolveSrc::Arena(v)));
+                            stack.push(Frame::Enter(ResolveSrc::Arena(k)));
+                        }
+                        TypeNode::Tuple { start, len } => {
+                            stack.push(Frame::BuildTuple(len as usize));
+                            for &e in self.arena.type_slice(start, len).iter().rev() {
+                                stack.push(Frame::Enter(ResolveSrc::Arena(e)));
+                            }
+                        }
+                        TypeNode::Record { .. } => {
+                            let (flat_fields, flat_tail) = self.flatten_record_id(cur);
+                            let keys: Vec<Arc<str>> = flat_fields
+                                .iter()
+                                .map(|&(k, _)| self.arena.name_arc(k))
+                                .collect();
+                            stack.push(Frame::BuildRecord {
+                                keys,
+                                tail: flat_tail,
+                            });
+                            for (_, v) in flat_fields.into_iter().rev() {
+                                stack.push(Frame::Enter(ResolveSrc::Arena(v)));
+                            }
+                        }
+                        TypeNode::Enum { name, start, len } => {
+                            let slice = self.arena.variant_slice(start, len);
+                            let tags: Vec<(Arc<str>, bool)> = slice
+                                .iter()
+                                .map(|&(t, p)| (self.arena.name_arc(t), p != NO_TYPE))
+                                .collect();
+                            stack.push(Frame::BuildEnum {
+                                name: self.arena.name_arc(name),
+                                tags,
+                            });
+                            for &(_, p) in slice.iter().rev() {
+                                if p != NO_TYPE {
+                                    stack.push(Frame::Enter(ResolveSrc::Arena(TypeId(p))));
+                                }
+                            }
+                        }
+                        #[cfg(feature = "pipe")]
+                        TypeNode::Pipe(e, eff_id) => {
+                            let raw = self.collect_raw_effect_row_arena_src(eff_id);
+                            let meta = OwnedEffectMeta {
+                                io: raw.io,
+                                io_origin: raw.io_origin,
+                                fail_origins: raw.fails.iter().map(|(_, o)| o.clone()).collect(),
+                                tail: raw.tail,
+                                tail_origin: raw.tail_origin,
+                            };
+                            stack.push(Frame::BuildPipe(meta));
+                            for (src, _) in raw.fails.into_iter().rev() {
+                                stack.push(Frame::Enter(src));
+                            }
+                            stack.push(Frame::Enter(ResolveSrc::Arena(e)));
+                        }
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff: eff_id,
+                        } => {
+                            let raw = self.collect_raw_effect_row_arena_src(eff_id);
+                            let (eff_meta, fail_srcs) =
+                                if raw.io || !raw.fails.is_empty() || raw.tail.is_some() {
+                                    let meta = OwnedEffectMeta {
+                                        io: raw.io,
+                                        io_origin: raw.io_origin,
+                                        fail_origins: raw
+                                            .fails
+                                            .iter()
+                                            .map(|(_, o)| o.clone())
+                                            .collect(),
+                                        tail: raw.tail,
+                                        tail_origin: raw.tail_origin,
+                                    };
+                                    (Some(meta), raw.fails)
+                                } else {
+                                    (None, Vec::new())
+                                };
+                            stack.push(Frame::BuildFn {
+                                args_len: args_len as usize,
+                                eff_meta,
+                            });
+                            for (src, _) in fail_srcs.into_iter().rev() {
+                                stack.push(Frame::Enter(src));
+                            }
+                            let slice = self.arena.type_slice(start, args_len + 1);
+                            stack.push(Frame::Enter(ResolveSrc::Arena(slice[args_len as usize])));
+                            for &a in slice[..args_len as usize].iter().rev() {
+                                stack.push(Frame::Enter(ResolveSrc::Arena(a)));
+                            }
+                        }
+                    }
+                }
+                Frame::BuildList => {
+                    let e = results.pop().expect("list elem");
+                    results.push(Type::List(Box::new(e)));
+                }
+                Frame::BuildSet => {
+                    let e = results.pop().expect("set elem");
+                    results.push(Type::Set(Box::new(e)));
+                }
+                Frame::BuildOption => {
+                    let e = results.pop().expect("option elem");
+                    results.push(Type::Option(Box::new(e)));
+                }
+                Frame::BuildMap => {
+                    let v = results.pop().expect("map val");
+                    let k = results.pop().expect("map key");
+                    results.push(Type::Map(Box::new(k), Box::new(v)));
+                }
+                Frame::BuildTuple(len) => {
+                    let start = results.len() - len;
+                    let elems = results.drain(start..).collect();
+                    results.push(Type::Tuple(elems));
+                }
+                Frame::BuildRecord { keys, tail } => {
+                    let start = results.len() - keys.len();
+                    let mut out = BTreeMap::new();
+                    for (k, v) in keys.into_iter().zip(results.drain(start..)) {
+                        out.insert(k, v);
+                    }
+                    results.push(Type::Record(out, tail));
+                }
+                Frame::BuildEnum { name, tags } => {
+                    let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                    let start = results.len() - payload_count;
+                    let mut payloads = results.drain(start..);
+                    let mut out = BTreeMap::new();
+                    for (tag, has) in tags {
+                        let p = if has {
+                            Some(payloads.next().expect("variant payload"))
+                        } else {
+                            None
+                        };
+                        out.insert(tag, p);
+                    }
+                    drop(payloads);
+                    results.push(Type::Enum(name, out));
+                }
+                #[cfg(feature = "pipe")]
+                Frame::BuildPipe(meta) => {
+                    let fail_start = results.len() - meta.fail_origins.len();
+                    let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
+                    let elem = results.pop().expect("pipe elem");
+                    let row = dedup_and_sort_owned_effect(meta, fail_tys);
+                    results.push(Type::Pipe(Box::new(elem), Box::new(row)));
+                }
+                Frame::BuildFn { args_len, eff_meta } => {
+                    let eff = eff_meta.and_then(|meta| {
+                        let fail_start = results.len() - meta.fail_origins.len();
+                        let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
+                        dedup_and_sort_owned_effect(meta, fail_tys).into_fn_eff()
+                    });
+                    let ret = results.pop().expect("fn ret");
+                    let start = results.len() - args_len;
+                    let args = results.drain(start..).collect();
+                    results.push(Type::Fn(args, Box::new(ret), eff));
+                }
+            }
+        }
+
+        results.pop().expect("resolve_src result")
+    }
+
+    pub(crate) fn resolve_id(&mut self, root: TypeId) -> TypeId {
+        enum Frame {
+            Enter(TypeId),
+            BuildList(TypeId),
+            BuildSet(TypeId),
+            BuildOption(TypeId),
+            BuildMap(TypeId),
+            BuildTuple {
+                orig: TypeId,
+                len: usize,
+            },
+            BuildRecord {
+                orig: TypeId,
+                keys: Vec<NameId>,
+                tail: Option<u32>,
+            },
+            BuildEnum {
+                orig: TypeId,
+                name: NameId,
+                tags: Vec<(NameId, bool)>,
+            },
+            #[cfg(feature = "pipe")]
+            BuildPipe {
+                orig: TypeId,
+                eff_meta: OwnedEffectMeta,
+            },
+            BuildFn {
+                orig: TypeId,
+                args_len: usize,
+                eff_meta: Option<OwnedEffectMeta>,
+            },
+        }
+
+        let mut memo = vec![NO_TYPE; self.arena.nodes.len()];
+        let mut stack = vec![Frame::Enter(root)];
+        let mut results: Vec<TypeId> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id) => {
+                    let cur = self.shallow_id(id);
+                    let idx = cur.0 as usize;
+                    if idx < memo.len() && memo[idx] != NO_TYPE {
+                        results.push(TypeId(memo[idx]));
+                        continue;
+                    }
+                    match self.arena.node(cur) {
+                        TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                        | TypeNode::Char
+                        | TypeNode::Unit
+                        | TypeNode::Var(_) => results.push(cur),
+                        #[cfg(feature = "modules")]
+                        TypeNode::Skolem(..) => results.push(cur),
+                        TypeNode::List(e) => {
+                            stack.push(Frame::BuildList(cur));
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Set(e) => {
+                            stack.push(Frame::BuildSet(cur));
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Option(e) => {
+                            stack.push(Frame::BuildOption(cur));
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Map(k, v) => {
+                            stack.push(Frame::BuildMap(cur));
+                            stack.push(Frame::Enter(v));
+                            stack.push(Frame::Enter(k));
+                        }
+                        TypeNode::Tuple { start, len } => {
+                            let elems = self.arena.type_slice(start, len).to_vec();
+                            stack.push(Frame::BuildTuple {
+                                orig: cur,
+                                len: elems.len(),
+                            });
+                            for e in elems.into_iter().rev() {
+                                stack.push(Frame::Enter(e));
+                            }
+                        }
+                        TypeNode::Record { .. } => {
+                            let (flat_fields, flat_tail) = self.flatten_record_id(cur);
+                            let keys: Vec<NameId> = flat_fields.iter().map(|&(k, _)| k).collect();
+                            stack.push(Frame::BuildRecord {
+                                orig: cur,
+                                keys,
+                                tail: flat_tail,
+                            });
+                            for (_, v) in flat_fields.into_iter().rev() {
+                                stack.push(Frame::Enter(v));
+                            }
+                        }
+                        TypeNode::Enum { name, start, len } => {
+                            let slice = self.arena.variant_slice(start, len);
+                            let tags: Vec<(NameId, bool)> =
+                                slice.iter().map(|&(t, p)| (t, p != NO_TYPE)).collect();
+                            let payloads: Vec<TypeId> = slice
+                                .iter()
+                                .filter_map(|&(_, p)| (p != NO_TYPE).then_some(TypeId(p)))
+                                .collect();
+                            stack.push(Frame::BuildEnum {
+                                orig: cur,
+                                name,
+                                tags,
+                            });
+                            for p in payloads.into_iter().rev() {
+                                stack.push(Frame::Enter(p));
+                            }
+                        }
+                        #[cfg(feature = "pipe")]
+                        TypeNode::Pipe(e, eff_id) => {
+                            let raw = self.collect_raw_effect_row_id(eff_id);
+                            let meta = OwnedEffectMeta {
+                                io: raw.io,
+                                io_origin: raw.io_origin,
+                                fail_origins: raw.fails.iter().map(|f| f.origin.clone()).collect(),
+                                tail: raw.tail,
+                                tail_origin: raw.tail_origin,
+                            };
+                            stack.push(Frame::BuildPipe {
+                                orig: cur,
+                                eff_meta: meta,
+                            });
+                            for fe in raw.fails.into_iter().rev() {
+                                stack.push(Frame::Enter(fe.ty));
+                            }
+                            stack.push(Frame::Enter(e));
+                        }
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff: eff_id,
+                        } => {
+                            let slice = self.arena.type_slice(start, args_len + 1).to_vec();
+                            let raw = self.collect_raw_effect_row_id(eff_id);
+                            let (eff_meta, fail_tys) =
+                                if raw.io || !raw.fails.is_empty() || raw.tail.is_some() {
+                                    let meta = OwnedEffectMeta {
+                                        io: raw.io,
+                                        io_origin: raw.io_origin,
+                                        fail_origins: raw
+                                            .fails
+                                            .iter()
+                                            .map(|f| f.origin.clone())
+                                            .collect(),
+                                        tail: raw.tail,
+                                        tail_origin: raw.tail_origin,
+                                    };
+                                    (Some(meta), raw.fails)
+                                } else {
+                                    (None, Vec::new())
+                                };
+                            stack.push(Frame::BuildFn {
+                                orig: cur,
+                                args_len: args_len as usize,
+                                eff_meta,
+                            });
+                            for fe in fail_tys.into_iter().rev() {
+                                stack.push(Frame::Enter(fe.ty));
+                            }
+                            stack.push(Frame::Enter(slice[args_len as usize]));
+                            for &a in slice[..args_len as usize].iter().rev() {
+                                stack.push(Frame::Enter(a));
+                            }
+                        }
+                    }
+                }
+                Frame::BuildList(orig) => {
+                    let e = results.pop().expect("list elem");
+                    let out = self.arena.intern_list(e);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildSet(orig) => {
+                    let e = results.pop().expect("set elem");
+                    let out = self.arena.intern_set(e);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildOption(orig) => {
+                    let e = results.pop().expect("option elem");
+                    let out = self.arena.intern_option(e);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildMap(orig) => {
+                    let v = results.pop().expect("map val");
+                    let k = results.pop().expect("map key");
+                    let out = self.arena.intern_map(k, v);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildTuple { orig, len } => {
+                    let start = results.len() - len;
+                    let elems: Vec<TypeId> = results.drain(start..).collect();
+                    let out = self.arena.intern_tuple(&elems);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildRecord { orig, keys, tail } => {
+                    let start = results.len() - keys.len();
+                    let pairs: Vec<(NameId, TypeId)> =
+                        keys.into_iter().zip(results.drain(start..)).collect();
+                    let out = self.arena.intern_record_sorted(&pairs, tail);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildEnum { orig, name, tags } => {
+                    let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                    let start = results.len() - payload_count;
+                    let mut payloads = results.drain(start..);
+                    let mut variants = Vec::with_capacity(tags.len());
+                    for (tag, has) in tags {
+                        let p = if has {
+                            payloads.next().expect("variant payload").0
+                        } else {
+                            NO_TYPE
+                        };
+                        variants.push((tag, p));
+                    }
+                    drop(payloads);
+                    let out = self.arena.intern_enum_sorted(name, &variants);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                #[cfg(feature = "pipe")]
+                Frame::BuildPipe { orig, eff_meta } => {
+                    let fail_start = results.len() - eff_meta.fail_origins.len();
+                    let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
+                    let elem = results.pop().expect("pipe elem");
+                    let row = dedup_and_sort_arena_effect(&self.arena, eff_meta, fail_tys);
+                    let eff_id = self.arena.intern_effect_row(row);
+                    let out = self.arena.intern_pipe(elem, eff_id);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+                Frame::BuildFn {
+                    orig,
+                    args_len,
+                    eff_meta,
+                } => {
+                    let eff_id = if let Some(meta) = eff_meta {
+                        let fail_start = results.len() - meta.fail_origins.len();
+                        let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
+                        let row = dedup_and_sort_arena_effect(&self.arena, meta, fail_tys);
+                        self.arena.intern_effect_row(row)
+                    } else {
+                        EffectRowId::PURE
+                    };
+                    let ret = results.pop().expect("fn ret");
+                    let start = results.len() - args_len;
+                    let args: Vec<TypeId> = results.drain(start..).collect();
+                    let out = self.arena.intern_fn(&args, ret, eff_id);
+                    if (orig.0 as usize) < memo.len() {
+                        memo[orig.0 as usize] = out.0;
+                    }
+                    results.push(out);
+                }
+            }
+        }
+
+        results.pop().expect("resolve_id result")
+    }
+
+    pub(crate) fn flatten_effect_row(&self, row: &EffectRow) -> EffectRow {
+        if row.is_pure() {
+            return EffectRow::pure();
+        }
+        let raw = self.collect_raw_effect_row_owned(row);
+        let mut out = EffectRow {
+            io: raw.io,
+            io_origin: raw.io_origin,
+            fails: Vec::new(),
+            tail: raw.tail,
+            tail_origin: raw.tail_origin,
+        };
+        for (src, origin) in raw.fails {
+            let resolved = self.resolve_src(src);
+            if let Some(existing) = out.fails.iter_mut().find(|e| e.ty == resolved) {
+                if existing.origin.is_none() {
+                    existing.origin = origin;
+                }
+            } else {
+                out.fails.push(FailEffect {
+                    ty: resolved,
+                    origin,
+                });
+            }
+        }
+        out
+    }
+
+    fn flatten_effect_row_id(&mut self, row_id: EffectRowId) -> ArenaEffectRow {
+        if row_id == EffectRowId::PURE {
+            return ArenaEffectRow::pure();
+        }
+        let raw = self.collect_raw_effect_row_id(row_id);
+        let mut out = ArenaEffectRow {
+            io: raw.io,
+            io_origin: raw.io_origin,
+            fails: Vec::new(),
+            tail: raw.tail,
+            tail_origin: raw.tail_origin,
+        };
+        for fe in raw.fails {
+            let resolved = self.resolve_id(fe.ty);
+            if let Some(existing) = out
+                .fails
+                .iter_mut()
+                .find(|e| self.arena.types_structurally_eq(e.ty, resolved))
+            {
+                if existing.origin.is_none() {
+                    existing.origin = fe.origin;
+                }
+            } else {
+                out.fails.push(ArenaFailEffect {
+                    ty: resolved,
+                    origin: fe.origin,
+                });
+            }
+        }
+        out
+    }
+
     pub(crate) fn union_effect_rows(
         &mut self,
         a: &EffectRow,
@@ -794,22 +4205,39 @@ impl Infer {
         if a.is_pure() && b.is_pure() {
             return Ok(EffectRow::pure());
         }
-        let a = self.flatten_effect_row(a);
-        let b = self.flatten_effect_row(b);
-        let mut out = EffectRow {
+        let ea = self.arena.intern_effect_row_from_owned(a);
+        let eb = self.arena.intern_effect_row_from_owned(b);
+        let res = self.union_effect_rows_id(ea, eb)?;
+        Ok(self.arena.to_effect_row(res))
+    }
+
+    pub(crate) fn union_effect_rows_id(
+        &mut self,
+        a: EffectRowId,
+        b: EffectRowId,
+    ) -> Result<EffectRowId, UnifyError> {
+        if a == EffectRowId::PURE && b == EffectRowId::PURE {
+            return Ok(EffectRowId::PURE);
+        }
+        let a = self.flatten_effect_row_id(a);
+        let b = self.flatten_effect_row_id(b);
+        let mut out = ArenaEffectRow {
             io: a.io,
             io_origin: a.io_origin,
             fails: a.fails,
             tail: None,
             tail_origin: None,
         };
-        out.union_concrete_in_place(&EffectRow {
-            io: b.io,
-            io_origin: b.io_origin,
-            fails: b.fails,
-            tail: None,
-            tail_origin: None,
-        });
+        out.union_concrete_in_place(
+            &ArenaEffectRow {
+                io: b.io,
+                io_origin: b.io_origin,
+                fails: b.fails,
+                tail: None,
+                tail_origin: None,
+            },
+            &self.arena,
+        );
         let (tail, tail_origin) = match (a.tail, b.tail) {
             (None, None) => (None, None),
             (Some(ra), None) => (Some(ra), a.tail_origin),
@@ -824,17 +4252,21 @@ impl Infer {
                         });
                     }
                     (true, false) => {
-                        self.eff_subst[rb as usize] = Some(EffectRow::open(ra));
+                        let open_ra = self.arena.intern_effect_row(ArenaEffectRow::open(ra));
+                        self.eff_subst[rb as usize] = Some(open_ra);
                         (Some(ra), a.tail_origin.or(b.tail_origin))
                     }
                     (false, true) => {
-                        self.eff_subst[ra as usize] = Some(EffectRow::open(rb));
+                        let open_rb = self.arena.intern_effect_row(ArenaEffectRow::open(rb));
+                        self.eff_subst[ra as usize] = Some(open_rb);
                         (Some(rb), b.tail_origin.or(a.tail_origin))
                     }
                     (false, false) => {
                         let shared = self.fresh_effect_var();
-                        self.eff_subst[ra as usize] = Some(EffectRow::open(shared));
-                        self.eff_subst[rb as usize] = Some(EffectRow::open(shared));
+                        let open_shared =
+                            self.arena.intern_effect_row(ArenaEffectRow::open(shared));
+                        self.eff_subst[ra as usize] = Some(open_shared);
+                        self.eff_subst[rb as usize] = Some(open_shared);
                         (Some(shared), a.tail_origin.or(b.tail_origin))
                     }
                 }
@@ -842,7 +4274,7 @@ impl Infer {
         };
         out.tail = tail;
         out.tail_origin = tail_origin;
-        Ok(out)
+        Ok(self.arena.intern_effect_row(out))
     }
 
     pub(crate) fn resolve_effect_row(&self, row: &EffectRow) -> EffectRow {
@@ -851,142 +4283,95 @@ impl Infer {
         }
         let mut flat = self.flatten_effect_row(row);
         if flat.fails.len() > 1 {
-            flat.fails.sort_by_key(|a| a.ty.to_string());
+            let mut keyed: Vec<(String, FailEffect)> = flat
+                .fails
+                .into_iter()
+                .map(|fe| (format_owned_type(&fe.ty), fe))
+                .collect();
+            heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+            flat.fails = keyed.into_iter().map(|(_, fe)| fe).collect();
         }
         flat
     }
 
-    fn occurs(&self, id: u32, t: &Type) -> bool {
-        match self.shallow_ref(t) {
-            Type::Var(other) => *other == id,
-            Type::List(e) | Type::Set(e) | Type::Option(e) => self.occurs(id, e),
-            #[cfg(feature = "pipe")]
-            Type::Pipe(e, eff) => {
-                let flat_eff = self.flatten_effect_row(eff);
-                self.occurs(id, e) || flat_eff.fails.iter().any(|fe| self.occurs(id, &fe.ty))
+    pub(crate) fn occurs_id(&mut self, var: u32, root: TypeId) -> bool {
+        let gen = self.next_seen_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let cur = self.shallow_id(id);
+            let idx = cur.0 as usize;
+            if idx < self.seen.len() {
+                if self.seen[idx] == gen {
+                    continue;
+                }
+                self.seen[idx] = gen;
             }
-            Type::Map(k, v) => self.occurs(id, k) || self.occurs(id, v),
-            Type::Tuple(ts) => ts.iter().any(|e| self.occurs(id, e)),
-            Type::Record(fields, tail) => {
-                let (flat_fields, flat_tail) = self.flatten_record(fields, *tail);
-                flat_tail == Some(id) || flat_fields.values().any(|v| self.occurs(id, v))
+            match self.arena.node(cur) {
+                TypeNode::Var(other) => {
+                    if other == var {
+                        return true;
+                    }
+                }
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(e, eff) => {
+                    stack.push(e);
+                    let raw = self.collect_raw_effect_row_id(eff);
+                    for fe in raw.fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.arena.type_slice(start, len));
+                }
+                TypeNode::Record { .. } => {
+                    let (flat_fields, flat_tail) = self.flatten_record_id(cur);
+                    if flat_tail == Some(var) {
+                        return true;
+                    }
+                    for (_, v) in flat_fields {
+                        stack.push(v);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.arena.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    stack.extend_from_slice(self.arena.type_slice(start, args_len + 1));
+                    let raw = self.collect_raw_effect_row_id(eff);
+                    for fe in raw.fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                _ => {}
             }
-            Type::Enum(_, variants) => variants.values().flatten().any(|ty| self.occurs(id, ty)),
-            Type::Fn(args, ret, eff) => {
-                args.iter().any(|a| self.occurs(id, a))
-                    || self.occurs(id, ret)
-                    || eff.as_deref().is_some_and(|e| {
-                        let flat_eff = self.flatten_effect_row(e);
-                        flat_eff.fails.iter().any(|fe| self.occurs(id, &fe.ty))
-                    })
-            }
-            _ => false,
         }
+        false
     }
 
     pub(crate) fn unify(&mut self, a: &Type, b: &Type) -> Result<(), UnifyError> {
-        match (self.shallow_ref(a), self.shallow_ref(b)) {
-            (Type::Var(x), Type::Var(y)) if x == y => return Ok(()),
-            #[cfg(feature = "modules")]
-            (Type::Skolem(x, _), Type::Skolem(y, _)) if x == y => return Ok(()),
-            (Type::Int, Type::Int)
-            | (Type::Float, Type::Float)
-            | (Type::Bool, Type::Bool)
-            | (Type::Text, Type::Text)
-            | (Type::Char, Type::Char)
-            | (Type::Unit, Type::Unit) => return Ok(()),
-            _ => {}
-        }
-        let a = self.shallow(a);
-        let b = self.shallow(b);
-        match (&a, &b) {
-            (Type::Var(x), Type::Var(y)) if x == y => Ok(()),
-            #[cfg(feature = "modules")]
-            (Type::Skolem(x, _), Type::Skolem(y, _)) if x == y => Ok(()),
-            (Type::Var(x), other) | (other, Type::Var(x)) => {
-                if self.occurs(*x, other) {
-                    return Err(if matches!(other, Type::Record(..)) {
-                        UnifyError::CyclicRow
-                    } else {
-                        UnifyError::Mismatch
-                    });
-                }
-                self.subst[*x as usize] = Some(other.clone());
-                Ok(())
-            }
-            (Type::Int, Type::Int)
-            | (Type::Float, Type::Float)
-            | (Type::Bool, Type::Bool)
-            | (Type::Text, Type::Text)
-            | (Type::Char, Type::Char)
-            | (Type::Unit, Type::Unit) => Ok(()),
-            (Type::List(x), Type::List(y))
-            | (Type::Set(x), Type::Set(y))
-            | (Type::Option(x), Type::Option(y)) => self.unify(x, y),
-            #[cfg(feature = "pipe")]
-            (Type::Pipe(x, ex), Type::Pipe(y, ey)) => {
-                self.unify(x, y)?;
-                self.unify_effect_rows(ex, ey)
-            }
-            (Type::Map(k1, v1), Type::Map(k2, v2)) => {
-                self.unify(k1, k2)?;
-                self.unify(v1, v2)
-            }
-            (Type::Tuple(xs), Type::Tuple(ys)) => {
-                if xs.len() != ys.len() {
-                    return Err(UnifyError::Mismatch);
-                }
-                for (x, y) in xs.iter().zip(ys) {
-                    self.unify(x, y)?;
-                }
-                Ok(())
-            }
-            (Type::Record(f1, t1), Type::Record(f2, t2)) => self.unify_rows(f1, *t1, f2, *t2),
-            (Type::Enum(n1, v1), Type::Enum(n2, v2)) => {
-                if n1 != n2 || v1.len() != v2.len() {
-                    return Err(UnifyError::Mismatch);
-                }
-                for ((t1, p1), (t2, p2)) in v1.iter().zip(v2.iter()) {
-                    if t1 != t2 {
-                        return Err(UnifyError::Mismatch);
-                    }
-                    match (p1, p2) {
-                        (None, None) => {}
-                        (Some(x), Some(y)) => self.unify(x, y)?,
-                        _ => return Err(UnifyError::Mismatch),
-                    }
-                }
-                Ok(())
-            }
-            (Type::Fn(a1, r1, e1), Type::Fn(a2, r2, e2)) => {
-                if a1.len() != a2.len() {
-                    return Err(UnifyError::Mismatch);
-                }
-                for (x, y) in a1.iter().zip(a2) {
-                    self.unify(x, y)?;
-                }
-                self.unify(r1, r2)?;
-                match (e1.as_deref(), e2.as_deref()) {
-                    (None, None) => Ok(()),
-                    (Some(e1), Some(e2)) => self.unify_effect_rows(e1, e2),
-                    (Some(e1), None) => self.unify_effect_rows(e1, &EffectRow::pure()),
-                    (None, Some(e2)) => self.unify_effect_rows(&EffectRow::pure(), e2),
-                }
-            }
-            _ => Err(UnifyError::Mismatch),
-        }
+        let ia = self.arena.intern_type(a);
+        let ib = self.arena.intern_type(b);
+        self.unify_id(ia, ib)
     }
 
-    fn first_effect_of(&self, row: &EffectRow) -> (String, Option<EffectOrigin>) {
-        if row.io {
-            ("io".to_string(), row.io_origin.clone())
-        } else if let Some(fe) = row.fails.first() {
-            (format!("fail {}", self.resolve(&fe.ty)), fe.origin.clone())
-        } else {
-            ("effect".to_string(), None)
-        }
+    pub(crate) fn unify_id(&mut self, a: TypeId, b: TypeId) -> Result<(), UnifyError> {
+        self.run_unify_work(vec![UnifyWork::Pair(a, b)])
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn unify_effect_rows(
         &mut self,
         a: &EffectRow,
@@ -995,118 +4380,377 @@ impl Infer {
         if a.is_pure() && b.is_pure() {
             return Ok(());
         }
-        let a = self.flatten_effect_row(a);
-        let b = self.flatten_effect_row(b);
+        let ea = self.arena.intern_effect_row_from_owned(a);
+        let eb = self.arena.intern_effect_row_from_owned(b);
+        self.run_unify_work(vec![UnifyWork::EffectRows(ea, eb)])
+    }
 
-        let only_a_io = a.io && !b.io;
-        let only_b_io = b.io && !a.io;
+    fn run_unify_work(&mut self, mut work: Vec<UnifyWork>) -> Result<(), UnifyError> {
+        while let Some(item) = work.pop() {
+            match item {
+                UnifyWork::Pair(a, b) => {
+                    let a = self.shallow_id(a);
+                    let b = self.shallow_id(b);
+                    if a == b {
+                        continue;
+                    }
+                    match (self.arena.node(a), self.arena.node(b)) {
+                        (TypeNode::Var(x), TypeNode::Var(y)) if x == y => {}
+                        #[cfg(feature = "modules")]
+                        (TypeNode::Skolem(x, _), TypeNode::Skolem(y, _)) if x == y => {}
+                        (TypeNode::Var(x), _) => {
+                            if self.occurs_id(x, b) {
+                                return Err(
+                                    if matches!(self.arena.node(b), TypeNode::Record { .. }) {
+                                        UnifyError::CyclicRow
+                                    } else {
+                                        UnifyError::Mismatch
+                                    },
+                                );
+                            }
+                            self.subst[x as usize] = Some(b);
+                        }
+                        (_, TypeNode::Var(x)) => {
+                            if self.occurs_id(x, a) {
+                                return Err(
+                                    if matches!(self.arena.node(a), TypeNode::Record { .. }) {
+                                        UnifyError::CyclicRow
+                                    } else {
+                                        UnifyError::Mismatch
+                                    },
+                                );
+                            }
+                            self.subst[x as usize] = Some(a);
+                        }
+                        (TypeNode::List(x), TypeNode::List(y))
+                        | (TypeNode::Set(x), TypeNode::Set(y))
+                        | (TypeNode::Option(x), TypeNode::Option(y)) => {
+                            work.push(UnifyWork::Pair(x, y));
+                        }
+                        #[cfg(feature = "pipe")]
+                        (TypeNode::Pipe(x, ex), TypeNode::Pipe(y, ey)) => {
+                            if ex != EffectRowId::PURE || ey != EffectRowId::PURE {
+                                work.push(UnifyWork::EffectRows(ex, ey));
+                            }
+                            work.push(UnifyWork::Pair(x, y));
+                        }
+                        (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2)) => {
+                            work.push(UnifyWork::Pair(v1, v2));
+                            work.push(UnifyWork::Pair(k1, k2));
+                        }
+                        (
+                            TypeNode::Tuple { start: s1, len: l1 },
+                            TypeNode::Tuple { start: s2, len: l2 },
+                        ) => {
+                            if l1 != l2 {
+                                return Err(UnifyError::Mismatch);
+                            }
+                            let xs = self.arena.type_slice(s1, l1);
+                            let ys = self.arena.type_slice(s2, l2);
+                            for (&x, &y) in xs.iter().zip(ys).rev() {
+                                work.push(UnifyWork::Pair(x, y));
+                            }
+                        }
+                        (TypeNode::Record { .. }, TypeNode::Record { .. }) => {
+                            let (a_fields, a_tail) = self.flatten_record_id(a);
+                            let (b_fields, b_tail) = self.flatten_record_id(b);
+                            let mut common = Vec::new();
+                            let mut only_a = Vec::new();
+                            let mut only_b = Vec::new();
+                            let (mut i, mut j) = (0usize, 0usize);
+                            while i < a_fields.len() && j < b_fields.len() {
+                                let (ka, va) = a_fields[i];
+                                let (kb, vb) = b_fields[j];
+                                if ka == kb {
+                                    common.push((va, vb));
+                                    i += 1;
+                                    j += 1;
+                                } else if self.arena.name(ka) < self.arena.name(kb) {
+                                    only_a.push((ka, va));
+                                    i += 1;
+                                } else {
+                                    only_b.push((kb, vb));
+                                    j += 1;
+                                }
+                            }
+                            only_a.extend_from_slice(&a_fields[i..]);
+                            only_b.extend_from_slice(&b_fields[j..]);
+                            work.push(UnifyWork::FinishRows {
+                                a_fields,
+                                a_tail,
+                                only_a,
+                                b_fields,
+                                b_tail,
+                                only_b,
+                            });
+                            for (va, vb) in common.into_iter().rev() {
+                                work.push(UnifyWork::Pair(va, vb));
+                            }
+                        }
+                        (
+                            TypeNode::Enum {
+                                name: n1,
+                                start: s1,
+                                len: l1,
+                            },
+                            TypeNode::Enum {
+                                name: n2,
+                                start: s2,
+                                len: l2,
+                            },
+                        ) => {
+                            if n1 != n2 || l1 != l2 {
+                                return Err(UnifyError::Mismatch);
+                            }
+                            let v1 = self.arena.variant_slice(s1, l1);
+                            let v2 = self.arena.variant_slice(s2, l2);
+                            let mut pairs = Vec::new();
+                            for (&(t1, p1), &(t2, p2)) in v1.iter().zip(v2) {
+                                if t1 != t2 {
+                                    return Err(UnifyError::Mismatch);
+                                }
+                                match (p1 != NO_TYPE, p2 != NO_TYPE) {
+                                    (false, false) => {}
+                                    (true, true) => pairs.push((TypeId(p1), TypeId(p2))),
+                                    _ => return Err(UnifyError::Mismatch),
+                                }
+                            }
+                            for (x, y) in pairs.into_iter().rev() {
+                                work.push(UnifyWork::Pair(x, y));
+                            }
+                        }
+                        (
+                            TypeNode::Fn {
+                                start: s1,
+                                args_len: l1,
+                                eff: e1,
+                            },
+                            TypeNode::Fn {
+                                start: s2,
+                                args_len: l2,
+                                eff: e2,
+                            },
+                        ) => {
+                            if l1 != l2 {
+                                return Err(UnifyError::Mismatch);
+                            }
+                            if e1 != EffectRowId::PURE || e2 != EffectRowId::PURE {
+                                work.push(UnifyWork::EffectRows(e1, e2));
+                            }
+                            let xs = self.arena.type_slice(s1, l1 + 1);
+                            let ys = self.arena.type_slice(s2, l2 + 1);
+                            work.push(UnifyWork::Pair(xs[l1 as usize], ys[l2 as usize]));
+                            for (&x, &y) in xs[..l1 as usize].iter().zip(&ys[..l2 as usize]).rev() {
+                                work.push(UnifyWork::Pair(x, y));
+                            }
+                        }
+                        _ => return Err(UnifyError::Mismatch),
+                    }
+                }
+                UnifyWork::FinishRows {
+                    a_fields,
+                    a_tail,
+                    only_a,
+                    b_fields,
+                    b_tail,
+                    only_b,
+                } => {
+                    let a_bound = a_tail.is_some_and(|r| self.subst[r as usize].is_some());
+                    let b_bound = b_tail.is_some_and(|r| self.subst[r as usize].is_some());
+                    if a_bound || b_bound {
+                        let ra = self.arena.intern_record_sorted(&only_a, a_tail);
+                        let rb = self.arena.intern_record_sorted(&only_b, b_tail);
+                        work.push(UnifyWork::Pair(ra, rb));
+                    } else {
+                        self.bind_row_tails_id(
+                            &a_fields, a_tail, only_a, &b_fields, b_tail, only_b,
+                        )?;
+                    }
+                }
+                UnifyWork::EffectRows(ea, eb) => {
+                    if ea == EffectRowId::PURE && eb == EffectRowId::PURE {
+                        continue;
+                    }
+                    let a = self.flatten_effect_row_id(ea);
+                    let b = self.flatten_effect_row_id(eb);
 
-        let mut matched_b = vec![false; b.fails.len()];
-        let mut only_a_fails = Vec::new();
-        for fa in &a.fails {
-            if let Some((idx, _)) = b
-                .fails
-                .iter()
-                .enumerate()
-                .find(|(i, fb)| !matched_b[*i] && fb.ty == fa.ty)
-            {
-                matched_b[idx] = true;
-            } else {
-                only_a_fails.push(fa.clone());
+                    let only_a_io = a.io && !b.io;
+                    let only_b_io = b.io && !a.io;
+
+                    let mut matched_b = vec![false; b.fails.len()];
+                    let mut only_a_fails = Vec::new();
+                    for fa in &a.fails {
+                        if let Some((idx, _)) = b.fails.iter().enumerate().find(|(i, fb)| {
+                            !matched_b[*i] && self.arena.types_structurally_eq(fb.ty, fa.ty)
+                        }) {
+                            matched_b[idx] = true;
+                        } else {
+                            only_a_fails.push(fa.clone());
+                        }
+                    }
+                    let mut only_b_fails = Vec::new();
+                    for (i, fb) in b.fails.iter().enumerate() {
+                        if !matched_b[i] {
+                            only_b_fails.push(fb.clone());
+                        }
+                    }
+
+                    let unify_single_fail = if only_a_fails.len() == 1
+                        && only_b_fails.len() == 1
+                        && (matches!(self.arena.node(only_a_fails[0].ty), TypeNode::Var(_))
+                            || matches!(self.arena.node(only_b_fails[0].ty), TypeNode::Var(_)))
+                    {
+                        let pair = (only_a_fails[0].ty, only_b_fails[0].ty);
+                        only_a_fails.clear();
+                        only_b_fails.clear();
+                        Some(pair)
+                    } else {
+                        None
+                    };
+
+                    let only_a = ArenaEffectRow {
+                        io: only_a_io,
+                        io_origin: if only_a_io { a.io_origin } else { None },
+                        fails: only_a_fails,
+                        tail: None,
+                        tail_origin: None,
+                    };
+                    let only_b = ArenaEffectRow {
+                        io: only_b_io,
+                        io_origin: if only_b_io { b.io_origin } else { None },
+                        fails: only_b_fails,
+                        tail: None,
+                        tail_origin: None,
+                    };
+
+                    if let Some((fa, fb)) = unify_single_fail {
+                        work.push(UnifyWork::FinishEffectRows {
+                            a_tail: a.tail,
+                            a_tail_origin: a.tail_origin,
+                            b_tail: b.tail,
+                            b_tail_origin: b.tail_origin,
+                            only_a,
+                            only_b,
+                        });
+                        work.push(UnifyWork::Pair(fa, fb));
+                    } else {
+                        self.finish_effect_rows(
+                            a.tail,
+                            a.tail_origin,
+                            b.tail,
+                            b.tail_origin,
+                            only_a,
+                            only_b,
+                        )?;
+                    }
+                }
+                UnifyWork::FinishEffectRows {
+                    a_tail,
+                    a_tail_origin,
+                    b_tail,
+                    b_tail_origin,
+                    only_a,
+                    only_b,
+                } => {
+                    self.finish_effect_rows(
+                        a_tail,
+                        a_tail_origin,
+                        b_tail,
+                        b_tail_origin,
+                        only_a,
+                        only_b,
+                    )?;
+                }
             }
         }
-        let mut only_b_fails = Vec::new();
-        for (i, fb) in b.fails.iter().enumerate() {
-            if !matched_b[i] {
-                only_b_fails.push(fb.clone());
-            }
+        Ok(())
+    }
+
+    fn first_effect_of_arena(&mut self, row: &ArenaEffectRow) -> (String, Option<EffectOrigin>) {
+        if row.io {
+            ("io".to_string(), row.io_origin.clone())
+        } else if let Some(fe) = row.fails.first() {
+            let resolved = self.resolve_id(fe.ty);
+            (
+                format!("fail {}", self.arena.render_type(resolved)),
+                fe.origin.clone(),
+            )
+        } else {
+            ("effect".to_string(), None)
         }
+    }
 
-        // If either side has a single unresolved type variable and the other has
-        // a single unmatched fail type, unify them before diffing tails.
-        if only_a_fails.len() == 1
-            && only_b_fails.len() == 1
-            && (matches!(only_a_fails[0].ty, Type::Var(_))
-                || matches!(only_b_fails[0].ty, Type::Var(_)))
-        {
-            self.unify(&only_a_fails[0].ty, &only_b_fails[0].ty)?;
-            only_a_fails.clear();
-            only_b_fails.clear();
-        }
-
-        let only_a = EffectRow {
-            io: only_a_io,
-            io_origin: if only_a_io { a.io_origin.clone() } else { None },
-            fails: only_a_fails,
-            tail: None,
-            tail_origin: None,
-        };
-        let only_b = EffectRow {
-            io: only_b_io,
-            io_origin: if only_b_io { b.io_origin.clone() } else { None },
-            fails: only_b_fails,
-            tail: None,
-            tail_origin: None,
-        };
-
-        match (a.tail, b.tail) {
+    fn finish_effect_rows(
+        &mut self,
+        a_tail: Option<u32>,
+        a_tail_origin: Option<EffectOrigin>,
+        b_tail: Option<u32>,
+        b_tail_origin: Option<EffectOrigin>,
+        only_a: ArenaEffectRow,
+        only_b: ArenaEffectRow,
+    ) -> Result<(), UnifyError> {
+        match (a_tail, b_tail) {
             (None, None) => {
                 if !only_a.is_pure() {
-                    let (effect, origin) = self.first_effect_of(&only_a);
+                    let (effect, origin) = self.first_effect_of_arena(&only_a);
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
                 if !only_b.is_pure() {
-                    let (effect, origin) = self.first_effect_of(&only_b);
+                    let (effect, origin) = self.first_effect_of_arena(&only_b);
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
                 Ok(())
             }
             (Some(ra), None) => {
                 if !only_a.is_pure() {
-                    let (effect, origin) = self.first_effect_of(&only_a);
+                    let (effect, origin) = self.first_effect_of_arena(&only_a);
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
                 if self.is_rigid_effect_row(ra) {
                     let (effect, origin) = if !only_b.is_pure() {
-                        self.first_effect_of(&only_b)
+                        self.first_effect_of_arena(&only_b)
                     } else {
-                        (self.rigid_effect_row_name(ra), a.tail_origin)
+                        (self.rigid_effect_row_name(ra), a_tail_origin)
                     };
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
-                self.eff_subst[ra as usize] = Some(only_b);
+                let bound = self.arena.intern_effect_row(only_b);
+                self.eff_subst[ra as usize] = Some(bound);
                 Ok(())
             }
             (None, Some(rb)) => {
                 if !only_b.is_pure() {
-                    let (effect, origin) = self.first_effect_of(&only_b);
+                    let (effect, origin) = self.first_effect_of_arena(&only_b);
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
                 if self.is_rigid_effect_row(rb) {
                     let (effect, origin) = if !only_a.is_pure() {
-                        self.first_effect_of(&only_a)
+                        self.first_effect_of_arena(&only_a)
                     } else {
-                        (self.rigid_effect_row_name(rb), b.tail_origin)
+                        (self.rigid_effect_row_name(rb), b_tail_origin)
                     };
                     return Err(UnifyError::EffectMismatch { effect, origin });
                 }
-                self.eff_subst[rb as usize] = Some(only_a);
+                let bound = self.arena.intern_effect_row(only_a);
+                self.eff_subst[rb as usize] = Some(bound);
                 Ok(())
             }
             (Some(ra), Some(rb)) if ra == rb => {
                 if !only_a.is_pure() || !only_b.is_pure() {
                     if self.is_rigid_effect_row(ra) {
                         let (effect, origin) = if !only_a.is_pure() {
-                            self.first_effect_of(&only_a)
+                            self.first_effect_of_arena(&only_a)
                         } else {
-                            self.first_effect_of(&only_b)
+                            self.first_effect_of_arena(&only_b)
                         };
                         return Err(UnifyError::EffectMismatch { effect, origin });
                     }
                     let rest = self.fresh_effect_var();
-                    let mut bound = only_a.union_concrete(&only_b);
+                    let mut bound = only_a;
+                    bound.union_concrete_in_place(&only_b, &self.arena);
                     bound.tail = Some(rest);
-                    self.eff_subst[ra as usize] = Some(bound);
+                    let bound_id = self.arena.intern_effect_row(bound);
+                    self.eff_subst[ra as usize] = Some(bound_id);
                 }
                 Ok(())
             }
@@ -1114,57 +4758,64 @@ impl Infer {
                 match (self.is_rigid_effect_row(ra), self.is_rigid_effect_row(rb)) {
                     (true, true) => {
                         let (effect, origin) = if !only_a.is_pure() {
-                            self.first_effect_of(&only_a)
+                            self.first_effect_of_arena(&only_a)
                         } else if !only_b.is_pure() {
-                            self.first_effect_of(&only_b)
+                            self.first_effect_of_arena(&only_b)
                         } else {
                             (
                                 self.rigid_effect_row_name(rb),
-                                b.tail_origin.or(a.tail_origin),
+                                b_tail_origin.or(a_tail_origin),
                             )
                         };
                         return Err(UnifyError::EffectMismatch { effect, origin });
                     }
                     (true, false) => {
                         if !only_b.is_pure() {
-                            let (effect, origin) = self.first_effect_of(&only_b);
+                            let (effect, origin) = self.first_effect_of_arena(&only_b);
                             return Err(UnifyError::EffectMismatch { effect, origin });
                         }
                         let mut bound = only_a;
                         bound.tail = Some(ra);
-                        self.eff_subst[rb as usize] = Some(bound);
+                        let bound_id = self.arena.intern_effect_row(bound);
+                        self.eff_subst[rb as usize] = Some(bound_id);
                         return Ok(());
                     }
                     (false, true) => {
                         if !only_a.is_pure() {
-                            let (effect, origin) = self.first_effect_of(&only_a);
+                            let (effect, origin) = self.first_effect_of_arena(&only_a);
                             return Err(UnifyError::EffectMismatch { effect, origin });
                         }
                         let mut bound = only_b;
                         bound.tail = Some(rb);
-                        self.eff_subst[ra as usize] = Some(bound);
+                        let bound_id = self.arena.intern_effect_row(bound);
+                        self.eff_subst[ra as usize] = Some(bound_id);
                         return Ok(());
                     }
                     (false, false) => {}
                 }
                 if only_a.is_pure() && only_b.is_pure() {
-                    self.eff_subst[ra as usize] = Some(EffectRow::open(rb));
+                    let open_rb = self.arena.intern_effect_row(ArenaEffectRow::open(rb));
+                    self.eff_subst[ra as usize] = Some(open_rb);
                 } else if only_a.is_pure() {
                     let mut bound = only_b;
                     bound.tail = Some(rb);
-                    self.eff_subst[ra as usize] = Some(bound);
+                    let bound_id = self.arena.intern_effect_row(bound);
+                    self.eff_subst[ra as usize] = Some(bound_id);
                 } else if only_b.is_pure() {
                     let mut bound = only_a;
                     bound.tail = Some(ra);
-                    self.eff_subst[rb as usize] = Some(bound);
+                    let bound_id = self.arena.intern_effect_row(bound);
+                    self.eff_subst[rb as usize] = Some(bound_id);
                 } else {
                     let rest = self.fresh_effect_var();
                     let mut ba = only_b;
                     ba.tail = Some(rest);
                     let mut bb = only_a;
                     bb.tail = Some(rest);
-                    self.eff_subst[ra as usize] = Some(ba);
-                    self.eff_subst[rb as usize] = Some(bb);
+                    let ba_id = self.arena.intern_effect_row(ba);
+                    let bb_id = self.arena.intern_effect_row(bb);
+                    self.eff_subst[ra as usize] = Some(ba_id);
+                    self.eff_subst[rb as usize] = Some(bb_id);
                 }
                 Ok(())
             }
@@ -1180,8 +4831,22 @@ impl Infer {
         if found.is_pure() {
             return Ok(());
         }
-        let found = self.flatten_effect_row(found);
-        let allowed = self.flatten_effect_row(allowed);
+        let found_id = self.arena.intern_effect_row_from_owned(found);
+        let allowed_id = self.arena.intern_effect_row_from_owned(allowed);
+        self.check_effect_subset_id(found_id, allowed_id)
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn check_effect_subset_id(
+        &mut self,
+        found_id: EffectRowId,
+        allowed_id: EffectRowId,
+    ) -> Result<(), UnifyError> {
+        if found_id == EffectRowId::PURE {
+            return Ok(());
+        }
+        let found = self.flatten_effect_row_id(found_id);
+        let allowed = self.flatten_effect_row_id(allowed_id);
         if found.io && !allowed.io {
             return Err(UnifyError::EffectMismatch {
                 effect: "io".to_string(),
@@ -1189,15 +4854,20 @@ impl Infer {
             });
         }
         for ff in &found.fails {
-            if allowed.fails.iter().any(|af| af.ty == ff.ty) {
+            if allowed
+                .fails
+                .iter()
+                .any(|af| self.arena.types_structurally_eq(af.ty, ff.ty))
+            {
                 continue;
             }
-            if matches!(ff.ty, Type::Var(_)) && allowed.fails.len() == 1 {
-                self.unify(&ff.ty, &allowed.fails[0].ty)?;
+            if matches!(self.arena.node(ff.ty), TypeNode::Var(_)) && allowed.fails.len() == 1 {
+                self.unify_id(ff.ty, allowed.fails[0].ty)?;
                 continue;
             }
+            let resolved = self.resolve_id(ff.ty);
             return Err(UnifyError::EffectMismatch {
-                effect: format!("fail {}", self.resolve(&ff.ty)),
+                effect: format!("fail {}", self.arena.render_type(resolved)),
                 origin: ff.origin.clone(),
             });
         }
@@ -1211,7 +4881,8 @@ impl Infer {
                         origin: found.tail_origin,
                     });
                 }
-                self.eff_subst[rf as usize] = Some(EffectRow::open(ra));
+                let open_ra = self.arena.intern_effect_row(ArenaEffectRow::open(ra));
+                self.eff_subst[rf as usize] = Some(open_ra);
                 Ok(())
             }
             (Some(rf), None) => {
@@ -1221,102 +4892,75 @@ impl Infer {
                         origin: found.tail_origin,
                     });
                 }
-                self.eff_subst[rf as usize] = Some(EffectRow::pure());
+                self.eff_subst[rf as usize] = Some(EffectRowId::PURE);
                 Ok(())
             }
         }
     }
 
-    pub(crate) fn unify_rows(
-        &mut self,
-        f1: &BTreeMap<Arc<str>, Type>,
-        t1: Option<u32>,
-        f2: &BTreeMap<Arc<str>, Type>,
-        t2: Option<u32>,
-    ) -> Result<(), UnifyError> {
-        let (a_fields, a_tail) = self.flatten_record(f1, t1);
-        let (b_fields, b_tail) = self.flatten_record(f2, t2);
-        let mut common = Vec::new();
-        let mut only_a = BTreeMap::new();
-        let mut only_b = BTreeMap::new();
-        for (k, va) in &a_fields {
-            if let Some(vb) = b_fields.get(k) {
-                common.push((va.clone(), vb.clone()));
-            } else {
-                only_a.insert(Arc::clone(k), va.clone());
-            }
-        }
-        for (k, vb) in &b_fields {
-            if !a_fields.contains_key(k) {
-                only_b.insert(Arc::clone(k), vb.clone());
-            }
-        }
-        for (va, vb) in common {
-            self.unify(&va, &vb)?;
-        }
-        let a_bound = a_tail.is_some_and(|r| self.subst[r as usize].is_some());
-        let b_bound = b_tail.is_some_and(|r| self.subst[r as usize].is_some());
-        if a_bound || b_bound {
-            return self.unify_rows(&only_a, a_tail, &only_b, b_tail);
-        }
-        self.bind_row_tails(&a_fields, a_tail, only_a, &b_fields, b_tail, only_b)
+    fn resolved_record_type(&mut self, fields: &[(NameId, TypeId)], tail: Option<u32>) -> Type {
+        let rec = self.arena.intern_record_sorted(fields, tail);
+        let resolved = self.resolve_id(rec);
+        self.arena.to_type(resolved)
     }
 
-    fn bind_row_tails(
+    fn bind_row_tails_id(
         &mut self,
-        a_fields: &BTreeMap<Arc<str>, Type>,
+        a_fields: &[(NameId, TypeId)],
         a_tail: Option<u32>,
-        only_a: BTreeMap<Arc<str>, Type>,
-        b_fields: &BTreeMap<Arc<str>, Type>,
+        only_a: Vec<(NameId, TypeId)>,
+        b_fields: &[(NameId, TypeId)],
         b_tail: Option<u32>,
-        only_b: BTreeMap<Arc<str>, Type>,
+        only_b: Vec<(NameId, TypeId)>,
     ) -> Result<(), UnifyError> {
         match (a_tail, b_tail) {
             (None, None) => {
-                if let Some(field) = only_a.keys().next() {
+                if let Some(&(field, _)) = only_a.first() {
                     return Err(UnifyError::MissingField {
-                        field: Arc::clone(field),
-                        record: self.resolve(&Type::Record(b_fields.clone(), None)),
+                        field: self.arena.name_arc(field),
+                        record: self.resolved_record_type(b_fields, None),
                     });
                 }
-                if let Some(field) = only_b.keys().next() {
+                if let Some(&(field, _)) = only_b.first() {
                     return Err(UnifyError::MissingField {
-                        field: Arc::clone(field),
-                        record: self.resolve(&Type::Record(a_fields.clone(), None)),
+                        field: self.arena.name_arc(field),
+                        record: self.resolved_record_type(a_fields, None),
                     });
                 }
                 Ok(())
             }
             (Some(ra), None) => {
-                if let Some(field) = only_a.keys().next() {
+                if let Some(&(field, _)) = only_a.first() {
                     return Err(UnifyError::MissingField {
-                        field: Arc::clone(field),
-                        record: self.resolve(&Type::Record(b_fields.clone(), None)),
+                        field: self.arena.name_arc(field),
+                        record: self.resolved_record_type(b_fields, None),
                     });
                 }
                 if self.is_rigid_row(ra) {
                     return Err(UnifyError::Mismatch);
                 }
-                if only_b.values().any(|v| self.occurs(ra, v)) {
+                if only_b.iter().any(|&(_, v)| self.occurs_id(ra, v)) {
                     return Err(UnifyError::CyclicRow);
                 }
-                self.subst[ra as usize] = Some(Type::Record(only_b, None));
+                let bound = self.arena.intern_record_sorted(&only_b, None);
+                self.subst[ra as usize] = Some(bound);
                 Ok(())
             }
             (None, Some(rb)) => {
-                if let Some(field) = only_b.keys().next() {
+                if let Some(&(field, _)) = only_b.first() {
                     return Err(UnifyError::MissingField {
-                        field: Arc::clone(field),
-                        record: self.resolve(&Type::Record(a_fields.clone(), None)),
+                        field: self.arena.name_arc(field),
+                        record: self.resolved_record_type(a_fields, None),
                     });
                 }
                 if self.is_rigid_row(rb) {
                     return Err(UnifyError::Mismatch);
                 }
-                if only_a.values().any(|v| self.occurs(rb, v)) {
+                if only_a.iter().any(|&(_, v)| self.occurs_id(rb, v)) {
                     return Err(UnifyError::CyclicRow);
                 }
-                self.subst[rb as usize] = Some(Type::Record(only_a, None));
+                let bound = self.arena.intern_record_sorted(&only_a, None);
+                self.subst[rb as usize] = Some(bound);
                 Ok(())
             }
             (Some(ra), Some(rb)) if ra == rb => {
@@ -1330,60 +4974,130 @@ impl Infer {
                 match (self.is_rigid_row(ra), self.is_rigid_row(rb)) {
                     (true, true) => return Err(UnifyError::Mismatch),
                     (true, false) => {
-                        if let Some(field) = only_b.keys().next() {
+                        if let Some(&(field, _)) = only_b.first() {
                             return Err(UnifyError::MissingField {
-                                field: Arc::clone(field),
-                                record: self.resolve(&Type::Record(a_fields.clone(), Some(ra))),
+                                field: self.arena.name_arc(field),
+                                record: self.resolved_record_type(a_fields, Some(ra)),
                             });
                         }
-                        if only_a.values().any(|v| self.occurs(rb, v)) {
+                        if only_a.iter().any(|&(_, v)| self.occurs_id(rb, v)) {
                             return Err(UnifyError::CyclicRow);
                         }
-                        self.subst[rb as usize] = Some(if only_a.is_empty() {
-                            Type::Var(ra)
+                        let bound = if only_a.is_empty() {
+                            self.arena.intern_var(ra)
                         } else {
-                            Type::Record(only_a, Some(ra))
-                        });
+                            self.arena.intern_record_sorted(&only_a, Some(ra))
+                        };
+                        self.subst[rb as usize] = Some(bound);
                         return Ok(());
                     }
                     (false, true) => {
-                        if let Some(field) = only_a.keys().next() {
+                        if let Some(&(field, _)) = only_a.first() {
                             return Err(UnifyError::MissingField {
-                                field: Arc::clone(field),
-                                record: self.resolve(&Type::Record(b_fields.clone(), Some(rb))),
+                                field: self.arena.name_arc(field),
+                                record: self.resolved_record_type(b_fields, Some(rb)),
                             });
                         }
-                        if only_b.values().any(|v| self.occurs(ra, v)) {
+                        if only_b.iter().any(|&(_, v)| self.occurs_id(ra, v)) {
                             return Err(UnifyError::CyclicRow);
                         }
-                        self.subst[ra as usize] = Some(if only_b.is_empty() {
-                            Type::Var(rb)
+                        let bound = if only_b.is_empty() {
+                            self.arena.intern_var(rb)
                         } else {
-                            Type::Record(only_b, Some(rb))
-                        });
+                            self.arena.intern_record_sorted(&only_b, Some(rb))
+                        };
+                        self.subst[ra as usize] = Some(bound);
                         return Ok(());
                     }
                     (false, false) => {}
                 }
-                if only_b.values().any(|v| self.occurs(ra, v))
-                    || only_a.values().any(|v| self.occurs(rb, v))
+                if only_b.iter().any(|&(_, v)| self.occurs_id(ra, v))
+                    || only_a.iter().any(|&(_, v)| self.occurs_id(rb, v))
                 {
                     return Err(UnifyError::CyclicRow);
                 }
                 if only_a.is_empty() && only_b.is_empty() {
-                    self.subst[ra as usize] = Some(Type::Var(rb));
+                    let bound = self.arena.intern_var(rb);
+                    self.subst[ra as usize] = Some(bound);
                 } else if only_a.is_empty() {
-                    self.subst[ra as usize] = Some(Type::Record(only_b, Some(rb)));
+                    let bound = self.arena.intern_record_sorted(&only_b, Some(rb));
+                    self.subst[ra as usize] = Some(bound);
                 } else if only_b.is_empty() {
-                    self.subst[rb as usize] = Some(Type::Record(only_a, Some(ra)));
+                    let bound = self.arena.intern_record_sorted(&only_a, Some(ra));
+                    self.subst[rb as usize] = Some(bound);
                 } else {
                     let rest = self.fresh_var();
-                    self.subst[ra as usize] = Some(Type::Record(only_b, Some(rest)));
-                    self.subst[rb as usize] = Some(Type::Record(only_a, Some(rest)));
+                    let ba = self.arena.intern_record_sorted(&only_b, Some(rest));
+                    let bb = self.arena.intern_record_sorted(&only_a, Some(rest));
+                    self.subst[ra as usize] = Some(ba);
+                    self.subst[rb as usize] = Some(bb);
                 }
                 Ok(())
             }
         }
+    }
+}
+
+fn dedup_and_sort_owned_effect(meta: OwnedEffectMeta, fail_tys: Vec<Type>) -> EffectRow {
+    let mut fails: Vec<FailEffect> = Vec::new();
+    for (ty, origin) in fail_tys.into_iter().zip(meta.fail_origins) {
+        if let Some(existing) = fails.iter_mut().find(|e| e.ty == ty) {
+            if existing.origin.is_none() {
+                existing.origin = origin;
+            }
+        } else {
+            fails.push(FailEffect { ty, origin });
+        }
+    }
+    if fails.len() > 1 {
+        let mut keyed: Vec<(String, FailEffect)> = fails
+            .into_iter()
+            .map(|fe| (format_owned_type(&fe.ty), fe))
+            .collect();
+        heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+        fails = keyed.into_iter().map(|(_, fe)| fe).collect();
+    }
+    EffectRow {
+        io: meta.io,
+        io_origin: meta.io_origin,
+        fails,
+        tail: meta.tail,
+        tail_origin: meta.tail_origin,
+    }
+}
+
+fn dedup_and_sort_arena_effect(
+    arena: &TypeArena,
+    meta: OwnedEffectMeta,
+    fail_tys: Vec<TypeId>,
+) -> ArenaEffectRow {
+    let mut fails: Vec<ArenaFailEffect> = Vec::new();
+    for (ty, origin) in fail_tys.into_iter().zip(meta.fail_origins) {
+        if let Some(existing) = fails
+            .iter_mut()
+            .find(|e| arena.types_structurally_eq(e.ty, ty))
+        {
+            if existing.origin.is_none() {
+                existing.origin = origin;
+            }
+        } else {
+            fails.push(ArenaFailEffect { ty, origin });
+        }
+    }
+    if fails.len() > 1 {
+        let mut keyed: Vec<(String, ArenaFailEffect)> = fails
+            .into_iter()
+            .map(|fe| (arena.render_type(fe.ty), fe))
+            .collect();
+        heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+        fails = keyed.into_iter().map(|(_, fe)| fe).collect();
+    }
+    ArenaEffectRow {
+        io: meta.io,
+        io_origin: meta.io_origin,
+        fails,
+        tail: meta.tail,
+        tail_origin: meta.tail_origin,
     }
 }
 

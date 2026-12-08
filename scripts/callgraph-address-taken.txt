@@ -1,5 +1,3 @@
-address	<&alloc::boxed::Box<klisp::types::EffectRow> as core::fmt::Display>::fmt
-address	<&alloc::boxed::Box<klisp::types::Type> as core::fmt::Display>::fmt
 address	<&klisp::io::CommandSig as core::fmt::Debug>::fmt
 address	<&klisp::io::CommandType as core::fmt::Debug>::fmt
 address	<&klisp::signature::BoundaryType as core::fmt::Display>::fmt

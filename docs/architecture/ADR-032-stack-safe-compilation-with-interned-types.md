@@ -302,7 +302,7 @@ depend on it.
 - [x] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
 - [x] T10 Make the boundary walks in signature.rs and the io.rs checks iterative, with Drop, Clone, Eq, Display and Debug of BoundaryType and CommandType on the engine, and klisp-capi TypeNode's drop and Display on a work list (after: T3)
 - [x] T11 Spike: port one inference path onto a TypeArena over a flat-IR prototype and report arena size, copy-out cost and speed against the ADR's claims (after: T3)
-- [ ] T12 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) and type rendering onto it (after: T1, T11)
+- [x] T12 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) and type rendering onto it (after: T1, T11)
 - [ ] T13 Lower Syntax iteratively into per-compilation post-order arrays for Expr, Pat, Hint and SigType, with alias and hint resolution on the type arena and memoized aliases (after: T8, T12)
 - [ ] T14 Run type inference over the arrays on TypeId, copy types out at the declare boundary and free the arenas on return (after: T13)
 - [ ] T15 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the size-counted copy-out refusal for public signatures, module exports and artifact signatures, and the diagnostic cutoff, and reword PRD-001 R12 (after: T14)

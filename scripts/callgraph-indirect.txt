@@ -31,8 +31,6 @@
 <klisp::signature::Effects as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::signature::Signature as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::traverse::DebugOut>::flagged::<core::ops::range::Range<usize>>	<core::ops::range::Range<usize> as core::fmt::Debug>::fmt	1
-<klisp::types::EffectRow as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
-<klisp::types::Type as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::value::Func as core::fmt::Debug>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::value::Key as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::value::Value as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1

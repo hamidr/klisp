@@ -54,6 +54,8 @@ mod stored_text_tests;
 #[cfg(test)]
 mod testkit;
 #[cfg(test)]
+mod type_arena_tests;
+#[cfg(test)]
 mod typing_tests;
 #[cfg(test)]
 mod value_drop_tests;
