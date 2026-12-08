@@ -785,11 +785,11 @@ fn given_string_literals_with_reader_escapes_when_parsed_and_evaluated_then_each
     assert_eq!(out, Value::Bool(true));
 
     let len_check = crate::declare("q", r#"(fn [] "a\"b")"#).expect("declare");
-    let Value::Text(quoted) = len_check
+    let quoted = len_check
         .call(&[], &crate::Limits::unbounded(crate::DEFAULT_FUEL))
         .result
-        .expect("call")
-    else {
+        .expect("call");
+    let Value::Text(quoted) = &quoted else {
         panic!("expected text");
     };
     assert_eq!(quoted.len(), 3);
@@ -1437,10 +1437,10 @@ proptest::proptest! {
             .call(&[], &crate::Limits::unbounded(crate::DEFAULT_FUEL))
             .result
             .unwrap();
-        let Value::Text(emitted) = out else {
+        let Value::Text(emitted) = &out else {
             panic!("expected text from syntax/text, got {out:?}");
         };
-        let reparsed = crate::parse_form(&emitted, crate::SourceLimits::default())
+        let reparsed = crate::parse_form(emitted, crate::SourceLimits::default())
             .unwrap_or_else(|d| panic!("emitted `{emitted}` failed parse_form: {d:?}"));
         proptest::prop_assert!(
             syntax_kind_eq(&original.kind, &reparsed.kind),

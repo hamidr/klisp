@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use klisp::{
-    ChainLimits, CompiledFn, DEFAULT_FUEL, DEFAULT_MAX_PIPE_OPERATORS, Journal, PipeHead,
-    PipeStage, PipeTerminal, PipeVal, StepResult, Value, declare,
+    ChainLimits, CompiledFn, DEFAULT_FUEL, DEFAULT_MAX_PIPE_OPERATORS, Journal, ListVal,
+    PipeHead, PipeStage, PipeTerminal, PipeVal, StepResult, Value, declare,
 };
 use klisp_lazyflow::{Pipe, PipeLimits, PipeRegistry, PullOperator, compile_pipe, run_terminal};
 use lazyflow::pull::ChunkFut;
@@ -56,7 +56,7 @@ fn given_a_single_use_host_source_shared_by_a_merge_and_a_zip_when_collected_the
         Arc::clone(&shared),
     ]));
     assert_eq!(calls, 2, "the merge calls the factory once per use");
-    let Ok(Value::List(merged)) = merged else {
+    let Ok(Value::List(merged)) = &merged else {
         panic!("the merge collects a list, got {merged:?}");
     };
     let mut merged = merged.as_slice().to_vec();
@@ -126,10 +126,7 @@ fn lowering_time(
 #[test]
 fn given_a_merge_and_a_zip_of_one_shared_input_when_collected_then_each_use_runs_independently() {
     let (compiled, map) = map_template();
-    let items = match Value::list((1..=3).map(Value::Int).collect()) {
-        Value::List(list) => list,
-        other => panic!("Value::list built {other:?}"),
-    };
+    let items = ListVal::new((1..=3).map(Value::Int).collect());
     let shared = Arc::new(PipeVal::new(PipeHead::FromList(items)).append(map));
     let merged = PipeVal::new(PipeHead::Merge(vec![
         Arc::clone(&shared),
@@ -148,7 +145,7 @@ fn given_a_merge_and_a_zip_of_one_shared_input_when_collected_then_each_use_runs
             &PipeLimits::default(),
         ))
     };
-    let Ok(Value::List(merged)) = collect(merged) else {
+    let Ok(Value::List(merged)) = &collect(merged) else {
         panic!("the merge collects a list");
     };
     let mut merged: Vec<Value> = merged.as_slice().to_vec();
@@ -318,7 +315,7 @@ fn given_two_extensions_of_one_single_use_source_prefix_when_collected_then_each
         2,
         "each use calls the factory"
     );
-    let Ok(Value::List(merged)) = out else {
+    let Ok(Value::List(merged)) = &out else {
         panic!("the merge collects a list, got {out:?}");
     };
     let mut merged = merged.as_slice().to_vec();

@@ -258,7 +258,7 @@ depend on it.
 
 - [x] T1 Extend the declare cases in benches/function_cost.rs with type-heavy declarations (alias chains, records, modules) for the G6 baseline
 - [x] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
-- [ ] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
+- [x] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
 - [ ] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
 - [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)

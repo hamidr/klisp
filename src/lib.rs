@@ -21,6 +21,7 @@ mod macros;
 mod module;
 mod signature;
 mod syntax;
+mod traverse;
 mod typer;
 mod types;
 mod value;
@@ -51,6 +52,8 @@ mod reserve_tests;
 mod testkit;
 #[cfg(test)]
 mod typing_tests;
+#[cfg(test)]
+mod value_drop_tests;
 #[cfg(test)]
 mod value_text_tests;
 

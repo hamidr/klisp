@@ -747,6 +747,141 @@
 <klisp::syntax::Syntax>::contains_defsyntax	<klisp::syntax::Syntax>::contains_defsyntax
 <klisp::syntax::Syntax>::contains_defsyntax	<klisp::syntax::Syntax>::contains_defsyntax::{closure#0}
 <klisp::syntax::Syntax>::contains_defsyntax	<klisp::syntax::Syntax>::contains_defsyntax::{closure#0}::{closure#0}
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<<alloc::collections::btree::map::IntoIter<_, _, _> as core::ops::drop::Drop>::drop::DropGuard<alloc::sync::Arc<str>, klisp::value::Value, alloc::alloc::Global> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, _, _, _>, alloc::collections::btree::node::marker::KV>>::drop_key_val::Dropper<klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<<alloc::sync::Arc<klisp::value::Value>>::into_inner as core::ops::function::FnOnce<(alloc::sync::Arc<klisp::value::Value>,)>>::call_once
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::btree::map::IntoIter<alloc::sync::Arc<str>, klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<klisp::value::Value, <alloc::vec::Vec<klisp::value::Value>>::extend_trusted<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>::{closure#0}>::{closure#0}>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value> as core::iter::traits::iterator::Iterator>::for_each::<<alloc::vec::Vec<klisp::value::Value>>::extend_trusted<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>::{closure#0}>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::sync::Arc<str>, klisp::value::Value, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::drop_key_val
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::vec_deque::Dropper<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as alloc::collections::vec_deque::spec_extend::SpecExtend<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>, core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>, <imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>::{closure#0}>>>>::spec_extend
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as core::iter::traits::collect::Extend<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>::extend::<core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>, <imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>::{closure#0}>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>::push_back
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>::push_back_mut
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>>>::drop_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>::drop_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>::drop_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::clone_from_ref_in
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::drop_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::make_mut
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<klisp::value::Value>>::drop_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<klisp::value::Value>>::into_inner
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<klisp::value::VariantVal> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::sync::Arc<klisp::value::VariantVal>>::drop_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::traverse::Event<klisp::value::Orphans, !>> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::traverse::Event<klisp::value::Orphans, !>>>::push
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::traverse::Event<klisp::value::Orphans, !>>>::push_mut
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as alloc::vec::spec_extend::SpecExtend<klisp::value::Value, alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>>::spec_extend
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as alloc::vec::spec_extend::SpecExtend<klisp::value::Value, alloc::vec::into_iter::IntoIter<klisp::value::Value>>>::spec_extend
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as alloc::vec::spec_extend::SpecExtend<klisp::value::Value, core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, <klisp::value::Orphans>::into_values::{closure#0}>>>::spec_extend
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as core::iter::traits::collect::Extend<klisp::value::Value>>::extend::<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as core::iter::traits::collect::Extend<klisp::value::Value>>::extend::<alloc::vec::Vec<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as core::iter::traits::collect::Extend<klisp::value::Value>>::extend::<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, <klisp::value::Orphans>::into_values::{closure#0}>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value>>::extend_desugared::<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, <klisp::value::Orphans>::into_values::{closure#0}>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value>>::extend_trusted::<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value>>::push
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::Vec<klisp::value::Value>>::push_mut
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::drain::Drain<klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<alloc::vec::into_iter::IntoIter<klisp::value::Value> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<archery::shared_pointer::kind::arc::ArcK as archery::shared_pointer::kind::SharedPointerKind>::make_mut::<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>::{closure#0}
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, <klisp::value::Orphans>::into_values::{closure#0}> as core::iter::traits::iterator::Iterator>::next
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<core::option::Option<alloc::sync::Arc<klisp::value::Value>>>::and_then::<klisp::value::Value, <alloc::sync::Arc<klisp::value::Value>>::into_inner>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<core::option::Option<klisp::value::Value>>::filter::<<klisp::value::Value>::take_orphans::{closure#2}>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<core::option::Option<klisp::value::Value>>::filter::<<klisp::value::Value>::take_orphans::{closure#4}>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push::<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::nodes::btree::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::iterator::Iterator>::next
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::nodes::btree::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>::new
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value> as core::clone::Clone>::clone
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value> as core::clone::CloneToUninit>::clone_to_uninit
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value> as core::clone::uninit::CopySpec>::clone_one
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::iterator::Iterator>::next
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl::ord::map::GenericOrdMap<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::collect::IntoIterator>::into_iter
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16> as core::clone::Clone>::clone
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16>>::force_write
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16>>::pop_front
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>, 17> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>, 17> as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::value::Drain>>,)>>::call_once
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Drain>::free
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Orphans>::free_without_drain
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Orphans>::into_values
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Orphans>::release
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Orphans>::release::{closure#0}
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Value as core::ops::drop::Drop>::drop
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Value>::release_orphans
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<klisp::value::Value>::take_orphans
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<std::sys::thread_local::native::eager::Storage<klisp::value::Drain>>::get
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<std::sys::thread_local::native::eager::Storage<klisp::value::Drain>>::get_or_init_slow
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	<std::thread::local::LocalKey<klisp::value::Drain>>::try_with::<<klisp::value::Orphans>::release::{closure#0}, ()>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::mem::drop::<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::mem::drop::<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::mem::drop::<klisp::value::Orphans>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<(klisp::value::Key, klisp::value::Value)>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<<alloc::collections::btree::map::IntoIter<_, _, _> as core::ops::drop::Drop>::drop::DropGuard<alloc::sync::Arc<str>, klisp::value::Value, alloc::alloc::Global>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, _, _, _>, alloc::collections::btree::node::marker::KV>>::drop_key_val::Dropper<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<[(klisp::value::Key, klisp::value::Value)]>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<[archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>]>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<[archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>]>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<[klisp::traverse::Event<klisp::value::Orphans, !>]>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<[klisp::value::Value]>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::collections::btree::map::IntoIter<alloc::sync::Arc<str>, klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::collections::vec_deque::Dropper<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::sync::Arc<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::sync::Arc<klisp::value::VariantVal>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::vec::Vec<klisp::traverse::Event<klisp::value::Orphans, !>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::vec::Vec<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::vec::drain::Drain<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<alloc::vec::into_iter::IntoIter<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::cell::RefCell<klisp::traverse::Traversal<klisp::value::Orphans, !>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::cell::UnsafeCell<klisp::traverse::Traversal<klisp::value::Orphans, !>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, <klisp::value::Orphans>::into_values::{closure#0}>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::option::Option<alloc::sync::Arc<klisp::value::Value>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::option::Option<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::option::Option<imbl::nodes::btree::Node<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<core::option::Option<klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::nodes::btree::Children<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::nodes::btree::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::nodes::btree::Node<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl::ord::map::GenericOrdMap<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>, 17>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>, 17>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::traverse::Event<klisp::value::Orphans, !>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::traverse::Traversal<klisp::value::Orphans, !>>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::Callable>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::Drain>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::Func>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::ListVal>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::Orphans>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::Value>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	core::ptr::drop_glue::<klisp::value::VariantVal>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	klisp::value::DRAIN::{K#0}::{closure#0}
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::value::Drain>::{closure#0}>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	std::sys::thread_local::native::eager::destroy::<klisp::value::Drain>
+<klisp::traverse::Traversal<klisp::value::Orphans, !>>::enter	std::sys::thread_local::native::eager::destroy::<klisp::value::Drain>::{closure#0}
 <klisp::typer::Checker>::assoc_call	<klisp::typer::Checker>::assoc_call
 <klisp::typer::Checker>::assoc_call	<klisp::typer::Checker>::call
 <klisp::typer::Checker>::assoc_call	<klisp::typer::Checker>::cond_expr
@@ -976,103 +1111,6 @@
 <klisp::types::contains_skolem as core::ops::function::FnMut<(&klisp::types::Type,)>>::call_mut	klisp::types::contains_skolem
 <klisp::types::contains_skolem as core::ops::function::FnMut<(&klisp::types::Type,)>>::call_mut	klisp::types::contains_skolem::{closure#0}
 <klisp::types::contains_skolem as core::ops::function::FnMut<(&klisp::types::Type,)>>::call_mut	klisp::types::contains_skolem::{closure#0}::{closure#0}
-<klisp::value::Func as core::ops::drop::Drop>::drop	<<alloc::collections::btree::map::IntoIter<_, _, _> as core::ops::drop::Drop>::drop::DropGuard<alloc::sync::Arc<str>, klisp::value::Value, alloc::alloc::Global> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, _, _, _>, alloc::collections::btree::node::marker::KV>>::drop_key_val::Dropper<klisp::value::Value> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::btree::map::IntoIter<alloc::sync::Arc<str>, klisp::value::Value> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value> as core::iter::traits::iterator::Iterator>::fold::<(), core::iter::traits::iterator::Iterator::for_each::call<klisp::value::Value, <alloc::vec::Vec<klisp::value::Value>>::extend_trusted<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>::{closure#0}>::{closure#0}>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value> as core::iter::traits::iterator::Iterator>::for_each::<<alloc::vec::Vec<klisp::value::Value>>::extend_trusted<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>::{closure#0}>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, alloc::sync::Arc<str>, klisp::value::Value, alloc::collections::btree::node::marker::LeafOrInternal>, alloc::collections::btree::node::marker::KV>>::drop_key_val
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::vec_deque::Dropper<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as alloc::collections::vec_deque::spec_extend::SpecExtend<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>, core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>, <imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>::{closure#0}>>>>::spec_extend
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as core::iter::traits::collect::Extend<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>::extend::<core::iter::adapters::cloned::Cloned<core::iter::adapters::filter::Filter<core::slice::iter::Iter<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>, <imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>::{closure#0}>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>::push_back
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>::push_back_mut
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>>>::drop_slow
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>::drop_slow
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>::drop_slow
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::clone_from_ref_in
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::drop_slow
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>::make_mut
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<klisp::value::Value> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<klisp::value::Value>>::drop_slow
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<klisp::value::VariantVal> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::sync::Arc<klisp::value::VariantVal>>::drop_slow
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value> as alloc::vec::spec_extend::SpecExtend<klisp::value::Value, alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>>::spec_extend
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value> as alloc::vec::spec_extend::SpecExtend<klisp::value::Value, core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, klisp::value::detach_owned_children::{closure#0}>>>::spec_extend
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value> as core::iter::traits::collect::Extend<klisp::value::Value>>::extend::<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value> as core::iter::traits::collect::Extend<klisp::value::Value>>::extend::<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, klisp::value::detach_owned_children::{closure#0}>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value>>::extend_desugared::<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, klisp::value::detach_owned_children::{closure#0}>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value>>::extend_trusted::<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value>>::push
-<klisp::value::Func as core::ops::drop::Drop>::drop	<alloc::vec::Vec<klisp::value::Value>>::push_mut
-<klisp::value::Func as core::ops::drop::Drop>::drop	<archery::shared_pointer::kind::arc::ArcK as archery::shared_pointer::kind::SharedPointerKind>::make_mut::<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>::{closure#0}
-<klisp::value::Func as core::ops::drop::Drop>::drop	<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, klisp::value::detach_owned_children::{closure#0}> as core::iter::traits::iterator::Iterator>::next
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::nodes::btree::ConsumingIter<_, _, _>>::new::push::<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::nodes::btree::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::iterator::Iterator>::next
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::nodes::btree::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>::new
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value> as core::clone::Clone>::clone
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value> as core::clone::CloneToUninit>::clone_to_uninit
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value> as core::clone::uninit::CopySpec>::clone_one
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::iterator::Iterator>::next
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl::ord::map::GenericOrdMap<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::collect::IntoIterator>::into_iter
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16> as core::clone::Clone>::clone
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16>>::force_write
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16>>::pop_front
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>, 17> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>, 17> as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	<klisp::value::Func as core::ops::drop::Drop>::drop
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::mem::drop::<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::mem::drop::<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<(klisp::value::Key, klisp::value::Value)>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<<alloc::collections::btree::map::IntoIter<_, _, _> as core::ops::drop::Drop>::drop::DropGuard<alloc::sync::Arc<str>, klisp::value::Value, alloc::alloc::Global>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<<alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Dying, _, _, _>, alloc::collections::btree::node::marker::KV>>::drop_key_val::Dropper<klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<[(klisp::value::Key, klisp::value::Value)]>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<[archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>]>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<[archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>]>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<[klisp::value::Value]>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::collections::btree::map::IntoIter<alloc::sync::Arc<str>, klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::collections::btree::map::IntoValues<alloc::sync::Arc<str>, klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::collections::vec_deque::Dropper<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::collections::vec_deque::VecDeque<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::sync::Arc<klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::sync::Arc<klisp::value::VariantVal>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<alloc::vec::Vec<klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<core::iter::adapters::map::Map<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, klisp::value::detach_owned_children::{closure#0}>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<core::option::Option<alloc::sync::Arc<klisp::value::Value>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<core::option::Option<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<core::option::Option<imbl::nodes::btree::Node<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<core::option::Option<klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::nodes::btree::Children<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::nodes::btree::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::nodes::btree::Node<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::ord::map::ConsumingIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl::ord::map::GenericOrdMap<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl_sized_chunks::sized_chunk::Chunk<(klisp::value::Key, klisp::value::Value), 16>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, archery::shared_pointer::kind::arc::ArcK>, 17>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<imbl_sized_chunks::sized_chunk::Chunk<archery::shared_pointer::SharedPointer<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, archery::shared_pointer::kind::arc::ArcK>, 17>>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<klisp::value::Callable>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<klisp::value::Func>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<klisp::value::ListVal>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<klisp::value::Value>
-<klisp::value::Func as core::ops::drop::Drop>::drop	core::ptr::drop_glue::<klisp::value::VariantVal>
-<klisp::value::Func as core::ops::drop::Drop>::drop	klisp::value::detach_owned_children
 <klisp::value::Value as core::cmp::PartialEq>::eq	<&[klisp::value::Value] as core::cmp::PartialEq>::eq
 <klisp::value::Value as core::cmp::PartialEq>::eq	<&alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>> as core::cmp::PartialEq>::eq
 <klisp::value::Value as core::cmp::PartialEq>::eq	<&alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>> as core::cmp::PartialEq>::eq

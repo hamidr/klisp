@@ -1,9 +1,12 @@
 use crate::builtins::Builtin;
+use crate::traverse::{Event, Traversal};
 use imbl::{OrdMap, OrdSet};
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 #[cfg(feature = "pipe")]
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
@@ -130,160 +133,131 @@ impl PartialEq for ListVal {
 #[derive(Clone, PartialEq)]
 pub struct Func(pub(crate) Callable);
 
-impl Drop for Func {
-    /// A closure built in a loop can capture the previous one, so captures
-    /// nest as deep as the loop ran; dropping them recursively would use one
-    /// stack frame per level. Uniquely owned captures are unlinked onto a
-    /// heap worklist instead.
+/// What a dropped value gives up instead of dropping it in place: the
+/// children of a container it owned alone, or a pipe's head and stages.
+/// Dropping orphans drops values, each of which gives up its own children
+/// in turn, so the thread's [`Drain`] frees a tree of any depth one level at
+/// a time.
+enum Orphans {
+    Values(Vec<Value>),
+    Fields(BTreeMap<Arc<str>, Value>),
+    Entries(OrdMap<Key, Value>),
+    Value(Value),
+    #[cfg(feature = "pipe")]
+    Pipe(Option<PipeHead>, StageChain),
+}
+
+impl Orphans {
+    /// Frees these orphans on the thread's [`Drain`], or, once the thread's
+    /// locals are being torn down and the drain is gone, on a local walk.
+    fn release(self) {
+        let mut orphans = Some(self);
+        let _ = DRAIN.try_with(|drain| {
+            if let Some(orphans) = orphans.take() {
+                drain.free(orphans);
+            }
+        });
+        if let Some(orphans) = orphans {
+            orphans.free_without_drain();
+        }
+    }
+
+    /// Frees these orphans on a traversal of this frame. Every value gives
+    /// up its children before it drops, so the drops this causes find
+    /// nothing to free and nothing recurses, even with no drain to defer to.
+    fn free_without_drain(self) {
+        let mut pending: Traversal<Orphans, Infallible> = Traversal::new();
+        let mut values = Vec::new();
+        pending.enter(self);
+        while let Some(event) = pending.next() {
+            let orphans = match event {
+                Event::Enter(orphans) => orphans,
+                Event::Exit(never) => match never {},
+            };
+            orphans.into_values(&mut values);
+            for mut value in values.drain(..) {
+                if let Some(children) = value.take_orphans() {
+                    pending.enter(children);
+                }
+            }
+        }
+    }
+
+    fn into_values(self, out: &mut Vec<Value>) {
+        match self {
+            Orphans::Values(values) => out.extend(values),
+            Orphans::Fields(fields) => out.extend(fields.into_values()),
+            Orphans::Entries(entries) => out.extend(entries.into_iter().map(|(_, value)| value)),
+            Orphans::Value(value) => out.push(value),
+            #[cfg(feature = "pipe")]
+            Orphans::Pipe(head, chain) => {
+                if let Some(head) = head {
+                    head.into_values(out);
+                }
+                chain.into_values(out);
+            }
+        }
+    }
+}
+
+/// The orphans that drops on one thread give up, on the traversal engine's
+/// heap stack. The first drop that gives up orphans frees them and then each
+/// orphan that freeing schedules, until none is left; a drop that gives up
+/// orphans meanwhile only schedules them. So a dropped value recurses at most
+/// one level, whatever its depth and however its containers nest.
+struct Drain {
+    running: Cell<bool>,
+    pending: RefCell<Traversal<Orphans, Infallible>>,
+}
+
+/// Slots a drain keeps between drops, so a huge drop does not pin its peak.
+const DRAIN_KEPT_SLOTS: usize = 256;
+
+thread_local! {
+    static DRAIN: Drain = const {
+        Drain {
+            running: Cell::new(false),
+            pending: RefCell::new(Traversal::new()),
+        }
+    };
+}
+
+impl Drain {
+    fn free(&self, orphans: Orphans) {
+        if self.running.get() {
+            self.pending.borrow_mut().enter(orphans);
+            return;
+        }
+        self.running.set(true);
+        let _running = Running(&self.running);
+        drop(orphans);
+        while let Some(event) = self.next() {
+            match event {
+                Event::Enter(orphans) => drop(orphans),
+                Event::Exit(never) => match never {},
+            }
+        }
+        self.pending.borrow_mut().shrink_to(DRAIN_KEPT_SLOTS);
+    }
+
+    fn next(&self) -> Option<Event<Orphans, Infallible>> {
+        self.pending.borrow_mut().next()
+    }
+}
+
+/// Marks a drain idle when its outermost drop ends, also on unwind.
+struct Running<'a>(&'a Cell<bool>);
+
+impl Drop for Running<'_> {
     fn drop(&mut self) {
-        let Callable::Closure { captures, .. } = &mut self.0 else {
-            return;
-        };
-        let Some(items) = Arc::get_mut(captures) else {
-            return;
-        };
-        if items.is_empty() {
-            return;
-        }
-        let mut pending = std::mem::take(items);
-        while let Some(mut value) = pending.pop() {
-            detach_owned_children(&mut value, &mut pending);
-        }
+        self.0.set(false);
     }
 }
 
-fn detach_func_captures(func: &mut Func, out: &mut Vec<Value>) {
-    if let Callable::Closure { captures, .. } = &mut func.0 {
-        if let Some(items) = Arc::get_mut(captures) {
-            out.append(items);
-        }
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn push_if_nested(val: &mut Value, out: &mut Vec<Value>) {
-    if matches!(
-        val,
-        Value::Func(_)
-            | Value::List(_)
-            | Value::Tuple(_)
-            | Value::Map(_)
-            | Value::Record(_)
-            | Value::Option(Some(_))
-            | Value::Variant(_)
-            | Value::Pipe(_)
-    ) {
-        out.push(std::mem::replace(val, Value::Bool(false)));
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn detach_pipe_stage_children(stage: &mut PipeStage, out: &mut Vec<Value>) {
-    match stage {
-        PipeStage::Map(func)
-        | PipeStage::Filter(func)
-        | PipeStage::FilterMap(func)
-        | PipeStage::FlatMap(func)
-        | PipeStage::TakeWhile(func) => detach_func_captures(func, out),
-        PipeStage::Scan { init, step } => {
-            push_if_nested(init, out);
-            detach_func_captures(step, out);
-        }
-        PipeStage::Take(_)
-        | PipeStage::Drop(_)
-        | PipeStage::Chunks(_)
-        | PipeStage::Enumerate
-        | PipeStage::ChunksTimeout { .. }
-        | PipeStage::Throttle { .. }
-        | PipeStage::Debounce { .. }
-        | PipeStage::Timeout { .. }
-        | PipeStage::DelayBy { .. } => {}
-    }
-}
-
-#[cfg(feature = "pipe")]
-fn detach_pipe_val_children(pipe_val: &mut PipeVal, out: &mut Vec<Value>) {
-    if let Some(pipe_head) = Arc::get_mut(&mut pipe_val.head) {
-        match pipe_head {
-            PipeHead::Merge(inputs) => {
-                for input in std::mem::take(inputs) {
-                    out.push(Value::Pipe(Pipe(input)));
-                }
-            }
-            PipeHead::Zip(..) => {
-                if let PipeHead::Zip(a, b) = std::mem::replace(pipe_head, PipeHead::Empty) {
-                    out.push(Value::Pipe(Pipe(a)));
-                    out.push(Value::Pipe(Pipe(b)));
-                }
-            }
-            PipeHead::Once(val) => push_if_nested(val, out),
-            PipeHead::FromList(list) => {
-                if let Some(items) = Arc::get_mut(&mut list.buf) {
-                    out.append(items);
-                }
-            }
-            PipeHead::Iterate { init, step } | PipeHead::Unfold { seed: init, step } => {
-                push_if_nested(init, out);
-                detach_func_captures(step, out);
-            }
-            PipeHead::Source { args, .. } => {
-                out.append(args);
-            }
-            PipeHead::Empty => {}
-        }
-    }
-    let mut next = pipe_val.chain.0.take();
-    while let Some(link) = next {
-        let Some(mut owned) = Arc::into_inner(link) else {
-            break;
-        };
-        detach_pipe_stage_children(&mut owned.stage, out);
-        next = owned.prev.0.take();
-    }
-}
-
-fn detach_owned_children(value: &mut Value, out: &mut Vec<Value>) {
-    match value {
-        Value::Func(func) => detach_func_captures(func, out),
-        Value::List(list) => {
-            if let Some(items) = Arc::get_mut(&mut list.buf) {
-                out.append(items);
-            }
-        }
-        Value::Tuple(items) => {
-            if let Some(items) = Arc::get_mut(items) {
-                out.append(items);
-            }
-        }
-        Value::Map(map) => {
-            let owned = std::mem::take(map);
-            out.extend(owned.into_iter().map(|(_, v)| v));
-        }
-        Value::Record(rec) => {
-            if let Some(rec) = Arc::get_mut(rec) {
-                out.extend(std::mem::take(rec).into_values());
-            }
-        }
-        Value::Option(Some(inner)) => {
-            if let Some(inner) = Arc::get_mut(inner) {
-                out.push(std::mem::replace(inner, Value::Bool(false)));
-            }
-        }
-        Value::Variant(variant) => {
-            if let Some(variant) = Arc::get_mut(variant) {
-                if let Some(inner) = variant.payload.take() {
-                    out.push(inner);
-                }
-            }
-        }
-        #[cfg(feature = "pipe")]
-        Value::Pipe(pipe) => {
-            if let Some(pipe_val) = Arc::get_mut(&mut pipe.0) {
-                detach_pipe_val_children(pipe_val, out);
-            }
-        }
-        _ => {}
-    }
+fn unique_items(items: &mut Arc<Vec<Value>>) -> Option<Orphans> {
+    Arc::get_mut(items)
+        .filter(|items| !items.is_empty())
+        .map(|items| Orphans::Values(std::mem::take(items)))
 }
 
 #[derive(Clone, PartialEq)]
@@ -620,11 +594,70 @@ impl Drop for StageChain {
 
 #[cfg(feature = "pipe")]
 impl Drop for PipeVal {
+    /// Gives the head, when this pipe owns it alone, and the stages to the
+    /// thread's drain, so pipes nested through heads, merge and zip inputs
+    /// and stage closures drop without recursing per level.
     fn drop(&mut self) {
-        let mut pending = Vec::new();
-        detach_pipe_val_children(self, &mut pending);
-        while let Some(mut value) = pending.pop() {
-            detach_owned_children(&mut value, &mut pending);
+        if let Some(parts) = self.take_parts() {
+            parts.release();
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl PipeVal {
+    fn take_parts(&mut self) -> Option<Orphans> {
+        let head = Arc::get_mut(&mut self.head)
+            .filter(|head| !matches!(head, PipeHead::Empty))
+            .map(|head| std::mem::replace(head, PipeHead::Empty));
+        let chain = std::mem::take(&mut self.chain);
+        (head.is_some() || chain.0.is_some()).then_some(Orphans::Pipe(head, chain))
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl PipeHead {
+    fn into_values(self, out: &mut Vec<Value>) {
+        match self {
+            PipeHead::FromList(list) => out.push(Value::List(list)),
+            PipeHead::Empty => {}
+            PipeHead::Once(value) => out.push(value),
+            PipeHead::Iterate { init, step } | PipeHead::Unfold { seed: init, step } => {
+                out.extend([init, Value::Func(step)]);
+            }
+            PipeHead::Source { args, .. } => out.extend(args),
+            PipeHead::Merge(inputs) => out.extend(inputs.into_iter().map(|p| Value::Pipe(Pipe(p)))),
+            PipeHead::Zip(a, b) => out.extend([Value::Pipe(Pipe(a)), Value::Pipe(Pipe(b))]),
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
+impl StageChain {
+    fn into_values(mut self, out: &mut Vec<Value>) {
+        let mut next = self.0.take();
+        while let Some(link) = next {
+            let Some(mut owned) = Arc::into_inner(link) else {
+                break;
+            };
+            next = owned.prev.0.take();
+            match owned.stage {
+                PipeStage::Map(step)
+                | PipeStage::Filter(step)
+                | PipeStage::FilterMap(step)
+                | PipeStage::FlatMap(step)
+                | PipeStage::TakeWhile(step) => out.push(Value::Func(step)),
+                PipeStage::Scan { init, step } => out.extend([init, Value::Func(step)]),
+                PipeStage::Take(_)
+                | PipeStage::Drop(_)
+                | PipeStage::Chunks(_)
+                | PipeStage::Enumerate
+                | PipeStage::ChunksTimeout { .. }
+                | PipeStage::Throttle { .. }
+                | PipeStage::Debounce { .. }
+                | PipeStage::Timeout { .. }
+                | PipeStage::DelayBy { .. } => {}
+            }
         }
     }
 }
@@ -1122,6 +1155,28 @@ pub struct VariantVal {
 }
 
 /// A runtime value passed into, computed by, or returned from a klisp function.
+///
+/// `Value` implements `Drop` so that dropping a value nested arbitrarily deep
+/// does not recurse. A pattern therefore cannot move a payload out of an
+/// owned value. Take a collection by value with [`Value::into_list`],
+/// [`Value::into_record`], [`Value::into_map`] or [`Value::into_set`]; for
+/// any other payload, match on a reference and clone what you keep, which
+/// for every payload is a reference-count bump:
+///
+/// ```
+/// use klisp::Value;
+///
+/// let items = Value::list(vec![Value::Int(1)]).into_list().expect("a list");
+/// assert_eq!(items.len(), 1);
+///
+/// let value = Value::text("ada");
+/// let Value::Text(name) = &value else {
+///     unreachable!();
+/// };
+/// let kept = name.clone();
+/// drop(value);
+/// assert_eq!(&*kept, "ada");
+/// ```
 #[derive(Clone, Debug)]
 pub enum Value {
     Int(i64),
@@ -1392,6 +1447,177 @@ fn stage_heap_bytes(stage: &PipeStage) -> usize {
         | PipeStage::Debounce { .. }
         | PipeStage::Timeout { .. }
         | PipeStage::DelayBy { .. } => WORD * 2,
+    }
+}
+
+impl Drop for Value {
+    /// Gives the children of a container this value owns alone to the
+    /// thread's drain instead of dropping them by recursion, so a value
+    /// nested arbitrarily deep, through any mix of containers, closures and
+    /// pipes, drops on a bounded stack. A container shared with another
+    /// owner is only released; whichever owner drops it last frees it, on its
+    /// own thread's drain.
+    #[inline]
+    fn drop(&mut self) {
+        if self.may_own_children_alone() {
+            self.release_orphans();
+        }
+    }
+}
+
+impl Value {
+    /// Whether this value may be the last owner of a container with
+    /// children: a cheap test kept inline, so dropping a scalar or a shared
+    /// container costs no call. A count of one cannot rise under an owner,
+    /// so the slow path's own check agrees.
+    #[inline]
+    fn may_own_children_alone(&self) -> bool {
+        match self {
+            Value::List(list) => Arc::strong_count(&list.buf) == 1,
+            Value::Tuple(items)
+            | Value::Func(Func(Callable::Closure {
+                captures: items, ..
+            })) => Arc::strong_count(items) == 1,
+            Value::Record(fields) => Arc::strong_count(fields) == 1,
+            Value::Variant(variant) => Arc::strong_count(variant) == 1,
+            Value::Map(map) => !map.is_empty(),
+            Value::Option(Some(inner)) => Arc::strong_count(inner) == 1,
+            #[cfg(feature = "pipe")]
+            Value::Pipe(pipe) => Arc::strong_count(&pipe.0) == 1,
+            _ => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_orphans(&mut self) {
+        if let Some(orphans) = self.take_orphans() {
+            orphans.release();
+        }
+    }
+
+    fn take_orphans(&mut self) -> Option<Orphans> {
+        match self {
+            Value::List(list) => unique_items(&mut list.buf),
+            Value::Tuple(items)
+            | Value::Func(Func(Callable::Closure {
+                captures: items, ..
+            })) => unique_items(items),
+            Value::Map(map) if !map.is_empty() => Some(Orphans::Entries(std::mem::take(map))),
+            Value::Record(fields) => Arc::get_mut(fields)
+                .filter(|fields| !fields.is_empty())
+                .map(|fields| Orphans::Fields(std::mem::take(fields))),
+            Value::Option(slot) => slot
+                .take()
+                .and_then(Arc::into_inner)
+                .filter(|inner| !inner.holds_no_values())
+                .map(Orphans::Value),
+            Value::Variant(variant) => Arc::get_mut(variant)
+                .and_then(|variant| variant.payload.take())
+                .filter(|payload| !payload.holds_no_values())
+                .map(Orphans::Value),
+            #[cfg(feature = "pipe")]
+            Value::Pipe(pipe) => Arc::get_mut(&mut pipe.0).and_then(PipeVal::take_parts),
+            _ => None,
+        }
+    }
+
+    /// Takes the list out of a [`Value::List`], or returns `None` for any
+    /// other variant, like [`Value::key`]; the value is consumed either way.
+    ///
+    /// `Value` implements `Drop`, so a pattern cannot move the list out of an
+    /// owned value. This is the by-value path: the list comes back exactly as
+    /// shared as it was, so a list this value owned alone is still owned
+    /// alone, and in-place updates on it stay cheap.
+    ///
+    /// ```
+    /// use klisp::Value;
+    ///
+    /// let list = Value::list(vec![Value::Int(1), Value::Int(2)]).into_list();
+    /// assert_eq!(list.map(|l| l.len()), Some(2));
+    /// assert!(Value::Int(1).into_list().is_none());
+    /// ```
+    pub fn into_list(self) -> Option<ListVal> {
+        match &self {
+            Value::List(list) => Some(list.clone()),
+            _ => None,
+        }
+    }
+
+    /// Takes the fields out of a [`Value::Record`], or returns `None` for
+    /// any other variant; see [`Value::into_list`]. The fields come back
+    /// exactly as shared as they were, so `Arc::get_mut` or `Arc::make_mut`
+    /// on a record this value owned alone updates it in place.
+    ///
+    /// ```
+    /// use klisp::Value;
+    /// use std::collections::BTreeMap;
+    /// use std::sync::Arc;
+    ///
+    /// let value = Value::record(BTreeMap::from([(Arc::from("age"), Value::Int(30))]));
+    /// let mut fields = value.into_record().expect("a record");
+    /// Arc::make_mut(&mut fields).insert(Arc::from("age"), Value::Int(31));
+    /// assert_eq!(fields.get("age"), Some(&Value::Int(31)));
+    /// assert!(Value::Unit.into_record().is_none());
+    /// ```
+    pub fn into_record(self) -> Option<Arc<BTreeMap<Arc<str>, Value>>> {
+        match &self {
+            Value::Record(fields) => Some(Arc::clone(fields)),
+            _ => None,
+        }
+    }
+
+    /// Moves the map out of a [`Value::Map`], or returns `None` for any
+    /// other variant; see [`Value::into_list`]. The map's nodes are shared
+    /// exactly as before.
+    ///
+    /// ```
+    /// use klisp::{Key, Value};
+    ///
+    /// let mut map = Value::map([(Key::Int(1), Value::Int(10))])
+    ///     .into_map()
+    ///     .expect("a map");
+    /// map.insert(Key::Int(2), Value::Int(20));
+    /// assert_eq!(map.len(), 2);
+    /// assert!(Value::Unit.into_map().is_none());
+    /// ```
+    pub fn into_map(mut self) -> Option<OrdMap<Key, Value>> {
+        match &mut self {
+            Value::Map(map) => Some(std::mem::take(map)),
+            _ => None,
+        }
+    }
+
+    /// Moves the set out of a [`Value::Set`], or returns `None` for any
+    /// other variant; see [`Value::into_list`].
+    ///
+    /// ```
+    /// use klisp::{Key, Value};
+    ///
+    /// let set = Value::set([Key::Int(1), Key::Int(2)]).into_set().expect("a set");
+    /// assert!(set.contains(&Key::Int(2)));
+    /// assert!(Value::Unit.into_set().is_none());
+    /// ```
+    pub fn into_set(mut self) -> Option<OrdSet<Key>> {
+        match &mut self {
+            Value::Set(set) => Some(std::mem::take(set)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn holds_no_values(&self) -> bool {
+        matches!(
+            self,
+            Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Text(_)
+                | Value::Char(_)
+                | Value::Unit
+                | Value::Set(_)
+                | Value::Option(None)
+        )
     }
 }
 
@@ -1776,5 +2002,32 @@ mod variant_tests {
             .expect("spawn 256 KiB thread")
             .join()
             .expect("thread completed without panic");
+    }
+}
+
+#[cfg(test)]
+mod into_list_tests {
+    use super::*;
+
+    #[test]
+    fn given_a_list_owned_alone_when_into_list_then_the_list_stays_owned_alone() {
+        let list = Value::list(vec![Value::Int(1)])
+            .into_list()
+            .expect("a list");
+
+        assert!(list.is_unique());
+    }
+
+    #[test]
+    fn given_a_list_shared_with_a_clone_when_into_list_then_it_stays_shared_until_the_clone_drops()
+    {
+        let value = Value::list(vec![Value::Int(1)]);
+        let other = value.clone();
+
+        let list = value.into_list().expect("a list");
+
+        assert!(!list.is_unique());
+        drop(other);
+        assert!(list.is_unique());
     }
 }

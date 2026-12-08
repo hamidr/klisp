@@ -745,7 +745,7 @@ impl PullOperator<Value> for UnfoldPull {
                         &self.state,
                     )?
                 };
-                match out {
+                match &out {
                     Value::Option(None) => {
                         ended = true;
                         break;
@@ -1055,8 +1055,8 @@ impl FusedStep {
                 }
             }
             FusedStep::FilterMap(func) => {
-                match eval_pure_func(compiled, func, &[elem], limits, state)? {
-                    Value::Option(Some(v)) => Ok(Some((*v).clone())),
+                match &eval_pure_func(compiled, func, &[elem], limits, state)? {
+                    Value::Option(Some(v)) => Ok(Some(Value::clone(v))),
                     Value::Option(None) => Ok(None),
                     _ => Err(PipeError::from(
                         "pipe/filter_map closure must return (option T)",
@@ -1492,8 +1492,8 @@ fn lower_stage(
                     let lim = lim.clone();
                     let st = Arc::clone(&st);
                     async move {
-                        match eval_io_func(compiled, func, vec![elem], registry, lim, st).await? {
-                            Value::Option(Some(v)) => Ok(Some((*v).clone())),
+                        match &eval_io_func(compiled, func, vec![elem], registry, lim, st).await? {
+                            Value::Option(Some(v)) => Ok(Some(Value::clone(v))),
                             Value::Option(None) => Ok(None),
                             _ => Err(PipeError::from(
                                 "pipe/filter_map closure must return (option T)",
@@ -1526,7 +1526,7 @@ fn lower_stage(
                             Arc::clone(&st),
                         )
                         .await?;
-                        let Value::Pipe(inner_pipe) = val else {
+                        let Value::Pipe(inner_pipe) = &val else {
                             return Err(PipeError::from(
                                 "pipe/flat_map closure must return (pipe T)",
                             ));
@@ -1537,7 +1537,7 @@ fn lower_stage(
             } else {
                 up.try_map(move |elem| {
                     let val = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
-                    let Value::Pipe(inner_pipe) = val else {
+                    let Value::Pipe(inner_pipe) = &val else {
                         return Err(PipeError::from(
                             "pipe/flat_map closure must return (pipe T)",
                         ));
@@ -2405,10 +2405,10 @@ mod tests {
         )
         .await
         .expect("the merge collects");
-        let Value::List(out) = out else {
+        let Value::List(list) = &out else {
             panic!("the merge collects a list, got {out:?}");
         };
-        let mut out = out.as_slice().to_vec();
+        let mut out = list.as_slice().to_vec();
         out.sort_by(|x, y| x.compare(y).expect("ints compare"));
         assert_eq!(out, [2, 17, 20].map(Value::Int));
     }
@@ -3383,7 +3383,7 @@ mod tests {
         .await
         .expect("merged branches recover their own failures");
 
-        let Value::List(items) = out else {
+        let Value::List(items) = &out else {
             panic!("expected list, got {out:?}");
         };
         let mut ints: Vec<i64> = items

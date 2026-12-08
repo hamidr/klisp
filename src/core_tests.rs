@@ -193,7 +193,7 @@ fn given_text_chars_and_str_when_composed_then_text_round_trips() {
     let sig = check_program(&p).unwrap();
     assert_eq!(sig.ret, Type::Text);
     let out = eval(&p, vec![Value::text("abc")]);
-    assert!(matches!(out, Ok(Value::Text(t)) if &*t == "cba"));
+    assert!(matches!(&out, Ok(Value::Text(t)) if &**t == "cba"));
 }
 
 #[test]

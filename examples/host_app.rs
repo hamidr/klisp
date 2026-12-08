@@ -255,7 +255,9 @@ pub mod app {
         let limits2 = ChainLimits::unbounded(DEFAULT_FUEL).with_fuel_spent(spent);
         let step2 = restored_fn.step_cached(&args, &journal, &mut cache, &limits2);
         match step2.result? {
-            StepResult::Done(Value::Text(status)) => Ok((status.to_string(), journal.to_text())),
+            StepResult::Done(Value::Text(ref status)) => {
+                Ok((status.to_string(), journal.to_text()))
+            }
             other => panic!("expected final text status, got {other:?}"),
         }
     }

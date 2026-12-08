@@ -160,7 +160,7 @@ fn deep_merge_and_zip_1000_on_256k_stack() {
                     &pipe_limits,
                 ))
                 .expect("collect 1000-deep merge");
-            let Value::List(items) = merged_val else {
+            let Value::List(items) = &merged_val else {
                 panic!("expected list from merge collect, got {merged_val:?}");
             };
             let mut sorted: Vec<i64> = items

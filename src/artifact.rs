@@ -3291,7 +3291,7 @@ impl SnapshotDecoder {
                 })
             }
             ("update_map", [_, map_node, key_node, pending_node, pos_node]) => {
-                let Value::Map(map) = self.decode_rt_value(map_node)? else {
+                let Some(map) = self.decode_rt_value(map_node)?.into_map() else {
                     return Err(ArtifactError::InvalidFormat(
                         "update_map map must be a map".to_string(),
                     ));
@@ -3337,7 +3337,7 @@ impl SnapshotDecoder {
                     ..
                 }, pending_node, pos_node],
             ) => {
-                let Value::Record(record) = self.decode_rt_value(rec_node)? else {
+                let Some(record) = self.decode_rt_value(rec_node)?.into_record() else {
                     return Err(ArtifactError::InvalidFormat(
                         "update_record record must be a record".to_string(),
                     ));

@@ -3,6 +3,25 @@
 This guide lists breaking changes across `klisp` and `klisp-lazyflow` releases
 and how to migrate host code.
 
+## Upgrading to `0.10.0`
+
+### `klisp`
+
+- **`Value` implements `Drop` (ADR-032)**: dropping a value nested
+  arbitrarily deep no longer recurses, so it cannot overflow the stack. Rust
+  forbids moving a field out of a type that implements `Drop`, so a pattern
+  that binds a value's payload by move, such as
+  `let Value::Text(s) = value else { .. }` or
+  `match result { Ok(Value::List(items)) => .., .. }`, no longer compiles
+  (`E0509`). To take a collection by value, use the new
+  `Value::into_list`, `Value::into_record`, `Value::into_map` and
+  `Value::into_set`: each returns `Some(payload)` for its variant and `None`
+  for any other, and a list or record the value owned alone stays owned
+  alone, so in-place updates on it stay cheap. For any other payload, match
+  on a reference (`let Value::Text(s) = &value`, `Value::List(ref items)`)
+  and clone what you keep; cloning a payload is a reference-count bump.
+  `klisp-lazyflow` has no API change.
+
 ## Upgrading to `0.9.0`
 
 ### `klisp`

@@ -216,7 +216,7 @@ mod tests {
     fn klisp_text(form: &str) -> String {
         let function = declare("text", &format!("(fn [] (syntax/text {form}))")).unwrap();
         match function.call(&[], &Limits::unbounded(1_000)).result {
-            Ok(Value::Text(text)) => text.to_string(),
+            Ok(Value::Text(ref text)) => text.to_string(),
             other => panic!("syntax/text of `{form}` gave {other:?}"),
         }
     }

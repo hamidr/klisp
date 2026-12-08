@@ -14,7 +14,7 @@ pub(crate) fn expected_value(text: &str) -> Result<Value, String> {
 
 pub(crate) fn text_literal(text: &str) -> Result<String, String> {
     match expected_value(text)? {
-        Value::Text(s) => Ok(s.to_string()),
+        Value::Text(ref s) => Ok(s.to_string()),
         _ => Err(format!("`{text}` is not a text literal")),
     }
 }

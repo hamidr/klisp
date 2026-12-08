@@ -639,32 +639,17 @@ impl Compiler<'_> {
 
     fn emit_const_value(&mut self, val: crate::value::Value, pos: Pos) {
         use crate::value::Value;
-        match val {
-            Value::Int(n) => {
-                self.emit(Op::LoadInt(n), pos);
-            }
-            Value::Float(x) => {
-                self.emit(Op::LoadFloat(x), pos);
-            }
-            Value::Bool(b) => {
-                self.emit(Op::LoadBool(b), pos);
-            }
-            Value::Char(c) => {
-                self.emit(Op::LoadChar(c), pos);
-            }
-            Value::Text(s) => {
-                self.emit(Op::LoadText(s), pos);
-            }
-            Value::Unit => {
-                self.emit(Op::LoadUnit, pos);
-            }
-            Value::Option(None) => {
-                self.emit(Op::LoadNil, pos);
-            }
-            other => {
-                self.emit(Op::LoadConst(other), pos);
-            }
-        }
+        let op = match &val {
+            Value::Int(n) => Op::LoadInt(*n),
+            Value::Float(x) => Op::LoadFloat(*x),
+            Value::Bool(b) => Op::LoadBool(*b),
+            Value::Char(c) => Op::LoadChar(*c),
+            Value::Text(s) => Op::LoadText(Arc::clone(s)),
+            Value::Unit => Op::LoadUnit,
+            Value::Option(None) => Op::LoadNil,
+            _ => Op::LoadConst(val),
+        };
+        self.emit(op, pos);
     }
 
     fn emit(&mut self, op: Op, pos: Pos) -> usize {

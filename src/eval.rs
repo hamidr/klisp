@@ -892,7 +892,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return body_error("arguments are not a function and a list", pos);
                     }
                     let mut iter = args.into_iter();
-                    let (Some(f), Some(Value::List(l))) = (iter.next(), iter.next()) else {
+                    let (Some(f), Some(l)) = (iter.next(), iter.next().and_then(Value::into_list))
+                    else {
                         unreachable!();
                     };
                     if is_tail {
@@ -915,7 +916,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return body_error("arguments are not a function and a list", pos);
                     }
                     let mut iter = args.into_iter();
-                    let (Some(f), Some(Value::List(l))) = (iter.next(), iter.next()) else {
+                    let (Some(f), Some(l)) = (iter.next(), iter.next().and_then(Value::into_list))
+                    else {
                         unreachable!();
                     };
                     if is_tail {
@@ -937,9 +939,11 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return body_error("arguments are not a function, a seed and a list", pos);
                     }
                     let mut iter = args.into_iter();
-                    let (Some(f), Some(init), Some(Value::List(l))) =
-                        (iter.next(), iter.next(), iter.next())
-                    else {
+                    let (Some(f), Some(init), Some(l)) = (
+                        iter.next(),
+                        iter.next(),
+                        iter.next().and_then(Value::into_list),
+                    ) else {
                         unreachable!();
                     };
                     if is_tail {
@@ -960,9 +964,11 @@ impl<'p, 'l> Machine<'p, 'l> {
                         return body_error("arguments are not a map, a key and a function", pos);
                     }
                     let mut iter = args.into_iter();
-                    let (Some(Value::Map(m)), Some(key_val), Some(f)) =
-                        (iter.next(), iter.next(), iter.next())
-                    else {
+                    let (Some(m), Some(key_val), Some(f)) = (
+                        iter.next().and_then(Value::into_map),
+                        iter.next(),
+                        iter.next(),
+                    ) else {
                         unreachable!();
                     };
                     let Some(key) = key_val.key() else {
@@ -1000,9 +1006,12 @@ impl<'p, 'l> Machine<'p, 'l> {
                         );
                     }
                     let mut iter = args.into_iter();
-                    let (Some(Value::Map(m)), Some(key_val), Some(default), Some(f)) =
-                        (iter.next(), iter.next(), iter.next(), iter.next())
-                    else {
+                    let (Some(m), Some(key_val), Some(default), Some(f)) = (
+                        iter.next().and_then(Value::into_map),
+                        iter.next(),
+                        iter.next(),
+                        iter.next(),
+                    ) else {
                         unreachable!();
                     };
                     let Some(key) = key_val.key() else {
@@ -1609,7 +1618,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::GetField(field) => {
                             let rec_val = stack.pop().expect("record on stack");
-                            let Value::Record(rec) = rec_val else {
+                            let Value::Record(rec) = &rec_val else {
                                 return body_error("value is not a record", pos);
                             };
                             let Some(val) = rec.get(field) else {
@@ -1623,7 +1632,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let rec_idx = split - 1;
                             let rec_val =
                                 std::mem::replace(&mut stack[rec_idx], Value::Bool(false));
-                            let Value::Record(mut rec) = rec_val else {
+                            let Some(mut rec) = rec_val.into_record() else {
                                 stack.truncate(rec_idx);
                                 return body_error("value is not a record", pos);
                             };
@@ -1649,7 +1658,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::UpdateField(field) => {
                             let callee = stack.pop().expect("update function on stack");
                             let rec_val = stack.pop().expect("record on stack");
-                            let Value::Record(rec) = rec_val else {
+                            let Some(rec) = rec_val.into_record() else {
                                 return body_error("value is not a record", pos);
                             };
                             let Some(current) = rec.get(field).cloned() else {
@@ -1747,9 +1756,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::TryOption => {
                             let val = stack.pop().expect("option value on stack");
-                            match val {
+                            match &val {
                                 Value::Option(Some(inner)) => {
-                                    stack.push((*inner).clone());
+                                    stack.push(Value::clone(inner));
                                 }
                                 Value::Option(None) => {
                                     return self.unwind_try_nil(frames, stack, base_depth);

@@ -490,7 +490,7 @@ impl Machine<'_, '_> {
                 if !matches!(args.as_slice(), [Value::List(_)]) {
                     return body_error("argument is not a list", pos);
                 }
-                let Some(Value::List(l)) = args.into_iter().next() else {
+                let Some(l) = args.into_iter().next().and_then(Value::into_list) else {
                     unreachable!();
                 };
                 self.spend(l.len() as u64)?;
@@ -508,7 +508,8 @@ impl Machine<'_, '_> {
                     return body_error("arguments are not an element and a list", pos);
                 }
                 let mut iter = args.into_iter();
-                let (Some(head), Some(Value::List(l))) = (iter.next(), iter.next()) else {
+                let (Some(head), Some(l)) = (iter.next(), iter.next().and_then(Value::into_list))
+                else {
                     unreachable!();
                 };
                 let (steps, alloc) = l.cons_cost();
@@ -932,7 +933,7 @@ impl Machine<'_, '_> {
         }
         let pairs = rest.len() / 2;
         let mut iter = args.into_iter();
-        let Some(Value::Map(mut m)) = iter.next() else {
+        let Some(mut m) = iter.next().and_then(Value::into_map) else {
             unreachable!();
         };
         self.spend(pairs as u64)?;
@@ -957,7 +958,7 @@ impl Machine<'_, '_> {
         }
         let keys_len = keys.len();
         let mut iter = args.into_iter();
-        let Some(Value::Map(mut m)) = iter.next() else {
+        let Some(mut m) = iter.next().and_then(Value::into_map) else {
             unreachable!();
         };
         self.spend(keys_len as u64)?;
@@ -989,8 +990,11 @@ impl Machine<'_, '_> {
             return body_error("arguments are not a map, a key and a function", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Map(m)), Some(key_val), Some(f)) = (iter.next(), iter.next(), iter.next())
-        else {
+        let (Some(m), Some(key_val), Some(f)) = (
+            iter.next().and_then(Value::into_map),
+            iter.next(),
+            iter.next(),
+        ) else {
             unreachable!();
         };
         let Some(key) = key_val.key() else {
@@ -1012,9 +1016,12 @@ impl Machine<'_, '_> {
             );
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Map(m)), Some(key_val), Some(default), Some(f)) =
-            (iter.next(), iter.next(), iter.next(), iter.next())
-        else {
+        let (Some(m), Some(key_val), Some(default), Some(f)) = (
+            iter.next().and_then(Value::into_map),
+            iter.next(),
+            iter.next(),
+            iter.next(),
+        ) else {
             unreachable!();
         };
         let Some(key) = key_val.key() else {
@@ -1040,13 +1047,13 @@ impl Machine<'_, '_> {
             }
         }
         let mut iter = args.into_iter();
-        let Some(Value::Map(mut first)) = iter.next() else {
+        let Some(mut first) = iter.next().and_then(Value::into_map) else {
             unreachable!();
         };
         self.spend(rest_total.max(1) as u64)?;
         self.alloc_values(rest_total.saturating_mul(2))?;
         for arg in iter {
-            let Value::Map(m) = arg else {
+            let Some(m) = arg.into_map() else {
                 unreachable!();
             };
             for (k, v) in m {
@@ -1083,7 +1090,8 @@ impl Machine<'_, '_> {
             return body_error("arguments are not a set and a member", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(mut s)), Some(member)) = (iter.next(), iter.next()) else {
+        let (Some(mut s), Some(member)) = (iter.next().and_then(Value::into_set), iter.next())
+        else {
             unreachable!();
         };
         let Some(key) = member.key() else {
@@ -1102,7 +1110,8 @@ impl Machine<'_, '_> {
             return body_error("arguments are not a set and a member", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(mut s)), Some(member)) = (iter.next(), iter.next()) else {
+        let (Some(mut s), Some(member)) = (iter.next().and_then(Value::into_set), iter.next())
+        else {
             unreachable!();
         };
         let Some(key) = member.key() else {
@@ -1118,7 +1127,10 @@ impl Machine<'_, '_> {
             return body_error("arguments are not two sets", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+        let (Some(a), Some(b)) = (
+            iter.next().and_then(Value::into_set),
+            iter.next().and_then(Value::into_set),
+        ) else {
             unreachable!();
         };
         self.spend(b.len().max(1) as u64)?;
@@ -1131,7 +1143,10 @@ impl Machine<'_, '_> {
             return body_error("arguments are not two sets", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+        let (Some(a), Some(b)) = (
+            iter.next().and_then(Value::into_set),
+            iter.next().and_then(Value::into_set),
+        ) else {
             unreachable!();
         };
         self.spend(a.len().min(b.len()).max(1) as u64)?;
@@ -1143,7 +1158,10 @@ impl Machine<'_, '_> {
             return body_error("arguments are not two sets", pos);
         }
         let mut iter = args.into_iter();
-        let (Some(Value::Set(a)), Some(Value::Set(b))) = (iter.next(), iter.next()) else {
+        let (Some(a), Some(b)) = (
+            iter.next().and_then(Value::into_set),
+            iter.next().and_then(Value::into_set),
+        ) else {
             unreachable!();
         };
         self.spend(b.len().max(1) as u64)?;

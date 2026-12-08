@@ -101,7 +101,7 @@ fn registry(
         );
         registry.register_source(sig.name.clone(), move |args: &[Value]| {
             match answer(args).map_err(PipeError::from)? {
-                Value::List(items) => Ok(Pipe::from_iter(items.as_slice().to_vec())),
+                Value::List(ref items) => Ok(Pipe::from_iter(items.as_slice().to_vec())),
                 other => Err(PipeError::from(format!(
                     "a pipe source stub answered {other}, not a list"
                 ))),
