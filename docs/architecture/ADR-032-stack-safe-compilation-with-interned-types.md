@@ -133,6 +133,12 @@ depend on it.
 5. **Stored text drops its nesting check.** Journal, artifact, IO cache and
    value text keep byte limits only; `max_nesting` stays a source-text rule.
    ADR-011's flat pipe encoding no longer leans on the 100-level read cap.
+   Stored text is read by klisp's own iterative reader for the EDN subset
+   klisp writes, not by `clojure-reader`: on a parse error that crate frees
+   an already-parsed deep child recursively inside its own code, and it
+   closes each map or set by scanning its whole context stack, so deep
+   stored text would overflow the stack or take quadratic time. Source code
+   keeps `clojure-reader` under its 100-level `max_nesting` limit.
    `ValueTextError::TooDeep` and the C `max_nesting` parameter of
    `klisp_value_from_edn_with` go, in the same 0.x minor release, with an
    upgrading entry and a `KLISP_ABI_VERSION` bump. Decoded values may now be
@@ -200,6 +206,11 @@ depend on it.
   above are bounded by construction and each has its own deep test.
 - Keeping nesting checks on stored text: deep but valid types and values
   could not be saved to artifacts or resumed from journals.
+- Reading stored text with `clojure-reader` under a raised, measured cap:
+  the same objection, and the quadratic map case stays bounded only by the
+  cap.
+- Fixing `clojure-reader` upstream or vendoring a patched copy: the
+  timeline depends on upstream, and a fork in core must be maintained.
 - A long-lived interner per `Dialect`: locking and memory that grows over the
   host's lifetime.
 - Superseding ADR-031: docmeta supersedes whole documents, and its C ABI
@@ -284,7 +295,7 @@ depend on it.
 - [x] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [x] T4 Move Value equality onto the engine (Value has no ordering or hashing) (after: T3)
 - [ ] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
-- [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
+- [ ] T6 Read stored text (journal, artifact, IO cache, value text) with klisp's own iterative reader for the EDN subset klisp writes, checked against clojure-reader on every text klisp writes, drop its nesting check, remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
 - [ ] T7 Classify every baseline cycle as drop-glue, std-log or to-remove, name each class's deep test, and make the gate print classes and fail on unclassified cycles outside the to-remove list (after: T3)
 - [ ] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
 - [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
