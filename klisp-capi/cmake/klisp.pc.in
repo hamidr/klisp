@@ -1,0 +1,11 @@
+prefix=@KLISP_PC_PREFIX@
+libdir=@KLISP_PC_LIBDIR@
+includedir=@KLISP_PC_INCLUDEDIR@
+
+Name: klisp
+Description: C ABI and header-only C++17 wrapper over the klisp embeddable Lisp
+URL: https://github.com/hamidr/klisp
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -Wl,-rpath,${libdir} -lklisp_capi
+Libs.private: @KLISP_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

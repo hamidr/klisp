@@ -221,7 +221,7 @@ header-only `klisp.hpp`.
 - [x] T13 Add the klisp.hpp io layer: klisp::Journal, klisp::IoCache and step wrappers (after: T12)
 - [x] T14 Port examples/host_app to examples/host_app.cpp and host_app.c with the committed host_app.expected and the bad-source diagnostic case (after: T13)
 - [x] T15 Measure KLISP_MIN_STACK_BYTES by bisecting stack sizes, publish it in klisp.h, and add the exact-size thread run to ctest (after: T14)
-- [ ] T16 Add install rules, the CMake config package, the pkg-config file and packages.klisp-capi in flake.nix (after: T14)
+- [x] T16 Add install rules, the CMake config package, the pkg-config file and packages.klisp-capi in flake.nix (after: T14)
 - [ ] T17 Add CI for klisp-capi on ubuntu-latest and macos-latest: header drift check, C++17 builds with -fno-exceptions under clang and gcc, sanitizer ctest (after: T16)
 - [ ] T18 Write docs/guide/c-api.md with snippets compiled in CI, link it from docs/guide/SUMMARY.md and README.md (after: T14)
 - [ ] G1 Run the Objective check: sanitized CMake build, ctest, host_app_cpp and host_app_c against host_app.expected, diagnostic case (after: T14)

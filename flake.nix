@@ -36,8 +36,37 @@
             if pkgs.stdenv.hostPlatform.isDarwin
             then pkgs.mkShell.override { stdenv = pkgs.llvmPackages_22.stdenv; }
             else pkgs.mkShell;
+          capiManifest = builtins.fromTOML (builtins.readFile ./klisp-capi/Cargo.toml);
         in
         {
+          packages.klisp-capi = pkgs.stdenv.mkDerivation {
+            pname = "klisp-capi";
+            inherit (capiManifest.package) version;
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./README.md
+                ./benches
+                ./prelude
+                ./src
+                ./klisp-capi
+              ];
+            };
+            cargoDeps = pkgs.rustPlatform.importCargoLock {
+              lockFile = ./klisp-capi/Cargo.lock;
+            };
+            cargoRoot = "klisp-capi";
+            cmakeDir = "../klisp-capi";
+            cmakeFlags = [ "-DKLISP_BUILD_TESTS=OFF" ];
+            nativeBuildInputs = [
+              pkgs.cmake
+              rustStable
+              pkgs.rust-cbindgen
+              pkgs.rustPlatform.cargoSetupHook
+            ] ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.fixDarwinDylibNames;
+          };
+
           devShells.default = sanitizerSafeShell {
             # rustStable propagates the default stdenv's clang 21 ahead of
             # NIX_CC on PATH; put the shell's own compiler first.

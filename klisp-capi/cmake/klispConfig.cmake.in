@@ -1,0 +1,29 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
+set_and_check(_klisp_libdir "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+set_and_check(_klisp_includedir "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+
+if(NOT TARGET klisp::klisp)
+  add_library(klisp::klisp STATIC IMPORTED)
+  set_target_properties(klisp::klisp PROPERTIES
+    IMPORTED_LOCATION "${_klisp_libdir}/@CMAKE_STATIC_LIBRARY_PREFIX@klisp_capi@CMAKE_STATIC_LIBRARY_SUFFIX@"
+    IMPORTED_LINK_INTERFACE_LANGUAGES C
+    INTERFACE_INCLUDE_DIRECTORIES "${_klisp_includedir}"
+    INTERFACE_LINK_LIBRARIES "Threads::Threads;@KLISP_NATIVE_LIBS@")
+endif()
+
+if(NOT TARGET klisp::klisp_shared)
+  add_library(klisp::klisp_shared SHARED IMPORTED)
+  set_target_properties(klisp::klisp_shared PROPERTIES
+    IMPORTED_LOCATION "${_klisp_libdir}/@klisp_shared_file@"
+    IMPORTED_SONAME "@KLISP_SHARED_LIBRARY_SONAME@"
+    INTERFACE_INCLUDE_DIRECTORIES "${_klisp_includedir}")
+endif()
+
+unset(_klisp_libdir)
+unset(_klisp_includedir)
+
+check_required_components(klisp)

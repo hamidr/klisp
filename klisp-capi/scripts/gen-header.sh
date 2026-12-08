@@ -8,8 +8,11 @@
 #   feature flags  --no-default-features, --features LIST, --all-features; they
 #                  pick the KLISP_FEATURE_* defines. The committed header is the
 #                  default-feature build.
-# Deps: cargo and cbindgen (the repo flake dev shell: `nix develop -c ...`).
+# Deps: cargo and cbindgen (the repo flake dev shell: `nix develop -c ...`), or
+# the programs named by the CARGO and CBINDGEN environment variables.
 set -euo pipefail
+cargo="${CARGO:-cargo}"
+cbindgen="${CBINDGEN:-cbindgen}"
 
 crate="$(cd "$(dirname "$0")/.." && pwd)"
 root="$(cd "$crate/.." && pwd)"
@@ -34,7 +37,7 @@ if $check; then
 fi
 
 mkdir -p "$work"
-features="$(cargo tree --manifest-path "$crate/Cargo.toml" -e normal --depth 0 -f '{f}' \
+features="$("$cargo" tree --manifest-path "$crate/Cargo.toml" -e normal --depth 0 -f '{f}' \
   "${feature_flags[@]+"${feature_flags[@]}"}")"
 
 defines="/* Cargo features of the build this header describes. */"
@@ -45,13 +48,14 @@ for feature in "${enabled[@]+"${enabled[@]}"}"; do
   defines+=$'\n'"#define KLISP_FEATURE_$name 1"
 done
 
-config="$work/cbindgen.toml"
+config="$(mktemp "$work/cbindgen.toml.XXXXXX")"
+trap 'rm -f "$config"' EXIT
 {
   printf 'after_includes = """\n\n%s"""\n\n' "$defines"
   cat "$crate/cbindgen.toml"
 } >"$config"
 
-cbindgen --quiet --config "$config" --output "$out" "$crate"
+"$cbindgen" --quiet --config "$config" --output "$out" "$crate"
 
 if $check; then
   diff -u "$committed" "$out"
