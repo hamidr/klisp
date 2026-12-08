@@ -7,7 +7,6 @@ address	<&alloc::boxed::Box<klisp_capi::type_node::TypeNode> as core::fmt::Displ
 address	<&alloc::collections::btree::map::BTreeMap<alloc::string::String, core::option::Option<klisp::signature::BoundaryType>> as core::fmt::Debug>::fmt
 address	<&alloc::collections::btree::map::BTreeMap<alloc::string::String, klisp::io::CommandType> as core::fmt::Debug>::fmt
 address	<&alloc::collections::btree::map::BTreeMap<alloc::string::String, klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
-address	<&alloc::sync::Arc<klisp::value::Value> as core::fmt::Display>::fmt
 address	<&alloc::vec::Vec<klisp::io::CommandType> as core::fmt::Debug>::fmt
 address	<&alloc::vec::Vec<klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
 address	<&core::option::Option<klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
@@ -20,7 +19,6 @@ address	<&klisp::signature::KeyType as core::fmt::Display>::fmt
 address	<&klisp::types::Type as core::fmt::Display>::fmt
 address	<&klisp::value::Func as core::fmt::Debug>::fmt
 address	<&klisp::value::Key as core::fmt::Display>::fmt
-address	<&klisp::value::Value as core::fmt::Display>::fmt
 address	<&klisp_capi::type_node::TypeNode as core::fmt::Display>::fmt
 address	<<hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::find<hashbrown::map::equivalent_key<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ()>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(usize,)>>::call_once::{shim:vtable#0}
 address	<<hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::find_or_find_insert_index<hashbrown::map::equivalent_key<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ()>::{closure#0}, hashbrown::map::make_hasher<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (), std::hash::random::RandomState>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(usize,)>>::call_once::{shim:vtable#0}

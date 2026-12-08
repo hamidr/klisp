@@ -94,6 +94,7 @@ klisp::macros::parse_rule	<core::io::error::Error>::is_interrupted	1
 klisp::macros::parse_rule	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 klisp::module::collect_single_decl	klisp::module::collect_single_decl	1
 klisp::module::handle_include	klisp::module::handle_include	1
+klisp::value::render::display_level	<core::fmt::Formatter>::write_fmt	1
 klisp::value::write_char	<core::fmt::Formatter>::write_fmt	1
 klisp_capi::guard::catch_panic::<(), klisp_capi::compiled_fn::klisp_compiled_fn_free::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1
 klisp_capi::guard::catch_panic::<(), klisp_capi::dialect::klisp_dialect_builder_free::{closure#0}>::{closure#0}	core::ptr::drop_glue::<alloc::boxed::Box<dyn core::any::Any + core::marker::Send>>	1

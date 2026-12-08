@@ -10,6 +10,8 @@ use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
+mod render;
+
 /// Scalar value suitable for use as a map key or set member (`int`, `bool`, `char`, `text`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
@@ -31,7 +33,7 @@ impl Key {
 }
 
 /// An immutable, slice-backed list value supporting `O(1)` [`ListVal::tail`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ListVal {
     buf: Arc<Vec<Value>>,
     off: usize,
@@ -302,7 +304,7 @@ impl fmt::Debug for Pipe {
 /// Where a [`PipeVal`] reads its elements from: a source, or a `merge` or
 /// `zip` combinator over other pipes.
 #[cfg(feature = "pipe")]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum PipeHead {
     FromList(ListVal),
     Empty,
@@ -317,7 +319,7 @@ pub enum PipeHead {
 /// One operator stage of a [`PipeVal`], applied to the elements the stages
 /// before it produce.
 #[cfg(feature = "pipe")]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum PipeStage {
     Map(Func),
     Filter(Func),
@@ -678,13 +680,6 @@ impl PartialEq for StageChain {
                 _ => return false,
             }
         }
-    }
-}
-
-#[cfg(feature = "pipe")]
-impl fmt::Debug for StageChain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.in_order()).finish()
     }
 }
 
@@ -1154,25 +1149,6 @@ impl<'a> PipeEqWalk<'a> {
     }
 }
 
-/// Shows the head without its inputs, so a pipe over shared inputs prints in
-/// size linear in its own stages, never in its expanded size.
-#[cfg(feature = "pipe")]
-impl fmt::Debug for PipeVal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut out = f.debug_struct("PipeVal");
-        match &*self.head {
-            PipeHead::Merge(inputs) => {
-                out.field("head", &format_args!("Merge({} inputs)", inputs.len()))
-            }
-            PipeHead::Zip(..) => out.field("head", &format_args!("Zip(2 inputs)")),
-            head => out.field("head", head),
-        };
-        out.field("stages", &self.chain)
-            .field("expanded_operators", &self.expanded_operators())
-            .finish()
-    }
-}
-
 #[cfg(feature = "pipe")]
 pub(crate) enum PipeNode<'a> {
     Chain {
@@ -1225,7 +1201,7 @@ pub enum PipeTerminal {
 ///
 /// Boxed behind `Arc<VariantVal>` inside [`Value`] so every `Value` stays compact
 /// and cloning a variant is a single atomic reference-count bump.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct VariantVal {
     pub enum_name: Arc<str>,
     pub tag: Arc<str>,
@@ -1255,7 +1231,7 @@ pub struct VariantVal {
 /// drop(value);
 /// assert_eq!(&*kept, "ada");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum Value {
     Int(i64),
     Float(f64),
@@ -1464,27 +1440,134 @@ impl Value {
         }
     }
 
+    /// The heap bytes this value holds, counting every nested child. A value
+    /// nested at any depth is sized on a walk of the traversal engine, so
+    /// sizing needs no stack per level. The count saturates at `usize::MAX`.
     pub fn heap_bytes(&self) -> usize {
+        let mut walk = Traversal::new();
+        let mut total = self.own_heap_bytes(&mut walk);
+        while let Some(event) = walk.next() {
+            let value = match event {
+                Event::Enter(value) => value,
+                Event::Exit(never) => match never {},
+            };
+            total = total.saturating_add(value.own_heap_bytes(&mut walk));
+        }
+        total
+    }
+
+    /// The heap bytes this value holds besides its children's own, with the
+    /// children that hold heap bytes scheduled on `walk`.
+    fn own_heap_bytes<'a>(&'a self, walk: &mut Traversal<&'a Value, Infallible>) -> usize {
         let word = std::mem::size_of::<Value>();
-        let each = |extra: usize, v: &Value| extra.saturating_add(v.heap_bytes());
+        let mut size = |child: &'a Value| {
+            if child.holds_heap_bytes() {
+                walk.enter(child);
+            }
+        };
         match self {
             Value::Text(s) => s.len(),
-            Value::List(l) => saturating_sum(l.as_slice().iter().map(|v| each(word, v))),
-            Value::Tuple(items) => saturating_sum(items.iter().map(|v| each(word, v))),
-            Value::Map(m) => saturating_sum(m.values().map(|v| each(word * 2, v))),
-            Value::Record(r) => saturating_sum(r.iter().map(|(k, v)| each(word * 2 + k.len(), v))),
+            Value::List(l) => {
+                l.as_slice().iter().for_each(&mut size);
+                l.len().saturating_mul(word)
+            }
+            Value::Tuple(items) => {
+                items.iter().for_each(&mut size);
+                items.len().saturating_mul(word)
+            }
+            Value::Map(m) => {
+                m.values().for_each(&mut size);
+                m.len().saturating_mul(word * 2)
+            }
+            Value::Record(r) => saturating_sum(r.iter().map(|(name, value)| {
+                size(value);
+                (word * 2).saturating_add(name.len())
+            })),
             Value::Set(s) => s.len().saturating_mul(word),
-            Value::Option(Some(v)) => each(word, v),
+            Value::Option(Some(v)) => {
+                size(v);
+                word
+            }
             Value::Variant(variant) => {
-                let base = variant.enum_name.len().saturating_add(variant.tag.len());
-                match &variant.payload {
-                    Some(v) => base.saturating_add(each(word, v)),
-                    None => base,
-                }
+                let names = variant.enum_name.len().saturating_add(variant.tag.len());
+                variant.payload.as_ref().map_or(names, |payload| {
+                    size(payload);
+                    names.saturating_add(word)
+                })
             }
             #[cfg(feature = "pipe")]
             Value::Pipe(pipe) => pipe.0.heap_bytes(),
             _ => 0,
+        }
+    }
+
+    #[inline]
+    fn holds_heap_bytes(&self) -> bool {
+        !matches!(
+            self,
+            Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Char(_)
+                | Value::Unit
+                | Value::Option(None)
+                | Value::Func(_)
+        )
+    }
+
+    /// This value's children in order when it is a container of values,
+    /// for the walks that visit them; `None` for scalars, sets, functions
+    /// and pipes.
+    pub(crate) fn children(&self) -> Option<Children<'_>> {
+        match self {
+            Value::List(l) => Some(Children::Items(l.as_slice().iter())),
+            Value::Tuple(items) => Some(Children::Items(items.iter())),
+            Value::Map(m) => Some(Children::Entries(Box::new(m.iter()))),
+            Value::Record(r) => Some(Children::Fields(Box::new(r.iter()))),
+            Value::Option(Some(v)) => Some(Children::Items(std::slice::from_ref(&**v).iter())),
+            Value::Variant(variant) => variant
+                .payload
+                .as_ref()
+                .map(|payload| Children::Items(std::slice::from_ref(payload).iter())),
+            _ => None,
+        }
+    }
+}
+
+/// One child of a container value, with the map key or record field name
+/// that labels it.
+#[derive(Clone, Copy)]
+pub(crate) enum Child<'a> {
+    Item(&'a Value),
+    Entry(&'a Key, &'a Value),
+    Field(&'a Arc<str>, &'a Value),
+}
+
+impl<'a> Child<'a> {
+    pub(crate) fn value(self) -> &'a Value {
+        match self {
+            Child::Item(value) | Child::Entry(_, value) | Child::Field(_, value) => value,
+        }
+    }
+}
+
+/// The children a walk has still to visit in one container, from
+/// [`Value::children`]: a text walk keeps one per open container on its
+/// heap stack and resumes it after each child's subtree.
+pub(crate) enum Children<'a> {
+    Items(std::slice::Iter<'a, Value>),
+    Entries(Box<imbl::ordmap::Iter<'a, Key, Value, imbl::shared_ptr::DefaultSharedPtr>>),
+    Fields(Box<std::collections::btree_map::Iter<'a, Arc<str>, Value>>),
+}
+
+impl<'a> Iterator for Children<'a> {
+    type Item = Child<'a>;
+
+    fn next(&mut self) -> Option<Child<'a>> {
+        match self {
+            Children::Items(items) => items.next().map(Child::Item),
+            Children::Entries(entries) => entries.next().map(|(k, v)| Child::Entry(k, v)),
+            Children::Fields(fields) => fields.next().map(|(k, v)| Child::Field(k, v)),
         }
     }
 }
@@ -1865,84 +1948,6 @@ fn write_char(f: &mut fmt::Formatter<'_>, c: char) -> fmt::Result {
     }
 }
 
-impl fmt::Display for Value {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Value::Int(n) => write!(f, "{n}"),
-            Value::Float(x) => {
-                if x.fract() == 0.0 && x.abs() < 1e15 {
-                    write!(f, "{x:.1}")
-                } else {
-                    write!(f, "{x}")
-                }
-            }
-            Value::Bool(b) => write!(f, "{b}"),
-            Value::Text(s) => write!(f, "{s:?}"),
-            Value::Char(c) => write_char(f, *c),
-            Value::Unit => f.write_str("unit"),
-            Value::List(l) => {
-                f.write_str("'(")?;
-                for (i, v) in l.as_slice().iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{v}")?;
-                }
-                f.write_str(")")
-            }
-            Value::Tuple(items) => {
-                f.write_str("[")?;
-                for (i, v) in items.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{v}")?;
-                }
-                f.write_str("]")
-            }
-            Value::Map(m) => {
-                f.write_str("{")?;
-                for (i, (k, v)) in m.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{k} {v}")?;
-                }
-                f.write_str("}")
-            }
-            Value::Record(r) => {
-                f.write_str("{")?;
-                for (i, (k, v)) in r.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, ":{k} {v}")?;
-                }
-                f.write_str("}")
-            }
-            Value::Set(s) => {
-                f.write_str("#{")?;
-                for (i, k) in s.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
-                    }
-                    write!(f, "{k}")?;
-                }
-                f.write_str("}")
-            }
-            Value::Option(None) => f.write_str("nil"),
-            Value::Option(Some(v)) => write!(f, "(some {v})"),
-            Value::Variant(variant) => match &variant.payload {
-                None => write!(f, "{}/{}", variant.enum_name, variant.tag),
-                Some(v) => write!(f, "({}/{} {v})", variant.enum_name, variant.tag),
-            },
-            Value::Func(func) => write!(f, "{func:?}"),
-            #[cfg(feature = "pipe")]
-            Value::Pipe(_) => f.write_str("#<pipe>"),
-        }
-    }
-}
-
 #[cfg(all(test, feature = "pipe"))]
 mod pipe_drop_tests {
     use super::*;
@@ -2204,3 +2209,6 @@ mod into_list_tests {
         assert!(list.is_unique());
     }
 }
+
+#[cfg(test)]
+mod walk_tests;

@@ -1,7 +1,9 @@
 use crate::syntax::{check_nesting, SourceLimits};
-use crate::value::{Key, Value};
+use crate::traverse::{Event, Traversal};
+use crate::value::{Child, Children, Key, Value};
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
@@ -47,77 +49,126 @@ pub(crate) fn value_from_text(text: &str, limits: SourceLimits) -> Result<Value,
         }
     })?;
     let mut reader = SourceReader::new(text);
-    let node = parse(&mut reader).map_err(|e| ValueTextError::Parse(format!("{:?}", e.code)))?;
-    if is_eof_blank(&node, text) {
+    let node =
+        OwnedNode(parse(&mut reader).map_err(|e| ValueTextError::Parse(format!("{:?}", e.code)))?);
+    if is_eof_blank(&node.0, text) {
         return Err(ValueTextError::InvalidFormat(
             "empty value text".to_string(),
         ));
     }
-    let next = parse(&mut reader).map_err(|e| ValueTextError::Parse(format!("{:?}", e.code)))?;
-    if !is_eof_blank(&next, text) {
+    let next =
+        OwnedNode(parse(&mut reader).map_err(|e| ValueTextError::Parse(format!("{:?}", e.code)))?);
+    if !is_eof_blank(&next.0, text) {
         return Err(ValueTextError::InvalidFormat(
             "unexpected trailing data".to_string(),
         ));
     }
-    decode_value(&node).map_err(ValueTextError::InvalidFormat)
+    decode_value(&node.0).map_err(ValueTextError::InvalidFormat)
 }
 
+/// A parsed tree that [`free_node`] frees when it drops, so a tree of any
+/// depth is freed without recursion on every return path.
+struct OwnedNode<'e>(Node<'e>);
+
+impl Drop for OwnedNode<'_> {
+    fn drop(&mut self) {
+        free_node(std::mem::take(&mut self.0));
+    }
+}
+
+/// Frees a parsed tree on a walk of the traversal engine: each node gives up
+/// its children, discards included, before it drops, so the drop glue of
+/// `Node` never recurses.
+pub(crate) fn free_node(node: Node<'_>) {
+    let mut walk: Traversal<Node<'_>, Infallible> = Traversal::new();
+    walk.enter(node);
+    while let Some(event) = walk.next() {
+        let mut node = match event {
+            Event::Enter(node) => node,
+            Event::Exit(never) => match never {},
+        };
+        let mut discards = std::mem::take(&mut node.leading_discards);
+        match &mut node.kind {
+            NodeKind::Vector(items, trailing)
+            | NodeKind::List(items, trailing)
+            | NodeKind::Set(items, trailing) => {
+                std::mem::take(items)
+                    .into_iter()
+                    .for_each(|n| walk.enter(n));
+                discards.append(trailing);
+            }
+            NodeKind::Map(entries, trailing) => {
+                for (key, value) in std::mem::take(entries) {
+                    walk.enter(key);
+                    walk.enter(value);
+                }
+                discards.append(trailing);
+            }
+            NodeKind::Tagged(_, _, inner) => walk.enter(std::mem::take(&mut **inner)),
+            _ => {}
+        }
+        discards
+            .into_iter()
+            .for_each(|discard| walk.enter(discard.0));
+    }
+}
+
+/// A container an EDN writer is inside, resumed after each child.
+struct Written<'a> {
+    children: Children<'a>,
+    close: char,
+    spaced: bool,
+}
+
+/// Writes `v` in its EDN text form on a walk of the traversal engine, so a
+/// value nested at any depth is written with no stack per level.
 pub(crate) fn write_value(out: &mut String, v: &Value) {
-    match v {
-        Value::Int(n) => out.push_str(&n.to_string()),
-        Value::Float(x) => write_float(out, *x),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Text(s) => write_str(out, s),
-        Value::Char(c) => write_char(out, *c),
-        Value::Unit => out.push_str("unit"),
-        Value::Option(None) => out.push_str("nil"),
-        Value::Option(Some(inner)) => {
-            out.push_str("(some ");
-            write_value(out, inner);
-            out.push(')');
+    let mut walk: Traversal<Written<'_>, Infallible> = Traversal::new();
+    write_level(out, v, &mut walk);
+    while let Some(event) = walk.next() {
+        let mut written = match event {
+            Event::Enter(written) => written,
+            Event::Exit(never) => match never {},
+        };
+        let Some(child) = written.children.next() else {
+            out.push(written.close);
+            continue;
+        };
+        if written.spaced {
+            out.push(' ');
         }
-        Value::Variant(variant) => write_variant(
-            out,
-            &variant.enum_name,
-            &variant.tag,
-            variant.payload.as_ref(),
-            write_value,
-        ),
-        Value::List(l) => {
-            out.push('[');
-            for (i, item) in l.as_slice().iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_value(out, item);
-            }
-            out.push(']');
-        }
-        Value::Map(m) => {
-            out.push('{');
-            for (i, (k, val)) in m.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_key(out, k);
+        match child {
+            Child::Item(_) => {}
+            Child::Entry(key, _) => {
+                write_key(out, key);
                 out.push(' ');
-                write_value(out, val);
             }
-            out.push('}');
-        }
-        Value::Record(r) => {
-            out.push('{');
-            for (i, (k, val)) in r.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_record_key(out, k);
+            Child::Field(name, _) => {
+                write_record_key(out, name);
                 out.push(' ');
-                write_value(out, val);
             }
-            out.push('}');
         }
-        Value::Tuple(items) => write_tuple(out, items, write_value),
+        walk.enter(Written {
+            spaced: true,
+            ..written
+        });
+        write_level(out, child.value(), &mut walk);
+    }
+}
+
+/// Writes `v` when it has no children, or its opening and schedules its
+/// children on `walk`.
+fn write_level<'a>(out: &mut String, v: &'a Value, walk: &mut Traversal<Written<'a>, Infallible>) {
+    let (close, spaced) = match v {
+        Value::Int(n) => return out.push_str(&n.to_string()),
+        Value::Float(x) => return write_float(out, *x),
+        Value::Bool(b) => return out.push_str(if *b { "true" } else { "false" }),
+        Value::Text(s) => return write_str(out, s),
+        Value::Char(c) => return write_char(out, *c),
+        Value::Unit => return out.push_str("unit"),
+        Value::Option(None) | Value::Func(_) => return out.push_str("nil"),
+        #[cfg(feature = "pipe")]
+        Value::Pipe(_) => return out.push_str("nil"),
         Value::Set(s) => {
             out.push_str("#{");
             for (i, k) in s.iter().enumerate() {
@@ -126,96 +177,268 @@ pub(crate) fn write_value(out: &mut String, v: &Value) {
                 }
                 write_key(out, k);
             }
-            out.push('}');
+            return out.push('}');
         }
-        Value::Func(_) => out.push_str("nil"),
-        #[cfg(feature = "pipe")]
-        Value::Pipe(_) => out.push_str("nil"),
-    }
-}
-
-pub(crate) fn decode_value(node: &Node) -> Result<Value, String> {
-    match &node.kind {
-        NodeKind::Int(n) => Ok(Value::Int(*n)),
-        NodeKind::Double(x) if x.0.is_finite() => Ok(Value::Float(x.0)),
-        NodeKind::Double(_) => Err("float must be finite".to_string()),
-        NodeKind::Bool(b) => Ok(Value::Bool(*b)),
-        NodeKind::Str(s) => Ok(Value::Text(Arc::from(
-            unescape_str(s).map_err(str::to_string)?,
-        ))),
-        NodeKind::Char(c) => Ok(Value::Char(*c)),
-        NodeKind::Symbol("unit") => Ok(Value::Unit),
-        NodeKind::Nil => Ok(Value::nil()),
-        NodeKind::List(children, _) => decode_list_form(children),
-        NodeKind::Vector(items, _) => Ok(Value::list(decode_values(items)?)),
-        NodeKind::Map(pairs, _) => decode_map_form(pairs),
-        NodeKind::Set(items, _) => {
-            let mut set = imbl::OrdSet::new();
-            for item in items {
-                set.insert(decode_key(item, "invalid set key")?);
+        Value::Option(Some(_)) => {
+            out.push_str("(some ");
+            (')', false)
+        }
+        Value::Variant(variant) => {
+            out.push_str("(variant ");
+            write_str(out, &variant.enum_name);
+            out.push(' ');
+            write_str(out, &variant.tag);
+            if variant.payload.is_none() {
+                return out.push(')');
             }
-            Ok(Value::Set(set))
+            (')', true)
         }
-        _ => Err("unsupported value form".to_string()),
+        Value::List(_) => {
+            out.push('[');
+            (']', false)
+        }
+        Value::Map(_) | Value::Record(_) => {
+            out.push('{');
+            ('}', false)
+        }
+        Value::Tuple(_) => {
+            out.push_str("(tuple");
+            (')', true)
+        }
+    };
+    if let Some(children) = v.children() {
+        walk.enter(Written {
+            children,
+            close,
+            spaced,
+        });
     }
 }
 
-fn decode_values(items: &[Node]) -> Result<Vec<Value>, String> {
-    items.iter().map(decode_value).collect()
+/// A step of a decode walk: a node to read, or a check placed so that the
+/// walk reports the error a left-to-right reading meets first.
+enum Read<'a, 'e> {
+    Node(&'a Node<'e>),
+    NotRecordKey(&'a Node<'e>),
+    Key(&'static str),
+    Fail(String),
 }
 
-fn decode_key(node: &Node, invalid: &str) -> Result<Key, String> {
-    decode_value(node)?.key().ok_or_else(|| invalid.to_string())
+/// A container a decode walk builds from the values its children left on
+/// the output stack, once they are all read.
+enum Build {
+    List(usize),
+    Tuple(usize),
+    Set(usize),
+    Map(usize),
+    Record(Vec<Arc<str>>),
+    Some,
+    Variant {
+        enum_name: String,
+        tag: String,
+        payload: bool,
+    },
 }
 
-fn decode_list_form(children: &[Node]) -> Result<Value, String> {
+/// Reads a value from its parsed EDN form on a walk of the traversal engine:
+/// each container schedules its children and an exit that builds it from
+/// their values, so a form nested at any depth is read with no stack per
+/// level. The error is the first one met reading left to right.
+pub(crate) fn decode_value(node: &Node) -> Result<Value, String> {
+    let mut walk: Traversal<Read<'_, '_>, Build> = Traversal::new();
+    let mut built = Vec::new();
+    walk.enter(Read::Node(node));
+    while let Some(event) = walk.next() {
+        match event {
+            Event::Enter(Read::Node(node)) => {
+                if let Some(value) = read_level(node, &mut walk)? {
+                    built.push(value);
+                }
+            }
+            Event::Enter(Read::NotRecordKey(key)) => {
+                if decode_record_key(key).is_some() {
+                    return Err("mixed record and map keys".to_string());
+                }
+            }
+            Event::Enter(Read::Key(invalid)) => {
+                if built.last().and_then(Value::key).is_none() {
+                    return Err(invalid.to_string());
+                }
+            }
+            Event::Enter(Read::Fail(error)) => return Err(error),
+            Event::Exit(build) => {
+                let value = build.finish(&mut built);
+                built.push(value);
+            }
+        }
+    }
+    Ok(built.pop().unwrap_or_else(Value::nil))
+}
+
+/// Reads `node` when it has no children, or schedules its children and its
+/// build on `walk` and returns `None`.
+fn read_level<'a, 'e>(
+    node: &'a Node<'e>,
+    walk: &mut Traversal<Read<'a, 'e>, Build>,
+) -> Result<Option<Value>, String> {
+    let value = match &node.kind {
+        NodeKind::Int(n) => Value::Int(*n),
+        NodeKind::Double(x) if x.0.is_finite() => Value::Float(x.0),
+        NodeKind::Double(_) => return Err("float must be finite".to_string()),
+        NodeKind::Bool(b) => Value::Bool(*b),
+        NodeKind::Str(s) => Value::Text(Arc::from(unescape_str(s).map_err(str::to_string)?)),
+        NodeKind::Char(c) => Value::Char(*c),
+        NodeKind::Symbol("unit") => Value::Unit,
+        NodeKind::Nil => Value::nil(),
+        NodeKind::List(children, _) => {
+            schedule_list_form(children, walk)?;
+            return Ok(None);
+        }
+        NodeKind::Vector(items, _) => {
+            walk.exit(Build::List(items.len()));
+            walk.enter_all(items.iter().map(Read::Node));
+            return Ok(None);
+        }
+        NodeKind::Map(pairs, _) => return schedule_map_form(pairs, walk),
+        NodeKind::Set(items, _) => {
+            walk.exit(Build::Set(items.len()));
+            walk.enter_all(
+                items
+                    .iter()
+                    .flat_map(|item| [Read::Node(item), Read::Key("invalid set key")]),
+            );
+            return Ok(None);
+        }
+        _ => return Err("unsupported value form".to_string()),
+    };
+    Ok(Some(value))
+}
+
+fn schedule_list_form<'a, 'e>(
+    children: &'a [Node<'e>],
+    walk: &mut Traversal<Read<'a, 'e>, Build>,
+) -> Result<(), String> {
     match children {
         [head, inner] if matches!(head.kind, NodeKind::Symbol("some")) => {
-            Ok(Value::some(decode_value(inner)?))
+            walk.exit(Build::Some);
+            walk.enter(Read::Node(inner));
         }
-        [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => Ok(Value::tuple(
-            decode_values(decode_tuple_items(items).map_err(str::to_string)?)?,
-        )),
+        [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => {
+            let items = decode_tuple_items(items).map_err(str::to_string)?;
+            walk.exit(Build::Tuple(items.len()));
+            walk.enter_all(items.iter().map(Read::Node));
+        }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
-            let (enum_name, tag, payload_node) =
-                decode_variant_parts(items).map_err(str::to_string)?;
-            let payload = payload_node.map(decode_value).transpose()?;
-            Ok(Value::variant(enum_name, tag, payload))
+            let (enum_name, tag, payload) = decode_variant_parts(items).map_err(str::to_string)?;
+            walk.exit(Build::Variant {
+                enum_name,
+                tag,
+                payload: payload.is_some(),
+            });
+            walk.enter_all(payload.map(Read::Node));
         }
-        _ => Err(
-            "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])"
-                .to_string(),
-        ),
+        _ => {
+            return Err(
+                "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])"
+                    .to_string(),
+            )
+        }
     }
+    Ok(())
 }
 
-fn decode_map_form(pairs: &[(Node, Node)]) -> Result<Value, String> {
+fn schedule_map_form<'a, 'e>(
+    pairs: &'a [(Node<'e>, Node<'e>)],
+    walk: &mut Traversal<Read<'a, 'e>, Build>,
+) -> Result<Option<Value>, String> {
     let Some((first_key, _)) = pairs.first() else {
-        return Ok(Value::Map(imbl::OrdMap::new()));
+        return Ok(Some(Value::Map(imbl::OrdMap::new())));
     };
     if decode_record_key(first_key).is_some() {
-        let mut rec = BTreeMap::new();
-        for (k, v) in pairs {
-            let Some(field) = decode_record_key(k) else {
-                return Err("mixed record and map keys".to_string());
-            };
-            if rec
-                .insert(Arc::from(field.as_str()), decode_value(v)?)
-                .is_some()
-            {
-                return Err(format!("duplicate record key :{field}"));
+        schedule_record(pairs, walk);
+        return Ok(None);
+    }
+    walk.exit(Build::Map(pairs.len()));
+    walk.enter_all(pairs.iter().flat_map(|(key, value)| {
+        [
+            Read::NotRecordKey(key),
+            Read::Node(key),
+            Read::Key("invalid map key"),
+            Read::Node(value),
+        ]
+    }));
+    Ok(None)
+}
+
+/// Schedules a record's values and its build, or, when a key is not a
+/// field name or repeats one, the values a left-to-right reading decodes
+/// before it meets that error and then the error.
+fn schedule_record<'a, 'e>(
+    pairs: &'a [(Node<'e>, Node<'e>)],
+    walk: &mut Traversal<Read<'a, 'e>, Build>,
+) {
+    let values =
+        |pairs: &'a [(Node<'e>, Node<'e>)]| pairs.iter().map(|(_, value)| Read::Node(value));
+    let mut names = Vec::with_capacity(pairs.len());
+    let mut seen = BTreeSet::new();
+    for (index, (key, _)) in pairs.iter().enumerate() {
+        let Some(field) = decode_record_key(key) else {
+            let error = Read::Fail("mixed record and map keys".to_string());
+            walk.enter_all(values(&pairs[..index]).chain([error]));
+            return;
+        };
+        let name: Arc<str> = Arc::from(field.as_str());
+        if !seen.insert(Arc::clone(&name)) {
+            let error = Read::Fail(format!("duplicate record key :{field}"));
+            walk.enter_all(values(&pairs[..=index]).chain([error]));
+            return;
+        }
+        names.push(name);
+    }
+    walk.exit(Build::Record(names));
+    walk.enter_all(values(pairs));
+}
+
+impl Build {
+    /// Builds this container from the values of its children, the last
+    /// ones on `built`.
+    fn finish(self, built: &mut Vec<Value>) -> Value {
+        fn take(built: &mut Vec<Value>, count: usize) -> Vec<Value> {
+            built.split_off(built.len().saturating_sub(count))
+        }
+        match self {
+            Build::List(len) => Value::list(take(built, len)),
+            Build::Tuple(len) => Value::tuple(take(built, len)),
+            Build::Set(len) => Value::Set(take(built, len).iter().filter_map(Value::key).collect()),
+            Build::Map(len) => {
+                let mut map = imbl::OrdMap::new();
+                let mut entries = take(built, len.saturating_mul(2)).into_iter();
+                while let (Some(key), Some(value)) = (entries.next(), entries.next()) {
+                    if let Some(key) = key.key() {
+                        map.insert(key, value);
+                    }
+                }
+                Value::Map(map)
+            }
+            Build::Record(names) => {
+                let values = take(built, names.len());
+                let mut record = BTreeMap::new();
+                for (name, value) in names.into_iter().zip(values) {
+                    record.insert(name, value);
+                }
+                Value::Record(Arc::new(record))
+            }
+            Build::Some => Value::Option(built.pop().map(Arc::new)),
+            Build::Variant {
+                enum_name,
+                tag,
+                payload,
+            } => {
+                let payload = if payload { built.pop() } else { None };
+                Value::variant(enum_name, tag, payload)
             }
         }
-        return Ok(Value::Record(Arc::new(rec)));
     }
-    let mut map = imbl::OrdMap::new();
-    for (k, v) in pairs {
-        if decode_record_key(k).is_some() {
-            return Err("mixed record and map keys".to_string());
-        }
-        map.insert(decode_key(k, "invalid map key")?, decode_value(v)?);
-    }
-    Ok(Value::Map(map))
 }
 
 pub(crate) fn write_str(out: &mut String, s: &str) {
@@ -318,6 +541,7 @@ pub(crate) fn decode_record_key(node: &Node<'_>) -> Option<String> {
     }
 }
 
+#[cfg(feature = "io")]
 pub(crate) fn write_tuple<T, F>(out: &mut String, items: &[T], mut write_item: F)
 where
     F: FnMut(&mut String, &T),
@@ -339,6 +563,7 @@ pub(crate) fn decode_tuple_items<'a, 'e>(
     Ok(items)
 }
 
+#[cfg(feature = "io")]
 pub(crate) fn write_variant<F>(
     out: &mut String,
     enum_name: &str,

@@ -146,47 +146,31 @@ fn given_closures_capturing_a_million_deep_chain_when_compared_on_a_256_kib_thre
     assert_equal_and_differing_on_small_stack(&triple);
 }
 
-/// TODO: raise to DEEP and build on the test thread once Value::heap_bytes
-/// is iterative (ADR-032 T5): PipeVal::new sizes its head by recursion, so
-/// the pipe is built on a large stack and a deeper chain cannot be built.
-#[cfg(feature = "pipe")]
-const PIPE_CHAIN_DEEP: usize = 10_000;
-
-#[cfg(feature = "pipe")]
-const PIPE_BUILD_STACK_BYTES: usize = 256 * 1024 * 1024;
-
 #[cfg(feature = "pipe")]
 fn assert_deep_pipes_compare<T: PartialEq + Send + Sync>(build: impl Fn(Value) -> T + Sync) {
     let _one_at_a_time = ONE_DEEP_VALUE_AT_A_TIME
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let triple = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(PIPE_BUILD_STACK_BYTES)
-            .spawn_scoped(scope, || {
-                deep_triple(|leaf| {
-                    build(nested(PIPE_CHAIN_DEEP, leaf, |level| {
-                        DATA_KINDS[level % DATA_KINDS.len()]
-                    }))
-                })
-            })
-            .expect("spawns a large-stack thread")
-            .join()
-            .expect("builds the pipes")
+    let triple = on_small_stack(|| {
+        deep_triple(|leaf| {
+            build(nested(DEEP, leaf, |level| {
+                DATA_KINDS[level % DATA_KINDS.len()]
+            }))
+        })
     });
     assert_equal_and_differing_on_small_stack(&triple);
 }
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_once_pipes_over_a_10000_deep_chain_when_compared_on_a_256_kib_thread_then_equal_and_leaf_differences_are_found(
+fn given_once_pipes_over_a_million_deep_chain_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
     assert_deep_pipes_compare(|chain| PipeVal::new(PipeHead::Once(chain)));
 }
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_source_pipes_with_a_10000_deep_argument_when_compared_on_a_256_kib_thread_then_equal_and_leaf_differences_are_found(
+fn given_source_pipes_with_a_million_deep_argument_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
     assert_deep_pipes_compare(|chain| {
         PipeVal::new(PipeHead::Source {
@@ -198,7 +182,7 @@ fn given_source_pipes_with_a_10000_deep_argument_when_compared_on_a_256_kib_thre
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_scan_stages_seeded_with_a_10000_deep_chain_when_compared_on_a_256_kib_thread_then_equal_and_leaf_differences_are_found(
+fn given_scan_stages_seeded_with_a_million_deep_chain_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
     assert_deep_pipes_compare(|chain| {
         PipeVal::new(PipeHead::Empty).append(PipeStage::Scan {
@@ -225,7 +209,7 @@ fn given_merges_nested_a_million_deep_when_compared_on_a_256_kib_thread_then_equ
 
 #[cfg(feature = "pipe")]
 #[test]
-fn given_merge_heads_over_a_10000_deep_chain_when_compared_on_a_256_kib_thread_then_equal_and_leaf_differences_are_found(
+fn given_merge_heads_over_a_million_deep_chain_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
     assert_deep_pipes_compare(|chain| {
         PipeHead::Merge(vec![Arc::new(PipeVal::new(PipeHead::Once(chain)))])
@@ -426,7 +410,7 @@ fn containers_of(items: &[Value]) -> Vec<Value> {
     out
 }
 
-fn corpus() -> Vec<Value> {
+pub(crate) fn corpus() -> Vec<Value> {
     let scalars = scalars();
     let first = containers_of(&scalars);
     let picked: Vec<Value> = first.iter().step_by(7).cloned().collect();

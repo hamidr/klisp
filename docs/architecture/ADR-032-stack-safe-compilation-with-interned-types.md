@@ -294,7 +294,7 @@ depend on it.
 - [x] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
 - [x] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [x] T4 Move Value equality onto the engine (Value has no ordering or hashing) (after: T3)
-- [ ] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
+- [x] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
 - [ ] T6 Read stored text (journal, artifact, IO cache, value text) with klisp's own iterative reader for the EDN subset klisp writes, checked against clojure-reader on every text klisp writes, drop its nesting check, remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
 - [ ] T7 Classify every baseline cycle as drop-glue, std-log or to-remove, name each class's deep test, and make the gate print classes and fail on unclassified cycles outside the to-remove list (after: T3)
 - [ ] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
