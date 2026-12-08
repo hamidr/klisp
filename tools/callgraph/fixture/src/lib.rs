@@ -65,7 +65,14 @@ pub enum Tree {
     Leaf,
     /// Two owned children.
     Node(Box<Tree>, Box<Tree>),
+    #[cfg(feature = "tree-extra-member")]
+    /// An extra member that joins the existing drop-glue cycle.
+    Tail(Box<TreeTail>),
 }
+
+#[cfg(all(not(feature = "without-tree"), feature = "tree-extra-member"))]
+/// Joins `Tree`'s drop-glue cycle when `tree-extra-member` is enabled.
+pub struct TreeTail(pub Option<Box<Tree>>);
 
 #[cfg(not(feature = "without-tree"))]
 /// Counts the leaves on a heap stack, so only the drop glue recurses.
@@ -78,6 +85,12 @@ pub fn leaves(tree: Tree) -> usize {
             Tree::Node(left, right) => {
                 pending.push(*left);
                 pending.push(*right);
+            }
+            #[cfg(feature = "tree-extra-member")]
+            Tree::Tail(tail) => {
+                if let Some(child) = tail.0 {
+                    pending.push(*child);
+                }
             }
         }
     }
@@ -109,6 +122,32 @@ impl Node for Lit {
 /// Evaluates any node through its vtable.
 pub fn eval_dyn(node: &dyn Node) -> u64 {
     node.eval()
+}
+
+pub(crate) trait PrivateCodec {
+    fn encode(&self) -> u64;
+}
+
+impl PrivateCodec for Lit {
+    fn encode(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Calls a crate-private trait generically; must not appear as `dyn-impl`.
+pub fn encode_lit(lit: &Lit) -> u64 {
+    encode_generic(lit)
+}
+
+fn encode_generic<C: PrivateCodec>(codec: &C) -> u64 {
+    codec.encode()
+}
+
+#[cfg(feature = "private-dyn")]
+/// Coerces a crate-private trait to `&dyn`; must still appear via `address` and `indirect`.
+pub fn encode_private_dyn(lit: &Lit) -> u64 {
+    let codec: &dyn PrivateCodec = lit;
+    codec.encode()
 }
 
 #[cfg(feature = "dyn-second-impl")]

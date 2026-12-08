@@ -467,3 +467,52 @@ fn given_a_deep_chain_shared_by_two_threads_when_both_owners_drop_at_once_then_n
         assert_eq!(Arc::strong_count(&leaf), 1);
     }
 }
+
+#[test]
+fn given_large_imbl_btree_and_sort_when_run_on_a_256_kib_thread_then_logarithmic_recursion_does_not_overflow(
+) {
+    let _one_at_a_time = ONE_DEEP_VALUE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK_BYTES)
+        .spawn(|| {
+            let mut map = imbl::OrdMap::new();
+            for i in 0..20_000i64 {
+                map.insert(Key::Int(i), Value::Int(i));
+            }
+            for i in (0..20_000i64).step_by(2) {
+                map.remove(&Key::Int(i));
+            }
+            assert_eq!(map.len(), 10_000);
+            drop(map);
+
+            let mut set = imbl::OrdSet::new();
+            for i in 0..20_000i64 {
+                set.insert(Key::Int(i));
+            }
+            for i in (0..20_000i64).step_by(2) {
+                set.remove(&Key::Int(i));
+            }
+            assert_eq!(set.len(), 10_000);
+            drop(set);
+
+            let mut record: BTreeMap<Arc<str>, Value> = BTreeMap::new();
+            for i in 0..5_000usize {
+                record.insert(Arc::from(format!("f{i}")), Value::Int(i as i64));
+            }
+            let cloned = record.clone();
+            assert_eq!(cloned.len(), 5_000);
+            drop(cloned);
+            drop(record);
+
+            let mut items: Vec<(String, usize)> = (0..20_000usize)
+                .map(|i| (format!("k{:05}", (i * 7919) % 20_000), i))
+                .collect();
+            items.sort_by(|a, b| a.0.cmp(&b.0));
+            assert!(items.windows(2).all(|w| w[0].0 <= w[1].0));
+        })
+        .expect("spawns a 256 KiB thread")
+        .join()
+        .expect("std-log operations finish within a 256 KiB stack");
+}

@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Call-graph gate (ADR-032 Decision 6, measurement G1), ratchet mode. Builds
-# the call graph of klisp and klisp-capi from LLVM IR and compares three lists
-# with committed baselines; it fails on an entry a baseline lacks and on a
-# baseline entry that no longer exists, so the baselines shrink with the code.
+# Call-graph gate (ADR-032 Decision 6, measurement G1). Builds the call graph
+# of klisp and klisp-capi from LLVM IR and checks three lists against
+# committed baselines:
+#   - cycles are classified as drop-glue, std-log, or to-remove; each proven
+#     class (drop-glue, std-log) names its deep test in the baseline header;
+#   - the gate prints per-class counts and fails on any unclassified cycle,
+#     any new member joining a classified cycle, any new indirect-call site
+#     or address-taken function, and any stale baseline entry.
 #
 # The graph's edges, between functions merged by demangled name:
 #   - direct calls (call, invoke, callbr);
@@ -18,35 +22,44 @@
 #     when an existing callback's body changes.
 # What it lists, for names that mention klisp or klisp_capi (an item of the
 # crate, or a generic instantiated with its types, as drop/clone/eq glue):
-#   scripts/callgraph-baseline.txt       cycles of those edges: strongly
-#     connected components with a cycle, self-calls included; one
-#     "<key>\t<member>" line per member.
+#   scripts/callgraph-baseline.txt       classified cycles of those edges:
+#     "# class <name>: <deep-test>" headers plus "<class>\t<key>\t<member>"
+#     lines where <class> is drop-glue, std-log, or to-remove.
 #   scripts/callgraph-indirect.txt       indirect calls (dyn method, fn
 #     pointer, vtable slot) inside our IR: one "<caller>\t<site>\t<calls>"
 #     line per gated caller and each function holding indirect calls that it
 #     reaches through ungated code (itself included), with the call count.
 #   scripts/callgraph-address-taken.txt  pointer targets kept for review:
 #     "address\t<name>" for a gated function whose address is written
-#     anywhere but a direct call, "dyn-impl\t<name>" for a method of a gated
-#     trait, whose vtable a host may build downstream.
-# Known limitation: a reference edge starts at the function that writes the
-# address, not at the one that calls through it. A function pointer or trait
-# object handed out by a function off the recursive path (stored in a field,
-# static, map or thread_local, or passed down as an argument from above the
-# recursion) closes no cycle, even when the function it names recurses; the
-# address-taken and indirect lists are where a reviewer checks that shape.
-# Vtables a host builds downstream (dyn-impl) are not edges either.
+#     anywhere but a direct call, "dyn-impl\t<name>" for a method of a public
+#     gated trait, whose vtable a host may build downstream (crate-private
+#     traits cannot have downstream vtables; internal coercions still appear
+#     as "address" entries and reference edges).
+# Known limitations:
+#   - A reference edge starts at the function that writes the address, not at
+#     the one that calls through it. A function pointer or trait object
+#     handed out by a function off the recursive path (stored in a field,
+#     static, map or thread_local, or passed down as an argument from above
+#     the recursion) closes no cycle, even when the function it names
+#     recurses; the address-taken and indirect lists are where a reviewer
+#     checks that shape. Vtables a host builds downstream (dyn-impl) are not
+#     edges either.
+#   - Uncalled #[inline] items (such as #[derive(Debug)] on a public type
+#     that no library code formats with {:?}) are not monomorphized by rustc
+#     for --lib, so they appear in the IR only when referenced by crate code.
 #
 # Usage: scripts/callgraph-gate.sh [--update | --self-test]
 #   (none)       check the three lists against their baselines
-#   --update     rewrite the three baselines from the current tree
+#   --update     rewrite the three baselines from the current tree, keeping
+#                existing cycle classes and marking new cycles UNCLASSIFIED
 #   --self-test  run the analyzer's unit tests, then gate the fixture crate
 #                tools/callgraph/fixture: unchanged exits 0; each fixture
 #                feature (direct, mutual, Once, OnceLock, LazyLock, derived
 #                Debug and Display recursion, a second dyn impl, a new or a
-#                second indirect call, a removed baselined cycle, and a
-#                changed body of an existing Once, Display, scoped-thread or
-#                catch_unwind callback) exits 1
+#                second indirect call, a new member in a classified cycle, a
+#                removed baselined cycle, internal dyn of a private trait, an
+#                invalid baseline class, and a changed body of an existing
+#                Once, Display, scoped-thread or catch_unwind callback) exits 1
 # Emits debug IR (opt-level 0, one codegen unit, no debuginfo) for klisp with
 # every feature but pipe (read from Cargo.toml) and with no features, and for
 # klisp-capi with its default features; the analyzer (tools/callgraph, Rust,
@@ -126,6 +139,16 @@ check() {
       echo "callgraph-gate: missing baseline ${wanted[index]}; run scripts/callgraph-gate.sh --update" >&2
       return 2
     fi
+  done
+  rc=0
+  "$analyzer" check-cycles "${wanted[0]}" "$prefix-cycles.txt" || rc=$?
+  if ((rc > 1)); then
+    return 2
+  fi
+  if ((rc == 1)); then
+    status=1
+  fi
+  for index in 1 2; do
     rc=0
     diff -u -L "baseline ${lists[index]}" -L "current ${lists[index]}" \
       "${wanted[index]}" "$prefix-${lists[index]}.txt" || rc=$?
@@ -137,9 +160,10 @@ check() {
     fi
   done
   if [[ "$status" != 0 ]]; then
-    echo "callgraph: FAIL: + lines are cycles, indirect-call sites or address-taken functions" \
-      "the baseline lacks, - lines are baseline entries that no longer exist. Fix the code, or" \
-      "run scripts/callgraph-gate.sh --update and commit the baseline change with its reason."
+    echo "callgraph: FAIL: unclassified cycles, new members in classified cycles," \
+      "indirect-call sites or address-taken functions missing from the baseline," \
+      "or stale baseline entries. Fix the code, or run scripts/callgraph-gate.sh --update" \
+      "and classify any new cycle with its reason."
   fi
   return "$status"
 }
@@ -155,10 +179,13 @@ gate() {
   emit_ir "$root/Cargo.toml" klisp "$work/klisp.ll" --features "$(klisp_features)"
   emit_ir "$root/Cargo.toml" klisp "$work/klisp-none.ll"
   emit_ir "$root/klisp-capi/Cargo.toml" klisp-capi "$work/klisp-capi.ll"
-  analyze "$work/current" --crate klisp --crate klisp_capi \
+  analyze "$work/current" \
+    --crate klisp --crate-src "klisp=$root/src" \
+    --crate klisp_capi --crate-src "klisp_capi=$root/klisp-capi/src" \
     "$work/klisp.ll" "$work/klisp-none.ll" "$work/klisp-capi.ll"
   if [[ "$mode" == --update ]]; then
-    for index in 0 1 2; do
+    "$analyzer" update-cycles "${baselines[0]}" "$work/current-cycles.txt" || exit 2
+    for index in 1 2; do
       cp "$work/current-${lists[index]}.txt" "${baselines[index]}"
     done
     summary "$work/current"
@@ -175,11 +202,14 @@ analyze_fixture() {
   fi
   emit_ir "$root/tools/callgraph/fixture/Cargo.toml" callgraph-fixture "$work/fixture-$variant.ll" \
     ${features[@]+"${features[@]}"}
-  analyze "$work/fixture-$variant" --crate callgraph_fixture "$work/fixture-$variant.ll"
+  analyze "$work/fixture-$variant" \
+    --crate callgraph_fixture \
+    --crate-src "callgraph_fixture=$root/tools/callgraph/fixture/src" \
+    "$work/fixture-$variant.ll"
 }
 
 self_test() {
-  local failed=0 variant want got index expected
+  local failed=0 variant want got index expected out
   expected="callgraph: 1 cycles (2 member lines), 15 indirect-call sites (15 calls), 6 address-taken functions"
   cargo test --quiet --locked --manifest-path "$root/tools/callgraph/Cargo.toml" --target-dir "$target" || exit 2
   build_analyzer
@@ -189,25 +219,95 @@ self_test() {
     summary "$work/fixture-base"
     failed=1
   fi
-  for index in 0 1 2; do
+  {
+    echo "# class drop-glue: fixture::deep_drop"
+    echo "# class std-log: fixture::large_sort"
+    echo "# class to-remove: (temporary ratchet list)"
+    awk '{print "drop-glue\t" $0}' "$work/fixture-base-cycles.txt"
+  } >"$work/fixture-baseline-cycles.txt"
+  for index in 1 2; do
     cp "$work/fixture-base-${lists[index]}.txt" "$work/fixture-baseline-${lists[index]}.txt"
   done
   for variant in base:0 extra-self:1 extra-mutual:1 extra-indirect:1 without-tree:1 \
+    tree-extra-member:1 private-dyn:1 \
     second-indirect:1 dyn-second-impl:1 debug-ref:1 display-ref:1 once:1 once-lock:1 lazy:1 \
     once-recursive:1 display-recursive:1 scope-recursive:1 catch-recursive:1; do
     want="${variant#*:}"
     variant="${variant%%:*}"
     analyze_fixture "$variant"
     got=0
-    check "$work/fixture-$variant" "$work/fixture-baseline-cycles.txt" \
-      "$work/fixture-baseline-indirect.txt" "$work/fixture-baseline-address-taken.txt" || got=$?
-    if [[ "$got" == "$want" ]]; then
-      echo "PASS self-test $variant: exit $got"
-    else
+    out="$(check "$work/fixture-$variant" "$work/fixture-baseline-cycles.txt" \
+      "$work/fixture-baseline-indirect.txt" "$work/fixture-baseline-address-taken.txt" 2>&1)" || got=$?
+    echo "$out"
+    if [[ "$got" != "$want" ]]; then
       echo "FAIL self-test $variant: exit $got, want $want"
       failed=1
+      continue
     fi
+    case "$variant" in
+      debug-ref)
+        if ! grep -q "unclassified cycle: <callgraph_fixture::RefTree as core::fmt::Debug>::fmt" <<<"$out"; then
+          echo "FAIL self-test debug-ref: expected unclassified cycle for RefTree Debug"
+          failed=1
+          continue
+        fi
+        ;;
+      tree-extra-member)
+        if ! grep -q "new member in drop-glue cycle" <<<"$out"; then
+          echo "FAIL self-test tree-extra-member: expected new member in drop-glue cycle"
+          failed=1
+          continue
+        fi
+        ;;
+      without-tree)
+        if ! grep -q "stale drop-glue cycle" <<<"$out"; then
+          echo "FAIL self-test without-tree: expected stale drop-glue cycle"
+          failed=1
+          continue
+        fi
+        ;;
+      private-dyn)
+        if ! grep -q "+address	<callgraph_fixture::Lit as callgraph_fixture::PrivateCodec>::encode" <<<"$out"; then
+          echo "FAIL self-test private-dyn: expected address entry for internal dyn PrivateCodec"
+          failed=1
+          continue
+        fi
+        ;;
+    esac
+    echo "PASS self-test $variant: exit $got"
   done
+  sed 's/^drop-glue/UNCLASSIFIED/' "$work/fixture-baseline-cycles.txt" >"$work/fixture-baseline-bad.txt"
+  got=0
+  out="$(check "$work/fixture-base" "$work/fixture-baseline-bad.txt" \
+    "$work/fixture-baseline-indirect.txt" "$work/fixture-baseline-address-taken.txt" 2>&1)" || got=$?
+  if [[ "$got" == 1 ]] && grep -q "unknown or unclassified cycle class" <<<"$out"; then
+    echo "PASS self-test invalid-class: exit $got"
+  else
+    echo "FAIL self-test invalid-class: exit $got, want 1"
+    echo "$out"
+    failed=1
+  fi
+  cp "$work/fixture-baseline-cycles.txt" "$work/fixture-update-cycles.txt"
+  "$analyzer" update-cycles "$work/fixture-update-cycles.txt" "$work/fixture-extra-self-cycles.txt" >/dev/null || failed=1
+  "$analyzer" update-cycles "$work/fixture-update-cycles.txt" "$work/fixture-extra-self-cycles.txt" >/dev/null || failed=1
+  if grep -q "^# class drop-glue: fixture::deep_drop$" "$work/fixture-update-cycles.txt" \
+    && grep -q "^drop-glue	core::ptr::drop_glue::<alloc::boxed::Box<callgraph_fixture::Tree>>	" "$work/fixture-update-cycles.txt" \
+    && grep -q "^UNCLASSIFIED	callgraph_fixture::countdown	" "$work/fixture-update-cycles.txt"; then
+    echo "PASS self-test repeat-update-preserves-classes: exit 0"
+  else
+    echo "FAIL self-test repeat-update-preserves-classes"
+    cat "$work/fixture-update-cycles.txt"
+    failed=1
+  fi
+  printf 'corrupt_line_no_tabs\n' >"$work/fixture-corrupt-cycles.txt"
+  got=0
+  "$analyzer" update-cycles "$work/fixture-corrupt-cycles.txt" "$work/fixture-base-cycles.txt" >/dev/null 2>&1 || got=$?
+  if [[ "$got" == 2 ]]; then
+    echo "PASS self-test update-corrupt-baseline: exit $got"
+  else
+    echo "FAIL self-test update-corrupt-baseline: exit $got, want 2"
+    failed=1
+  fi
   return "$failed"
 }
 

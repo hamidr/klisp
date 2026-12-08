@@ -70,18 +70,25 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
   function's address (an argument, a store, a vtable or static it
   references) to that function, so recursion through an indirect call inside
   std (derived `Debug`, `Display`, `Once`, `OnceLock`, `LazyLock`, scoped
-  threads, `dyn` callbacks) is a cycle. It fails on any cycle, indirect-call
-  site (with its call count) or address-taken function missing from
+  threads, `dyn` callbacks) is a cycle. Every cycle in
+  `scripts/callgraph-baseline.txt` is classified as `drop-glue`, `std-log`,
+  or `to-remove`, with `# class` headers naming each proven class's deep
+  test; the gate prints per-class counts and fails on any unclassified cycle,
+  new member joining a classified cycle, indirect-call site (with its call
+  count) or address-taken / public-trait `dyn-impl` function missing from
   `scripts/callgraph-baseline.txt`, `scripts/callgraph-indirect.txt` and
   `scripts/callgraph-address-taken.txt`, and on any baseline entry that no
   longer exists. Two shapes stay outside the cycles: a function pointer or
   trait object handed out by a function off the recursive path (stored in a
   field, static or thread_local, or passed down as an argument from above
-  the recursion), and a vtable a host builds downstream; a new address-taken or `dyn-impl` entry
-  is where a reviewer checks them. A change that removes a cycle runs
-  `scripts/callgraph-gate.sh --update` and commits the shrunken baseline;
-  adding an entry needs a reason in the commit. `--self-test` checks the gate
-  on the fixture crate `tools/callgraph/fixture`.
+  the recursion), and a vtable a host builds downstream for a public trait; a
+  new address-taken or `dyn-impl` entry is where a reviewer checks them
+  (uncalled `#[inline]` derived impls such as `#[derive(Debug)]` only enter
+  `--lib` IR when referenced by crate code). A change that removes a cycle
+  runs `scripts/callgraph-gate.sh --update` (which preserves existing classes
+  and marks any new cycle `UNCLASSIFIED`) and commits the shrunken baseline;
+  adding an entry needs a reason and explicit classification in the commit.
+  `--self-test` checks the gate on the fixture crate `tools/callgraph/fixture`.
 
 ## CI
 
