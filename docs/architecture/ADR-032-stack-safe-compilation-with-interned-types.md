@@ -1,16 +1,16 @@
 ---
 id: ADR-032
-title: Stack-safe compilation with interned types, one traversal engine and an acyclic call graph
+title: Stack-safe klisp with arena compiler structures, interned types and classified call-graph cycles
 status: implementing
 date: 2026-12-08
 status_date: 2026-12-08
-summary: Intern types, walk values and public trees on one engine, gate the call graph, so no input overflows the stack
+summary: Move compiler trees to arenas, intern types, walk public trees on one engine, classify the remaining cycles
 depends_on: [ADR-003, ADR-014, ADR-022, ADR-031]
 supersedes: []
 superseded_by: []
 ---
 
-# ADR-032: Stack-safe compilation with interned types, one traversal engine and an acyclic call graph
+# ADR-032: Stack-safe klisp with arena compiler structures, interned types and classified call-graph cycles
 
 ## Context
 
@@ -65,17 +65,26 @@ not write can be crashed or stalled by a few kilobytes.
 
 ## Objective
 
-Pass condition: for any input within the byte, type-size, fuel and call-depth
-limits, no klisp entry point overflows a host thread of
-`KLISP_MIN_STACK_BYTES`, and no declaration exceeds its node budget's memory
-and time; past a limit the host gets a diagnostic or a call error. The rule
-holds by construction: the LLVM-IR call graph of the gated crates has no
-cycle that bypasses the stack helper (phase 1) and no cycle at all (phase 3).
-This meets the Demand because both crash classes come from input-driven
-recursion and unshared types, and the gate rejects any commit that
-reintroduces either.
+Pass condition: every input within the byte, type-size, fuel and call-depth
+limits either completes, or is refused with a diagnostic or a call error,
+within resource bounds the host controls: no klisp entry point overflows a
+host thread of `KLISP_MIN_STACK_BYTES`, and no declaration exceeds its node
+budget's memory and time. G2 (deep inputs at exactly that stack), G3
+(exponential shapes) and G7 (fuzz) check it at run time. The call-graph gate
+keeps it from regressing: every remaining cycle belongs to a class with a
+proven bound, and every other cycle fails the build. Type inference with
+`let` polymorphism stays exponential in the worst case even with sharing,
+so the node budget, not interning alone, bounds it. This meets the Demand
+because both crash classes come from input-driven recursion over owned
+trees and from unshared types, and both are removed at their source.
 
 ## Decision
+
+The root cause is an abstraction: klisp represents everything as owned
+recursive Rust trees, so drop, clone, equality, hashing and formatting are
+recursive without anyone writing a recursive function. The decision changes
+the representation of everything internal and keeps it only where hosts
+depend on it.
 
 1. **Interned types.** Each compilation owns a `TypeArena`; types are
    hash-consed nodes named by `Copy` `TypeId`s, so `[A0 A0]` reuses `A0` and
@@ -95,44 +104,27 @@ reintroduces either.
    exceeds `max_nodes`: a 25-node doubling chain must not become 16 million
    tree nodes on its way out. Diagnostics render shared subtrees with a
    size cutoff and never fail. PRD-001 R12 is reworded to name this budget.
-3. **One traversal engine.** An internal engine walks trees on a heap stack
-   with enter and exit events. `Value` (drop, equality, ordering, hashing,
-   EDN encode and decode, size accounting) and the trees that stay trees
-   (`Syntax`, `Expr`, `Pat`, `Hint`, `SigType`, `BoundaryType`) get
-   hand-written iterative `Drop`, and `Clone`/`Eq` where they run outside a
-   helper region, on that engine. Every walk reachable from `call`, `step*`
-   or the value API is iterative on the engine in phase 1, since those paths
-   run host callbacks and never hop: runtime pattern matching and value
-   sizing (`src/eval.rs`), argument checks (`src/signature.rs`) and io
-   checks (`src/io.rs`).
-4. **Stack helper (phase 1 scaffolding).** Every public entry point records
-   the address of a local; at each remaining recursion point a helper compares
-   it with the current address (safe Rust, stack growing down) and, once the
-   budget minus a red zone is used, continues the work on a scoped thread
-   with an 8 MiB stack, which records its own entry. Hops nest at most
-   `max_hops` deep per entry call; past it the work stops with a depth
-   diagnostic instead of spawning, so a deep input costs a bounded number
-   of threads and stack bytes, not as many as its depth asks for. The
-   numbers start as a
-   256 KiB budget and a 64 KiB red zone and are then set by measurement: the
-   helper's reporting mode records the largest stack used between two
-   consecutive checks across the G2 deep inputs in debug, release and ASan
-   builds; the red zone is at least twice that gap, the budget stays at
-   or under 512 KiB, the macOS secondary-thread default, and `max_hops`
-   (starting at 64) is at least twice the deepest nesting G2 needs in ASan. Hops happen
-   only where no host callback runs inside the moved work: declare,
-   expansion, lowering, type checking, bytecode generation and artifact load.
-   The loader may then run on a helper thread (it is already `Send + Sync`),
-   which amends ADR-031 Decision 8 for phase 1; the C loader callback's doc
-   in `klisp.h` says so, since C hosts with thread-bound runtimes must not
-   assume the calling thread, and a ctest runs a C loader during a hop. The VM and value charging
-   never hop. A panic on a helper thread is re-raised on the calling thread
-   with `resume_unwind`, so `klisp-capi`'s panic guard and quiet hook see it
-   where they expect it; a failed thread spawn is a diagnostic, never a
-   panic. `KLISP_MIN_STACK_BYTES` becomes this designed budget. The change
-   that ships this also amends ADR-031 Decisions 4 and 8 and the
-   `KLISP_MIN_STACK_BYTES` doc comment, so ADR-031 never describes behaviour
-   that is not built.
+3. **Arena-based compiler structures.** The internal compile-time trees
+   (`Expr`, `Pat`, `Hint`, `SigType`) become per-compilation post-order
+   arrays with index children and scope enter and exit events. Lowering
+   writes them from `Syntax` iteratively, alias and hint resolution run on
+   the type arena with memoized aliases, and inference and bytecode
+   generation walk the arrays without recursion. Macro expansion, include
+   chains, module loading and artifact load run on explicit work lists.
+   Arenas are freed whole, so no compiler-generated drop of an internal
+   structure recurses.
+4. **Public trees on one traversal engine.** `Value`, `Syntax` and
+   `BoundaryType` stay trees, because hosts build and match them. An internal
+   engine (`src/traverse.rs`) walks them on a heap stack with enter and exit
+   events. Their `Drop` hands uniquely owned children to a per-thread drain
+   on that engine, with a frame-local walk when the drain is gone at thread
+   exit; `Clone`, equality, ordering, hashing, `Display`, `Debug`, EDN encode
+   and decode and size accounting run on it too. The reader and every walk
+   reachable from `call`, `step*` or the value API are iterative: runtime
+   pattern matching and value sizing (`src/eval.rs`), argument checks
+   (`src/signature.rs`) and io checks (`src/io.rs`). `Value` implementing
+   `Drop` forbids moving payloads out by pattern, so `into_list`,
+   `into_record`, `into_map` and `into_set` give hosts a by-value path.
 5. **Stored text drops its nesting check.** Journal, artifact, IO cache and
    value text keep byte limits only; `max_nesting` stays a source-text rule.
    `ValueTextError::TooDeep` and the C `max_nesting` parameter of
@@ -140,27 +132,45 @@ reintroduces either.
    upgrading entry and a `KLISP_ABI_VERSION` bump. Decoded values may now be
    deeper than a host's own walker expects, so the upgrading entry and the
    C guide tell hosts to walk decoded values iteratively.
-6. **Call-graph gate.** A script in `scripts/gates.sh` and CI emits LLVM IR
-   for `klisp` (all features but `pipe`) and `klisp-capi`, builds the call
-   graph after monomorphization, and fails on any cycle that does not pass
-   through the stack helper, on any cycle in value and runtime code, and on
-   indirect calls outside listed host-callback sites. Deep-input tests run at
-   exactly `KLISP_MIN_STACK_BYTES`, and the nightly fuzz job gains a
-   deep-shape generator.
-7. **Target, reached in phases.** Phase 1 is items 1 to 6. Phase 2 flattens
-   the compiler IR (lowered AST, patterns, hints) into per-compilation
-   post-order arrays with index children and scope enter/exit events, one pass
-   at a time (lowering, inference, bytecode, macros); each pass loses its
-   helper calls. Phase 3 deletes the helper, meter and thread hops, flips the
-   gate to zero cycles, computes `KLISP_MIN_STACK_BYTES` from the longest
-   call-graph path and nightly `-Z emit-stack-sizes` frame sizes plus a
-   red-zone margin, and publishes it only if the full suite and G2 pass at
-   exactly that size in stable debug, release and ASan builds (otherwise the
-   designed value stays), charges arena bytes to the host `Budget`
-   on the caller's thread, and reverts the ADR-031 Decision 8 amendment.
+6. **Call-graph gate with classified cycles.** A script in `scripts/gates.sh`
+   and CI builds the call graph of `klisp` (all features but `pipe`, and
+   none) and `klisp-capi` from LLVM IR after monomorphization, with an edge
+   for every call and every handed-out function address. Safe Rust cannot
+   free a buffer of a recursive type without its generated drop code naming
+   itself, so a cycle is allowed only in a named class with a proven bound:
+   **drop-glue**, the generated drop of a public tree whose `Drop` empties
+   uniquely owned children onto the engine (`Value`, `Syntax`,
+   `BoundaryType`); and **std-log**, std sort and `imbl` B-tree recursion,
+   whose depth is logarithmic in the input. Each class names the deep test
+   that proves its bound. The gate fails on any unclassified cycle, on a new
+   member joining a classified cycle, on new indirect-call sites and on new
+   address-taken functions.
+7. **A designed stack constant.** With no unbounded recursion left, the
+   stack a call needs is the longest call chain plus the classified bounds.
+   `KLISP_MIN_STACK_BYTES` becomes the peak measured across the deep-input
+   shapes in debug, release and ASan builds, doubled, and published only if
+   the full suite and G2 pass at exactly that size. The change that ships it
+   amends ADR-031 Decision 4 and the constant's doc comment, so ADR-031 never
+   describes behaviour that is not built.
 
 ### Rejected alternatives
 
+- A stack helper that hops to a scoped thread with a fresh stack, as
+  scaffolding until the passes are flat: compile-side crashes would be fixed
+  about 3 weeks sooner, but it is built then deleted, C loaders run off the
+  calling thread meanwhile, and ADR-031 Decision 8 is amended then reverted.
+  The user chose no helper on 2026-12-08.
+- Iterative `Drop` on `Expr`, `Pat`, `Hint` and `SigType` as trees: work
+  thrown away once they become arrays.
+- An acyclic call graph (zero cycles): unreachable in safe Rust for public
+  recursive types, whose generated drop code always names itself.
+- Deferred frees to reach zero cycles: frees happen late and whatever is
+  queued at thread exit leaks.
+- `Drop` on wrapper types instead of on `Value`: breaks every `Option`,
+  `Tuple`, `Record` and `Map` pattern and constructor (about 70 sites outside
+  core in this repository) and the static cycle stays.
+- A runtime heap with handles and garbage collection for `Value`: breaks
+  every host and takes months.
 - Depth limits only: makes deep but honest programs errors; the user chose
   stack safety over new depth errors.
 - Rewriting the 118 recursive functions on today's `Box` trees: every new
@@ -174,63 +184,64 @@ reintroduces either.
   would leave the calling thread).
 - A run-time meter that returns an error: turns depth back into an error.
 - Enforcement by tests only: shapes the tests do not generate slip through.
-- Allowlisting the reader's recursive walks as bounded by `max_nesting`: an
-  allowlist of "bounded" recursion stops being true unnoticed.
+- Allowlisting recursion as bounded by an input limit such as
+  `max_nesting`: such a bound stops being true unnoticed. The cycle classes
+  above are bounded by construction and each has its own deep test.
 - Keeping nesting checks on stored text: deep but valid types and values
   could not be saved to artifacts or resumed from journals.
 - A long-lived interner per `Dialect`: locking and memory that grows over the
   host's lifetime.
-- Flat IR first, without phase 1: 4 to 6 weeks before any crash is fixed.
-- Amending ADR-031 now: it would describe unbuilt behaviour while paused.
 - Superseding ADR-031: docmeta supersedes whole documents, and its C ABI
   decisions still stand.
-- A designed and measured constant forever: tested, not derived, so a new
-  deep frame chain is caught only if a test reaches it.
-- Frame sizes from stable object code: a per-architecture analyzer that
-  breaks across LLVM versions.
-- Fixing 256 KiB and 64 KiB untested: an untested frame chain could outgrow
-  the red zone, and ASan frames run about 7x larger (ADR-031 T15).
+- Frame sizes from stable object code, or from nightly
+  `-Z emit-stack-sizes`: a per-architecture analyzer that breaks across LLVM
+  versions, or a nightly dependency, for a constant that measurement already
+  sets with a margin.
 - A 1 MiB budget: above the 512 KiB macOS secondary-thread default, so hosts
   on default threads would break the contract.
 
 ## Consequences
 
-- Phase 1 is about 2 to 3 weeks, phase 2 2 to 3 weeks, phase 3 3 to 4 days;
-  the type checker (4,600 lines) changes in nearly every match.
-- Phase 1 spawns threads on deep input only, and the loader may run off the
-  calling thread until phase 3.
-- Breaking 0.x change: stored-text decoders lose `max_nesting` and
-  `TooDeep`; C hosts recompile against the new ABI version.
+- About 5 to 6 weeks from 2026-12-08. Value and runtime crashes are fixed
+  first (about 1 to 1.5 weeks); the compile-side crashes (let and alias
+  chains) remain until lowering, inference, bytecode, macros and includes
+  run on the arenas. The type checker (4,600 lines) changes in nearly every
+  match.
+- Breaking 0.x changes: `Value` implements `Drop` (payloads leave by
+  reference or through `into_*`), and stored-text decoders lose
+  `max_nesting` and `TooDeep`; C hosts recompile against the new ABI
+  version.
+- Drop-glue cycles of `Value`, `Syntax` and `BoundaryType` stay in the call
+  graph permanently; their safety rests on their deep tests, with G7 fuzzing
+  as the backstop. The gate keeps their membership from growing.
+- Everything runs on the calling thread; the include loader keeps ADR-031
+  Decision 8's calling-thread rule.
 - `pipe` and `klisp-lazyflow` stay outside the gate until a later step.
-- ADR-031 resumes after phase 1 and publishes the designed constant.
-- Two test-only thread-local counters (`#[cfg(test)]`, `src/macros.rs:153`,
-  `src/lower.rs:19`) undercount once work hops threads; the tests that read
-  them must run below the hop threshold.
-- Hops are fork-join scoped threads that borrow the caller's state, so the
-  borrow checker rules out data races; no formal model is needed, and G2 and
-  G7 can falsify stack safety.
+- ADR-031 resumes after the value tasks (T4, T5, T6, T9, T10) with its
+  measured-floor wording and publishes the designed constant after T19.
 - Hash-consing must keep distinct row variables of open records (ADR-018)
   distinct; they are ids, not structure.
+- Arena bytes are bounded by `max_nodes`; charging them to the host `Budget`
+  is a separate, lower-priority task.
 
 ## Measurement plan
 
 - G1 Gate: `scripts/gates.sh` runs the call-graph check, which exits 0 on
-  `main` and exits 1 when a test fixture adds a recursive function outside
-  the helper.
+  `main` with every cycle classified, and exits 1 when a fixture adds a
+  recursive function or a new member to a classified cycle.
 - G2 Deep inputs: a test suite declares, calls, encodes, decodes and drops
   each Demand shape at 100,000 levels (let, alias and include chains, nested
   values, patterns, journal, artifact, cache and value text) on a thread of
-  exactly `KLISP_MIN_STACK_BYTES`, in debug and release, with no abort; the
-  `.min_stack` ctest runs of ADR-031 pass; an input deeper than `max_hops`
-  allows gets the depth diagnostic, with no abort and no spawn past the cap.
+  exactly `KLISP_MIN_STACK_BYTES`, in debug, release and ASan, with no abort;
+  the `.min_stack` ctest runs of ADR-031 pass.
 - G3 Exponential shapes: the 592-byte alias doubling and a 64 KiB `let`
   doubling each finish declare in under 1 s and 100 MB peak RSS, compiled or
   refused with the budget or boundary diagnostic.
 - G4 Budget: a declaration over `TypeLimits.max_nodes` gets a diagnostic; a
   public signature, a module export and an artifact signature whose tree
   expansion exceeds it (a doubling alias chain) are each refused within 1 s
-  and 100 MB peak RSS; a test prints the largest arena across the suites and asserts the default is
-  at least 10x above it.
+  and 100 MB peak RSS; a test prints the largest arena across the suites and
+  asserts the default is at least 10x above it.
 - G5 Stored text: 100,000-deep journal, artifact, cache and value text round
   trips; `KLISP_ABI_VERSION` is bumped and `docs/guide/upgrading.md` names
   the change.
@@ -240,9 +251,8 @@ reintroduces either.
   `step_replay` bench, regress by at most 10% against a criterion baseline
   saved on `main` before the type port.
 - G7 Fuzz: the nightly deep-shape fuzz target runs 300 s without a crash.
-- G8 Target: after phase 3 the gate finds zero cycles, the computed
-  `KLISP_MIN_STACK_BYTES` passes G2 at exactly that size, and a declaration
-  charged to a small host `Budget` is refused.
+- G8 Budget charge: a declaration charged to a small host `Budget` is
+  refused.
 
 ## Tasks
 
@@ -250,35 +260,31 @@ reintroduces either.
 - [x] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
 - [ ] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
 - [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
-- [ ] T5 Move EDN encode and decode, heap_bytes and value sizing onto the engine (after: T4)
+- [ ] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
 - [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
-- [ ] T7 Give Syntax an iterative Drop, Clone and Eq and make the reader walks iterative (after: T3)
-- [ ] T8 Give Expr, Pat, Hint and SigType an iterative Drop (after: T3)
+- [ ] T7 Classify every baseline cycle as drop-glue, std-log or to-remove, name each class's deep test, and make the gate print classes and fail on unclassified cycles outside the to-remove list (after: T3)
+- [ ] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
 - [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
-- [ ] T10 Make the boundary walks in signature.rs and the io.rs checks iterative (after: T3)
-- [ ] T11 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) onto it (after: T1, T3)
-- [ ] T12 Port typer.rs to TypeId, copy types out at the declare boundary and free the arena on return (after: T11)
-- [ ] T13 Port alias and hint resolution in lower.rs to the arena with memoized aliases (after: T12)
-- [ ] T14 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the size-counted copy-out refusal for public signatures, module exports and artifact signatures, and the diagnostic cutoff, and reword PRD-001 R12 (after: T13)
-- [ ] T15 Add the stack helper (entry address, red-zone check, scoped-thread hop, panic re-raise, spawn-failure diagnostic, max_hops cap with its depth diagnostic, reporting mode) and wire it into the reader and macro expansion (after: T7, T8)
-- [ ] T16 Wire the stack helper into lowering, the AST walks and the typer (after: T13, T15)
-- [ ] T17 Wire the stack helper into bytecode generation, include chains (klisp.h loader doc on helper threads, ctest of a C loader during a hop) and artifact load, and shrink the gate baseline to cycles through the helper (after: T9, T10, T16)
-- [ ] T18 Measure the gap between helper checks, set the budget, red zone and max_hops, publish the designed KLISP_MIN_STACK_BYTES, and amend ADR-031 Decisions 4 and 8 and the constant's doc (after: T17)
-- [ ] T19 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES to the Rust tests and the C++ ctest min_stack runs, in debug, release and ASan (after: T6, T18)
-- [ ] T20 Add the deep-shape generator to the nightly fuzz job (after: T19)
-- [ ] T21 Flatten lowering, Expr, Pat and Hint into per-compilation post-order arrays and remove their helper calls (after: T20)
-- [ ] T22 Run type inference over the flat IR and remove the typer's helper calls (after: T21)
-- [ ] T23 Generate bytecode from the flat IR and remove its helper calls (after: T22)
-- [ ] T24 Make macro expansion iterative and remove its helper calls (after: T20)
-- [ ] T25 Delete the stack helper, flip the gate to zero cycles and revert the ADR-031 Decision 8 amendment (after: T23, T24)
-- [ ] T26 Compute KLISP_MIN_STACK_BYTES from the call graph and nightly frame sizes, and publish it only if it passes at that size in stable builds (after: T25)
-- [ ] T27 Charge arena bytes to the host Budget on the caller's thread (after: T25)
-- [ ] G1 Run the call-graph gate: exit 0 on main, exit 1 when a fixture adds a recursive function outside the helper (after: T17)
-- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in debug and release with no abort, an input past max_hops gets the depth diagnostic, and the ADR-031 min_stack ctest runs (after: T19)
-- [ ] G3 Declare the 592-byte alias doubling and a 64 KiB let doubling in under 1 s and 100 MB peak RSS (after: T14)
-- [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic, a public signature, module export and artifact signature over it by expansion are refused within 1 s and 100 MB, and the default is at least 10x the largest arena across the suites (after: T14)
+- [ ] T10 Make the boundary walks in signature.rs and the io.rs checks iterative, including BoundaryType Display and Debug and CommandType Debug (after: T3)
+- [ ] T11 Spike: port one inference path onto a TypeArena over a flat-IR prototype and report arena size, copy-out cost and speed against the ADR's claims (after: T3)
+- [ ] T12 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) and type rendering onto it (after: T1, T11)
+- [ ] T13 Lower Syntax iteratively into per-compilation post-order arrays for Expr, Pat, Hint and SigType, with alias and hint resolution on the type arena and memoized aliases (after: T8, T12)
+- [ ] T14 Run type inference over the arrays on TypeId, copy types out at the declare boundary and free the arenas on return (after: T13)
+- [ ] T15 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the size-counted copy-out refusal for public signatures, module exports and artifact signatures, and the diagnostic cutoff, and reword PRD-001 R12 (after: T14)
+- [ ] T16 Generate bytecode from the arrays without recursion (after: T14)
+- [ ] T17 Make macro expansion iterative on explicit work lists (after: T8)
+- [ ] T18 Make include chains, module loading and artifact load iterative (after: T6, T14)
+- [ ] T19 Measure the peak stack across the deep-input shapes in debug, release and ASan, publish KLISP_MIN_STACK_BYTES at twice that peak, and amend ADR-031 Decision 4 and the constant's doc (after: T9, T10, T16, T17, T18)
+- [ ] T20 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES to the Rust tests and the C++ ctest min_stack runs, in debug, release and ASan (after: T6, T19)
+- [ ] T21 Add the deep-shape generator to the nightly fuzz job (after: T20)
+- [ ] T22 Empty the to-remove class: the gate passes with every cycle drop-glue or std-log (after: T5, T7, T16, T17, T18)
+- [ ] T23 Charge arena bytes to the host Budget on the caller's thread (after: T14)
+- [ ] G1 Run the call-graph gate: exit 0 on main with every cycle classified, exit 1 when a fixture adds a recursive function or a new member to a classified cycle (after: T22)
+- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in debug, release and ASan with no abort, and the ADR-031 min_stack ctest runs (after: T20)
+- [ ] G3 Declare the 592-byte alias doubling and a 64 KiB let doubling in under 1 s and 100 MB peak RSS (after: T15)
+- [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic, a public signature, module export and artifact signature over it by expansion are refused within 1 s and 100 MB, and the default is at least 10x the largest arena across the suites (after: T15)
 - [ ] G5 Round-trip 100,000-deep journal, artifact, cache and value text; check the KLISP_ABI_VERSION bump and the upgrading entry (after: T6)
-- [ ] G6 Run scripts/gates.sh and the klisp-capi ctest, and check the declare, function_cost and step_replay benches regress by at most 10% (after: T20)
-- [ ] G7 Run the nightly deep-shape fuzz target for 300 s without a crash (after: T20)
-- [ ] G8 After phase 3: the gate finds zero cycles, the computed KLISP_MIN_STACK_BYTES passes G2 at exactly that size, and a declaration charged to a small host Budget is refused (after: T26, T27)
+- [ ] G6 Run scripts/gates.sh and the klisp-capi ctest, and check the declare, function_cost and step_replay benches regress by at most 10% (after: T21)
+- [ ] G7 Run the nightly deep-shape fuzz target for 300 s without a crash (after: T21)
+- [ ] G8 Check that a declaration charged to a small host Budget is refused (after: T23)
 - [ ] I1 Set ADR-032 implemented once every item is ticked and the last /adr-review passed (after: G1, G2, G3, G4, G5, G6, G7, G8)
