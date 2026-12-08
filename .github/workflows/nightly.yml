@@ -22,11 +22,15 @@ jobs:
 
   fuzz:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [declare_and_step, deep_shapes]
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@main
       - uses: DeterminateSystems/magic-nix-cache-action@main
 
-      - name: Time-boxed fuzz run (declare_and_step)
+      - name: Time-boxed fuzz run (${{ matrix.target }})
         run: |
-          nix develop .#nightly -c ./scripts/fuzz.sh declare_and_step 300
+          nix develop .#nightly -c ./scripts/fuzz.sh ${{ matrix.target }} 300

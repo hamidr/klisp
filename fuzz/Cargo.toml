@@ -9,11 +9,18 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-klisp = { path = "..", features = ["io", "macros", "modules"] }
+klisp = { path = "..", features = ["include", "io", "macros", "modules"] }
 
 [[bin]]
 name = "declare_and_step"
 path = "fuzz_targets/declare_and_step.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "deep_shapes"
+path = "fuzz_targets/deep_shapes.rs"
 test = false
 doc = false
 bench = false
