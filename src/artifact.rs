@@ -28,6 +28,8 @@ use crate::value::{
 use crate::CompiledFn;
 use clojure_reader::parse::{Node, NodeKind};
 use std::collections::BTreeMap;
+#[cfg(feature = "pipe")]
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
@@ -1010,14 +1012,39 @@ fn write_named_func(out: &mut String, func: &Func) {
 }
 
 #[cfg(feature = "pipe")]
+struct PipeFormCache {
+    heads: HashMap<*const PipeHead, String>,
+    stages: HashMap<*const PipeStage, String>,
+}
+
+#[cfg(feature = "pipe")]
 fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
-    let nodes = pipe_node_table(pipe);
+    let mut forms = PipeFormCache {
+        heads: HashMap::new(),
+        stages: HashMap::new(),
+    };
+    let nodes = pipe.node_table(
+        |head, inputs| {
+            let mut form = String::new();
+            write_pipe_head(&mut form, head, inputs);
+            if inputs.is_empty() {
+                forms.heads.insert(std::ptr::from_ref(head), form.clone());
+            }
+            form
+        },
+        |stage| {
+            let mut form = String::new();
+            write_pipe_stage(&mut form, stage);
+            forms.stages.insert(std::ptr::from_ref(stage), form.clone());
+            form
+        },
+    );
     out.push_str("[\"pipes\" [");
     for (i, node) in nodes.iter().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        write_pipe_node(out, node);
+        write_pipe_node(out, node, &forms);
     }
     out.push_str("] ");
     out.push_str(&(nodes.len() - 1).to_string());
@@ -1041,14 +1068,23 @@ pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
 }
 
 #[cfg(feature = "pipe")]
-fn write_pipe_node(out: &mut String, node: &PipeNode<'_>) {
+fn write_cached_head(out: &mut String, head: &PipeHead, inputs: &[usize], forms: &PipeFormCache) {
+    if let Some(form) = forms.heads.get(&std::ptr::from_ref(head)) {
+        out.push_str(form);
+    } else {
+        write_pipe_head(out, head, inputs);
+    }
+}
+
+#[cfg(feature = "pipe")]
+fn write_pipe_node(out: &mut String, node: &PipeNode<'_>, forms: &PipeFormCache) {
     let stages = match node {
         PipeNode::Chain {
             head,
             inputs,
             stages,
         } if stages.is_empty() => {
-            write_pipe_head(out, head, inputs);
+            write_cached_head(out, head, inputs, forms);
             return;
         }
         PipeNode::Chain {
@@ -1057,7 +1093,7 @@ fn write_pipe_node(out: &mut String, node: &PipeNode<'_>) {
             stages,
         } => {
             out.push_str("[\"chain\" ");
-            write_pipe_head(out, head, inputs);
+            write_cached_head(out, head, inputs, forms);
             stages
         }
         PipeNode::Extend { base, stages } => {
@@ -1071,7 +1107,11 @@ fn write_pipe_node(out: &mut String, node: &PipeNode<'_>) {
         if i > 0 {
             out.push(' ');
         }
-        write_pipe_stage(out, stage);
+        if let Some(form) = forms.stages.get(&std::ptr::from_ref(*stage)) {
+            out.push_str(form);
+        } else {
+            write_pipe_stage(out, stage);
+        }
     }
     out.push_str("]]");
 }
@@ -4434,5 +4474,157 @@ mod record_artifact_tests {
         assert_eq!(snap.journal.entries()[0].args, vec![pending.clone()]);
         assert_eq!(snap.journal.entries()[0].result, signup.clone());
         assert_eq!(snap.stack, vec![pending, signup]);
+    }
+
+    #[cfg(feature = "pipe")]
+    fn cache_with_pipe(pipe: PipeVal) -> IoCache {
+        IoCache {
+            snapshot: Some(CachedSnapshot {
+                chunks_digest: 1,
+                args: vec![],
+                journal: Journal::new(),
+                journal_lineage: None,
+                frames: vec![],
+                stack: vec![Value::pipe(pipe.clone())],
+                pending_name: Arc::from("next"),
+                pending_args: vec![],
+                pending_pipe: Some(PipeTerminal::Count(Arc::new(pipe))),
+            }),
+        }
+    }
+
+    #[cfg(feature = "pipe")]
+    fn nested_once_pipe(depth: usize) -> PipeVal {
+        let mut pipe = PipeVal::new(PipeHead::Empty);
+        for _ in 0..depth {
+            pipe = PipeVal::new(PipeHead::Once(Value::pipe(pipe)));
+        }
+        pipe
+    }
+
+    #[cfg(feature = "pipe")]
+    #[test]
+    fn given_deeply_nested_pipe_heads_when_io_cache_round_tripped_then_linear_and_preserved() {
+        let shallow = cache_to_text(&cache_with_pipe(nested_once_pipe(10)));
+        let deep_pipe = nested_once_pipe(100);
+        let deep = cache_to_text(&cache_with_pipe(deep_pipe.clone()));
+        assert!(
+            deep.len() < shallow.len() * 12,
+            "expected linear growth in pipe nesting: 10-deep={} bytes, 100-deep={} bytes",
+            shallow.len(),
+            deep.len(),
+        );
+        let limits = SourceLimits {
+            max_nesting: 120,
+            ..SourceLimits::default()
+        };
+        let decoded = cache_from_text(&deep, limits).expect("decode 100-deep IoCache");
+        assert_eq!(cache_to_text(&decoded), deep);
+        let snap = decoded.snapshot.expect("snapshot present");
+        let [Value::Pipe(decoded_pipe)] = snap.stack.as_slice() else {
+            panic!("expected single pipe on stack");
+        };
+        let mut cur = decoded_pipe.0.as_ref();
+        for level in 0..100 {
+            let PipeHead::Once(Value::Pipe(inner)) = cur.head() else {
+                panic!("expected Once(Pipe) at level {level}");
+            };
+            cur = inner.0.as_ref();
+        }
+        assert!(matches!(cur.head(), PipeHead::Empty));
+
+        let default_pipe = nested_once_pipe(99);
+        let default_cache = IoCache {
+            snapshot: Some(CachedSnapshot {
+                chunks_digest: 1,
+                args: vec![],
+                journal: Journal::new(),
+                journal_lineage: None,
+                frames: vec![],
+                stack: vec![],
+                pending_name: Arc::from("next"),
+                pending_args: vec![],
+                pending_pipe: Some(PipeTerminal::Count(Arc::new(default_pipe))),
+            }),
+        };
+        let default_text = cache_to_text(&default_cache);
+        let default_decoded = cache_from_text(&default_text, SourceLimits::default())
+            .expect("decode 99-deep IoCache under default limits");
+        assert_eq!(cache_to_text(&default_decoded), default_text);
+    }
+
+    #[cfg(feature = "pipe")]
+    #[test]
+    fn given_deeply_nested_pipe_stages_when_io_cache_round_tripped_then_linear_and_preserved() {
+        let step = Func(Callable::Builtin(Builtin::Add));
+        let build = |depth: usize| {
+            let mut pipe = PipeVal::new(PipeHead::Empty);
+            for _ in 0..depth {
+                pipe = PipeVal::new(PipeHead::Empty).append(PipeStage::Scan {
+                    init: Value::pipe(pipe),
+                    step: step.clone(),
+                });
+            }
+            pipe
+        };
+        let shallow = cache_to_text(&cache_with_pipe(build(10)));
+        let deep_pipe = build(100);
+        let deep = cache_to_text(&cache_with_pipe(deep_pipe));
+        assert!(
+            deep.len() < shallow.len() * 12,
+            "expected linear growth in stage pipe nesting: 10-deep={} bytes, 100-deep={} bytes",
+            shallow.len(),
+            deep.len(),
+        );
+        let limits = SourceLimits {
+            max_nesting: 120,
+            ..SourceLimits::default()
+        };
+        let decoded = cache_from_text(&deep, limits).expect("decode 100-deep stage IoCache");
+        assert_eq!(cache_to_text(&decoded), deep);
+        let snap = decoded.snapshot.expect("snapshot present");
+        let [Value::Pipe(decoded_pipe)] = snap.stack.as_slice() else {
+            panic!("expected single pipe on stack");
+        };
+        let mut cur = decoded_pipe.0.as_ref();
+        for level in 0..100 {
+            let stages: Vec<_> = cur.stages().collect();
+            let [PipeStage::Scan {
+                init: Value::Pipe(inner),
+                ..
+            }] = stages.as_slice()
+            else {
+                panic!("expected Scan(Pipe) at level {level}");
+            };
+            cur = inner.0.as_ref();
+        }
+        assert!(matches!(cur.head(), PipeHead::Empty));
+        assert_eq!(cur.stage_count(), 0);
+    }
+
+    #[cfg(feature = "pipe")]
+    #[test]
+    fn given_pipe_merge_and_zip_with_shared_prefixes_and_nested_head_when_round_tripped_then_preserved(
+    ) {
+        let inner = nested_once_pipe(4);
+        let shared = PipeVal::new(PipeHead::Once(Value::pipe(inner))).append(PipeStage::Take(2));
+        let left = shared.append(PipeStage::Drop(1));
+        let right = shared.append(PipeStage::Chunks(3));
+        let merged = PipeVal::new(PipeHead::Merge(vec![
+            Arc::new(left),
+            Arc::new(right.clone()),
+        ]));
+        let zipped = PipeVal::new(PipeHead::Zip(Arc::new(merged), Arc::new(right)))
+            .append(PipeStage::Enumerate);
+
+        let text = cache_to_text(&cache_with_pipe(zipped));
+        let decoded = cache_from_text(&text, SourceLimits::default()).expect("decode IoCache");
+        assert_eq!(cache_to_text(&decoded), text);
+        let snap = decoded.snapshot.expect("snapshot present");
+        let [Value::Pipe(decoded_pipe)] = snap.stack.as_slice() else {
+            panic!("expected single pipe on stack");
+        };
+        assert!(matches!(decoded_pipe.0.head(), PipeHead::Zip(..)));
+        assert_eq!(decoded_pipe.0.stage_count(), 1);
     }
 }
