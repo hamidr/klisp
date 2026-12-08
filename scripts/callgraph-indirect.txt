@@ -2,12 +2,12 @@
 <hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ()>::{closure#0}, hashbrown::map::make_hasher<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (), std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
 <hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::reserve_rehash::<hashbrown::map::make_hasher<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (), std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
 <hashbrown::raw::RawTable<((alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), ())>>::reserve_rehash::<hashbrown::map::make_hasher<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin), (), std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
-<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<alloc::sync::Arc<str>, alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>>::{closure#0}, hashbrown::map::make_hasher<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
-<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
-<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
-<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::Binding)>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<alloc::sync::Arc<str>, alloc::sync::Arc<str>, klisp::macros::Binding>::{closure#0}, hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::Binding, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
-<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::Binding)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::Binding, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
-<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::Binding)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::Binding, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
+<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>)>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<alloc::sync::Arc<str>, alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>>::{closure#0}, hashbrown::map::make_hasher<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
+<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
+<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
+<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::BindingId)>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<alloc::sync::Arc<str>, alloc::sync::Arc<str>, klisp::macros::BindingId>::{closure#0}, hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::BindingId, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
+<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::BindingId)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::BindingId, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
+<hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::BindingId)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::BindingId, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
 <hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::MacroDef)>>::find_or_find_insert_index::<hashbrown::map::equivalent_key<alloc::sync::Arc<str>, alloc::sync::Arc<str>, klisp::macros::MacroDef>::{closure#0}, hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::MacroDef, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
 <hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::MacroDef)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::MacroDef, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place	1
 <hashbrown::raw::RawTable<(alloc::sync::Arc<str>, klisp::macros::MacroDef)>>::reserve_rehash::<hashbrown::map::make_hasher<alloc::sync::Arc<str>, klisp::macros::MacroDef, std::hash::random::RandomState>::{closure#0}>	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
@@ -42,12 +42,12 @@
 <klisp_capi::type_node::TypeNode as core::fmt::Debug>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp_capi::type_node::TypeNode as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp_capi::type_node::TypeNode as core::fmt::Display>::fmt::push_node	<core::fmt::Formatter>::write_fmt	1
-<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>> as core::iter::traits::collect::FromIterator<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::from_iter::<core::iter::adapters::map::Map<core::slice::iter::Iter<alloc::sync::Arc<str>>, klisp::macros::match_seq::{closure#1}>>	<core::io::error::Error>::is_interrupted	1
-<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>> as core::iter::traits::collect::FromIterator<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::from_iter::<core::iter::adapters::map::Map<core::slice::iter::Iter<alloc::sync::Arc<str>>, klisp::macros::match_seq::{closure#1}>>	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
-<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::Binding>>::new	<core::io::error::Error>::is_interrupted	1
-<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::Binding>>::new	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
-<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::Binding>>::with_capacity	<core::io::error::Error>::is_interrupted	1
-<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::Binding>>::with_capacity	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>>>::with_capacity	<core::io::error::Error>::is_interrupted	1
+<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::BindingId>>>::with_capacity	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::BindingId> as core::default::Default>::default	<core::io::error::Error>::is_interrupted	1
+<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::BindingId> as core::default::Default>::default	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::BindingId>>::new	<core::io::error::Error>::is_interrupted	1
+<std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::BindingId>>::new	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 <std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::MacroDef>>::new	<core::io::error::Error>::is_interrupted	1
 <std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::MacroDef>>::new	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 <std::collections::hash::set::HashSet<(alloc::sync::Arc<str>, klisp::syntax::SymbolOrigin)>>::new	<core::io::error::Error>::is_interrupted	1
@@ -75,11 +75,9 @@ klisp::macros::collect_symbols	<hashbrown::raw::RawTableInner>::rehash_in_place:
 klisp::macros::collect_template_many_vars	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
 klisp::macros::collect_template_many_vars	<hashbrown::raw::RawTableInner>::rehash_in_place	1
 klisp::macros::collect_template_many_vars	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
-klisp::macros::compile_pat_elem	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
-klisp::macros::compile_pat_elem	<hashbrown::raw::RawTableInner>::rehash_in_place	1
-klisp::macros::compile_pat_elem	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
-klisp::macros::expand_macro_call	<core::io::error::Error>::is_interrupted	1
-klisp::macros::expand_macro_call	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+klisp::macros::enter_compile_elem	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
+klisp::macros::enter_compile_elem	<hashbrown::raw::RawTableInner>::rehash_in_place	1
+klisp::macros::enter_compile_elem	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
 klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::iter::Iter<(alloc::string::String, core::option::Option<alloc::string::String>, klisp::syntax::Syntax)>, klisp::expand_declaration::{closure#0}>>	<core::io::error::Error>::is_interrupted	1
 klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::iter::Iter<(alloc::string::String, core::option::Option<alloc::string::String>, klisp::syntax::Syntax)>, klisp::expand_declaration::{closure#0}>>	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::iter::Iter<(alloc::string::String, klisp::syntax::Syntax)>, klisp::module::compile_collected::{closure#3}>>	<core::io::error::Error>::is_interrupted	1
@@ -88,16 +86,18 @@ klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::it
 klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::iter::Iter<(alloc::string::String, klisp::syntax::Syntax)>, klisp::module::expand_top_level_def::{closure#0}>>	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::iter::Iter<(alloc::string::String, klisp::syntax::Syntax)>, klisp::module::expand_top_level_def::{closure#1}>>	<core::io::error::Error>::is_interrupted	1
 klisp::macros::expand_reserving::<core::iter::adapters::map::Map<core::slice::iter::Iter<(alloc::string::String, klisp::syntax::Syntax)>, klisp::module::expand_top_level_def::{closure#1}>>	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
-klisp::macros::hygiene_match_pat	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
-klisp::macros::hygiene_match_pat	<hashbrown::raw::RawTableInner>::rehash_in_place	1
-klisp::macros::hygiene_match_pat	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
-klisp::macros::hygiene_record_pat	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
-klisp::macros::hygiene_record_pat	<hashbrown::raw::RawTableInner>::rehash_in_place	1
-klisp::macros::hygiene_record_pat	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
-klisp::macros::instantiate_seq	<core::io::error::Error>::is_interrupted	1
-klisp::macros::instantiate_seq	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+klisp::macros::hygiene_node	<core::io::error::Error>::is_interrupted	1
+klisp::macros::hygiene_node	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+klisp::macros::instantiate_node	<core::io::error::Error>::is_interrupted	1
+klisp::macros::instantiate_node	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 klisp::macros::parse_rule	<core::io::error::Error>::is_interrupted	1
 klisp::macros::parse_rule	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
+klisp::macros::push_rename	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
+klisp::macros::push_rename	<hashbrown::raw::RawTableInner>::rehash_in_place	1
+klisp::macros::push_rename	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
+klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
+klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::rehash_in_place	1
+klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
 klisp::module::collect_single_decl	klisp::module::collect_single_decl	1
 klisp::module::handle_include	klisp::module::handle_include	1
 klisp::signature::render::display_node	<core::fmt::Formatter>::write_fmt	1

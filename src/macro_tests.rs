@@ -1213,3 +1213,220 @@ fn given_a_declared_dialect_when_source_limits_tighten_then_its_preludes_are_che
     let err = refused(&dialect, "f", "(fn [] 1)");
     assert!(err.contains("16"), "{err}");
 }
+
+mod stack_safety_tests {
+    use crate::ast::Pos;
+    use crate::macros::{expand_declaration, ExpansionLimits};
+    use crate::syntax::{Syntax, SyntaxKind};
+    use std::sync::Arc;
+
+    const STACK_BYTES: usize = 256 * 1024;
+    const DEEP: usize = 4_000;
+
+    fn pos() -> Pos {
+        Pos { line: 1, col: 1 }
+    }
+
+    fn sym(name: &str) -> Syntax {
+        Syntax::new(SyntaxKind::Symbol(Arc::from(name)), pos())
+    }
+
+    fn key(name: &str) -> Syntax {
+        Syntax::new(SyntaxKind::Key(Arc::from(name)), pos())
+    }
+
+    fn int(n: i64) -> Syntax {
+        Syntax::new(SyntaxKind::Int(n), pos())
+    }
+
+    fn list(items: Vec<Syntax>) -> Syntax {
+        Syntax::new(SyntaxKind::List(items), pos())
+    }
+
+    fn vec_syn(items: Vec<Syntax>) -> Syntax {
+        Syntax::new(SyntaxKind::Vector(items), pos())
+    }
+
+    fn map_syn(entries: Vec<(Syntax, Syntax)>) -> Syntax {
+        Syntax::new(SyntaxKind::Map(entries), pos())
+    }
+
+    fn quote(inner: Syntax) -> Syntax {
+        Syntax::new(SyntaxKind::Quote(Box::new(inner)), pos())
+    }
+
+    fn run_on_small_stack<F: FnOnce() + Send + 'static>(f: F) {
+        std::thread::Builder::new()
+            .stack_size(STACK_BYTES)
+            .spawn(f)
+            .expect("spawn thread")
+            .join()
+            .expect("thread completed without overflow or panic");
+    }
+
+    fn wide_limits() -> ExpansionLimits {
+        ExpansionLimits {
+            max_depth: 128,
+            max_nodes: usize::MAX,
+            max_nesting: usize::MAX,
+        }
+    }
+
+    #[test]
+    fn given_deeply_nested_syntax_when_expanded_on_256_kib_stack_then_it_succeeds() {
+        run_on_small_stack(|| {
+            let def = list(vec![
+                sym("defsyntax"),
+                sym("id_m"),
+                list(vec![vec_syn(vec![sym("?x")]), sym("?x")]),
+            ]);
+            let mut body = list(vec![sym("id_m"), int(42)]);
+            for _ in 0..DEEP {
+                body = vec_syn(vec![body]);
+            }
+            let expanded = expand_declaration(&[], &[def], body, wide_limits())
+                .expect("deep syntax expansion succeeds");
+            let mut cur = &expanded;
+            for _ in 0..DEEP {
+                let SyntaxKind::Vector(elems) = &cur.kind else {
+                    panic!("expected nested vector");
+                };
+                assert_eq!(elems.len(), 1);
+                cur = &elems[0];
+            }
+            assert_eq!(cur.kind, SyntaxKind::Int(42));
+        });
+    }
+
+    #[test]
+    fn given_deeply_nested_pattern_when_compiled_and_matched_on_256_kib_stack_then_it_succeeds() {
+        run_on_small_stack(|| {
+            let mut pat = sym("?x");
+            let mut arg = int(7);
+            for i in 0..DEEP {
+                match i % 3 {
+                    0 => {
+                        pat = vec_syn(vec![pat]);
+                        arg = vec_syn(vec![arg]);
+                    }
+                    1 => {
+                        pat = quote(pat);
+                        arg = quote(arg);
+                    }
+                    _ => {
+                        pat = map_syn(vec![(key(":k"), pat)]);
+                        arg = map_syn(vec![(key(":k"), arg)]);
+                    }
+                }
+            }
+            let def = list(vec![
+                sym("defsyntax"),
+                sym("unwrap"),
+                list(vec![vec_syn(vec![pat]), sym("?x")]),
+            ]);
+            let call = list(vec![sym("unwrap"), arg]);
+            let expanded = expand_declaration(&[], &[def], call, wide_limits())
+                .expect("deep pattern match succeeds");
+            assert_eq!(expanded.kind, SyntaxKind::Int(7));
+        });
+    }
+
+    #[test]
+    fn given_deeply_nested_ellipsis_pattern_when_matched_and_instantiated_on_256_kib_stack_then_it_succeeds(
+    ) {
+        run_on_small_stack(|| {
+            let depth = 2_000;
+            let mut pat = sym("?x");
+            let mut tmpl = sym("?x");
+            let mut arg = int(9);
+            for _ in 0..depth {
+                pat = vec_syn(vec![pat, sym("...")]);
+                tmpl = vec_syn(vec![tmpl, sym("...")]);
+                arg = vec_syn(vec![arg]);
+            }
+            let def = list(vec![
+                sym("defsyntax"),
+                sym("deep_rep"),
+                list(vec![vec_syn(vec![pat]), tmpl]),
+            ]);
+            let call = list(vec![sym("deep_rep"), arg]);
+            let expanded = expand_declaration(&[], &[def], call, wide_limits())
+                .expect("deep ellipsis expansion succeeds");
+            let mut cur = &expanded;
+            for _ in 0..depth {
+                let SyntaxKind::Vector(elems) = &cur.kind else {
+                    panic!("expected nested vector");
+                };
+                assert_eq!(elems.len(), 1);
+                cur = &elems[0];
+            }
+            assert_eq!(cur.kind, SyntaxKind::Int(9));
+        });
+    }
+
+    #[test]
+    fn given_deeply_nested_hygiene_template_and_arg_when_expanded_on_256_kib_stack_then_it_succeeds(
+    ) {
+        run_on_small_stack(|| {
+            let mut tmpl = sym("?v");
+            for _ in 0..DEEP {
+                tmpl = list(vec![sym("let"), vec_syn(vec![sym("tmp"), int(1)]), tmpl]);
+            }
+            let mut arg = int(5);
+            for _ in 0..DEEP {
+                arg = vec_syn(vec![arg]);
+            }
+            let def = list(vec![
+                sym("defsyntax"),
+                sym("wrap_let"),
+                list(vec![vec_syn(vec![sym("?v")]), tmpl]),
+            ]);
+            let call = list(vec![sym("wrap_let"), arg]);
+            let expanded = expand_declaration(&[], &[def], call, wide_limits())
+                .expect("deep hygiene template succeeds");
+            let mut cur = &expanded;
+            for _ in 0..DEEP {
+                let SyntaxKind::List(items) = &cur.kind else {
+                    panic!("expected let list");
+                };
+                assert_eq!(items.len(), 3);
+                cur = &items[2];
+            }
+            for _ in 0..DEEP {
+                let SyntaxKind::Vector(elems) = &cur.kind else {
+                    panic!("expected arg vector");
+                };
+                assert_eq!(elems.len(), 1);
+                cur = &elems[0];
+            }
+            assert_eq!(cur.kind, SyntaxKind::Int(5));
+        });
+    }
+
+    #[test]
+    fn given_deeply_nested_match_pattern_when_expanded_on_256_kib_stack_then_it_succeeds() {
+        run_on_small_stack(|| {
+            let mut pat = sym("leaf");
+            for _ in 0..DEEP {
+                pat = list(vec![sym("some"), pat]);
+            }
+            let tmpl = list(vec![sym("match"), sym("?x"), pat, sym("leaf")]);
+            let def = list(vec![
+                sym("defsyntax"),
+                sym("deep_match"),
+                list(vec![vec_syn(vec![sym("?x")]), tmpl]),
+            ]);
+            let call = list(vec![sym("deep_match"), int(1)]);
+            let expanded = expand_declaration(&[], &[def], call, wide_limits())
+                .expect("deep match pattern succeeds");
+            let SyntaxKind::List(items) = &expanded.kind else {
+                panic!("expected match list");
+            };
+            assert_eq!(items.len(), 4);
+            let SyntaxKind::Symbol(body_sym) = &items[3].kind else {
+                panic!("expected renamed leaf symbol");
+            };
+            assert!(body_sym.starts_with("leaf__m"), "got {body_sym}");
+        });
+    }
+}

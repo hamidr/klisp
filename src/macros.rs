@@ -42,15 +42,56 @@ struct MacroDef {
     diag_source: Option<Arc<str>>,
 }
 
+#[derive(Clone, Copy)]
+struct PatId(u32);
+
+#[derive(Clone, Copy)]
+struct SeqId(u32);
+
+struct PatArena {
+    elems: Vec<PatElem>,
+    seqs: Vec<SeqPattern>,
+}
+
+impl PatArena {
+    fn new() -> Self {
+        Self {
+            elems: Vec::new(),
+            seqs: Vec::new(),
+        }
+    }
+
+    fn alloc_elem(&mut self, elem: PatElem) -> PatId {
+        let id = PatId(self.elems.len() as u32);
+        self.elems.push(elem);
+        id
+    }
+
+    fn alloc_seq(&mut self, seq: SeqPattern) -> SeqId {
+        let id = SeqId(self.seqs.len() as u32);
+        self.seqs.push(seq);
+        id
+    }
+
+    fn elem(&self, id: PatId) -> &PatElem {
+        &self.elems[id.0 as usize]
+    }
+
+    fn seq(&self, id: SeqId) -> &SeqPattern {
+        &self.seqs[id.0 as usize]
+    }
+}
+
 struct Rule {
-    pattern: SeqPattern,
+    arena: PatArena,
+    pattern: SeqId,
     template: Syntax,
 }
 
 struct SeqPattern {
-    prefix: Vec<PatElem>,
-    repeat: Option<Box<PatElem>>,
-    suffix: Vec<PatElem>,
+    prefix: Vec<PatId>,
+    repeat: Option<PatId>,
+    suffix: Vec<PatId>,
 }
 
 enum PatElem {
@@ -64,20 +105,42 @@ enum PatElem {
     Str(Arc<str>),
     Unit,
     Nil,
-    Quote(Box<PatElem>),
-    List(SeqPattern),
-    Vector(SeqPattern),
-    Set(SeqPattern),
-    Map(Vec<(PatElem, PatElem)>),
+    Quote(PatId),
+    List(SeqId),
+    Vector(SeqId),
+    Set(SeqId),
+    Map(Vec<(PatId, PatId)>),
 }
 
-#[derive(Clone)]
-enum Binding {
+#[derive(Clone, Copy)]
+struct BindingId(u32);
+
+enum BindingNode {
     One(Syntax),
-    Many(Vec<Binding>),
+    Many(Vec<BindingId>),
 }
 
-type Bindings = HashMap<Arc<str>, Binding>;
+struct BindingArena {
+    nodes: Vec<BindingNode>,
+}
+
+impl BindingArena {
+    fn new() -> Self {
+        Self { nodes: Vec::new() }
+    }
+
+    fn alloc(&mut self, node: BindingNode) -> BindingId {
+        let id = BindingId(self.nodes.len() as u32);
+        self.nodes.push(node);
+        id
+    }
+
+    fn get(&self, id: BindingId) -> &BindingNode {
+        &self.nodes[id.0 as usize]
+    }
+}
+
+type Bindings = HashMap<Arc<str>, BindingId>;
 
 struct Expander<'a> {
     prelude_macros: &'a HashMap<Arc<str>, MacroDef>,
@@ -185,7 +248,11 @@ impl PreludeMacros {
     }
 
     pub(crate) fn names(&self) -> BTreeSet<String> {
-        self.defs.keys().map(|name| name.to_string()).collect()
+        let mut out = BTreeSet::new();
+        for name in self.defs.keys() {
+            out.insert(name.to_string());
+        }
+        out
     }
 }
 
@@ -246,8 +313,7 @@ pub(crate) fn expand_reserving<'a>(
         next_id: 0,
         used_names,
     };
-    let locals = HashSet::new();
-    expand_node(form, &locals, 0, &mut state)
+    expand_root(form, &mut state)
 }
 
 fn is_pat_var(name: &str) -> bool {
@@ -258,24 +324,25 @@ fn is_ellipsis(node: &Syntax) -> bool {
     matches!(&node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "...")
 }
 
-fn collect_symbols(node: &Syntax, out: &mut HashSet<Arc<str>>) {
-    match &node.kind {
-        SyntaxKind::Symbol(s) => {
-            out.insert(Arc::clone(s));
-        }
-        SyntaxKind::Quote(inner) => collect_symbols(inner, out),
-        SyntaxKind::List(xs) | SyntaxKind::Vector(xs) | SyntaxKind::Set(xs) => {
-            for x in xs {
-                collect_symbols(x, out);
+fn collect_symbols(root: &Syntax, out: &mut HashSet<Arc<str>>) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            SyntaxKind::Symbol(s) => {
+                out.insert(Arc::clone(s));
             }
-        }
-        SyntaxKind::Map(entries) => {
-            for (k, v) in entries {
-                collect_symbols(k, out);
-                collect_symbols(v, out);
+            SyntaxKind::Quote(inner) => stack.push(inner),
+            SyntaxKind::List(xs) | SyntaxKind::Vector(xs) | SyntaxKind::Set(xs) => {
+                stack.extend(xs.iter().rev());
             }
+            SyntaxKind::Map(entries) => {
+                for (k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -346,194 +413,511 @@ fn parse_rule(macro_name: &str, node: &Syntax) -> Result<Rule, Diagnostic> {
         ));
     };
     let mut seen = HashSet::new();
-    let pattern = compile_seq_pattern(pat_elems, &mut seen)?;
+    let mut arena = PatArena::new();
+    let pattern = compile_seq_pattern(pat_elems, &mut seen, &mut arena)?;
     Ok(Rule {
+        arena,
         pattern,
         template: tmpl_node.clone(),
     })
 }
 
+#[derive(Clone, Copy)]
+enum PatSeqWrap {
+    Root,
+    List,
+    Vector,
+    Set,
+}
+
+enum CompileFrame<'a> {
+    Seq {
+        wrap: PatSeqWrap,
+        nodes: &'a [Syntax],
+        idx: usize,
+        prefix: Vec<PatId>,
+        repeat: Option<PatId>,
+        suffix: Vec<PatId>,
+    },
+    Quote,
+    Map {
+        entries: &'a [(Syntax, Syntax)],
+        idx: usize,
+        pending_key: Option<PatId>,
+        pairs: Vec<(PatId, PatId)>,
+    },
+}
+
+fn enter_compile_elem<'a>(
+    mut node: &'a Syntax,
+    seen: &mut HashSet<Arc<str>>,
+    arena: &mut PatArena,
+    frames: &mut Vec<CompileFrame<'a>>,
+) -> Result<Option<PatId>, Diagnostic> {
+    loop {
+        let elem = match &node.kind {
+            SyntaxKind::Symbol(s) if is_pat_var(s) => {
+                if !seen.insert(Arc::clone(s)) {
+                    return Err(Diagnostic::new(
+                        format!("duplicate pattern variable `{s}` in defsyntax rule"),
+                        node.pos,
+                    ));
+                }
+                PatElem::Var(Arc::clone(s))
+            }
+            SyntaxKind::Symbol(s) => PatElem::Symbol(Arc::clone(s)),
+            SyntaxKind::Key(k) => PatElem::Key(Arc::clone(k)),
+            SyntaxKind::Int(n) => PatElem::Int(*n),
+            SyntaxKind::Float(x) => PatElem::Float(x.to_bits()),
+            SyntaxKind::Bool(b) => PatElem::Bool(*b),
+            SyntaxKind::Char(c) => PatElem::Char(*c),
+            SyntaxKind::Str(s) => PatElem::Str(Arc::clone(s)),
+            SyntaxKind::Unit => PatElem::Unit,
+            SyntaxKind::Nil => PatElem::Nil,
+            SyntaxKind::Quote(inner) => {
+                frames.push(CompileFrame::Quote);
+                node = inner;
+                continue;
+            }
+            SyntaxKind::List(xs) => {
+                frames.push(CompileFrame::Seq {
+                    wrap: PatSeqWrap::List,
+                    nodes: xs,
+                    idx: 0,
+                    prefix: Vec::new(),
+                    repeat: None,
+                    suffix: Vec::new(),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Vector(xs) => {
+                frames.push(CompileFrame::Seq {
+                    wrap: PatSeqWrap::Vector,
+                    nodes: xs,
+                    idx: 0,
+                    prefix: Vec::new(),
+                    repeat: None,
+                    suffix: Vec::new(),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Set(xs) => {
+                frames.push(CompileFrame::Seq {
+                    wrap: PatSeqWrap::Set,
+                    nodes: xs,
+                    idx: 0,
+                    prefix: Vec::new(),
+                    repeat: None,
+                    suffix: Vec::new(),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Map(entries) => {
+                frames.push(CompileFrame::Map {
+                    entries,
+                    idx: 0,
+                    pending_key: None,
+                    pairs: Vec::with_capacity(entries.len()),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Unsupported => {
+                return Err(Diagnostic::new(
+                    "this literal is not supported in a defsyntax pattern",
+                    node.pos,
+                ));
+            }
+        };
+        return Ok(Some(arena.alloc_elem(elem)));
+    }
+}
+
 fn compile_seq_pattern(
     nodes: &[Syntax],
     seen: &mut HashSet<Arc<str>>,
-) -> Result<SeqPattern, Diagnostic> {
-    let mut prefix = Vec::new();
-    let mut repeat: Option<Box<PatElem>> = None;
-    let mut suffix = Vec::new();
-    for node in nodes {
-        if is_ellipsis(node) {
-            if repeat.is_some() {
-                return Err(Diagnostic::new(
-                    "a pattern sequence may contain at most one `...`",
-                    node.pos,
-                ));
+    arena: &mut PatArena,
+) -> Result<SeqId, Diagnostic> {
+    let mut frames = vec![CompileFrame::Seq {
+        wrap: PatSeqWrap::Root,
+        nodes,
+        idx: 0,
+        prefix: Vec::new(),
+        repeat: None,
+        suffix: Vec::new(),
+    }];
+    let mut pending: Option<PatId> = None;
+
+    loop {
+        if let Some(mut pat_id) = pending.take() {
+            loop {
+                match frames.last_mut().expect("parent frame") {
+                    CompileFrame::Seq {
+                        prefix,
+                        repeat,
+                        suffix,
+                        ..
+                    } => {
+                        if repeat.is_some() {
+                            suffix.push(pat_id);
+                        } else {
+                            prefix.push(pat_id);
+                        }
+                        break;
+                    }
+                    CompileFrame::Quote => {
+                        frames.pop();
+                        pat_id = arena.alloc_elem(PatElem::Quote(pat_id));
+                    }
+                    CompileFrame::Map {
+                        pending_key,
+                        pairs,
+                        idx,
+                        ..
+                    } => {
+                        if let Some(key_id) = pending_key.take() {
+                            pairs.push((key_id, pat_id));
+                            *idx += 1;
+                        } else {
+                            *pending_key = Some(pat_id);
+                        }
+                        break;
+                    }
+                }
             }
-            let Some(prev) = prefix.pop() else {
-                return Err(Diagnostic::new(
-                    "ellipsis `...` must follow a pattern element",
-                    node.pos,
-                ));
-            };
-            repeat = Some(Box::new(prev));
+        }
+
+        let next_node = match frames.last_mut().expect("active frame") {
+            CompileFrame::Seq {
+                nodes,
+                idx,
+                prefix,
+                repeat,
+                ..
+            } => {
+                let mut found = None;
+                while *idx < nodes.len() {
+                    let node = &nodes[*idx];
+                    *idx += 1;
+                    if is_ellipsis(node) {
+                        if repeat.is_some() {
+                            return Err(Diagnostic::new(
+                                "a pattern sequence may contain at most one `...`",
+                                node.pos,
+                            ));
+                        }
+                        let Some(prev) = prefix.pop() else {
+                            return Err(Diagnostic::new(
+                                "ellipsis `...` must follow a pattern element",
+                                node.pos,
+                            ));
+                        };
+                        *repeat = Some(prev);
+                        continue;
+                    }
+                    found = Some(node);
+                    break;
+                }
+                found
+            }
+            CompileFrame::Map {
+                entries,
+                idx,
+                pending_key,
+                ..
+            } => {
+                if *idx < entries.len() {
+                    if pending_key.is_some() {
+                        Some(&entries[*idx].1)
+                    } else {
+                        Some(&entries[*idx].0)
+                    }
+                } else {
+                    None
+                }
+            }
+            CompileFrame::Quote => unreachable!("quote frames resolve via pending"),
+        };
+
+        if let Some(cur) = next_node {
+            pending = enter_compile_elem(cur, seen, arena, &mut frames)?;
             continue;
         }
-        let elem = compile_pat_elem(node, seen)?;
-        if repeat.is_some() {
-            suffix.push(elem);
-        } else {
-            prefix.push(elem);
-        }
-    }
-    Ok(SeqPattern {
-        prefix,
-        repeat,
-        suffix,
-    })
-}
 
-fn compile_pat_elem(node: &Syntax, seen: &mut HashSet<Arc<str>>) -> Result<PatElem, Diagnostic> {
-    match &node.kind {
-        SyntaxKind::Symbol(s) if is_pat_var(s) => {
-            if !seen.insert(Arc::clone(s)) {
-                return Err(Diagnostic::new(
-                    format!("duplicate pattern variable `{s}` in defsyntax rule"),
-                    node.pos,
-                ));
+        match frames.pop().expect("finished frame") {
+            CompileFrame::Seq {
+                wrap,
+                prefix,
+                repeat,
+                suffix,
+                ..
+            } => {
+                let seq_id = arena.alloc_seq(SeqPattern {
+                    prefix,
+                    repeat,
+                    suffix,
+                });
+                let elem = match wrap {
+                    PatSeqWrap::Root => return Ok(seq_id),
+                    PatSeqWrap::List => PatElem::List(seq_id),
+                    PatSeqWrap::Vector => PatElem::Vector(seq_id),
+                    PatSeqWrap::Set => PatElem::Set(seq_id),
+                };
+                pending = Some(arena.alloc_elem(elem));
             }
-            Ok(PatElem::Var(Arc::clone(s)))
-        }
-        SyntaxKind::Symbol(s) => Ok(PatElem::Symbol(Arc::clone(s))),
-        SyntaxKind::Key(k) => Ok(PatElem::Key(Arc::clone(k))),
-        SyntaxKind::Int(n) => Ok(PatElem::Int(*n)),
-        SyntaxKind::Float(x) => Ok(PatElem::Float(x.to_bits())),
-        SyntaxKind::Bool(b) => Ok(PatElem::Bool(*b)),
-        SyntaxKind::Char(c) => Ok(PatElem::Char(*c)),
-        SyntaxKind::Str(s) => Ok(PatElem::Str(Arc::clone(s))),
-        SyntaxKind::Unit => Ok(PatElem::Unit),
-        SyntaxKind::Nil => Ok(PatElem::Nil),
-        SyntaxKind::Quote(inner) => Ok(PatElem::Quote(Box::new(compile_pat_elem(inner, seen)?))),
-        SyntaxKind::List(xs) => Ok(PatElem::List(compile_seq_pattern(xs, seen)?)),
-        SyntaxKind::Vector(xs) => Ok(PatElem::Vector(compile_seq_pattern(xs, seen)?)),
-        SyntaxKind::Set(xs) => Ok(PatElem::Set(compile_seq_pattern(xs, seen)?)),
-        SyntaxKind::Map(entries) => {
-            let mut pairs = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                pairs.push((compile_pat_elem(k, seen)?, compile_pat_elem(v, seen)?));
+            CompileFrame::Map { pairs, .. } => {
+                pending = Some(arena.alloc_elem(PatElem::Map(pairs)));
             }
-            Ok(PatElem::Map(pairs))
+            CompileFrame::Quote => unreachable!("quote frames resolve via pending"),
         }
-        SyntaxKind::Unsupported => Err(Diagnostic::new(
-            "this literal is not supported in a defsyntax pattern",
-            node.pos,
-        )),
     }
 }
 
-fn collect_pat_vars(elem: &PatElem, out: &mut Vec<Arc<str>>) {
-    match elem {
-        PatElem::Var(v) => out.push(Arc::clone(v)),
-        PatElem::Quote(inner) => collect_pat_vars(inner, out),
-        PatElem::List(s) | PatElem::Vector(s) | PatElem::Set(s) => collect_seq_vars(s, out),
-        PatElem::Map(entries) => {
-            for (k, v) in entries {
-                collect_pat_vars(k, out);
-                collect_pat_vars(v, out);
+fn collect_pat_vars(arena: &PatArena, root: PatId, out: &mut Vec<Arc<str>>) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        match arena.elem(id) {
+            PatElem::Var(v) => out.push(Arc::clone(v)),
+            PatElem::Quote(inner) => stack.push(*inner),
+            PatElem::List(s) | PatElem::Vector(s) | PatElem::Set(s) => {
+                let seq = arena.seq(*s);
+                stack.extend(seq.suffix.iter().rev().copied());
+                if let Some(rep) = seq.repeat {
+                    stack.push(rep);
+                }
+                stack.extend(seq.prefix.iter().rev().copied());
             }
+            PatElem::Map(entries) => {
+                for &(k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
-fn collect_seq_vars(seq: &SeqPattern, out: &mut Vec<Arc<str>>) {
-    for p in &seq.prefix {
-        collect_pat_vars(p, out);
-    }
-    if let Some(rep) = &seq.repeat {
-        collect_pat_vars(rep, out);
-    }
-    for p in &seq.suffix {
-        collect_pat_vars(p, out);
-    }
+enum MatchFrame<'a> {
+    Pairs {
+        pats: &'a [PatId],
+        nodes: &'a [Syntax],
+        idx: usize,
+    },
+    MapPairs {
+        pats: &'a [(PatId, PatId)],
+        nodes: &'a [(Syntax, Syntax)],
+        idx: usize,
+        val_next: bool,
+    },
+    Repeat {
+        rep: PatId,
+        mid: &'a [Syntax],
+        idx: usize,
+        vars: Vec<Arc<str>>,
+        acc: HashMap<Arc<str>, Vec<BindingId>>,
+        parent_env: Option<Bindings>,
+    },
 }
 
-fn match_seq(pat: &SeqPattern, nodes: &[Syntax], env: &mut Bindings) -> bool {
-    let Some(rep) = &pat.repeat else {
+fn push_match_seq<'a>(
+    arena: &'a PatArena,
+    seq_id: SeqId,
+    nodes: &'a [Syntax],
+    frames: &mut Vec<MatchFrame<'a>>,
+) -> bool {
+    let pat = arena.seq(seq_id);
+    let Some(rep) = pat.repeat else {
         if nodes.len() != pat.prefix.len() {
             return false;
         }
-        return pat
-            .prefix
-            .iter()
-            .zip(nodes)
-            .all(|(p, n)| match_elem(p, n, env));
+        if !pat.prefix.is_empty() {
+            frames.push(MatchFrame::Pairs {
+                pats: &pat.prefix,
+                nodes,
+                idx: 0,
+            });
+        }
+        return true;
     };
     let min_len = pat.prefix.len() + pat.suffix.len();
     if nodes.len() < min_len {
         return false;
     }
-    for (p, n) in pat.prefix.iter().zip(&nodes[..pat.prefix.len()]) {
-        if !match_elem(p, n, env) {
-            return false;
-        }
-    }
     let suffix_start = nodes.len() - pat.suffix.len();
-    for (p, n) in pat.suffix.iter().zip(&nodes[suffix_start..]) {
-        if !match_elem(p, n, env) {
-            return false;
-        }
-    }
     let mid = &nodes[pat.prefix.len()..suffix_start];
     let mut vars = Vec::new();
-    collect_pat_vars(rep, &mut vars);
-    let mut acc: HashMap<Arc<str>, Vec<Binding>> = vars
-        .iter()
-        .map(|v| (Arc::clone(v), Vec::with_capacity(mid.len())))
-        .collect();
-    for item in mid {
-        let mut sub = Bindings::new();
-        if !match_elem(rep, item, &mut sub) {
-            return false;
-        }
-        for v in &vars {
-            if let Some(b) = sub.remove(v) {
-                acc.get_mut(v).expect("pre-populated").push(b);
-            }
-        }
+    collect_pat_vars(arena, rep, &mut vars);
+    let mut acc = HashMap::with_capacity(vars.len());
+    for v in &vars {
+        acc.insert(Arc::clone(v), Vec::with_capacity(mid.len()));
     }
-    for (v, list) in acc {
-        env.insert(v, Binding::Many(list));
+    frames.push(MatchFrame::Repeat {
+        rep,
+        mid,
+        idx: 0,
+        vars,
+        acc,
+        parent_env: None,
+    });
+    if !pat.suffix.is_empty() {
+        frames.push(MatchFrame::Pairs {
+            pats: &pat.suffix,
+            nodes: &nodes[suffix_start..],
+            idx: 0,
+        });
+    }
+    if !pat.prefix.is_empty() {
+        frames.push(MatchFrame::Pairs {
+            pats: &pat.prefix,
+            nodes: &nodes[..pat.prefix.len()],
+            idx: 0,
+        });
     }
     true
 }
 
-fn match_elem(pat: &PatElem, node: &Syntax, env: &mut Bindings) -> bool {
-    match (pat, &node.kind) {
-        (PatElem::Var(v), _) => {
-            env.insert(Arc::clone(v), Binding::One(node.clone()));
-            true
+fn match_single_elem<'a>(
+    arena: &'a PatArena,
+    mut pat_id: PatId,
+    mut node: &'a Syntax,
+    env: &mut Bindings,
+    bindings: &mut BindingArena,
+    frames: &mut Vec<MatchFrame<'a>>,
+) -> bool {
+    loop {
+        match (arena.elem(pat_id), &node.kind) {
+            (PatElem::Var(v), _) => {
+                let bid = bindings.alloc(BindingNode::One(node.clone()));
+                env.insert(Arc::clone(v), bid);
+                return true;
+            }
+            (PatElem::Symbol(a), SyntaxKind::Symbol(b)) => return a == b,
+            (PatElem::Key(a), SyntaxKind::Key(b)) => return a == b,
+            (PatElem::Int(a), SyntaxKind::Int(b)) => return a == b,
+            (PatElem::Float(a), SyntaxKind::Float(b)) => return *a == b.to_bits(),
+            (PatElem::Bool(a), SyntaxKind::Bool(b)) => return a == b,
+            (PatElem::Char(a), SyntaxKind::Char(b)) => return a == b,
+            (PatElem::Str(a), SyntaxKind::Str(b)) => return a == b,
+            (PatElem::Unit, SyntaxKind::Unit) => return true,
+            (PatElem::Nil, SyntaxKind::Nil) => return true,
+            (PatElem::Quote(p), SyntaxKind::Quote(n)) => {
+                pat_id = *p;
+                node = n;
+            }
+            (PatElem::List(p), SyntaxKind::List(n))
+            | (PatElem::Vector(p), SyntaxKind::Vector(n))
+            | (PatElem::Set(p), SyntaxKind::Set(n)) => {
+                return push_match_seq(arena, *p, n, frames);
+            }
+            (PatElem::Map(pe), SyntaxKind::Map(ne)) => {
+                if pe.len() != ne.len() {
+                    return false;
+                }
+                if !pe.is_empty() {
+                    frames.push(MatchFrame::MapPairs {
+                        pats: pe,
+                        nodes: ne,
+                        idx: 0,
+                        val_next: false,
+                    });
+                }
+                return true;
+            }
+            _ => return false,
         }
-        (PatElem::Symbol(a), SyntaxKind::Symbol(b)) => a == b,
-        (PatElem::Key(a), SyntaxKind::Key(b)) => a == b,
-        (PatElem::Int(a), SyntaxKind::Int(b)) => a == b,
-        (PatElem::Float(a), SyntaxKind::Float(b)) => *a == b.to_bits(),
-        (PatElem::Bool(a), SyntaxKind::Bool(b)) => a == b,
-        (PatElem::Char(a), SyntaxKind::Char(b)) => a == b,
-        (PatElem::Str(a), SyntaxKind::Str(b)) => a == b,
-        (PatElem::Unit, SyntaxKind::Unit) => true,
-        (PatElem::Nil, SyntaxKind::Nil) => true,
-        (PatElem::Quote(p), SyntaxKind::Quote(n)) => match_elem(p, n, env),
-        (PatElem::List(p), SyntaxKind::List(n)) => match_seq(p, n, env),
-        (PatElem::Vector(p), SyntaxKind::Vector(n)) => match_seq(p, n, env),
-        (PatElem::Set(p), SyntaxKind::Set(n)) => match_seq(p, n, env),
-        (PatElem::Map(pe), SyntaxKind::Map(ne)) => {
-            pe.len() == ne.len()
-                && pe
-                    .iter()
-                    .zip(ne)
-                    .all(|((pk, pv), (nk, nv))| match_elem(pk, nk, env) && match_elem(pv, nv, env))
-        }
-        _ => false,
     }
+}
+
+fn match_seq(
+    arena: &PatArena,
+    seq_id: SeqId,
+    nodes: &[Syntax],
+    env: &mut Bindings,
+    bindings: &mut BindingArena,
+) -> bool {
+    let mut frames = Vec::new();
+    if !push_match_seq(arena, seq_id, nodes, &mut frames) {
+        return false;
+    }
+    while let Some(top) = frames.last_mut() {
+        match top {
+            MatchFrame::Pairs { pats, nodes, idx } => {
+                if *idx >= pats.len() {
+                    frames.pop();
+                    continue;
+                }
+                let pat = pats[*idx];
+                let node = &nodes[*idx];
+                *idx += 1;
+                if !match_single_elem(arena, pat, node, env, bindings, &mut frames) {
+                    return false;
+                }
+            }
+            MatchFrame::MapPairs {
+                pats,
+                nodes,
+                idx,
+                val_next,
+            } => {
+                if *idx >= pats.len() {
+                    frames.pop();
+                    continue;
+                }
+                let (pat, node) = if *val_next {
+                    let i = *idx;
+                    *idx += 1;
+                    *val_next = false;
+                    (pats[i].1, &nodes[i].1)
+                } else {
+                    *val_next = true;
+                    (pats[*idx].0, &nodes[*idx].0)
+                };
+                if !match_single_elem(arena, pat, node, env, bindings, &mut frames) {
+                    return false;
+                }
+            }
+            MatchFrame::Repeat {
+                rep,
+                mid,
+                idx,
+                vars,
+                acc,
+                parent_env,
+            } => {
+                if parent_env.is_none() {
+                    *parent_env = Some(std::mem::take(env));
+                } else {
+                    for v in vars.iter() {
+                        if let Some(b) = env.remove(v) {
+                            acc.get_mut(v).expect("pre-populated").push(b);
+                        }
+                    }
+                    env.clear();
+                }
+                if *idx < mid.len() {
+                    let rep_pat = *rep;
+                    let item = &mid[*idx];
+                    *idx += 1;
+                    if !match_single_elem(arena, rep_pat, item, env, bindings, &mut frames) {
+                        return false;
+                    }
+                } else {
+                    let MatchFrame::Repeat {
+                        acc, parent_env, ..
+                    } = frames.pop().expect("repeat frame")
+                    else {
+                        unreachable!();
+                    };
+                    *env = parent_env.expect("saved parent env");
+                    for (v, list) in acc {
+                        let bid = bindings.alloc(BindingNode::Many(list));
+                        env.insert(v, bid);
+                    }
+                }
+            }
+        }
+    }
+    true
 }
 
 fn is_hint_prefix(node: &Syntax) -> Option<bool> {
@@ -545,254 +929,72 @@ fn is_hint_prefix(node: &Syntax) -> Option<bool> {
     None
 }
 
-fn hygiene_node(
-    node: &Syntax,
-    renames: &HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
-    state: &mut Expander,
-) -> Syntax {
-    match &node.kind {
-        SyntaxKind::Symbol(s) => {
-            if is_pat_var(s) {
-                node.clone()
-            } else if let Some(renamed) = renames.get(s) {
-                Syntax::new(SyntaxKind::Symbol(Arc::clone(renamed)), node.pos)
-            } else {
-                Syntax::with_origin(SyntaxKind::Symbol(Arc::clone(s)), node.pos, origin)
+type RenameMap = HashMap<Arc<str>, Arc<str>>;
+type RenameUndo = Vec<(Arc<str>, Option<Arc<str>>)>;
+
+fn push_rename(renames: &mut RenameMap, undo: &mut RenameUndo, name: Arc<str>, fresh: Arc<str>) {
+    let prev = renames.insert(Arc::clone(&name), fresh);
+    undo.push((name, prev));
+}
+
+fn unwind_renames(renames: &mut RenameMap, undo: &mut RenameUndo, mark: usize) {
+    while undo.len() > mark {
+        let (name, prev) = undo.pop().expect("undo entry");
+        match prev {
+            Some(old) => {
+                renames.insert(name, old);
             }
-        }
-        SyntaxKind::Quote(inner) => Syntax::new(
-            SyntaxKind::Quote(Box::new(hygiene_node(inner, renames, origin, state))),
-            node.pos,
-        ),
-        SyntaxKind::List(items) => hygiene_list(items, node.pos, renames, origin, state),
-        SyntaxKind::Vector(items) => Syntax::new(
-            SyntaxKind::Vector(
-                items
-                    .iter()
-                    .map(|n| hygiene_node(n, renames, origin, state))
-                    .collect(),
-            ),
-            node.pos,
-        ),
-        SyntaxKind::Set(items) => Syntax::new(
-            SyntaxKind::Set(
-                items
-                    .iter()
-                    .map(|n| hygiene_node(n, renames, origin, state))
-                    .collect(),
-            ),
-            node.pos,
-        ),
-        SyntaxKind::Map(entries) => Syntax::new(
-            SyntaxKind::Map(
-                entries
-                    .iter()
-                    .map(|(k, v)| {
-                        (
-                            hygiene_node(k, renames, origin, state),
-                            hygiene_node(v, renames, origin, state),
-                        )
-                    })
-                    .collect(),
-            ),
-            node.pos,
-        ),
-        _ => node.clone(),
-    }
-}
-
-fn hygiene_list(
-    items: &[Syntax],
-    pos: Pos,
-    renames: &HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
-    state: &mut Expander,
-) -> Syntax {
-    if let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) {
-        match head.as_ref() {
-            "fn" => return hygiene_fn(items, pos, renames, origin, state),
-            "let" => return hygiene_let(items, pos, renames, origin, state),
-            "loop" => return hygiene_loop(items, pos, renames, origin, state),
-            "match" | "recover" => return hygiene_match(items, pos, renames, origin, state),
-            _ => {}
-        }
-    }
-    Syntax::new(
-        SyntaxKind::List(
-            items
-                .iter()
-                .map(|n| hygiene_node(n, renames, origin, state))
-                .collect(),
-        ),
-        pos,
-    )
-}
-
-fn hygiene_fn(
-    items: &[Syntax],
-    pos: Pos,
-    renames: &HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
-    state: &mut Expander,
-) -> Syntax {
-    let mut out = Vec::with_capacity(items.len());
-    out.push(Syntax::with_origin(
-        items[0].kind.clone(),
-        items[0].pos,
-        origin,
-    ));
-    let mut idx = 1usize;
-    if let Some(node) = items.get(idx) {
-        if let Some(needs_next) = is_hint_prefix(node) {
-            out.push(node.clone());
-            idx += 1;
-            if needs_next {
-                if let Some(hint_arg) = items.get(idx) {
-                    out.push(hint_arg.clone());
-                    idx += 1;
-                }
+            None => {
+                renames.remove(&name);
             }
         }
     }
-    let mut inner = renames.clone();
-    if let Some(params_node) = items.get(idx) {
-        if let SyntaxKind::Vector(param_elems) = &params_node.kind {
-            let mut new_params = Vec::with_capacity(param_elems.len());
-            let mut p_idx = 0usize;
-            while p_idx < param_elems.len() {
-                let p = &param_elems[p_idx];
-                if let Some(needs_next) = is_hint_prefix(p) {
-                    new_params.push(p.clone());
-                    p_idx += 1;
-                    if needs_next && p_idx < param_elems.len() {
-                        new_params.push(param_elems[p_idx].clone());
-                        p_idx += 1;
-                    }
-                    continue;
-                }
-                new_params.push(hygiene_match_pat(p, &mut inner, origin, state));
-                p_idx += 1;
-            }
-            out.push(Syntax::new(SyntaxKind::Vector(new_params), params_node.pos));
-            idx += 1;
-        }
-    }
-    for rest in &items[idx..] {
-        out.push(hygiene_node(rest, &inner, origin, state));
-    }
-    Syntax::new(SyntaxKind::List(out), pos)
 }
 
-fn hygiene_let(
-    items: &[Syntax],
-    pos: Pos,
-    renames: &HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
-    state: &mut Expander,
-) -> Syntax {
-    let mut out = Vec::with_capacity(items.len());
-    out.push(Syntax::with_origin(
-        items[0].kind.clone(),
-        items[0].pos,
-        origin,
-    ));
-    let mut inner = renames.clone();
-    let mut idx = 1usize;
-    if let Some(binds_node) = items.get(1) {
-        if let SyntaxKind::Vector(binds) = &binds_node.kind {
-            let mut new_binds = Vec::with_capacity(binds.len());
-            let mut b_idx = 0usize;
-            while b_idx < binds.len() {
-                if is_ellipsis(&binds[b_idx]) {
-                    new_binds.push(binds[b_idx].clone());
-                    b_idx += 1;
-                    continue;
-                }
-                let pat = &binds[b_idx];
-                if b_idx + 1 < binds.len() {
-                    let val = hygiene_node(&binds[b_idx + 1], &inner, origin, state);
-                    let renamed_pat = hygiene_match_pat(pat, &mut inner, origin, state);
-                    new_binds.push(renamed_pat);
-                    new_binds.push(val);
-                    b_idx += 2;
-                } else {
-                    new_binds.push(hygiene_node(pat, &inner, origin, state));
-                    b_idx += 1;
-                }
-            }
-            out.push(Syntax::new(SyntaxKind::Vector(new_binds), binds_node.pos));
-            idx = 2;
-        }
-    }
-    for rest in &items[idx..] {
-        out.push(hygiene_node(rest, &inner, origin, state));
-    }
-    Syntax::new(SyntaxKind::List(out), pos)
+enum HygienePatFrame<'a> {
+    Vector {
+        pos: Pos,
+        children: &'a [Syntax],
+        idx: usize,
+        out: Vec<Syntax>,
+    },
+    CtorList {
+        pos: Pos,
+        children: &'a [Syntax],
+        idx: usize,
+        out: Vec<Syntax>,
+    },
+    RecordMap {
+        pos: Pos,
+        entries: &'a [(Syntax, Syntax)],
+        idx: usize,
+        pending_key: Option<Syntax>,
+        out: Vec<(Syntax, Syntax)>,
+    },
 }
 
-fn hygiene_loop(
-    items: &[Syntax],
-    pos: Pos,
-    renames: &HashMap<Arc<str>, Arc<str>>,
+fn enter_hygiene_pat<'a>(
+    pat: &'a Syntax,
+    renames: &mut RenameMap,
+    undo: &mut RenameUndo,
     origin: SymbolOrigin,
     state: &mut Expander,
-) -> Syntax {
-    hygiene_let(items, pos, renames, origin, state)
-}
-
-fn hygiene_match(
-    items: &[Syntax],
-    pos: Pos,
-    renames: &HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
-    state: &mut Expander,
-) -> Syntax {
-    let mut out = Vec::with_capacity(items.len());
-    out.push(Syntax::with_origin(
-        items[0].kind.clone(),
-        items[0].pos,
-        origin,
-    ));
-    if items.len() < 2 {
-        return Syntax::new(SyntaxKind::List(out), pos);
-    }
-    out.push(hygiene_node(&items[1], renames, origin, state));
-    let mut idx = 2usize;
-    while idx < items.len() {
-        if idx + 1 < items.len() && !is_ellipsis(&items[idx]) {
-            let mut arm_renames = renames.clone();
-            let pat = hygiene_match_pat(&items[idx], &mut arm_renames, origin, state);
-            let arm = hygiene_node(&items[idx + 1], &arm_renames, origin, state);
-            out.push(pat);
-            out.push(arm);
-            idx += 2;
-        } else {
-            out.push(hygiene_node(&items[idx], renames, origin, state));
-            idx += 1;
-        }
-    }
-    Syntax::new(SyntaxKind::List(out), pos)
-}
-
-fn hygiene_match_pat(
-    pat: &Syntax,
-    renames: &mut HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
-    state: &mut Expander,
-) -> Syntax {
+    frames: &mut Vec<HygienePatFrame<'a>>,
+) -> Option<Syntax> {
     match &pat.kind {
         SyntaxKind::Symbol(name) if is_hygiene_binder(name) => {
             let fresh = state.rename_binder(name, pat.pos);
-            renames.insert(Arc::clone(name), Arc::clone(&fresh));
-            Syntax::new(SyntaxKind::Symbol(fresh), pat.pos)
+            push_rename(renames, undo, Arc::clone(name), Arc::clone(&fresh));
+            Some(Syntax::new(SyntaxKind::Symbol(fresh), pat.pos))
         }
         SyntaxKind::Vector(children) => {
-            let mut out = Vec::with_capacity(children.len());
-            for child in children {
-                out.push(hygiene_match_pat(child, renames, origin, state));
-            }
-            Syntax::new(SyntaxKind::Vector(out), pat.pos)
+            frames.push(HygienePatFrame::Vector {
+                pos: pat.pos,
+                children,
+                idx: 0,
+                out: Vec::with_capacity(children.len()),
+            });
+            None
         }
         SyntaxKind::List(children)
             if matches!(
@@ -807,13 +1009,577 @@ fn hygiene_match_pat(
                 children[0].pos,
                 origin,
             ));
-            for child in &children[1..] {
-                out.push(hygiene_match_pat(child, renames, origin, state));
-            }
-            Syntax::new(SyntaxKind::List(out), pat.pos)
+            frames.push(HygienePatFrame::CtorList {
+                pos: pat.pos,
+                children: &children[1..],
+                idx: 0,
+                out,
+            });
+            None
         }
-        SyntaxKind::Map(entries) => hygiene_record_pat(entries, pat.pos, renames, origin, state),
-        _ => pat.clone(),
+        SyntaxKind::Map(entries) => {
+            frames.push(HygienePatFrame::RecordMap {
+                pos: pat.pos,
+                entries,
+                idx: 0,
+                pending_key: None,
+                out: Vec::with_capacity(entries.len()),
+            });
+            None
+        }
+        _ => Some(pat.clone()),
+    }
+}
+
+fn hygiene_match_pat(
+    pat: &Syntax,
+    renames: &mut RenameMap,
+    undo: &mut RenameUndo,
+    origin: SymbolOrigin,
+    state: &mut Expander,
+) -> Syntax {
+    let mut frames = Vec::new();
+    let mut pending = enter_hygiene_pat(pat, renames, undo, origin, state, &mut frames);
+
+    loop {
+        if let Some(syn) = pending.take() {
+            let Some(top) = frames.last_mut() else {
+                return syn;
+            };
+            match top {
+                HygienePatFrame::Vector { out, .. } | HygienePatFrame::CtorList { out, .. } => {
+                    out.push(syn);
+                }
+                HygienePatFrame::RecordMap {
+                    pending_key, out, ..
+                } => {
+                    let k = pending_key.take().expect("record pat key");
+                    out.push((k, syn));
+                }
+            }
+        }
+
+        let next = match frames.last_mut().expect("active pat frame") {
+            HygienePatFrame::Vector { children, idx, .. }
+            | HygienePatFrame::CtorList { children, idx, .. } => {
+                if *idx < children.len() {
+                    let c = &children[*idx];
+                    *idx += 1;
+                    Some(c)
+                } else {
+                    None
+                }
+            }
+            HygienePatFrame::RecordMap {
+                entries,
+                idx,
+                pending_key,
+                out,
+                ..
+            } => {
+                let mut found = None;
+                while *idx < entries.len() {
+                    let (k, v) = &entries[*idx];
+                    *idx += 1;
+                    if is_keys_keyword(k) {
+                        if let SyntaxKind::Vector(elems) = &v.kind {
+                            let mut kept = Vec::new();
+                            let mut rewritten = Vec::new();
+                            for elem in elems {
+                                if let SyntaxKind::Symbol(name) = &elem.kind {
+                                    if is_hygiene_binder(name) {
+                                        let fresh = state.rename_binder(name, elem.pos);
+                                        push_rename(
+                                            renames,
+                                            undo,
+                                            Arc::clone(name),
+                                            Arc::clone(&fresh),
+                                        );
+                                        rewritten.push((
+                                            Syntax::new(
+                                                SyntaxKind::Key(Arc::clone(name)),
+                                                elem.pos,
+                                            ),
+                                            Syntax::new(SyntaxKind::Symbol(fresh), elem.pos),
+                                        ));
+                                        continue;
+                                    }
+                                }
+                                kept.push(elem.clone());
+                            }
+                            if !kept.is_empty() {
+                                out.push((k.clone(), Syntax::new(SyntaxKind::Vector(kept), v.pos)));
+                            }
+                            out.extend(rewritten);
+                            continue;
+                        }
+                    }
+                    *pending_key = Some(k.clone());
+                    found = Some(v);
+                    break;
+                }
+                found
+            }
+        };
+
+        if let Some(child) = next {
+            pending = enter_hygiene_pat(child, renames, undo, origin, state, &mut frames);
+            continue;
+        }
+
+        pending = Some(match frames.pop().expect("finished pat frame") {
+            HygienePatFrame::Vector { pos, out, .. } => Syntax::new(SyntaxKind::Vector(out), pos),
+            HygienePatFrame::CtorList { pos, out, .. } => Syntax::new(SyntaxKind::List(out), pos),
+            HygienePatFrame::RecordMap { pos, out, .. } => Syntax::new(SyntaxKind::Map(out), pos),
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SeqKind {
+    List,
+    Vector,
+    Set,
+}
+
+impl SeqKind {
+    fn wrap(self, items: Vec<Syntax>, pos: Pos) -> Syntax {
+        let kind = match self {
+            SeqKind::List => SyntaxKind::List(items),
+            SeqKind::Vector => SyntaxKind::Vector(items),
+            SeqKind::Set => SyntaxKind::Set(items),
+        };
+        Syntax::new(kind, pos)
+    }
+}
+
+enum HygieneFrame<'a> {
+    Quote {
+        pos: Pos,
+    },
+    Seq {
+        kind: SeqKind,
+        pos: Pos,
+        items: &'a [Syntax],
+        idx: usize,
+        out: Vec<Syntax>,
+        undo_mark: Option<usize>,
+    },
+    Map {
+        pos: Pos,
+        entries: &'a [(Syntax, Syntax)],
+        idx: usize,
+        pending_key: Option<Syntax>,
+        out: Vec<(Syntax, Syntax)>,
+    },
+    LetBinds {
+        pos: Pos,
+        binds_pos: Pos,
+        binds: &'a [Syntax],
+        b_idx: usize,
+        pending_pat: Option<&'a Syntax>,
+        new_binds: Vec<Syntax>,
+        body: &'a [Syntax],
+        out: Vec<Syntax>,
+        undo_mark: usize,
+    },
+    Match {
+        pos: Pos,
+        items: &'a [Syntax],
+        idx: usize,
+        out: Vec<Syntax>,
+        arm_mark: Option<usize>,
+    },
+}
+
+fn enter_hygiene_list<'a>(
+    items: &'a [Syntax],
+    pos: Pos,
+    renames: &mut RenameMap,
+    undo: &mut RenameUndo,
+    origin: SymbolOrigin,
+    state: &mut Expander,
+    frames: &mut Vec<HygieneFrame<'a>>,
+) -> Option<Syntax> {
+    if let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) {
+        match head.as_ref() {
+            "fn" => {
+                let mut out = Vec::with_capacity(items.len());
+                out.push(Syntax::with_origin(
+                    items[0].kind.clone(),
+                    items[0].pos,
+                    origin,
+                ));
+                let mut idx = 1usize;
+                if let Some(node) = items.get(idx) {
+                    if let Some(needs_next) = is_hint_prefix(node) {
+                        out.push(node.clone());
+                        idx += 1;
+                        if needs_next {
+                            if let Some(hint_arg) = items.get(idx) {
+                                out.push(hint_arg.clone());
+                                idx += 1;
+                            }
+                        }
+                    }
+                }
+                let undo_mark = undo.len();
+                if let Some(params_node) = items.get(idx) {
+                    if let SyntaxKind::Vector(param_elems) = &params_node.kind {
+                        let mut new_params = Vec::with_capacity(param_elems.len());
+                        let mut p_idx = 0usize;
+                        while p_idx < param_elems.len() {
+                            let p = &param_elems[p_idx];
+                            if let Some(needs_next) = is_hint_prefix(p) {
+                                new_params.push(p.clone());
+                                p_idx += 1;
+                                if needs_next && p_idx < param_elems.len() {
+                                    new_params.push(param_elems[p_idx].clone());
+                                    p_idx += 1;
+                                }
+                                continue;
+                            }
+                            new_params.push(hygiene_match_pat(p, renames, undo, origin, state));
+                            p_idx += 1;
+                        }
+                        out.push(Syntax::new(SyntaxKind::Vector(new_params), params_node.pos));
+                        idx += 1;
+                    }
+                }
+                frames.push(HygieneFrame::Seq {
+                    kind: SeqKind::List,
+                    pos,
+                    items: &items[idx..],
+                    idx: 0,
+                    out,
+                    undo_mark: Some(undo_mark),
+                });
+                return None;
+            }
+            "let" | "loop" => {
+                let mut out = Vec::with_capacity(items.len());
+                out.push(Syntax::with_origin(
+                    items[0].kind.clone(),
+                    items[0].pos,
+                    origin,
+                ));
+                let undo_mark = undo.len();
+                if let Some(binds_node) = items.get(1) {
+                    if let SyntaxKind::Vector(binds) = &binds_node.kind {
+                        frames.push(HygieneFrame::LetBinds {
+                            pos,
+                            binds_pos: binds_node.pos,
+                            binds,
+                            b_idx: 0,
+                            pending_pat: None,
+                            new_binds: Vec::with_capacity(binds.len()),
+                            body: &items[2..],
+                            out,
+                            undo_mark,
+                        });
+                        return None;
+                    }
+                }
+                frames.push(HygieneFrame::Seq {
+                    kind: SeqKind::List,
+                    pos,
+                    items: &items[1..],
+                    idx: 0,
+                    out,
+                    undo_mark: Some(undo_mark),
+                });
+                return None;
+            }
+            "match" | "recover" => {
+                let mut out = Vec::with_capacity(items.len());
+                out.push(Syntax::with_origin(
+                    items[0].kind.clone(),
+                    items[0].pos,
+                    origin,
+                ));
+                if items.len() < 2 {
+                    return Some(Syntax::new(SyntaxKind::List(out), pos));
+                }
+                frames.push(HygieneFrame::Match {
+                    pos,
+                    items,
+                    idx: 1,
+                    out,
+                    arm_mark: None,
+                });
+                return None;
+            }
+            _ => {}
+        }
+    }
+    frames.push(HygieneFrame::Seq {
+        kind: SeqKind::List,
+        pos,
+        items,
+        idx: 0,
+        out: Vec::with_capacity(items.len()),
+        undo_mark: None,
+    });
+    None
+}
+
+fn enter_hygiene_node<'a>(
+    mut node: &'a Syntax,
+    renames: &mut RenameMap,
+    undo: &mut RenameUndo,
+    origin: SymbolOrigin,
+    state: &mut Expander,
+    frames: &mut Vec<HygieneFrame<'a>>,
+) -> Option<Syntax> {
+    loop {
+        match &node.kind {
+            SyntaxKind::Symbol(s) => {
+                return Some(if is_pat_var(s) {
+                    node.clone()
+                } else if let Some(renamed) = renames.get(s) {
+                    Syntax::new(SyntaxKind::Symbol(Arc::clone(renamed)), node.pos)
+                } else {
+                    Syntax::with_origin(SyntaxKind::Symbol(Arc::clone(s)), node.pos, origin)
+                });
+            }
+            SyntaxKind::Quote(inner) => {
+                frames.push(HygieneFrame::Quote { pos: node.pos });
+                node = inner;
+            }
+            SyntaxKind::List(items) => {
+                return enter_hygiene_list(items, node.pos, renames, undo, origin, state, frames);
+            }
+            SyntaxKind::Vector(items) => {
+                frames.push(HygieneFrame::Seq {
+                    kind: SeqKind::Vector,
+                    pos: node.pos,
+                    items,
+                    idx: 0,
+                    out: Vec::with_capacity(items.len()),
+                    undo_mark: None,
+                });
+                return None;
+            }
+            SyntaxKind::Set(items) => {
+                frames.push(HygieneFrame::Seq {
+                    kind: SeqKind::Set,
+                    pos: node.pos,
+                    items,
+                    idx: 0,
+                    out: Vec::with_capacity(items.len()),
+                    undo_mark: None,
+                });
+                return None;
+            }
+            SyntaxKind::Map(entries) => {
+                frames.push(HygieneFrame::Map {
+                    pos: node.pos,
+                    entries,
+                    idx: 0,
+                    pending_key: None,
+                    out: Vec::with_capacity(entries.len()),
+                });
+                return None;
+            }
+            _ => return Some(node.clone()),
+        }
+    }
+}
+
+fn hygiene_node(root: &Syntax, origin: SymbolOrigin, state: &mut Expander) -> Syntax {
+    let mut renames = RenameMap::new();
+    let mut undo = RenameUndo::new();
+    let mut frames = Vec::new();
+    let mut pending = enter_hygiene_node(root, &mut renames, &mut undo, origin, state, &mut frames);
+
+    loop {
+        if let Some(mut syn) = pending.take() {
+            loop {
+                let Some(top) = frames.last_mut() else {
+                    return syn;
+                };
+                match top {
+                    HygieneFrame::Quote { pos } => {
+                        let p = *pos;
+                        frames.pop();
+                        syn = Syntax::new(SyntaxKind::Quote(Box::new(syn)), p);
+                    }
+                    HygieneFrame::Seq { out, .. } => {
+                        out.push(syn);
+                        break;
+                    }
+                    HygieneFrame::Map {
+                        pending_key,
+                        out,
+                        idx,
+                        ..
+                    } => {
+                        if let Some(k) = pending_key.take() {
+                            out.push((k, syn));
+                            *idx += 1;
+                        } else {
+                            *pending_key = Some(syn);
+                        }
+                        break;
+                    }
+                    HygieneFrame::LetBinds {
+                        pending_pat,
+                        new_binds,
+                        ..
+                    } => {
+                        if let Some(pat) = pending_pat.take() {
+                            let renamed_pat =
+                                hygiene_match_pat(pat, &mut renames, &mut undo, origin, state);
+                            new_binds.push(renamed_pat);
+                            new_binds.push(syn);
+                        } else {
+                            new_binds.push(syn);
+                        }
+                        break;
+                    }
+                    HygieneFrame::Match { out, arm_mark, .. } => {
+                        out.push(syn);
+                        if let Some(mark) = arm_mark.take() {
+                            unwind_renames(&mut renames, &mut undo, mark);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let next = match frames.last_mut().expect("active hygiene frame") {
+            HygieneFrame::Seq { items, idx, .. } => {
+                if *idx < items.len() {
+                    let n = &items[*idx];
+                    *idx += 1;
+                    Some(n)
+                } else {
+                    None
+                }
+            }
+            HygieneFrame::Map {
+                entries,
+                idx,
+                pending_key,
+                ..
+            } => {
+                if *idx < entries.len() {
+                    if pending_key.is_some() {
+                        Some(&entries[*idx].1)
+                    } else {
+                        Some(&entries[*idx].0)
+                    }
+                } else {
+                    None
+                }
+            }
+            HygieneFrame::LetBinds {
+                binds,
+                b_idx,
+                pending_pat,
+                new_binds,
+                ..
+            } => {
+                let mut found = None;
+                while *b_idx < binds.len() {
+                    if is_ellipsis(&binds[*b_idx]) {
+                        new_binds.push(binds[*b_idx].clone());
+                        *b_idx += 1;
+                        continue;
+                    }
+                    if *b_idx + 1 < binds.len() {
+                        *pending_pat = Some(&binds[*b_idx]);
+                        let val = &binds[*b_idx + 1];
+                        *b_idx += 2;
+                        found = Some(val);
+                        break;
+                    }
+                    let pat = &binds[*b_idx];
+                    *b_idx += 1;
+                    found = Some(pat);
+                    break;
+                }
+                found
+            }
+            HygieneFrame::Match {
+                items,
+                idx,
+                out,
+                arm_mark,
+                ..
+            } => {
+                if *idx == 1 {
+                    *idx = 2;
+                    Some(&items[1])
+                } else if *idx < items.len() {
+                    if *idx + 1 < items.len() && !is_ellipsis(&items[*idx]) {
+                        let mark = undo.len();
+                        let pat =
+                            hygiene_match_pat(&items[*idx], &mut renames, &mut undo, origin, state);
+                        out.push(pat);
+                        *arm_mark = Some(mark);
+                        let arm = &items[*idx + 1];
+                        *idx += 2;
+                        Some(arm)
+                    } else {
+                        let item = &items[*idx];
+                        *idx += 1;
+                        Some(item)
+                    }
+                } else {
+                    None
+                }
+            }
+            HygieneFrame::Quote { .. } => unreachable!("quote frames resolve via pending"),
+        };
+
+        if let Some(child) = next {
+            pending =
+                enter_hygiene_node(child, &mut renames, &mut undo, origin, state, &mut frames);
+            continue;
+        }
+
+        match frames.pop().expect("finished hygiene frame") {
+            HygieneFrame::Seq {
+                kind,
+                pos,
+                out,
+                undo_mark,
+                ..
+            } => {
+                if let Some(mark) = undo_mark {
+                    unwind_renames(&mut renames, &mut undo, mark);
+                }
+                pending = Some(kind.wrap(out, pos));
+            }
+            HygieneFrame::Map { pos, out, .. } => {
+                pending = Some(Syntax::new(SyntaxKind::Map(out), pos));
+            }
+            HygieneFrame::LetBinds {
+                pos,
+                binds_pos,
+                new_binds,
+                body,
+                mut out,
+                undo_mark,
+                ..
+            } => {
+                out.push(Syntax::new(SyntaxKind::Vector(new_binds), binds_pos));
+                frames.push(HygieneFrame::Seq {
+                    kind: SeqKind::List,
+                    pos,
+                    items: body,
+                    idx: 0,
+                    out,
+                    undo_mark: Some(undo_mark),
+                });
+            }
+            HygieneFrame::Match { pos, out, .. } => {
+                pending = Some(Syntax::new(SyntaxKind::List(out), pos));
+            }
+            HygieneFrame::Quote { .. } => unreachable!("quote frames resolve via pending"),
+        }
     }
 }
 
@@ -829,331 +1595,575 @@ fn is_hygiene_binder(name: &str) -> bool {
     !is_pat_var(name) && name != "_" && name != "..." && !is_qualified_ctor(name)
 }
 
-fn hygiene_record_pat(
-    entries: &[(Syntax, Syntax)],
-    pos: Pos,
-    renames: &mut HashMap<Arc<str>, Arc<str>>,
-    origin: SymbolOrigin,
+enum CloneFrame<'a> {
+    Quote {
+        pos: Pos,
+        origin: SymbolOrigin,
+    },
+    Seq {
+        kind: SeqKind,
+        pos: Pos,
+        origin: SymbolOrigin,
+        items: &'a [Syntax],
+        idx: usize,
+        out: Vec<Syntax>,
+    },
+    Map {
+        pos: Pos,
+        origin: SymbolOrigin,
+        entries: &'a [(Syntax, Syntax)],
+        idx: usize,
+        pending_key: Option<Syntax>,
+        out: Vec<(Syntax, Syntax)>,
+    },
+}
+
+fn enter_clone_charged<'a>(
+    mut node: &'a Syntax,
+    macro_name: &str,
+    call_pos: Pos,
     state: &mut Expander,
-) -> Syntax {
-    let mut out = Vec::with_capacity(entries.len());
-    for (k, v) in entries {
-        if is_keys_keyword(k) {
-            if let SyntaxKind::Vector(elems) = &v.kind {
-                let mut kept = Vec::new();
-                let mut rewritten = Vec::new();
-                for elem in elems {
-                    if let SyntaxKind::Symbol(name) = &elem.kind {
-                        if is_hygiene_binder(name) {
-                            let fresh = state.rename_binder(name, elem.pos);
-                            renames.insert(Arc::clone(name), Arc::clone(&fresh));
-                            rewritten.push((
-                                Syntax::new(SyntaxKind::Key(Arc::clone(name)), elem.pos),
-                                Syntax::new(SyntaxKind::Symbol(fresh), elem.pos),
-                            ));
-                            continue;
-                        }
-                    }
-                    kept.push(elem.clone());
-                }
-                if !kept.is_empty() {
-                    out.push((k.clone(), Syntax::new(SyntaxKind::Vector(kept), v.pos)));
-                }
-                out.extend(rewritten);
-                continue;
+    frames: &mut Vec<CloneFrame<'a>>,
+) -> Result<Option<Syntax>, Diagnostic> {
+    loop {
+        state.charge_node(macro_name, call_pos)?;
+        match &node.kind {
+            SyntaxKind::Quote(inner) => {
+                frames.push(CloneFrame::Quote {
+                    pos: node.pos,
+                    origin: node.origin,
+                });
+                node = inner;
+            }
+            SyntaxKind::List(xs) => {
+                frames.push(CloneFrame::Seq {
+                    kind: SeqKind::List,
+                    pos: node.pos,
+                    origin: node.origin,
+                    items: xs,
+                    idx: 0,
+                    out: Vec::with_capacity(xs.len()),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Vector(xs) => {
+                frames.push(CloneFrame::Seq {
+                    kind: SeqKind::Vector,
+                    pos: node.pos,
+                    origin: node.origin,
+                    items: xs,
+                    idx: 0,
+                    out: Vec::with_capacity(xs.len()),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Set(xs) => {
+                frames.push(CloneFrame::Seq {
+                    kind: SeqKind::Set,
+                    pos: node.pos,
+                    origin: node.origin,
+                    items: xs,
+                    idx: 0,
+                    out: Vec::with_capacity(xs.len()),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Map(entries) => {
+                frames.push(CloneFrame::Map {
+                    pos: node.pos,
+                    origin: node.origin,
+                    entries,
+                    idx: 0,
+                    pending_key: None,
+                    out: Vec::with_capacity(entries.len()),
+                });
+                return Ok(None);
+            }
+            other => {
+                return Ok(Some(Syntax::with_origin(
+                    other.clone(),
+                    node.pos,
+                    node.origin,
+                )));
             }
         }
-        out.push((k.clone(), hygiene_match_pat(v, renames, origin, state)));
     }
-    Syntax::new(SyntaxKind::Map(out), pos)
 }
 
 fn clone_charged(
-    node: &Syntax,
+    root: &Syntax,
     macro_name: &str,
     call_pos: Pos,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
-    state.charge_node(macro_name, call_pos)?;
-    let kind = match &node.kind {
-        SyntaxKind::Quote(inner) => {
-            SyntaxKind::Quote(Box::new(clone_charged(inner, macro_name, call_pos, state)?))
-        }
-        SyntaxKind::List(xs) => SyntaxKind::List(
-            xs.iter()
-                .map(|x| clone_charged(x, macro_name, call_pos, state))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        SyntaxKind::Vector(xs) => SyntaxKind::Vector(
-            xs.iter()
-                .map(|x| clone_charged(x, macro_name, call_pos, state))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        SyntaxKind::Set(xs) => SyntaxKind::Set(
-            xs.iter()
-                .map(|x| clone_charged(x, macro_name, call_pos, state))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        SyntaxKind::Map(entries) => SyntaxKind::Map(
-            entries
-                .iter()
-                .map(|(k, v)| {
-                    Ok((
-                        clone_charged(k, macro_name, call_pos, state)?,
-                        clone_charged(v, macro_name, call_pos, state)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, Diagnostic>>()?,
-        ),
-        other => other.clone(),
-    };
-    Ok(Syntax::with_origin(kind, node.pos, node.origin))
-}
+    let mut frames = Vec::new();
+    let mut pending = enter_clone_charged(root, macro_name, call_pos, state, &mut frames)?;
 
-fn collect_template_many_vars(node: &Syntax, env: &Bindings, out: &mut HashSet<Arc<str>>) {
-    match &node.kind {
-        SyntaxKind::Symbol(s) if is_pat_var(s) => {
-            if matches!(env.get(s), Some(Binding::Many(_))) {
-                out.insert(Arc::clone(s));
+    loop {
+        if let Some(mut syn) = pending.take() {
+            loop {
+                let Some(top) = frames.last_mut() else {
+                    return Ok(syn);
+                };
+                match top {
+                    CloneFrame::Quote { pos, origin } => {
+                        let (p, o) = (*pos, *origin);
+                        frames.pop();
+                        syn = Syntax::with_origin(SyntaxKind::Quote(Box::new(syn)), p, o);
+                    }
+                    CloneFrame::Seq { out, .. } => {
+                        out.push(syn);
+                        break;
+                    }
+                    CloneFrame::Map {
+                        pending_key,
+                        out,
+                        idx,
+                        ..
+                    } => {
+                        if let Some(k) = pending_key.take() {
+                            out.push((k, syn));
+                            *idx += 1;
+                        } else {
+                            *pending_key = Some(syn);
+                        }
+                        break;
+                    }
+                }
             }
         }
-        SyntaxKind::Quote(inner) => collect_template_many_vars(inner, env, out),
-        SyntaxKind::List(xs) | SyntaxKind::Vector(xs) | SyntaxKind::Set(xs) => {
-            for x in xs {
-                collect_template_many_vars(x, env, out);
+
+        let next = match frames.last_mut().expect("active clone frame") {
+            CloneFrame::Seq { items, idx, .. } => {
+                if *idx < items.len() {
+                    let n = &items[*idx];
+                    *idx += 1;
+                    Some(n)
+                } else {
+                    None
+                }
             }
-        }
-        SyntaxKind::Map(entries) => {
-            for (k, v) in entries {
-                collect_template_many_vars(k, env, out);
-                collect_template_many_vars(v, env, out);
+            CloneFrame::Map {
+                entries,
+                idx,
+                pending_key,
+                ..
+            } => {
+                if *idx < entries.len() {
+                    if pending_key.is_some() {
+                        Some(&entries[*idx].1)
+                    } else {
+                        Some(&entries[*idx].0)
+                    }
+                } else {
+                    None
+                }
             }
+            CloneFrame::Quote { .. } => unreachable!("quote frames resolve via pending"),
+        };
+
+        if let Some(child) = next {
+            pending = enter_clone_charged(child, macro_name, call_pos, state, &mut frames)?;
+            continue;
         }
-        _ => {}
+
+        pending = Some(match frames.pop().expect("finished clone frame") {
+            CloneFrame::Seq {
+                kind,
+                pos,
+                origin,
+                out,
+                ..
+            } => {
+                let sk = match kind {
+                    SeqKind::List => SyntaxKind::List(out),
+                    SeqKind::Vector => SyntaxKind::Vector(out),
+                    SeqKind::Set => SyntaxKind::Set(out),
+                };
+                Syntax::with_origin(sk, pos, origin)
+            }
+            CloneFrame::Map {
+                pos, origin, out, ..
+            } => Syntax::with_origin(SyntaxKind::Map(out), pos, origin),
+            CloneFrame::Quote { .. } => unreachable!("quote frames resolve via pending"),
+        });
     }
 }
 
-fn instantiate_seq(
-    nodes: &[Syntax],
+fn collect_template_many_vars(
+    root: &Syntax,
     env: &Bindings,
+    bindings: &BindingArena,
+    out: &mut HashSet<Arc<str>>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match &node.kind {
+            SyntaxKind::Symbol(s) if is_pat_var(s) => {
+                if let Some(&bid) = env.get(s) {
+                    if matches!(bindings.get(bid), BindingNode::Many(_)) {
+                        out.insert(Arc::clone(s));
+                    }
+                }
+            }
+            SyntaxKind::Quote(inner) => stack.push(inner),
+            SyntaxKind::List(xs) | SyntaxKind::Vector(xs) | SyntaxKind::Set(xs) => {
+                stack.extend(xs.iter().rev());
+            }
+            SyntaxKind::Map(entries) => {
+                for (k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct ActiveEllipsis<'a> {
+    tmpl: &'a Syntax,
+    repeated: Vec<Arc<str>>,
+    next_k: usize,
+    count: usize,
+    env_mark: usize,
+}
+
+enum InstFrame<'a> {
+    Quote {
+        origin: SymbolOrigin,
+    },
+    Seq {
+        kind: SeqKind,
+        origin: SymbolOrigin,
+        nodes: &'a [Syntax],
+        idx: usize,
+        active: Option<ActiveEllipsis<'a>>,
+        out: Vec<Syntax>,
+    },
+    Map {
+        origin: SymbolOrigin,
+        entries: &'a [(Syntax, Syntax)],
+        idx: usize,
+        pending_key: Option<Syntax>,
+        out: Vec<(Syntax, Syntax)>,
+    },
+}
+
+fn apply_ellipsis_step(
+    repeated: &[Arc<str>],
+    k: usize,
+    env: &mut Bindings,
+    env_undo: &mut Vec<(Arc<str>, BindingId)>,
+    bindings: &BindingArena,
+) {
+    for var in repeated {
+        if let Some(&old_id) = env.get(var) {
+            if let BindingNode::Many(items) = bindings.get(old_id) {
+                env_undo.push((Arc::clone(var), old_id));
+                env.insert(Arc::clone(var), items[k]);
+            }
+        }
+    }
+}
+
+fn unwind_env(env: &mut Bindings, env_undo: &mut Vec<(Arc<str>, BindingId)>, mark: usize) {
+    while env_undo.len() > mark {
+        let (var, old_id) = env_undo.pop().expect("env undo");
+        env.insert(var, old_id);
+    }
+}
+
+fn enter_instantiate<'a>(
+    mut tmpl: &'a Syntax,
+    env: &Bindings,
+    bindings: &BindingArena,
     macro_name: &str,
     call_pos: Pos,
     state: &mut Expander,
-) -> Result<Vec<Syntax>, Diagnostic> {
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    while idx < nodes.len() {
-        if idx + 1 < nodes.len() && is_ellipsis(&nodes[idx + 1]) {
-            let tmpl = &nodes[idx];
-            let mut repeated = HashSet::new();
-            collect_template_many_vars(tmpl, env, &mut repeated);
-            if repeated.is_empty() {
-                return Err(Diagnostic::new(
-                    format!("macro `{macro_name}` uses `...` without a repeated pattern variable"),
+    frames: &mut Vec<InstFrame<'a>>,
+) -> Result<Option<Syntax>, Diagnostic> {
+    loop {
+        if let SyntaxKind::Symbol(s) = &tmpl.kind {
+            if is_pat_var(s) {
+                return match env.get(s).map(|&id| bindings.get(id)) {
+                    Some(BindingNode::One(val)) => {
+                        Ok(Some(clone_charged(val, macro_name, call_pos, state)?))
+                    }
+                    Some(BindingNode::Many(_)) => Err(Diagnostic::new(
+                        format!("macro `{macro_name}` uses repeated variable `{s}` without `...`"),
+                        call_pos,
+                    )),
+                    None => Err(Diagnostic::new(
+                        format!("macro `{macro_name}` references unbound pattern variable `{s}`"),
+                        call_pos,
+                    )),
+                };
+            }
+        }
+        state.charge_node(macro_name, call_pos)?;
+        match &tmpl.kind {
+            SyntaxKind::Quote(inner) => {
+                frames.push(InstFrame::Quote {
+                    origin: tmpl.origin,
+                });
+                tmpl = inner;
+            }
+            SyntaxKind::List(xs) => {
+                frames.push(InstFrame::Seq {
+                    kind: SeqKind::List,
+                    origin: tmpl.origin,
+                    nodes: xs,
+                    idx: 0,
+                    active: None,
+                    out: Vec::new(),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Vector(xs) => {
+                frames.push(InstFrame::Seq {
+                    kind: SeqKind::Vector,
+                    origin: tmpl.origin,
+                    nodes: xs,
+                    idx: 0,
+                    active: None,
+                    out: Vec::new(),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Set(xs) => {
+                frames.push(InstFrame::Seq {
+                    kind: SeqKind::Set,
+                    origin: tmpl.origin,
+                    nodes: xs,
+                    idx: 0,
+                    active: None,
+                    out: Vec::new(),
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Map(entries) => {
+                frames.push(InstFrame::Map {
+                    origin: tmpl.origin,
+                    entries,
+                    idx: 0,
+                    pending_key: None,
+                    out: Vec::with_capacity(entries.len()),
+                });
+                return Ok(None);
+            }
+            other => {
+                return Ok(Some(Syntax::with_origin(
+                    other.clone(),
                     call_pos,
-                ));
+                    tmpl.origin,
+                )));
             }
-            let mut rep_len: Option<usize> = None;
-            for var in &repeated {
-                if let Some(Binding::Many(items)) = env.get(var) {
-                    match rep_len {
-                        None => rep_len = Some(items.len()),
-                        Some(n) if n != items.len() => {
-                            return Err(Diagnostic::new(
-                                format!(
-                                    "macro `{macro_name}` has mismatched repetition lengths for `...`"
-                                ),
-                                call_pos,
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let count = rep_len.unwrap_or(0);
-            for k in 0..count {
-                let mut sub_env = Bindings::with_capacity(env.len());
-                for (name, binding) in env {
-                    if repeated.contains(name) {
-                        if let Binding::Many(items) = binding {
-                            sub_env.insert(Arc::clone(name), items[k].clone());
-                        }
-                    } else {
-                        sub_env.insert(Arc::clone(name), binding.clone());
-                    }
-                }
-                out.push(instantiate_node(
-                    tmpl, &sub_env, macro_name, call_pos, state,
-                )?);
-            }
-            idx += 2;
-            continue;
         }
-        if is_ellipsis(&nodes[idx]) {
-            return Err(Diagnostic::new(
-                format!("macro `{macro_name}` has misplaced `...` in template"),
-                call_pos,
-            ));
-        }
-        out.push(instantiate_node(
-            &nodes[idx],
-            env,
-            macro_name,
-            call_pos,
-            state,
-        )?);
-        idx += 1;
     }
-    Ok(out)
 }
 
 fn instantiate_node(
-    tmpl: &Syntax,
-    env: &Bindings,
+    root: &Syntax,
+    env: &mut Bindings,
+    bindings: &BindingArena,
     macro_name: &str,
     call_pos: Pos,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
-    if let SyntaxKind::Symbol(s) = &tmpl.kind {
-        if is_pat_var(s) {
-            return match env.get(s) {
-                Some(Binding::One(val)) => clone_charged(val, macro_name, call_pos, state),
-                Some(Binding::Many(_)) => Err(Diagnostic::new(
-                    format!("macro `{macro_name}` uses repeated variable `{s}` without `...`"),
-                    call_pos,
-                )),
-                None => Err(Diagnostic::new(
-                    format!("macro `{macro_name}` references unbound pattern variable `{s}`"),
-                    call_pos,
-                )),
-            };
-        }
-    }
-    state.charge_node(macro_name, call_pos)?;
-    let kind = match &tmpl.kind {
-        SyntaxKind::Quote(inner) => SyntaxKind::Quote(Box::new(instantiate_node(
-            inner, env, macro_name, call_pos, state,
-        )?)),
-        SyntaxKind::List(xs) => {
-            SyntaxKind::List(instantiate_seq(xs, env, macro_name, call_pos, state)?)
-        }
-        SyntaxKind::Vector(xs) => {
-            SyntaxKind::Vector(instantiate_seq(xs, env, macro_name, call_pos, state)?)
-        }
-        SyntaxKind::Set(xs) => {
-            SyntaxKind::Set(instantiate_seq(xs, env, macro_name, call_pos, state)?)
-        }
-        SyntaxKind::Map(entries) => {
-            let mut pairs = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                pairs.push((
-                    instantiate_node(k, env, macro_name, call_pos, state)?,
-                    instantiate_node(v, env, macro_name, call_pos, state)?,
-                ));
+    let mut env_undo = Vec::new();
+    let mut frames = Vec::new();
+    let mut pending = enter_instantiate(
+        root,
+        env,
+        bindings,
+        macro_name,
+        call_pos,
+        state,
+        &mut frames,
+    )?;
+
+    loop {
+        if let Some(mut syn) = pending.take() {
+            loop {
+                let Some(top) = frames.last_mut() else {
+                    return Ok(syn);
+                };
+                match top {
+                    InstFrame::Quote { origin } => {
+                        let o = *origin;
+                        frames.pop();
+                        syn = Syntax::with_origin(SyntaxKind::Quote(Box::new(syn)), call_pos, o);
+                    }
+                    InstFrame::Seq { active, out, .. } => {
+                        out.push(syn);
+                        if let Some(ell) = active.as_ref() {
+                            unwind_env(env, &mut env_undo, ell.env_mark);
+                        }
+                        break;
+                    }
+                    InstFrame::Map {
+                        pending_key,
+                        out,
+                        idx,
+                        ..
+                    } => {
+                        if let Some(k) = pending_key.take() {
+                            out.push((k, syn));
+                            *idx += 1;
+                        } else {
+                            *pending_key = Some(syn);
+                        }
+                        break;
+                    }
+                }
             }
-            SyntaxKind::Map(pairs)
         }
-        other => other.clone(),
-    };
-    Ok(Syntax::with_origin(kind, call_pos, tmpl.origin))
+
+        let next = match frames.last_mut().expect("active inst frame") {
+            InstFrame::Seq {
+                nodes, idx, active, ..
+            } => {
+                let mut found = None;
+                if let Some(ell) = active.as_mut() {
+                    if ell.next_k < ell.count {
+                        let k = ell.next_k;
+                        ell.next_k += 1;
+                        apply_ellipsis_step(&ell.repeated, k, env, &mut env_undo, bindings);
+                        found = Some(ell.tmpl);
+                    } else {
+                        *active = None;
+                    }
+                }
+                if found.is_none() {
+                    while *idx < nodes.len() {
+                        if *idx + 1 < nodes.len() && is_ellipsis(&nodes[*idx + 1]) {
+                            let tmpl = &nodes[*idx];
+                            let mut repeated_set = HashSet::new();
+                            collect_template_many_vars(tmpl, env, bindings, &mut repeated_set);
+                            if repeated_set.is_empty() {
+                                return Err(Diagnostic::new(
+                                    format!(
+                                        "macro `{macro_name}` uses `...` without a repeated pattern variable"
+                                    ),
+                                    call_pos,
+                                ));
+                            }
+                            let repeated: Vec<Arc<str>> = repeated_set.into_iter().collect();
+                            let mut rep_len: Option<usize> = None;
+                            for var in &repeated {
+                                if let Some(&bid) = env.get(var) {
+                                    if let BindingNode::Many(items) = bindings.get(bid) {
+                                        match rep_len {
+                                            None => rep_len = Some(items.len()),
+                                            Some(n) if n != items.len() => {
+                                                return Err(Diagnostic::new(
+                                                    format!(
+                                                        "macro `{macro_name}` has mismatched repetition lengths for `...`"
+                                                    ),
+                                                    call_pos,
+                                                ));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            let count = rep_len.unwrap_or(0);
+                            *idx += 2;
+                            if count == 0 {
+                                continue;
+                            }
+                            let env_mark = env_undo.len();
+                            apply_ellipsis_step(&repeated, 0, env, &mut env_undo, bindings);
+                            *active = Some(ActiveEllipsis {
+                                tmpl,
+                                repeated,
+                                next_k: 1,
+                                count,
+                                env_mark,
+                            });
+                            found = Some(tmpl);
+                            break;
+                        }
+                        if is_ellipsis(&nodes[*idx]) {
+                            return Err(Diagnostic::new(
+                                format!("macro `{macro_name}` has misplaced `...` in template"),
+                                call_pos,
+                            ));
+                        }
+                        let node = &nodes[*idx];
+                        *idx += 1;
+                        found = Some(node);
+                        break;
+                    }
+                }
+                found
+            }
+            InstFrame::Map {
+                entries,
+                idx,
+                pending_key,
+                ..
+            } => {
+                if *idx < entries.len() {
+                    if pending_key.is_some() {
+                        Some(&entries[*idx].1)
+                    } else {
+                        Some(&entries[*idx].0)
+                    }
+                } else {
+                    None
+                }
+            }
+            InstFrame::Quote { .. } => unreachable!("quote frames resolve via pending"),
+        };
+
+        if let Some(child) = next {
+            pending = enter_instantiate(
+                child,
+                env,
+                bindings,
+                macro_name,
+                call_pos,
+                state,
+                &mut frames,
+            )?;
+            continue;
+        }
+
+        pending = Some(match frames.pop().expect("finished inst frame") {
+            InstFrame::Seq {
+                kind, origin, out, ..
+            } => {
+                let sk = match kind {
+                    SeqKind::List => SyntaxKind::List(out),
+                    SeqKind::Vector => SyntaxKind::Vector(out),
+                    SeqKind::Set => SyntaxKind::Set(out),
+                };
+                Syntax::with_origin(sk, call_pos, origin)
+            }
+            InstFrame::Map { origin, out, .. } => {
+                Syntax::with_origin(SyntaxKind::Map(out), call_pos, origin)
+            }
+            InstFrame::Quote { .. } => unreachable!("quote frames resolve via pending"),
+        });
+    }
 }
 
 type LocalSet = HashSet<(Arc<str>, SymbolOrigin)>;
+type LocalUndo = Vec<(Arc<str>, SymbolOrigin)>;
 
-fn expand_seq(
-    items: Vec<Syntax>,
-    locals: &LocalSet,
-    depth: usize,
-    state: &mut Expander,
-) -> Result<Vec<Syntax>, Diagnostic> {
-    items
-        .into_iter()
-        .map(|item| expand_node(item, locals, depth, state))
-        .collect()
+fn insert_local(locals: &mut LocalSet, undo: &mut LocalUndo, key: (Arc<str>, SymbolOrigin)) {
+    if locals.insert(key.clone()) {
+        undo.push(key);
+    }
 }
 
-fn expand_node(
-    node: Syntax,
-    locals: &LocalSet,
-    depth: usize,
-    state: &mut Expander,
-) -> Result<Syntax, Diagnostic> {
-    let compound = matches!(
-        node.kind,
-        SyntaxKind::Quote(_)
-            | SyntaxKind::List(_)
-            | SyntaxKind::Vector(_)
-            | SyntaxKind::Set(_)
-            | SyntaxKind::Map(_)
-    );
-    if !compound {
-        return Ok(node);
-    }
-    if state.nesting >= state.limits.max_nesting {
-        return Err(Diagnostic::new(
-            format!(
-                "macro expansion nests deeper than {} levels",
-                state.limits.max_nesting
-            ),
-            node.pos,
-        ));
-    }
-    state.nesting += 1;
-    let out = expand_compound(node, locals, depth, state);
-    state.nesting -= 1;
-    out
-}
-
-fn expand_compound(
-    node: Syntax,
-    locals: &LocalSet,
-    depth: usize,
-    state: &mut Expander,
-) -> Result<Syntax, Diagnostic> {
-    let pos = node.pos;
-    let origin = node.origin;
-    match node.into_kind() {
-        SyntaxKind::Quote(inner) => {
-            let inner_pos = inner.pos;
-            let inner_origin = inner.origin;
-            let expanded_inner = match inner.into_kind() {
-                SyntaxKind::List(elems) => Syntax::with_origin(
-                    SyntaxKind::List(expand_seq(elems, locals, depth, state)?),
-                    inner_pos,
-                    inner_origin,
-                ),
-                other => expand_node(
-                    Syntax::with_origin(other, inner_pos, inner_origin),
-                    locals,
-                    depth,
-                    state,
-                )?,
-            };
-            Ok(Syntax::new(
-                SyntaxKind::Quote(Box::new(expanded_inner)),
-                pos,
-            ))
-        }
-        SyntaxKind::List(items) => expand_list(items, pos, locals, depth, state),
-        SyntaxKind::Vector(items) => Ok(Syntax::new(
-            SyntaxKind::Vector(expand_seq(items, locals, depth, state)?),
-            pos,
-        )),
-        SyntaxKind::Set(items) => Ok(Syntax::new(
-            SyntaxKind::Set(expand_seq(items, locals, depth, state)?),
-            pos,
-        )),
-        SyntaxKind::Map(entries) => {
-            let mut pairs = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                pairs.push((
-                    expand_node(k, locals, depth, state)?,
-                    expand_node(v, locals, depth, state)?,
-                ));
-            }
-            Ok(Syntax::new(SyntaxKind::Map(pairs), pos))
-        }
-        other => Ok(Syntax::with_origin(other, pos, origin)),
+fn unwind_locals(locals: &mut LocalSet, undo: &mut LocalUndo, mark: usize) {
+    while undo.len() > mark {
+        let key = undo.pop().expect("local undo");
+        locals.remove(&key);
     }
 }
 
@@ -1189,43 +2199,11 @@ fn lookup_macro(
     }
 }
 
-fn expand_list(
-    items: Vec<Syntax>,
-    pos: Pos,
-    locals: &LocalSet,
-    depth: usize,
-    state: &mut Expander,
-) -> Result<Syntax, Diagnostic> {
-    if let Some(first) = items.first() {
-        if let SyntaxKind::Symbol(head) = &first.kind {
-            if matches!(head.as_ref(), "syntax/text" | "syntax/line") {
-                return Ok(Syntax::new(SyntaxKind::List(items), pos));
-            }
-            let head = Arc::clone(head);
-            let origin = first.origin;
-            if let Some(table) = lookup_macro(&head, origin, locals, state) {
-                return expand_macro_call(&head, table, &items[1..], pos, locals, depth, state);
-            }
-            match head.as_ref() {
-                "fn" => return expand_fn(items, pos, locals, depth, state),
-                "let" | "loop" => return expand_let(items, pos, locals, depth, state),
-                "match" | "recover" => return expand_match(items, pos, locals, depth, state),
-                _ => {}
-            }
-        }
-    }
-    Ok(Syntax::new(
-        SyntaxKind::List(expand_seq(items, locals, depth, state)?),
-        pos,
-    ))
-}
-
-fn expand_macro_call(
+fn expand_macro_once(
     name: &Arc<str>,
     table: MacroTable,
     args: &[Syntax],
     pos: Pos,
-    locals: &LocalSet,
     depth: usize,
     state: &mut Expander,
 ) -> Result<Syntax, Diagnostic> {
@@ -1253,65 +2231,514 @@ fn expand_macro_call(
         let mut found = None;
         for rule in &def.rules {
             let mut env = Bindings::new();
-            if match_seq(&rule.pattern, args, &mut env) {
-                found = Some((rule.template.clone(), env));
+            let mut bindings = BindingArena::new();
+            if match_seq(&rule.arena, rule.pattern, args, &mut env, &mut bindings) {
+                found = Some((rule.template.clone(), env, bindings));
                 break;
             }
         }
         (template_origin, found)
     };
-    let Some((template, env)) = matched else {
+    let Some((template, mut env, bindings)) = matched else {
         return Err(Diagnostic::new(
             format!("no rule of macro `{name}` matches this call"),
             pos,
         ));
     };
-    let hygienic = hygiene_node(&template, &HashMap::new(), template_origin, state);
+    let hygienic = hygiene_node(&template, template_origin, state);
     if let Some(refused) = state.reserved_binder.take() {
         return Err(refused);
     }
-    let instantiated = instantiate_node(&hygienic, &env, name, pos, state)?;
-    state.nesting -= 1;
-    let out = expand_node(instantiated, locals, depth + 1, state);
-    state.nesting += 1;
-    out
+    instantiate_node(&hygienic, &mut env, &bindings, name, pos, state)
 }
 
-fn expand_fn(
+enum ExpandFrame {
+    MacroResult {
+        saved_depth: usize,
+    },
+    Quote {
+        pos: Pos,
+    },
+    QuotedList {
+        pos: Pos,
+        inner_pos: Pos,
+        inner_origin: SymbolOrigin,
+        remaining: std::vec::IntoIter<Syntax>,
+        out: Vec<Syntax>,
+    },
+    Seq {
+        kind: SeqKind,
+        pos: Pos,
+        remaining: std::vec::IntoIter<Syntax>,
+        out: Vec<Syntax>,
+        locals_mark: Option<usize>,
+    },
+    Map {
+        pos: Pos,
+        remaining: std::vec::IntoIter<(Syntax, Syntax)>,
+        pending_key: Option<Syntax>,
+        pending_val: Option<Syntax>,
+        out: Vec<(Syntax, Syntax)>,
+    },
+    LetBinds {
+        pos: Pos,
+        bpos: Pos,
+        remaining_binds: std::vec::IntoIter<Syntax>,
+        pending_pat: Option<Syntax>,
+        new_binds: Vec<Syntax>,
+        body: std::vec::IntoIter<Syntax>,
+        out: Vec<Syntax>,
+        locals_mark: usize,
+    },
+    Match {
+        pos: Pos,
+        remaining: std::vec::IntoIter<Syntax>,
+        out: Vec<Syntax>,
+        arm_mark: Option<usize>,
+    },
+}
+
+enum EnterStep {
+    Done(Syntax),
+    FramePushed,
+    Continue(Syntax),
+}
+
+fn enter_expand_list(
     items: Vec<Syntax>,
     pos: Pos,
-    locals: &LocalSet,
-    depth: usize,
+    locals: &mut LocalSet,
+    locals_undo: &mut LocalUndo,
+    depth: &mut usize,
     state: &mut Expander,
-) -> Result<Syntax, Diagnostic> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut iter = items.into_iter();
-    out.push(iter.next().expect("fn head"));
-    let mut inner = locals.clone();
-    if let Some(next) = iter.next() {
-        if let Some(needs_next) = is_hint_prefix(&next) {
-            out.push(next);
-            if needs_next {
-                if let Some(hint_arg) = iter.next() {
-                    out.push(hint_arg);
+    frames: &mut Vec<ExpandFrame>,
+) -> Result<EnterStep, Diagnostic> {
+    if let Some(first) = items.first() {
+        if let SyntaxKind::Symbol(head) = &first.kind {
+            if matches!(head.as_ref(), "syntax/text" | "syntax/line") {
+                state.nesting -= 1;
+                return Ok(EnterStep::Done(Syntax::new(SyntaxKind::List(items), pos)));
+            }
+            let head = Arc::clone(head);
+            let origin = first.origin;
+            if let Some(table) = lookup_macro(&head, origin, locals, state) {
+                state.nesting -= 1;
+                let instantiated =
+                    expand_macro_once(&head, table, &items[1..], pos, *depth, state)?;
+                frames.push(ExpandFrame::MacroResult {
+                    saved_depth: *depth,
+                });
+                *depth += 1;
+                return Ok(EnterStep::Continue(instantiated));
+            }
+            match head.as_ref() {
+                "fn" => {
+                    let mut out = Vec::with_capacity(items.len());
+                    let mut iter = items.into_iter();
+                    out.push(iter.next().expect("fn head"));
+                    let locals_mark = locals_undo.len();
+                    if let Some(next) = iter.next() {
+                        if let Some(needs_next) = is_hint_prefix(&next) {
+                            out.push(next);
+                            if needs_next {
+                                if let Some(hint_arg) = iter.next() {
+                                    out.push(hint_arg);
+                                }
+                            }
+                            if let Some(params_node) = iter.next() {
+                                collect_fn_params(&params_node, locals, locals_undo);
+                                out.push(params_node);
+                            }
+                        } else {
+                            collect_fn_params(&next, locals, locals_undo);
+                            out.push(next);
+                        }
+                    }
+                    frames.push(ExpandFrame::Seq {
+                        kind: SeqKind::List,
+                        pos,
+                        remaining: iter,
+                        out,
+                        locals_mark: Some(locals_mark),
+                    });
+                    return Ok(EnterStep::FramePushed);
                 }
+                "let" | "loop" => {
+                    let mut out = Vec::with_capacity(items.len());
+                    let mut iter = items.into_iter();
+                    out.push(iter.next().expect("let or loop head"));
+                    let locals_mark = locals_undo.len();
+                    if let Some(binds_node) = iter.next() {
+                        let bpos = binds_node.pos;
+                        let borigin = binds_node.origin;
+                        match binds_node.into_kind() {
+                            SyntaxKind::Vector(binds) => {
+                                let len = binds.len();
+                                frames.push(ExpandFrame::LetBinds {
+                                    pos,
+                                    bpos,
+                                    remaining_binds: binds.into_iter(),
+                                    pending_pat: None,
+                                    new_binds: Vec::with_capacity(len),
+                                    body: iter,
+                                    out,
+                                    locals_mark,
+                                });
+                                return Ok(EnterStep::FramePushed);
+                            }
+                            other => {
+                                let mut remaining = Vec::with_capacity(1 + iter.len());
+                                remaining.push(Syntax::with_origin(other, bpos, borigin));
+                                remaining.extend(iter);
+                                frames.push(ExpandFrame::Seq {
+                                    kind: SeqKind::List,
+                                    pos,
+                                    remaining: remaining.into_iter(),
+                                    out,
+                                    locals_mark: Some(locals_mark),
+                                });
+                                return Ok(EnterStep::FramePushed);
+                            }
+                        }
+                    }
+                    frames.push(ExpandFrame::Seq {
+                        kind: SeqKind::List,
+                        pos,
+                        remaining: iter,
+                        out,
+                        locals_mark: Some(locals_mark),
+                    });
+                    return Ok(EnterStep::FramePushed);
+                }
+                "match" | "recover" => {
+                    let mut out = Vec::with_capacity(items.len());
+                    let mut iter = items.into_iter();
+                    out.push(iter.next().expect("match head"));
+                    if let Some(scrutinee) = iter.next() {
+                        frames.push(ExpandFrame::Match {
+                            pos,
+                            remaining: iter,
+                            out,
+                            arm_mark: None,
+                        });
+                        return Ok(EnterStep::Continue(scrutinee));
+                    }
+                    state.nesting -= 1;
+                    return Ok(EnterStep::Done(Syntax::new(SyntaxKind::List(out), pos)));
+                }
+                _ => {}
             }
-            if let Some(params_node) = iter.next() {
-                collect_fn_params(&params_node, &mut inner);
-                out.push(params_node);
-            }
-        } else {
-            collect_fn_params(&next, &mut inner);
-            out.push(next);
         }
     }
-    for rest in iter {
-        out.push(expand_node(rest, &inner, depth, state)?);
-    }
-    Ok(Syntax::new(SyntaxKind::List(out), pos))
+    let len = items.len();
+    frames.push(ExpandFrame::Seq {
+        kind: SeqKind::List,
+        pos,
+        remaining: items.into_iter(),
+        out: Vec::with_capacity(len),
+        locals_mark: None,
+    });
+    Ok(EnterStep::FramePushed)
 }
 
-fn collect_fn_params(params_node: &Syntax, locals: &mut LocalSet) {
+fn enter_expand_node(
+    mut node: Syntax,
+    locals: &mut LocalSet,
+    locals_undo: &mut LocalUndo,
+    depth: &mut usize,
+    state: &mut Expander,
+    frames: &mut Vec<ExpandFrame>,
+) -> Result<Option<Syntax>, Diagnostic> {
+    loop {
+        let compound = matches!(
+            node.kind,
+            SyntaxKind::Quote(_)
+                | SyntaxKind::List(_)
+                | SyntaxKind::Vector(_)
+                | SyntaxKind::Set(_)
+                | SyntaxKind::Map(_)
+        );
+        if !compound {
+            return Ok(Some(node));
+        }
+        if state.nesting >= state.limits.max_nesting {
+            return Err(Diagnostic::new(
+                format!(
+                    "macro expansion nests deeper than {} levels",
+                    state.limits.max_nesting
+                ),
+                node.pos,
+            ));
+        }
+        state.nesting += 1;
+        let pos = node.pos;
+        match node.into_kind() {
+            SyntaxKind::Quote(inner) => {
+                let inner_pos = inner.pos;
+                let inner_origin = inner.origin;
+                match inner.into_kind() {
+                    SyntaxKind::List(elems) => {
+                        let len = elems.len();
+                        frames.push(ExpandFrame::QuotedList {
+                            pos,
+                            inner_pos,
+                            inner_origin,
+                            remaining: elems.into_iter(),
+                            out: Vec::with_capacity(len),
+                        });
+                        return Ok(None);
+                    }
+                    other => {
+                        frames.push(ExpandFrame::Quote { pos });
+                        node = Syntax::with_origin(other, inner_pos, inner_origin);
+                    }
+                }
+            }
+            SyntaxKind::List(items) => {
+                match enter_expand_list(items, pos, locals, locals_undo, depth, state, frames)? {
+                    EnterStep::Done(syn) => return Ok(Some(syn)),
+                    EnterStep::FramePushed => return Ok(None),
+                    EnterStep::Continue(next) => node = next,
+                }
+            }
+            SyntaxKind::Vector(items) => {
+                let len = items.len();
+                frames.push(ExpandFrame::Seq {
+                    kind: SeqKind::Vector,
+                    pos,
+                    remaining: items.into_iter(),
+                    out: Vec::with_capacity(len),
+                    locals_mark: None,
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Set(items) => {
+                let len = items.len();
+                frames.push(ExpandFrame::Seq {
+                    kind: SeqKind::Set,
+                    pos,
+                    remaining: items.into_iter(),
+                    out: Vec::with_capacity(len),
+                    locals_mark: None,
+                });
+                return Ok(None);
+            }
+            SyntaxKind::Map(entries) => {
+                let len = entries.len();
+                frames.push(ExpandFrame::Map {
+                    pos,
+                    remaining: entries.into_iter(),
+                    pending_key: None,
+                    pending_val: None,
+                    out: Vec::with_capacity(len),
+                });
+                return Ok(None);
+            }
+            _ => unreachable!("checked compound"),
+        }
+    }
+}
+
+fn expand_root(form: Syntax, state: &mut Expander) -> Result<Syntax, Diagnostic> {
+    let mut locals = LocalSet::new();
+    let mut locals_undo = LocalUndo::new();
+    let mut depth = 0usize;
+    let mut frames = Vec::new();
+    let mut pending = enter_expand_node(
+        form,
+        &mut locals,
+        &mut locals_undo,
+        &mut depth,
+        state,
+        &mut frames,
+    )?;
+
+    loop {
+        if let Some(mut syn) = pending.take() {
+            loop {
+                let Some(top) = frames.last_mut() else {
+                    return Ok(syn);
+                };
+                match top {
+                    ExpandFrame::MacroResult { saved_depth } => {
+                        depth = *saved_depth;
+                        frames.pop();
+                    }
+                    ExpandFrame::Quote { pos } => {
+                        let p = *pos;
+                        frames.pop();
+                        state.nesting -= 1;
+                        syn = Syntax::new(SyntaxKind::Quote(Box::new(syn)), p);
+                    }
+                    ExpandFrame::QuotedList { out, .. } | ExpandFrame::Seq { out, .. } => {
+                        out.push(syn);
+                        break;
+                    }
+                    ExpandFrame::Map {
+                        pending_key, out, ..
+                    } => {
+                        if let Some(k) = pending_key.take() {
+                            out.push((k, syn));
+                        } else {
+                            *pending_key = Some(syn);
+                        }
+                        break;
+                    }
+                    ExpandFrame::LetBinds {
+                        pending_pat,
+                        new_binds,
+                        ..
+                    } => {
+                        if let Some(pat) = pending_pat.take() {
+                            collect_match_pat_vars(&pat, &mut locals, &mut locals_undo);
+                            new_binds.push(pat);
+                            new_binds.push(syn);
+                        } else {
+                            new_binds.push(syn);
+                        }
+                        break;
+                    }
+                    ExpandFrame::Match { out, arm_mark, .. } => {
+                        out.push(syn);
+                        if let Some(mark) = arm_mark.take() {
+                            unwind_locals(&mut locals, &mut locals_undo, mark);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        let next = match frames.last_mut().expect("active expand frame") {
+            ExpandFrame::QuotedList { remaining, .. } | ExpandFrame::Seq { remaining, .. } => {
+                remaining.next()
+            }
+            ExpandFrame::Map {
+                remaining,
+                pending_val,
+                ..
+            } => {
+                if let Some(v) = pending_val.take() {
+                    Some(v)
+                } else if let Some((k, v)) = remaining.next() {
+                    *pending_val = Some(v);
+                    Some(k)
+                } else {
+                    None
+                }
+            }
+            ExpandFrame::LetBinds {
+                remaining_binds,
+                pending_pat,
+                ..
+            } => {
+                if let Some(pat) = remaining_binds.next() {
+                    if let Some(val) = remaining_binds.next() {
+                        *pending_pat = Some(pat);
+                        Some(val)
+                    } else {
+                        Some(pat)
+                    }
+                } else {
+                    None
+                }
+            }
+            ExpandFrame::Match {
+                remaining,
+                out,
+                arm_mark,
+                ..
+            } => {
+                if let Some(pat) = remaining.next() {
+                    if let Some(arm) = remaining.next() {
+                        let mark = locals_undo.len();
+                        collect_match_pat_vars(&pat, &mut locals, &mut locals_undo);
+                        out.push(pat);
+                        *arm_mark = Some(mark);
+                        Some(arm)
+                    } else {
+                        Some(pat)
+                    }
+                } else {
+                    None
+                }
+            }
+            ExpandFrame::MacroResult { .. } | ExpandFrame::Quote { .. } => {
+                unreachable!("resolved via pending")
+            }
+        };
+
+        if let Some(child) = next {
+            pending = enter_expand_node(
+                child,
+                &mut locals,
+                &mut locals_undo,
+                &mut depth,
+                state,
+                &mut frames,
+            )?;
+            continue;
+        }
+
+        match frames.pop().expect("finished expand frame") {
+            ExpandFrame::QuotedList {
+                pos,
+                inner_pos,
+                inner_origin,
+                out,
+                ..
+            } => {
+                state.nesting -= 1;
+                let inner = Syntax::with_origin(SyntaxKind::List(out), inner_pos, inner_origin);
+                pending = Some(Syntax::new(SyntaxKind::Quote(Box::new(inner)), pos));
+            }
+            ExpandFrame::Seq {
+                kind,
+                pos,
+                out,
+                locals_mark,
+                ..
+            } => {
+                if let Some(mark) = locals_mark {
+                    unwind_locals(&mut locals, &mut locals_undo, mark);
+                }
+                state.nesting -= 1;
+                pending = Some(kind.wrap(out, pos));
+            }
+            ExpandFrame::Map { pos, out, .. } => {
+                state.nesting -= 1;
+                pending = Some(Syntax::new(SyntaxKind::Map(out), pos));
+            }
+            ExpandFrame::LetBinds {
+                pos,
+                bpos,
+                new_binds,
+                body,
+                mut out,
+                locals_mark,
+                ..
+            } => {
+                out.push(Syntax::new(SyntaxKind::Vector(new_binds), bpos));
+                frames.push(ExpandFrame::Seq {
+                    kind: SeqKind::List,
+                    pos,
+                    remaining: body,
+                    out,
+                    locals_mark: Some(locals_mark),
+                });
+            }
+            ExpandFrame::Match { pos, out, .. } => {
+                state.nesting -= 1;
+                pending = Some(Syntax::new(SyntaxKind::List(out), pos));
+            }
+            ExpandFrame::MacroResult { .. } | ExpandFrame::Quote { .. } => {
+                unreachable!("resolved via pending")
+            }
+        }
+    }
+}
+
+fn collect_fn_params(params_node: &Syntax, locals: &mut LocalSet, undo: &mut LocalUndo) {
     let SyntaxKind::Vector(elems) = &params_node.kind else {
         return;
     };
@@ -1321,119 +2748,48 @@ fn collect_fn_params(params_node: &Syntax, locals: &mut LocalSet) {
             idx += if needs_next { 2 } else { 1 };
             continue;
         }
-        collect_match_pat_vars(&elems[idx], locals);
+        collect_match_pat_vars(&elems[idx], locals, undo);
         idx += 1;
     }
 }
 
-fn expand_let(
-    items: Vec<Syntax>,
-    pos: Pos,
-    locals: &LocalSet,
-    depth: usize,
-    state: &mut Expander,
-) -> Result<Syntax, Diagnostic> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut iter = items.into_iter();
-    out.push(iter.next().expect("let or loop head"));
-    let mut inner = locals.clone();
-    if let Some(binds_node) = iter.next() {
-        let bpos = binds_node.pos;
-        let borigin = binds_node.origin;
-        match binds_node.into_kind() {
-            SyntaxKind::Vector(binds) => {
-                let mut new_binds = Vec::with_capacity(binds.len());
-                let mut b_iter = binds.into_iter();
-                while let Some(pat) = b_iter.next() {
-                    if let Some(val) = b_iter.next() {
-                        let expanded_val = expand_node(val, &inner, depth, state)?;
-                        collect_match_pat_vars(&pat, &mut inner);
-                        new_binds.push(pat);
-                        new_binds.push(expanded_val);
-                    } else {
-                        new_binds.push(expand_node(pat, &inner, depth, state)?);
-                    }
-                }
-                out.push(Syntax::new(SyntaxKind::Vector(new_binds), bpos));
+fn collect_match_pat_vars(root: &Syntax, locals: &mut LocalSet, undo: &mut LocalUndo) {
+    let mut stack = vec![root];
+    while let Some(pat) = stack.pop() {
+        match &pat.kind {
+            SyntaxKind::Symbol(name) if name.as_ref() != "_" && !is_qualified_ctor(name) => {
+                insert_local(locals, undo, (Arc::clone(name), pat.origin));
             }
-            other => out.push(expand_node(
-                Syntax::with_origin(other, bpos, borigin),
-                &inner,
-                depth,
-                state,
-            )?),
-        }
-    }
-    for rest in iter {
-        out.push(expand_node(rest, &inner, depth, state)?);
-    }
-    Ok(Syntax::new(SyntaxKind::List(out), pos))
-}
-
-fn expand_match(
-    items: Vec<Syntax>,
-    pos: Pos,
-    locals: &LocalSet,
-    depth: usize,
-    state: &mut Expander,
-) -> Result<Syntax, Diagnostic> {
-    let mut out = Vec::with_capacity(items.len());
-    let mut iter = items.into_iter();
-    out.push(iter.next().expect("match head"));
-    if let Some(scrutinee) = iter.next() {
-        out.push(expand_node(scrutinee, locals, depth, state)?);
-    }
-    while let Some(pat) = iter.next() {
-        if let Some(arm) = iter.next() {
-            let mut arm_locals = locals.clone();
-            collect_match_pat_vars(&pat, &mut arm_locals);
-            out.push(pat);
-            out.push(expand_node(arm, &arm_locals, depth, state)?);
-        } else {
-            out.push(expand_node(pat, locals, depth, state)?);
-        }
-    }
-    Ok(Syntax::new(SyntaxKind::List(out), pos))
-}
-
-fn collect_match_pat_vars(pat: &Syntax, locals: &mut LocalSet) {
-    match &pat.kind {
-        SyntaxKind::Symbol(name) if name.as_ref() != "_" && !is_qualified_ctor(name) => {
-            locals.insert((Arc::clone(name), pat.origin));
-        }
-        SyntaxKind::Vector(children) => {
-            for child in children {
-                collect_match_pat_vars(child, locals);
+            SyntaxKind::Vector(children) => {
+                stack.extend(children.iter().rev());
             }
-        }
-        SyntaxKind::List(children)
-            if matches!(
-                children.first().map(|n| &n.kind),
-                Some(SyntaxKind::Symbol(s))
-                    if matches!(s.as_ref(), "some" | "cons") || is_qualified_ctor(s)
-            ) =>
-        {
-            for child in &children[1..] {
-                collect_match_pat_vars(child, locals);
+            SyntaxKind::List(children)
+                if matches!(
+                    children.first().map(|n| &n.kind),
+                    Some(SyntaxKind::Symbol(s))
+                        if matches!(s.as_ref(), "some" | "cons") || is_qualified_ctor(s)
+                ) =>
+            {
+                stack.extend(children[1..].iter().rev());
             }
-        }
-        SyntaxKind::Map(entries) => {
-            for (k, v) in entries {
-                if is_keys_keyword(k) {
-                    if let SyntaxKind::Vector(elems) = &v.kind {
-                        for elem in elems {
-                            if let SyntaxKind::Symbol(name) = &elem.kind {
-                                if name.as_ref() != "_" {
-                                    locals.insert((Arc::clone(name), elem.origin));
+            SyntaxKind::Map(entries) => {
+                for (k, v) in entries.iter().rev() {
+                    if is_keys_keyword(k) {
+                        if let SyntaxKind::Vector(elems) = &v.kind {
+                            for elem in elems {
+                                if let SyntaxKind::Symbol(name) = &elem.kind {
+                                    if name.as_ref() != "_" {
+                                        insert_local(locals, undo, (Arc::clone(name), elem.origin));
+                                    }
                                 }
                             }
+                            continue;
                         }
-                        continue;
                     }
+                    stack.push(v);
                 }
-                collect_match_pat_vars(v, locals);
             }
+            _ => {}
         }
-        _ => {}
     }
 }
