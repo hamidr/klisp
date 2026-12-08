@@ -5,6 +5,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+/// Default maximum number of nodes in a declaration's type arena and
+/// maximum expanded tree nodes copied out into a single exported signature.
+pub const DEFAULT_MAX_TYPE_NODES: usize = 100_000;
+
+pub(crate) const DIAGNOSTIC_TYPE_MAX_CHARS: usize = 512;
+
+/// Bounds on type-arena growth during a declaration and on expanded tree
+/// nodes copied out into public signatures, module exports, and artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeLimits {
+    /// Maximum nodes in a declaration's type arena and maximum expanded tree
+    /// nodes copied out for a single signature.
+    pub max_nodes: usize,
+}
+
+impl Default for TypeLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: DEFAULT_MAX_TYPE_NODES,
+        }
+    }
+}
+
 const EMPTY_BUCKET: u32 = u32::MAX;
 const NO_ROW: u32 = u32::MAX;
 const NO_TYPE: u32 = u32::MAX;
@@ -223,6 +246,7 @@ pub(crate) enum UnifyError {
         effect: String,
         origin: Option<EffectOrigin>,
     },
+    TypeBudgetExceeded,
 }
 
 #[cfg(test)]
@@ -631,19 +655,16 @@ impl TypeArena {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn with_max_nodes(max_nodes: usize) -> Self {
         let mut arena = Self::new();
         arena.max_nodes = Some(max_nodes);
         arena
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.len()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn max_nodes(&self) -> Option<usize> {
         self.max_nodes
     }
@@ -653,7 +674,6 @@ impl TypeArena {
         self.max_nodes = limit;
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn exceeds_max_nodes(&self) -> bool {
         self.max_nodes.is_some_and(|m| self.nodes.len() > m)
     }
@@ -1261,19 +1281,223 @@ impl TypeArena {
         true
     }
 
+    pub(crate) fn cmp_types_id(&self, a: TypeId, b: TypeId) -> Ordering {
+        fn tag(node: TypeNode) -> u8 {
+            match node {
+                TypeNode::Int => 0,
+                TypeNode::Float => 1,
+                TypeNode::Bool => 2,
+                TypeNode::Text => 3,
+                TypeNode::Char => 4,
+                TypeNode::Unit => 5,
+                TypeNode::Var(_) => 6,
+                #[cfg(feature = "modules")]
+                TypeNode::Skolem(_, _) => 7,
+                TypeNode::List(_) => 8,
+                TypeNode::Set(_) => 9,
+                TypeNode::Option(_) => 10,
+                TypeNode::Map(_, _) => 11,
+                TypeNode::Tuple { .. } => 12,
+                TypeNode::Record { .. } => 13,
+                TypeNode::Enum { .. } => 14,
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(_, _) => 15,
+                TypeNode::Fn { .. } => 16,
+            }
+        }
+
+        if a == b {
+            return Ordering::Equal;
+        }
+        let mut stack = vec![(a, b)];
+        let mut visited: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
+        while let Some((x, y)) = stack.pop() {
+            if x == y {
+                continue;
+            }
+            if !visited.insert((x, y)) {
+                continue;
+            }
+            let nx = self.node(x);
+            let ny = self.node(y);
+            let ord = tag(nx).cmp(&tag(ny));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            match (nx, ny) {
+                (TypeNode::Int, TypeNode::Int)
+                | (TypeNode::Float, TypeNode::Float)
+                | (TypeNode::Bool, TypeNode::Bool)
+                | (TypeNode::Text, TypeNode::Text)
+                | (TypeNode::Char, TypeNode::Char)
+                | (TypeNode::Unit, TypeNode::Unit) => {}
+                (TypeNode::Var(v1), TypeNode::Var(v2)) => {
+                    let o = v1.cmp(&v2);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                #[cfg(feature = "modules")]
+                (TypeNode::Skolem(id1, n1), TypeNode::Skolem(id2, n2)) => {
+                    let o = id1.cmp(&id2).then_with(|| self.name(n1).cmp(self.name(n2)));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+                (TypeNode::List(e1), TypeNode::List(e2))
+                | (TypeNode::Set(e1), TypeNode::Set(e2))
+                | (TypeNode::Option(e1), TypeNode::Option(e2)) => {
+                    stack.push((e1, e2));
+                }
+                (TypeNode::Map(k1, v1), TypeNode::Map(k2, v2)) => {
+                    stack.push((v1, v2));
+                    stack.push((k1, k2));
+                }
+                (
+                    TypeNode::Tuple { start: s1, len: l1 },
+                    TypeNode::Tuple { start: s2, len: l2 },
+                ) => {
+                    let o = l1.cmp(&l2);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    for (&t1, &t2) in self
+                        .type_slice(s1, l1)
+                        .iter()
+                        .zip(self.type_slice(s2, l2))
+                        .rev()
+                    {
+                        stack.push((t1, t2));
+                    }
+                }
+                (
+                    TypeNode::Record {
+                        start: s1,
+                        len: l1,
+                        tail: t1,
+                    },
+                    TypeNode::Record {
+                        start: s2,
+                        len: l2,
+                        tail: t2,
+                    },
+                ) => {
+                    let o = l1.cmp(&l2).then_with(|| t1.cmp(&t2));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    let f1 = self.field_slice(s1, l1);
+                    let f2 = self.field_slice(s2, l2);
+                    for (&(k1, _), &(k2, _)) in f1.iter().zip(f2) {
+                        if k1 != k2 {
+                            return self.name(k1).cmp(self.name(k2));
+                        }
+                    }
+                    for (&(_, v1), &(_, v2)) in f1.iter().zip(f2).rev() {
+                        stack.push((v1, v2));
+                    }
+                }
+                (
+                    TypeNode::Enum {
+                        name: n1,
+                        start: s1,
+                        len: l1,
+                    },
+                    TypeNode::Enum {
+                        name: n2,
+                        start: s2,
+                        len: l2,
+                    },
+                ) => {
+                    let o = self.name(n1).cmp(self.name(n2)).then_with(|| l1.cmp(&l2));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    let vs1 = self.variant_slice(s1, l1);
+                    let vs2 = self.variant_slice(s2, l2);
+                    for (&(t1, p1), &(t2, p2)) in vs1.iter().zip(vs2) {
+                        let vo = self
+                            .name(t1)
+                            .cmp(self.name(t2))
+                            .then_with(|| (p1 != NO_TYPE).cmp(&(p2 != NO_TYPE)));
+                        if vo != Ordering::Equal {
+                            return vo;
+                        }
+                    }
+                    for (&(_, p1), &(_, p2)) in vs1.iter().zip(vs2).rev() {
+                        if p1 != NO_TYPE {
+                            stack.push((TypeId(p1), TypeId(p2)));
+                        }
+                    }
+                }
+                #[cfg(feature = "pipe")]
+                (TypeNode::Pipe(e1, eff1), TypeNode::Pipe(e2, eff2)) => {
+                    let ra = self.effect_row(eff1);
+                    let rb = self.effect_row(eff2);
+                    let o = ra
+                        .io
+                        .cmp(&rb.io)
+                        .then_with(|| ra.tail.cmp(&rb.tail))
+                        .then_with(|| ra.fails.len().cmp(&rb.fails.len()));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    for (fa, fb) in ra.fails.iter().zip(&rb.fails).rev() {
+                        stack.push((fa.ty, fb.ty));
+                    }
+                    stack.push((e1, e2));
+                }
+                (
+                    TypeNode::Fn {
+                        start: s1,
+                        args_len: l1,
+                        eff: e1,
+                    },
+                    TypeNode::Fn {
+                        start: s2,
+                        args_len: l2,
+                        eff: e2,
+                    },
+                ) => {
+                    let ra = self.effect_row(e1);
+                    let rb = self.effect_row(e2);
+                    let o = l1
+                        .cmp(&l2)
+                        .then_with(|| ra.io.cmp(&rb.io))
+                        .then_with(|| ra.tail.cmp(&rb.tail))
+                        .then_with(|| ra.fails.len().cmp(&rb.fails.len()));
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                    for (fa, fb) in ra.fails.iter().zip(&rb.fails).rev() {
+                        stack.push((fa.ty, fb.ty));
+                    }
+                    for (&t1, &t2) in self
+                        .type_slice(s1, l1 + 1)
+                        .iter()
+                        .zip(self.type_slice(s2, l2 + 1))
+                        .rev()
+                    {
+                        stack.push((t1, t2));
+                    }
+                }
+                _ => unreachable!("matched tags"),
+            }
+        }
+        Ordering::Equal
+    }
+
     pub(crate) fn canonical_fail_types_id(&self, id: EffectRowId) -> Vec<TypeId> {
         let row = self.effect_row(id);
-        let mut keyed: Vec<(String, TypeId)> = Vec::with_capacity(row.fails.len());
-        for fe in &row.fails {
-            keyed.push((self.render_type(fe.ty), fe.ty));
-        }
-        heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
-        let mut out = Vec::with_capacity(keyed.len());
-        let mut prev_key: Option<String> = None;
-        for (k, ty) in keyed {
-            if prev_key.as_deref() != Some(k.as_str()) {
+        let mut tys: Vec<TypeId> = row.fails.iter().map(|fe| fe.ty).collect();
+        heapsort_by(&mut tys, |&a, &b| self.cmp_types_id(a, b));
+        let mut out = Vec::with_capacity(tys.len());
+        for ty in tys {
+            if out
+                .last()
+                .is_none_or(|&prev| self.cmp_types_id(prev, ty) != Ordering::Equal)
+            {
                 out.push(ty);
-                prev_key = Some(k);
             }
         }
         out
@@ -1694,16 +1918,25 @@ impl TypeArena {
         results.pop().expect("to_type result")
     }
 
+    #[cfg(test)]
     pub(crate) fn render_type(&self, root: TypeId) -> String {
         self.render_tasks(ArenaFmtTask::Type(root), None)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn render_type_with_limit(&self, root: TypeId, max_chars: usize) -> String {
         self.render_tasks(ArenaFmtTask::Type(root), Some(max_chars))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn render_type_for_diagnostic(&self, root: TypeId) -> String {
+        self.render_type_with_limit(root, DIAGNOSTIC_TYPE_MAX_CHARS)
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn render_effect_row_for_diagnostic(&self, id: EffectRowId) -> String {
+        self.render_tasks(ArenaFmtTask::Effect(id), Some(DIAGNOSTIC_TYPE_MAX_CHARS))
+    }
+
+    #[cfg(test)]
     pub(crate) fn render_effect_row(&self, id: EffectRowId) -> String {
         self.render_tasks(ArenaFmtTask::Effect(id), None)
     }
@@ -2416,13 +2649,11 @@ impl TypeArena {
         results.pop().expect("substitute_id result")
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn count_tree_nodes(&self, root: TypeId, limit: usize) -> Result<usize, usize> {
         let mut memo = vec![0usize; self.nodes.len()];
         self.count_tree_nodes_with_memo(root, limit, &mut memo)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn count_tree_nodes_with_memo(
         &self,
         root: TypeId,
@@ -3046,6 +3277,13 @@ impl VarAlloc<'_> {
 }
 
 impl Infer {
+    pub(crate) fn with_max_nodes(max_nodes: usize) -> Self {
+        Self {
+            arena: TypeArena::with_max_nodes(max_nodes),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn split_arena_var_alloc(&mut self) -> (&mut TypeArena, VarAlloc<'_>) {
         (
             &mut self.arena,
@@ -4373,13 +4611,8 @@ impl Infer {
         }
         let mut flat = self.flatten_effect_row_id(id);
         if flat.fails.len() > 1 {
-            let mut keyed: Vec<(String, ArenaFailEffect)> = flat
-                .fails
-                .into_iter()
-                .map(|fe| (self.arena.render_type(fe.ty), fe))
-                .collect();
-            heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
-            flat.fails = keyed.into_iter().map(|(_, fe)| fe).collect();
+            let arena = &self.arena;
+            heapsort_by(&mut flat.fails, |a, b| arena.cmp_types_id(a.ty, b.ty));
         }
         self.arena.intern_effect_row(flat)
     }
@@ -4492,6 +4725,9 @@ impl Infer {
 
     fn run_unify_work(&mut self, mut work: Vec<UnifyWork>) -> Result<(), UnifyError> {
         while let Some(item) = work.pop() {
+            if self.arena.exceeds_max_nodes() {
+                return Err(UnifyError::TypeBudgetExceeded);
+            }
             match item {
                 UnifyWork::Pair(a, b) => {
                     let a = self.shallow_id(a);
@@ -4777,7 +5013,7 @@ impl Infer {
         } else if let Some(fe) = row.fails.first() {
             let resolved = self.resolve_id(fe.ty);
             (
-                format!("fail {}", self.arena.render_type(resolved)),
+                format!("fail {}", self.arena.render_type_for_diagnostic(resolved)),
                 fe.origin.clone(),
             )
         } else {
@@ -4958,7 +5194,7 @@ impl Infer {
             }
             let resolved = self.resolve_id(ff.ty);
             return Err(UnifyError::EffectMismatch {
-                effect: format!("fail {}", self.arena.render_type(resolved)),
+                effect: format!("fail {}", self.arena.render_type_for_diagnostic(resolved)),
                 origin: ff.origin.clone(),
             });
         }
@@ -4992,7 +5228,7 @@ impl Infer {
     fn resolved_record_type(&mut self, fields: &[(NameId, TypeId)], tail: Option<u32>) -> String {
         let rec = self.arena.intern_record_sorted(fields, tail);
         let resolved = self.resolve_id(rec);
-        self.arena.render_type(resolved)
+        self.arena.render_type_for_diagnostic(resolved)
     }
 
     fn bind_row_tails_id(
@@ -5177,12 +5413,7 @@ fn dedup_and_sort_arena_effect(
         }
     }
     if fails.len() > 1 {
-        let mut keyed: Vec<(String, ArenaFailEffect)> = fails
-            .into_iter()
-            .map(|fe| (arena.render_type(fe.ty), fe))
-            .collect();
-        heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
-        fails = keyed.into_iter().map(|(_, fe)| fe).collect();
+        heapsort_by(&mut fails, |a, b| arena.cmp_types_id(a.ty, b.ty));
     }
     ArenaEffectRow {
         io: meta.io,

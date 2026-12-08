@@ -68,7 +68,7 @@ pub use declare::{klisp_declare, klisp_declare_with};
 pub use dialect::{
     klisp_dialect, klisp_dialect_build, klisp_dialect_builder, klisp_dialect_builder_free,
     klisp_dialect_builder_new, klisp_dialect_clone, klisp_dialect_free,
-    klisp_dialect_get_source_limits,
+    klisp_dialect_get_source_limits, klisp_dialect_get_type_limits,
 };
 #[cfg(feature = "macros")]
 pub use dialect::{klisp_dialect_get_expansion_limits, klisp_dialect_get_user_macros_forbidden};
@@ -86,7 +86,8 @@ pub use dialect_set::{
     klisp_dialect_builder_set_forbid_user_macros,
 };
 pub use dialect_set::{
-    klisp_dialect_builder_reserve_names, klisp_dialect_builder_set_source_limits,
+    KLISP_DEFAULT_MAX_TYPE_NODES, klisp_dialect_builder_reserve_names,
+    klisp_dialect_builder_set_source_limits, klisp_dialect_builder_set_type_limits,
 };
 pub use error::{
     KLISP_CALL_ERROR_ARG_TYPE, KLISP_CALL_ERROR_ARITY, KLISP_CALL_ERROR_BODY,

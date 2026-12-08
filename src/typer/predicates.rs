@@ -130,7 +130,7 @@ fn check_boundary_key_type_id(
         )),
         _ => Err(format!(
             "{what} `{}` in open-record command argument is not boundary-serializable",
-            arena.render_type(k)
+            arena.render_type_for_diagnostic(k)
         )),
     }
 }
@@ -180,7 +180,7 @@ fn check_boundary_value_type_id(
                         if len < 2 {
                             Some(format!(
                                 "tuple `{}` in open-record command argument must have at least 2 elements",
-                                arena.render_type(id)
+                                arena.render_type_for_diagnostic(id)
                             ))
                         } else {
                             for &item in arena.type_slice(start, len).iter().rev() {
@@ -274,7 +274,7 @@ pub(super) fn check_boundary_record_type_id(
         TypeNode::Record { .. } => check_boundary_value_type_id(arena, t, allowed_open),
         _ => Err(format!(
             "open-record command parameter expects a record, found {}",
-            arena.render_type(t)
+            arena.render_type_for_diagnostic(t)
         )),
     }
 }
@@ -320,7 +320,7 @@ pub(super) fn check_any_command_value_type_id(
                         if len < 2 {
                             Some(format!(
                                 "tuple `{}` in `any` command argument must have at least 2 elements",
-                                arena.render_type(id)
+                                arena.render_type_for_diagnostic(id)
                             ))
                         } else {
                             for &item in arena.type_slice(start, len).iter().rev() {
@@ -340,7 +340,7 @@ pub(super) fn check_any_command_value_type_id(
                         }
                         _ => Some(format!(
                             "map key `{}` in `any` command argument is not serializable",
-                            arena.render_type(k)
+                            arena.render_type_for_diagnostic(k)
                         )),
                     },
                     TypeNode::Set(k) => match arena.node(k) {
@@ -351,7 +351,7 @@ pub(super) fn check_any_command_value_type_id(
                         | TypeNode::Var(_) => None,
                         _ => Some(format!(
                             "set element `{}` in `any` command argument is not serializable",
-                            arena.render_type(k)
+                            arena.render_type_for_diagnostic(k)
                         )),
                     },
                     TypeNode::Record { start, len, .. } => {

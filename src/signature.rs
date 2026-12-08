@@ -117,6 +117,21 @@ enum Position {
 pub(crate) enum BoundaryReject {
     Open,
     Unsupported,
+    TooLarge,
+}
+
+#[cfg_attr(not(feature = "modules"), allow(dead_code))]
+pub(crate) enum SigReject {
+    NonBoundary(Diagnostic),
+    BudgetExceeded(Diagnostic),
+}
+
+impl SigReject {
+    pub(crate) fn into_diagnostic(self) -> Diagnostic {
+        match self {
+            SigReject::NonBoundary(d) | SigReject::BudgetExceeded(d) => d,
+        }
+    }
 }
 
 enum BoundaryOrphans {
@@ -1141,6 +1156,11 @@ pub(crate) fn boundary_type_for_recover_id(
     arena: &TypeArena,
     ty: TypeId,
 ) -> Result<BoundaryType, BoundaryReject> {
+    if let Some(limit) = arena.max_nodes() {
+        arena
+            .count_tree_nodes(ty, limit)
+            .map_err(|_| BoundaryReject::TooLarge)?;
+    }
     let bt = BoundaryType::from_type_id(arena, ty, Position::Return)?;
     if bt.contains_pipe() {
         return Err(BoundaryReject::Unsupported);
@@ -1148,21 +1168,61 @@ pub(crate) fn boundary_type_for_recover_id(
     Ok(bt)
 }
 
+fn count_signature_nodes(
+    arena: &TypeArena,
+    params: &[TypeId],
+    inner_ret: TypeId,
+    effects_id: crate::types::EffectRowId,
+    limit: usize,
+    memo: &mut Vec<usize>,
+) -> Result<usize, usize> {
+    let mut total: usize = 0;
+    for &ty in params {
+        let n = arena.count_tree_nodes_with_memo(ty, limit, memo)?;
+        total = total.saturating_add(n);
+        if total > limit {
+            return Err(total);
+        }
+    }
+    let ret_nodes = arena.count_tree_nodes_with_memo(inner_ret, limit, memo)?;
+    total = total.saturating_add(ret_nodes);
+    if total > limit {
+        return Err(total);
+    }
+    for fe in &arena.effect_row(effects_id).fails {
+        let n = arena.count_tree_nodes_with_memo(fe.ty, limit, memo)?;
+        total = total.saturating_add(n);
+        if total > limit {
+            return Err(total);
+        }
+    }
+    Ok(total)
+}
+
 pub(crate) fn from_inferred(
     inferred: &Inferred,
     ir: &IrArena,
     root: LambdaId,
 ) -> Result<Signature, Diagnostic> {
-    from_arena_sig(
+    let max_nodes = inferred
+        .arena
+        .max_nodes()
+        .unwrap_or(crate::types::DEFAULT_MAX_TYPE_NODES);
+    let mut memo = vec![0usize; inferred.arena.node_count()];
+    from_arena_sig_with_memo(
         &inferred.arena,
         &inferred.params,
         inferred.ret,
         inferred.effects,
         ir,
         root,
+        max_nodes,
+        &mut memo,
     )
+    .map_err(SigReject::into_diagnostic)
 }
 
+#[cfg(test)]
 pub(crate) fn from_arena_sig(
     arena: &TypeArena,
     inferred_params: &[TypeId],
@@ -1171,7 +1231,45 @@ pub(crate) fn from_arena_sig(
     ir: &IrArena,
     root: LambdaId,
 ) -> Result<Signature, Diagnostic> {
+    let max_nodes = arena
+        .max_nodes()
+        .unwrap_or(crate::types::DEFAULT_MAX_TYPE_NODES);
+    let mut memo = vec![0usize; arena.node_count()];
+    from_arena_sig_with_memo(
+        arena,
+        inferred_params,
+        ret_ty,
+        effects_id,
+        ir,
+        root,
+        max_nodes,
+        &mut memo,
+    )
+    .map_err(SigReject::into_diagnostic)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn from_arena_sig_with_memo(
+    arena: &TypeArena,
+    inferred_params: &[TypeId],
+    ret_ty: TypeId,
+    effects_id: crate::types::EffectRowId,
+    ir: &IrArena,
+    root: LambdaId,
+    max_nodes: usize,
+    memo: &mut Vec<usize>,
+) -> Result<Signature, SigReject> {
     let lam = ir.lambda(root);
+    let (inner, ret_optional) = match arena.node(ret_ty) {
+        TypeNode::Option(inner) => (inner, true),
+        _ => (ret_ty, false),
+    };
+    if count_signature_nodes(arena, inferred_params, inner, effects_id, max_nodes, memo).is_err() {
+        return Err(SigReject::BudgetExceeded(Diagnostic::new(
+            format!("signature exceeds maximum type nodes ({max_nodes})"),
+            lam.pos,
+        )));
+    }
     let ir_params = ir.param_slice(lam.params_start, lam.params_len);
     let mut params = Vec::with_capacity(inferred_params.len());
     for (&ty, param) in inferred_params.iter().zip(ir_params) {
@@ -1179,27 +1277,29 @@ pub(crate) fn from_arena_sig(
         match BoundaryType::from_type_id(arena, ty, Position::Param) {
             Ok(k) => params.push(k),
             Err(BoundaryReject::Open) => {
-                return Err(Diagnostic::new(
+                return Err(SigReject::NonBoundary(Diagnostic::new(
                     format!("parameter `{param_name}` has an open type; {OPEN_HINT}"),
                     param.pos,
-                ))
+                )))
             }
             Err(BoundaryReject::Unsupported) => {
-                return Err(Diagnostic::new(
+                return Err(SigReject::NonBoundary(Diagnostic::new(
                     format!(
                         "parameter `{param_name}` has type {}, which is not a boundary type",
-                        arena.render_type(ty)
+                        arena.render_type_for_diagnostic(ty)
                     ),
                     param.pos,
-                ))
+                )))
+            }
+            Err(BoundaryReject::TooLarge) => {
+                return Err(SigReject::BudgetExceeded(Diagnostic::new(
+                    format!("signature exceeds maximum type nodes ({max_nodes})"),
+                    param.pos,
+                )))
             }
         }
     }
     let pos = ir.expr_pos(lam.body);
-    let (inner, ret_optional) = match arena.node(ret_ty) {
-        TypeNode::Option(inner) => (inner, true),
-        _ => (ret_ty, false),
-    };
     let eff_row = arena.effect_row(effects_id);
     let effects = if eff_row.fails.is_empty() {
         Effects {
@@ -1214,19 +1314,25 @@ pub(crate) fn from_arena_sig(
                     fail_by_name.entry(bt.to_string()).or_insert(bt);
                 }
                 Ok(_) | Err(BoundaryReject::Unsupported) => {
-                    return Err(Diagnostic::new(
+                    return Err(SigReject::NonBoundary(Diagnostic::new(
                         format!(
                             "failure type `{}` is not a boundary type",
-                            arena.render_type(ty)
+                            arena.render_type_for_diagnostic(ty)
                         ),
                         pos,
-                    ));
+                    )));
                 }
                 Err(BoundaryReject::Open) => {
-                    return Err(Diagnostic::new(
+                    return Err(SigReject::NonBoundary(Diagnostic::new(
                         format!("failure type is open; {OPEN_HINT}"),
                         pos,
-                    ));
+                    )));
+                }
+                Err(BoundaryReject::TooLarge) => {
+                    return Err(SigReject::BudgetExceeded(Diagnostic::new(
+                        format!("signature exceeds maximum type nodes ({max_nodes})"),
+                        pos,
+                    )));
                 }
             }
         }
@@ -1242,17 +1348,21 @@ pub(crate) fn from_arena_sig(
             ret_optional,
             effects,
         }),
-        Err(BoundaryReject::Open) => Err(Diagnostic::new(
+        Err(BoundaryReject::Open) => Err(SigReject::NonBoundary(Diagnostic::new(
             format!("the result has an open type; {OPEN_HINT} or return a value"),
             pos,
-        )),
-        Err(BoundaryReject::Unsupported) => Err(Diagnostic::new(
+        ))),
+        Err(BoundaryReject::Unsupported) => Err(SigReject::NonBoundary(Diagnostic::new(
             format!(
                 "the result has type {}, which is not a boundary type",
-                arena.render_type(ret_ty)
+                arena.render_type_for_diagnostic(ret_ty)
             ),
             pos,
-        )),
+        ))),
+        Err(BoundaryReject::TooLarge) => Err(SigReject::BudgetExceeded(Diagnostic::new(
+            format!("signature exceeds maximum type nodes ({max_nodes})"),
+            pos,
+        ))),
     }
 }
 

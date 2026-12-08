@@ -98,6 +98,13 @@
 #endif
 
 /**
+ * The maximum number of type-arena nodes and copied-out signature tree nodes
+ * a new builder allows per declaration, klisp's default
+ * `TypeLimits::max_nodes`.
+ */
+#define KLISP_DEFAULT_MAX_TYPE_NODES 100000
+
+/**
  * The fuel a new `klisp_limits` grants a call, klisp's `DEFAULT_FUEL`.
  */
 #define KLISP_DEFAULT_FUEL 1000000
@@ -1223,6 +1230,20 @@ klisp_status klisp_dialect_get_source_limits(const klisp_dialect *dialect,
                                              size_t *out_max_nesting,
                                              klisp_error **out_error);
 
+/**
+ * Writes the dialect's type-arena and signature copy-out node limit to
+ * `*out_max_nodes`, as set by `klisp_dialect_builder_set_type_limits`. On
+ * failure `*out_max_nodes` is 0 when non-null.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. `out_max_nodes` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_dialect_get_type_limits(const klisp_dialect *dialect,
+                                           size_t *out_max_nodes,
+                                           klisp_error **out_error);
+
 #if defined(KLISP_FEATURE_MACROS)
 /**
  * Writes the dialect's macro expansion depth, node budget and expanded
@@ -1275,6 +1296,22 @@ klisp_status klisp_dialect_builder_set_source_limits(klisp_dialect_builder *buil
                                                      size_t max_bytes,
                                                      size_t max_nesting,
                                                      klisp_error **out_error);
+
+/**
+ * Sets the maximum number of nodes in a declaration's type arena and the
+ * maximum expanded tree nodes copied out for a public signature, module
+ * export or artifact signature (`Dialect::with_type_limits`). A new builder
+ * has `KLISP_DEFAULT_MAX_TYPE_NODES`. Zero is accepted and refuses every
+ * declaration.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_set_type_limits(klisp_dialect_builder *builder,
+                                                   size_t max_nodes,
+                                                   klisp_error **out_error);
 
 #if defined(KLISP_FEATURE_MACROS)
 /**

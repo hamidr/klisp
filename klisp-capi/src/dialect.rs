@@ -203,6 +203,32 @@ pub unsafe extern "C" fn klisp_dialect_get_source_limits(
     }
 }
 
+/// Writes the dialect's type-arena and signature copy-out node limit to
+/// `*out_max_nodes`, as set by `klisp_dialect_builder_set_type_limits`. On
+/// failure `*out_max_nodes` is 0 when non-null.
+///
+/// # Safety
+///
+/// `dialect` is null or a live dialect handle. `out_max_nodes` and
+/// `out_error` are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_get_type_limits(
+    dialect: *const klisp_dialect,
+    out_max_nodes: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            fill(out_max_nodes, 0, || {
+                Ok(handle_arg(dialect, "dialect")?
+                    .dialect
+                    .type_limits()
+                    .max_nodes)
+            })
+        })
+    }
+}
+
 /// Writes the dialect's macro expansion depth, node budget and expanded
 /// nesting limits, as set by `klisp_dialect_builder_set_expansion_limits`.
 /// On failure every non-null output is 0.

@@ -56,6 +56,10 @@ limits. Builder methods:
   tag or discard that crosses the limit. The same limits bound each
   registered prelude (`macros`), so a declaration under a prelude larger
   than `max_bytes` fails with the diagnostic `prelude_macro_names` reports.
+- `with_type_limits(TypeLimits)`: cap the type-arena node budget and the
+  expanded tree node count copied out for public signatures, module exports
+  and artifact signatures (`DEFAULT_MAX_TYPE_NODES`, default `100_000`;
+  query with `Dialect::type_limits()`).
 - `command(CommandSig)` (`io`): register an IO command callable from klisp
   functions, introducing the `io` effect.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.

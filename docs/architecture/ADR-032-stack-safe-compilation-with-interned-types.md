@@ -305,7 +305,7 @@ depend on it.
 - [x] T12 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) and type rendering onto it (after: T1, T11)
 - [x] T13 Lower Syntax iteratively into per-compilation post-order arrays for Expr, Pat, Hint and SigType, with alias and hint resolution on the type arena and memoized aliases (after: T8, T12)
 - [x] T14 Run type inference over the arrays on TypeId, copy types out at the declare boundary and free the arenas on return (after: T13)
-- [ ] T15 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the size-counted copy-out refusal for public signatures, module exports and artifact signatures, and the diagnostic cutoff, and reword PRD-001 R12 (after: T14)
+- [x] T15 Add TypeLimits max_nodes, Dialect::with_type_limits, klisp_dialect_builder_set_type_limits, the size-counted copy-out refusal for public signatures, module exports and artifact signatures, and the diagnostic cutoff, and reword PRD-001 R12 (after: T14)
 - [ ] T16 Generate bytecode from the arrays without recursion (after: T14)
 - [ ] T17 Make macro expansion iterative on explicit work lists (after: T8)
 - [ ] T18 Make include chains, module loading and artifact load iterative (after: T6, T14)

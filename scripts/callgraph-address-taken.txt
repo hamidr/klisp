@@ -69,6 +69,7 @@ address	<klisp::signature::DRAIN::{K#0}::{closure#0} as core::ops::function::FnO
 address	<klisp::signature::Effects as core::fmt::Display>::fmt
 address	<klisp::syntax::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::syntax::SyntaxOrphans>>>,)>>::call_once
 address	<klisp::syntax::SourceLimits as core::fmt::Debug>::fmt
+address	<klisp::types::TypeLimits as core::fmt::Debug>::fmt
 address	<klisp::value::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::value::Orphans>>>,)>>::call_once
 address	<klisp_capi::error::klisp_error_get_message::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::error::klisp_error,)>>::call_once
 address	<klisp_capi::error::klisp_error_get_source::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::error::klisp_error,)>>::call_once

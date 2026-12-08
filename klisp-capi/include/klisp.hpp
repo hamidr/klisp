@@ -1366,6 +1366,11 @@ struct SourceLimits {
   std::size_t max_nesting = KLISP_DEFAULT_MAX_NESTING;
 };
 
+/// Bounds on type-arena growth and signature copy-out node counts.
+struct TypeLimits {
+  std::size_t max_nodes = KLISP_DEFAULT_MAX_TYPE_NODES;
+};
+
 #if defined(KLISP_FEATURE_MACROS)
 /// Bounds on macro expansion.
 struct ExpansionLimits {
@@ -1396,6 +1401,12 @@ class Dialect
   result<SourceLimits> source_limits() const {
     return detail::read<SourceLimits>([&](SourceLimits *out, klisp_error **error) {
       return klisp_dialect_get_source_limits(raw(), &out->max_bytes, &out->max_nesting, error);
+    });
+  }
+
+  result<TypeLimits> type_limits() const {
+    return detail::read<TypeLimits>([&](TypeLimits *out, klisp_error **error) {
+      return klisp_dialect_get_type_limits(raw(), &out->max_nodes, error);
     });
   }
 
@@ -1444,6 +1455,12 @@ class DialectBuilder
     klisp_error *error = nullptr;
     return detail::to_result(
         klisp_dialect_builder_set_source_limits(raw(), max_bytes, max_nesting, &error), error);
+  }
+
+  result<void> with_type_limits(std::size_t max_nodes) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_dialect_builder_set_type_limits(raw(), max_nodes, &error),
+                             error);
   }
 
   /// Reserves names user source may use but not define or bind.

@@ -834,7 +834,11 @@ fn compile_collected(
         ..
     } = state;
     let reserved = &dialect.reserved_names;
-    let type_aliases = lower::resolve_type_aliases(&type_defs, reserved)?;
+    let type_aliases = lower::resolve_type_aliases_with_limit(
+        &type_defs,
+        reserved,
+        dialect.type_limits.max_nodes,
+    )?;
     let mut ir = crate::ir::IrArena::new();
     let mut sig_map = BTreeMap::new();
     let mut sig_sources: BTreeMap<Arc<str>, String> = BTreeMap::new();
@@ -976,11 +980,12 @@ fn compile_collected(
         }
     }
 
-    let module_inferred = typer::check_module_defs(
+    let module_inferred = typer::check_module_defs_with_limits(
         &ir,
         &type_aliases,
         &lowered_defs,
         &sig_map,
+        dialect.type_limits,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]
@@ -1024,15 +1029,18 @@ fn compile_collected(
     #[cfg(feature = "io")]
     let shared_digest = crate::artifact::chunks_digest(&shared_chunks);
     let mut public_fns = BTreeMap::new();
+    let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
         let inf = inferred_map.get(&def_name).expect("inferred");
-        match signature::from_arena_sig(
+        match signature::from_arena_sig_with_memo(
             &module_inferred.arena,
             &inf.params,
             inf.ret,
             inf.effects,
             &ir,
             lam_id,
+            dialect.type_limits.max_nodes,
+            &mut copy_memo,
         ) {
             Ok(sig) => {
                 let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
@@ -1056,10 +1064,19 @@ fn compile_collected(
                     },
                 );
             }
-            Err(d) if required_export == Some(def_name.as_ref()) => {
+            Err(signature::SigReject::BudgetExceeded(d)) => {
+                let src = def_sources
+                    .get(idx)
+                    .and_then(|s| s.as_deref())
+                    .unwrap_or(module_name);
+                return Err(d.with_source_if_none(src));
+            }
+            Err(signature::SigReject::NonBoundary(d))
+                if required_export == Some(def_name.as_ref()) =>
+            {
                 return Err(d.with_source_if_none(def_name.as_ref()));
             }
-            Err(_) => {}
+            Err(signature::SigReject::NonBoundary(_)) => {}
         }
     }
 

@@ -1,7 +1,7 @@
 use std::ffi::c_char;
 use std::ptr;
 
-use klisp::{DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES, Dialect};
+use klisp::{DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_MAX_TYPE_NODES, Dialect};
 
 use super::*;
 use crate::dialect_set::*;
@@ -192,9 +192,40 @@ fn given_a_null_builder_when_calling_any_setter_then_each_is_refused_naming_the_
     setters.push(Box::new(move |error| unsafe {
         klisp_dialect_builder_set_fs_loader(ptr::null_mut(), name, 1, error)
     }));
+    setters.push(Box::new(|error| unsafe {
+        klisp_dialect_builder_set_type_limits(ptr::null_mut(), 10, error)
+    }));
     for setter in &setters {
         assert_eq!(refused(setter), "builder is null");
     }
+}
+
+#[test]
+fn given_type_limits_when_declaring_past_them_then_the_declaration_is_refused() {
+    let builder = Builder::new();
+    let default_built = builder.build();
+    let mut max_nodes = 0usize;
+    succeeds(|error| unsafe {
+        klisp_dialect_get_type_limits(default_built.0, &mut max_nodes, error)
+    });
+    assert_eq!(max_nodes, KLISP_DEFAULT_MAX_TYPE_NODES);
+    assert_eq!(max_nodes, DEFAULT_MAX_TYPE_NODES);
+
+    succeeds(|error| unsafe { klisp_dialect_builder_set_type_limits(builder.ptr(), 8, error) });
+    let built = builder.build();
+    succeeds(|error| unsafe { klisp_dialect_get_type_limits(built.0, &mut max_nodes, error) });
+    assert_eq!(max_nodes, 8);
+    assert_eq!(
+        built.declare("(fn [x] (let [a [x x] b [a a] c {:x a :y b}] c))"),
+        Err("declaration exceeds maximum type nodes (8)".to_string())
+    );
+
+    succeeds(|error| unsafe { klisp_dialect_builder_set_type_limits(builder.ptr(), 0, error) });
+    let zero = builder.build();
+    assert_eq!(
+        zero.declare("(fn [x] (+ x 1))"),
+        Err("declaration exceeds maximum type nodes (0)".to_string())
+    );
 }
 
 #[test]

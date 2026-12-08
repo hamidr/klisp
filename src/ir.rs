@@ -1241,8 +1241,10 @@ pub(crate) fn resolve_type_defs_on_arena(
         if matches!(states.get(&name), Some(VisitState::Done(_))) {
             continue;
         }
-        let use_pos = match entry {
-            TypeDefEntry::Alias { pos, .. } | TypeDefEntry::Enum { pos, .. } => *pos,
+        let (use_pos, entry_src) = match entry {
+            TypeDefEntry::Alias { pos, source, .. } | TypeDefEntry::Enum { pos, source, .. } => {
+                (*pos, source.as_str())
+            }
         };
         frames.push(DefResolveFrame::EnterAlias {
             name,
@@ -1250,6 +1252,15 @@ pub(crate) fn resolve_type_defs_on_arena(
             owner: None,
         });
         while let Some(frame) = frames.pop() {
+            if let Some(limit) = arena.max_nodes() {
+                if arena.exceeds_max_nodes() {
+                    return Err(Diagnostic::new(
+                        format!("declaration exceeds maximum type nodes ({limit})"),
+                        use_pos,
+                    )
+                    .with_source(entry_src));
+                }
+            }
             match frame {
                 DefResolveFrame::EnterAlias {
                     name,
@@ -1627,6 +1638,15 @@ pub(crate) fn resolve_type_defs_on_arena(
                     }
                     _ => unreachable!(),
                 },
+            }
+        }
+        if let Some(limit) = arena.max_nodes() {
+            if arena.exceeds_max_nodes() {
+                return Err(Diagnostic::new(
+                    format!("declaration exceeds maximum type nodes ({limit})"),
+                    use_pos,
+                )
+                .with_source(entry_src));
             }
         }
         vals.clear();

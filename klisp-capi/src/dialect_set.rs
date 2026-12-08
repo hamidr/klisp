@@ -2,9 +2,9 @@ use std::ffi::c_char;
 
 #[cfg(feature = "macros")]
 use klisp::ExpansionLimits;
-use klisp::SourceLimits;
 #[cfg(feature = "io")]
 use klisp::{CommandSig, CommandType};
+use klisp::{SourceLimits, TypeLimits};
 
 #[cfg(any(feature = "macros", feature = "fs-loader", feature = "io"))]
 use crate::args::text_arg;
@@ -27,6 +27,11 @@ pub const KLISP_DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
 /// expanded nesting limit is `KLISP_DEFAULT_MAX_NESTING`.
 #[cfg(feature = "macros")]
 pub const KLISP_DEFAULT_MAX_EXPANSION_NODES: usize = 10_000;
+
+/// The maximum number of type-arena nodes and copied-out signature tree nodes
+/// a new builder allows per declaration, klisp's default
+/// `TypeLimits::max_nodes`.
+pub const KLISP_DEFAULT_MAX_TYPE_NODES: usize = 100_000;
 
 /// Sets the largest source, in bytes, and the deepest nesting a declaration
 /// may have, for declarations, their includes (combined) and each prelude
@@ -57,6 +62,31 @@ pub unsafe extern "C" fn klisp_dialect_builder_set_source_limits(
                 };
                 dialect.with_source_limits(limits)
             });
+            Ok(())
+        })
+    }
+}
+
+/// Sets the maximum number of nodes in a declaration's type arena and the
+/// maximum expanded tree nodes copied out for a public signature, module
+/// export or artifact signature (`Dialect::with_type_limits`). A new builder
+/// has `KLISP_DEFAULT_MAX_TYPE_NODES`. Zero is accepted and refuses every
+/// declaration.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `out_error` is null or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_set_type_limits(
+    builder: *mut klisp_dialect_builder,
+    max_nodes: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let limits = TypeLimits { max_nodes };
+            builder.update(|dialect| dialect.with_type_limits(limits));
             Ok(())
         })
     }

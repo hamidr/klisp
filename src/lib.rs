@@ -59,6 +59,8 @@ mod testkit;
 #[cfg(test)]
 mod type_arena_tests;
 #[cfg(test)]
+mod type_limits_tests;
+#[cfg(test)]
 mod typing_tests;
 #[cfg(test)]
 mod value_drop_tests;
@@ -96,6 +98,7 @@ pub use syntax::{
     format_syntax, inspect_form, parse_form, scan_balanced_form, FormInfo, SourceLimits, Syntax,
     SyntaxKind, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES,
 };
+pub use types::{TypeLimits, DEFAULT_MAX_TYPE_NODES};
 #[cfg(feature = "pipe")]
 pub use value::{
     Func, FusableStage, Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId,
@@ -144,6 +147,7 @@ type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 #[derive(Clone, Default)]
 pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
+    pub(crate) type_limits: TypeLimits,
     #[cfg(feature = "io")]
     commands: Arc<Vec<CommandSig>>,
     #[cfg(feature = "pipe")]
@@ -165,6 +169,7 @@ impl std::fmt::Debug for Dialect {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("Dialect");
         s.field("source_limits", &self.source_limits);
+        s.field("type_limits", &self.type_limits);
         #[cfg(feature = "io")]
         s.field("commands", &self.commands);
         #[cfg(feature = "pipe")]
@@ -205,6 +210,18 @@ impl Dialect {
     /// plus quotes, tags and discards awaiting their form).
     pub fn source_limits(&self) -> SourceLimits {
         self.source_limits
+    }
+
+    /// Sets the type-arena node budget and signature copy-out node limit for
+    /// declarations and modules.
+    pub fn with_type_limits(mut self, limits: TypeLimits) -> Self {
+        self.type_limits = limits;
+        self
+    }
+
+    /// Returns the active type-arena and signature copy-out node budget.
+    pub fn type_limits(&self) -> TypeLimits {
+        self.type_limits
     }
 
     /// Registers a host IO command with its typed signature.
@@ -449,9 +466,16 @@ fn expand_declaration(
     {
         let parsed = module::parse_declaration_with_includes(dialect, name, source, reserved)?;
         let aliases = if permissive_types {
-            lower::resolve_type_aliases_permissive(&parsed.type_defs)?
+            lower::resolve_type_aliases_permissive_with_limit(
+                &parsed.type_defs,
+                dialect.type_limits.max_nodes,
+            )?
         } else {
-            lower::resolve_type_aliases(&parsed.type_defs, reserved)?
+            lower::resolve_type_aliases_with_limit(
+                &parsed.type_defs,
+                reserved,
+                dialect.type_limits.max_nodes,
+            )?
         };
         #[cfg(feature = "macros")]
         let expanded_node = {
@@ -545,11 +569,12 @@ pub(crate) fn compile_core_with(
         expand_declaration(dialect, name, source, &dialect.reserved_names, false)?;
     let lowered = lower::lower_form_to_ir(&expanded_node, &aliases, reservation)?;
     let expanded = syntax::format_syntax(&expanded_node);
-    let inferred = typer::check_lambda(
+    let inferred = typer::check_lambda_with_limits(
         &lowered.ir,
         &aliases,
         name,
         lowered.root,
+        dialect.type_limits,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]

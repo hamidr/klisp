@@ -14,6 +14,7 @@ using klisp::Value;
 static void given_builder_settings_when_built_then_the_dialect_reports_them() {
   DialectBuilder builder = OK(DialectBuilder::create());
   OK(builder.with_source_limits(4096, 32));
+  OK(builder.with_type_limits(2048));
 #if defined(KLISP_FEATURE_MACROS)
   OK(builder.with_expansion_limits(16, 500, 40));
   OK(builder.forbid_user_macros(true));
@@ -21,6 +22,8 @@ static void given_builder_settings_when_built_then_the_dialect_reports_them() {
   Dialect dialect = OK(builder.build());
   klisp::SourceLimits source = OK(dialect.source_limits());
   CHECK(source.max_bytes == 4096 && source.max_nesting == 32);
+  klisp::TypeLimits type_limits = OK(dialect.type_limits());
+  CHECK(type_limits.max_nodes == 2048);
 #if defined(KLISP_FEATURE_MACROS)
   klisp::ExpansionLimits expansion = OK(dialect.expansion_limits());
   CHECK(expansion.max_depth == 16 && expansion.max_nodes == 500 && expansion.max_nesting == 40);
@@ -29,6 +32,15 @@ static void given_builder_settings_when_built_then_the_dialect_reports_them() {
   OK(builder.with_source_limits(10, 32));
   CHECK(OK(dialect.source_limits()).max_bytes == 4096);
   CHECK(OK(OK(builder.build()).source_limits()).max_bytes == 10);
+
+  OK(builder.with_source_limits(4096, 32));
+  OK(builder.with_type_limits(8));
+  Dialect tight = OK(builder.build());
+  auto refused =
+      klisp::declare_with(tight, "over", "(fn [x] (let [a [x x] b [a a] c {:x a :y b}] c))");
+  CHECK(!refused);
+  CHECK(refused.error().kind() == ErrorKind::Diagnostic);
+  CHECK(refused.error().message().find("maximum type nodes (8)") != std::string_view::npos);
 }
 
 #if defined(KLISP_FEATURE_MACROS)

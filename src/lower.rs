@@ -858,17 +858,29 @@ fn parse_defdata_to_ir(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, Pos, Enum
     Ok((name_id, name_item.node.pos, enum_id))
 }
 
-#[cfg(any(feature = "modules", feature = "include"))]
+#[cfg(all(test, any(feature = "modules", feature = "include")))]
 pub(crate) fn resolve_type_aliases(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
 ) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, reserved, false)
+    resolve_type_aliases_in(defs, reserved, false, crate::types::DEFAULT_MAX_TYPE_NODES)
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+pub(crate) fn resolve_type_aliases_with_limit(
+    defs: &[(String, Syntax)],
+    reserved: &BTreeSet<String>,
+    max_nodes: usize,
+) -> Res<TypeAliases> {
+    resolve_type_aliases_in(defs, reserved, false, max_nodes)
 }
 
 #[cfg(feature = "include")]
-pub(crate) fn resolve_type_aliases_permissive(defs: &[(String, Syntax)]) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, &BTreeSet::new(), true)
+pub(crate) fn resolve_type_aliases_permissive_with_limit(
+    defs: &[(String, Syntax)],
+    max_nodes: usize,
+) -> Res<TypeAliases> {
+    resolve_type_aliases_in(defs, &BTreeSet::new(), true, max_nodes)
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -876,6 +888,7 @@ fn resolve_type_aliases_in(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
     permissive: bool,
+    max_nodes: usize,
 ) -> Res<TypeAliases> {
     if defs.is_empty() {
         return Ok(TypeAliases::new());
@@ -934,7 +947,7 @@ fn resolve_type_aliases_in(
         }
         ir.type_defs.insert(name_id, entry);
     }
-    let mut type_arena = TypeArena::new();
+    let mut type_arena = TypeArena::with_max_nodes(max_nodes);
     let resolved = resolve_type_defs_on_arena(&ir, &mut type_arena, permissive)?;
     Ok(TypeAliases {
         ir,

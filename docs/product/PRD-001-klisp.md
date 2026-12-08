@@ -145,8 +145,11 @@ Out of scope:
   only below a root directory, with no `..` escape.
 - **R12** Untrusted source cannot exhaust the host: no `unsafe` code; the
   source size and nesting caps hold across all included sources together;
-  calls and declarations both run under memory budgets; diagnostics never
-  quote text from a source the declaring user did not write.
+  calls run under fuel, call-depth and memory budgets; declarations run under
+  the `TypeLimits` node budget (bounding type-arena growth and expanded tree
+  nodes copied out for public signatures, module exports and artifact
+  signatures); diagnostics never quote text from a source the declaring user
+  did not write.
 - **R13** A Clojure user recognizes the language: built-in names follow
   Clojure's (`nil?`, `float`) wherever klisp's meaning matches Clojure's,
   and every intended departure is documented in one place.

@@ -505,11 +505,34 @@ enum ExprFrame {
     LambdaAfterBody(Box<LambdaState>),
 }
 
+#[cfg(test)]
 pub(crate) fn check_lambda(
     ir: &IrArena,
     aliases: &TypeAliases,
     name: &str,
     root: LambdaId,
+    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+) -> Result<Inferred, TypeError> {
+    check_lambda_with_limits(
+        ir,
+        aliases,
+        name,
+        root,
+        crate::types::TypeLimits::default(),
+        #[cfg(feature = "io")]
+        commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
+    )
+}
+
+pub(crate) fn check_lambda_with_limits(
+    ir: &IrArena,
+    aliases: &TypeAliases,
+    name: &str,
+    root: LambdaId,
+    type_limits: crate::types::TypeLimits,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
@@ -524,7 +547,7 @@ pub(crate) fn check_lambda(
     let mut c = Checker {
         ir,
         aliases,
-        infer: Infer::default(),
+        infer: Infer::with_max_nodes(type_limits.max_nodes),
         env: Env::new(ir.str_count()),
         self_name: name,
         self_ty: TypeId::INT,
@@ -546,11 +569,14 @@ pub(crate) fn check_lambda(
         closed_alias_memo: BTreeMap::new(),
         current_def: None,
     };
+    c.check_type_budget(root_pos)?;
     c.self_ty = c.infer.fresh_id();
+    c.check_type_budget(root_pos)?;
     let ty = c.infer_lambda(root)?;
     let self_ty = c.self_ty;
     c.expect(self_ty, ty, root_pos)?;
     c.settle()?;
+    c.check_type_budget(root_pos)?;
     let (effectful_lambdas, effectful_partials) = c.resolve_effectful_sites();
     let resolved = c.infer.resolve_id(ty);
     match c.infer.arena.node(resolved) {
@@ -581,12 +607,35 @@ pub(crate) fn check_lambda(
     }
 }
 
-#[cfg(feature = "modules")]
+#[cfg(all(test, feature = "modules"))]
 pub(crate) fn check_module_defs(
     ir: &IrArena,
     aliases: &TypeAliases,
     defs: &[(Arc<str>, LambdaId)],
     sigs: &BTreeMap<Arc<str>, DefSigIr>,
+    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
+    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+) -> Result<ModuleInferred, TypeError> {
+    check_module_defs_with_limits(
+        ir,
+        aliases,
+        defs,
+        sigs,
+        crate::types::TypeLimits::default(),
+        #[cfg(feature = "io")]
+        commands,
+        #[cfg(feature = "pipe")]
+        pipe_sources,
+    )
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn check_module_defs_with_limits(
+    ir: &IrArena,
+    aliases: &TypeAliases,
+    defs: &[(Arc<str>, LambdaId)],
+    sigs: &BTreeMap<Arc<str>, DefSigIr>,
+    type_limits: crate::types::TypeLimits,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
@@ -602,7 +651,7 @@ pub(crate) fn check_module_defs(
     let mut c = Checker {
         ir,
         aliases,
-        infer: Infer::default(),
+        infer: Infer::with_max_nodes(type_limits.max_nodes),
         env: Env::new(ir.str_count()),
         self_name: "",
         self_ty: TypeId::INT,
@@ -623,21 +672,29 @@ pub(crate) fn check_module_defs(
         closed_alias_memo: BTreeMap::new(),
         current_def: None,
     };
+    c.check_type_budget(
+        defs.first()
+            .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
+    )?;
     let mut def_name_ids: Vec<Option<StrId>> = Vec::with_capacity(defs.len());
     for (name, _) in defs {
         def_name_ids.push(ir.lookup_str(name));
     }
     let mut sig_builds: BTreeMap<usize, SigSchemeBuild> = BTreeMap::new();
-    for (idx, (name, _)) in defs.iter().enumerate() {
+    for (idx, (name, lam_id)) in defs.iter().enumerate() {
+        c.current_def = Some(idx);
+        c.check_type_budget(ir.lambda(*lam_id).pos)?;
         if let Some(&defsig) = sigs.get(name) {
             let built =
                 sig_to_scheme_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo);
+            c.check_type_budget(ir.lambda(*lam_id).pos)?;
             if let Some(name_id) = def_name_ids[idx] {
                 c.defs.insert(name_id, built.scheme.clone());
             }
             sig_builds.insert(idx, built);
         }
     }
+    c.current_def = None;
     let mut final_schemes: Vec<Option<Scheme>> = vec![None; defs.len()];
     for (idx, built) in &sig_builds {
         final_schemes[*idx] = Some(built.scheme.clone());
@@ -757,9 +814,30 @@ pub(crate) fn check_module_defs(
 }
 
 impl Checker<'_> {
+    fn type_budget_err(&self, pos: Pos) -> TypeError {
+        let limit = self
+            .infer
+            .arena
+            .max_nodes()
+            .unwrap_or(crate::types::DEFAULT_MAX_TYPE_NODES);
+        TypeError {
+            msg: format!("declaration exceeds maximum type nodes ({limit})"),
+            pos,
+            def_idx: self.current_def,
+        }
+    }
+
+    fn check_type_budget(&self, pos: Pos) -> Result<(), TypeError> {
+        if self.infer.arena.exceeds_max_nodes() {
+            return Err(self.type_budget_err(pos));
+        }
+        Ok(())
+    }
+
     fn expect(&mut self, expected: TypeId, found: TypeId, pos: Pos) -> Result<(), TypeError> {
         match self.infer.unify_id(expected, found) {
-            Ok(()) => Ok(()),
+            Ok(()) => self.check_type_budget(pos),
+            Err(UnifyError::TypeBudgetExceeded) => Err(self.type_budget_err(pos)),
             Err(UnifyError::MissingField { field, record }) => Err(TypeError {
                 msg: format!("record {record} is missing field `:{field}`"),
                 pos,
@@ -771,8 +849,8 @@ impl Checker<'_> {
                 Err(TypeError {
                     msg: format!(
                         "cyclic record row type between {} and {}",
-                        self.infer.arena.render_type(re),
-                        self.infer.arena.render_type(rf)
+                        self.infer.arena.render_type_for_diagnostic(re),
+                        self.infer.arena.render_type_for_diagnostic(rf)
                     ),
                     pos,
                     def_idx: None,
@@ -787,8 +865,8 @@ impl Checker<'_> {
                 Err(TypeError {
                     msg: format!(
                         "expected {}, found {}",
-                        self.infer.arena.render_type(re),
-                        self.infer.arena.render_type(rf)
+                        self.infer.arena.render_type_for_diagnostic(re),
+                        self.infer.arena.render_type_for_diagnostic(rf)
                     ),
                     pos,
                     def_idx: None,
@@ -879,7 +957,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "expected int or float, found {}",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             (
@@ -895,7 +973,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "expected int, float, text, char or bool, found {}",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             (Want::Eq, _) if is_equatable_open_id(&self.infer.arena, t) => (true, String::new()),
@@ -903,7 +981,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "values of type {} cannot be compared with `=` or `!=`",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             (
@@ -914,7 +992,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "{what} must be int, text, bool or char, found {}",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             #[cfg(feature = "io")]
@@ -1033,7 +1111,8 @@ impl Checker<'_> {
         pos: Pos,
     ) -> Result<(), TypeError> {
         match self.infer.check_effect_subset_id(found, allowed) {
-            Ok(()) => Ok(()),
+            Ok(()) => self.check_type_budget(pos),
+            Err(UnifyError::TypeBudgetExceeded) => Err(self.type_budget_err(pos)),
             Err(UnifyError::EffectMismatch { effect, origin }) => {
                 Err(Self::format_effect_mismatch(effect, origin, pos))
             }
@@ -1043,8 +1122,8 @@ impl Checker<'_> {
                 Err(TypeError {
                     msg: format!(
                         "effect mismatch: expected {}, found {}",
-                        self.infer.arena.render_effect_row(ra),
-                        self.infer.arena.render_effect_row(rf)
+                        self.infer.arena.render_effect_row_for_diagnostic(ra),
+                        self.infer.arena.render_effect_row_for_diagnostic(rf)
                     ),
                     pos,
                     def_idx: None,
@@ -1060,13 +1139,14 @@ impl Checker<'_> {
         if self.cur_eff == EffectRowId::PURE {
             let flat = self.infer.flatten_effect_row_id(eff);
             self.cur_eff = self.infer.arena.intern_effect_row(flat);
-            return Ok(());
+            return self.check_type_budget(pos);
         }
         match self.infer.union_effect_rows_id(self.cur_eff, eff) {
             Ok(merged) => {
                 self.cur_eff = merged;
-                Ok(())
+                self.check_type_budget(pos)
             }
+            Err(UnifyError::TypeBudgetExceeded) => Err(self.type_budget_err(pos)),
             Err(UnifyError::EffectMismatch { effect, origin }) => {
                 Err(Self::format_effect_mismatch(effect, origin, pos))
             }
@@ -1566,7 +1646,7 @@ impl Checker<'_> {
                         return Err(TypeError {
                             msg: format!(
                                 "`partial` returns a function, found {}",
-                                self.infer.arena.render_type(resolved)
+                                self.infer.arena.render_type_for_diagnostic(resolved)
                             ),
                             pos: pc.pos,
                             def_idx: pc.def_idx,
@@ -1577,7 +1657,7 @@ impl Checker<'_> {
                         return Err(TypeError {
                             msg: format!(
                                 "`partial` expects a function, found {}",
-                                self.infer.arena.render_type(resolved)
+                                self.infer.arena.render_type_for_diagnostic(resolved)
                             ),
                             pos: pc.target_pos,
                             def_idx: pc.def_idx,
@@ -1610,7 +1690,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "expected int or float, found {}",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             (
@@ -1621,7 +1701,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "expected int, float, text, char or bool, found {}",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             (Want::Eq, _) if is_equatable_id(&self.infer.arena, t) => (true, String::new()),
@@ -1629,7 +1709,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "values of type {} cannot be compared with `=` or `!=`",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             (
@@ -1640,7 +1720,7 @@ impl Checker<'_> {
                 false,
                 format!(
                     "{what} must be int, text, bool or char, found {}",
-                    self.infer.arena.render_type(t)
+                    self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
             #[cfg(feature = "io")]
@@ -1984,6 +2064,7 @@ impl Checker<'_> {
             match frame {
                 ExprFrame::EnterExpr(id, in_tail) => {
                     let pos = self.ir.expr_pos(id);
+                    self.check_type_budget(pos)?;
                     match self.ir.expr(id) {
                         ExprNode::Int(_) => vals.push((TypeId::INT, true)),
                         ExprNode::Float(_) => vals.push((TypeId::FLOAT, true)),
@@ -2570,6 +2651,9 @@ impl Checker<'_> {
                             .union_effect_rows_id(state.handler_eff, arm_eff)
                         {
                             Ok(merged) => merged,
+                            Err(UnifyError::TypeBudgetExceeded) => {
+                                return Err(self.type_budget_err(body_pos));
+                            }
                             Err(UnifyError::EffectMismatch { effect, origin }) => {
                                 return Err(Self::format_effect_mismatch(effect, origin, body_pos));
                             }
@@ -2631,6 +2715,9 @@ impl Checker<'_> {
                         ) {
                             Ok(bt) => {
                                 self.recover_pat_types.insert(pat, bt);
+                            }
+                            Err(crate::signature::BoundaryReject::TooLarge) => {
+                                return Err(self.type_budget_err(pat_pos));
                             }
                             Err(_) if pat_binds_vars_ir(self.ir, pat) && has_possible_fail => {
                                 return Err(TypeError {
@@ -2890,34 +2977,46 @@ impl Checker<'_> {
                     for (p, &t) in ir_params.iter().zip(&state.params) {
                         if let Some(h) = p.hint {
                             let ht = self.resolve_hint(h)?;
-                            if self.infer.unify_id(t, ht).is_err() {
-                                let name = format_hint_ir(self.ir, self.aliases.ir(), h);
-                                let rt = self.infer.resolve_id(t);
-                                return Err(TypeError {
-                                    msg: format!(
-                                        "`{}` is hinted ^{name} but is used as {}",
-                                        self.ir.str(p.name),
-                                        self.infer.arena.render_type(rt)
-                                    ),
-                                    pos: p.pos,
-                                    def_idx: None,
-                                });
+                            match self.infer.unify_id(t, ht) {
+                                Ok(()) => self.check_type_budget(p.pos)?,
+                                Err(UnifyError::TypeBudgetExceeded) => {
+                                    return Err(self.type_budget_err(p.pos));
+                                }
+                                Err(_) => {
+                                    let name = format_hint_ir(self.ir, self.aliases.ir(), h);
+                                    let rt = self.infer.resolve_id(t);
+                                    return Err(TypeError {
+                                        msg: format!(
+                                            "`{}` is hinted ^{name} but is used as {}",
+                                            self.ir.str(p.name),
+                                            self.infer.arena.render_type_for_diagnostic(rt)
+                                        ),
+                                        pos: p.pos,
+                                        def_idx: None,
+                                    });
+                                }
                             }
                         }
                     }
                     if let Some(h) = lam.ret_hint {
                         let ht = self.resolve_hint(h)?;
-                        if self.infer.unify_id(ret, ht).is_err() {
-                            let name = format_hint_ir(self.ir, self.aliases.ir(), h);
-                            let rt = self.infer.resolve_id(ret);
-                            return Err(TypeError {
-                                msg: format!(
-                                    "the result is hinted ^{name} but the body returns {}",
-                                    self.infer.arena.render_type(rt)
-                                ),
-                                pos: body_pos,
-                                def_idx: None,
-                            });
+                        match self.infer.unify_id(ret, ht) {
+                            Ok(()) => self.check_type_budget(body_pos)?,
+                            Err(UnifyError::TypeBudgetExceeded) => {
+                                return Err(self.type_budget_err(body_pos));
+                            }
+                            Err(_) => {
+                                let name = format_hint_ir(self.ir, self.aliases.ir(), h);
+                                let rt = self.infer.resolve_id(ret);
+                                return Err(TypeError {
+                                    msg: format!(
+                                        "the result is hinted ^{name} but the body returns {}",
+                                        self.infer.arena.render_type_for_diagnostic(rt)
+                                    ),
+                                    pos: body_pos,
+                                    def_idx: None,
+                                });
+                            }
                         }
                     }
                     let resolved_eff = if body_eff == EffectRowId::PURE {
@@ -2947,99 +3046,102 @@ impl Checker<'_> {
 
         while let Some(frame) = stack.pop() {
             match frame {
-                PatFrame::Enter(id) => match self.ir.pat(id) {
-                    PatNode::Wild => vals.push(self.infer.fresh_id()),
-                    PatNode::Var(name, origin) => {
-                        let t = self.infer.fresh_id();
-                        self.env.bind(name, origin, Scheme::mono(t));
-                        vals.push(t);
-                    }
-                    PatNode::Int(_) => vals.push(TypeId::INT),
-                    PatNode::Bool(_) => vals.push(TypeId::BOOL),
-                    PatNode::Unit => vals.push(TypeId::UNIT),
-                    PatNode::Text(_) => vals.push(TypeId::TEXT),
-                    PatNode::Char(_) => vals.push(TypeId::CHAR),
-                    PatNode::EmptyList => {
-                        let fv = self.infer.fresh_id();
-                        vals.push(self.infer.arena.intern_list(fv));
-                    }
-                    PatNode::Nil => {
-                        let fv = self.infer.fresh_id();
-                        vals.push(self.infer.arena.intern_option(fv));
-                    }
-                    PatNode::Cons(head, tail) => {
-                        stack.push(PatFrame::Exit(id));
-                        stack.push(PatFrame::Enter(tail));
-                        stack.push(PatFrame::Enter(head));
-                    }
-                    PatNode::Some(inner) => {
-                        stack.push(PatFrame::Exit(id));
-                        stack.push(PatFrame::Enter(inner));
-                    }
-                    PatNode::Tuple { start, len } => {
-                        stack.push(PatFrame::Exit(id));
-                        for &p in self.ir.pat_slice(start, len).iter().rev() {
-                            stack.push(PatFrame::Enter(p));
+                PatFrame::Enter(id) => {
+                    self.check_type_budget(self.ir.pat_pos(id))?;
+                    match self.ir.pat(id) {
+                        PatNode::Wild => vals.push(self.infer.fresh_id()),
+                        PatNode::Var(name, origin) => {
+                            let t = self.infer.fresh_id();
+                            self.env.bind(name, origin, Scheme::mono(t));
+                            vals.push(t);
                         }
-                    }
-                    PatNode::Record { start, len } => {
-                        stack.push(PatFrame::Exit(id));
-                        for &(_, sub) in self.ir.pat_field_slice(start, len).iter().rev() {
-                            stack.push(PatFrame::Enter(sub));
+                        PatNode::Int(_) => vals.push(TypeId::INT),
+                        PatNode::Bool(_) => vals.push(TypeId::BOOL),
+                        PatNode::Unit => vals.push(TypeId::UNIT),
+                        PatNode::Text(_) => vals.push(TypeId::TEXT),
+                        PatNode::Char(_) => vals.push(TypeId::CHAR),
+                        PatNode::EmptyList => {
+                            let fv = self.infer.fresh_id();
+                            vals.push(self.infer.arena.intern_list(fv));
                         }
-                    }
-                    PatNode::Variant {
-                        enum_id,
-                        tag,
-                        payload,
-                    } => {
-                        let enum_ty = self.resolve_enum(enum_id)?;
-                        let enum_name = self.ir.str(self.ir.enum_def(enum_id).name);
-                        let tag_str = self.ir.str(tag);
-                        let expected_opt = match self.infer.arena.node(enum_ty) {
-                            TypeNode::Enum { start, len, .. } => self
-                                .infer
-                                .arena
-                                .variant_slice(start, len)
-                                .iter()
-                                .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
-                                .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
-                            _ => None,
-                        };
-                        match (expected_opt, payload) {
-                            (Some(Some(_)), Some(sub)) => {
-                                stack.push(PatFrame::Exit(id));
+                        PatNode::Nil => {
+                            let fv = self.infer.fresh_id();
+                            vals.push(self.infer.arena.intern_option(fv));
+                        }
+                        PatNode::Cons(head, tail) => {
+                            stack.push(PatFrame::Exit(id));
+                            stack.push(PatFrame::Enter(tail));
+                            stack.push(PatFrame::Enter(head));
+                        }
+                        PatNode::Some(inner) => {
+                            stack.push(PatFrame::Exit(id));
+                            stack.push(PatFrame::Enter(inner));
+                        }
+                        PatNode::Tuple { start, len } => {
+                            stack.push(PatFrame::Exit(id));
+                            for &p in self.ir.pat_slice(start, len).iter().rev() {
+                                stack.push(PatFrame::Enter(p));
+                            }
+                        }
+                        PatNode::Record { start, len } => {
+                            stack.push(PatFrame::Exit(id));
+                            for &(_, sub) in self.ir.pat_field_slice(start, len).iter().rev() {
                                 stack.push(PatFrame::Enter(sub));
                             }
-                            (Some(None), None) => vals.push(enum_ty),
-                            (Some(Some(_)), None) => {
-                                return Err(TypeError {
+                        }
+                        PatNode::Variant {
+                            enum_id,
+                            tag,
+                            payload,
+                        } => {
+                            let enum_ty = self.resolve_enum(enum_id)?;
+                            let enum_name = self.ir.str(self.ir.enum_def(enum_id).name);
+                            let tag_str = self.ir.str(tag);
+                            let expected_opt = match self.infer.arena.node(enum_ty) {
+                                TypeNode::Enum { start, len, .. } => self
+                                    .infer
+                                    .arena
+                                    .variant_slice(start, len)
+                                    .iter()
+                                    .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
+                                    .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
+                                _ => None,
+                            };
+                            match (expected_opt, payload) {
+                                (Some(Some(_)), Some(sub)) => {
+                                    stack.push(PatFrame::Exit(id));
+                                    stack.push(PatFrame::Enter(sub));
+                                }
+                                (Some(None), None) => vals.push(enum_ty),
+                                (Some(Some(_)), None) => {
+                                    return Err(TypeError {
                                     msg: format!(
                                         "variant pattern `{enum_name}/{tag_str}` requires a payload pattern"
                                     ),
                                     pos: self.ir.pat_pos(id),
                                     def_idx: None,
                                 });
-                            }
-                            (Some(None), Some(sub)) => {
-                                return Err(TypeError {
-                                    msg: format!(
+                                }
+                                (Some(None), Some(sub)) => {
+                                    return Err(TypeError {
+                                        msg: format!(
                                         "variant pattern `{enum_name}/{tag_str}` takes no payload"
                                     ),
-                                    pos: self.ir.pat_pos(sub),
-                                    def_idx: None,
-                                });
-                            }
-                            (None, _) => {
-                                return Err(TypeError {
-                                    msg: format!("unknown variant `{enum_name}/{tag_str}`"),
-                                    pos: self.ir.pat_pos(id),
-                                    def_idx: None,
-                                });
+                                        pos: self.ir.pat_pos(sub),
+                                        def_idx: None,
+                                    });
+                                }
+                                (None, _) => {
+                                    return Err(TypeError {
+                                        msg: format!("unknown variant `{enum_name}/{tag_str}`"),
+                                        pos: self.ir.pat_pos(id),
+                                        def_idx: None,
+                                    });
+                                }
                             }
                         }
                     }
-                },
+                }
                 PatFrame::Exit(id) => match self.ir.pat(id) {
                     PatNode::Cons(_, tail) => {
                         let tt = vals.pop().expect("cons tail");
@@ -4003,7 +4105,7 @@ impl Checker<'_> {
                         Err(TypeError {
                             msg: format!(
                                 "`partial` expects a function, found {}",
-                                self.infer.arena.render_type(resolved)
+                                self.infer.arena.render_type_for_diagnostic(resolved)
                             ),
                             pos: self.ir.expr_pos(args[0]),
                             def_idx: None,
@@ -4168,7 +4270,11 @@ impl Checker<'_> {
         pos: Pos,
     ) -> Result<EffectRowId, TypeError> {
         match self.infer.union_effect_rows_id(a, b) {
-            Ok(merged) => Ok(merged),
+            Ok(merged) => {
+                self.check_type_budget(pos)?;
+                Ok(merged)
+            }
+            Err(UnifyError::TypeBudgetExceeded) => Err(self.type_budget_err(pos)),
             Err(UnifyError::EffectMismatch { effect, origin }) => {
                 Err(Self::format_effect_mismatch(effect, origin, pos))
             }
