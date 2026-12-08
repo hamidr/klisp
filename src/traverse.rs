@@ -18,6 +18,10 @@
 //! can carry what the walk must finish (a closing bracket, a pending build)
 //! rather than the node.
 
+use std::cell::{Cell, RefCell};
+use std::convert::Infallible;
+use std::fmt;
+
 /// One step of a walk: a node to handle, or the exit work scheduled when a
 /// node was handled.
 #[derive(Debug, PartialEq)]
@@ -66,6 +70,159 @@ impl<N, X> Traversal<N, X> {
     /// does not pin its peak memory to a traversal that is kept and reused.
     pub(crate) fn shrink_to(&mut self, capacity: usize) {
         self.pending.shrink_to(capacity);
+    }
+}
+
+/// Slots a per-thread drop drain keeps between drops, so one huge drop does
+/// not pin its peak memory.
+pub(crate) const DRAIN_KEPT_SLOTS: usize = 256;
+
+/// Per-thread iterative drop drain backed by [`Traversal`].
+///
+/// The first drop that hands orphans to `free` runs the loop and frees each
+/// orphan that freeing schedules until none remain; nested drops on the same
+/// thread only enqueue their orphans and return immediately.
+pub(crate) struct DropDrain<T> {
+    running: Cell<bool>,
+    pending: RefCell<Traversal<T, Infallible>>,
+}
+
+impl<T> DropDrain<T> {
+    pub(crate) const fn new() -> Self {
+        DropDrain {
+            running: Cell::new(false),
+            pending: RefCell::new(Traversal::new()),
+        }
+    }
+
+    pub(crate) fn free(&self, orphans: T) {
+        if self.running.get() {
+            self.pending.borrow_mut().enter(orphans);
+            return;
+        }
+        self.running.set(true);
+        let _running = Running(&self.running);
+        drop(orphans);
+        while let Some(event) = self.next() {
+            match event {
+                Event::Enter(orphans) => drop(orphans),
+                Event::Exit(never) => match never {},
+            }
+        }
+        self.pending.borrow_mut().shrink_to(DRAIN_KEPT_SLOTS);
+    }
+
+    fn next(&self) -> Option<Event<T, Infallible>> {
+        self.pending.borrow_mut().next()
+    }
+}
+
+struct Running<'a>(&'a Cell<bool>);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
+/// Indentation-aware writer for iterative `Debug` implementations that match
+/// `#[derive(Debug)]` in both plain (`{:?}`) and alternate (`{:#?}`) forms.
+pub(crate) struct DebugOut<'f, 'b> {
+    f: &'f mut fmt::Formatter<'b>,
+    pretty: bool,
+    depth: usize,
+    on_newline: bool,
+}
+
+impl<'f, 'b> DebugOut<'f, 'b> {
+    pub(crate) fn new(f: &'f mut fmt::Formatter<'b>) -> Self {
+        DebugOut {
+            pretty: f.alternate(),
+            f,
+            depth: 0,
+            on_newline: false,
+        }
+    }
+
+    pub(crate) fn text(&mut self, s: &str) -> fmt::Result {
+        for line in s.split_inclusive('\n') {
+            self.indent()?;
+            self.on_newline = line.ends_with('\n');
+            self.f.write_str(line)?;
+        }
+        Ok(())
+    }
+
+    fn indent(&mut self) -> fmt::Result {
+        const SPACES: &str = "                                                                ";
+        if self.on_newline {
+            let mut width = self.depth.saturating_mul(4);
+            while width > 0 {
+                let run = width.min(SPACES.len());
+                self.f.write_str(&SPACES[..run])?;
+                width -= run;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn flagged(&mut self, leaf: &(impl fmt::Debug + ?Sized)) -> fmt::Result {
+        self.indent()?;
+        self.on_newline = false;
+        leaf.fmt(self.f)
+    }
+
+    pub(crate) fn field_start(&mut self, index: usize, label: Option<&str>) -> fmt::Result {
+        let tuple = label.is_none();
+        match (self.pretty, index) {
+            (false, 0) => self.text(if tuple { "(" } else { " { " })?,
+            (false, _) => self.text(", ")?,
+            (true, 0) => {
+                self.text(if tuple { "(\n" } else { " {\n" })?;
+                self.depth += 1;
+            }
+            (true, _) => self.text(",\n")?,
+        }
+        match label {
+            Some(label) => {
+                self.text(label)?;
+                self.text(": ")
+            }
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn fields_end(&mut self, tuple: bool) -> fmt::Result {
+        if self.pretty {
+            self.text(",\n")?;
+            self.depth -= 1;
+        }
+        self.text(match (tuple, self.pretty) {
+            (true, _) => ")",
+            (false, true) => "}",
+            (false, false) => " }",
+        })
+    }
+
+    pub(crate) fn item_start(&mut self, started: bool) -> fmt::Result {
+        match (self.pretty, started) {
+            (false, false) => Ok(()),
+            (false, true) => self.text(", "),
+            (true, false) => {
+                self.text("\n")?;
+                self.depth += 1;
+                Ok(())
+            }
+            (true, true) => self.text(",\n"),
+        }
+    }
+
+    pub(crate) fn items_end(&mut self, close: &str, started: bool) -> fmt::Result {
+        if self.pretty && started {
+            self.text(",\n")?;
+            self.depth -= 1;
+        }
+        self.text(close)
     }
 }
 

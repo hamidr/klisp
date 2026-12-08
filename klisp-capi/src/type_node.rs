@@ -13,7 +13,6 @@ pub(crate) type Variants = BTreeMap<String, Option<TypeNode>>;
 /// `pipe`, plus the command-only `any` and any-record (an open record with
 /// no required fields). Constructors refuse shapes that neither
 /// `BoundaryType` nor `CommandType` can hold.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TypeNode {
     Int,
     Float,
@@ -95,112 +94,661 @@ impl TypeNode {
         })
     }
 
-    fn contains_open_record(&self) -> bool {
+    #[inline]
+    fn has_children(&self) -> bool {
         match self {
-            TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
-                inner.contains_open_record()
-            }
-            TypeNode::Tuple(items) => items.iter().any(TypeNode::contains_open_record),
-            TypeNode::Record(fields) => fields.values().any(TypeNode::contains_open_record),
-            TypeNode::OpenRecord(_) => true,
-            TypeNode::Enum { variants, .. } => variants
-                .values()
-                .flatten()
-                .any(TypeNode::contains_open_record),
-            _ => false,
+            TypeNode::Option(_) | TypeNode::List(_) | TypeNode::Map(_, _) => true,
+            TypeNode::Tuple(items) => !items.is_empty(),
+            TypeNode::Record(fields) | TypeNode::OpenRecord(fields) => !fields.is_empty(),
+            TypeNode::Enum { variants, .. } => !variants.is_empty(),
+            TypeNode::Int
+            | TypeNode::Float
+            | TypeNode::Bool
+            | TypeNode::Text
+            | TypeNode::Unit
+            | TypeNode::Set(_)
+            | TypeNode::Any => false,
         }
     }
 
+    fn take_children_into(&mut self, stack: &mut Vec<TypeNode>) {
+        match self {
+            TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
+                let child = std::mem::replace(inner.as_mut(), TypeNode::Unit);
+                if child.has_children() {
+                    stack.push(child);
+                }
+            }
+            TypeNode::Tuple(items) if !items.is_empty() => {
+                stack.extend(std::mem::take(items));
+            }
+            TypeNode::Record(fields) | TypeNode::OpenRecord(fields) if !fields.is_empty() => {
+                stack.extend(std::mem::take(fields).into_values());
+            }
+            TypeNode::Enum { variants, .. } if !variants.is_empty() => {
+                stack.extend(std::mem::take(variants).into_values().flatten());
+            }
+            _ => {}
+        }
+    }
+
+    fn contains_open_record(&self) -> bool {
+        let mut stack = vec![self];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
+                    stack.push(inner);
+                }
+                TypeNode::Tuple(items) => stack.extend(items.iter()),
+                TypeNode::Record(fields) => stack.extend(fields.values()),
+                TypeNode::OpenRecord(_) => return true,
+                TypeNode::Enum { variants, .. } => stack.extend(variants.values().flatten()),
+                _ => {}
+            }
+        }
+        false
+    }
+
     pub(crate) fn from_boundary(ty: &BoundaryType) -> TypeNode {
-        match ty {
-            BoundaryType::Int => TypeNode::Int,
-            BoundaryType::Float => TypeNode::Float,
-            BoundaryType::Bool => TypeNode::Bool,
-            BoundaryType::Text => TypeNode::Text,
-            BoundaryType::Unit => TypeNode::Unit,
-            BoundaryType::Option(inner) => TypeNode::Option(Box::new(Self::from_boundary(inner))),
-            BoundaryType::List(item) => TypeNode::List(Box::new(Self::from_boundary(item))),
-            BoundaryType::Tuple(items) => {
-                TypeNode::Tuple(items.iter().map(Self::from_boundary).collect())
-            }
-            BoundaryType::Map(key, value) => {
-                TypeNode::Map(*key, Box::new(Self::from_boundary(value)))
-            }
-            BoundaryType::Set(key) => TypeNode::Set(*key),
-            BoundaryType::Record(fields) => TypeNode::Record(fields_from_boundary(fields)),
-            BoundaryType::OpenRecord(fields) => TypeNode::OpenRecord(fields_from_boundary(fields)),
-            BoundaryType::Enum { name, variants } => TypeNode::Enum {
-                name: name.clone(),
-                variants: variants
-                    .iter()
-                    .map(|(tag, payload)| (tag.clone(), payload.as_ref().map(Self::from_boundary)))
-                    .collect(),
+        enum Step<'a> {
+            Enter(&'a BoundaryType),
+            Option,
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record(Vec<String>),
+            OpenRecord(Vec<String>),
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
             },
         }
+
+        let mut stack = vec![Step::Enter(ty)];
+        let mut built: Vec<TypeNode> = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(cur) => match cur {
+                    BoundaryType::Int => built.push(TypeNode::Int),
+                    BoundaryType::Float => built.push(TypeNode::Float),
+                    BoundaryType::Bool => built.push(TypeNode::Bool),
+                    BoundaryType::Text => built.push(TypeNode::Text),
+                    BoundaryType::Unit => built.push(TypeNode::Unit),
+                    BoundaryType::Set(key) => built.push(TypeNode::Set(*key)),
+                    BoundaryType::Option(inner) => {
+                        stack.push(Step::Option);
+                        stack.push(Step::Enter(inner));
+                    }
+                    BoundaryType::List(item) => {
+                        stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    BoundaryType::Tuple(items) => {
+                        stack.push(Step::Tuple(items.len()));
+                        stack.extend(items.iter().rev().map(Step::Enter));
+                    }
+                    BoundaryType::Map(key, value) => {
+                        stack.push(Step::Map(*key));
+                        stack.push(Step::Enter(value));
+                    }
+                    BoundaryType::Record(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::Record(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    BoundaryType::OpenRecord(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::OpenRecord(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    BoundaryType::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        stack.push(Step::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        stack.extend(variants.values().rev().flatten().map(Step::Enter));
+                    }
+                },
+                Step::Option => {
+                    let inner = built.pop().expect("option");
+                    built.push(TypeNode::Option(Box::new(inner)));
+                }
+                Step::List => {
+                    let item = built.pop().expect("list");
+                    built.push(TypeNode::List(Box::new(item)));
+                }
+                Step::Tuple(len) => {
+                    let start = built.len() - len;
+                    let items = built.drain(start..).collect();
+                    built.push(TypeNode::Tuple(items));
+                }
+                Step::Map(key) => {
+                    let val = built.pop().expect("map val");
+                    built.push(TypeNode::Map(key, Box::new(val)));
+                }
+                Step::Record(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(TypeNode::Record(fields));
+                }
+                Step::OpenRecord(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(TypeNode::OpenRecord(fields));
+                }
+                Step::Enum { name, tags } => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = Variants::new();
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                Some(vals.next().expect("variant payload"))
+                            } else {
+                                None
+                            };
+                            variants.insert(tag, payload);
+                        }
+                    }
+                    built.push(TypeNode::Enum { name, variants });
+                }
+            }
+        }
+        built.pop().expect("root type node")
     }
 
     /// The `BoundaryType` this type describes. Refuses `any` and
     /// any-record, which only command parameters accept.
     pub(crate) fn to_boundary(&self) -> Result<BoundaryType, String> {
-        Ok(match self {
-            TypeNode::Int => BoundaryType::Int,
-            TypeNode::Float => BoundaryType::Float,
-            TypeNode::Bool => BoundaryType::Bool,
-            TypeNode::Text => BoundaryType::Text,
-            TypeNode::Unit => BoundaryType::Unit,
-            TypeNode::Option(inner) => BoundaryType::option(inner.to_boundary()?),
-            TypeNode::List(item) => BoundaryType::list(item.to_boundary()?),
-            TypeNode::Tuple(items) => BoundaryType::tuple(
-                items
-                    .iter()
-                    .map(TypeNode::to_boundary)
-                    .collect::<Result<_, _>>()?,
-            ),
-            TypeNode::Map(key, value) => BoundaryType::map(*key, value.to_boundary()?),
-            TypeNode::Set(key) => BoundaryType::set(*key),
-            TypeNode::Record(fields) => BoundaryType::record(fields_to_boundary(fields)?),
-            TypeNode::OpenRecord(fields) if fields.is_empty() => {
-                return Err(command_only("`{...}` (any record)"));
+        enum Step<'a> {
+            Enter(&'a TypeNode),
+            Option,
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record(Vec<String>),
+            OpenRecord(Vec<String>),
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
+            },
+        }
+
+        let mut stack = vec![Step::Enter(self)];
+        let mut built: Vec<BoundaryType> = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(cur) => match cur {
+                    TypeNode::Int => built.push(BoundaryType::Int),
+                    TypeNode::Float => built.push(BoundaryType::Float),
+                    TypeNode::Bool => built.push(BoundaryType::Bool),
+                    TypeNode::Text => built.push(BoundaryType::Text),
+                    TypeNode::Unit => built.push(BoundaryType::Unit),
+                    TypeNode::Set(key) => built.push(BoundaryType::set(*key)),
+                    TypeNode::Option(inner) => {
+                        stack.push(Step::Option);
+                        stack.push(Step::Enter(inner));
+                    }
+                    TypeNode::List(item) => {
+                        stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    TypeNode::Tuple(items) => {
+                        stack.push(Step::Tuple(items.len()));
+                        stack.extend(items.iter().rev().map(Step::Enter));
+                    }
+                    TypeNode::Map(key, value) => {
+                        stack.push(Step::Map(*key));
+                        stack.push(Step::Enter(value));
+                    }
+                    TypeNode::Record(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::Record(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    TypeNode::OpenRecord(fields) if fields.is_empty() => {
+                        return Err(command_only("`{...}` (any record)"));
+                    }
+                    TypeNode::OpenRecord(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::OpenRecord(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    TypeNode::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        stack.push(Step::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        stack.extend(variants.values().rev().flatten().map(Step::Enter));
+                    }
+                    TypeNode::Any => return Err(command_only("`any`")),
+                },
+                Step::Option => {
+                    let inner = built.pop().expect("option");
+                    built.push(BoundaryType::option(inner));
+                }
+                Step::List => {
+                    let item = built.pop().expect("list");
+                    built.push(BoundaryType::list(item));
+                }
+                Step::Tuple(len) => {
+                    let start = built.len() - len;
+                    let items = built.drain(start..).collect();
+                    built.push(BoundaryType::tuple(items));
+                }
+                Step::Map(key) => {
+                    let val = built.pop().expect("map val");
+                    built.push(BoundaryType::map(key, val));
+                }
+                Step::Record(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(BoundaryType::record(fields));
+                }
+                Step::OpenRecord(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(BoundaryType::open_record(fields));
+                }
+                Step::Enum { name, tags } => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = BTreeMap::new();
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                Some(vals.next().expect("variant payload"))
+                            } else {
+                                None
+                            };
+                            variants.insert(tag, payload);
+                        }
+                    }
+                    built.push(BoundaryType::enum_type(name, variants));
+                }
             }
-            TypeNode::OpenRecord(fields) => BoundaryType::open_record(fields_to_boundary(fields)?),
-            TypeNode::Enum { name, variants } => BoundaryType::enum_type(
-                name.clone(),
-                variants
-                    .iter()
-                    .map(|(tag, payload)| {
-                        let payload = payload.as_ref().map(TypeNode::to_boundary).transpose()?;
-                        Ok((tag.clone(), payload))
-                    })
-                    .collect::<Result<_, String>>()?,
-            ),
-            TypeNode::Any => return Err(command_only("`any`")),
-        })
+        }
+        Ok(built.pop().expect("root boundary type"))
     }
 
     /// The `CommandType` this type describes. Refuses an open record inside
     /// an option, which `CommandType::Option` cannot hold.
     #[cfg(feature = "io")]
     pub(crate) fn to_command(&self) -> Result<CommandType, String> {
-        Ok(match self {
-            TypeNode::Option(inner) if inner.contains_open_record() => {
-                return Err(
-                    "a command type cannot hold an open record inside an option".to_string()
-                );
+        enum Step<'a> {
+            Enter(&'a TypeNode),
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record(Vec<String>),
+            OpenRecord(Vec<String>),
+        }
+
+        let mut stack = vec![Step::Enter(self)];
+        let mut built: Vec<CommandType> = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(cur) => match cur {
+                    TypeNode::Option(inner) if inner.contains_open_record() => {
+                        return Err("a command type cannot hold an open record inside an option"
+                            .to_string());
+                    }
+                    TypeNode::Option(inner) => {
+                        built.push(CommandType::Option(inner.to_boundary()?));
+                    }
+                    TypeNode::List(item) => {
+                        stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    TypeNode::Tuple(items) => {
+                        stack.push(Step::Tuple(items.len()));
+                        stack.extend(items.iter().rev().map(Step::Enter));
+                    }
+                    TypeNode::Map(key, value) => {
+                        stack.push(Step::Map(*key));
+                        stack.push(Step::Enter(value));
+                    }
+                    TypeNode::Record(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::Record(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    TypeNode::OpenRecord(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::OpenRecord(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    TypeNode::Any => built.push(CommandType::Any),
+                    scalar => built.push(CommandType::Scalar(scalar.to_boundary()?)),
+                },
+                Step::List => {
+                    let item = built.pop().expect("list");
+                    built.push(CommandType::list(item));
+                }
+                Step::Tuple(len) => {
+                    let start = built.len() - len;
+                    let items = built.drain(start..).collect();
+                    built.push(CommandType::tuple(items));
+                }
+                Step::Map(key) => {
+                    let val = built.pop().expect("map val");
+                    built.push(CommandType::map(key, val));
+                }
+                Step::Record(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(CommandType::record(fields));
+                }
+                Step::OpenRecord(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(CommandType::open_record(fields));
+                }
             }
-            TypeNode::Option(inner) => CommandType::Option(inner.to_boundary()?),
-            TypeNode::List(item) => CommandType::list(item.to_command()?),
-            TypeNode::Tuple(items) => CommandType::tuple(
-                items
-                    .iter()
-                    .map(TypeNode::to_command)
-                    .collect::<Result<_, _>>()?,
-            ),
-            TypeNode::Map(key, value) => CommandType::map(*key, value.to_command()?),
-            TypeNode::Record(fields) => CommandType::record(fields_to_command(fields)?),
-            TypeNode::OpenRecord(fields) => CommandType::open_record(fields_to_command(fields)?),
-            TypeNode::Any => CommandType::Any,
-            scalar => CommandType::Scalar(scalar.to_boundary()?),
-        })
+        }
+        Ok(built.pop().expect("root command type"))
+    }
+}
+
+impl Drop for TypeNode {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.has_children() {
+            return;
+        }
+        let mut stack = Vec::new();
+        self.take_children_into(&mut stack);
+        while let Some(mut node) = stack.pop() {
+            node.take_children_into(&mut stack);
+        }
+    }
+}
+
+impl Clone for TypeNode {
+    fn clone(&self) -> Self {
+        enum Step<'a> {
+            Enter(&'a TypeNode),
+            Option,
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record(Vec<String>),
+            OpenRecord(Vec<String>),
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
+            },
+        }
+
+        let mut stack = vec![Step::Enter(self)];
+        let mut built: Vec<TypeNode> = Vec::new();
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Enter(cur) => match cur {
+                    TypeNode::Int => built.push(TypeNode::Int),
+                    TypeNode::Float => built.push(TypeNode::Float),
+                    TypeNode::Bool => built.push(TypeNode::Bool),
+                    TypeNode::Text => built.push(TypeNode::Text),
+                    TypeNode::Unit => built.push(TypeNode::Unit),
+                    TypeNode::Set(key) => built.push(TypeNode::Set(*key)),
+                    TypeNode::Any => built.push(TypeNode::Any),
+                    TypeNode::Option(inner) => {
+                        stack.push(Step::Option);
+                        stack.push(Step::Enter(inner));
+                    }
+                    TypeNode::List(item) => {
+                        stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    TypeNode::Tuple(items) => {
+                        stack.push(Step::Tuple(items.len()));
+                        stack.extend(items.iter().rev().map(Step::Enter));
+                    }
+                    TypeNode::Map(key, value) => {
+                        stack.push(Step::Map(*key));
+                        stack.push(Step::Enter(value));
+                    }
+                    TypeNode::Record(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::Record(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    TypeNode::OpenRecord(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        stack.push(Step::OpenRecord(keys));
+                        stack.extend(fields.values().rev().map(Step::Enter));
+                    }
+                    TypeNode::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        stack.push(Step::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        stack.extend(variants.values().rev().flatten().map(Step::Enter));
+                    }
+                },
+                Step::Option => {
+                    let inner = built.pop().expect("option");
+                    built.push(TypeNode::Option(Box::new(inner)));
+                }
+                Step::List => {
+                    let item = built.pop().expect("list");
+                    built.push(TypeNode::List(Box::new(item)));
+                }
+                Step::Tuple(len) => {
+                    let start = built.len() - len;
+                    let items = built.drain(start..).collect();
+                    built.push(TypeNode::Tuple(items));
+                }
+                Step::Map(key) => {
+                    let val = built.pop().expect("map val");
+                    built.push(TypeNode::Map(key, Box::new(val)));
+                }
+                Step::Record(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(TypeNode::Record(fields));
+                }
+                Step::OpenRecord(keys) => {
+                    let start = built.len() - keys.len();
+                    let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                    built.push(TypeNode::OpenRecord(fields));
+                }
+                Step::Enum { name, tags } => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = Variants::new();
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                Some(vals.next().expect("variant payload"))
+                            } else {
+                                None
+                            };
+                            variants.insert(tag, payload);
+                        }
+                    }
+                    built.push(TypeNode::Enum { name, variants });
+                }
+            }
+        }
+        built.pop().expect("root type node")
+    }
+}
+
+impl PartialEq for TypeNode {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (TypeNode::Int, TypeNode::Int)
+                | (TypeNode::Float, TypeNode::Float)
+                | (TypeNode::Bool, TypeNode::Bool)
+                | (TypeNode::Text, TypeNode::Text)
+                | (TypeNode::Unit, TypeNode::Unit)
+                | (TypeNode::Any, TypeNode::Any) => {}
+                (TypeNode::Set(x), TypeNode::Set(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (TypeNode::Option(x), TypeNode::Option(y))
+                | (TypeNode::List(x), TypeNode::List(y)) => stack.push((x, y)),
+                (TypeNode::Map(kx, vx), TypeNode::Map(ky, vy)) => {
+                    if kx != ky {
+                        return false;
+                    }
+                    stack.push((vx, vy));
+                }
+                (TypeNode::Tuple(xs), TypeNode::Tuple(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    stack.extend(xs.iter().zip(ys.iter()));
+                }
+                (TypeNode::Record(xs), TypeNode::Record(ys))
+                | (TypeNode::OpenRecord(xs), TypeNode::OpenRecord(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        stack.push((vx, vy));
+                    }
+                }
+                (
+                    TypeNode::Enum {
+                        name: nx,
+                        variants: vx,
+                    },
+                    TypeNode::Enum {
+                        name: ny,
+                        variants: vy,
+                    },
+                ) => {
+                    if nx != ny || vx.len() != vy.len() {
+                        return false;
+                    }
+                    for ((tx, px), (ty, py)) in vx.iter().zip(vy.iter()) {
+                        if tx != ty {
+                            return false;
+                        }
+                        match (px, py) {
+                            (None, None) => {}
+                            (Some(x), Some(y)) => stack.push((x, y)),
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for TypeNode {}
+
+impl fmt::Debug for TypeNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        enum Step<'a> {
+            Node(&'a TypeNode),
+            Text(&'static str),
+            Key(&'a str),
+            Opt(&'a Option<TypeNode>),
+        }
+
+        let mut stack = vec![Step::Node(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Text(s) => f.write_str(s)?,
+                Step::Key(k) => write!(f, "{k:?}: ")?,
+                Step::Opt(None) => f.write_str("None")?,
+                Step::Opt(Some(ty)) => {
+                    f.write_str("Some(")?;
+                    stack.push(Step::Text(")"));
+                    stack.push(Step::Node(ty));
+                }
+                Step::Node(cur) => match cur {
+                    TypeNode::Int => f.write_str("Int")?,
+                    TypeNode::Float => f.write_str("Float")?,
+                    TypeNode::Bool => f.write_str("Bool")?,
+                    TypeNode::Text => f.write_str("Text")?,
+                    TypeNode::Unit => f.write_str("Unit")?,
+                    TypeNode::Any => f.write_str("Any")?,
+                    TypeNode::Set(k) => write!(f, "Set({k:?})")?,
+                    TypeNode::Option(inner) => {
+                        f.write_str("Option(")?;
+                        stack.push(Step::Text(")"));
+                        stack.push(Step::Node(inner));
+                    }
+                    TypeNode::List(item) => {
+                        f.write_str("List(")?;
+                        stack.push(Step::Text(")"));
+                        stack.push(Step::Node(item));
+                    }
+                    TypeNode::Map(k, v) => {
+                        write!(f, "Map({k:?}, ")?;
+                        stack.push(Step::Text(")"));
+                        stack.push(Step::Node(v));
+                    }
+                    TypeNode::Tuple(items) => {
+                        f.write_str("Tuple([")?;
+                        stack.push(Step::Text("])"));
+                        for (i, item) in items.iter().enumerate().rev() {
+                            stack.push(Step::Node(item));
+                            if i > 0 {
+                                stack.push(Step::Text(", "));
+                            }
+                        }
+                    }
+                    TypeNode::Record(fields) | TypeNode::OpenRecord(fields) => {
+                        let label = if matches!(cur, TypeNode::Record(_)) {
+                            "Record({"
+                        } else {
+                            "OpenRecord({"
+                        };
+                        f.write_str(label)?;
+                        stack.push(Step::Text("})"));
+                        for (i, (k, v)) in fields.iter().enumerate().rev() {
+                            stack.push(Step::Node(v));
+                            stack.push(Step::Key(k.as_str()));
+                            if i > 0 {
+                                stack.push(Step::Text(", "));
+                            }
+                        }
+                    }
+                    TypeNode::Enum { name, variants } => {
+                        write!(f, "Enum {{ name: {name:?}, variants: {{")?;
+                        stack.push(Step::Text("} }"));
+                        for (i, (tag, payload)) in variants.iter().enumerate().rev() {
+                            stack.push(Step::Opt(payload));
+                            stack.push(Step::Key(tag.as_str()));
+                            if i > 0 {
+                                stack.push(Step::Text(", "));
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
     }
 }
 
@@ -208,70 +756,237 @@ fn command_only(what: &str) -> String {
     format!("{what} is a command parameter type, not a boundary type")
 }
 
-fn fields_from_boundary(fields: &BTreeMap<String, BoundaryType>) -> Fields {
-    fields
-        .iter()
-        .map(|(name, ty)| (name.clone(), TypeNode::from_boundary(ty)))
-        .collect()
-}
-
-fn fields_to_boundary(fields: &Fields) -> Result<BTreeMap<String, BoundaryType>, String> {
-    fields
-        .iter()
-        .map(|(name, ty)| Ok((name.clone(), ty.to_boundary()?)))
-        .collect()
-}
-
-#[cfg(feature = "io")]
-fn fields_to_command(fields: &Fields) -> Result<BTreeMap<String, CommandType>, String> {
-    fields
-        .iter()
-        .map(|(name, ty)| Ok((name.clone(), ty.to_command()?)))
-        .collect()
-}
-
-fn write_fields(f: &mut fmt::Formatter<'_>, fields: &Fields) -> fmt::Result {
-    for (index, (name, ty)) in fields.iter().enumerate() {
-        if index > 0 {
-            f.write_str(" ")?;
-        }
-        write!(f, ":{name} {ty}")?;
-    }
-    Ok(())
-}
-
 impl fmt::Display for TypeNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TypeNode::Int => f.write_str("int"),
-            TypeNode::Float => f.write_str("float"),
-            TypeNode::Bool => f.write_str("bool"),
-            TypeNode::Text => f.write_str("text"),
-            TypeNode::Unit => f.write_str("unit"),
-            TypeNode::Any => f.write_str("any"),
-            TypeNode::Option(inner) => write!(f, "(option {inner})"),
-            TypeNode::List(item) => write!(f, "(list {item})"),
-            TypeNode::Tuple(items) => {
-                f.write_str("(tuple")?;
-                for item in items {
-                    write!(f, " {item}")?;
-                }
-                f.write_str(")")
-            }
-            TypeNode::Map(key, value) => write!(f, "(map {key} {value})"),
-            TypeNode::Set(key) => write!(f, "(set {key})"),
-            TypeNode::Record(fields) => {
-                f.write_str("{")?;
-                write_fields(f, fields)?;
-                f.write_str("}")
-            }
-            TypeNode::OpenRecord(fields) if fields.is_empty() => f.write_str("{...}"),
-            TypeNode::OpenRecord(fields) => {
-                f.write_str("{")?;
-                write_fields(f, fields)?;
-                f.write_str(", ...}")
-            }
-            TypeNode::Enum { name, .. } => f.write_str(name),
+        enum Frame<'a> {
+            Close(&'static str),
+            Tuple {
+                items: std::slice::Iter<'a, TypeNode>,
+            },
+            Record {
+                fields: std::collections::btree_map::Iter<'a, String, TypeNode>,
+                open: bool,
+                started: bool,
+            },
         }
+
+        fn push_node<'a>(
+            mut node: &'a TypeNode,
+            f: &mut fmt::Formatter<'_>,
+            stack: &mut Vec<Frame<'a>>,
+        ) -> fmt::Result {
+            loop {
+                match node {
+                    TypeNode::Int => return f.write_str("int"),
+                    TypeNode::Float => return f.write_str("float"),
+                    TypeNode::Bool => return f.write_str("bool"),
+                    TypeNode::Text => return f.write_str("text"),
+                    TypeNode::Unit => return f.write_str("unit"),
+                    TypeNode::Any => return f.write_str("any"),
+                    TypeNode::Set(key) => return write!(f, "(set {key})"),
+                    TypeNode::Enum { name, .. } => return f.write_str(name),
+                    TypeNode::Option(inner) => {
+                        f.write_str("(option ")?;
+                        stack.push(Frame::Close(")"));
+                        node = inner;
+                    }
+                    TypeNode::List(item) => {
+                        f.write_str("(list ")?;
+                        stack.push(Frame::Close(")"));
+                        node = item;
+                    }
+                    TypeNode::Map(key, value) => {
+                        write!(f, "(map {key} ")?;
+                        stack.push(Frame::Close(")"));
+                        node = value;
+                    }
+                    TypeNode::Tuple(items) => {
+                        f.write_str("(tuple")?;
+                        stack.push(Frame::Tuple {
+                            items: items.iter(),
+                        });
+                        return Ok(());
+                    }
+                    TypeNode::Record(fields) => {
+                        f.write_str("{")?;
+                        stack.push(Frame::Record {
+                            fields: fields.iter(),
+                            open: false,
+                            started: false,
+                        });
+                        return Ok(());
+                    }
+                    TypeNode::OpenRecord(fields) if fields.is_empty() => {
+                        return f.write_str("{...}");
+                    }
+                    TypeNode::OpenRecord(fields) => {
+                        f.write_str("{")?;
+                        stack.push(Frame::Record {
+                            fields: fields.iter(),
+                            open: true,
+                            started: false,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        push_node(self, f, &mut stack)?;
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Close(s) => f.write_str(s)?,
+                Frame::Tuple { mut items } => {
+                    let Some(item) = items.next() else {
+                        f.write_str(")")?;
+                        continue;
+                    };
+                    f.write_str(" ")?;
+                    stack.push(Frame::Tuple { items });
+                    push_node(item, f, &mut stack)?;
+                }
+                Frame::Record {
+                    mut fields,
+                    open,
+                    started,
+                } => {
+                    let Some((name, ty)) = fields.next() else {
+                        if open {
+                            f.write_str(if started { ", ...}" } else { "...}" })?;
+                        } else {
+                            f.write_str("}")?;
+                        }
+                        continue;
+                    };
+                    if started {
+                        f.write_str(" ")?;
+                    }
+                    write!(f, ":{name} ")?;
+                    stack.push(Frame::Record {
+                        fields,
+                        open,
+                        started: true,
+                    });
+                    push_node(ty, f, &mut stack)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEEP: usize = 100_000;
+    const SMALL_STACK_BYTES: usize = 256 * 1024;
+
+    fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK_BYTES)
+            .spawn(f)
+            .expect("spawns 256 KiB thread")
+            .join()
+            .expect("runs without overflowing 256 KiB stack")
+    }
+
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Option,
+        List,
+        Tuple,
+        Map,
+        Record,
+        OpenRecord,
+        Enum,
+    }
+
+    const EVERY_KIND: &[Kind] = &[
+        Kind::Option,
+        Kind::List,
+        Kind::Tuple,
+        Kind::Map,
+        Kind::Record,
+        Kind::OpenRecord,
+        Kind::Enum,
+    ];
+
+    const DISPLAY_KINDS: &[Kind] = &[
+        Kind::Option,
+        Kind::List,
+        Kind::Tuple,
+        Kind::Map,
+        Kind::Record,
+        Kind::OpenRecord,
+    ];
+
+    const CLOSED_KINDS: &[Kind] = &[
+        Kind::Option,
+        Kind::List,
+        Kind::Tuple,
+        Kind::Map,
+        Kind::Record,
+        Kind::Enum,
+    ];
+
+    fn wrap(kind: Kind, inner: TypeNode) -> TypeNode {
+        match kind {
+            Kind::Option => TypeNode::Option(Box::new(inner)),
+            Kind::List => TypeNode::List(Box::new(inner)),
+            Kind::Tuple => TypeNode::Tuple(vec![inner, TypeNode::Bool]),
+            Kind::Map => TypeNode::Map(KeyType::Int, Box::new(inner)),
+            Kind::Record => TypeNode::Record(BTreeMap::from([("a".to_string(), inner)])),
+            Kind::OpenRecord => TypeNode::OpenRecord(BTreeMap::from([("a".to_string(), inner)])),
+            Kind::Enum => TypeNode::Enum {
+                name: "E".to_string(),
+                variants: BTreeMap::from([("V".to_string(), Some(inner))]),
+            },
+        }
+    }
+
+    fn nested(levels: usize, leaf: TypeNode, kinds: &[Kind]) -> TypeNode {
+        (0..levels).fold(leaf, |inner, level| wrap(kinds[level % kinds.len()], inner))
+    }
+
+    #[test]
+    fn given_type_node_of_every_kind_nested_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed()
+     {
+        let tree = nested(DEEP, TypeNode::Int, EVERY_KIND);
+        on_small_stack(move || drop(tree));
+    }
+
+    #[test]
+    fn given_type_node_of_every_kind_nested_deep_when_displayed_and_cloned_on_a_256_kib_thread_then_they_succeed_without_overflow()
+     {
+        let tree = nested(DEEP, TypeNode::Int, DISPLAY_KINDS);
+        on_small_stack(move || {
+            let text = tree.to_string();
+            assert!(text.ends_with("int") || text.contains("int"));
+            let cloned = tree.clone();
+            assert!(tree == cloned);
+            drop(cloned);
+            drop(tree);
+        });
+    }
+
+    #[test]
+    fn given_deep_type_node_when_converted_to_boundary_and_command_on_a_256_kib_thread_then_round_trip_succeeds()
+     {
+        let tree = nested(DEEP, TypeNode::Int, CLOSED_KINDS);
+        on_small_stack(move || {
+            let bt = tree.to_boundary().expect("to_boundary");
+            let back = TypeNode::from_boundary(&bt);
+            assert!(back == tree);
+            #[cfg(feature = "io")]
+            {
+                let cmd = tree.to_command().expect("to_command");
+                drop(cmd);
+            }
+            drop(bt);
+            drop(back);
+            drop(tree);
+        });
     }
 }

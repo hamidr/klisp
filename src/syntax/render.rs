@@ -7,7 +7,7 @@
 use super::{SymbolOrigin, Syntax, SyntaxKind};
 use crate::ast::Pos;
 use crate::edn_codec::{fmt_float, fmt_str};
-use crate::traverse::{Event, Traversal};
+use crate::traverse::{DebugOut, Event, Traversal};
 use std::convert::Infallible;
 use std::fmt;
 use std::ops::Range;
@@ -323,116 +323,21 @@ enum DebugFrame<'a> {
     List { items: ListItems<'a>, started: bool },
 }
 
-struct Out<'f, 'b> {
-    f: &'f mut fmt::Formatter<'b>,
-    pretty: bool,
-    depth: usize,
-    on_newline: bool,
-}
-
-impl Out<'_, '_> {
-    fn text(&mut self, s: &str) -> fmt::Result {
-        for line in s.split_inclusive('\n') {
-            self.indent()?;
-            self.on_newline = line.ends_with('\n');
-            self.f.write_str(line)?;
-        }
-        Ok(())
-    }
-
-    fn indent(&mut self) -> fmt::Result {
-        const SPACES: &str = "                                                                ";
-        if self.on_newline {
-            let mut width = self.depth.saturating_mul(4);
-            while width > 0 {
-                let run = width.min(SPACES.len());
-                self.f.write_str(&SPACES[..run])?;
-                width -= run;
-            }
-        }
-        Ok(())
-    }
-
-    fn leaf(&mut self, leaf: Leaf<'_>) -> fmt::Result {
-        match leaf {
-            Leaf::Int(n) => self.flagged(&n),
-            Leaf::Float(x) => self.flagged(&x),
-            Leaf::Bool(b) => self.flagged(&b),
-            Leaf::Char(c) => self.flagged(&c),
-            Leaf::U32(n) => self.flagged(&n),
-            Leaf::Str(s) => self.flagged(&**s),
-            Leaf::Origin(origin) => self.flagged(&origin),
-            Leaf::Range(range) => self.flagged(range),
-        }
-    }
-
-    fn flagged(&mut self, leaf: &(impl fmt::Debug + ?Sized)) -> fmt::Result {
-        self.indent()?;
-        self.on_newline = false;
-        leaf.fmt(self.f)
-    }
-
-    fn field_start(&mut self, index: usize, label: Option<&str>) -> fmt::Result {
-        let tuple = label.is_none();
-        match (self.pretty, index) {
-            (false, 0) => self.text(if tuple { "(" } else { " { " })?,
-            (false, _) => self.text(", ")?,
-            (true, 0) => {
-                self.text(if tuple { "(\n" } else { " {\n" })?;
-                self.depth += 1;
-            }
-            (true, _) => self.text(",\n")?,
-        }
-        match label {
-            Some(label) => {
-                self.text(label)?;
-                self.text(": ")
-            }
-            None => Ok(()),
-        }
-    }
-
-    fn fields_end(&mut self, tuple: bool) -> fmt::Result {
-        if self.pretty {
-            self.text(",\n")?;
-            self.depth -= 1;
-        }
-        self.text(match (tuple, self.pretty) {
-            (true, _) => ")",
-            (false, true) => "}",
-            (false, false) => " }",
-        })
-    }
-
-    fn item_start(&mut self, started: bool) -> fmt::Result {
-        match (self.pretty, started) {
-            (false, false) => Ok(()),
-            (false, true) => self.text(", "),
-            (true, false) => {
-                self.text("\n")?;
-                self.depth += 1;
-                Ok(())
-            }
-            (true, true) => self.text(",\n"),
-        }
-    }
-
-    fn items_end(&mut self, started: bool) -> fmt::Result {
-        if self.pretty && started {
-            self.text(",\n")?;
-            self.depth -= 1;
-        }
-        self.text("]")
+fn write_leaf(out: &mut DebugOut<'_, '_>, leaf: Leaf<'_>) -> fmt::Result {
+    match leaf {
+        Leaf::Int(n) => out.flagged(&n),
+        Leaf::Float(x) => out.flagged(&x),
+        Leaf::Bool(b) => out.flagged(&b),
+        Leaf::Char(c) => out.flagged(&c),
+        Leaf::U32(n) => out.flagged(&n),
+        Leaf::Str(s) => out.flagged(&**s),
+        Leaf::Origin(origin) => out.flagged(&origin),
+        Leaf::Range(range) => out.flagged(range),
     }
 }
 
 fn debug(root: DebugNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut out = Out {
-        pretty: f.alternate(),
-        f,
-        depth: 0,
-        on_newline: false,
-    };
+    let mut out = DebugOut::new(f);
     let mut walk: Traversal<DebugFrame<'_>, Infallible> = Traversal::new();
     debug_open(root, &mut out, &mut walk)?;
     while let Some(event) = walk.next() {
@@ -458,7 +363,7 @@ fn debug(root: DebugNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             }
             DebugFrame::List { mut items, started } => {
                 let Some(item) = items.next() else {
-                    out.items_end(started)?;
+                    out.items_end("]", started)?;
                     continue;
                 };
                 out.item_start(started)?;
@@ -475,11 +380,11 @@ fn debug(root: DebugNode<'_>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 
 fn debug_open<'a>(
     node: DebugNode<'a>,
-    out: &mut Out<'_, '_>,
+    out: &mut DebugOut<'_, '_>,
     walk: &mut Traversal<DebugFrame<'a>, Infallible>,
 ) -> fmt::Result {
     match node.shape() {
-        Shape::Leaf(leaf) => out.leaf(leaf),
+        Shape::Leaf(leaf) => write_leaf(out, leaf),
         Shape::Fields { name, nodes, .. } => {
             if !name.is_empty() {
                 out.text(name)?;

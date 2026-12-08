@@ -29,13 +29,21 @@ and how to migrate host code.
   `SyntaxKind` with `Syntax::into_kind` (`SyntaxKind` itself does not
   implement `Drop`). `Syntax` now also implements `std::fmt::Display`
   (matching `format_syntax`).
+- **`BoundaryType` and `CommandType` implement `Drop` (ADR-032)**: dropping a
+  `BoundaryType` or `CommandType` nested arbitrarily deep no longer recurses,
+  so it cannot overflow the stack. Because both types implement `Drop`, moving
+  payloads out of them by pattern (such as
+  `let BoundaryType::List(inner) = ty` or
+  `let CommandType::Record(fields) = ct`) no longer compiles (`E0509`). Match
+  on a reference (`let BoundaryType::List(inner) = &ty`) and clone what you
+  keep. `CommandType` now also implements `std::fmt::Display`.
 - **Stored text has no nesting limit (ADR-032)**: journal, artifact, IO
   cache and value text are read by klisp's own reader for the EDN subset
   klisp writes, in linear time and on a bounded stack, so values nested at
   any depth are read. `ValueTextError::TooDeep`, `JournalError::TooDeep` and
   `ArtifactError::TooDeep` are removed; drop those match arms.
   `SourceLimits::max_nesting` is a source rule now: stored text keeps only
-  `max_bytes`, except that until ADR-032 T9, T10 and T18 the boundary types,
+  `max_bytes`, except that until ADR-032 T18 the boundary types,
   command types and patterns of an artifact still nest at most
   `max_nesting` brackets deep, and pipes in an IO cache nest inside one
   another (a pipe in a value or a merge or zip input) at most `max_nesting`

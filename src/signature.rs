@@ -1,12 +1,19 @@
 use crate::ast::Lambda;
 use crate::diag::Diagnostic;
+use crate::traverse::{DropDrain, Event, Traversal};
 use crate::typer::Inferred;
 use crate::types::Type;
 use crate::value::{Key, Value};
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt;
 #[cfg(feature = "io")]
 use std::sync::Arc;
+
+mod render;
+
+#[cfg(feature = "io")]
+pub(crate) use render::debug_boundary_into;
 
 /// Boundary scalar types allowed as map keys or set elements (`int`, `bool`, `text`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -63,7 +70,6 @@ impl fmt::Display for KeyType {
 }
 
 /// Types permitted at the host function boundary.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BoundaryType {
     Int,
     Float,
@@ -113,31 +119,391 @@ pub(crate) enum BoundaryReject {
     Unsupported,
 }
 
+enum BoundaryOrphans {
+    Node(BoundaryType),
+    Items(Vec<BoundaryType>),
+    Fields(BTreeMap<String, BoundaryType>),
+    Variants(BTreeMap<String, Option<BoundaryType>>),
+}
+
+impl BoundaryOrphans {
+    fn release(self) {
+        let mut orphans = Some(self);
+        let _ = DRAIN.try_with(|drain| {
+            if let Some(orphans) = orphans.take() {
+                drain.free(orphans);
+            }
+        });
+        if let Some(orphans) = orphans {
+            orphans.free_without_drain();
+        }
+    }
+
+    fn free_without_drain(self) {
+        let mut pending: Traversal<BoundaryOrphans, Infallible> = Traversal::new();
+        let mut nodes = Vec::new();
+        pending.enter(self);
+        while let Some(event) = pending.next() {
+            let orphans = match event {
+                Event::Enter(orphans) => orphans,
+                Event::Exit(never) => match never {},
+            };
+            match orphans {
+                BoundaryOrphans::Node(node) => nodes.push(node),
+                BoundaryOrphans::Items(items) => nodes.extend(items),
+                BoundaryOrphans::Fields(fields) => nodes.extend(fields.into_values()),
+                BoundaryOrphans::Variants(variants) => {
+                    nodes.extend(variants.into_values().flatten());
+                }
+            }
+            for mut node in nodes.drain(..) {
+                if let Some(children) = node.take_orphans() {
+                    pending.enter(children);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static DRAIN: DropDrain<BoundaryOrphans> = const { DropDrain::new() };
+}
+
+impl Drop for BoundaryType {
+    #[inline]
+    fn drop(&mut self) {
+        if self.has_children() {
+            self.release_orphans();
+        }
+    }
+}
+
+impl BoundaryType {
+    #[inline]
+    fn has_children(&self) -> bool {
+        match self {
+            BoundaryType::Option(_) | BoundaryType::List(_) | BoundaryType::Map(_, _) => true,
+            #[cfg(feature = "pipe")]
+            BoundaryType::Pipe(_) => true,
+            BoundaryType::Tuple(items) => !items.is_empty(),
+            BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => !fields.is_empty(),
+            BoundaryType::Enum { variants, .. } => !variants.is_empty(),
+            BoundaryType::Int
+            | BoundaryType::Float
+            | BoundaryType::Bool
+            | BoundaryType::Text
+            | BoundaryType::Unit
+            | BoundaryType::Set(_) => false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_orphans(&mut self) {
+        if let Some(orphans) = self.take_orphans() {
+            orphans.release();
+        }
+    }
+
+    fn take_orphans(&mut self) -> Option<BoundaryOrphans> {
+        match self {
+            BoundaryType::Option(inner)
+            | BoundaryType::List(inner)
+            | BoundaryType::Map(_, inner) => {
+                let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
+                child.has_children().then_some(BoundaryOrphans::Node(child))
+            }
+            #[cfg(feature = "pipe")]
+            BoundaryType::Pipe(inner) => {
+                let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
+                child.has_children().then_some(BoundaryOrphans::Node(child))
+            }
+            BoundaryType::Tuple(items) if !items.is_empty() => {
+                Some(BoundaryOrphans::Items(std::mem::take(items)))
+            }
+            BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields)
+                if !fields.is_empty() =>
+            {
+                Some(BoundaryOrphans::Fields(std::mem::take(fields)))
+            }
+            BoundaryType::Enum { variants, .. } if !variants.is_empty() => {
+                Some(BoundaryOrphans::Variants(std::mem::take(variants)))
+            }
+            _ => None,
+        }
+    }
+}
+
+enum BoundaryCloneExit {
+    Option,
+    List,
+    Tuple(usize),
+    Map(KeyType),
+    Record(Vec<String>),
+    OpenRecord(Vec<String>),
+    Enum {
+        name: String,
+        tags: Vec<(String, bool)>,
+    },
+    #[cfg(feature = "pipe")]
+    Pipe,
+}
+
+impl Clone for BoundaryType {
+    fn clone(&self) -> Self {
+        let mut walk: Traversal<&BoundaryType, BoundaryCloneExit> = Traversal::new();
+        let mut built: Vec<BoundaryType> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(node) => match node {
+                    BoundaryType::Int => built.push(BoundaryType::Int),
+                    BoundaryType::Float => built.push(BoundaryType::Float),
+                    BoundaryType::Bool => built.push(BoundaryType::Bool),
+                    BoundaryType::Text => built.push(BoundaryType::Text),
+                    BoundaryType::Unit => built.push(BoundaryType::Unit),
+                    BoundaryType::Set(k) => built.push(BoundaryType::Set(*k)),
+                    BoundaryType::Option(inner) => {
+                        walk.exit(BoundaryCloneExit::Option);
+                        walk.enter(inner);
+                    }
+                    BoundaryType::List(inner) => {
+                        walk.exit(BoundaryCloneExit::List);
+                        walk.enter(inner);
+                    }
+                    BoundaryType::Tuple(items) => {
+                        walk.exit(BoundaryCloneExit::Tuple(items.len()));
+                        walk.enter_all(items.iter());
+                    }
+                    BoundaryType::Map(k, v) => {
+                        walk.exit(BoundaryCloneExit::Map(*k));
+                        walk.enter(v);
+                    }
+                    BoundaryType::Record(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        walk.exit(BoundaryCloneExit::Record(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    BoundaryType::OpenRecord(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        walk.exit(BoundaryCloneExit::OpenRecord(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    BoundaryType::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        walk.exit(BoundaryCloneExit::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        walk.enter_all(variants.values().flatten());
+                    }
+                    #[cfg(feature = "pipe")]
+                    BoundaryType::Pipe(inner) => {
+                        walk.exit(BoundaryCloneExit::Pipe);
+                        walk.enter(inner);
+                    }
+                },
+                Event::Exit(exit) => {
+                    let node = match exit {
+                        BoundaryCloneExit::Option => {
+                            BoundaryType::option(built.pop().expect("option inner"))
+                        }
+                        BoundaryCloneExit::List => {
+                            BoundaryType::list(built.pop().expect("list elem"))
+                        }
+                        BoundaryCloneExit::Tuple(len) => {
+                            let start = built.len() - len;
+                            BoundaryType::tuple(built.drain(start..).collect())
+                        }
+                        BoundaryCloneExit::Map(k) => {
+                            BoundaryType::map(k, built.pop().expect("map value"))
+                        }
+                        BoundaryCloneExit::Record(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            BoundaryType::record(fields)
+                        }
+                        BoundaryCloneExit::OpenRecord(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            BoundaryType::open_record(fields)
+                        }
+                        BoundaryCloneExit::Enum { name, tags } => {
+                            let payloads = tags.iter().filter(|(_, has)| *has).count();
+                            let start = built.len() - payloads;
+                            let mut vals = built.drain(start..);
+                            let mut variants = BTreeMap::new();
+                            for (tag, has_payload) in tags {
+                                let payload = if has_payload {
+                                    Some(vals.next().expect("variant payload"))
+                                } else {
+                                    None
+                                };
+                                variants.insert(tag, payload);
+                            }
+                            BoundaryType::Enum { name, variants }
+                        }
+                        #[cfg(feature = "pipe")]
+                        BoundaryCloneExit::Pipe => {
+                            BoundaryType::pipe(built.pop().expect("pipe elem"))
+                        }
+                    };
+                    built.push(node);
+                }
+            }
+        }
+        built.pop().expect("root boundary type")
+    }
+}
+
+impl PartialEq for BoundaryType {
+    fn eq(&self, other: &Self) -> bool {
+        let mut walk: Traversal<(&BoundaryType, &BoundaryType), Infallible> = Traversal::new();
+        walk.enter((self, other));
+        while let Some(event) = walk.next() {
+            let (a, b) = match event {
+                Event::Enter(pair) => pair,
+                Event::Exit(never) => match never {},
+            };
+            match (a, b) {
+                (BoundaryType::Int, BoundaryType::Int)
+                | (BoundaryType::Float, BoundaryType::Float)
+                | (BoundaryType::Bool, BoundaryType::Bool)
+                | (BoundaryType::Text, BoundaryType::Text)
+                | (BoundaryType::Unit, BoundaryType::Unit) => {}
+                (BoundaryType::Set(x), BoundaryType::Set(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (BoundaryType::Option(x), BoundaryType::Option(y))
+                | (BoundaryType::List(x), BoundaryType::List(y)) => {
+                    walk.enter((x, y));
+                }
+                (BoundaryType::Map(kx, vx), BoundaryType::Map(ky, vy)) => {
+                    if kx != ky {
+                        return false;
+                    }
+                    walk.enter((vx, vy));
+                }
+                (BoundaryType::Tuple(xs), BoundaryType::Tuple(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    walk.enter_all(xs.iter().zip(ys.iter()));
+                }
+                (BoundaryType::Record(xs), BoundaryType::Record(ys))
+                | (BoundaryType::OpenRecord(xs), BoundaryType::OpenRecord(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        walk.enter((vx, vy));
+                    }
+                }
+                (
+                    BoundaryType::Enum {
+                        name: nx,
+                        variants: vx,
+                    },
+                    BoundaryType::Enum {
+                        name: ny,
+                        variants: vy,
+                    },
+                ) => {
+                    if nx != ny || vx.len() != vy.len() {
+                        return false;
+                    }
+                    for ((tx, px), (ty, py)) in vx.iter().zip(vy.iter()) {
+                        if tx != ty {
+                            return false;
+                        }
+                        match (px, py) {
+                            (None, None) => {}
+                            (Some(x), Some(y)) => walk.enter((x, y)),
+                            _ => return false,
+                        }
+                    }
+                }
+                #[cfg(feature = "pipe")]
+                (BoundaryType::Pipe(x), BoundaryType::Pipe(y)) => {
+                    walk.enter((x, y));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for BoundaryType {}
+
 fn is_boundary_key(key: &Key) -> bool {
     matches!(key, Key::Int(_) | Key::Bool(_) | Key::Text(_))
 }
 
 pub(crate) fn is_boundary_value(v: &Value) -> bool {
-    match v {
-        Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Text(_) | Value::Unit => true,
-        Value::Option(None) => true,
-        Value::Option(Some(inner)) => is_boundary_value(inner),
-        Value::List(list) => list.as_slice().iter().all(is_boundary_value),
-        Value::Tuple(vals) => vals.len() >= 2 && vals.iter().all(is_boundary_value),
-        Value::Map(map) => map
-            .iter()
-            .all(|(k, val)| is_boundary_key(k) && is_boundary_value(val)),
-        Value::Set(set) => set.iter().all(is_boundary_key),
-        Value::Record(rec) => !rec.is_empty() && rec.values().all(is_boundary_value),
-        Value::Variant(variant) => {
-            !variant.enum_name.is_empty()
-                && !variant.tag.is_empty()
-                && variant.payload.as_ref().is_none_or(is_boundary_value)
+    let mut walk: Traversal<&Value, Infallible> = Traversal::new();
+    walk.enter(v);
+    while let Some(event) = walk.next() {
+        let cur = match event {
+            Event::Enter(val) => val,
+            Event::Exit(never) => match never {},
+        };
+        match cur {
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Text(_)
+            | Value::Unit
+            | Value::Option(None) => {}
+            Value::Option(Some(inner)) => walk.enter(inner),
+            Value::List(list) => walk.enter_all(list.as_slice().iter()),
+            Value::Tuple(vals) => {
+                if vals.len() < 2 {
+                    return false;
+                }
+                walk.enter_all(vals.iter());
+            }
+            Value::Map(map) => {
+                for (k, val) in map.iter() {
+                    if !is_boundary_key(k) {
+                        return false;
+                    }
+                    walk.enter(val);
+                }
+            }
+            Value::Set(set) => {
+                if !set.iter().all(is_boundary_key) {
+                    return false;
+                }
+            }
+            Value::Record(rec) => {
+                if rec.is_empty() {
+                    return false;
+                }
+                walk.enter_all(rec.values());
+            }
+            Value::Variant(variant) => {
+                if variant.enum_name.is_empty() || variant.tag.is_empty() {
+                    return false;
+                }
+                if let Some(payload) = &variant.payload {
+                    walk.enter(payload);
+                }
+            }
+            Value::Char(_) | Value::Func(_) => return false,
+            #[cfg(feature = "pipe")]
+            Value::Pipe(_) => return false,
         }
-        Value::Char(_) | Value::Func(_) => false,
-        #[cfg(feature = "pipe")]
-        Value::Pipe(_) => false,
     }
+    true
 }
 
 impl BoundaryType {
@@ -271,273 +637,398 @@ impl BoundaryType {
 
     /// Returns `true` if this boundary type is or contains a `(pipe T)` type.
     pub fn contains_pipe(&self) -> bool {
-        match self {
-            BoundaryType::Int
-            | BoundaryType::Float
-            | BoundaryType::Bool
-            | BoundaryType::Text
-            | BoundaryType::Unit
-            | BoundaryType::Set(_) => false,
-            BoundaryType::Option(inner)
-            | BoundaryType::List(inner)
-            | BoundaryType::Map(_, inner) => inner.contains_pipe(),
-            BoundaryType::Tuple(items) => items.iter().any(BoundaryType::contains_pipe),
-            BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
-                fields.values().any(BoundaryType::contains_pipe)
+        let mut walk: Traversal<&BoundaryType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                BoundaryType::Int
+                | BoundaryType::Float
+                | BoundaryType::Bool
+                | BoundaryType::Text
+                | BoundaryType::Unit
+                | BoundaryType::Set(_) => {}
+                BoundaryType::Option(inner)
+                | BoundaryType::List(inner)
+                | BoundaryType::Map(_, inner) => walk.enter(inner),
+                BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
+                BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
+                    walk.enter_all(fields.values());
+                }
+                BoundaryType::Enum { variants, .. } => {
+                    walk.enter_all(variants.values().flatten());
+                }
+                #[cfg(feature = "pipe")]
+                BoundaryType::Pipe(_) => return true,
             }
-            BoundaryType::Enum { variants, .. } => {
-                variants.values().flatten().any(BoundaryType::contains_pipe)
-            }
-            #[cfg(feature = "pipe")]
-            BoundaryType::Pipe(_) => true,
         }
+        false
     }
 
     pub(crate) fn contains_open_record(&self) -> bool {
-        match self {
-            BoundaryType::Int
-            | BoundaryType::Float
-            | BoundaryType::Bool
-            | BoundaryType::Text
-            | BoundaryType::Unit
-            | BoundaryType::Set(_) => false,
-            BoundaryType::Option(inner)
-            | BoundaryType::List(inner)
-            | BoundaryType::Map(_, inner) => inner.contains_open_record(),
-            BoundaryType::Tuple(items) => items.iter().any(BoundaryType::contains_open_record),
-            BoundaryType::Record(fields) => fields.values().any(BoundaryType::contains_open_record),
-            BoundaryType::OpenRecord(_) => true,
-            BoundaryType::Enum { variants, .. } => variants
-                .values()
-                .flatten()
-                .any(BoundaryType::contains_open_record),
-            #[cfg(feature = "pipe")]
-            BoundaryType::Pipe(elem) => elem.contains_open_record(),
+        let mut walk: Traversal<&BoundaryType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                BoundaryType::Int
+                | BoundaryType::Float
+                | BoundaryType::Bool
+                | BoundaryType::Text
+                | BoundaryType::Unit
+                | BoundaryType::Set(_) => {}
+                BoundaryType::Option(inner)
+                | BoundaryType::List(inner)
+                | BoundaryType::Map(_, inner) => walk.enter(inner),
+                BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
+                BoundaryType::Record(fields) => walk.enter_all(fields.values()),
+                BoundaryType::OpenRecord(_) => return true,
+                BoundaryType::Enum { variants, .. } => {
+                    walk.enter_all(variants.values().flatten());
+                }
+                #[cfg(feature = "pipe")]
+                BoundaryType::Pipe(elem) => walk.enter(elem),
+            }
         }
+        false
     }
 
     /// Returns whether runtime value `v` conforms to this boundary type.
     pub fn matches_value(&self, v: &Value) -> bool {
-        match (self, v) {
-            (BoundaryType::Int, Value::Int(_))
-            | (BoundaryType::Float, Value::Float(_))
-            | (BoundaryType::Bool, Value::Bool(_))
-            | (BoundaryType::Text, Value::Text(_))
-            | (BoundaryType::Unit, Value::Unit) => true,
-            (BoundaryType::Option(_), Value::Option(None)) => true,
-            (BoundaryType::Option(inner), Value::Option(Some(val))) => inner.matches_value(val),
-            (BoundaryType::List(elem), Value::List(list)) => {
-                list.as_slice().iter().all(|item| elem.matches_value(item))
-            }
-            (BoundaryType::Tuple(tys), Value::Tuple(vals)) => {
-                tys.len() >= 2
-                    && tys.len() == vals.len()
-                    && tys
-                        .iter()
-                        .zip(vals.iter())
-                        .all(|(t, val)| t.matches_value(val))
-            }
-            (BoundaryType::Map(kty, vty), Value::Map(map)) => map
-                .iter()
-                .all(|(k, val)| kty.matches_key(k) && vty.matches_value(val)),
-            (BoundaryType::Set(kty), Value::Set(set)) => set.iter().all(|k| kty.matches_key(k)),
-            (BoundaryType::Record(field_tys), Value::Record(rec)) => {
-                !field_tys.is_empty()
-                    && field_tys.len() == rec.len()
-                    && field_tys
-                        .iter()
-                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
-            }
-            (BoundaryType::OpenRecord(field_tys), Value::Record(rec)) => {
-                !field_tys.is_empty()
-                    && field_tys
-                        .iter()
-                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
-                    && rec
-                        .iter()
-                        .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
-                        .all(|(_, val)| is_boundary_value(val))
-            }
-            (BoundaryType::Enum { name, variants }, Value::Variant(variant)) => {
-                !variants.is_empty()
-                    && name == variant.enum_name.as_ref()
-                    && match (variants.get(variant.tag.as_ref()), &variant.payload) {
-                        (Some(None), None) => true,
-                        (Some(Some(expected)), Some(actual)) => expected.matches_value(actual),
-                        _ => false,
+        let mut walk: Traversal<(&BoundaryType, &Value), Infallible> = Traversal::new();
+        walk.enter((self, v));
+        while let Some(event) = walk.next() {
+            let (ty, val) = match event {
+                Event::Enter(pair) => pair,
+                Event::Exit(never) => match never {},
+            };
+            match (ty, val) {
+                (BoundaryType::Int, Value::Int(_))
+                | (BoundaryType::Float, Value::Float(_))
+                | (BoundaryType::Bool, Value::Bool(_))
+                | (BoundaryType::Text, Value::Text(_))
+                | (BoundaryType::Unit, Value::Unit)
+                | (BoundaryType::Option(_), Value::Option(None)) => {}
+                (BoundaryType::Option(inner), Value::Option(Some(v))) => {
+                    walk.enter((inner, v));
+                }
+                (BoundaryType::List(elem), Value::List(list)) => {
+                    walk.enter_all(list.as_slice().iter().map(|item| (elem.as_ref(), item)));
+                }
+                (BoundaryType::Tuple(tys), Value::Tuple(vals)) => {
+                    if tys.len() < 2 || tys.len() != vals.len() {
+                        return false;
                     }
+                    walk.enter_all(tys.iter().zip(vals.iter()));
+                }
+                (BoundaryType::Map(kty, vty), Value::Map(map)) => {
+                    for (k, v) in map.iter() {
+                        if !kty.matches_key(k) {
+                            return false;
+                        }
+                        walk.enter((vty, v));
+                    }
+                }
+                (BoundaryType::Set(kty), Value::Set(set)) => {
+                    if !set.iter().all(|k| kty.matches_key(k)) {
+                        return false;
+                    }
+                }
+                (BoundaryType::Record(field_tys), Value::Record(rec)) => {
+                    if field_tys.is_empty() || field_tys.len() != rec.len() {
+                        return false;
+                    }
+                    for (k, fty) in field_tys {
+                        let Some(fval) = rec.get(k.as_str()) else {
+                            return false;
+                        };
+                        walk.enter((fty, fval));
+                    }
+                }
+                (BoundaryType::OpenRecord(field_tys), Value::Record(rec)) => {
+                    if field_tys.is_empty() {
+                        return false;
+                    }
+                    for (k, fty) in field_tys {
+                        let Some(fval) = rec.get(k.as_str()) else {
+                            return false;
+                        };
+                        walk.enter((fty, fval));
+                    }
+                    for (k, fval) in rec.iter() {
+                        if !field_tys.contains_key(k.as_ref()) && !is_boundary_value(fval) {
+                            return false;
+                        }
+                    }
+                }
+                (BoundaryType::Enum { name, variants }, Value::Variant(variant)) => {
+                    if variants.is_empty() || name != variant.enum_name.as_ref() {
+                        return false;
+                    }
+                    match (variants.get(variant.tag.as_ref()), &variant.payload) {
+                        (Some(None), None) => {}
+                        (Some(Some(expected)), Some(actual)) => walk.enter((expected, actual)),
+                        _ => return false,
+                    }
+                }
+                #[cfg(feature = "pipe")]
+                (BoundaryType::Pipe(_), Value::Pipe(_)) => {}
+                _ => return false,
             }
-            #[cfg(feature = "pipe")]
-            (BoundaryType::Pipe(_), Value::Pipe(_)) => true,
-            _ => false,
         }
+        true
     }
 
     #[cfg(feature = "io")]
     pub(crate) fn to_type(&self) -> Type {
-        match self {
-            BoundaryType::Int => Type::Int,
-            BoundaryType::Float => Type::Float,
-            BoundaryType::Bool => Type::Bool,
-            BoundaryType::Text => Type::Text,
-            BoundaryType::Unit => Type::Unit,
-            BoundaryType::Option(inner) => Type::Option(Box::new(inner.to_type())),
-            BoundaryType::List(elem) => Type::List(Box::new(elem.to_type())),
-            BoundaryType::Tuple(items) => {
-                Type::Tuple(items.iter().map(BoundaryType::to_type).collect())
-            }
-            BoundaryType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
-            BoundaryType::Set(k) => Type::Set(Box::new(k.to_type())),
-            BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => Type::Record(
-                fields
-                    .iter()
-                    .map(|(k, v)| (Arc::from(k.as_str()), v.to_type()))
-                    .collect(),
-                None,
-            ),
-            BoundaryType::Enum { name, variants } => Type::Enum(
-                Arc::from(name.as_str()),
-                variants
-                    .iter()
-                    .map(|(tag, payload)| {
-                        (
-                            Arc::from(tag.as_str()),
-                            payload.as_ref().map(BoundaryType::to_type),
-                        )
-                    })
-                    .collect(),
-            ),
+        enum Exit {
+            Option,
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record(Vec<Arc<str>>),
+            Enum {
+                name: Arc<str>,
+                tags: Vec<(Arc<str>, bool)>,
+            },
             #[cfg(feature = "pipe")]
-            BoundaryType::Pipe(elem) => Type::Pipe(
-                Box::new(elem.to_type()),
-                Box::new(crate::types::EffectRow::pure()),
-            ),
+            Pipe,
         }
+
+        let mut walk: Traversal<&BoundaryType, Exit> = Traversal::new();
+        let mut built: Vec<Type> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(cur) => match cur {
+                    BoundaryType::Int => built.push(Type::Int),
+                    BoundaryType::Float => built.push(Type::Float),
+                    BoundaryType::Bool => built.push(Type::Bool),
+                    BoundaryType::Text => built.push(Type::Text),
+                    BoundaryType::Unit => built.push(Type::Unit),
+                    BoundaryType::Set(k) => built.push(Type::Set(Box::new(k.to_type()))),
+                    BoundaryType::Option(inner) => {
+                        walk.exit(Exit::Option);
+                        walk.enter(inner);
+                    }
+                    BoundaryType::List(elem) => {
+                        walk.exit(Exit::List);
+                        walk.enter(elem);
+                    }
+                    BoundaryType::Tuple(items) => {
+                        walk.exit(Exit::Tuple(items.len()));
+                        walk.enter_all(items.iter());
+                    }
+                    BoundaryType::Map(k, v) => {
+                        walk.exit(Exit::Map(*k));
+                        walk.enter(v);
+                    }
+                    BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
+                        let keys: Vec<Arc<str>> =
+                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        walk.exit(Exit::Record(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    BoundaryType::Enum { name, variants } => {
+                        let tags: Vec<(Arc<str>, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (Arc::from(tag.as_str()), payload.is_some()))
+                            .collect();
+                        walk.exit(Exit::Enum {
+                            name: Arc::from(name.as_str()),
+                            tags,
+                        });
+                        walk.enter_all(variants.values().flatten());
+                    }
+                    #[cfg(feature = "pipe")]
+                    BoundaryType::Pipe(elem) => {
+                        walk.exit(Exit::Pipe);
+                        walk.enter(elem);
+                    }
+                },
+                Event::Exit(exit) => {
+                    let ty = match exit {
+                        Exit::Option => Type::Option(Box::new(built.pop().expect("option inner"))),
+                        Exit::List => Type::List(Box::new(built.pop().expect("list elem"))),
+                        Exit::Tuple(len) => {
+                            let start = built.len() - len;
+                            Type::Tuple(built.drain(start..).collect())
+                        }
+                        Exit::Map(k) => Type::Map(
+                            Box::new(k.to_type()),
+                            Box::new(built.pop().expect("map value")),
+                        ),
+                        Exit::Record(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            Type::Record(fields, None)
+                        }
+                        Exit::Enum { name, tags } => {
+                            let payloads = tags.iter().filter(|(_, has)| *has).count();
+                            let start = built.len() - payloads;
+                            let mut vals = built.drain(start..);
+                            let mut variants = BTreeMap::new();
+                            for (tag, has_payload) in tags {
+                                let payload = if has_payload {
+                                    Some(vals.next().expect("variant payload"))
+                                } else {
+                                    None
+                                };
+                                variants.insert(tag, payload);
+                            }
+                            Type::Enum(name, variants)
+                        }
+                        #[cfg(feature = "pipe")]
+                        Exit::Pipe => Type::Pipe(
+                            Box::new(built.pop().expect("pipe elem")),
+                            Box::new(crate::types::EffectRow::pure()),
+                        ),
+                    };
+                    built.push(ty);
+                }
+            }
+        }
+        built.pop().expect("root type")
     }
 
     fn from_type(t: &Type, pos: Position) -> Result<BoundaryType, BoundaryReject> {
-        match t {
-            Type::Int => Ok(BoundaryType::Int),
-            Type::Float => Ok(BoundaryType::Float),
-            Type::Bool => Ok(BoundaryType::Bool),
-            Type::Text => Ok(BoundaryType::Text),
-            Type::Unit => Ok(BoundaryType::Unit),
-            Type::Option(inner) => Ok(BoundaryType::option(Self::from_type(inner, pos)?)),
-            Type::List(elem) => Ok(BoundaryType::list(Self::from_type(elem, pos)?)),
-            Type::Tuple(items) => {
-                if items.len() < 2 {
-                    return Err(BoundaryReject::Unsupported);
-                }
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(Self::from_type(item, pos)?);
-                }
-                Ok(BoundaryType::tuple(out))
-            }
-            Type::Map(k, v) => Ok(BoundaryType::map(
-                KeyType::from_type(k)?,
-                Self::from_type(v, pos)?,
-            )),
-            Type::Set(k) => Ok(BoundaryType::set(KeyType::from_type(k)?)),
-            Type::Record(fields, tail) => {
-                if tail.is_some() {
-                    if pos == Position::Return || fields.is_empty() {
-                        return Err(BoundaryReject::Open);
-                    }
-                    let mut out = BTreeMap::new();
-                    for (k, v) in fields {
-                        out.insert(k.to_string(), Self::from_type(v, pos)?);
-                    }
-                    return Ok(BoundaryType::open_record(out));
-                }
-                if fields.is_empty() {
-                    return Err(BoundaryReject::Unsupported);
-                }
-                let mut out = BTreeMap::new();
-                for (k, v) in fields {
-                    out.insert(k.to_string(), Self::from_type(v, pos)?);
-                }
-                Ok(BoundaryType::record(out))
-            }
-            Type::Enum(name, variants) => {
-                if variants.is_empty() {
-                    return Err(BoundaryReject::Unsupported);
-                }
-                let mut out = BTreeMap::new();
-                for (tag, payload) in variants {
-                    let b_payload = match payload {
-                        Some(ty) => {
-                            let b = Self::from_type(ty, Position::Return)?;
-                            if b.contains_pipe() {
-                                return Err(BoundaryReject::Unsupported);
-                            }
-                            Some(b)
-                        }
-                        None => None,
-                    };
-                    out.insert(tag.to_string(), b_payload);
-                }
-                Ok(BoundaryType::Enum {
-                    name: name.to_string(),
-                    variants: out,
-                })
-            }
+        enum Exit {
+            Option,
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record {
+                keys: Vec<String>,
+                open: bool,
+            },
+            Enum {
+                name: String,
+                tags: Vec<(String, bool)>,
+            },
             #[cfg(feature = "pipe")]
-            Type::Pipe(elem, _) => Ok(BoundaryType::pipe(Self::from_type(elem, pos)?)),
-            Type::Var(_) => Err(BoundaryReject::Open),
-            _ => Err(BoundaryReject::Unsupported),
+            Pipe,
         }
-    }
-}
 
-impl fmt::Display for BoundaryType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            BoundaryType::Int => f.write_str("int"),
-            BoundaryType::Float => f.write_str("float"),
-            BoundaryType::Bool => f.write_str("bool"),
-            BoundaryType::Text => f.write_str("text"),
-            BoundaryType::Unit => f.write_str("unit"),
-            BoundaryType::Option(t) => write!(f, "(option {t})"),
-            BoundaryType::List(t) => write!(f, "(list {t})"),
-            BoundaryType::Tuple(ts) => {
-                f.write_str("(tuple")?;
-                for t in ts {
-                    write!(f, " {t}")?;
-                }
-                f.write_str(")")
-            }
-            BoundaryType::Map(k, v) => write!(f, "(map {k} {v})"),
-            BoundaryType::Set(k) => write!(f, "(set {k})"),
-            BoundaryType::Record(fields) => {
-                f.write_str("{")?;
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
+        let mut walk: Traversal<(&Type, Position), Exit> = Traversal::new();
+        let mut built: Vec<BoundaryType> = Vec::new();
+        walk.enter((t, pos));
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter((cur, cur_pos)) => match cur {
+                    Type::Int => built.push(BoundaryType::Int),
+                    Type::Float => built.push(BoundaryType::Float),
+                    Type::Bool => built.push(BoundaryType::Bool),
+                    Type::Text => built.push(BoundaryType::Text),
+                    Type::Unit => built.push(BoundaryType::Unit),
+                    Type::Option(inner) => {
+                        walk.exit(Exit::Option);
+                        walk.enter((inner, cur_pos));
                     }
-                    write!(f, ":{k} {v}")?;
-                }
-                f.write_str("}")
-            }
-            BoundaryType::OpenRecord(fields) => {
-                f.write_str("{")?;
-                for (i, (k, v)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        f.write_str(" ")?;
+                    Type::List(elem) => {
+                        walk.exit(Exit::List);
+                        walk.enter((elem, cur_pos));
                     }
-                    write!(f, ":{k} {v}")?;
+                    Type::Tuple(items) => {
+                        if items.len() < 2 {
+                            return Err(BoundaryReject::Unsupported);
+                        }
+                        walk.exit(Exit::Tuple(items.len()));
+                        walk.enter_all(items.iter().map(|item| (item, cur_pos)));
+                    }
+                    Type::Map(k, v) => {
+                        let kty = KeyType::from_type(k)?;
+                        walk.exit(Exit::Map(kty));
+                        walk.enter((v, cur_pos));
+                    }
+                    Type::Set(k) => built.push(BoundaryType::set(KeyType::from_type(k)?)),
+                    Type::Record(fields, tail) => {
+                        let open = tail.is_some();
+                        if open {
+                            if cur_pos == Position::Return || fields.is_empty() {
+                                return Err(BoundaryReject::Open);
+                            }
+                        } else if fields.is_empty() {
+                            return Err(BoundaryReject::Unsupported);
+                        }
+                        let keys: Vec<String> = fields.keys().map(|k| k.to_string()).collect();
+                        walk.exit(Exit::Record { keys, open });
+                        walk.enter_all(fields.values().map(|v| (v, cur_pos)));
+                    }
+                    Type::Enum(name, variants) => {
+                        if variants.is_empty() {
+                            return Err(BoundaryReject::Unsupported);
+                        }
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.to_string(), payload.is_some()))
+                            .collect();
+                        walk.exit(Exit::Enum {
+                            name: name.to_string(),
+                            tags,
+                        });
+                        walk.enter_all(
+                            variants.values().flatten().map(|ty| (ty, Position::Return)),
+                        );
+                    }
+                    #[cfg(feature = "pipe")]
+                    Type::Pipe(elem, _) => {
+                        walk.exit(Exit::Pipe);
+                        walk.enter((elem, cur_pos));
+                    }
+                    Type::Var(_) => return Err(BoundaryReject::Open),
+                    _ => return Err(BoundaryReject::Unsupported),
+                },
+                Event::Exit(exit) => {
+                    let node = match exit {
+                        Exit::Option => BoundaryType::option(built.pop().expect("option inner")),
+                        Exit::List => BoundaryType::list(built.pop().expect("list elem")),
+                        Exit::Tuple(len) => {
+                            let start = built.len() - len;
+                            BoundaryType::tuple(built.drain(start..).collect())
+                        }
+                        Exit::Map(k) => BoundaryType::map(k, built.pop().expect("map value")),
+                        Exit::Record { keys, open } => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            if open {
+                                BoundaryType::open_record(fields)
+                            } else {
+                                BoundaryType::record(fields)
+                            }
+                        }
+                        Exit::Enum { name, tags } => {
+                            let payloads = tags.iter().filter(|(_, has)| *has).count();
+                            let start = built.len() - payloads;
+                            let mut vals = built.drain(start..);
+                            let mut variants = BTreeMap::new();
+                            for (tag, has_payload) in tags {
+                                let payload = if has_payload {
+                                    let b = vals.next().expect("variant payload");
+                                    if b.contains_pipe() {
+                                        return Err(BoundaryReject::Unsupported);
+                                    }
+                                    Some(b)
+                                } else {
+                                    None
+                                };
+                                variants.insert(tag, payload);
+                            }
+                            BoundaryType::Enum { name, variants }
+                        }
+                        #[cfg(feature = "pipe")]
+                        Exit::Pipe => BoundaryType::pipe(built.pop().expect("pipe elem")),
+                    };
+                    built.push(node);
                 }
-                if fields.is_empty() {
-                    f.write_str("...")?;
-                } else {
-                    f.write_str(", ...")?;
-                }
-                f.write_str("}")
             }
-            BoundaryType::Enum { name, .. } => f.write_str(name),
-            #[cfg(feature = "pipe")]
-            BoundaryType::Pipe(t) => write!(f, "(pipe {t})"),
         }
+        Ok(built.pop().expect("root boundary type"))
     }
 }
 
@@ -709,6 +1200,9 @@ pub(crate) fn from_inferred(inferred: &Inferred, lambda: &Lambda) -> Result<Sign
         )),
     }
 }
+
+#[cfg(test)]
+mod walk_tests;
 
 #[cfg(test)]
 mod tests {

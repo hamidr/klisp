@@ -1312,10 +1312,10 @@ fn root_map<'f, 'e>(form: &'f StoredForm<'e>) -> Result<&'f [(Node<'e>, Node<'e>
 
 /// Refuses `node` when it nests deeper than `max_nesting` levels.
 ///
-/// TODO: ADR-032 T10 and T18 walk boundary types, command types, and artifact
-/// pattern-rule codecs on the traversal engine; until then their decoders,
-/// writers, verifiers, and drops recurse, so their stored trees keep the
-/// source nesting limit while stored values have none.
+/// TODO: ADR-032 T18 walks artifact boundary-type, command-type, and
+/// pattern-rule codecs on the traversal engine; until then their decoders
+/// and writers recurse, so their stored trees keep the source nesting limit
+/// while stored values have none.
 fn check_tree_depth(node: &Node, what: &str, max_nesting: usize) -> Result<(), ArtifactError> {
     let mut walk: Traversal<(&Node, usize), Infallible> = Traversal::new();
     walk.enter((node, 1));

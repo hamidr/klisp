@@ -22,6 +22,7 @@
 <klisp::eval::Machine>::release_frame	<klisp::eval::Machine>::release_frame	1
 <klisp::eval::Machine>::release_frame_owned	<klisp::eval::Machine>::release_frame_owned	1
 <klisp::eval::Machine>::spend	<klisp::eval::Machine>::spend	1
+<klisp::io::CommandType as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::journal::JournalError as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::macros::Expander>::fresh_name	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
 <klisp::macros::Expander>::fresh_name	<hashbrown::raw::RawTableInner>::rehash_in_place	1
@@ -29,7 +30,7 @@
 <klisp::signature::BoundaryType as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::signature::Effects as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::signature::Signature as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
-<klisp::syntax::render::Out>::flagged::<core::ops::range::Range<usize>>	<core::ops::range::Range<usize> as core::fmt::Debug>::fmt	1
+<klisp::traverse::DebugOut>::flagged::<core::ops::range::Range<usize>>	<core::ops::range::Range<usize> as core::fmt::Debug>::fmt	1
 <klisp::types::EffectRow as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::types::Type as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp::value::Func as core::fmt::Debug>::fmt	<core::fmt::Formatter>::write_fmt	1
@@ -40,7 +41,9 @@
 <klisp_capi::limits::HostCancel>::cancelled	<klisp_capi::limits::HostCancel>::cancelled	1
 <klisp_capi::loader::HostLoader as core::ops::drop::Drop>::drop	<klisp_capi::loader::HostLoader as core::ops::drop::Drop>::drop	1
 <klisp_capi::loader::HostLoader>::load	<klisp_capi::loader::HostLoader>::load	1
+<klisp_capi::type_node::TypeNode as core::fmt::Debug>::fmt	<core::fmt::Formatter>::write_fmt	1
 <klisp_capi::type_node::TypeNode as core::fmt::Display>::fmt	<core::fmt::Formatter>::write_fmt	1
+<klisp_capi::type_node::TypeNode as core::fmt::Display>::fmt::push_node	<core::fmt::Formatter>::write_fmt	1
 <std::collections::hash::map::HashMap<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>> as core::iter::traits::collect::FromIterator<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::from_iter::<core::iter::adapters::map::Map<core::slice::iter::Iter<alloc::sync::Arc<str>>, klisp::macros::match_seq::{closure#1}>>	<core::io::error::Error>::is_interrupted	1
 <std::collections::hash::map::HashMap<alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>> as core::iter::traits::collect::FromIterator<(alloc::sync::Arc<str>, alloc::vec::Vec<klisp::macros::Binding>)>>::from_iter::<core::iter::adapters::map::Map<core::slice::iter::Iter<alloc::sync::Arc<str>>, klisp::macros::match_seq::{closure#1}>>	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 <std::collections::hash::map::HashMap<alloc::sync::Arc<str>, klisp::macros::Binding>>::new	<core::io::error::Error>::is_interrupted	1
@@ -57,14 +60,17 @@
 <std::thread::local::LocalKey<core::cell::Cell<u32>>>::try_with::<klisp_capi::guard::inside_guard::{closure#0}, bool>	<std::thread::local::LocalKey<core::cell::Cell<u32>>>::try_with::<klisp_capi::guard::inside_guard::{closure#0}, bool>	1
 <std::thread::local::LocalKey<core::cell::RefCell<klisp::eval::VmScratch>>>::try_with::<<klisp::eval::ScratchGuard as core::ops::drop::Drop>::drop::{closure#0}, ()>	<std::thread::local::LocalKey<core::cell::RefCell<klisp::eval::VmScratch>>>::try_with::<<klisp::eval::ScratchGuard as core::ops::drop::Drop>::drop::{closure#0}, ()>	1
 <std::thread::local::LocalKey<core::cell::RefCell<klisp::eval::VmScratch>>>::try_with::<<klisp::eval::ScratchGuard>::take::{closure#0}, klisp::eval::ScratchGuard>	<std::thread::local::LocalKey<core::cell::RefCell<klisp::eval::VmScratch>>>::try_with::<<klisp::eval::ScratchGuard>::take::{closure#0}, klisp::eval::ScratchGuard>	1
-<std::thread::local::LocalKey<klisp::syntax::Drain>>::try_with::<<klisp::syntax::SyntaxOrphans>::release::{closure#0}, ()>	<std::thread::local::LocalKey<klisp::syntax::Drain>>::try_with::<<klisp::syntax::SyntaxOrphans>::release::{closure#0}, ()>	1
-<std::thread::local::LocalKey<klisp::value::Drain>>::try_with::<<klisp::value::Orphans>::release::{closure#0}, ()>	<std::thread::local::LocalKey<klisp::value::Drain>>::try_with::<<klisp::value::Orphans>::release::{closure#0}, ()>	1
+<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>>::try_with::<<klisp::io::CommandOrphans>::release::{closure#0}, ()>	<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>>::try_with::<<klisp::io::CommandOrphans>::release::{closure#0}, ()>	1
+<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::signature::BoundaryOrphans>>>::try_with::<<klisp::signature::BoundaryOrphans>::release::{closure#0}, ()>	<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::signature::BoundaryOrphans>>>::try_with::<<klisp::signature::BoundaryOrphans>::release::{closure#0}, ()>	1
+<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::syntax::SyntaxOrphans>>>::try_with::<<klisp::syntax::SyntaxOrphans>::release::{closure#0}, ()>	<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::syntax::SyntaxOrphans>>>::try_with::<<klisp::syntax::SyntaxOrphans>::release::{closure#0}, ()>	1
+<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::value::Orphans>>>::try_with::<<klisp::value::Orphans>::release::{closure#0}, ()>	<std::thread::local::LocalKey<klisp::traverse::DropDrain<klisp::value::Orphans>>>::try_with::<<klisp::value::Orphans>::release::{closure#0}, ()>	1
 core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Branch<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>, alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>>>>	core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Branch<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>, alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>>>>	1
 core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>>	core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>, alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK>>>>	1
 core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Leaf<klisp::value::Key, ()>, alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, ()>>>>	core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Leaf<klisp::value::Key, ()>, alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, ()>>>>	1
 core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>>	core::ptr::drop_glue::<<archery::shared_pointer::kind::erased_ptr::ErasedPtr>::map_owned::WriteBack<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>, alloc::sync::Arc<imbl::nodes::btree::Leaf<klisp::value::Key, klisp::value::Value>>>>	1
 core::ptr::drop_glue::<klisp::Dialect>	core::ptr::drop_glue::<dyn for<'a> core::ops::function::Fn<(&'a str,), Output = core::result::Result<alloc::string::String, alloc::string::String>> + core::marker::Send + core::marker::Sync>	1
 core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>	core::ptr::drop_glue::<alloc::boxed::Box<dyn for<'a, 'b> core::ops::function::Fn<(&'a std::panic::PanicHookInfo<'b>,), Output = ()> + core::marker::Send + core::marker::Sync>>	1
+klisp::io::render::display_node	<core::fmt::Formatter>::write_fmt	1
 klisp::macros::collect_symbols	<hashbrown::raw::RawTableInner>::find_or_find_insert_index_inner	1
 klisp::macros::collect_symbols	<hashbrown::raw::RawTableInner>::rehash_in_place	1
 klisp::macros::collect_symbols	<hashbrown::raw::RawTableInner>::rehash_in_place::{closure#0}	1
@@ -96,6 +102,7 @@ klisp::macros::parse_rule	<core::io::error::Error>::is_interrupted	1
 klisp::macros::parse_rule	<std::thread::local::LocalKey<core::cell::Cell<(u64, u64)>>>::try_with::<<std::hash::random::RandomState>::new::{closure#0}, std::hash::random::RandomState>	1
 klisp::module::collect_single_decl	klisp::module::collect_single_decl	1
 klisp::module::handle_include	klisp::module::handle_include	1
+klisp::signature::render::display_node	<core::fmt::Formatter>::write_fmt	1
 klisp::syntax::render::display_node	<core::fmt::Formatter>::write_fmt	1
 klisp::syntax::render::fmt_char::<core::fmt::Formatter>	<core::fmt::Formatter as core::fmt::Write>::write_fmt	1
 klisp::value::render::display_level	<core::fmt::Formatter>::write_fmt	1
@@ -289,7 +296,8 @@ klisp_capi::guard::panic_text::{closure#1}	<dyn core::any::Any>::downcast_ref::<
 klisp_capi::string::get_text::<klisp_capi::error::klisp_error>	klisp_capi::string::get_text::<klisp_capi::error::klisp_error>	1
 klisp_capi::string::get_text::<klisp_capi::string::klisp_string>	klisp_capi::string::get_text::<klisp_capi::string::klisp_string>	1
 klisp_capi::syntax::read_position::{closure#0}::{closure#0}	klisp_capi::syntax::read_position::{closure#0}::{closure#0}	1
-klisp_capi::type_node::write_fields	<core::fmt::Formatter>::write_fmt	1
-std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::syntax::Drain>::{closure#0}>	<core::io::error::Error>::is_interrupted	1
-std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::value::Drain>::{closure#0}>	<core::io::error::Error>::is_interrupted	1
+std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>::{closure#0}>	<core::io::error::Error>::is_interrupted	1
+std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::traverse::DropDrain<klisp::signature::BoundaryOrphans>>::{closure#0}>	<core::io::error::Error>::is_interrupted	1
+std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::traverse::DropDrain<klisp::syntax::SyntaxOrphans>>::{closure#0}>	<core::io::error::Error>::is_interrupted	1
+std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::eager::destroy<klisp::traverse::DropDrain<klisp::value::Orphans>>::{closure#0}>	<core::io::error::Error>::is_interrupted	1
 std::sys::thread_local::abort_on_dtor_unwind::<std::sys::thread_local::native::lazy::destroy<core::cell::RefCell<klisp::eval::VmScratch>>::{closure#0}>	<core::io::error::Error>::is_interrupted	1

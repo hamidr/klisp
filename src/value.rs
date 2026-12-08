@@ -1,7 +1,6 @@
 use crate::builtins::Builtin;
-use crate::traverse::{Event, Traversal};
+use crate::traverse::{DropDrain, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
-use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 #[cfg(feature = "pipe")]
@@ -203,58 +202,8 @@ impl Orphans {
     }
 }
 
-/// The orphans that drops on one thread give up, on the traversal engine's
-/// heap stack. The first drop that gives up orphans frees them and then each
-/// orphan that freeing schedules, until none is left; a drop that gives up
-/// orphans meanwhile only schedules them. So a dropped value recurses at most
-/// one level, whatever its depth and however its containers nest.
-struct Drain {
-    running: Cell<bool>,
-    pending: RefCell<Traversal<Orphans, Infallible>>,
-}
-
-/// Slots a drain keeps between drops, so a huge drop does not pin its peak.
-const DRAIN_KEPT_SLOTS: usize = 256;
-
 thread_local! {
-    static DRAIN: Drain = const {
-        Drain {
-            running: Cell::new(false),
-            pending: RefCell::new(Traversal::new()),
-        }
-    };
-}
-
-impl Drain {
-    fn free(&self, orphans: Orphans) {
-        if self.running.get() {
-            self.pending.borrow_mut().enter(orphans);
-            return;
-        }
-        self.running.set(true);
-        let _running = Running(&self.running);
-        drop(orphans);
-        while let Some(event) = self.next() {
-            match event {
-                Event::Enter(orphans) => drop(orphans),
-                Event::Exit(never) => match never {},
-            }
-        }
-        self.pending.borrow_mut().shrink_to(DRAIN_KEPT_SLOTS);
-    }
-
-    fn next(&self) -> Option<Event<Orphans, Infallible>> {
-        self.pending.borrow_mut().next()
-    }
-}
-
-/// Marks a drain idle when its outermost drop ends, also on unwind.
-struct Running<'a>(&'a Cell<bool>);
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
+    static DRAIN: DropDrain<Orphans> = const { DropDrain::new() };
 }
 
 fn unique_items(items: &mut Arc<Vec<Value>>) -> Option<Orphans> {

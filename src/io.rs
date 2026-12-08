@@ -4,19 +4,22 @@ use crate::budget::Limits;
 use crate::eval::{CallFrame, Machine, PendingIo, Program, Stop, VmStep};
 use crate::journal::JournalError;
 use crate::signature::{is_boundary_value, BoundaryType, KeyType};
+use crate::traverse::{DropDrain, Event, Traversal};
 use crate::types::{Infer, Type};
 use crate::value::Value;
 #[cfg(feature = "pipe")]
 use crate::value::{Callable, Func, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::CallError;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::sync::Arc;
+
+mod render;
 
 /// Default cap on the number of IO commands a single chain may issue.
 pub const DEFAULT_MAX_STEPS: usize = 16;
 
 /// Types permitted across the host IO command boundary.
-#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CommandType {
     Scalar(BoundaryType),
@@ -181,48 +184,103 @@ impl CommandType {
         CommandType::OpenRecord(BTreeMap::new())
     }
 
-    pub(crate) fn contains_boundary_open_record(&self) -> bool {
+    #[inline]
+    fn has_children(&self) -> bool {
         match self {
-            CommandType::Scalar(b) | CommandType::Option(b) => b.contains_open_record(),
-            CommandType::List(inner) | CommandType::Map(_, inner) => {
-                inner.contains_boundary_open_record()
-            }
-            CommandType::Tuple(items) => {
-                items.iter().any(CommandType::contains_boundary_open_record)
-            }
-            CommandType::Record(fields) | CommandType::OpenRecord(fields) => fields
-                .values()
-                .any(CommandType::contains_boundary_open_record),
-            CommandType::Any => false,
+            CommandType::List(_) | CommandType::Map(_, _) => true,
+            CommandType::Tuple(items) => !items.is_empty(),
+            CommandType::Record(fields) | CommandType::OpenRecord(fields) => !fields.is_empty(),
+            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => false,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_orphans(&mut self) {
+        if let Some(orphans) = self.take_orphans() {
+            orphans.release();
+        }
+    }
+
+    fn take_orphans(&mut self) -> Option<CommandOrphans> {
+        match self {
+            CommandType::List(inner) | CommandType::Map(_, inner) => {
+                let child = std::mem::replace(inner.as_mut(), CommandType::Any);
+                child.has_children().then_some(CommandOrphans::Node(child))
+            }
+            CommandType::Tuple(items) if !items.is_empty() => {
+                Some(CommandOrphans::Items(std::mem::take(items)))
+            }
+            CommandType::Record(fields) | CommandType::OpenRecord(fields) if !fields.is_empty() => {
+                Some(CommandOrphans::Fields(std::mem::take(fields)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn contains_boundary_open_record(&self) -> bool {
+        let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                CommandType::Scalar(b) | CommandType::Option(b) => {
+                    if b.contains_open_record() {
+                        return true;
+                    }
+                }
+                CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Tuple(items) => walk.enter_all(items.iter()),
+                CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                    walk.enter_all(fields.values());
+                }
+                CommandType::Any => {}
+            }
+        }
+        false
     }
 
     pub(crate) fn contains_command_open_record(&self) -> bool {
-        match self {
-            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => false,
-            CommandType::List(inner) | CommandType::Map(_, inner) => {
-                inner.contains_command_open_record()
+        let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => {}
+                CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Tuple(items) => walk.enter_all(items.iter()),
+                CommandType::Record(fields) => walk.enter_all(fields.values()),
+                CommandType::OpenRecord(_) => return true,
             }
-            CommandType::Tuple(items) => {
-                items.iter().any(CommandType::contains_command_open_record)
-            }
-            CommandType::Record(fields) => fields
-                .values()
-                .any(CommandType::contains_command_open_record),
-            CommandType::OpenRecord(_) => true,
         }
+        false
     }
 
     pub(crate) fn contains_command_any(&self) -> bool {
-        match self {
-            CommandType::Scalar(_) | CommandType::Option(_) => false,
-            CommandType::List(inner) | CommandType::Map(_, inner) => inner.contains_command_any(),
-            CommandType::Tuple(items) => items.iter().any(CommandType::contains_command_any),
-            CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
-                fields.values().any(CommandType::contains_command_any)
+        let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                CommandType::Scalar(_) | CommandType::Option(_) => {}
+                CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Tuple(items) => walk.enter_all(items.iter()),
+                CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                    walk.enter_all(fields.values());
+                }
+                CommandType::Any => return true,
             }
-            CommandType::Any => true,
         }
+        false
     }
 
     pub(crate) fn to_param_type(
@@ -231,139 +289,444 @@ impl CommandType {
         open_records: &mut Vec<Type>,
         any_values: &mut Vec<Type>,
     ) -> Type {
-        match self {
-            CommandType::Scalar(b) => b.to_type(),
-            CommandType::Option(b) => Type::Option(Box::new(b.to_type())),
-            CommandType::List(e) => {
-                Type::List(Box::new(e.to_param_type(infer, open_records, any_values)))
-            }
-            CommandType::Map(k, v) => Type::Map(
-                Box::new(k.to_type()),
-                Box::new(v.to_param_type(infer, open_records, any_values)),
-            ),
-            CommandType::Tuple(ts) => Type::Tuple(
-                ts.iter()
-                    .map(|t| t.to_param_type(infer, open_records, any_values))
-                    .collect(),
-            ),
-            CommandType::Record(fields) => Type::Record(
-                fields
-                    .iter()
-                    .map(|(k, ty)| {
-                        (
-                            Arc::from(k.as_str()),
-                            ty.to_param_type(infer, open_records, any_values),
-                        )
-                    })
-                    .collect(),
-                None,
-            ),
-            CommandType::OpenRecord(fields) => {
-                let req = fields
-                    .iter()
-                    .map(|(k, ty)| {
-                        (
-                            Arc::from(k.as_str()),
-                            ty.to_param_type(infer, open_records, any_values),
-                        )
-                    })
-                    .collect();
-                let ty = Type::Record(req, Some(infer.fresh_var()));
-                open_records.push(ty.clone());
-                ty
-            }
-            CommandType::Any => {
-                let ty = infer.fresh();
-                any_values.push(ty.clone());
-                ty
+        enum Exit {
+            List,
+            Map(KeyType),
+            Tuple(usize),
+            Record(Vec<Arc<str>>),
+            OpenRecord(Vec<Arc<str>>),
+        }
+
+        let mut walk: Traversal<&CommandType, Exit> = Traversal::new();
+        let mut built: Vec<Type> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(cur) => match cur {
+                    CommandType::Scalar(b) => built.push(b.to_type()),
+                    CommandType::Option(b) => built.push(Type::Option(Box::new(b.to_type()))),
+                    CommandType::List(e) => {
+                        walk.exit(Exit::List);
+                        walk.enter(e);
+                    }
+                    CommandType::Map(k, v) => {
+                        walk.exit(Exit::Map(*k));
+                        walk.enter(v);
+                    }
+                    CommandType::Tuple(ts) => {
+                        walk.exit(Exit::Tuple(ts.len()));
+                        walk.enter_all(ts.iter());
+                    }
+                    CommandType::Record(fields) => {
+                        let keys: Vec<Arc<str>> =
+                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        walk.exit(Exit::Record(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    CommandType::OpenRecord(fields) => {
+                        let keys: Vec<Arc<str>> =
+                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        walk.exit(Exit::OpenRecord(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    CommandType::Any => {
+                        let ty = infer.fresh();
+                        any_values.push(ty.clone());
+                        built.push(ty);
+                    }
+                },
+                Event::Exit(exit) => {
+                    let ty = match exit {
+                        Exit::List => Type::List(Box::new(built.pop().expect("list elem"))),
+                        Exit::Map(k) => Type::Map(
+                            Box::new(k.to_type()),
+                            Box::new(built.pop().expect("map val")),
+                        ),
+                        Exit::Tuple(len) => {
+                            let start = built.len() - len;
+                            Type::Tuple(built.drain(start..).collect())
+                        }
+                        Exit::Record(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            Type::Record(fields, None)
+                        }
+                        Exit::OpenRecord(keys) => {
+                            let start = built.len() - keys.len();
+                            let req = keys.into_iter().zip(built.drain(start..)).collect();
+                            let ty = Type::Record(req, Some(infer.fresh_var()));
+                            open_records.push(ty.clone());
+                            ty
+                        }
+                    };
+                    built.push(ty);
+                }
             }
         }
+        built.pop().expect("root param type")
     }
 
     pub(crate) fn to_type(&self) -> Type {
-        match self {
-            CommandType::Scalar(b) => b.to_type(),
-            CommandType::Option(b) => Type::Option(Box::new(b.to_type())),
-            CommandType::List(e) => Type::List(Box::new(e.to_type())),
-            CommandType::Map(k, v) => Type::Map(Box::new(k.to_type()), Box::new(v.to_type())),
-            CommandType::Tuple(ts) => Type::Tuple(ts.iter().map(CommandType::to_type).collect()),
-            CommandType::Record(fields) | CommandType::OpenRecord(fields) => Type::Record(
-                fields
-                    .iter()
-                    .map(|(k, ty)| (Arc::from(k.as_str()), ty.to_type()))
-                    .collect(),
-                None,
-            ),
-            CommandType::Any => Type::Unit,
+        enum Exit {
+            List,
+            Map(KeyType),
+            Tuple(usize),
+            Record(Vec<Arc<str>>),
         }
+
+        let mut walk: Traversal<&CommandType, Exit> = Traversal::new();
+        let mut built: Vec<Type> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(cur) => match cur {
+                    CommandType::Scalar(b) => built.push(b.to_type()),
+                    CommandType::Option(b) => built.push(Type::Option(Box::new(b.to_type()))),
+                    CommandType::List(e) => {
+                        walk.exit(Exit::List);
+                        walk.enter(e);
+                    }
+                    CommandType::Map(k, v) => {
+                        walk.exit(Exit::Map(*k));
+                        walk.enter(v);
+                    }
+                    CommandType::Tuple(ts) => {
+                        walk.exit(Exit::Tuple(ts.len()));
+                        walk.enter_all(ts.iter());
+                    }
+                    CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                        let keys: Vec<Arc<str>> =
+                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        walk.exit(Exit::Record(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    CommandType::Any => built.push(Type::Unit),
+                },
+                Event::Exit(exit) => {
+                    let ty = match exit {
+                        Exit::List => Type::List(Box::new(built.pop().expect("list elem"))),
+                        Exit::Map(k) => Type::Map(
+                            Box::new(k.to_type()),
+                            Box::new(built.pop().expect("map val")),
+                        ),
+                        Exit::Tuple(len) => {
+                            let start = built.len() - len;
+                            Type::Tuple(built.drain(start..).collect())
+                        }
+                        Exit::Record(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            Type::Record(fields, None)
+                        }
+                    };
+                    built.push(ty);
+                }
+            }
+        }
+        built.pop().expect("root command type")
     }
 
     pub fn matches_value(&self, v: &Value) -> bool {
-        match (self, v) {
-            (CommandType::Scalar(b), val) => b.matches_value(val),
-            (CommandType::Option(_), Value::Option(None)) => true,
-            (CommandType::Option(b), Value::Option(Some(inner))) => b.matches_value(inner),
-            (CommandType::List(elem), Value::List(l)) => {
-                l.as_slice().iter().all(|item| elem.matches_value(item))
+        let mut walk: Traversal<(&CommandType, &Value), Infallible> = Traversal::new();
+        walk.enter((self, v));
+        while let Some(event) = walk.next() {
+            let (ty, val) = match event {
+                Event::Enter(pair) => pair,
+                Event::Exit(never) => match never {},
+            };
+            match (ty, val) {
+                (CommandType::Scalar(b), val) => {
+                    if !b.matches_value(val) {
+                        return false;
+                    }
+                }
+                (CommandType::Option(_), Value::Option(None)) => {}
+                (CommandType::Option(b), Value::Option(Some(inner))) => {
+                    if !b.matches_value(inner) {
+                        return false;
+                    }
+                }
+                (CommandType::List(elem), Value::List(l)) => {
+                    walk.enter_all(l.as_slice().iter().map(|item| (elem.as_ref(), item)));
+                }
+                (CommandType::Map(kty, vty), Value::Map(m)) => {
+                    for (k, val) in m.iter() {
+                        if !kty.matches_key(k) {
+                            return false;
+                        }
+                        walk.enter((vty, val));
+                    }
+                }
+                (CommandType::Tuple(tys), Value::Tuple(vals)) => {
+                    if tys.len() < 2 || tys.len() != vals.len() {
+                        return false;
+                    }
+                    walk.enter_all(tys.iter().zip(vals.iter()));
+                }
+                (CommandType::Record(field_tys), Value::Record(rec)) => {
+                    if field_tys.is_empty() || field_tys.len() != rec.len() {
+                        return false;
+                    }
+                    for (k, fty) in field_tys {
+                        let Some(fval) = rec.get(k.as_str()) else {
+                            return false;
+                        };
+                        walk.enter((fty, fval));
+                    }
+                }
+                (CommandType::OpenRecord(field_tys), Value::Record(rec)) => {
+                    if rec.is_empty() {
+                        return false;
+                    }
+                    for (k, fty) in field_tys {
+                        let Some(fval) = rec.get(k.as_str()) else {
+                            return false;
+                        };
+                        walk.enter((fty, fval));
+                    }
+                    for (k, fval) in rec.iter() {
+                        if !field_tys.contains_key(k.as_ref()) && !is_boundary_value(fval) {
+                            return false;
+                        }
+                    }
+                }
+                (CommandType::Any, val) => {
+                    if !is_any_command_value(val) {
+                        return false;
+                    }
+                }
+                _ => return false,
             }
-            (CommandType::Map(kty, vty), Value::Map(m)) => m
-                .iter()
-                .all(|(k, val)| kty.matches_key(k) && vty.matches_value(val)),
-            (CommandType::Tuple(tys), Value::Tuple(vals)) => {
-                tys.len() >= 2
-                    && tys.len() == vals.len()
-                    && tys
-                        .iter()
-                        .zip(vals.iter())
-                        .all(|(t, val)| t.matches_value(val))
+        }
+        true
+    }
+}
+
+enum CommandOrphans {
+    Node(CommandType),
+    Items(Vec<CommandType>),
+    Fields(BTreeMap<String, CommandType>),
+}
+
+impl CommandOrphans {
+    fn release(self) {
+        let mut orphans = Some(self);
+        let _ = DRAIN.try_with(|drain| {
+            if let Some(orphans) = orphans.take() {
+                drain.free(orphans);
             }
-            (CommandType::Record(field_tys), Value::Record(rec)) => {
-                !field_tys.is_empty()
-                    && field_tys.len() == rec.len()
-                    && field_tys
-                        .iter()
-                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
+        });
+        if let Some(orphans) = orphans {
+            orphans.free_without_drain();
+        }
+    }
+
+    fn free_without_drain(self) {
+        let mut pending: Traversal<CommandOrphans, Infallible> = Traversal::new();
+        let mut nodes = Vec::new();
+        pending.enter(self);
+        while let Some(event) = pending.next() {
+            let orphans = match event {
+                Event::Enter(orphans) => orphans,
+                Event::Exit(never) => match never {},
+            };
+            match orphans {
+                CommandOrphans::Node(node) => nodes.push(node),
+                CommandOrphans::Items(items) => nodes.extend(items),
+                CommandOrphans::Fields(fields) => nodes.extend(fields.into_values()),
             }
-            (CommandType::OpenRecord(field_tys), Value::Record(rec)) => {
-                !rec.is_empty()
-                    && field_tys
-                        .iter()
-                        .all(|(k, ty)| rec.get(k.as_str()).is_some_and(|val| ty.matches_value(val)))
-                    && rec
-                        .iter()
-                        .filter(|(k, _)| !field_tys.contains_key(k.as_ref()))
-                        .all(|(_, val)| is_boundary_value(val))
+            for mut node in nodes.drain(..) {
+                if let Some(children) = node.take_orphans() {
+                    pending.enter(children);
+                }
             }
-            (CommandType::Any, val) => is_any_command_value(val),
-            _ => false,
         }
     }
 }
 
-fn is_any_command_value(v: &Value) -> bool {
-    match v {
-        Value::Int(_)
-        | Value::Float(_)
-        | Value::Bool(_)
-        | Value::Text(_)
-        | Value::Char(_)
-        | Value::Unit => true,
-        Value::Option(None) => true,
-        Value::Option(Some(inner)) => is_any_command_value(inner),
-        Value::List(list) => list.as_slice().iter().all(is_any_command_value),
-        Value::Tuple(vals) => vals.len() >= 2 && vals.iter().all(is_any_command_value),
-        Value::Map(map) => map.values().all(is_any_command_value),
-        Value::Set(_) => true,
-        Value::Record(rec) => !rec.is_empty() && rec.values().all(is_any_command_value),
-        Value::Variant(variant) => {
-            !variant.enum_name.is_empty()
-                && !variant.tag.is_empty()
-                && variant.payload.as_ref().is_none_or(is_any_command_value)
+thread_local! {
+    static DRAIN: DropDrain<CommandOrphans> = const { DropDrain::new() };
+}
+
+impl Drop for CommandType {
+    #[inline]
+    fn drop(&mut self) {
+        if self.has_children() {
+            self.release_orphans();
         }
-        Value::Func(_) => false,
-        #[cfg(feature = "pipe")]
-        Value::Pipe(_) => false,
     }
+}
+
+enum CommandCloneExit {
+    List,
+    Map(KeyType),
+    Tuple(usize),
+    Record(Vec<String>),
+    OpenRecord(Vec<String>),
+}
+
+impl Clone for CommandType {
+    fn clone(&self) -> Self {
+        let mut walk: Traversal<&CommandType, CommandCloneExit> = Traversal::new();
+        let mut built: Vec<CommandType> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(node) => match node {
+                    CommandType::Scalar(b) => built.push(CommandType::Scalar(b.clone())),
+                    CommandType::Option(b) => built.push(CommandType::Option(b.clone())),
+                    CommandType::Any => built.push(CommandType::Any),
+                    CommandType::List(inner) => {
+                        walk.exit(CommandCloneExit::List);
+                        walk.enter(inner);
+                    }
+                    CommandType::Map(k, v) => {
+                        walk.exit(CommandCloneExit::Map(*k));
+                        walk.enter(v);
+                    }
+                    CommandType::Tuple(items) => {
+                        walk.exit(CommandCloneExit::Tuple(items.len()));
+                        walk.enter_all(items.iter());
+                    }
+                    CommandType::Record(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        walk.exit(CommandCloneExit::Record(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    CommandType::OpenRecord(fields) => {
+                        let keys: Vec<String> = fields.keys().cloned().collect();
+                        walk.exit(CommandCloneExit::OpenRecord(keys));
+                        walk.enter_all(fields.values());
+                    }
+                },
+                Event::Exit(exit) => {
+                    let node = match exit {
+                        CommandCloneExit::List => {
+                            CommandType::list(built.pop().expect("list elem"))
+                        }
+                        CommandCloneExit::Map(k) => {
+                            CommandType::map(k, built.pop().expect("map value"))
+                        }
+                        CommandCloneExit::Tuple(len) => {
+                            let start = built.len() - len;
+                            CommandType::tuple(built.drain(start..).collect())
+                        }
+                        CommandCloneExit::Record(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            CommandType::record(fields)
+                        }
+                        CommandCloneExit::OpenRecord(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
+                            CommandType::open_record(fields)
+                        }
+                    };
+                    built.push(node);
+                }
+            }
+        }
+        built.pop().expect("root command type")
+    }
+}
+
+impl PartialEq for CommandType {
+    fn eq(&self, other: &Self) -> bool {
+        let mut walk: Traversal<(&CommandType, &CommandType), Infallible> = Traversal::new();
+        walk.enter((self, other));
+        while let Some(event) = walk.next() {
+            let (a, b) = match event {
+                Event::Enter(pair) => pair,
+                Event::Exit(never) => match never {},
+            };
+            match (a, b) {
+                (CommandType::Scalar(x), CommandType::Scalar(y))
+                | (CommandType::Option(x), CommandType::Option(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (CommandType::Any, CommandType::Any) => {}
+                (CommandType::List(x), CommandType::List(y)) => walk.enter((x, y)),
+                (CommandType::Map(kx, vx), CommandType::Map(ky, vy)) => {
+                    if kx != ky {
+                        return false;
+                    }
+                    walk.enter((vx, vy));
+                }
+                (CommandType::Tuple(xs), CommandType::Tuple(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    walk.enter_all(xs.iter().zip(ys.iter()));
+                }
+                (CommandType::Record(xs), CommandType::Record(ys))
+                | (CommandType::OpenRecord(xs), CommandType::OpenRecord(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    for ((kx, vx), (ky, vy)) in xs.iter().zip(ys.iter()) {
+                        if kx != ky {
+                            return false;
+                        }
+                        walk.enter((vx, vy));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for CommandType {}
+
+fn is_any_command_value(v: &Value) -> bool {
+    let mut walk: Traversal<&Value, Infallible> = Traversal::new();
+    walk.enter(v);
+    while let Some(event) = walk.next() {
+        let cur = match event {
+            Event::Enter(val) => val,
+            Event::Exit(never) => match never {},
+        };
+        match cur {
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Text(_)
+            | Value::Char(_)
+            | Value::Unit
+            | Value::Option(None)
+            | Value::Set(_) => {}
+            Value::Option(Some(inner)) => walk.enter(inner),
+            Value::List(list) => walk.enter_all(list.as_slice().iter()),
+            Value::Tuple(vals) => {
+                if vals.len() < 2 {
+                    return false;
+                }
+                walk.enter_all(vals.iter());
+            }
+            Value::Map(map) => walk.enter_all(map.values()),
+            Value::Record(rec) => {
+                if rec.is_empty() {
+                    return false;
+                }
+                walk.enter_all(rec.values());
+            }
+            Value::Variant(variant) => {
+                if variant.enum_name.is_empty() || variant.tag.is_empty() {
+                    return false;
+                }
+                if let Some(payload) = &variant.payload {
+                    walk.enter(payload);
+                }
+            }
+            Value::Func(_) => return false,
+            #[cfg(feature = "pipe")]
+            Value::Pipe(_) => return false,
+        }
+    }
+    true
 }
 
 /// Typed signature of a host-registered IO command.
@@ -1426,6 +1789,9 @@ impl PipeTerminal {
         }
     }
 }
+
+#[cfg(test)]
+mod walk_tests;
 
 #[cfg(test)]
 mod command_enum_tests {

@@ -2,10 +2,9 @@ use crate::ast::Pos;
 use crate::diag::Diagnostic;
 use crate::edn_codec::{is_blank, unescape_str};
 use crate::stored_text::free_nodes;
-use crate::traverse::{Event, Traversal};
+use crate::traverse::{DropDrain, Event, Traversal};
 use clojure_reader::error::{Code, Error as ReadError};
 use clojure_reader::parse::{parse, Node, NodeKind, SourceReader, Span};
-use std::cell::{Cell, RefCell};
 use std::convert::Infallible;
 use std::ops::Range;
 use std::sync::Arc;
@@ -41,8 +40,8 @@ pub struct SourceLimits {
     /// and comments do not count, and the error is placed at the delimiter,
     /// quote, tag or discard that crosses the limit. This is a rule for
     /// source text: values in stored journal, artifact, IO cache and value
-    /// text are read at any depth, within `max_bytes`. Until their walks run
-    /// on the traversal engine (ADR-032 T9, T10 and T18), the boundary types,
+    /// text are read at any depth, within `max_bytes`. Until their artifact
+    /// codecs run on the traversal engine (ADR-032 T18), the boundary types,
     /// command types and patterns of an artifact still nest at most this
     /// many brackets deep, and the pipes of an IO cache at most this many
     /// pipes inside one another.
@@ -480,51 +479,8 @@ impl SyntaxOrphans {
     }
 }
 
-struct Drain {
-    running: Cell<bool>,
-    pending: RefCell<Traversal<SyntaxOrphans, Infallible>>,
-}
-
-const DRAIN_KEPT_SLOTS: usize = 256;
-
 thread_local! {
-    static DRAIN: Drain = const {
-        Drain {
-            running: Cell::new(false),
-            pending: RefCell::new(Traversal::new()),
-        }
-    };
-}
-
-impl Drain {
-    fn free(&self, orphans: SyntaxOrphans) {
-        if self.running.get() {
-            self.pending.borrow_mut().enter(orphans);
-            return;
-        }
-        self.running.set(true);
-        let _running = Running(&self.running);
-        drop(orphans);
-        while let Some(event) = self.next() {
-            match event {
-                Event::Enter(orphans) => drop(orphans),
-                Event::Exit(never) => match never {},
-            }
-        }
-        self.pending.borrow_mut().shrink_to(DRAIN_KEPT_SLOTS);
-    }
-
-    fn next(&self) -> Option<Event<SyntaxOrphans, Infallible>> {
-        self.pending.borrow_mut().next()
-    }
-}
-
-struct Running<'a>(&'a Cell<bool>);
-
-impl Drop for Running<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
+    static DRAIN: DropDrain<SyntaxOrphans> = const { DropDrain::new() };
 }
 
 impl Drop for Syntax {
