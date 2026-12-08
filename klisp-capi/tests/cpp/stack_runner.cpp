@@ -7,6 +7,10 @@
  *   unset or empty  run klisp_sized_main on the main thread, as before;
  *   min             a thread of exactly KLISP_MIN_STACK_BYTES, or exit 2 when
  *                   that is not a page multiple of at least the minimum;
+ *   min_debug       a thread of exactly KLISP_MIN_STACK_BYTES *
+ *                   KLISP_MIN_STACK_DEBUG_MULTIPLIER, or exit 2 on rounding;
+ *   min_asan        a thread of exactly KLISP_MIN_STACK_BYTES *
+ *                   KLISP_MIN_STACK_ASAN_MULTIPLIER, or exit 2 on rounding;
  *   <bytes>         a thread of that many bytes (decimal digits, above 0),
  *                   rounded up to the page size and to the platform's
  *                   minimum thread stack;
@@ -34,6 +38,8 @@ int klisp_sized_main();
 namespace {
 
 constexpr std::string_view min_mode = "min";
+constexpr std::string_view min_debug_mode = "min_debug";
+constexpr std::string_view min_asan_mode = "min_asan";
 
 struct Run {
   int status = 0;
@@ -78,10 +84,25 @@ bool parse_count(const char *text, std::size_t &bytes) {
   return true;
 }
 
-bool parse_size(const char *text, std::size_t &bytes) {
+bool named_target(const char *text, std::size_t &bytes) {
   if (text == min_mode) {
     bytes = KLISP_MIN_STACK_BYTES;
-  } else if (!parse_count(text, bytes)) {
+    return true;
+  }
+  if (text == min_debug_mode) {
+    bytes = KLISP_MIN_STACK_BYTES * KLISP_MIN_STACK_DEBUG_MULTIPLIER;
+    return true;
+  }
+  if (text == min_asan_mode) {
+    bytes = KLISP_MIN_STACK_BYTES * KLISP_MIN_STACK_ASAN_MULTIPLIER;
+    return true;
+  }
+  return false;
+}
+
+bool parse_size(const char *text, std::size_t &bytes, bool &exact) {
+  exact = named_target(text, bytes);
+  if (!exact && !parse_count(text, bytes)) {
     return false;
   }
   long page = sysconf(_SC_PAGESIZE);
@@ -101,19 +122,23 @@ int main() {
     return klisp_sized_main();
   }
   std::size_t bytes = 0;
-  if (!parse_size(requested, bytes)) {
+  bool exact = false;
+  if (!parse_size(requested, bytes, exact)) {
     std::fprintf(stderr,
-                 "stack_runner: KLISP_TEST_STACK_BYTES=%s is not \"min\" or a positive byte count "
-                 "that fits a page-rounded size_t\n",
+                 "stack_runner: KLISP_TEST_STACK_BYTES=%s is not \"min\", \"min_debug\", "
+                 "\"min_asan\", or a positive byte count that fits a page-rounded size_t\n",
                  requested);
     return 2;
   }
+  std::size_t expected = 0;
+  named_target(requested, expected);
   if (bytes < platform_min_stack()) {
     bytes = platform_min_stack();
   }
-  if (requested == min_mode && bytes != KLISP_MIN_STACK_BYTES) {
-    std::fprintf(stderr, "stack_runner: KLISP_MIN_STACK_BYTES is not a usable stack size here (%zu bytes)\n",
-                 bytes);
+  if (exact && bytes != expected) {
+    std::fprintf(stderr,
+                 "stack_runner: %s (%zu bytes) is not a usable stack size here (%zu bytes)\n",
+                 requested, expected, bytes);
     return 2;
   }
   pthread_attr_t attr;

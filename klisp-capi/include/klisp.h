@@ -24,36 +24,48 @@
 #define KLISP_ABI_VERSION 9
 
 /**
- * The measured stack floor, in bytes, for a host thread that calls klisp:
- * the smallest host thread stack on which klisp's own C++ test suite passes,
- * including its cases at the default nesting and depth limits
- * (`KLISP_DEFAULT_MAX_NESTING`, `KLISP_DEFAULT_MAX_DEPTH`). It was measured
- * on macOS arm64 by bisecting the thread stack size: the suite needed
- * 240 KiB in an optimized build and 1840 KiB in an unoptimized build with
- * AddressSanitizer; the larger figure was rounded up to a power of two.
- * Linux was not measured. macOS secondary threads default to 512 KiB, below
- * this; glibc threads default to 8 MiB and musl threads to 128 KiB.
+ * The minimum host thread stack size, in bytes, for calling klisp in a
+ * release build.
  *
- * It is not a bound for arbitrary source. klisp does not yet limit the
- * depth of the types and values a program derives (long `let` chains,
- * `deftype` or `defdata` alias chains, and, with the `include` feature,
- * `include` chains), so untrusted source can overflow the stack at any
- * stack size, and a stack overflow aborts the process: no status reports
- * it. Values and types a host builds with `klisp_value_new_*` and
- * `klisp_type_new_*`, values read from stored text (which has no nesting
- * limit), and call results, nested deeper than `KLISP_DEFAULT_MAX_NESTING`
- * are likewise outside it, except that reading, writing, comparing and
- * freeing a value use a bounded stack at any depth.
+ * With arena compiler structures, interned types, and iterative traversal
+ * (ADR-032), every entry point runs with bounded stack usage: any input
+ * within the configured byte, type-node, fuel, and call-depth limits either
+ * completes or returns a diagnostic or call error on a release thread of
+ * this size (the `pipe` feature is not part of `klisp-capi` and remains
+ * outside the call-graph gate). Measured on macOS arm64 by bisecting thread
+ * stack sizes across all deep-input shapes and the full C/C++ test suite:
+ * the release peak was 16 KiB, doubled to 32 KiB and rounded up to a whole
+ * 64 KiB page so it is a valid page multiple on 4 KiB, 16 KiB, and 64 KiB
+ * page hosts. Linux was not measured. macOS secondary threads default to
+ * 512 KiB, glibc threads to 8 MiB, and musl threads to 128 KiB.
  *
- * Each level of callback re-entry (a loader, cancel or budget callback that
- * calls klisp again) needs another `KLISP_MIN_STACK_BYTES` on the same
- * thread. Raising `max_nesting` in
- * `klisp_dialect_builder_set_source_limits` (and, with macros,
- * `klisp_dialect_builder_set_expansion_limits`), or the depth in
- * `klisp_limits_set_max_depth`, beyond the defaults voids even this
- * measured floor.
+ * Unoptimized (debug) and sanitizer (ASan/UBSan) builds use larger stack
+ * frames: multiply `KLISP_MIN_STACK_BYTES` by
+ * `KLISP_MIN_STACK_DEBUG_MULTIPLIER` (3x, 192 KiB; measured debug peak
+ * 80 KiB) in debug builds, or by `KLISP_MIN_STACK_ASAN_MULTIPLIER` (4x,
+ * 256 KiB; measured Release+ASan peak 48 KiB, Debug+ASan peak 96 KiB) in
+ * ASan builds.
+ *
+ * Each level of callback re-entry (a loader, cancel, or budget callback
+ * that calls klisp again) needs another `KLISP_MIN_STACK_BYTES` (times the
+ * build multiplier) on the same thread. Raising `max_nesting` beyond
+ * `KLISP_DEFAULT_MAX_NESTING` deepens source parsing in `clojure-reader`
+ * and voids this bound.
  */
-#define KLISP_MIN_STACK_BYTES 2097152
+#define KLISP_MIN_STACK_BYTES 65536
+
+/**
+ * Multiplier applied to `KLISP_MIN_STACK_BYTES` for unoptimized (debug)
+ * builds (3 * 64 KiB = 192 KiB; measured debug peak 80 KiB).
+ */
+#define KLISP_MIN_STACK_DEBUG_MULTIPLIER 3
+
+/**
+ * Multiplier applied to `KLISP_MIN_STACK_BYTES` for AddressSanitizer /
+ * UndefinedBehaviorSanitizer builds (4 * 64 KiB = 256 KiB; measured
+ * Release+ASan peak 48 KiB, Debug+ASan peak 96 KiB).
+ */
+#define KLISP_MIN_STACK_ASAN_MULTIPLIER 4
 
 /**
  * `klisp_features()` bit: the `io` feature (step, journal, io cache).

@@ -112,6 +112,28 @@ limits. Builder methods:
 - `apply_func` and `step_func` (`pipe`): invoke first-class `Func` callbacks
   captured inside `(pipe T)` blueprints under explicit limits.
 
+## Thread stack size
+
+All compiler passes, stored-text codecs, and runtime/value walks (outside the
+`pipe` feature) run iteratively on bounded call stacks, enforced by the
+call-graph gate (ADR-032). In release builds, any input within the configured
+`SourceLimits`, `TypeLimits`, fuel, and call-depth limits completes or returns
+a `Diagnostic` or `CallError` on a host thread stack of **64 KiB**
+(`KLISP_MIN_STACK_BYTES = 65536` in `klisp-capi`, measured on macOS arm64 at a
+16 KiB release peak, doubled and rounded up to a whole 64 KiB page).
+
+Unoptimized and sanitizer builds need larger frames:
+
+- **Debug builds:** `3x` (`192 KiB`, `KLISP_MIN_STACK_DEBUG_MULTIPLIER = 3`;
+  measured debug peak `80 KiB`).
+- **ASan/UBSan builds:** `4x` (`256 KiB`, `KLISP_MIN_STACK_ASAN_MULTIPLIER = 4`;
+  measured Release+ASan peak `48 KiB`, Debug+ASan peak `96 KiB`).
+
+Each level of callback re-entry (a loader, cancel, or budget callback that
+re-enters klisp on the same thread) needs another stack slice of that size.
+Raising `SourceLimits::max_nesting` beyond `DEFAULT_MAX_NESTING` deepens source
+parsing in `clojure-reader` and voids this bound.
+
 ## Values and types
 
 - `Value`: runtime values (`Int`, `Float`, `Bool`, `Text`, `Unit`, `Nil`,

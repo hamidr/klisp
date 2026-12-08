@@ -167,7 +167,12 @@ endif()
 
 if(KLISP_BUILD_TESTS)
   find_package(Threads REQUIRED)
-  set(klisp_min_stack_environment "KLISP_TEST_STACK_BYTES=min")
+  if(KLISP_SANITIZE)
+    set(klisp_min_stack_environment "KLISP_TEST_STACK_BYTES=min_asan")
+  else()
+    set(klisp_min_stack_environment
+        "KLISP_TEST_STACK_BYTES=$<IF:$<CONFIG:${klisp_release_configs}>,min,min_debug>")
+  endif()
 
   function(klisp_use_stack_runner target source)
     set_source_files_properties("${source}" PROPERTIES COMPILE_DEFINITIONS main=klisp_sized_main)

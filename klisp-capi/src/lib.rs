@@ -55,7 +55,8 @@ pub use artifact::{
 pub use build_info::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
     KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES,
-    KLISP_MIN_STACK_BYTES, klisp_abi_version, klisp_features,
+    KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES, KLISP_MIN_STACK_DEBUG_MULTIPLIER,
+    klisp_abi_version, klisp_features,
 };
 pub use call::klisp_compiled_fn_call;
 pub use compiled_fn::{

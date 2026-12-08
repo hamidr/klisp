@@ -309,7 +309,7 @@ depend on it.
 - [x] T16 Generate bytecode from the arrays without recursion (after: T14)
 - [x] T17 Make macro expansion iterative on explicit work lists (after: T8)
 - [x] T18 Make include chains, module loading and artifact load iterative (after: T6, T14)
-- [ ] T19 Measure the release peak stack across the deep-input shapes by bisection, publish KLISP_MIN_STACK_BYTES at twice that peak with measured debug and ASan multipliers, and amend ADR-031 Decision 4 and the constant's doc (after: T9, T10, T16, T17, T18)
+- [x] T19 Measure the release peak stack across the deep-input shapes by bisection, publish KLISP_MIN_STACK_BYTES at twice that peak with measured debug and ASan multipliers, and amend ADR-031 Decision 4 and the constant's doc (after: T9, T10, T16, T17, T18)
 - [ ] T20 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES (times the published multiplier in debug and ASan) to the Rust tests and the C++ ctest min_stack runs (after: T6, T19)
 - [ ] T21 Add the deep-shape generator to the nightly fuzz job (after: T20)
 - [x] T22 Empty the to-remove class: the gate passes with every cycle drop-glue or std-log (after: T5, T7, T16, T17, T18)

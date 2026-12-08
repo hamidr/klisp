@@ -89,8 +89,13 @@ header-only `klisp.hpp`.
    catches panics and returns `KLISP_PANIC`; `klisp-capi` pins
    `panic = "unwind"` in its profiles so the catch is live. A stack overflow
    aborts and cannot be caught, so `klisp.h` and `docs/guide/c-api.md` publish
-   `KLISP_MIN_STACK_BYTES`: the smallest host thread stack on which the C++
-   suite passes, measured by bisecting stack sizes and rounded up.
+   `KLISP_MIN_STACK_BYTES` (amended by ADR-032 Decision 7): the designed
+   release thread stack bound, set from the bisected peak across all deep-input
+   shapes doubled and rounded up to a whole 64 KiB page (64 KiB), alongside
+   measured multipliers for debug (`KLISP_MIN_STACK_DEBUG_MULTIPLIER`, 3x) and
+   ASan (`KLISP_MIN_STACK_ASAN_MULTIPLIER`, 4x) builds. Any input within the
+   configured byte, type-node, fuel, and call-depth limits completes or returns
+   a diagnostic or call error on a thread of that size.
 5. **Errors.** Fallible calls return `klisp_status` and fill an optional
    `klisp_error**`: kind, message, line and column, source attribution,
    call-error variant (with `KLISP_CALL_ERROR_UNKNOWN` because `CallError` is
@@ -187,9 +192,10 @@ header-only `klisp.hpp`.
   text format: changing one changes the other, and Rust hosts gain it too.
 - The `host_app` port is the only validating consumer; the first real host may
   reshape the ABI before 1.0, which the 0.x ABI promise allows.
-- A C host inherits Rust's stack-overflow abort: deep values or calls on a
-  host thread below `KLISP_MIN_STACK_BYTES` end the process rather than
-  return a status; the number must be re-measured when recursion changes.
+- A C host inherits Rust's stack-overflow abort on threads smaller than
+  `KLISP_MIN_STACK_BYTES` (times the debug or ASan multiplier in non-release
+  builds); with ADR-032's arena compiler structures, iterative traversal, and
+  call-graph gate, inputs within the configured limits stay within that bound.
 - `flake.nix` gains a package output and `cbindgen` in the dev shell.
 
 ## Measurement plan
