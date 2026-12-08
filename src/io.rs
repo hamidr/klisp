@@ -5,7 +5,7 @@ use crate::eval::{CallFrame, Machine, PendingIo, Program, Stop, VmStep};
 use crate::journal::JournalError;
 use crate::signature::{is_boundary_value, BoundaryType, KeyType};
 use crate::traverse::{DropDrain, Event, Traversal};
-use crate::types::{Infer, Type};
+use crate::types::Infer;
 use crate::value::Value;
 #[cfg(feature = "pipe")]
 use crate::value::{Callable, Func, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
@@ -283,28 +283,32 @@ impl CommandType {
         false
     }
 
-    pub(crate) fn to_param_type(
+    pub(crate) fn to_param_type_id(
         &self,
         infer: &mut Infer,
-        open_records: &mut Vec<Type>,
-        any_values: &mut Vec<Type>,
-    ) -> Type {
+        open_records: &mut Vec<crate::types::TypeId>,
+        any_values: &mut Vec<crate::types::TypeId>,
+    ) -> crate::types::TypeId {
+        use crate::types::{NameId, TypeId};
         enum Exit {
             List,
             Map(KeyType),
             Tuple(usize),
-            Record(Vec<Arc<str>>),
-            OpenRecord(Vec<Arc<str>>),
+            Record(Vec<NameId>),
+            OpenRecord(Vec<NameId>),
         }
 
         let mut walk: Traversal<&CommandType, Exit> = Traversal::new();
-        let mut built: Vec<Type> = Vec::new();
+        let mut built: Vec<TypeId> = Vec::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
             match event {
                 Event::Enter(cur) => match cur {
-                    CommandType::Scalar(b) => built.push(b.to_type()),
-                    CommandType::Option(b) => built.push(Type::Option(Box::new(b.to_type()))),
+                    CommandType::Scalar(b) => built.push(b.to_type_id(&mut infer.arena)),
+                    CommandType::Option(b) => {
+                        let inner = b.to_type_id(&mut infer.arena);
+                        built.push(infer.arena.intern_option(inner));
+                    }
                     CommandType::List(e) => {
                         walk.exit(Exit::List);
                         walk.enter(e);
@@ -318,44 +322,55 @@ impl CommandType {
                         walk.enter_all(ts.iter());
                     }
                     CommandType::Record(fields) => {
-                        let keys: Vec<Arc<str>> =
-                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        let keys: Vec<NameId> = fields
+                            .keys()
+                            .map(|k| infer.arena.intern_name(k.as_str()))
+                            .collect();
                         walk.exit(Exit::Record(keys));
                         walk.enter_all(fields.values());
                     }
                     CommandType::OpenRecord(fields) => {
-                        let keys: Vec<Arc<str>> =
-                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        let keys: Vec<NameId> = fields
+                            .keys()
+                            .map(|k| infer.arena.intern_name(k.as_str()))
+                            .collect();
                         walk.exit(Exit::OpenRecord(keys));
                         walk.enter_all(fields.values());
                     }
                     CommandType::Any => {
-                        let ty = infer.fresh();
-                        any_values.push(ty.clone());
+                        let ty = infer.fresh_id();
+                        any_values.push(ty);
                         built.push(ty);
                     }
                 },
                 Event::Exit(exit) => {
                     let ty = match exit {
-                        Exit::List => Type::List(Box::new(built.pop().expect("list elem"))),
-                        Exit::Map(k) => Type::Map(
-                            Box::new(k.to_type()),
-                            Box::new(built.pop().expect("map val")),
-                        ),
+                        Exit::List => {
+                            let e = built.pop().expect("list elem");
+                            infer.arena.intern_list(e)
+                        }
+                        Exit::Map(k) => {
+                            let v = built.pop().expect("map val");
+                            infer.arena.intern_map(k.to_type_id(), v)
+                        }
                         Exit::Tuple(len) => {
                             let start = built.len() - len;
-                            Type::Tuple(built.drain(start..).collect())
+                            let elems: Vec<TypeId> = built.drain(start..).collect();
+                            infer.arena.intern_tuple(&elems)
                         }
                         Exit::Record(keys) => {
                             let start = built.len() - keys.len();
-                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
-                            Type::Record(fields, None)
+                            let fields: Vec<(NameId, TypeId)> =
+                                keys.into_iter().zip(built.drain(start..)).collect();
+                            infer.arena.intern_record_sorted(&fields, None)
                         }
                         Exit::OpenRecord(keys) => {
                             let start = built.len() - keys.len();
-                            let req = keys.into_iter().zip(built.drain(start..)).collect();
-                            let ty = Type::Record(req, Some(infer.fresh_var()));
-                            open_records.push(ty.clone());
+                            let req: Vec<(NameId, TypeId)> =
+                                keys.into_iter().zip(built.drain(start..)).collect();
+                            let row = infer.fresh_var();
+                            let ty = infer.arena.intern_record_sorted(&req, Some(row));
+                            open_records.push(ty);
                             ty
                         }
                     };
@@ -366,22 +381,26 @@ impl CommandType {
         built.pop().expect("root param type")
     }
 
-    pub(crate) fn to_type(&self) -> Type {
+    pub(crate) fn to_type_id(&self, arena: &mut crate::types::TypeArena) -> crate::types::TypeId {
+        use crate::types::{NameId, TypeId};
         enum Exit {
             List,
             Map(KeyType),
             Tuple(usize),
-            Record(Vec<Arc<str>>),
+            Record(Vec<NameId>),
         }
 
         let mut walk: Traversal<&CommandType, Exit> = Traversal::new();
-        let mut built: Vec<Type> = Vec::new();
+        let mut built: Vec<TypeId> = Vec::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
             match event {
                 Event::Enter(cur) => match cur {
-                    CommandType::Scalar(b) => built.push(b.to_type()),
-                    CommandType::Option(b) => built.push(Type::Option(Box::new(b.to_type()))),
+                    CommandType::Scalar(b) => built.push(b.to_type_id(arena)),
+                    CommandType::Option(b) => {
+                        let inner = b.to_type_id(arena);
+                        built.push(arena.intern_option(inner));
+                    }
                     CommandType::List(e) => {
                         walk.exit(Exit::List);
                         walk.enter(e);
@@ -395,28 +414,35 @@ impl CommandType {
                         walk.enter_all(ts.iter());
                     }
                     CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
-                        let keys: Vec<Arc<str>> =
-                            fields.keys().map(|k| Arc::from(k.as_str())).collect();
+                        let keys: Vec<NameId> = fields
+                            .keys()
+                            .map(|k| arena.intern_name(k.as_str()))
+                            .collect();
                         walk.exit(Exit::Record(keys));
                         walk.enter_all(fields.values());
                     }
-                    CommandType::Any => built.push(Type::Unit),
+                    CommandType::Any => built.push(TypeId::UNIT),
                 },
                 Event::Exit(exit) => {
                     let ty = match exit {
-                        Exit::List => Type::List(Box::new(built.pop().expect("list elem"))),
-                        Exit::Map(k) => Type::Map(
-                            Box::new(k.to_type()),
-                            Box::new(built.pop().expect("map val")),
-                        ),
+                        Exit::List => {
+                            let e = built.pop().expect("list elem");
+                            arena.intern_list(e)
+                        }
+                        Exit::Map(k) => {
+                            let v = built.pop().expect("map val");
+                            arena.intern_map(k.to_type_id(), v)
+                        }
                         Exit::Tuple(len) => {
                             let start = built.len() - len;
-                            Type::Tuple(built.drain(start..).collect())
+                            let elems: Vec<TypeId> = built.drain(start..).collect();
+                            arena.intern_tuple(&elems)
                         }
                         Exit::Record(keys) => {
                             let start = built.len() - keys.len();
-                            let fields = keys.into_iter().zip(built.drain(start..)).collect();
-                            Type::Record(fields, None)
+                            let fields: Vec<(NameId, TypeId)> =
+                                keys.into_iter().zip(built.drain(start..)).collect();
+                            arena.intern_record_sorted(&fields, None)
                         }
                     };
                     built.push(ty);

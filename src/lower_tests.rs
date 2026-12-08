@@ -1,4 +1,3 @@
-use crate::ast::Hint;
 use crate::eval::run;
 use crate::value::Value;
 use crate::{compile_core, Core};
@@ -41,9 +40,23 @@ fn given_a_cond_declaration_when_called_then_the_first_true_clause_wins() {
 #[test]
 fn given_type_hints_when_lowered_then_each_attaches_to_the_next_form() {
     let c = compiled("add", "(fn ^int [^int a ^int b] (+ a b))");
-    assert_eq!(c.lambda.ret_hint, Some(Hint::Int));
-    let hints: Vec<_> = c.lambda.params.iter().map(|p| p.hint.clone()).collect();
-    assert_eq!(hints, vec![Some(Hint::Int), Some(Hint::Int)]);
+    let lam = c.ir.lambda(c.root);
+    assert_eq!(
+        lam.ret_hint.map(|h| c.ir.hint(h)),
+        Some(crate::ir::HintNode::Int)
+    );
+    let hints: Vec<_> =
+        c.ir.param_slice(lam.params_start, lam.params_len)
+            .iter()
+            .map(|p| p.hint.map(|h| c.ir.hint(h)))
+            .collect();
+    assert_eq!(
+        hints,
+        vec![
+            Some(crate::ir::HintNode::Int),
+            Some(crate::ir::HintNode::Int)
+        ]
+    );
 }
 
 #[test]
@@ -120,7 +133,10 @@ fn given_a_second_form_when_compiled_then_it_is_refused() {
 #[test]
 fn given_a_vector_in_expression_position_when_compiled_then_it_lowers_as_a_tuple() {
     let c = compiled("f", "(fn [x] [1 2 3])");
-    assert_eq!(c.inferred.ret.to_string(), "(tuple int int int)");
+    assert_eq!(
+        c.inferred.arena.render_type(c.inferred.ret),
+        "(tuple int int int)"
+    );
 }
 
 #[test]

@@ -231,7 +231,7 @@ fn given_row_tail_bound_during_common_field_unification_when_unifying_rows_then_
         res,
         Err(UnifyError::MissingField {
             field: Arc::from("y"),
-            record: Type::Record(BTreeMap::from([(Arc::from("x"), Type::Int)]), None,),
+            record: "{:x int}".to_string(),
         })
     );
 }

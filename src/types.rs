@@ -1,6 +1,7 @@
 use crate::ast::Pos;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(test)]
 use std::fmt;
 use std::sync::Arc;
 
@@ -74,20 +75,24 @@ pub(crate) struct EffectOrigin {
     pub(crate) pos: Pos,
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct FailEffect {
     pub(crate) ty: Type,
     pub(crate) origin: Option<EffectOrigin>,
 }
 
+#[cfg(test)]
 impl PartialEq for FailEffect {
     fn eq(&self, other: &Self) -> bool {
         self.ty == other.ty
     }
 }
 
+#[cfg(test)]
 impl Eq for FailEffect {}
 
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EffectRow {
     pub(crate) io: bool,
@@ -97,14 +102,17 @@ pub(crate) struct EffectRow {
     pub(crate) tail_origin: Option<EffectOrigin>,
 }
 
+#[cfg(test)]
 impl PartialEq for EffectRow {
     fn eq(&self, other: &Self) -> bool {
         self.io == other.io && self.fails == other.fails && self.tail == other.tail
     }
 }
 
+#[cfg(test)]
 impl Eq for EffectRow {}
 
+#[cfg(test)]
 impl EffectRow {
     pub(crate) fn pure() -> Self {
         Self::default()
@@ -177,32 +185,9 @@ impl EffectRow {
             self.tail_origin = other.tail_origin.clone();
         }
     }
-
-    pub(crate) fn with_origin(mut self, call: Arc<str>, pos: Pos) -> Self {
-        let origin = EffectOrigin { call, pos };
-        if self.io {
-            self.io_origin = Some(origin.clone());
-        }
-        for f in &mut self.fails {
-            f.origin = Some(origin.clone());
-        }
-        if self.tail.is_some() {
-            self.tail_origin = Some(origin);
-        }
-        self
-    }
-
-    pub(crate) fn canonical_fail_types(&self) -> Vec<Type> {
-        let mut by_name: BTreeMap<String, Type> = BTreeMap::new();
-        for f in &self.fails {
-            by_name
-                .entry(format_owned_type(&f.ty))
-                .or_insert_with(|| f.ty.clone());
-        }
-        by_name.into_values().collect()
-    }
 }
 
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Type {
     Var(u32),
@@ -231,7 +216,7 @@ pub(crate) enum UnifyError {
     Mismatch,
     MissingField {
         field: Arc<str>,
-        record: Type,
+        record: String,
     },
     CyclicRow,
     EffectMismatch {
@@ -240,6 +225,7 @@ pub(crate) enum UnifyError {
     },
 }
 
+#[cfg(test)]
 enum OwnedFmtTask<'a> {
     Type(&'a Type),
     Effect(&'a EffectRow),
@@ -250,6 +236,7 @@ enum OwnedFmtTask<'a> {
     FinishEffectRow { io: bool, open: bool },
 }
 
+#[cfg(test)]
 fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
     let mut stack = vec![initial];
     let mut bufs: Vec<String> = vec![String::new()];
@@ -414,20 +401,24 @@ fn write_effect_row_parts(buf: &mut String, io: bool, open: bool, fail_names: &B
     }
 }
 
+#[cfg(test)]
 fn format_owned_type(t: &Type) -> String {
     format_owned_tasks(OwnedFmtTask::Type(t))
 }
 
+#[cfg(test)]
 fn format_owned_effect_row(eff: &EffectRow) -> String {
     format_owned_tasks(OwnedFmtTask::Effect(eff))
 }
 
+#[cfg(test)]
 impl fmt::Display for EffectRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_owned_effect_row(self))
     }
 }
 
+#[cfg(test)]
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_owned_type(self))
@@ -516,6 +507,27 @@ impl ArenaEffectRow {
         Self::default()
     }
 
+    #[cfg(any(feature = "io", feature = "pipe"))]
+    pub(crate) fn io(origin: Option<EffectOrigin>) -> Self {
+        ArenaEffectRow {
+            io: true,
+            io_origin: origin,
+            fails: Vec::new(),
+            tail: None,
+            tail_origin: None,
+        }
+    }
+
+    pub(crate) fn fail(ty: TypeId, origin: Option<EffectOrigin>) -> Self {
+        ArenaEffectRow {
+            io: false,
+            io_origin: None,
+            fails: vec![ArenaFailEffect { ty, origin }],
+            tail: None,
+            tail_origin: None,
+        }
+    }
+
     pub(crate) fn open(tail: u32) -> Self {
         ArenaEffectRow {
             io: false,
@@ -528,6 +540,20 @@ impl ArenaEffectRow {
 
     pub(crate) fn is_pure(&self) -> bool {
         !self.io && self.fails.is_empty() && self.tail.is_none()
+    }
+
+    pub(crate) fn with_origin(mut self, call: Arc<str>, pos: Pos) -> Self {
+        let origin = EffectOrigin { call, pos };
+        if self.io {
+            self.io_origin = Some(origin.clone());
+        }
+        for fe in &mut self.fails {
+            fe.origin = Some(origin.clone());
+        }
+        if self.tail.is_some() {
+            self.tail_origin = Some(origin);
+        }
+        self
     }
 
     fn union_concrete_in_place(&mut self, other: &ArenaEffectRow, arena: &TypeArena) {
@@ -1104,8 +1130,13 @@ impl TypeArena {
             return true;
         }
         let mut stack = vec![(a, b)];
+        let mut visited: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
         while let Some((x, y)) = stack.pop() {
             if x == y {
+                continue;
+            }
+            let key = if x.0 < y.0 { (x, y) } else { (y, x) };
+            if !visited.insert(key) {
                 continue;
             }
             match (self.node(x), self.node(y)) {
@@ -1230,6 +1261,25 @@ impl TypeArena {
         true
     }
 
+    pub(crate) fn canonical_fail_types_id(&self, id: EffectRowId) -> Vec<TypeId> {
+        let row = self.effect_row(id);
+        let mut keyed: Vec<(String, TypeId)> = Vec::with_capacity(row.fails.len());
+        for fe in &row.fails {
+            keyed.push((self.render_type(fe.ty), fe.ty));
+        }
+        heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+        let mut out = Vec::with_capacity(keyed.len());
+        let mut prev_key: Option<String> = None;
+        for (k, ty) in keyed {
+            if prev_key.as_deref() != Some(k.as_str()) {
+                out.push(ty);
+                prev_key = Some(k);
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
     pub(crate) fn intern_type(&mut self, root: &Type) -> TypeId {
         enum Frame<'a> {
             Enter(&'a Type),
@@ -1422,6 +1472,7 @@ impl TypeArena {
         results.pop().expect("intern_type result")
     }
 
+    #[cfg(test)]
     pub(crate) fn intern_effect_row_from_owned(&mut self, row: &EffectRow) -> EffectRowId {
         if row.is_pure() {
             return EffectRowId::PURE;
@@ -1443,6 +1494,7 @@ impl TypeArena {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn to_type(&self, root: TypeId) -> Type {
         enum Frame {
             Enter(TypeId),
@@ -1640,27 +1692,6 @@ impl TypeArena {
         }
 
         results.pop().expect("to_type result")
-    }
-
-    pub(crate) fn to_effect_row(&self, id: EffectRowId) -> EffectRow {
-        let row = self.effect_row(id);
-        if row.is_pure() {
-            return EffectRow::pure();
-        }
-        EffectRow {
-            io: row.io,
-            io_origin: row.io_origin.clone(),
-            fails: row
-                .fails
-                .iter()
-                .map(|fe| FailEffect {
-                    ty: self.to_type(fe.ty),
-                    origin: fe.origin.clone(),
-                })
-                .collect(),
-            tail: row.tail,
-            tail_origin: row.tail_origin.clone(),
-        }
     }
 
     pub(crate) fn render_type(&self, root: TypeId) -> String {
@@ -2566,6 +2597,7 @@ struct OwnedEffectMeta {
 }
 
 impl OwnedEffectMeta {
+    #[cfg(test)]
     fn from_row(row: &EffectRow) -> Self {
         OwnedEffectMeta {
             io: row.io,
@@ -2600,6 +2632,7 @@ impl OwnedEffectMeta {
         }
     }
 
+    #[cfg(test)]
     fn into_owned_row(self, fail_tys: Vec<Type>) -> EffectRow {
         EffectRow {
             io: self.io,
@@ -2615,6 +2648,7 @@ impl OwnedEffectMeta {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
     let mut stack = vec![t];
     while let Some(cur) = stack.pop() {
@@ -2670,6 +2704,7 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
     let mut stack = vec![t];
     while let Some(cur) = stack.pop() {
@@ -2731,62 +2766,7 @@ pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
     }
 }
 
-#[cfg(feature = "modules")]
-pub(crate) fn contains_skolem(t: &Type) -> bool {
-    let mut stack = vec![t];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            Type::Skolem(..) => return true,
-            Type::List(e) | Type::Set(e) | Type::Option(e) => stack.push(e),
-            #[cfg(feature = "pipe")]
-            Type::Pipe(e, eff) => {
-                stack.push(e);
-                for fe in &eff.fails {
-                    stack.push(&fe.ty);
-                }
-            }
-            Type::Map(k, v) => {
-                stack.push(k);
-                stack.push(v);
-            }
-            Type::Tuple(ts) => {
-                for e in ts {
-                    stack.push(e);
-                }
-            }
-            Type::Record(fields, _) => {
-                for v in fields.values() {
-                    stack.push(v);
-                }
-            }
-            Type::Enum(_, variants) => {
-                for payload in variants.values().flatten() {
-                    stack.push(payload);
-                }
-            }
-            Type::Fn(args, ret, eff) => {
-                for a in args {
-                    stack.push(a);
-                }
-                stack.push(ret);
-                if let Some(eff) = eff {
-                    for fe in &eff.fails {
-                        stack.push(&fe.ty);
-                    }
-                }
-            }
-            Type::Var(_)
-            | Type::Int
-            | Type::Float
-            | Type::Bool
-            | Type::Text
-            | Type::Char
-            | Type::Unit => {}
-        }
-    }
-    false
-}
-
+#[cfg(test)]
 pub(crate) fn substitute_vars_and_effects(
     t: &Type,
     map: &BTreeMap<u32, u32>,
@@ -3001,11 +2981,13 @@ pub(crate) struct Infer {
     rigid_effect_rows: BTreeMap<u32, Arc<str>>,
 }
 
+#[cfg(test)]
 enum ResolveSrc<'a> {
     Owned(&'a Type),
     Arena(TypeId),
 }
 
+#[cfg(test)]
 struct RawSrcEffect<'a> {
     io: bool,
     io_origin: Option<EffectOrigin>,
@@ -3043,7 +3025,38 @@ enum UnifyWork {
     },
 }
 
+pub(crate) struct VarAlloc<'a> {
+    subst: &'a mut Vec<Option<TypeId>>,
+    #[cfg(feature = "modules")]
+    rigid_rows: &'a mut BTreeSet<u32>,
+}
+
+impl VarAlloc<'_> {
+    pub(crate) fn fresh_var(&mut self) -> u32 {
+        self.subst.push(None);
+        u32::try_from(self.subst.len() - 1).unwrap_or(u32::MAX)
+    }
+
+    #[cfg(feature = "modules")]
+    pub(crate) fn fresh_rigid_row(&mut self) -> u32 {
+        let id = self.fresh_var();
+        self.rigid_rows.insert(id);
+        id
+    }
+}
+
 impl Infer {
+    pub(crate) fn split_arena_var_alloc(&mut self) -> (&mut TypeArena, VarAlloc<'_>) {
+        (
+            &mut self.arena,
+            VarAlloc {
+                subst: &mut self.subst,
+                #[cfg(feature = "modules")]
+                rigid_rows: &mut self.rigid_rows,
+            },
+        )
+    }
+
     pub(crate) fn fresh_var(&mut self) -> u32 {
         self.subst.push(None);
         u32::try_from(self.subst.len() - 1).unwrap_or(u32::MAX)
@@ -3054,28 +3067,22 @@ impl Infer {
         u32::try_from(self.eff_subst.len() - 1).unwrap_or(u32::MAX)
     }
 
+    #[cfg(test)]
     pub(crate) fn fresh(&mut self) -> Type {
         Type::Var(self.fresh_var())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fresh_id(&mut self) -> TypeId {
         let v = self.fresh_var();
         self.arena.intern_var(v)
     }
 
     #[cfg(feature = "modules")]
-    pub(crate) fn fresh_skolem(&mut self, name: Arc<str>) -> (u32, Type) {
+    pub(crate) fn fresh_skolem_id(&mut self, name: Arc<str>) -> (u32, TypeId) {
         let id = self.next_skolem;
         self.next_skolem = self.next_skolem.saturating_add(1);
-        (id, Type::Skolem(id, name))
-    }
-
-    #[cfg(feature = "modules")]
-    pub(crate) fn fresh_rigid_row(&mut self) -> u32 {
-        let id = self.fresh_var();
-        self.rigid_rows.insert(id);
-        id
+        let name_id = self.arena.intern_arc_name(name);
+        (id, self.arena.intern_skolem(id, name_id))
     }
 
     #[cfg(feature = "modules")]
@@ -3157,16 +3164,6 @@ impl Infer {
         id
     }
 
-    pub(crate) fn shallow(&self, t: &Type) -> Type {
-        if let Type::Var(id) = t {
-            if let Some(bound) = self.subst.get(*id as usize).and_then(|o| *o) {
-                let root = self.shallow_id(bound);
-                return self.arena.to_type(root);
-            }
-        }
-        t.clone()
-    }
-
     fn flatten_record_id(&self, id: TypeId) -> (Vec<(NameId, TypeId)>, Option<u32>) {
         let TypeNode::Record { start, len, tail } = self.arena.node(id) else {
             return (Vec::new(), None);
@@ -3207,6 +3204,7 @@ impl Infer {
         (fields, cur_tail)
     }
 
+    #[cfg(test)]
     fn flatten_record_src<'a>(
         &'a self,
         fields: &'a BTreeMap<Arc<str>, Type>,
@@ -3292,6 +3290,7 @@ impl Infer {
         out
     }
 
+    #[cfg(test)]
     fn collect_raw_effect_row_owned<'a>(&'a self, row: &'a EffectRow) -> RawSrcEffect<'a> {
         if row.is_pure() {
             return RawSrcEffect {
@@ -3317,6 +3316,7 @@ impl Infer {
         out
     }
 
+    #[cfg(test)]
     fn collect_raw_effect_row_arena_src<'a>(&'a self, row_id: EffectRowId) -> RawSrcEffect<'a> {
         let raw = self.collect_raw_effect_row_id(row_id);
         RawSrcEffect {
@@ -3332,6 +3332,7 @@ impl Infer {
         }
     }
 
+    #[cfg(test)]
     fn append_effect_tail_src<'a>(&'a self, mut cur_tail: Option<u32>, out: &mut RawSrcEffect<'a>) {
         let mut visited: BTreeSet<u32> = BTreeSet::new();
         while let Some(var) = cur_tail {
@@ -3369,7 +3370,7 @@ impl Infer {
         }
     }
 
-    #[cfg(feature = "modules")]
+    #[cfg(all(test, feature = "modules"))]
     pub(crate) fn contains_rigid_row(&self, t: &Type) -> bool {
         let mut stack = vec![ResolveSrc::Owned(t)];
         while let Some(src) = stack.pop() {
@@ -3513,10 +3514,94 @@ impl Infer {
         false
     }
 
+    #[cfg(feature = "modules")]
+    pub(crate) fn contains_rigid_row_id(&mut self, root: TypeId) -> bool {
+        let gen = self.next_seen_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let cur = self.shallow_id(id);
+            let idx = cur.0 as usize;
+            if idx < self.seen.len() {
+                if self.seen[idx] == gen {
+                    continue;
+                }
+                self.seen[idx] = gen;
+            }
+            match self.arena.node(cur) {
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => {
+                    stack.push(e);
+                }
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(e, eff) => {
+                    let raw = self.collect_raw_effect_row_id(eff);
+                    if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
+                        return true;
+                    }
+                    for fe in raw.fails {
+                        stack.push(fe.ty);
+                    }
+                    stack.push(e);
+                }
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    for &e in self.arena.type_slice(start, len) {
+                        stack.push(e);
+                    }
+                }
+                TypeNode::Record { .. } => {
+                    let (flat_fields, flat_tail) = self.flatten_record_id(cur);
+                    if flat_tail.is_some_and(|id| self.is_rigid_row(id)) {
+                        return true;
+                    }
+                    for (_, v) in flat_fields {
+                        stack.push(v);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.arena.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    for &t in self.arena.type_slice(start, args_len + 1) {
+                        stack.push(t);
+                    }
+                    let raw = self.collect_raw_effect_row_id(eff);
+                    if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
+                        return true;
+                    }
+                    for fe in raw.fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                TypeNode::Var(_)
+                | TypeNode::Skolem(..)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit => {}
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
     pub(crate) fn resolve(&self, t: &Type) -> Type {
         self.resolve_src(ResolveSrc::Owned(t))
     }
 
+    #[cfg(test)]
     fn resolve_src(&self, root: ResolveSrc<'_>) -> Type {
         enum Frame<'a> {
             Enter(ResolveSrc<'a>),
@@ -4137,6 +4222,7 @@ impl Infer {
         results.pop().expect("resolve_id result")
     }
 
+    #[cfg(test)]
     pub(crate) fn flatten_effect_row(&self, row: &EffectRow) -> EffectRow {
         if row.is_pure() {
             return EffectRow::pure();
@@ -4165,7 +4251,7 @@ impl Infer {
         out
     }
 
-    fn flatten_effect_row_id(&mut self, row_id: EffectRowId) -> ArenaEffectRow {
+    pub(crate) fn flatten_effect_row_id(&mut self, row_id: EffectRowId) -> ArenaEffectRow {
         if row_id == EffectRowId::PURE {
             return ArenaEffectRow::pure();
         }
@@ -4195,20 +4281,6 @@ impl Infer {
             }
         }
         out
-    }
-
-    pub(crate) fn union_effect_rows(
-        &mut self,
-        a: &EffectRow,
-        b: &EffectRow,
-    ) -> Result<EffectRow, UnifyError> {
-        if a.is_pure() && b.is_pure() {
-            return Ok(EffectRow::pure());
-        }
-        let ea = self.arena.intern_effect_row_from_owned(a);
-        let eb = self.arena.intern_effect_row_from_owned(b);
-        let res = self.union_effect_rows_id(ea, eb)?;
-        Ok(self.arena.to_effect_row(res))
     }
 
     pub(crate) fn union_effect_rows_id(
@@ -4277,6 +4349,7 @@ impl Infer {
         Ok(self.arena.intern_effect_row(out))
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_effect_row(&self, row: &EffectRow) -> EffectRow {
         if row.is_pure() {
             return EffectRow::pure();
@@ -4292,6 +4365,36 @@ impl Infer {
             flat.fails = keyed.into_iter().map(|(_, fe)| fe).collect();
         }
         flat
+    }
+
+    pub(crate) fn resolve_effect_row_id(&mut self, id: EffectRowId) -> EffectRowId {
+        if id == EffectRowId::PURE {
+            return EffectRowId::PURE;
+        }
+        let mut flat = self.flatten_effect_row_id(id);
+        if flat.fails.len() > 1 {
+            let mut keyed: Vec<(String, ArenaFailEffect)> = flat
+                .fails
+                .into_iter()
+                .map(|fe| (self.arena.render_type(fe.ty), fe))
+                .collect();
+            heapsort_by(&mut keyed, |a, b| a.0.cmp(&b.0));
+            flat.fails = keyed.into_iter().map(|(_, fe)| fe).collect();
+        }
+        self.arena.intern_effect_row(flat)
+    }
+
+    pub(crate) fn effect_row_with_origin(
+        &mut self,
+        id: EffectRowId,
+        call: Arc<str>,
+        pos: Pos,
+    ) -> EffectRowId {
+        if id == EffectRowId::PURE {
+            return EffectRowId::PURE;
+        }
+        let row = self.arena.effect_row(id).clone().with_origin(call, pos);
+        self.arena.intern_effect_row(row)
     }
 
     pub(crate) fn occurs_id(&mut self, var: u32, root: TypeId) -> bool {
@@ -4361,6 +4464,7 @@ impl Infer {
         false
     }
 
+    #[cfg(test)]
     pub(crate) fn unify(&mut self, a: &Type, b: &Type) -> Result<(), UnifyError> {
         let ia = self.arena.intern_type(a);
         let ib = self.arena.intern_type(b);
@@ -4372,6 +4476,7 @@ impl Infer {
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn unify_effect_rows(
         &mut self,
         a: &EffectRow,
@@ -4823,20 +4928,6 @@ impl Infer {
     }
 
     #[cfg(feature = "modules")]
-    pub(crate) fn check_effect_subset(
-        &mut self,
-        found: &EffectRow,
-        allowed: &EffectRow,
-    ) -> Result<(), UnifyError> {
-        if found.is_pure() {
-            return Ok(());
-        }
-        let found_id = self.arena.intern_effect_row_from_owned(found);
-        let allowed_id = self.arena.intern_effect_row_from_owned(allowed);
-        self.check_effect_subset_id(found_id, allowed_id)
-    }
-
-    #[cfg(feature = "modules")]
     pub(crate) fn check_effect_subset_id(
         &mut self,
         found_id: EffectRowId,
@@ -4898,10 +4989,10 @@ impl Infer {
         }
     }
 
-    fn resolved_record_type(&mut self, fields: &[(NameId, TypeId)], tail: Option<u32>) -> Type {
+    fn resolved_record_type(&mut self, fields: &[(NameId, TypeId)], tail: Option<u32>) -> String {
         let rec = self.arena.intern_record_sorted(fields, tail);
         let resolved = self.resolve_id(rec);
-        self.arena.to_type(resolved)
+        self.arena.render_type(resolved)
     }
 
     fn bind_row_tails_id(
@@ -5038,6 +5129,7 @@ impl Infer {
     }
 }
 
+#[cfg(test)]
 fn dedup_and_sort_owned_effect(meta: OwnedEffectMeta, fail_tys: Vec<Type>) -> EffectRow {
     let mut fails: Vec<FailEffect> = Vec::new();
     for (ty, origin) in fail_tys.into_iter().zip(meta.fail_origins) {
@@ -5143,14 +5235,14 @@ mod tests {
             inf.unify(&a, &missing),
             Err(UnifyError::MissingField {
                 field: Arc::from("age"),
-                record: missing.clone(),
+                record: missing.to_string(),
             })
         );
         assert_eq!(
             inf.unify(&missing, &a),
             Err(UnifyError::MissingField {
                 field: Arc::from("age"),
-                record: missing,
+                record: missing.to_string(),
             })
         );
     }
@@ -5172,14 +5264,14 @@ mod tests {
             inf2.unify(&open2, &lacking),
             Err(UnifyError::MissingField {
                 field: Arc::from("age"),
-                record: lacking.clone(),
+                record: lacking.to_string(),
             })
         );
         assert_eq!(
             inf2.unify(&lacking, &open2),
             Err(UnifyError::MissingField {
                 field: Arc::from("age"),
-                record: lacking,
+                record: lacking.to_string(),
             })
         );
     }

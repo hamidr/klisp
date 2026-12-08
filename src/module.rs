@@ -835,23 +835,26 @@ fn compile_collected(
     } = state;
     let reserved = &dialect.reserved_names;
     let type_aliases = lower::resolve_type_aliases(&type_defs, reserved)?;
+    let mut ir = crate::ir::IrArena::new();
     let mut sig_map = BTreeMap::new();
     let mut sig_sources: BTreeMap<Arc<str>, String> = BTreeMap::new();
     for (src_name, sform) in sig_defs {
-        let sig = lower::parse_defsig(
+        let sig = lower::parse_defsig_to_ir(
             &sform,
+            &mut ir,
             &type_aliases,
             lower::Reservation::new(reserved, &src_name),
         )
         .map_err(|d| d.with_source_if_none(&src_name))?;
-        if sig_map.contains_key(&sig.name) {
+        let sig_name = ir.str_arc(sig.name);
+        if sig_map.contains_key(&sig_name) {
             return Err(
-                Diagnostic::new(format!("duplicate `defsig` for `{}`", sig.name), sig.pos)
+                Diagnostic::new(format!("duplicate `defsig` for `{sig_name}`"), sig.pos)
                     .with_source(src_name.as_str()),
             );
         }
-        sig_sources.insert(Arc::clone(&sig.name), src_name);
-        sig_map.insert(Arc::clone(&sig.name), sig);
+        sig_sources.insert(Arc::clone(&sig_name), src_name);
+        sig_map.insert(sig_name, sig);
     }
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
     #[cfg(feature = "macros")]
@@ -925,34 +928,38 @@ fn compile_collected(
             )
             .with_source(raw.source_name.as_str()));
         }
-        #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-        let lambda = lower::lower_form_with_aliases(&expanded_body, &type_aliases, reservation)
+        let lam_id = lower::lower_form_into_ir(&expanded_body, &type_aliases, reservation, &mut ir)
             .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         if let Some(sig) = sig_map.get(&def_name) {
-            if sig.params.len() != lambda.params.len() {
+            let lam = ir.lambda(lam_id);
+            if sig.params_len != lam.params_len {
                 let sig_src = sig_sources
                     .get(&def_name)
                     .map_or(module_name, String::as_str);
                 return Err(Diagnostic::new(
                     format!(
                         "`defsig` for `{def_name}` declares {} parameter(s), but `{def_name}` takes {}",
-                        sig.params.len(),
-                        lambda.params.len()
+                        sig.params_len,
+                        lam.params_len
                     ),
                     sig.pos,
                 )
                 .with_source(sig_src));
             }
-            if lambda.ret_hint.is_some() || lambda.params.iter().any(|p| p.hint.is_some()) {
+            let has_param_hint = ir
+                .param_slice(lam.params_start, lam.params_len)
+                .iter()
+                .any(|p| p.hint.is_some());
+            if lam.ret_hint.is_some() || has_param_hint {
                 return Err(Diagnostic::new(
                     format!("cannot mix `defsig` with inline `^` type hints on `{def_name}`"),
-                    lambda.pos,
+                    lam.pos,
                 )
                 .with_source(raw.source_name.as_str()));
             }
         }
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
-        lowered_defs.push((def_name, lambda));
+        lowered_defs.push((def_name, lam_id));
         def_sources.push(Some(Arc::from(raw.source_name.as_str())));
     }
 
@@ -970,6 +977,8 @@ fn compile_collected(
     }
 
     let module_inferred = typer::check_module_defs(
+        &ir,
+        &type_aliases,
         &lowered_defs,
         &sig_map,
         #[cfg(feature = "io")]
@@ -987,12 +996,26 @@ fn compile_collected(
     })?;
     let inferred_map = module_inferred.defs;
 
-    let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
-        &lowered_defs,
-        &def_sources,
-        &module_inferred.partial_arities,
-        &module_inferred.recover_pat_types,
+    let mut materialize_map = lower::MaterializeMap::default();
+    let mut ast_defs = Vec::with_capacity(lowered_defs.len());
+    for (def_name, lam_id) in &lowered_defs {
+        let lambda = lower::materialize_lambda_for_bytecode(&ir, *lam_id, &mut materialize_map);
+        ast_defs.push((Arc::clone(def_name), lambda));
+    }
+    let partial_arities = materialize_map.remap_partial_arities(&module_inferred.partial_arities);
+    let recover_pat_types =
+        materialize_map.remap_recover_pat_types(&module_inferred.recover_pat_types);
+    let effectful_lambdas = materialize_map.remap_effectful_lambdas(
         &module_inferred.effectful_lambdas,
+        &module_inferred.effectful_partials,
+    );
+
+    let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
+        &ast_defs,
+        &def_sources,
+        &partial_arities,
+        &recover_pat_types,
+        &effectful_lambdas,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]
@@ -1001,9 +1024,16 @@ fn compile_collected(
     #[cfg(feature = "io")]
     let shared_digest = crate::artifact::chunks_digest(&shared_chunks);
     let mut public_fns = BTreeMap::new();
-    for (idx, (def_name, lambda)) in lowered_defs.into_iter().enumerate() {
+    for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
         let inf = inferred_map.get(&def_name).expect("inferred");
-        match signature::from_inferred(inf, &lambda) {
+        match signature::from_arena_sig(
+            &module_inferred.arena,
+            &inf.params,
+            inf.ret,
+            inf.effects,
+            &ir,
+            lam_id,
+        ) {
             Ok(sig) => {
                 let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
                 let program = Program {

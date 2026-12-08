@@ -71,6 +71,7 @@ pub enum Kind {
     Variant {
         enum_name: Arc<str>,
         tag: Arc<str>,
+        #[allow(dead_code)]
         variants: Arc<BTreeMap<Arc<str>, Option<Hint>>>,
         payload: Option<E>,
     },
@@ -81,7 +82,9 @@ pub enum Kind {
 pub struct Lambda {
     pub params: Vec<Param>,
     pub body: E,
+    #[allow(dead_code)]
     pub ret_hint: Option<Hint>,
+    #[allow(dead_code)]
     pub pos: Pos,
 }
 
@@ -89,7 +92,9 @@ pub struct Lambda {
 pub struct Param {
     pub name: Arc<str>,
     pub origin: SymbolOrigin,
+    #[allow(dead_code)]
     pub hint: Option<Hint>,
+    #[allow(dead_code)]
     pub pos: Pos,
 }
 
@@ -112,47 +117,6 @@ pub enum Hint {
     Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
     #[cfg(feature = "pipe")]
     Pipe(Box<Hint>),
-}
-
-#[cfg(feature = "modules")]
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SigEffectRow {
-    pub io: bool,
-    pub fails: Vec<SigType>,
-    pub tail: Option<Arc<str>>,
-}
-
-#[cfg(feature = "modules")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SigType {
-    Int,
-    Float,
-    Text,
-    Bool,
-    Char,
-    Unit,
-    Var(Arc<str>),
-    Option(Box<SigType>),
-    List(Box<SigType>),
-    Map(Box<SigType>, Box<SigType>),
-    Set(Box<SigType>),
-    Tuple(Vec<SigType>),
-    Record(BTreeMap<Arc<str>, SigType>),
-    OpenRecord(BTreeMap<Arc<str>, SigType>),
-    Enum(Arc<str>, Arc<BTreeMap<Arc<str>, Option<Hint>>>),
-    #[cfg(feature = "pipe")]
-    Pipe(Box<SigType>),
-    Fn(Vec<SigType>, Box<SigType>, SigEffectRow),
-}
-
-#[cfg(feature = "modules")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DefSig {
-    pub name: Arc<str>,
-    pub params: Vec<SigType>,
-    pub ret: SigType,
-    pub effects: SigEffectRow,
-    pub pos: Pos,
 }
 
 #[derive(Debug)]
@@ -179,6 +143,7 @@ pub enum PatKind {
     Variant {
         enum_name: Arc<str>,
         tag: Arc<str>,
+        #[allow(dead_code)]
         variants: Arc<BTreeMap<Arc<str>, Option<Hint>>>,
         payload: Option<Box<Pat>>,
     },

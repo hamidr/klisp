@@ -1,5 +1,3 @@
-#[cfg(feature = "modules")]
-use crate::ast::{DefSig, SigEffectRow, SigType};
 use crate::ast::{Expr, Hint, Kind, Lambda, Param, Pat, PatKind, Pos, E};
 use crate::diag::Diagnostic;
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -2379,17 +2377,6 @@ pub(crate) fn parse_defsig_to_ir(
     })
 }
 
-#[cfg(feature = "modules")]
-pub(crate) fn parse_defsig(
-    node: &Syntax,
-    aliases: &TypeAliases,
-    reserved: Reservation<'_>,
-) -> Res<DefSig> {
-    let mut ir = IrArena::new();
-    let sig_ir = parse_defsig_to_ir(node, &mut ir, aliases, reserved)?;
-    Ok(materialize_defsig(&ir, aliases, sig_ir))
-}
-
 fn syntax_literal_form(children: &[Syntax], pos: Pos, ir: &mut IrArena) -> Res<Option<ExprId>> {
     let Some((head, rest)) = children.split_first() else {
         return Ok(None);
@@ -2524,9 +2511,14 @@ struct Lower<'a> {
 }
 
 impl<'a> Lower<'a> {
-    fn new(aliases: &'a TypeAliases, reserved: Reservation<'a>, permissive: bool) -> Self {
+    fn new_with_ir(
+        ir: IrArena,
+        aliases: &'a TypeAliases,
+        reserved: Reservation<'a>,
+        permissive: bool,
+    ) -> Self {
         Self {
-            ir: IrArena::new(),
+            ir,
             locals: Vec::new(),
             aliases,
             enum_cache: BTreeMap::new(),
@@ -3850,52 +3842,102 @@ fn lower_form_to_ir_in(
     reserved: Reservation<'_>,
     permissive: bool,
 ) -> Res<LoweredForm> {
+    let mut ir = IrArena::new();
+    let (root, free_symbols) =
+        lower_form_into_ir_inner(node, aliases, reserved, permissive, &mut ir)?;
+    Ok(LoweredForm {
+        ir,
+        root,
+        free_symbols,
+    })
+}
+
+fn lower_form_into_ir_inner(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+    permissive: bool,
+    ir: &mut IrArena,
+) -> Res<(LambdaId, BTreeSet<String>)> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(NO_FN, node.pos));
     };
-    let mut lower = Lower::new(aliases, reserved, permissive);
-    let items = items_with_mode(children, &mut lower.ir, aliases, permissive)?;
+    let mut lower = Lower::new_with_ir(std::mem::take(ir), aliases, reserved, permissive);
+    let items = match items_with_mode(children, &mut lower.ir, aliases, permissive) {
+        Ok(items) => items,
+        Err(e) => {
+            *ir = lower.ir;
+            return Err(e);
+        }
+    };
     let Some(first) = items.first() else {
+        *ir = lower.ir;
         return Err(Diagnostic::new("the form is empty", node.pos));
     };
     let SyntaxKind::Symbol(head) = &first.node.kind else {
+        *ir = lower.ir;
         return Err(Diagnostic::new(NO_FN, first.node.pos));
     };
     match head.as_ref() {
         "fn" => {
             let mut stack = Vec::new();
-            lower.push_lambda_tasks(node.pos, &items[1..], false, &mut stack)?;
-            lower.run(stack)?;
-            Ok(LoweredForm {
-                ir: lower.ir,
-                root: lower.root_lambda.expect("root lambda"),
-                free_symbols: lower.free_symbols.unwrap_or_default(),
-            })
+            if let Err(e) = lower.push_lambda_tasks(node.pos, &items[1..], false, &mut stack) {
+                *ir = lower.ir;
+                return Err(e);
+            }
+            if let Err(e) = lower.run(stack) {
+                *ir = lower.ir;
+                return Err(e);
+            }
+            *ir = lower.ir;
+            Ok((
+                lower.root_lambda.expect("root lambda"),
+                lower.free_symbols.unwrap_or_default(),
+            ))
         }
-        "defn" | "defn-" | "def" => Err(Diagnostic::new(
-            format!(
-                "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
-            ),
-            first.node.pos,
-        )),
-        "defsig" => Err(Diagnostic::new(
-            "`defsig` is only allowed at the top level of a module",
-            first.node.pos,
-        )),
-        h => Err(Diagnostic::new(
-            format!("unknown declaration head `{h}`; use `fn`"),
-            first.node.pos,
-        )),
+        "defn" | "defn-" | "def" => {
+            *ir = lower.ir;
+            Err(Diagnostic::new(
+                format!(
+                    "`{head}` is not part of the language: declare a function with `(fn [params] body)`"
+                ),
+                first.node.pos,
+            ))
+        }
+        "defsig" => {
+            *ir = lower.ir;
+            Err(Diagnostic::new(
+                "`defsig` is only allowed at the top level of a module",
+                first.node.pos,
+            ))
+        }
+        h => {
+            *ir = lower.ir;
+            Err(Diagnostic::new(
+                format!("unknown declaration head `{h}`; use `fn`"),
+                first.node.pos,
+            ))
+        }
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lower_form_to_ir(
     node: &Syntax,
     aliases: &TypeAliases,
     reserved: Reservation<'_>,
 ) -> Res<LoweredForm> {
     lower_form_to_ir_in(node, aliases, reserved, false)
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn lower_form_into_ir(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+    ir: &mut IrArena,
+) -> Res<LambdaId> {
+    let (root, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir)?;
+    Ok(root)
 }
 
 #[allow(dead_code)]
@@ -4124,6 +4166,7 @@ fn materialize_pat(
     aliases: &TypeAliases,
     root: PatId,
     enum_cache: &mut EnumVariantCache,
+    skip_hints: bool,
 ) -> Pat {
     enum Task {
         Enter(PatId),
@@ -4199,8 +4242,14 @@ fn materialize_pat(
                         tag,
                         payload: None,
                     } => {
-                        let (enum_name, variants) =
-                            materialize_enum_variants(ir, aliases, enum_id, enum_cache);
+                        let (enum_name, variants) = if skip_hints {
+                            (
+                                ir.str_arc(ir.enum_def(enum_id).name),
+                                Arc::new(BTreeMap::new()),
+                            )
+                        } else {
+                            materialize_enum_variants(ir, aliases, enum_id, enum_cache)
+                        };
                         vals.push(Pat {
                             kind: PatKind::Variant {
                                 enum_name,
@@ -4264,8 +4313,14 @@ fn materialize_pat(
                     }
                     PatNode::Variant { enum_id, tag, .. } => {
                         let inner = vals.pop().expect("variant pat payload");
-                        let (enum_name, variants) =
-                            materialize_enum_variants(ir, aliases, enum_id, enum_cache);
+                        let (enum_name, variants) = if skip_hints {
+                            (
+                                ir.str_arc(ir.enum_def(enum_id).name),
+                                Arc::new(BTreeMap::new()),
+                            )
+                        } else {
+                            materialize_enum_variants(ir, aliases, enum_id, enum_cache)
+                        };
                         vals.push(Pat {
                             kind: PatKind::Variant {
                                 enum_name,
@@ -4284,7 +4339,80 @@ fn materialize_pat(
     vals.pop().expect("materialized pat")
 }
 
+#[derive(Default)]
+pub(crate) struct MaterializeMap {
+    pub(crate) expr_ptrs: BTreeMap<ExprId, usize>,
+    pub(crate) pat_ptrs: BTreeMap<PatId, usize>,
+    pub(crate) lambda_ptrs: BTreeMap<LambdaId, usize>,
+}
+
+impl MaterializeMap {
+    pub(crate) fn remap_partial_arities(
+        &self,
+        ir_map: &BTreeMap<ExprId, u16>,
+    ) -> crate::typer::PartialArities {
+        let mut out = crate::typer::PartialArities::new();
+        for (&id, &arity) in ir_map {
+            if let Some(&ptr) = self.expr_ptrs.get(&id) {
+                out.insert(ptr, arity);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn remap_recover_pat_types(
+        &self,
+        ir_map: &BTreeMap<PatId, crate::signature::BoundaryType>,
+    ) -> crate::typer::RecoverPatTypes {
+        let mut out = crate::typer::RecoverPatTypes::new();
+        for (&id, bt) in ir_map {
+            if let Some(&ptr) = self.pat_ptrs.get(&id) {
+                out.insert(ptr, bt.clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn remap_effectful_lambdas(
+        &self,
+        ir_lambdas: &BTreeSet<LambdaId>,
+        ir_partials: &BTreeSet<ExprId>,
+    ) -> crate::typer::EffectfulLambdas {
+        let mut out = crate::typer::EffectfulLambdas::new();
+        for &id in ir_lambdas {
+            if let Some(&ptr) = self.lambda_ptrs.get(&id) {
+                out.insert(ptr);
+            }
+        }
+        for &id in ir_partials {
+            if let Some(&ptr) = self.expr_ptrs.get(&id) {
+                out.insert(ptr);
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn materialize_lambda_for_bytecode(
+    ir: &IrArena,
+    root: LambdaId,
+    map: &mut MaterializeMap,
+) -> Arc<Lambda> {
+    let empty_aliases = TypeAliases::new();
+    materialize_lambda_inner(ir, &empty_aliases, root, Some(map), true)
+}
+
 fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Arc<Lambda> {
+    materialize_lambda_inner(ir, aliases, root, None, false)
+}
+
+fn materialize_lambda_inner(
+    ir: &IrArena,
+    aliases: &TypeAliases,
+    root: LambdaId,
+    mut map: Option<&mut MaterializeMap>,
+    skip_hints: bool,
+) -> Arc<Lambda> {
     enum Task {
         EnterExpr(ExprId),
         ExitExpr(ExprId),
@@ -4310,21 +4438,30 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                     .map(|p| Param {
                         name: ir.str_arc(p.name),
                         origin: p.origin,
-                        hint: p
-                            .hint
-                            .map(|h| materialize_hint(ir, aliases, h, &mut enum_cache)),
+                        hint: if skip_hints {
+                            None
+                        } else {
+                            p.hint
+                                .map(|h| materialize_hint(ir, aliases, h, &mut enum_cache))
+                        },
                         pos: p.pos,
                     })
                     .collect();
-                let ret_hint = lam
-                    .ret_hint
-                    .map(|h| materialize_hint(ir, aliases, h, &mut enum_cache));
+                let ret_hint = if skip_hints {
+                    None
+                } else {
+                    lam.ret_hint
+                        .map(|h| materialize_hint(ir, aliases, h, &mut enum_cache))
+                };
                 let arc_lam = Arc::new(Lambda {
                     params,
                     body,
                     ret_hint,
                     pos: lam.pos,
                 });
+                if let Some(m) = map.as_deref_mut() {
+                    m.lambda_ptrs.insert(lam_id, Arc::as_ptr(&arc_lam) as usize);
+                }
                 if let Some(pos) = expr_pos {
                     vals.push(Arc::new(Expr {
                         kind: Kind::Lambda(arc_lam),
@@ -4509,8 +4646,14 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                         tag,
                         payload: None,
                     } => {
-                        let (enum_name, variants) =
-                            materialize_enum_variants(ir, aliases, enum_id, &mut enum_cache);
+                        let (enum_name, variants) = if skip_hints {
+                            (
+                                ir.str_arc(ir.enum_def(enum_id).name),
+                                Arc::new(BTreeMap::new()),
+                            )
+                        } else {
+                            materialize_enum_variants(ir, aliases, enum_id, &mut enum_cache)
+                        };
                         vals.push(Arc::new(Expr {
                             kind: Kind::Variant {
                                 enum_name,
@@ -4569,7 +4712,10 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                             .iter()
                             .zip(es)
                             .map(|(&(p, _), e)| {
-                                (materialize_pat(ir, aliases, p, &mut enum_cache), e)
+                                (
+                                    materialize_pat(ir, aliases, p, &mut enum_cache, skip_hints),
+                                    e,
+                                )
                             })
                             .collect();
                         Kind::Let(binds, body)
@@ -4588,7 +4734,10 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                             .iter()
                             .zip(es)
                             .map(|(&(p, _), e)| {
-                                (materialize_pat(ir, aliases, p, &mut enum_cache), e)
+                                (
+                                    materialize_pat(ir, aliases, p, &mut enum_cache, skip_hints),
+                                    e,
+                                )
                             })
                             .collect();
                         Kind::Loop(binds, body)
@@ -4650,7 +4799,10 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                             .iter()
                             .zip(bodies)
                             .map(|(&(p, _), b)| {
-                                (materialize_pat(ir, aliases, p, &mut enum_cache), b)
+                                (
+                                    materialize_pat(ir, aliases, p, &mut enum_cache, skip_hints),
+                                    b,
+                                )
                             })
                             .collect();
                         Kind::Match(scrutinee, arms)
@@ -4668,7 +4820,10 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                             .iter()
                             .zip(handlers)
                             .map(|(&(p, _), h)| {
-                                (materialize_pat(ir, aliases, p, &mut enum_cache), h)
+                                (
+                                    materialize_pat(ir, aliases, p, &mut enum_cache, skip_hints),
+                                    h,
+                                )
                             })
                             .collect();
                         Kind::Recover(body, arms)
@@ -4706,8 +4861,14 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                     }
                     ExprNode::Variant { enum_id, tag, .. } => {
                         let payload = vals.pop().expect("variant payload");
-                        let (enum_name, variants) =
-                            materialize_enum_variants(ir, aliases, enum_id, &mut enum_cache);
+                        let (enum_name, variants) = if skip_hints {
+                            (
+                                ir.str_arc(ir.enum_def(enum_id).name),
+                                Arc::new(BTreeMap::new()),
+                            )
+                        } else {
+                            materialize_enum_variants(ir, aliases, enum_id, &mut enum_cache)
+                        };
                         Kind::Variant {
                             enum_name,
                             tag: ir.str_arc(tag),
@@ -4717,305 +4878,31 @@ fn materialize_lambda(ir: &IrArena, aliases: &TypeAliases, root: LambdaId) -> Ar
                     }
                     _ => unreachable!(),
                 };
-                vals.push(Arc::new(Expr { kind, pos }));
+                let arc_e = Arc::new(Expr { kind, pos });
+                if let Some(m) = map.as_deref_mut() {
+                    match ir.expr(id) {
+                        ExprNode::Call { .. } => {
+                            m.expr_ptrs.insert(id, Arc::as_ptr(&arc_e) as usize);
+                        }
+                        ExprNode::Recover {
+                            arms_start,
+                            arms_len,
+                            ..
+                        } => {
+                            if let Kind::Recover(_, arms) = &arc_e.kind {
+                                for (&(pat_id, _), (pat, _)) in
+                                    ir.pat_expr_slice(arms_start, arms_len).iter().zip(arms)
+                                {
+                                    m.pat_ptrs.insert(pat_id, std::ptr::from_ref(pat) as usize);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                vals.push(arc_e);
             }
         }
     }
     root_out.expect("root lambda")
-}
-
-#[cfg(feature = "modules")]
-fn sig_type_from_hint_iter(root: &Hint) -> SigType {
-    enum Task<'a> {
-        Enter(&'a Hint),
-        Exit(&'a Hint),
-    }
-    let mut stack = vec![Task::Enter(root)];
-    let mut vals: Vec<SigType> = Vec::new();
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::Enter(h) => match h {
-                Hint::Int => vals.push(SigType::Int),
-                Hint::Float => vals.push(SigType::Float),
-                Hint::Text => vals.push(SigType::Text),
-                Hint::Bool => vals.push(SigType::Bool),
-                Hint::Char => vals.push(SigType::Char),
-                Hint::Unit => vals.push(SigType::Unit),
-                Hint::Enum(name, variants) => {
-                    vals.push(SigType::Enum(Arc::clone(name), Arc::clone(variants)));
-                }
-                Hint::Option(inner) | Hint::List(inner) | Hint::Set(inner) => {
-                    stack.push(Task::Exit(h));
-                    stack.push(Task::Enter(inner));
-                }
-                #[cfg(feature = "pipe")]
-                Hint::Pipe(inner) => {
-                    stack.push(Task::Exit(h));
-                    stack.push(Task::Enter(inner));
-                }
-                Hint::Map(k, v) => {
-                    stack.push(Task::Exit(h));
-                    stack.push(Task::Enter(v));
-                    stack.push(Task::Enter(k));
-                }
-                Hint::Tuple(items) => {
-                    stack.push(Task::Exit(h));
-                    for item in items.iter().rev() {
-                        stack.push(Task::Enter(item));
-                    }
-                }
-                Hint::Record(fields) | Hint::OpenRecord(fields) => {
-                    stack.push(Task::Exit(h));
-                    for v in fields.values().rev() {
-                        stack.push(Task::Enter(v));
-                    }
-                }
-            },
-            Task::Exit(h) => match h {
-                Hint::Option(_) => {
-                    let inner = vals.pop().expect("opt");
-                    vals.push(SigType::Option(Box::new(inner)));
-                }
-                Hint::List(_) => {
-                    let inner = vals.pop().expect("list");
-                    vals.push(SigType::List(Box::new(inner)));
-                }
-                Hint::Set(_) => {
-                    let inner = vals.pop().expect("set");
-                    vals.push(SigType::Set(Box::new(inner)));
-                }
-                Hint::Map(_, _) => {
-                    let v = vals.pop().expect("map v");
-                    let k = vals.pop().expect("map k");
-                    vals.push(SigType::Map(Box::new(k), Box::new(v)));
-                }
-                Hint::Tuple(items) => {
-                    let start = vals.len() - items.len();
-                    let elems = vals.drain(start..).collect();
-                    vals.push(SigType::Tuple(elems));
-                }
-                Hint::Record(fields) => {
-                    let start = vals.len() - fields.len();
-                    let fvals: Vec<SigType> = vals.drain(start..).collect();
-                    let mut map = BTreeMap::new();
-                    for (k, v) in fields.keys().zip(fvals) {
-                        map.insert(Arc::clone(k), v);
-                    }
-                    vals.push(SigType::Record(map));
-                }
-                Hint::OpenRecord(fields) => {
-                    let start = vals.len() - fields.len();
-                    let fvals: Vec<SigType> = vals.drain(start..).collect();
-                    let mut map = BTreeMap::new();
-                    for (k, v) in fields.keys().zip(fvals) {
-                        map.insert(Arc::clone(k), v);
-                    }
-                    vals.push(SigType::OpenRecord(map));
-                }
-                #[cfg(feature = "pipe")]
-                Hint::Pipe(_) => {
-                    let inner = vals.pop().expect("pipe");
-                    vals.push(SigType::Pipe(Box::new(inner)));
-                }
-                _ => unreachable!(),
-            },
-        }
-    }
-    vals.pop().expect("sig type from hint")
-}
-
-#[cfg(feature = "modules")]
-fn materialize_sig_type(
-    ir: &IrArena,
-    aliases: &TypeAliases,
-    root: SigTypeId,
-    enum_cache: &mut EnumVariantCache,
-) -> SigType {
-    enum Task {
-        EnterType(SigTypeId),
-        ExitType(SigTypeId),
-        ExitEffect(SigEffectRowId),
-    }
-    let mut stack = vec![Task::EnterType(root)];
-    let mut type_vals: Vec<SigType> = Vec::new();
-    let mut eff_vals: Vec<SigEffectRow> = Vec::new();
-
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::EnterType(id) => match ir.sig_type(id) {
-                SigTypeNode::Int => type_vals.push(SigType::Int),
-                SigTypeNode::Float => type_vals.push(SigType::Float),
-                SigTypeNode::Text => type_vals.push(SigType::Text),
-                SigTypeNode::Bool => type_vals.push(SigType::Bool),
-                SigTypeNode::Char => type_vals.push(SigType::Char),
-                SigTypeNode::Unit => type_vals.push(SigType::Unit),
-                SigTypeNode::Var(s) => type_vals.push(SigType::Var(ir.str_arc(s))),
-                SigTypeNode::Alias(s) => {
-                    let name = ir.str(s);
-                    let aid = aliases.ir().lookup_str(name).expect("known alias");
-                    let hint = match aliases.ir().type_defs.get(&aid).expect("alias def") {
-                        TypeDefEntry::Alias { rhs, .. } => {
-                            materialize_hint(aliases.ir(), aliases, *rhs, enum_cache)
-                        }
-                        TypeDefEntry::Enum { enum_id, .. } => {
-                            let (en, vs) = materialize_enum_variants(
-                                aliases.ir(),
-                                aliases,
-                                *enum_id,
-                                enum_cache,
-                            );
-                            Hint::Enum(en, vs)
-                        }
-                    };
-                    type_vals.push(sig_type_from_hint_iter(&hint));
-                }
-                SigTypeNode::Enum(enum_id) => {
-                    let (en, vs) = materialize_enum_variants(ir, aliases, enum_id, enum_cache);
-                    type_vals.push(SigType::Enum(en, vs));
-                }
-                SigTypeNode::Option(inner) | SigTypeNode::List(inner) | SigTypeNode::Set(inner) => {
-                    stack.push(Task::ExitType(id));
-                    stack.push(Task::EnterType(inner));
-                }
-                #[cfg(feature = "pipe")]
-                SigTypeNode::Pipe(inner) => {
-                    stack.push(Task::ExitType(id));
-                    stack.push(Task::EnterType(inner));
-                }
-                SigTypeNode::Map(k, v) => {
-                    stack.push(Task::ExitType(id));
-                    stack.push(Task::EnterType(v));
-                    stack.push(Task::EnterType(k));
-                }
-                SigTypeNode::Tuple { start, len } => {
-                    stack.push(Task::ExitType(id));
-                    for &e in ir.sig_type_slice(start, len).iter().rev() {
-                        stack.push(Task::EnterType(e));
-                    }
-                }
-                SigTypeNode::Record { start, len } | SigTypeNode::OpenRecord { start, len } => {
-                    stack.push(Task::ExitType(id));
-                    for &(_, v) in ir.sig_field_slice(start, len).iter().rev() {
-                        stack.push(Task::EnterType(v));
-                    }
-                }
-                SigTypeNode::Fn {
-                    args_start,
-                    args_len,
-                    ret,
-                    eff,
-                } => {
-                    let eff_node = ir.sig_effect(eff);
-                    stack.push(Task::ExitType(id));
-                    stack.push(Task::ExitEffect(eff));
-                    for &f in ir
-                        .sig_type_slice(eff_node.fails_start, eff_node.fails_len)
-                        .iter()
-                        .rev()
-                    {
-                        stack.push(Task::EnterType(f));
-                    }
-                    stack.push(Task::EnterType(ret));
-                    for &a in ir.sig_type_slice(args_start, args_len).iter().rev() {
-                        stack.push(Task::EnterType(a));
-                    }
-                }
-            },
-            Task::ExitEffect(eff_id) => {
-                let eff_node = ir.sig_effect(eff_id);
-                let start = type_vals.len() - eff_node.fails_len as usize;
-                let fails: Vec<SigType> = type_vals.drain(start..).collect();
-                eff_vals.push(SigEffectRow {
-                    io: eff_node.io,
-                    fails,
-                    tail: eff_node.tail.map(|t| ir.str_arc(t)),
-                });
-            }
-            Task::ExitType(id) => match ir.sig_type(id) {
-                SigTypeNode::Option(_) => {
-                    let inner = type_vals.pop().expect("opt");
-                    type_vals.push(SigType::Option(Box::new(inner)));
-                }
-                SigTypeNode::List(_) => {
-                    let inner = type_vals.pop().expect("list");
-                    type_vals.push(SigType::List(Box::new(inner)));
-                }
-                SigTypeNode::Set(_) => {
-                    let inner = type_vals.pop().expect("set");
-                    type_vals.push(SigType::Set(Box::new(inner)));
-                }
-                SigTypeNode::Map(_, _) => {
-                    let v = type_vals.pop().expect("map v");
-                    let k = type_vals.pop().expect("map k");
-                    type_vals.push(SigType::Map(Box::new(k), Box::new(v)));
-                }
-                SigTypeNode::Tuple { len, .. } => {
-                    let start = type_vals.len() - len as usize;
-                    let elems = type_vals.drain(start..).collect();
-                    type_vals.push(SigType::Tuple(elems));
-                }
-                SigTypeNode::Record { start, len } => {
-                    let ds = type_vals.len() - len as usize;
-                    let fvals: Vec<SigType> = type_vals.drain(ds..).collect();
-                    let mut map = BTreeMap::new();
-                    for (&(k, _), v) in ir.sig_field_slice(start, len).iter().zip(fvals) {
-                        map.insert(ir.str_arc(k), v);
-                    }
-                    type_vals.push(SigType::Record(map));
-                }
-                SigTypeNode::OpenRecord { start, len } => {
-                    let ds = type_vals.len() - len as usize;
-                    let fvals: Vec<SigType> = type_vals.drain(ds..).collect();
-                    let mut map = BTreeMap::new();
-                    for (&(k, _), v) in ir.sig_field_slice(start, len).iter().zip(fvals) {
-                        map.insert(ir.str_arc(k), v);
-                    }
-                    type_vals.push(SigType::OpenRecord(map));
-                }
-                #[cfg(feature = "pipe")]
-                SigTypeNode::Pipe(_) => {
-                    let inner = type_vals.pop().expect("pipe");
-                    type_vals.push(SigType::Pipe(Box::new(inner)));
-                }
-                SigTypeNode::Fn { args_len, .. } => {
-                    let eff = eff_vals.pop().expect("fn eff");
-                    let ret = type_vals.pop().expect("fn ret");
-                    let start = type_vals.len() - args_len as usize;
-                    let args: Vec<SigType> = type_vals.drain(start..).collect();
-                    type_vals.push(SigType::Fn(args, Box::new(ret), eff));
-                }
-                _ => unreachable!(),
-            },
-        }
-    }
-    type_vals.pop().expect("materialized sig type")
-}
-
-#[cfg(feature = "modules")]
-fn materialize_defsig(ir: &IrArena, aliases: &TypeAliases, sig: DefSigIr) -> DefSig {
-    let mut enum_cache = BTreeMap::new();
-    let params = ir
-        .sig_type_slice(sig.params_start, sig.params_len)
-        .iter()
-        .map(|&p| materialize_sig_type(ir, aliases, p, &mut enum_cache))
-        .collect();
-    let ret = materialize_sig_type(ir, aliases, sig.ret, &mut enum_cache);
-    let eff_node = ir.sig_effect(sig.effects);
-    let fails = ir
-        .sig_type_slice(eff_node.fails_start, eff_node.fails_len)
-        .iter()
-        .map(|&f| materialize_sig_type(ir, aliases, f, &mut enum_cache))
-        .collect();
-    let effects = SigEffectRow {
-        io: eff_node.io,
-        fails,
-        tail: eff_node.tail.map(|t| ir.str_arc(t)),
-    };
-    DefSig {
-        name: ir.str_arc(sig.name),
-        params,
-        ret,
-        effects,
-        pos: sig.pos,
-    }
 }

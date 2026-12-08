@@ -139,7 +139,7 @@ fn pipe_sig(name: &str, source: &str) -> String {
 fn pipe_core_ret(name: &str, source: &str) -> String {
     let d = pipe_dialect();
     match crate::compile_core_with(&d, name, source) {
-        Ok(c) => c.inferred.ret.to_string(),
+        Ok(c) => c.inferred.arena.render_type(c.inferred.ret),
         Err(diag) => panic!("{}", diag.render(name, source)),
     }
 }
@@ -454,9 +454,12 @@ fn given_nested_deferred_partials_when_checked_then_side_table_records_expr_ptrs
     let outer_id = std::ptr::from_ref(outer.as_ref()) as usize;
     let inner_id = std::ptr::from_ref(inner.as_ref()) as usize;
     assert_ne!(outer_id, inner_id);
-    assert_eq!(core.inferred.partial_arities.len(), 2);
-    assert_eq!(core.inferred.partial_arities.get(&outer_id), Some(&1));
-    assert_eq!(core.inferred.partial_arities.get(&inner_id), Some(&2));
+    let partial_arities = core
+        .materialize_map
+        .remap_partial_arities(&core.inferred.partial_arities);
+    assert_eq!(partial_arities.len(), 2);
+    assert_eq!(partial_arities.get(&outer_id), Some(&1));
+    assert_eq!(partial_arities.get(&inner_id), Some(&2));
 }
 
 #[cfg(feature = "modules")]
@@ -465,18 +468,32 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
 ) {
     use std::sync::Arc;
 
-    let parse_def = |name: &str, src: &str| {
-        let form = crate::syntax::parse_prelude_forms_with(src, crate::SourceLimits::default())
-            .expect("parse")
-            .pop()
-            .expect("form");
-        let lambda = crate::lower::lower_form(&form).expect("lower");
-        (Arc::<str>::from(name), lambda)
+    let aliases = crate::lower::TypeAliases::new();
+    let lower_defs = |pairs: &[(&str, &str)]| {
+        let mut ir = crate::ir::IrArena::new();
+        let mut defs = Vec::with_capacity(pairs.len());
+        for &(name, src) in pairs {
+            let form = crate::syntax::parse_prelude_forms_with(src, crate::SourceLimits::default())
+                .expect("parse")
+                .pop()
+                .expect("form");
+            let lam = crate::lower::lower_form_into_ir(
+                &form,
+                &aliases,
+                crate::lower::Reservation::none(),
+                &mut ir,
+            )
+            .expect("lower");
+            defs.push((Arc::<str>::from(name), lam));
+        }
+        (ir, defs)
     };
 
     let no_sigs = std::collections::BTreeMap::new();
-    let bad_defs = vec![parse_def("fix1", "(fn [f x] (partial f x))")];
+    let (bad_ir, bad_defs) = lower_defs(&[("fix1", "(fn [f x] (partial f x))")]);
     let err = crate::typer::check_module_defs(
+        &bad_ir,
+        &aliases,
         &bad_defs,
         &no_sigs,
         #[cfg(feature = "io")]
@@ -487,11 +504,13 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
     .expect_err("standalone arity-polymorphic partial helper must be refused");
     assert!(err.msg.contains("partial"), "{}", err.msg);
 
-    let good_defs = vec![
-        parse_def("add3", "(fn [a b c] (+ a (+ b c)))"),
-        parse_def("main", "(fn [x] ((partial add3 1 2) x))"),
-    ];
+    let (good_ir, good_defs) = lower_defs(&[
+        ("add3", "(fn [a b c] (+ a (+ b c)))"),
+        ("main", "(fn [x] ((partial add3 1 2) x))"),
+    ]);
     let inferred = crate::typer::check_module_defs(
+        &good_ir,
+        &aliases,
         &good_defs,
         &no_sigs,
         #[cfg(feature = "io")]
@@ -510,11 +529,13 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
         vec![1]
     );
 
-    let shadowed_defs = vec![
-        parse_def("partial", "(fn [x] (+ x 1))"),
-        parse_def("main", "(fn [x] (partial x))"),
-    ];
+    let (shadow_ir, shadowed_defs) = lower_defs(&[
+        ("partial", "(fn [x] (+ x 1))"),
+        ("main", "(fn [x] (partial x))"),
+    ]);
     let shadowed = crate::typer::check_module_defs(
+        &shadow_ir,
+        &aliases,
         &shadowed_defs,
         &no_sigs,
         #[cfg(feature = "io")]
@@ -737,4 +758,302 @@ fn given_adversarial_wide_bool_tuple_match_when_checked_then_complexity_limit_st
         .expect_err("adversarial wide match should hit complexity limit")
         .render("wide_match", &src);
     assert!(err.contains("complexity limit"), "{err}");
+}
+
+#[test]
+fn given_5000_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
+    let mut binds = String::from("a 1");
+    for _ in 0..5000 {
+        binds.push_str(" a [a 0]");
+    }
+    let src = format!("(fn [] (let [{binds}] a))");
+    let form = crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("parse");
+    let aliases = crate::lower::TypeAliases::new();
+    let lowered =
+        crate::lower::lower_form_to_ir(&form, &aliases, crate::lower::Reservation::none())
+            .expect("lower");
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let inf = crate::typer::check_lambda(
+                &lowered.ir,
+                &aliases,
+                "let5000",
+                lowered.root,
+                #[cfg(feature = "io")]
+                &[],
+                #[cfg(feature = "pipe")]
+                &[],
+            )
+            .expect("infer let5000");
+            assert!(
+                inf.arena.node_count() < 20_000,
+                "nodes: {}",
+                inf.arena.node_count()
+            );
+        })
+        .expect("spawn");
+    handle.join().expect("thread should not overflow");
+}
+
+#[test]
+fn given_600_distinct_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
+    let mut binds = String::from("a0 1");
+    for i in 1..=600 {
+        binds.push_str(&format!(" a{i} [a{} 0]", i - 1));
+    }
+    let src = format!("(fn [] (let [{binds}] a600))");
+    let form = crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("parse");
+    let aliases = crate::lower::TypeAliases::new();
+    let lowered =
+        crate::lower::lower_form_to_ir(&form, &aliases, crate::lower::Reservation::none())
+            .expect("lower");
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let inf = crate::typer::check_lambda(
+                &lowered.ir,
+                &aliases,
+                "let600",
+                lowered.root,
+                #[cfg(feature = "io")]
+                &[],
+                #[cfg(feature = "pipe")]
+                &[],
+            )
+            .expect("infer let600");
+            let sig = crate::signature::from_inferred(&inf, &lowered.ir, lowered.root)
+                .expect("copy out boundary signature");
+            assert!(sig.params.is_empty());
+        })
+        .expect("spawn");
+    handle.join().expect("thread should not overflow");
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+#[test]
+fn given_250_level_deftype_alias_chain_when_inferred_on_256kib_stack_then_succeeds() {
+    let mut defs = Vec::new();
+    for i in 0..250 {
+        let src = format!("(deftype A{i} (list A{}))", i + 1);
+        let form = crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("parse");
+        defs.push(("alias_chain".to_string(), form));
+    }
+    let leaf = crate::syntax::parse_form("(deftype A250 int)", crate::SourceLimits::default())
+        .expect("parse leaf");
+    defs.push(("alias_chain".to_string(), leaf));
+    let aliases = crate::lower::resolve_type_aliases(&defs, &std::collections::BTreeSet::new())
+        .expect("resolve 250-level alias chain");
+    let form = crate::syntax::parse_form("(fn [^A0 x] x)", crate::SourceLimits::default())
+        .expect("parse fn");
+    let lowered =
+        crate::lower::lower_form_to_ir(&form, &aliases, crate::lower::Reservation::none())
+            .expect("lower");
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let inf = crate::typer::check_lambda(
+                &lowered.ir,
+                &aliases,
+                "alias250",
+                lowered.root,
+                #[cfg(feature = "io")]
+                &[],
+                #[cfg(feature = "pipe")]
+                &[],
+            )
+            .expect("infer alias250");
+            let sig = crate::signature::from_inferred(&inf, &lowered.ir, lowered.root)
+                .expect("copy out signature");
+            assert_eq!(sig.params.len(), 1);
+            assert_eq!(sig.params[0], sig.ret);
+        })
+        .expect("spawn");
+    handle.join().expect("thread should not overflow");
+}
+
+#[cfg(any(feature = "modules", feature = "include"))]
+#[test]
+fn given_25_level_alias_doubling_when_inferred_then_under_100ms_and_under_100_arena_nodes() {
+    let mut defs = Vec::new();
+    defs.push((
+        "doubling".to_string(),
+        crate::syntax::parse_form("(deftype A0 int)", crate::SourceLimits::default()).expect("A0"),
+    ));
+    for i in 1..=25 {
+        let src = format!("(deftype A{i} [A{} A{}])", i - 1, i - 1);
+        defs.push((
+            "doubling".to_string(),
+            crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("Ai"),
+        ));
+    }
+    let start = std::time::Instant::now();
+    let aliases = crate::lower::resolve_type_aliases(&defs, &std::collections::BTreeSet::new())
+        .expect("resolve doubling aliases");
+    let form = crate::syntax::parse_form(
+        "(fn [^A25 x] (let [y x] 0))",
+        crate::SourceLimits::default(),
+    )
+    .expect("parse fn");
+    let lowered =
+        crate::lower::lower_form_to_ir(&form, &aliases, crate::lower::Reservation::none())
+            .expect("lower");
+    let inf = crate::typer::check_lambda(
+        &lowered.ir,
+        &aliases,
+        "doubling25",
+        lowered.root,
+        #[cfg(feature = "io")]
+        &[],
+        #[cfg(feature = "pipe")]
+        &[],
+    )
+    .expect("infer doubling25");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "25-level alias doubling took {elapsed:?}"
+    );
+    assert!(
+        inf.arena.node_count() < 100,
+        "expected < 100 TypeArena nodes, got {}",
+        inf.arena.node_count()
+    );
+}
+
+#[test]
+fn given_deep_forms_in_ir_when_inferred_on_256kib_stack_then_succeeds() {
+    use crate::ast::Pos;
+    use crate::ir::{ExprNode, IrArena, LambdaNode, ParamNode, PatNode};
+    use crate::syntax::SymbolOrigin;
+
+    let pos = Pos { line: 1, col: 1 };
+    let depth = 500;
+
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let aliases = crate::lower::TypeAliases::new();
+
+            let mut ir = IrArena::new();
+            let x = ir.intern_str("x");
+            let a = ir.intern_str("a");
+            let mut cur = ir.push_expr(ExprNode::Int(0), pos);
+            for _ in 0..depth {
+                let cond = ir.push_expr(ExprNode::Bool(true), pos);
+                let alt = ir.push_expr(ExprNode::Int(1), pos);
+                cur = ir.push_expr(
+                    ExprNode::If {
+                        cond,
+                        then_br: cur,
+                        else_br: alt,
+                    },
+                    pos,
+                );
+            }
+            for _ in 0..depth {
+                let pat = ir.push_pat(PatNode::Wild, pos);
+                let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(pat, cur)]);
+                let scrut = ir.push_expr(ExprNode::Int(0), pos);
+                cur = ir.push_expr(
+                    ExprNode::Match {
+                        scrutinee: scrut,
+                        arms_start,
+                        arms_len,
+                    },
+                    pos,
+                );
+            }
+            for _ in 0..depth {
+                let pat = ir.push_pat(PatNode::Var(x, SymbolOrigin::User), pos);
+                let init = ir.push_expr(ExprNode::Int(0), pos);
+                let (binds_start, binds_len) = ir.push_pat_expr_slice(&[(pat, init)]);
+                cur = ir.push_expr(
+                    ExprNode::Loop {
+                        binds_start,
+                        binds_len,
+                        body: cur,
+                    },
+                    pos,
+                );
+            }
+            for _ in 0..depth {
+                let (fields_start, fields_len) = ir.push_field_expr_slice(&[(a, cur)]);
+                let rec = ir.push_expr(
+                    ExprNode::Record {
+                        fields_start,
+                        fields_len,
+                    },
+                    pos,
+                );
+                cur = ir.push_expr(
+                    ExprNode::GetField {
+                        target: rec,
+                        field: a,
+                    },
+                    pos,
+                );
+            }
+            for _ in 0..depth {
+                let err_val = ir.push_expr(ExprNode::Text(a), pos);
+                let fail_e = ir.push_expr(ExprNode::Fail(err_val), pos);
+                let cond = ir.push_expr(ExprNode::Bool(true), pos);
+                let body = ir.push_expr(
+                    ExprNode::If {
+                        cond,
+                        then_br: cur,
+                        else_br: fail_e,
+                    },
+                    pos,
+                );
+                let wild = ir.push_pat(PatNode::Wild, pos);
+                let fallback = ir.push_expr(ExprNode::Int(0), pos);
+                let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(wild, fallback)]);
+                cur = ir.push_expr(
+                    ExprNode::Recover {
+                        body,
+                        arms_start,
+                        arms_len,
+                    },
+                    pos,
+                );
+            }
+            let mut root = ir.push_lambda(LambdaNode {
+                params_start: 0,
+                params_len: 0,
+                body: cur,
+                ret_hint: None,
+                pos,
+            });
+            for _ in 0..depth {
+                let (pstart, plen) = ir.push_params(&[ParamNode {
+                    name: x,
+                    origin: SymbolOrigin::User,
+                    hint: None,
+                    pos,
+                }]);
+                let lam_e = ir.push_expr(ExprNode::Lambda(root), pos);
+                root = ir.push_lambda(LambdaNode {
+                    params_start: pstart,
+                    params_len: plen,
+                    body: lam_e,
+                    ret_hint: None,
+                    pos,
+                });
+            }
+            let inf = crate::typer::check_lambda(
+                &ir,
+                &aliases,
+                "deep_all",
+                root,
+                #[cfg(feature = "io")]
+                &[],
+                #[cfg(feature = "pipe")]
+                &[],
+            )
+            .expect("infer deep forms");
+            assert_eq!(inf.params.len(), 1);
+        })
+        .expect("spawn");
+    handle.join().expect("thread should not overflow");
 }

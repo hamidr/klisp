@@ -415,8 +415,14 @@ impl Dialect {
 
 pub(crate) struct Core {
     pub(crate) program: Program,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) ir: ir::IrArena,
+    pub(crate) root: ir::LambdaId,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) lambda: Arc<ast::Lambda>,
     pub(crate) inferred: typer::Inferred,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) materialize_map: lower::MaterializeMap,
     pub(crate) expanded: String,
 }
 
@@ -537,23 +543,32 @@ pub(crate) fn compile_core_with(
     reservation.check(name, Pos { line: 1, col: 1 })?;
     let (expanded_node, aliases) =
         expand_declaration(dialect, name, source, &dialect.reserved_names, false)?;
-    let lambda = lower::lower_form_with_aliases(&expanded_node, &aliases, reservation)?;
+    let lowered = lower::lower_form_to_ir(&expanded_node, &aliases, reservation)?;
     let expanded = syntax::format_syntax(&expanded_node);
     let inferred = typer::check_lambda(
+        &lowered.ir,
+        &aliases,
         name,
-        &lambda,
+        lowered.root,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+    let mut materialize_map = lower::MaterializeMap::default();
+    let lambda =
+        lower::materialize_lambda_for_bytecode(&lowered.ir, lowered.root, &mut materialize_map);
+    let partial_arities = materialize_map.remap_partial_arities(&inferred.partial_arities);
+    let recover_pat_types = materialize_map.remap_recover_pat_types(&inferred.recover_pat_types);
+    let effectful_lambdas = materialize_map
+        .remap_effectful_lambdas(&inferred.effectful_lambdas, &inferred.effectful_partials);
     let program = Program::new_single(
         Arc::from(name),
         &lambda,
-        &inferred.partial_arities,
-        &inferred.recover_pat_types,
-        &inferred.effectful_lambdas,
+        &partial_arities,
+        &recover_pat_types,
+        &effectful_lambdas,
         #[cfg(feature = "io")]
         dialect.commands.clone(),
         #[cfg(feature = "pipe")]
@@ -561,8 +576,11 @@ pub(crate) fn compile_core_with(
     );
     Ok(Core {
         program,
+        ir: lowered.ir,
+        root: lowered.root,
         lambda,
         inferred,
+        materialize_map,
         expanded,
     })
 }
@@ -578,7 +596,7 @@ pub(crate) fn compile_with(
     source: &str,
 ) -> Result<Compiled, Diagnostic> {
     let core = compile_core_with(dialect, name, source)?;
-    let signature = signature::from_inferred(&core.inferred, &core.lambda)?;
+    let signature = signature::from_inferred(&core.inferred, &core.ir, core.root)?;
     Ok(Compiled {
         program: core.program,
         signature,

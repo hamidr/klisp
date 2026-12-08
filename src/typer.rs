@@ -1,16 +1,36 @@
-#[cfg(feature = "modules")]
-use crate::ast::{DefSig, SigEffectRow, SigType};
-use crate::ast::{Expr, Hint, Kind, Lambda, Pat, PatKind, Pos, E};
+use crate::ast::Pos;
 use crate::builtins::Builtin;
-use crate::syntax::SymbolOrigin;
 #[cfg(feature = "modules")]
-use crate::types::contains_skolem;
+use crate::ir::DefSigIr;
+use crate::ir::{
+    format_hint_ir, resolve_enum_into_arena, resolve_hint_into_arena, ExprId, ExprNode, HintId,
+    IrArena, LambdaId, PatId, PatNode, StrId,
+};
+use crate::lower::TypeAliases;
+use crate::syntax::SymbolOrigin;
 use crate::types::{
-    free_effect_vars, free_vars, substitute_vars_and_effects, EffectOrigin, EffectRow, FailEffect,
-    Infer, Type, UnifyError,
+    ArenaEffectRow, ArenaFailEffect, EffectOrigin, EffectRowId, Infer, NameId, TypeArena, TypeId,
+    TypeNode, UnifyError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+mod exhaustiveness;
+#[cfg(feature = "modules")]
+mod module_scc;
+mod predicates;
+
+use exhaustiveness::{
+    check_match_arms_ir, is_exhaustive_on_ir, pat_binds_vars_ir, pat_needs_type_check_ir,
+    type_matches_fail_shape_id,
+};
+#[cfg(feature = "modules")]
+use module_scc::{scc_order_ir, sig_to_rigid_ir, sig_to_scheme_ir, SigSchemeBuild};
+#[cfg(feature = "io")]
+use predicates::{
+    check_any_command_value_type_id, check_boundary_record_type_id, validate_command_sigs,
+};
+use predicates::{clojure_hint, is_equatable_id, is_equatable_open_id};
 
 pub(crate) type PartialArities = BTreeMap<usize, u16>;
 pub(crate) type RecoverPatTypes = BTreeMap<usize, crate::signature::BoundaryType>;
@@ -41,23 +61,53 @@ impl TypeError {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct Inferred {
-    pub(crate) params: Vec<Type>,
-    pub(crate) ret: Type,
-    pub(crate) effects: EffectRow,
-    pub(crate) partial_arities: PartialArities,
-    pub(crate) recover_pat_types: RecoverPatTypes,
-    pub(crate) effectful_lambdas: EffectfulLambdas,
+    pub(crate) arena: TypeArena,
+    pub(crate) params: Vec<TypeId>,
+    pub(crate) ret: TypeId,
+    pub(crate) effects: EffectRowId,
+    pub(crate) partial_arities: BTreeMap<ExprId, u16>,
+    pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
+    pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
+    pub(crate) effectful_partials: BTreeSet<ExprId>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for Inferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Inferred")
+            .field("params", &self.params)
+            .field("ret", &self.ret)
+            .field("effects", &self.effects)
+            .finish()
+    }
 }
 
 #[cfg(feature = "modules")]
-#[derive(Debug)]
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct DefInferred {
+    pub(crate) params: Vec<TypeId>,
+    pub(crate) ret: TypeId,
+    pub(crate) effects: EffectRowId,
+}
+
+#[cfg(feature = "modules")]
 pub(crate) struct ModuleInferred {
-    pub(crate) defs: BTreeMap<Arc<str>, Inferred>,
-    pub(crate) partial_arities: PartialArities,
-    pub(crate) recover_pat_types: RecoverPatTypes,
-    pub(crate) effectful_lambdas: EffectfulLambdas,
+    pub(crate) arena: TypeArena,
+    pub(crate) defs: BTreeMap<Arc<str>, DefInferred>,
+    pub(crate) partial_arities: BTreeMap<ExprId, u16>,
+    pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
+    pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
+    pub(crate) effectful_partials: BTreeSet<ExprId>,
+}
+
+#[cfg(all(test, feature = "modules"))]
+impl std::fmt::Debug for ModuleInferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModuleInferred")
+            .field("defs", &self.defs)
+            .finish()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,9 +122,9 @@ enum Want {
     AnyCommandValue,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct SchemeConstraint {
-    ty: Type,
+    ty: TypeId,
     want: Want,
 }
 
@@ -83,11 +133,11 @@ struct Scheme {
     quantified: BTreeSet<u32>,
     quantified_effects: BTreeSet<u32>,
     constraints: Vec<SchemeConstraint>,
-    ty: Type,
+    ty: TypeId,
 }
 
 impl Scheme {
-    fn mono(ty: Type) -> Self {
+    fn mono(ty: TypeId) -> Self {
         Scheme {
             quantified: BTreeSet::new(),
             quantified_effects: BTreeSet::new(),
@@ -97,65 +147,20 @@ impl Scheme {
     }
 }
 
-fn is_equatable(t: &Type) -> bool {
-    match t {
-        Type::Var(_)
-        | Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit => true,
-        Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable(e),
-        Type::Map(k, v) => is_equatable(k) && is_equatable(v),
-        Type::Tuple(ts) => ts.iter().all(is_equatable),
-        Type::Record(fields, None) => fields.values().all(is_equatable),
-        Type::Record(_, Some(_)) => false,
-        Type::Enum(_, variants) => variants.values().flatten().all(is_equatable),
-        #[cfg(feature = "modules")]
-        Type::Skolem(..) => false,
-        Type::Fn(..) => false,
-        #[cfg(feature = "pipe")]
-        Type::Pipe(_, _) => false,
-    }
-}
-
-fn is_equatable_open(t: &Type) -> bool {
-    match t {
-        Type::Var(_)
-        | Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit => true,
-        Type::List(e) | Type::Set(e) | Type::Option(e) => is_equatable_open(e),
-        Type::Map(k, v) => is_equatable_open(k) && is_equatable_open(v),
-        Type::Tuple(ts) => ts.iter().all(is_equatable_open),
-        Type::Record(fields, _) => fields.values().all(is_equatable_open),
-        Type::Enum(_, variants) => variants.values().flatten().all(is_equatable_open),
-        #[cfg(feature = "modules")]
-        Type::Skolem(..) => false,
-        Type::Fn(..) => false,
-        #[cfg(feature = "pipe")]
-        Type::Pipe(_, _) => false,
-    }
-}
-
 struct ClassConstraint {
-    ty: Type,
+    ty: TypeId,
     pos: Pos,
     want: Want,
     def_idx: Option<usize>,
 }
 
 struct PartialConstraint {
-    call_id: usize,
-    target_ty: Type,
+    call_id: ExprId,
+    target_ty: TypeId,
     target_pos: Pos,
-    bound_tys: Vec<Type>,
+    bound_tys: Vec<TypeId>,
     bound_pos: Vec<Pos>,
-    result_ty: Type,
+    result_ty: TypeId,
     pos: Pos,
     def_idx: Option<usize>,
 }
@@ -165,227 +170,364 @@ enum Constraint {
     Partial(PartialConstraint),
 }
 
-#[cfg(feature = "io")]
-fn validate_command_sigs(
-    commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+#[derive(Clone, Copy)]
+enum EffectSite {
+    Lambda(LambdaId),
+    PartialCall(ExprId),
+}
+
+struct Env {
+    slots: Vec<Option<Scheme>>,
+    trail: Vec<(usize, Option<Scheme>)>,
+}
+
+impl Env {
+    fn new(str_count: usize) -> Self {
+        Self {
+            slots: vec![None; str_count * 3],
+            trail: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn slot_idx(name: StrId, origin: SymbolOrigin) -> usize {
+        let o = match origin {
+            SymbolOrigin::User => 0,
+            SymbolOrigin::Module => 1,
+            SymbolOrigin::Prelude => 2,
+        };
+        (name.0 as usize) * 3 + o
+    }
+
+    #[inline]
+    fn mark(&self) -> usize {
+        self.trail.len()
+    }
+
+    #[inline]
+    fn bind(&mut self, name: StrId, origin: SymbolOrigin, scheme: Scheme) {
+        let idx = Self::slot_idx(name, origin);
+        if idx >= self.slots.len() {
+            self.slots.resize(idx + 1, None);
+        }
+        let prev = self.slots[idx].replace(scheme);
+        self.trail.push((idx, prev));
+    }
+
+    #[inline]
+    fn get(&self, name: StrId, origin: SymbolOrigin) -> Option<&Scheme> {
+        let idx = Self::slot_idx(name, origin);
+        self.slots.get(idx).and_then(|s| s.as_ref())
+    }
+
+    #[inline]
+    fn exit_scope(&mut self, mark: usize) {
+        while self.trail.len() > mark {
+            let (idx, prev) = self.trail.pop().expect("trail entry");
+            self.slots[idx] = prev;
+        }
+    }
+}
+
+struct RecurTarget {
+    param_types: Vec<TypeId>,
+    is_fn: bool,
+    used: bool,
+}
+
+#[cfg(all(feature = "modules", feature = "io"))]
+struct SigInst {
+    callee: StrId,
+    fmap: BTreeMap<u32, u32>,
     pos: Pos,
-) -> Result<(), TypeError> {
-    for sig in commands {
-        if let Err(msg) = sig.validate("command") {
-            return Err(TypeError {
-                msg,
-                pos,
-                def_idx: None,
-            });
-        }
-    }
+    def_idx: Option<usize>,
+}
+
+struct Checker<'a> {
+    ir: &'a IrArena,
+    aliases: &'a TypeAliases,
+    infer: Infer,
+    env: Env,
+    self_name: &'a str,
+    self_ty: TypeId,
+    #[cfg(feature = "io")]
+    commands: &'a [crate::io::CommandSig],
     #[cfg(feature = "pipe")]
-    for sig in pipe_sources {
-        if let Err(msg) = sig.validate("pipe source") {
-            return Err(TypeError {
-                msg,
-                pos,
-                def_idx: None,
-            });
-        }
-    }
-    Ok(())
+    pipe_sources: &'a [crate::io::CommandSig],
+    #[cfg(feature = "modules")]
+    defs: BTreeMap<StrId, Scheme>,
+    #[cfg(all(feature = "modules", feature = "io"))]
+    sig_insts: Vec<SigInst>,
+    constraints: Vec<Constraint>,
+    recur_targets: Vec<RecurTarget>,
+    partial_arities: BTreeMap<ExprId, u16>,
+    cur_eff: EffectRowId,
+    fn_try_used: Option<bool>,
+    recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
+    lambda_effs: Vec<(EffectSite, EffectRowId)>,
+    closed_alias_memo: BTreeMap<StrId, TypeId>,
+    current_def: Option<usize>,
 }
 
-#[cfg(feature = "io")]
-fn check_boundary_key_type(
-    k: &Type,
-    what: &str,
-    allowed_open: Option<&BTreeSet<u32>>,
-) -> Result<(), String> {
-    match k {
-        Type::Int | Type::Bool | Type::Text => Ok(()),
-        Type::Var(id) if allowed_open.is_some_and(|s| s.contains(id)) => Ok(()),
-        Type::Var(_) => Err(format!(
-            "{what} in open-record command argument has an unresolved type variable; add a type annotation"
-        )),
-        other => Err(format!(
-            "{what} `{other}` in open-record command argument is not boundary-serializable"
-        )),
-    }
+struct CondState {
+    clauses_start: u32,
+    clauses_len: u32,
+    default: ExprId,
+    idx: u32,
+    in_tail: bool,
+    results: Vec<TypeId>,
+    any_exit: bool,
 }
 
-#[cfg(feature = "io")]
-fn check_boundary_value_type(t: &Type, allowed_open: Option<&BTreeSet<u32>>) -> Result<(), String> {
-    match t {
-        Type::Int | Type::Float | Type::Bool | Type::Text | Type::Unit => Ok(()),
-        Type::Var(id) if allowed_open.is_some_and(|s| s.contains(id)) => Ok(()),
-        Type::Var(_) => Err(
-            "open-record command argument contains an unresolved type variable; add a type annotation"
-                .to_string(),
-        ),
-        Type::Option(inner) | Type::List(inner) => check_boundary_value_type(inner, allowed_open),
-        Type::Tuple(items) => {
-            if items.len() < 2 {
-                return Err(format!(
-                    "tuple `{t}` in open-record command argument must have at least 2 elements"
-                ));
-            }
-            for item in items {
-                check_boundary_value_type(item, allowed_open)?;
-            }
-            Ok(())
-        }
-        Type::Map(k, v) => {
-            check_boundary_key_type(k, "map key", allowed_open)?;
-            check_boundary_value_type(v, allowed_open)
-        }
-        Type::Set(k) => check_boundary_key_type(k, "set element", allowed_open),
-        Type::Record(fields, tail) => {
-            let tail_open = tail.is_some_and(|id| allowed_open.is_some_and(|s| s.contains(&id)));
-            if fields.is_empty() && !tail_open {
-                return Err(
-                    "open-record command argument requires a non-empty record with concrete fields"
-                        .to_string(),
-                );
-            }
-            for (name, v) in fields {
-                check_boundary_value_type(v, allowed_open)
-                    .map_err(|e| format!("field `:{name}`: {e}"))?;
-            }
-            Ok(())
-        }
-        Type::Enum(name, variants) => {
-            if variants.is_empty() {
-                return Err(format!(
-                    "enum `{name}` in open-record command argument must have at least one variant"
-                ));
-            }
-            for (tag, payload) in variants {
-                if let Some(ty) = payload {
-                    check_boundary_value_type(ty, allowed_open)
-                        .map_err(|e| format!("variant `{name}/{tag}`: {e}"))?;
-                }
-            }
-            Ok(())
-        }
-        #[cfg(feature = "modules")]
-        Type::Skolem(_, name) => Err(format!(
-            "type variable `{name}` in open-record command argument is not boundary-serializable"
-        )),
-        Type::Char => Err(
-            "`char` values are not boundary-serializable in open-record command arguments"
-                .to_string(),
-        ),
-        Type::Fn(..) => Err(
-            "function values are not boundary-serializable in open-record command arguments"
-                .to_string(),
-        ),
-        #[cfg(feature = "pipe")]
-        Type::Pipe(_, _) => Err(
-            "`pipe` handles are not boundary-serializable in open-record command arguments"
-                .to_string(),
-        ),
-    }
+struct LetState {
+    binds_start: u32,
+    binds_len: u32,
+    body: ExprId,
+    idx: u32,
+    env_mark: usize,
+    in_tail: bool,
 }
 
-#[cfg(feature = "io")]
-fn check_boundary_record_type(
-    t: &Type,
-    allowed_open: Option<&BTreeSet<u32>>,
-) -> Result<(), String> {
-    match t {
-        Type::Var(id) if allowed_open.is_some_and(|s| s.contains(id)) => Ok(()),
-        Type::Record(..) => check_boundary_value_type(t, allowed_open),
-        other => Err(format!(
-            "open-record command parameter expects a record, found {other}"
-        )),
-    }
+struct LoopState {
+    binds_start: u32,
+    binds_len: u32,
+    body: ExprId,
+    idx: u32,
+    env_mark: usize,
+    bind_types: Vec<TypeId>,
+    pos: Pos,
 }
 
-#[cfg(feature = "io")]
-fn check_any_command_value_type(t: &Type) -> Result<(), String> {
-    match t {
-        Type::Int
-        | Type::Float
-        | Type::Bool
-        | Type::Text
-        | Type::Char
-        | Type::Unit
-        | Type::Var(_) => Ok(()),
-        Type::Option(inner) | Type::List(inner) => check_any_command_value_type(inner),
-        Type::Tuple(items) => {
-            if items.len() < 2 {
-                return Err(format!(
-                    "tuple `{t}` in `any` command argument must have at least 2 elements"
-                ));
-            }
-            for item in items {
-                check_any_command_value_type(item)?;
-            }
-            Ok(())
-        }
-        Type::Map(k, v) => {
-            match k.as_ref() {
-                Type::Int | Type::Bool | Type::Text | Type::Char | Type::Var(_) => {}
-                other => {
-                    return Err(format!(
-                        "map key `{other}` in `any` command argument is not serializable"
-                    ))
-                }
-            }
-            check_any_command_value_type(v)
-        }
-        Type::Set(k) => match k.as_ref() {
-            Type::Int | Type::Bool | Type::Text | Type::Char | Type::Var(_) => Ok(()),
-            other => Err(format!(
-                "set element `{other}` in `any` command argument is not serializable"
-            )),
-        },
-        Type::Record(fields, _) => {
-            for (name, v) in fields {
-                check_any_command_value_type(v).map_err(|e| format!("field `:{name}`: {e}"))?;
-            }
-            Ok(())
-        }
-        Type::Enum(name, variants) => {
-            if variants.is_empty() {
-                return Err(format!(
-                    "enum `{name}` in `any` command argument must have at least one variant"
-                ));
-            }
-            for (tag, payload) in variants {
-                if let Some(ty) = payload {
-                    check_any_command_value_type(ty)
-                        .map_err(|e| format!("variant `{name}/{tag}`: {e}"))?;
-                }
-            }
-            Ok(())
-        }
-        #[cfg(feature = "modules")]
-        Type::Skolem(_, name) => Err(format!(
-            "type variable `{name}` is not allowed in `any` command arguments"
-        )),
-        Type::Fn(..) => Err("function values are not allowed in `any` command arguments".into()),
-        #[cfg(feature = "pipe")]
-        Type::Pipe(_, _) => Err("`pipe` handles are not allowed in `any` command arguments".into()),
-    }
+struct MatchState {
+    scrutinee_ty: TypeId,
+    arms_start: u32,
+    arms_len: u32,
+    idx: u32,
+    result: Option<TypeId>,
+    any_exit: bool,
+    pos: Pos,
+    in_tail: bool,
+}
+
+struct RecoverState {
+    outer_eff: EffectRowId,
+    expr_eff: ArenaEffectRow,
+    single_closed_fail: bool,
+    result_ty: TypeId,
+    can_exit: bool,
+    handler_eff: EffectRowId,
+    arm_pats: Vec<(PatId, TypeId)>,
+    arms_start: u32,
+    arms_len: u32,
+    idx: u32,
+    pos: Pos,
+    in_tail: bool,
+}
+
+#[cfg(feature = "modules")]
+struct LambdaSigCheck {
+    sig_ret: TypeId,
+    sig_eff: EffectRowId,
+}
+
+struct LambdaState {
+    lam_id: LambdaId,
+    env_mark: usize,
+    params: Vec<TypeId>,
+    prev_try: Option<bool>,
+    prev_eff: EffectRowId,
+    #[cfg(feature = "modules")]
+    sig_check: Option<LambdaSigCheck>,
+}
+
+enum CallFinishKind {
+    Normal {
+        args_start: u32,
+        args_len: u32,
+        pos: Pos,
+    },
+    Partial {
+        call_id: ExprId,
+        args_start: u32,
+        args_len: u32,
+        pos: Pos,
+    },
+    Str {
+        args_start: u32,
+        args_len: u32,
+    },
+    #[cfg(feature = "pipe")]
+    Pipe {
+        builtin: Builtin,
+        args_start: u32,
+        args_len: u32,
+        pos: Pos,
+    },
+}
+
+enum ExprFrame {
+    EnterExpr(ExprId, bool),
+    IfAfterCond {
+        cond_pos: Pos,
+        then_br: ExprId,
+        else_br: ExprId,
+        in_tail: bool,
+    },
+    IfAfterThen {
+        else_br: ExprId,
+        in_tail: bool,
+    },
+    IfAfterElse {
+        else_pos: Pos,
+    },
+    CondAfterTest(Box<CondState>, Pos),
+    CondAfterResult(Box<CondState>),
+    CondFinish(Box<CondState>),
+    LetAfterLambdaBind {
+        state: Box<LetState>,
+        name: StrId,
+        origin: SymbolOrigin,
+        c_mark: usize,
+    },
+    LetAfterBind {
+        state: Box<LetState>,
+        pat: PatId,
+        val_pos: Pos,
+    },
+    ExitEnv(usize),
+    LoopAfterBind {
+        state: Box<LoopState>,
+        pat: PatId,
+        val_pos: Pos,
+    },
+    LoopAfterBody {
+        env_mark: usize,
+        pos: Pos,
+    },
+    RecurFinish {
+        args_start: u32,
+        args_len: u32,
+        expected: Vec<TypeId>,
+    },
+    MatchAfterScrutinee {
+        arms_start: u32,
+        arms_len: u32,
+        pos: Pos,
+        in_tail: bool,
+    },
+    MatchAfterArm {
+        state: Box<MatchState>,
+        env_mark: usize,
+        body_pos: Pos,
+    },
+    FailAfter(Pos),
+    FinallyAfterBody(ExprId),
+    FinallyAfterCleanup,
+    TryAfter {
+        inner_pos: Pos,
+        pos: Pos,
+    },
+    RecoverAfterBody {
+        outer_eff: EffectRowId,
+        arms_start: u32,
+        arms_len: u32,
+        pos: Pos,
+        in_tail: bool,
+    },
+    RecoverAfterArm {
+        state: Box<RecoverState>,
+        env_mark: usize,
+        pat: PatId,
+        pat_ty: TypeId,
+        body_pos: Pos,
+    },
+    CallFinish(CallFinishKind),
+    AssocFinish {
+        args_start: u32,
+        args_len: u32,
+        k: TypeId,
+        v: TypeId,
+        map_ty: TypeId,
+    },
+    DissocFinish {
+        args_start: u32,
+        args_len: u32,
+        k: TypeId,
+        map_ty: TypeId,
+    },
+    MergeFinish {
+        args_start: u32,
+        args_len: u32,
+        map_ty: TypeId,
+    },
+    ListFinish {
+        elems_start: u32,
+        elems_len: u32,
+        is_set: bool,
+        pos: Pos,
+    },
+    MapFinish {
+        pairs_start: u32,
+        pairs_len: u32,
+        pos: Pos,
+    },
+    RecordFinish {
+        fields_start: u32,
+        fields_len: u32,
+    },
+    GetFieldFinish {
+        rec_pos: Pos,
+        field: StrId,
+    },
+    SetFieldsFinish {
+        rec_pos: Pos,
+        updates_start: u32,
+        updates_len: u32,
+    },
+    UpdateFieldAfterRec {
+        rec_pos: Pos,
+        field: StrId,
+        func: ExprId,
+    },
+    UpdateFieldAfterFunc {
+        rec_ty: TypeId,
+        field_ty: TypeId,
+        func_pos: Pos,
+    },
+    TupleFinish {
+        elems_len: u32,
+    },
+    VariantAfterPayload {
+        enum_ty: TypeId,
+        expected: TypeId,
+        payload_pos: Pos,
+    },
+    LambdaAfterBody(Box<LambdaState>),
 }
 
 pub(crate) fn check_lambda(
+    ir: &IrArena,
+    aliases: &TypeAliases,
     name: &str,
-    lambda: &Lambda,
+    root: LambdaId,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
+    let root_pos = ir.lambda(root).pos;
     #[cfg(feature = "io")]
     validate_command_sigs(
         commands,
         #[cfg(feature = "pipe")]
         pipe_sources,
-        lambda.pos,
+        root_pos,
     )?;
     let mut c = Checker {
+        ir,
+        aliases,
         infer: Infer::default(),
-        vars: Vec::new(),
+        env: Env::new(ir.str_count()),
         self_name: name,
-        self_ty: Type::Int,
+        self_ty: TypeId::INT,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -396,282 +538,55 @@ pub(crate) fn check_lambda(
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
-        partial_arities: PartialArities::new(),
-        cur_eff: None,
+        partial_arities: BTreeMap::new(),
+        cur_eff: EffectRowId::PURE,
         fn_try_used: None,
-        recover_pat_types: RecoverPatTypes::new(),
+        recover_pat_types: BTreeMap::new(),
         lambda_effs: Vec::new(),
+        closed_alias_memo: BTreeMap::new(),
         current_def: None,
     };
-    c.self_ty = c.infer.fresh();
-    let ty = c.lambda(lambda)?;
-    let self_ty = c.self_ty.clone();
-    c.expect(&self_ty, &ty, lambda.pos)?;
+    c.self_ty = c.infer.fresh_id();
+    let ty = c.infer_lambda(root)?;
+    let self_ty = c.self_ty;
+    c.expect(self_ty, ty, root_pos)?;
     c.settle()?;
-    let effectful_lambdas = c.resolve_effectful_lambdas();
-    match c.infer.resolve(&ty) {
-        Type::Fn(params, ret, effects) => Ok(Inferred {
-            params,
-            ret: *ret,
-            effects: effects.map_or_else(EffectRow::pure, |e| *e),
-            partial_arities: c.partial_arities,
-            recover_pat_types: c.recover_pat_types,
-            effectful_lambdas,
-        }),
+    let (effectful_lambdas, effectful_partials) = c.resolve_effectful_sites();
+    let resolved = c.infer.resolve_id(ty);
+    match c.infer.arena.node(resolved) {
+        TypeNode::Fn {
+            start,
+            args_len,
+            eff,
+        } => {
+            let slice = c.infer.arena.type_slice(start, args_len + 1);
+            let params = slice[..args_len as usize].to_vec();
+            let ret = slice[args_len as usize];
+            Ok(Inferred {
+                arena: c.infer.arena,
+                params,
+                ret,
+                effects: eff,
+                partial_arities: c.partial_arities,
+                recover_pat_types: c.recover_pat_types,
+                effectful_lambdas,
+                effectful_partials,
+            })
+        }
         _ => Err(TypeError {
             msg: "declaration is not a function".to_string(),
-            pos: lambda.pos,
+            pos: root_pos,
             def_idx: None,
         }),
     }
 }
 
 #[cfg(feature = "modules")]
-struct SigSchemeBuild {
-    scheme: Scheme,
-    #[cfg_attr(not(feature = "io"), allow(dead_code))]
-    row_vars: Vec<u32>,
-}
-
-#[cfg(feature = "modules")]
-struct SigSchemeCtx<'a> {
-    var_map: &'a mut BTreeMap<Arc<str>, u32>,
-    quantified: &'a mut BTreeSet<u32>,
-    row_vars: &'a mut Vec<u32>,
-    eff_var_map: &'a mut BTreeMap<Arc<str>, u32>,
-    quantified_effects: &'a mut BTreeSet<u32>,
-}
-
-#[cfg(feature = "modules")]
-fn sig_effect_for_scheme(
-    infer: &mut Infer,
-    eff: &SigEffectRow,
-    ctx: &mut SigSchemeCtx<'_>,
-) -> EffectRow {
-    let fails = eff
-        .fails
-        .iter()
-        .map(|ft| FailEffect {
-            ty: sig_type_for_scheme(infer, ft, ctx),
-            origin: None,
-        })
-        .collect();
-    let tail = eff.tail.as_ref().map(|name| {
-        *ctx.eff_var_map.entry(Arc::clone(name)).or_insert_with(|| {
-            let v = infer.fresh_effect_var();
-            ctx.quantified_effects.insert(v);
-            v
-        })
-    });
-    EffectRow {
-        io: eff.io,
-        io_origin: None,
-        fails,
-        tail,
-        tail_origin: None,
-    }
-}
-
-#[cfg(feature = "modules")]
-fn sig_type_for_scheme(infer: &mut Infer, st: &SigType, ctx: &mut SigSchemeCtx<'_>) -> Type {
-    match st {
-        SigType::Int => Type::Int,
-        SigType::Float => Type::Float,
-        SigType::Text => Type::Text,
-        SigType::Bool => Type::Bool,
-        SigType::Char => Type::Char,
-        SigType::Unit => Type::Unit,
-        SigType::Var(name) => {
-            let id = *ctx.var_map.entry(Arc::clone(name)).or_insert_with(|| {
-                let v = infer.fresh_var();
-                ctx.quantified.insert(v);
-                v
-            });
-            Type::Var(id)
-        }
-        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_scheme(infer, inner, ctx))),
-        SigType::List(inner) => Type::List(Box::new(sig_type_for_scheme(infer, inner, ctx))),
-        SigType::Map(k, v) => Type::Map(
-            Box::new(sig_type_for_scheme(infer, k, ctx)),
-            Box::new(sig_type_for_scheme(infer, v, ctx)),
-        ),
-        SigType::Set(k) => Type::Set(Box::new(sig_type_for_scheme(infer, k, ctx))),
-        SigType::Tuple(items) => Type::Tuple(
-            items
-                .iter()
-                .map(|i| sig_type_for_scheme(infer, i, ctx))
-                .collect(),
-        ),
-        SigType::Record(fields) => Type::Record(
-            fields
-                .iter()
-                .map(|(k, v)| (Arc::clone(k), sig_type_for_scheme(infer, v, ctx)))
-                .collect(),
-            None,
-        ),
-        SigType::OpenRecord(fields) => {
-            let map = fields
-                .iter()
-                .map(|(k, v)| (Arc::clone(k), sig_type_for_scheme(infer, v, ctx)))
-                .collect();
-            let row = infer.fresh_var();
-            ctx.quantified.insert(row);
-            ctx.row_vars.push(row);
-            Type::Record(map, Some(row))
-        }
-        SigType::Enum(name, variants) => {
-            let map = hint_enum_variants(infer, variants);
-            Type::Enum(Arc::clone(name), map)
-        }
-        #[cfg(feature = "pipe")]
-        SigType::Pipe(inner) => Type::Pipe(
-            Box::new(sig_type_for_scheme(infer, inner, ctx)),
-            Box::new(EffectRow::pure()),
-        ),
-        SigType::Fn(args, ret, eff) => Type::Fn(
-            args.iter()
-                .map(|a| sig_type_for_scheme(infer, a, ctx))
-                .collect(),
-            Box::new(sig_type_for_scheme(infer, ret, ctx)),
-            sig_effect_for_scheme(infer, eff, ctx).into_fn_eff(),
-        ),
-    }
-}
-
-#[cfg(feature = "modules")]
-fn sig_to_scheme(infer: &mut Infer, sig: &DefSig) -> SigSchemeBuild {
-    let mut var_map = BTreeMap::new();
-    let mut quantified = BTreeSet::new();
-    let mut row_vars = Vec::new();
-    let mut eff_var_map = BTreeMap::new();
-    let mut quantified_effects = BTreeSet::new();
-    let mut ctx = SigSchemeCtx {
-        var_map: &mut var_map,
-        quantified: &mut quantified,
-        row_vars: &mut row_vars,
-        eff_var_map: &mut eff_var_map,
-        quantified_effects: &mut quantified_effects,
-    };
-    let params = sig
-        .params
-        .iter()
-        .map(|p| sig_type_for_scheme(infer, p, &mut ctx))
-        .collect();
-    let ret = sig_type_for_scheme(infer, &sig.ret, &mut ctx);
-    let effects = sig_effect_for_scheme(infer, &sig.effects, &mut ctx);
-    SigSchemeBuild {
-        scheme: Scheme {
-            quantified,
-            quantified_effects,
-            constraints: Vec::new(),
-            ty: Type::Fn(params, Box::new(ret), effects.into_fn_eff()),
-        },
-        row_vars,
-    }
-}
-
-#[cfg(feature = "modules")]
-struct SigRigidCtx<'a> {
-    skolems: &'a mut BTreeMap<Arc<str>, (u32, Type)>,
-    rigid_rows: &'a mut Vec<u32>,
-    rigid_effs: &'a mut BTreeMap<Arc<str>, u32>,
-}
-
-#[cfg(feature = "modules")]
-fn sig_effect_for_rigid(
-    infer: &mut Infer,
-    eff: &SigEffectRow,
-    ctx: &mut SigRigidCtx<'_>,
-) -> EffectRow {
-    let fails = eff
-        .fails
-        .iter()
-        .map(|ft| FailEffect {
-            ty: sig_type_for_rigid(infer, ft, ctx),
-            origin: None,
-        })
-        .collect();
-    let tail = eff.tail.as_ref().map(|name| {
-        *ctx.rigid_effs
-            .entry(Arc::clone(name))
-            .or_insert_with(|| infer.fresh_rigid_effect_var(Arc::clone(name)))
-    });
-    EffectRow {
-        io: eff.io,
-        io_origin: None,
-        fails,
-        tail,
-        tail_origin: None,
-    }
-}
-
-#[cfg(feature = "modules")]
-fn sig_type_for_rigid(infer: &mut Infer, st: &SigType, ctx: &mut SigRigidCtx<'_>) -> Type {
-    match st {
-        SigType::Int => Type::Int,
-        SigType::Float => Type::Float,
-        SigType::Text => Type::Text,
-        SigType::Bool => Type::Bool,
-        SigType::Char => Type::Char,
-        SigType::Unit => Type::Unit,
-        SigType::Var(name) => ctx
-            .skolems
-            .entry(Arc::clone(name))
-            .or_insert_with(|| infer.fresh_skolem(Arc::clone(name)))
-            .1
-            .clone(),
-        SigType::Option(inner) => Type::Option(Box::new(sig_type_for_rigid(infer, inner, ctx))),
-        SigType::List(inner) => Type::List(Box::new(sig_type_for_rigid(infer, inner, ctx))),
-        SigType::Map(k, v) => Type::Map(
-            Box::new(sig_type_for_rigid(infer, k, ctx)),
-            Box::new(sig_type_for_rigid(infer, v, ctx)),
-        ),
-        SigType::Set(k) => Type::Set(Box::new(sig_type_for_rigid(infer, k, ctx))),
-        SigType::Tuple(items) => Type::Tuple(
-            items
-                .iter()
-                .map(|i| sig_type_for_rigid(infer, i, ctx))
-                .collect(),
-        ),
-        SigType::Record(fields) => Type::Record(
-            fields
-                .iter()
-                .map(|(k, v)| (Arc::clone(k), sig_type_for_rigid(infer, v, ctx)))
-                .collect(),
-            None,
-        ),
-        SigType::OpenRecord(fields) => {
-            let map = fields
-                .iter()
-                .map(|(k, v)| (Arc::clone(k), sig_type_for_rigid(infer, v, ctx)))
-                .collect();
-            let row = infer.fresh_rigid_row();
-            ctx.rigid_rows.push(row);
-            Type::Record(map, Some(row))
-        }
-        SigType::Enum(name, variants) => {
-            let map = hint_enum_variants(infer, variants);
-            Type::Enum(Arc::clone(name), map)
-        }
-        #[cfg(feature = "pipe")]
-        SigType::Pipe(inner) => Type::Pipe(
-            Box::new(sig_type_for_rigid(infer, inner, ctx)),
-            Box::new(EffectRow::pure()),
-        ),
-        SigType::Fn(args, ret, eff) => Type::Fn(
-            args.iter()
-                .map(|a| sig_type_for_rigid(infer, a, ctx))
-                .collect(),
-            Box::new(sig_type_for_rigid(infer, ret, ctx)),
-            sig_effect_for_rigid(infer, eff, ctx).into_fn_eff(),
-        ),
-    }
-}
-
-#[cfg(feature = "modules")]
 pub(crate) fn check_module_defs(
-    defs: &[(Arc<str>, Arc<Lambda>)],
-    sigs: &BTreeMap<Arc<str>, DefSig>,
+    ir: &IrArena,
+    aliases: &TypeAliases,
+    defs: &[(Arc<str>, LambdaId)],
+    sigs: &BTreeMap<Arc<str>, DefSigIr>,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
@@ -680,14 +595,17 @@ pub(crate) fn check_module_defs(
         commands,
         #[cfg(feature = "pipe")]
         pipe_sources,
-        defs.first().map_or(Pos::default(), |(_, l)| l.pos),
+        defs.first()
+            .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
     )?;
-    let sccs = scc_order(defs);
+    let sccs = scc_order_ir(ir, defs);
     let mut c = Checker {
+        ir,
+        aliases,
         infer: Infer::default(),
-        vars: Vec::new(),
+        env: Env::new(ir.str_count()),
         self_name: "",
-        self_ty: Type::Int,
+        self_ty: TypeId::INT,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -697,20 +615,32 @@ pub(crate) fn check_module_defs(
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
-        partial_arities: PartialArities::new(),
-        cur_eff: None,
+        partial_arities: BTreeMap::new(),
+        cur_eff: EffectRowId::PURE,
         fn_try_used: None,
-        recover_pat_types: RecoverPatTypes::new(),
+        recover_pat_types: BTreeMap::new(),
         lambda_effs: Vec::new(),
+        closed_alias_memo: BTreeMap::new(),
         current_def: None,
     };
+    let mut def_name_ids: Vec<Option<StrId>> = Vec::with_capacity(defs.len());
+    for (name, _) in defs {
+        def_name_ids.push(ir.lookup_str(name));
+    }
     let mut sig_builds: BTreeMap<usize, SigSchemeBuild> = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
-        if let Some(defsig) = sigs.get(name) {
-            let built = sig_to_scheme(&mut c.infer, defsig);
-            c.defs.insert(Arc::clone(name), built.scheme.clone());
+        if let Some(&defsig) = sigs.get(name) {
+            let built =
+                sig_to_scheme_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo);
+            if let Some(name_id) = def_name_ids[idx] {
+                c.defs.insert(name_id, built.scheme.clone());
+            }
             sig_builds.insert(idx, built);
         }
+    }
+    let mut final_schemes: Vec<Option<Scheme>> = vec![None; defs.len()];
+    for (idx, built) in &sig_builds {
+        final_schemes[*idx] = Some(built.scheme.clone());
     }
     for group in sccs {
         let c_mark = c.constraints.len();
@@ -718,548 +648,171 @@ pub(crate) fn check_module_defs(
         c.sig_insts.clear();
         let mut group_tys = Vec::with_capacity(group.len());
         #[cfg(feature = "io")]
-        let mut rigid_row_maps: Vec<(Arc<str>, BTreeMap<u32, u32>)> = Vec::new();
+        let mut rigid_row_maps: Vec<(StrId, BTreeMap<u32, u32>)> = Vec::new();
         for &idx in &group {
             if sig_builds.contains_key(&idx) {
                 continue;
             }
-            let (name, _) = &defs[idx];
-            let tv = c.infer.fresh();
-            c.defs.insert(Arc::clone(name), Scheme::mono(tv.clone()));
+            let tv = c.infer.fresh_id();
+            if let Some(name_id) = def_name_ids[idx] {
+                c.defs.insert(name_id, Scheme::mono(tv));
+            }
             group_tys.push((idx, tv));
         }
         for &idx in &group {
             c.current_def = Some(idx);
-            let (name, lambda) = &defs[idx];
+            let (name, lam_id) = &defs[idx];
             if let Some(built) = sig_builds.get(&idx) {
-                let defsig = &sigs[name];
-                let mut skolems = BTreeMap::new();
-                let mut rigid_rows = Vec::new();
-                let mut rigid_effs = BTreeMap::new();
-                let mut ctx = SigRigidCtx {
-                    skolems: &mut skolems,
-                    rigid_rows: &mut rigid_rows,
-                    rigid_effs: &mut rigid_effs,
-                };
-                let rigid_params: Vec<Type> = defsig
-                    .params
-                    .iter()
-                    .map(|p| sig_type_for_rigid(&mut c.infer, p, &mut ctx))
-                    .collect();
-                let rigid_ret = sig_type_for_rigid(&mut c.infer, &defsig.ret, &mut ctx);
-                let rigid_eff = sig_effect_for_rigid(&mut c.infer, &defsig.effects, &mut ctx);
+                let defsig = sigs[name];
+                let rigid =
+                    sig_to_rigid_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo);
                 #[cfg(feature = "io")]
-                if !rigid_rows.is_empty() {
-                    let row_map: BTreeMap<u32, u32> = rigid_rows
-                        .into_iter()
-                        .zip(built.row_vars.iter().copied())
-                        .collect();
-                    rigid_row_maps.push((Arc::clone(name), row_map));
+                if !rigid.rigid_rows.is_empty() {
+                    if let Some(name_id) = def_name_ids[idx] {
+                        let mut row_map = BTreeMap::new();
+                        for (rr, bv) in rigid
+                            .rigid_rows
+                            .into_iter()
+                            .zip(built.row_vars.iter().copied())
+                        {
+                            row_map.insert(rr, bv);
+                        }
+                        rigid_row_maps.push((name_id, row_map));
+                    }
                 }
                 #[cfg(not(feature = "io"))]
                 let _ = built;
-                c.lambda_with_sig(lambda, &rigid_params, &rigid_ret, &rigid_eff)
+                c.infer_lambda_with_sig(*lam_id, rigid.params, rigid.ret, rigid.effects)
                     .map_err(|e| e.with_def_if_none(idx))?;
             } else {
                 let tv = group_tys
                     .iter()
-                    .find_map(|(i, t)| (*i == idx).then(|| t.clone()))
+                    .find_map(|&(i, t)| (i == idx).then_some(t))
                     .expect("unannotated def in group_tys");
-                let ty = c.lambda(lambda).map_err(|e| e.with_def_if_none(idx))?;
-                c.expect(&tv, &ty, lambda.pos)
+                let ty = c
+                    .infer_lambda(*lam_id)
+                    .map_err(|e| e.with_def_if_none(idx))?;
+                c.expect(tv, ty, ir.lambda(*lam_id).pos)
                     .map_err(|e| e.with_def_if_none(idx))?;
             }
         }
         c.current_def = None;
         c.generalize_scc(
             defs,
+            &def_name_ids,
             &group_tys,
             #[cfg(feature = "io")]
             &rigid_row_maps,
             c_mark,
+            &mut final_schemes,
         )?;
     }
-    let effectful_lambdas = c.resolve_effectful_lambdas();
+    let (effectful_lambdas, effectful_partials) = c.resolve_effectful_sites();
     let mut out = BTreeMap::new();
-    for (idx, (name, lambda)) in defs.iter().enumerate() {
-        let scheme = c.defs.get(name).expect("def typed").clone();
+    for (idx, (name, lam_id)) in defs.iter().enumerate() {
+        let lam_pos = ir.lambda(*lam_id).pos;
+        let scheme = def_name_ids[idx]
+            .and_then(|nid| c.defs.get(&nid))
+            .or_else(|| final_schemes[idx].as_ref())
+            .expect("def typed")
+            .clone();
         let ty = c
-            .instantiate_for_export(&scheme, lambda.pos)
+            .instantiate_for_export(&scheme, lam_pos)
             .map_err(|e| e.with_def_if_none(idx))?;
-        match ty {
-            Type::Fn(params, ret, effects) => {
+        match c.infer.arena.node(ty) {
+            TypeNode::Fn {
+                start,
+                args_len,
+                eff,
+            } => {
+                let slice = c.infer.arena.type_slice(start, args_len + 1);
+                let params = slice[..args_len as usize].to_vec();
+                let ret = slice[args_len as usize];
                 out.insert(
                     Arc::clone(name),
-                    Inferred {
+                    DefInferred {
                         params,
-                        ret: *ret,
-                        effects: effects.map_or_else(EffectRow::pure, |e| *e),
-                        partial_arities: PartialArities::new(),
-                        recover_pat_types: RecoverPatTypes::new(),
-                        effectful_lambdas: EffectfulLambdas::new(),
+                        ret,
+                        effects: eff,
                     },
                 );
             }
             _ => {
                 return Err(TypeError {
                     msg: "declaration is not a function".to_string(),
-                    pos: lambda.pos,
+                    pos: lam_pos,
                     def_idx: Some(idx),
-                })
+                });
             }
         }
     }
     Ok(ModuleInferred {
+        arena: c.infer.arena,
         defs: out,
         partial_arities: c.partial_arities,
         recover_pat_types: c.recover_pat_types,
         effectful_lambdas,
+        effectful_partials,
     })
 }
 
-#[cfg(feature = "modules")]
-fn scc_order(defs: &[(Arc<str>, Arc<Lambda>)]) -> Vec<Vec<usize>> {
-    use std::collections::{BTreeMap, BTreeSet};
-    let mut name_to_idx = BTreeMap::new();
-    for (i, (name, _)) in defs.iter().enumerate() {
-        name_to_idx.insert(Arc::clone(name), i);
-    }
-    let mut adj = vec![Vec::new(); defs.len()];
-    for (i, (_, lambda)) in defs.iter().enumerate() {
-        let mut refs = BTreeSet::new();
-        let mut bound: BTreeSet<(Arc<str>, SymbolOrigin)> = lambda
-            .params
-            .iter()
-            .map(|p| (p.name.clone(), p.origin))
-            .collect();
-        collect_free_refs(&lambda.body, &mut bound, &name_to_idx, &mut refs);
-        adj[i] = refs.into_iter().collect();
-    }
-    struct Tarjan<'a> {
-        adj: &'a [Vec<usize>],
-        index: usize,
-        indices: Vec<Option<usize>>,
-        lowlink: Vec<usize>,
-        stack: Vec<usize>,
-        on_stack: Vec<bool>,
-        sccs: Vec<Vec<usize>>,
-    }
-    impl<'a> Tarjan<'a> {
-        fn strongconnect(&mut self, v: usize) {
-            self.indices[v] = Some(self.index);
-            self.lowlink[v] = self.index;
-            self.index += 1;
-            self.stack.push(v);
-            self.on_stack[v] = true;
-            for &w in &self.adj[v] {
-                if self.indices[w].is_none() {
-                    self.strongconnect(w);
-                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
-                } else if self.on_stack[w] {
-                    self.lowlink[v] = self.lowlink[v].min(self.indices[w].unwrap());
-                }
-            }
-            if self.lowlink[v] == self.indices[v].unwrap() {
-                let mut comp = Vec::new();
-                while let Some(w) = self.stack.pop() {
-                    self.on_stack[w] = false;
-                    comp.push(w);
-                    if w == v {
-                        break;
-                    }
-                }
-                self.sccs.push(comp);
-            }
-        }
-    }
-    let n = defs.len();
-    let mut t = Tarjan {
-        adj: &adj,
-        index: 0,
-        indices: vec![None; n],
-        lowlink: vec![0; n],
-        stack: Vec::new(),
-        on_stack: vec![false; n],
-        sccs: Vec::new(),
-    };
-    for v in 0..n {
-        if t.indices[v].is_none() {
-            t.strongconnect(v);
-        }
-    }
-    t.sccs
-}
-
-#[cfg(feature = "modules")]
-fn collect_free_refs(
-    e: &Expr,
-    bound: &mut std::collections::BTreeSet<(Arc<str>, SymbolOrigin)>,
-    targets: &std::collections::BTreeMap<Arc<str>, usize>,
-    out: &mut std::collections::BTreeSet<usize>,
-) {
-    match &e.kind {
-        Kind::Var(name, origin) => match origin {
-            SymbolOrigin::User | SymbolOrigin::Module => {
-                if !bound.contains(&(Arc::clone(name), *origin)) {
-                    if let Some(&idx) = targets.get(name) {
-                        out.insert(idx);
-                    }
-                }
-            }
-            SymbolOrigin::Prelude => {}
-        },
-        Kind::If(c, t, f) => {
-            collect_free_refs(c, bound, targets, out);
-            collect_free_refs(t, bound, targets, out);
-            collect_free_refs(f, bound, targets, out);
-        }
-        Kind::Cond(clauses, default) => {
-            for (test, result) in clauses {
-                collect_free_refs(test, bound, targets, out);
-                collect_free_refs(result, bound, targets, out);
-            }
-            collect_free_refs(default, bound, targets, out);
-        }
-        Kind::Let(binds, body) | Kind::Loop(binds, body) => {
-            let mut added = Vec::new();
-            for (pat, val) in binds {
-                collect_free_refs(val, bound, targets, out);
-                let mut pvars = Vec::new();
-                collect_pat_bound(pat, &mut pvars);
-                for v in pvars {
-                    if bound.insert(v.clone()) {
-                        added.push(v);
-                    }
-                }
-            }
-            collect_free_refs(body, bound, targets, out);
-            for v in added {
-                bound.remove(&v);
-            }
-        }
-        Kind::Match(scrut, arms) | Kind::Recover(scrut, arms) => {
-            collect_free_refs(scrut, bound, targets, out);
-            for (pat, body) in arms {
-                let mut pvars = Vec::new();
-                collect_pat_bound(pat, &mut pvars);
-                let mut added = Vec::new();
-                for v in pvars {
-                    if bound.insert(v.clone()) {
-                        added.push(v);
-                    }
-                }
-                collect_free_refs(body, bound, targets, out);
-                for v in added {
-                    bound.remove(&v);
-                }
-            }
-        }
-        Kind::Fail(inner) | Kind::Try(inner) => {
-            collect_free_refs(inner, bound, targets, out);
-        }
-        Kind::Finally(expr, cleanup) => {
-            collect_free_refs(expr, bound, targets, out);
-            collect_free_refs(cleanup, bound, targets, out);
-        }
-        Kind::Call(items)
-        | Kind::List(items)
-        | Kind::Set(items)
-        | Kind::Tuple(items)
-        | Kind::Recur(items) => {
-            for item in items {
-                collect_free_refs(item, bound, targets, out);
-            }
-        }
-        Kind::Map(pairs) => {
-            for (k, v) in pairs {
-                collect_free_refs(k, bound, targets, out);
-                collect_free_refs(v, bound, targets, out);
-            }
-        }
-        Kind::Record(fields) => {
-            for (_, v) in fields {
-                collect_free_refs(v, bound, targets, out);
-            }
-        }
-        Kind::GetField(rec, _) => {
-            collect_free_refs(rec, bound, targets, out);
-        }
-        Kind::SetFields(rec, updates) => {
-            collect_free_refs(rec, bound, targets, out);
-            for (_, v) in updates {
-                collect_free_refs(v, bound, targets, out);
-            }
-        }
-        Kind::UpdateField(rec, _, func) => {
-            collect_free_refs(rec, bound, targets, out);
-            collect_free_refs(func, bound, targets, out);
-        }
-        Kind::Variant {
-            payload: Some(inner),
-            ..
-        } => {
-            collect_free_refs(inner, bound, targets, out);
-        }
-        Kind::Lambda(def) => {
-            let mut added = Vec::new();
-            for p in &def.params {
-                let key = (p.name.clone(), p.origin);
-                if bound.insert(key.clone()) {
-                    added.push(key);
-                }
-            }
-            collect_free_refs(&def.body, bound, targets, out);
-            for v in added {
-                bound.remove(&v);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[cfg(feature = "modules")]
-fn collect_pat_bound(pat: &Pat, out: &mut Vec<(Arc<str>, SymbolOrigin)>) {
-    match &pat.kind {
-        PatKind::Var(name, origin) => out.push((name.clone(), *origin)),
-        PatKind::Cons(a, b) => {
-            collect_pat_bound(a, out);
-            collect_pat_bound(b, out);
-        }
-        PatKind::Some(inner) => collect_pat_bound(inner, out),
-        PatKind::Tuple(pats) => {
-            for p in pats {
-                collect_pat_bound(p, out);
-            }
-        }
-        PatKind::Record(fields) => {
-            for (_, p) in fields {
-                collect_pat_bound(p, out);
-            }
-        }
-        PatKind::Variant {
-            payload: Some(inner),
-            ..
-        } => collect_pat_bound(inner, out),
-        _ => {}
-    }
-}
-
-struct RecurTarget {
-    param_types: Vec<Type>,
-    is_fn: bool,
-    used: bool,
-}
-
-#[cfg(all(feature = "modules", feature = "io"))]
-struct SigInst {
-    callee: Arc<str>,
-    fmap: BTreeMap<u32, u32>,
-    pos: Pos,
-    def_idx: Option<usize>,
-}
-
-struct Checker<'a> {
-    infer: Infer,
-    vars: Vec<(Arc<str>, SymbolOrigin, Scheme)>,
-    self_name: &'a str,
-    self_ty: Type,
-    #[cfg(feature = "io")]
-    commands: &'a [crate::io::CommandSig],
-    #[cfg(feature = "pipe")]
-    pipe_sources: &'a [crate::io::CommandSig],
-    #[cfg(feature = "modules")]
-    defs: BTreeMap<Arc<str>, Scheme>,
-    #[cfg(all(feature = "modules", feature = "io"))]
-    sig_insts: Vec<SigInst>,
-    constraints: Vec<Constraint>,
-    recur_targets: Vec<RecurTarget>,
-    partial_arities: PartialArities,
-    cur_eff: Option<Box<EffectRow>>,
-    fn_try_used: Option<bool>,
-    recover_pat_types: RecoverPatTypes,
-    lambda_effs: Vec<(usize, EffectRow)>,
-    current_def: Option<usize>,
-}
-
-fn hint_enum_variants(
-    infer: &mut Infer,
-    variants: &BTreeMap<Arc<str>, Option<Hint>>,
-) -> BTreeMap<Arc<str>, Option<Type>> {
-    let mut map = BTreeMap::new();
-    for (tag, payload) in variants {
-        let ty = payload.as_ref().map(|h| hint_type(infer, h).0);
-        map.insert(Arc::clone(tag), ty);
-    }
-    map
-}
-
-fn hint_record_fields(
-    infer: &mut Infer,
-    fields: &BTreeMap<Arc<str>, Hint>,
-) -> (BTreeMap<Arc<str>, Type>, String) {
-    let mut map = BTreeMap::new();
-    let mut parts = Vec::with_capacity(fields.len());
-    for (k, v) in fields {
-        let (t, s) = hint_type(infer, v);
-        map.insert(Arc::clone(k), t);
-        parts.push(format!(":{k} {s}"));
-    }
-    (map, format!("{{{}}}", parts.join(" ")))
-}
-
-fn hint_type(infer: &mut Infer, h: &Hint) -> (Type, String) {
-    match h {
-        Hint::Int => (Type::Int, "int".to_string()),
-        Hint::Float => (Type::Float, "float".to_string()),
-        Hint::Text => (Type::Text, "text".to_string()),
-        Hint::Bool => (Type::Bool, "bool".to_string()),
-        Hint::Char => (Type::Char, "char".to_string()),
-        Hint::Unit => (Type::Unit, "unit".to_string()),
-        Hint::Option(inner) => {
-            let (t, s) = hint_type(infer, inner);
-            (Type::Option(Box::new(t)), format!("(option {s})"))
-        }
-        Hint::List(inner) => {
-            let (t, s) = hint_type(infer, inner);
-            (Type::List(Box::new(t)), format!("(list {s})"))
-        }
-        Hint::Map(k, v) => {
-            let (kt, ks) = hint_type(infer, k);
-            let (vt, vs) = hint_type(infer, v);
-            (
-                Type::Map(Box::new(kt), Box::new(vt)),
-                format!("(map {ks} {vs})"),
-            )
-        }
-        Hint::Set(k) => {
-            let (kt, ks) = hint_type(infer, k);
-            (Type::Set(Box::new(kt)), format!("(set {ks})"))
-        }
-        Hint::Tuple(items) => {
-            let mut ts = Vec::with_capacity(items.len());
-            let mut ss = Vec::with_capacity(items.len());
-            for item in items {
-                let (t, s) = hint_type(infer, item);
-                ts.push(t);
-                ss.push(s);
-            }
-            (Type::Tuple(ts), format!("[{}]", ss.join(" ")))
-        }
-        Hint::Record(fields) => {
-            let (map, body) = hint_record_fields(infer, fields);
-            (Type::Record(map, None), body)
-        }
-        Hint::OpenRecord(fields) => {
-            let (map, body) = hint_record_fields(infer, fields);
-            let row = infer.fresh_var();
-            (Type::Record(map, Some(row)), format!("(open {body})"))
-        }
-        Hint::Enum(name, variants) => {
-            let map = hint_enum_variants(infer, variants);
-            (Type::Enum(Arc::clone(name), map), name.to_string())
-        }
-        #[cfg(feature = "pipe")]
-        Hint::Pipe(inner) => {
-            let (t, s) = hint_type(infer, inner);
-            (
-                Type::Pipe(Box::new(t), Box::new(EffectRow::pure())),
-                format!("(pipe {s})"),
-            )
-        }
-    }
-}
-
-fn clojure_hint(name: &str) -> Option<String> {
-    match name {
-        "defn" | "defn-" => {
-            return Some("declare a function with `(fn [params] body)`".to_string());
-        }
-        "def" => {
-            #[cfg(feature = "modules")]
-            return Some(
-                "declare a module function at the top level with `(def name (fn [params] body))`"
-                    .to_string(),
-            );
-            #[cfg(not(feature = "modules"))]
-            return Some("declare a function with `(fn [params] body)`".to_string());
-        }
-        "reduce" => return Some("did you mean `fold`?".to_string()),
-        "first" => return Some("did you mean `car`?".to_string()),
-        "rest" => return Some("did you mean `cdr`?".to_string()),
-        "nil?" => return Some("did you mean `is_nil`?".to_string()),
-        _ => {}
-    }
-    let snake = name.trim_end_matches('?').replace('-', "_");
-    if snake != name && Builtin::from_name(&snake).is_some() {
-        return Some(format!("did you mean `{snake}`?"));
-    }
-    None
-}
-
 impl Checker<'_> {
-    fn expect(&mut self, expected: &Type, found: &Type, pos: Pos) -> Result<(), TypeError> {
-        match self.infer.unify(expected, found) {
+    fn expect(&mut self, expected: TypeId, found: TypeId, pos: Pos) -> Result<(), TypeError> {
+        match self.infer.unify_id(expected, found) {
             Ok(()) => Ok(()),
             Err(UnifyError::MissingField { field, record }) => Err(TypeError {
                 msg: format!("record {record} is missing field `:{field}`"),
                 pos,
                 def_idx: None,
             }),
-            Err(UnifyError::CyclicRow) => Err(TypeError {
-                msg: format!(
-                    "cyclic record row type between {} and {}",
-                    self.infer.resolve(expected),
-                    self.infer.resolve(found)
-                ),
-                pos,
-                def_idx: None,
-            }),
-            Err(UnifyError::EffectMismatch { effect, origin }) => {
-                let (msg, err_pos) = match origin {
-                    Some(o) => (
-                        format!(
-                            "effect mismatch: unexpected effect `{effect}` introduced by `{}`",
-                            o.call
-                        ),
-                        o.pos,
-                    ),
-                    None => (
-                        format!("effect mismatch: unexpected effect `{effect}`"),
-                        pos,
-                    ),
-                };
+            Err(UnifyError::CyclicRow) => {
+                let re = self.infer.resolve_id(expected);
+                let rf = self.infer.resolve_id(found);
                 Err(TypeError {
-                    msg,
-                    pos: err_pos,
+                    msg: format!(
+                        "cyclic record row type between {} and {}",
+                        self.infer.arena.render_type(re),
+                        self.infer.arena.render_type(rf)
+                    ),
+                    pos,
                     def_idx: None,
                 })
             }
-            Err(UnifyError::Mismatch) => Err(TypeError {
-                msg: format!(
-                    "expected {}, found {}",
-                    self.infer.resolve(expected),
-                    self.infer.resolve(found)
-                ),
-                pos,
-                def_idx: None,
-            }),
+            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                Err(Self::format_effect_mismatch(effect, origin, pos))
+            }
+            Err(UnifyError::Mismatch) => {
+                let re = self.infer.resolve_id(expected);
+                let rf = self.infer.resolve_id(found);
+                Err(TypeError {
+                    msg: format!(
+                        "expected {}, found {}",
+                        self.infer.arena.render_type(re),
+                        self.infer.arena.render_type(rf)
+                    ),
+                    pos,
+                    def_idx: None,
+                })
+            }
         }
     }
 
-    fn require(&mut self, ty: &Type, pos: Pos, want: Want) {
+    fn require(&mut self, ty: TypeId, pos: Pos, want: Want) {
         self.constraints.push(Constraint::Class(ClassConstraint {
-            ty: ty.clone(),
+            ty,
             pos,
             want,
             def_idx: self.current_def,
         }));
     }
 
-    fn scheme_free_vars(&self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
+    fn scheme_free_vars(&mut self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
         let mut vars = BTreeSet::new();
-        free_vars(&self.infer.resolve(&scheme.ty), &mut vars);
+        let rty = self.infer.resolve_id(scheme.ty);
+        self.infer.arena.free_vars_id(rty, &mut vars);
         for sc in &scheme.constraints {
-            free_vars(&self.infer.resolve(&sc.ty), &mut vars);
+            let rct = self.infer.resolve_id(sc.ty);
+            self.infer.arena.free_vars_id(rct, &mut vars);
         }
         for v in vars {
             if !scheme.quantified.contains(&v) {
@@ -1268,74 +821,116 @@ impl Checker<'_> {
         }
     }
 
-    fn env_free_vars(&self) -> BTreeSet<u32> {
+    fn env_free_vars(&mut self) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
-        for (_, _, scheme) in &self.vars {
-            self.scheme_free_vars(scheme, &mut out);
-        }
-        free_vars(&self.infer.resolve(&self.self_ty), &mut out);
-        for target in &self.recur_targets {
-            for t in &target.param_types {
-                free_vars(&self.infer.resolve(t), &mut out);
+        let slot_len = self.env.slots.len();
+        for i in 0..slot_len {
+            if let Some(scheme) = self.env.slots[i].clone() {
+                self.scheme_free_vars(&scheme, &mut out);
             }
+        }
+        let rself = self.infer.resolve_id(self.self_ty);
+        self.infer.arena.free_vars_id(rself, &mut out);
+        let target_tys: Vec<TypeId> = self
+            .recur_targets
+            .iter()
+            .flat_map(|t| t.param_types.iter().copied())
+            .collect();
+        for t in target_tys {
+            let rt = self.infer.resolve_id(t);
+            self.infer.arena.free_vars_id(rt, &mut out);
         }
         #[cfg(feature = "modules")]
-        for scheme in self.defs.values() {
-            self.scheme_free_vars(scheme, &mut out);
+        {
+            let def_schemes: Vec<Scheme> = self.defs.values().cloned().collect();
+            for scheme in &def_schemes {
+                self.scheme_free_vars(scheme, &mut out);
+            }
         }
+        let mut partial_tys = Vec::new();
         for c in &self.constraints {
             if let Constraint::Partial(p) = c {
-                free_vars(&self.infer.resolve(&p.target_ty), &mut out);
-                for bt in &p.bound_tys {
-                    free_vars(&self.infer.resolve(bt), &mut out);
-                }
-                free_vars(&self.infer.resolve(&p.result_ty), &mut out);
+                partial_tys.push(p.target_ty);
+                partial_tys.extend_from_slice(&p.bound_tys);
+                partial_tys.push(p.result_ty);
             }
+        }
+        for t in partial_tys {
+            let rt = self.infer.resolve_id(t);
+            self.infer.arena.free_vars_id(rt, &mut out);
         }
         out
     }
 
     fn check_open_class(
         &self,
-        t: &Type,
+        t: TypeId,
         want: Want,
         pos: Pos,
         allowed_open: &BTreeSet<u32>,
     ) -> Result<(), TypeError> {
         let _ = allowed_open;
-        let (ok, msg) = match (want, t) {
-            (Want::Num, Type::Var(_) | Type::Int | Type::Float) => (true, String::new()),
-            (Want::Num, _) => (false, format!("expected int or float, found {t}")),
+        let node = self.infer.arena.node(t);
+        let (ok, msg) = match (want, node) {
+            (Want::Num, TypeNode::Var(_) | TypeNode::Int | TypeNode::Float) => {
+                (true, String::new())
+            }
+            (Want::Num, _) => (
+                false,
+                format!(
+                    "expected int or float, found {}",
+                    self.infer.arena.render_type(t)
+                ),
+            ),
             (
                 Want::Ord,
-                Type::Var(_) | Type::Int | Type::Float | Type::Text | Type::Char | Type::Bool,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Bool,
             ) => (true, String::new()),
             (Want::Ord, _) => (
                 false,
-                format!("expected int, float, text, char or bool, found {t}"),
+                format!(
+                    "expected int, float, text, char or bool, found {}",
+                    self.infer.arena.render_type(t)
+                ),
             ),
-            (Want::Eq, _) if is_equatable_open(t) => (true, String::new()),
+            (Want::Eq, _) if is_equatable_open_id(&self.infer.arena, t) => (true, String::new()),
             (Want::Eq, _) => (
                 false,
-                format!("values of type {t} cannot be compared with `=` or `!=`"),
+                format!(
+                    "values of type {} cannot be compared with `=` or `!=`",
+                    self.infer.arena.render_type(t)
+                ),
             ),
-            (Want::Key(_), Type::Var(_) | Type::Int | Type::Text | Type::Bool | Type::Char) => {
-                (true, String::new())
-            }
+            (
+                Want::Key(_),
+                TypeNode::Var(_) | TypeNode::Int | TypeNode::Text | TypeNode::Bool | TypeNode::Char,
+            ) => (true, String::new()),
             (Want::Key(what), _) => (
                 false,
-                format!("{what} must be int, text, bool or char, found {t}"),
+                format!(
+                    "{what} must be int, text, bool or char, found {}",
+                    self.infer.arena.render_type(t)
+                ),
             ),
             #[cfg(feature = "io")]
-            (Want::BoundaryRecord, _) => match check_boundary_record_type(t, Some(allowed_open)) {
-                Ok(()) => (true, String::new()),
-                Err(msg) => (false, msg),
-            },
+            (Want::BoundaryRecord, _) => {
+                match check_boundary_record_type_id(&self.infer.arena, t, Some(allowed_open)) {
+                    Ok(()) => (true, String::new()),
+                    Err(msg) => (false, msg),
+                }
+            }
             #[cfg(feature = "io")]
-            (Want::AnyCommandValue, _) => match check_any_command_value_type(t) {
-                Ok(()) => (true, String::new()),
-                Err(msg) => (false, msg),
-            },
+            (Want::AnyCommandValue, _) => {
+                match check_any_command_value_type_id(&self.infer.arena, t) {
+                    Ok(()) => (true, String::new()),
+                    Err(msg) => (false, msg),
+                }
+            }
         };
         if !ok {
             return Err(TypeError {
@@ -1347,11 +942,13 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn scheme_free_effect_vars(&self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
+    fn scheme_free_effect_vars(&mut self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
         let mut vars = BTreeSet::new();
-        free_effect_vars(&self.infer.resolve(&scheme.ty), &mut vars);
+        let rty = self.infer.resolve_id(scheme.ty);
+        self.infer.arena.free_effect_vars_id(rty, &mut vars);
         for sc in &scheme.constraints {
-            free_effect_vars(&self.infer.resolve(&sc.ty), &mut vars);
+            let rct = self.infer.resolve_id(sc.ty);
+            self.infer.arena.free_effect_vars_id(rct, &mut vars);
         }
         for v in vars {
             if !scheme.quantified_effects.contains(&v) {
@@ -1360,33 +957,47 @@ impl Checker<'_> {
         }
     }
 
-    fn env_free_effect_vars(&self) -> BTreeSet<u32> {
+    fn env_free_effect_vars(&mut self) -> BTreeSet<u32> {
         let mut out = BTreeSet::new();
-        for (_, _, scheme) in &self.vars {
-            self.scheme_free_effect_vars(scheme, &mut out);
-        }
-        free_effect_vars(&self.infer.resolve(&self.self_ty), &mut out);
-        for target in &self.recur_targets {
-            for t in &target.param_types {
-                free_effect_vars(&self.infer.resolve(t), &mut out);
+        let slot_len = self.env.slots.len();
+        for i in 0..slot_len {
+            if let Some(scheme) = self.env.slots[i].clone() {
+                self.scheme_free_effect_vars(&scheme, &mut out);
             }
+        }
+        let rself = self.infer.resolve_id(self.self_ty);
+        self.infer.arena.free_effect_vars_id(rself, &mut out);
+        let target_tys: Vec<TypeId> = self
+            .recur_targets
+            .iter()
+            .flat_map(|t| t.param_types.iter().copied())
+            .collect();
+        for t in target_tys {
+            let rt = self.infer.resolve_id(t);
+            self.infer.arena.free_effect_vars_id(rt, &mut out);
         }
         #[cfg(feature = "modules")]
-        for scheme in self.defs.values() {
-            self.scheme_free_effect_vars(scheme, &mut out);
-        }
-        for c in &self.constraints {
-            if let Constraint::Partial(p) = c {
-                free_effect_vars(&self.infer.resolve(&p.target_ty), &mut out);
-                for bt in &p.bound_tys {
-                    free_effect_vars(&self.infer.resolve(bt), &mut out);
-                }
-                free_effect_vars(&self.infer.resolve(&p.result_ty), &mut out);
+        {
+            let def_schemes: Vec<Scheme> = self.defs.values().cloned().collect();
+            for scheme in &def_schemes {
+                self.scheme_free_effect_vars(scheme, &mut out);
             }
         }
-        if let Some(cur_eff) = self.cur_eff.as_deref() {
-            let cur = self.infer.resolve_effect_row(cur_eff);
-            if let Some(t) = cur.tail {
+        let mut partial_tys = Vec::new();
+        for c in &self.constraints {
+            if let Constraint::Partial(p) = c {
+                partial_tys.push(p.target_ty);
+                partial_tys.extend_from_slice(&p.bound_tys);
+                partial_tys.push(p.result_ty);
+            }
+        }
+        for t in partial_tys {
+            let rt = self.infer.resolve_id(t);
+            self.infer.arena.free_effect_vars_id(rt, &mut out);
+        }
+        if self.cur_eff != EffectRowId::PURE {
+            let cur = self.infer.resolve_effect_row_id(self.cur_eff);
+            if let Some(t) = self.infer.arena.effect_row(cur).tail {
                 out.insert(t);
             }
         }
@@ -1417,38 +1028,43 @@ impl Checker<'_> {
     #[cfg(feature = "modules")]
     fn expect_effects(
         &mut self,
-        allowed: &EffectRow,
-        found: &EffectRow,
+        allowed: EffectRowId,
+        found: EffectRowId,
         pos: Pos,
     ) -> Result<(), TypeError> {
-        match self.infer.check_effect_subset(found, allowed) {
+        match self.infer.check_effect_subset_id(found, allowed) {
             Ok(()) => Ok(()),
             Err(UnifyError::EffectMismatch { effect, origin }) => {
                 Err(Self::format_effect_mismatch(effect, origin, pos))
             }
-            Err(_) => Err(TypeError {
-                msg: format!(
-                    "effect mismatch: expected {}, found {}",
-                    self.infer.resolve_effect_row(allowed),
-                    self.infer.resolve_effect_row(found)
-                ),
-                pos,
-                def_idx: None,
-            }),
+            Err(_) => {
+                let ra = self.infer.resolve_effect_row_id(allowed);
+                let rf = self.infer.resolve_effect_row_id(found);
+                Err(TypeError {
+                    msg: format!(
+                        "effect mismatch: expected {}, found {}",
+                        self.infer.arena.render_effect_row(ra),
+                        self.infer.arena.render_effect_row(rf)
+                    ),
+                    pos,
+                    def_idx: None,
+                })
+            }
         }
     }
 
-    fn add_effect(&mut self, eff: &EffectRow, pos: Pos) -> Result<(), TypeError> {
-        if eff.is_pure() {
+    fn add_effect(&mut self, eff: EffectRowId, pos: Pos) -> Result<(), TypeError> {
+        if eff == EffectRowId::PURE {
             return Ok(());
         }
-        let Some(cur) = self.cur_eff.as_deref() else {
-            self.cur_eff = self.infer.flatten_effect_row(eff).into_fn_eff();
+        if self.cur_eff == EffectRowId::PURE {
+            let flat = self.infer.flatten_effect_row_id(eff);
+            self.cur_eff = self.infer.arena.intern_effect_row(flat);
             return Ok(());
-        };
-        match self.infer.union_effect_rows(cur, eff) {
+        }
+        match self.infer.union_effect_rows_id(self.cur_eff, eff) {
             Ok(merged) => {
-                self.cur_eff = merged.into_fn_eff();
+                self.cur_eff = merged;
                 Ok(())
             }
             Err(UnifyError::EffectMismatch { effect, origin }) => {
@@ -1462,16 +1078,16 @@ impl Checker<'_> {
         }
     }
 
-    fn instantiate(&mut self, scheme: &Scheme, pos: Pos) -> Type {
+    fn instantiate(&mut self, scheme: &Scheme, pos: Pos) -> TypeId {
         self.instantiate_with_map(scheme, pos).0
     }
 
-    fn instantiate_with_map(&mut self, scheme: &Scheme, pos: Pos) -> (Type, BTreeMap<u32, u32>) {
+    fn instantiate_with_map(&mut self, scheme: &Scheme, pos: Pos) -> (TypeId, BTreeMap<u32, u32>) {
         if scheme.quantified.is_empty()
             && scheme.quantified_effects.is_empty()
             && scheme.constraints.is_empty()
         {
-            return (scheme.ty.clone(), BTreeMap::new());
+            return (scheme.ty, BTreeMap::new());
         }
         let mut fresh_map = BTreeMap::new();
         for &q in &scheme.quantified {
@@ -1481,20 +1097,25 @@ impl Checker<'_> {
         for &q in &scheme.quantified_effects {
             eff_map.insert(q, self.infer.fresh_effect_var());
         }
-        let inst_ty = substitute_vars_and_effects(&scheme.ty, &fresh_map, &eff_map);
+        let inst_ty = self
+            .infer
+            .arena
+            .substitute_id(scheme.ty, &fresh_map, &eff_map);
         for sc in &scheme.constraints {
-            let inst_c_ty = substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map);
-            self.require(&inst_c_ty, pos, sc.want);
+            let inst_c_ty = self.infer.arena.substitute_id(sc.ty, &fresh_map, &eff_map);
+            self.require(inst_c_ty, pos, sc.want);
         }
         (inst_ty, fresh_map)
     }
 
-    fn generalize_let(&mut self, ty: &Type, c_mark: usize) -> Result<Scheme, TypeError> {
-        let resolved = self.infer.resolve(ty);
+    fn generalize_let(&mut self, ty: TypeId, c_mark: usize) -> Result<Scheme, TypeError> {
+        let resolved = self.infer.resolve_id(ty);
         let mut ty_vars = BTreeSet::new();
-        free_vars(&resolved, &mut ty_vars);
+        self.infer.arena.free_vars_id(resolved, &mut ty_vars);
         let mut ty_eff_vars = BTreeSet::new();
-        free_effect_vars(&resolved, &mut ty_eff_vars);
+        self.infer
+            .arena
+            .free_effect_vars_id(resolved, &mut ty_eff_vars);
         if ty_vars.is_empty() && ty_eff_vars.is_empty() {
             return Ok(Scheme::mono(resolved));
         }
@@ -1518,9 +1139,9 @@ impl Checker<'_> {
             match c {
                 Constraint::Partial(p) => self.constraints.push(Constraint::Partial(p)),
                 Constraint::Class(cl) => {
-                    let rt = self.infer.resolve(&cl.ty);
+                    let rt = self.infer.resolve_id(cl.ty);
                     let mut c_vars = BTreeSet::new();
-                    free_vars(&rt, &mut c_vars);
+                    self.infer.arena.free_vars_id(rt, &mut c_vars);
                     pending.push((cl, rt, c_vars));
                 }
             }
@@ -1532,7 +1153,7 @@ impl Checker<'_> {
             let mut grew = false;
             for (cl, rt, c_vars) in pending {
                 if c_vars.iter().any(|v| quantified.contains(v)) {
-                    self.check_open_class(&rt, cl.want, cl.pos, &allowed_open)?;
+                    self.check_open_class(rt, cl.want, cl.pos, &allowed_open)?;
                     for v in c_vars {
                         if !env_vars.contains(&v) && quantified.insert(v) {
                             allowed_open.insert(v);
@@ -1563,24 +1184,36 @@ impl Checker<'_> {
         })
     }
 
-    fn resolve_effectful_lambdas(&self) -> EffectfulLambdas {
-        let mut out = EffectfulLambdas::new();
-        for (ptr, eff) in &self.lambda_effs {
-            let resolved = self.infer.resolve_effect_row(eff);
-            if resolved.io || !resolved.fails.is_empty() {
-                out.insert(*ptr);
+    fn resolve_effectful_sites(&mut self) -> (BTreeSet<LambdaId>, BTreeSet<ExprId>) {
+        let mut lambdas = BTreeSet::new();
+        let mut partials = BTreeSet::new();
+        let sites = std::mem::take(&mut self.lambda_effs);
+        for (site, eff) in sites {
+            let resolved_id = self.infer.resolve_effect_row_id(eff);
+            let row = self.infer.arena.effect_row(resolved_id);
+            if row.io || !row.fails.is_empty() {
+                match site {
+                    EffectSite::Lambda(id) => {
+                        lambdas.insert(id);
+                    }
+                    EffectSite::PartialCall(id) => {
+                        partials.insert(id);
+                    }
+                }
             }
         }
-        out
+        (lambdas, partials)
     }
 
     #[cfg(feature = "modules")]
     fn generalize_scc(
         &mut self,
-        defs: &[(Arc<str>, Arc<Lambda>)],
-        group_tys: &[(usize, Type)],
-        #[cfg(feature = "io")] rigid_row_maps: &[(Arc<str>, BTreeMap<u32, u32>)],
+        defs: &[(Arc<str>, LambdaId)],
+        def_name_ids: &[Option<StrId>],
+        group_tys: &[(usize, TypeId)],
+        #[cfg(feature = "io")] rigid_row_maps: &[(StrId, BTreeMap<u32, u32>)],
         c_mark: usize,
+        final_schemes: &mut [Option<Scheme>],
     ) -> Result<(), TypeError> {
         let tail = self.constraints.split_off(c_mark);
         let mut partials = Vec::new();
@@ -1595,10 +1228,10 @@ impl Checker<'_> {
 
         let mut scc_vars = BTreeSet::new();
         let mut resolved_tys = Vec::with_capacity(group_tys.len());
-        for (idx, tv) in group_tys {
-            let rt = self.infer.resolve(tv);
-            free_vars(&rt, &mut scc_vars);
-            resolved_tys.push((*idx, rt));
+        for &(idx, tv) in group_tys {
+            let rt = self.infer.resolve_id(tv);
+            self.infer.arena.free_vars_id(rt, &mut scc_vars);
+            resolved_tys.push((idx, rt));
         }
 
         #[cfg(feature = "io")]
@@ -1610,32 +1243,37 @@ impl Checker<'_> {
                 let mut next = Vec::new();
                 for cl in worklist {
                     if matches!(cl.want, Want::BoundaryRecord | Want::AnyCommandValue) {
-                        let rt = self.infer.resolve(&cl.ty);
+                        let rt = self.infer.resolve_id(cl.ty);
                         let mut c_vars = BTreeSet::new();
-                        free_vars(&rt, &mut c_vars);
+                        self.infer.arena.free_vars_id(rt, &mut c_vars);
                         let mut handled = false;
-                        for (def_name, row_map) in rigid_row_maps {
+                        for (def_name_id, row_map) in rigid_row_maps {
                             if c_vars.iter().any(|v| row_map.contains_key(v)) {
                                 let allowed: BTreeSet<u32> = row_map.keys().copied().collect();
-                                self.check_open_class(&rt, cl.want, cl.pos, &allowed)
+                                self.check_open_class(rt, cl.want, cl.pos, &allowed)
                                     .map_err(|e| e.with_def_opt(cl.def_idx))?;
                                 let mapped =
-                                    substitute_vars_and_effects(&rt, row_map, &BTreeMap::new());
-                                if !contains_skolem(&mapped)
-                                    && !self.infer.contains_rigid_row(&mapped)
+                                    self.infer
+                                        .arena
+                                        .substitute_id(rt, row_map, &BTreeMap::new());
+                                if !self.infer.arena.contains_skolem_id(mapped)
+                                    && !self.infer.contains_rigid_row_id(mapped)
                                 {
                                     let added = {
                                         let scheme =
-                                            self.defs.get_mut(def_name).expect("sig scheme");
-                                        let dup = scheme
-                                            .constraints
-                                            .iter()
-                                            .any(|sc| sc.want == cl.want && sc.ty == mapped);
+                                            self.defs.get_mut(def_name_id).expect("sig scheme");
+                                        let dup = scheme.constraints.iter().any(|sc| {
+                                            sc.want == cl.want
+                                                && self
+                                                    .infer
+                                                    .arena
+                                                    .types_structurally_eq(sc.ty, mapped)
+                                        });
                                         if dup {
                                             false
                                         } else {
                                             scheme.constraints.push(SchemeConstraint {
-                                                ty: mapped.clone(),
+                                                ty: mapped,
                                                 want: cl.want,
                                             });
                                             true
@@ -1643,13 +1281,14 @@ impl Checker<'_> {
                                     };
                                     if added {
                                         for inst in &self.sig_insts {
-                                            if inst.callee == *def_name {
+                                            if inst.callee == *def_name_id {
+                                                let subbed = self.infer.arena.substitute_id(
+                                                    mapped,
+                                                    &inst.fmap,
+                                                    &BTreeMap::new(),
+                                                );
                                                 next.push(ClassConstraint {
-                                                    ty: substitute_vars_and_effects(
-                                                        &mapped,
-                                                        &inst.fmap,
-                                                        &BTreeMap::new(),
-                                                    ),
+                                                    ty: subbed,
                                                     pos: inst.pos,
                                                     want: cl.want,
                                                     def_idx: inst.def_idx,
@@ -1673,14 +1312,14 @@ impl Checker<'_> {
         #[cfg(not(feature = "io"))]
         let remaining_classes = classes;
 
-        let mut open_classes: Vec<(Type, Want, BTreeSet<u32>)> = Vec::new();
+        let mut open_classes: Vec<(TypeId, Want, BTreeSet<u32>)> = Vec::new();
         let mut closed_classes = Vec::new();
         for cl in remaining_classes {
-            let rt = self.infer.resolve(&cl.ty);
+            let rt = self.infer.resolve_id(cl.ty);
             let mut c_vars = BTreeSet::new();
-            free_vars(&rt, &mut c_vars);
+            self.infer.arena.free_vars_id(rt, &mut c_vars);
             if c_vars.iter().any(|v| scc_vars.contains(v)) {
-                self.check_open_class(&rt, cl.want, cl.pos, &scc_vars)
+                self.check_open_class(rt, cl.want, cl.pos, &scc_vars)
                     .map_err(|e| e.with_def_opt(cl.def_idx))?;
                 open_classes.push((rt, cl.want, c_vars));
             } else {
@@ -1690,60 +1329,67 @@ impl Checker<'_> {
         self.settle_classes(closed_classes)?;
 
         for (idx, rt) in resolved_tys {
-            let (name, lambda) = &defs[idx];
-            if let Type::Fn(params, ret, Some(eff)) = &rt {
-                if let Some(tail) = eff.tail {
+            let (name, lam_id) = &defs[idx];
+            if let TypeNode::Fn {
+                start,
+                args_len,
+                eff,
+            } = self.infer.arena.node(rt)
+            {
+                if let Some(tail) = self.infer.arena.effect_row(eff).tail {
                     if !self.infer.is_rigid_effect_row(tail) {
                         let mut param_ret_effs = BTreeSet::new();
-                        for p in params {
-                            free_effect_vars(p, &mut param_ret_effs);
+                        let slice: Vec<TypeId> =
+                            self.infer.arena.type_slice(start, args_len + 1).to_vec();
+                        for t in slice {
+                            self.infer.arena.free_effect_vars_id(t, &mut param_ret_effs);
                         }
-                        free_effect_vars(ret, &mut param_ret_effs);
                         if !param_ret_effs.contains(&tail) {
                             self.infer.close_effect_var(tail);
                         }
                     }
                 }
             }
-            let rt = self.infer.resolve(&rt);
-            if contains_skolem(&rt) || self.infer.contains_rigid_row(&rt) {
+            let rt = self.infer.resolve_id(rt);
+            if self.infer.arena.contains_skolem_id(rt) || self.infer.contains_rigid_row_id(rt) {
                 return Err(TypeError {
                     msg: format!(
                         "rigid type variable escaped into `{name}`; add a `defsig` for `{name}`"
                     ),
-                    pos: lambda.pos,
+                    pos: self.ir.lambda(*lam_id).pos,
                     def_idx: Some(idx),
                 });
             }
             let mut q = BTreeSet::new();
-            free_vars(&rt, &mut q);
+            self.infer.arena.free_vars_id(rt, &mut q);
             let mut qe = BTreeSet::new();
-            free_effect_vars(&rt, &mut qe);
+            self.infer.arena.free_effect_vars_id(rt, &mut qe);
             let mut my_constraints = Vec::new();
             for (cty, want, c_vars) in &open_classes {
                 if c_vars.iter().any(|v| q.contains(v)) {
                     q.extend(c_vars.iter().copied());
                     my_constraints.push(SchemeConstraint {
-                        ty: cty.clone(),
+                        ty: *cty,
                         want: *want,
                     });
                 }
             }
-            self.defs.insert(
-                Arc::clone(name),
-                Scheme {
-                    quantified: q,
-                    quantified_effects: qe,
-                    constraints: my_constraints,
-                    ty: rt,
-                },
-            );
+            let scheme = Scheme {
+                quantified: q,
+                quantified_effects: qe,
+                constraints: my_constraints,
+                ty: rt,
+            };
+            if let Some(nid) = def_name_ids[idx] {
+                self.defs.insert(nid, scheme.clone());
+            }
+            final_schemes[idx] = Some(scheme);
         }
         Ok(())
     }
 
     #[cfg(feature = "modules")]
-    fn instantiate_for_export(&mut self, scheme: &Scheme, pos: Pos) -> Result<Type, TypeError> {
+    fn instantiate_for_export(&mut self, scheme: &Scheme, pos: Pos) -> Result<TypeId, TypeError> {
         let _ = pos;
         let mut fresh_map = BTreeMap::new();
         for &q in &scheme.quantified {
@@ -1753,19 +1399,23 @@ impl Checker<'_> {
         for &q in &scheme.quantified_effects {
             eff_map.insert(q, self.infer.fresh_effect_var());
         }
-        let inst_ty = substitute_vars_and_effects(&scheme.ty, &fresh_map, &eff_map);
+        let inst_ty = self
+            .infer
+            .arena
+            .substitute_id(scheme.ty, &fresh_map, &eff_map);
         for sc in &scheme.constraints {
             if matches!(sc.want, Want::Num | Want::Ord) {
-                let ct = self
-                    .infer
-                    .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
-                if matches!(ct, Type::Var(_)) {
-                    let _ = self.infer.unify(&ct, &Type::Int);
+                let subbed = self.infer.arena.substitute_id(sc.ty, &fresh_map, &eff_map);
+                let ct = self.infer.resolve_id(subbed);
+                if matches!(self.infer.arena.node(ct), TypeNode::Var(_)) {
+                    let _ = self.infer.unify_id(ct, TypeId::INT);
                 }
             }
         }
-        let resolved = self.infer.resolve(&inst_ty);
-        if contains_skolem(&resolved) || self.infer.contains_rigid_row(&resolved) {
+        let resolved = self.infer.resolve_id(inst_ty);
+        if self.infer.arena.contains_skolem_id(resolved)
+            || self.infer.contains_rigid_row_id(resolved)
+        {
             return Err(TypeError {
                 msg: "rigid type variable escaped into exported signature".to_string(),
                 pos,
@@ -1775,14 +1425,15 @@ impl Checker<'_> {
         #[cfg(feature = "io")]
         {
             let mut export_vars = BTreeSet::new();
-            free_vars(&resolved, &mut export_vars);
+            self.infer.arena.free_vars_id(resolved, &mut export_vars);
             for sc in &scheme.constraints {
                 match sc.want {
                     Want::BoundaryRecord => {
-                        let ct = self
-                            .infer
-                            .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
-                        if let Err(msg) = check_boundary_record_type(&ct, Some(&export_vars)) {
+                        let subbed = self.infer.arena.substitute_id(sc.ty, &fresh_map, &eff_map);
+                        let ct = self.infer.resolve_id(subbed);
+                        if let Err(msg) =
+                            check_boundary_record_type_id(&self.infer.arena, ct, Some(&export_vars))
+                        {
                             return Err(TypeError {
                                 msg,
                                 pos,
@@ -1791,10 +1442,9 @@ impl Checker<'_> {
                         }
                     }
                     Want::AnyCommandValue => {
-                        let ct = self
-                            .infer
-                            .resolve(&substitute_vars_and_effects(&sc.ty, &fresh_map, &eff_map));
-                        if let Err(msg) = check_any_command_value_type(&ct) {
+                        let subbed = self.infer.arena.substitute_id(sc.ty, &fresh_map, &eff_map);
+                        let ct = self.infer.resolve_id(subbed);
+                        if let Err(msg) = check_any_command_value_type_id(&self.infer.arena, ct) {
                             return Err(TypeError {
                                 msg,
                                 pos,
@@ -1846,66 +1496,88 @@ impl Checker<'_> {
             let mut next = Vec::new();
             let mut progress = false;
             for pc in pending {
-                let target = self.infer.shallow(&pc.target_ty);
-                let result = self.infer.shallow(&pc.result_ty);
-                match (target, result) {
-                    (Type::Fn(params, ret, eff), _) => {
+                let target = self.infer.shallow_id(pc.target_ty);
+                let result = self.infer.shallow_id(pc.result_ty);
+                match (self.infer.arena.node(target), self.infer.arena.node(result)) {
+                    (
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff,
+                        },
+                        _,
+                    ) => {
+                        let slice = self.infer.arena.type_slice(start, args_len + 1);
+                        let params = slice[..args_len as usize].to_vec();
+                        let ret = slice[args_len as usize];
                         let inferred_res = self
                             .apply_partial_target(
                                 pc.call_id,
                                 &params,
-                                *ret,
-                                eff.map_or_else(EffectRow::pure, |e| *e),
+                                ret,
+                                eff,
                                 &pc.bound_tys,
                                 &pc.bound_pos,
                                 pc.pos,
                             )
                             .map_err(|e| e.with_def_opt(pc.def_idx))?;
-                        self.expect(&pc.result_ty, &inferred_res, pc.pos)
+                        self.expect(pc.result_ty, inferred_res, pc.pos)
                             .map_err(|e| e.with_def_opt(pc.def_idx))?;
                         progress = true;
                     }
-                    (Type::Var(_), Type::Fn(rem_params, ret, eff)) => {
-                        if rem_params.is_empty() {
+                    (
+                        TypeNode::Var(_),
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff,
+                        },
+                    ) => {
+                        if args_len == 0 {
                             return Err(TypeError {
                                 msg: "`partial` result must take at least 1 argument; use `(fn [] ...)` for a 0-argument function".to_string(),
                                 pos: pc.pos,
                                 def_idx: pc.def_idx,
                             });
                         }
-                        let remaining = u16::try_from(rem_params.len()).map_err(|_| TypeError {
+                        let remaining = u16::try_from(args_len).map_err(|_| TypeError {
                             msg: "`partial` remaining arity exceeds maximum".to_string(),
                             pos: pc.pos,
                             def_idx: pc.def_idx,
                         })?;
+                        let slice = self.infer.arena.type_slice(start, args_len + 1);
+                        let rem_params = &slice[..args_len as usize];
+                        let ret = slice[args_len as usize];
                         let mut full_params =
                             Vec::with_capacity(pc.bound_tys.len() + rem_params.len());
-                        full_params.extend(pc.bound_tys);
-                        full_params.extend(rem_params);
-                        let target_fn = Type::Fn(full_params, ret, eff);
-                        self.expect(&pc.target_ty, &target_fn, pc.pos)
+                        full_params.extend_from_slice(&pc.bound_tys);
+                        full_params.extend_from_slice(rem_params);
+                        let target_fn = self.infer.arena.intern_fn(&full_params, ret, eff);
+                        self.expect(pc.target_ty, target_fn, pc.pos)
                             .map_err(|e| e.with_def_opt(pc.def_idx))?;
                         self.partial_arities.insert(pc.call_id, remaining);
                         progress = true;
                     }
-                    (Type::Var(_), Type::Var(_)) => {
+                    (TypeNode::Var(_), TypeNode::Var(_)) => {
                         next.push(pc);
                     }
-                    (Type::Var(_), other) => {
+                    (TypeNode::Var(_), _) => {
+                        let resolved = self.infer.resolve_id(result);
                         return Err(TypeError {
                             msg: format!(
                                 "`partial` returns a function, found {}",
-                                self.infer.resolve(&other)
+                                self.infer.arena.render_type(resolved)
                             ),
                             pos: pc.pos,
                             def_idx: pc.def_idx,
                         });
                     }
-                    (other, _) => {
+                    (_, _) => {
+                        let resolved = self.infer.resolve_id(target);
                         return Err(TypeError {
                             msg: format!(
                                 "`partial` expects a function, found {}",
-                                self.infer.resolve(&other)
+                                self.infer.arena.render_type(resolved)
                             ),
                             pos: pc.target_pos,
                             def_idx: pc.def_idx,
@@ -1926,43 +1598,65 @@ impl Checker<'_> {
     }
 
     fn settle_class(&mut self, c: ClassConstraint) -> Result<(), TypeError> {
-        let t = self.infer.resolve(&c.ty);
-        let (ok, msg) = match (&c.want, &t) {
-            (Want::Num | Want::Ord, Type::Var(_)) => {
-                let _ = self.infer.unify(&t, &Type::Int);
+        let t = self.infer.resolve_id(c.ty);
+        let node = self.infer.arena.node(t);
+        let (ok, msg) = match (c.want, node) {
+            (Want::Num | Want::Ord, TypeNode::Var(_)) => {
+                let _ = self.infer.unify_id(t, TypeId::INT);
                 (true, String::new())
             }
-            (Want::Num, Type::Int | Type::Float) => (true, String::new()),
-            (Want::Num, _) => (false, format!("expected int or float, found {t}")),
-            (Want::Ord, Type::Int | Type::Float | Type::Text | Type::Char | Type::Bool) => {
-                (true, String::new())
-            }
+            (Want::Num, TypeNode::Int | TypeNode::Float) => (true, String::new()),
+            (Want::Num, _) => (
+                false,
+                format!(
+                    "expected int or float, found {}",
+                    self.infer.arena.render_type(t)
+                ),
+            ),
+            (
+                Want::Ord,
+                TypeNode::Int | TypeNode::Float | TypeNode::Text | TypeNode::Char | TypeNode::Bool,
+            ) => (true, String::new()),
             (Want::Ord, _) => (
                 false,
-                format!("expected int, float, text, char or bool, found {t}"),
+                format!(
+                    "expected int, float, text, char or bool, found {}",
+                    self.infer.arena.render_type(t)
+                ),
             ),
-            (Want::Eq, _) if is_equatable(&t) => (true, String::new()),
+            (Want::Eq, _) if is_equatable_id(&self.infer.arena, t) => (true, String::new()),
             (Want::Eq, _) => (
                 false,
-                format!("values of type {t} cannot be compared with `=` or `!=`"),
+                format!(
+                    "values of type {} cannot be compared with `=` or `!=`",
+                    self.infer.arena.render_type(t)
+                ),
             ),
-            (Want::Key(_), Type::Var(_) | Type::Int | Type::Text | Type::Bool | Type::Char) => {
-                (true, String::new())
-            }
+            (
+                Want::Key(_),
+                TypeNode::Var(_) | TypeNode::Int | TypeNode::Text | TypeNode::Bool | TypeNode::Char,
+            ) => (true, String::new()),
             (Want::Key(what), _) => (
                 false,
-                format!("{what} must be int, text, bool or char, found {t}"),
+                format!(
+                    "{what} must be int, text, bool or char, found {}",
+                    self.infer.arena.render_type(t)
+                ),
             ),
             #[cfg(feature = "io")]
-            (Want::BoundaryRecord, _) => match check_boundary_record_type(&t, None) {
-                Ok(()) => (true, String::new()),
-                Err(msg) => (false, msg),
-            },
+            (Want::BoundaryRecord, _) => {
+                match check_boundary_record_type_id(&self.infer.arena, t, None) {
+                    Ok(()) => (true, String::new()),
+                    Err(msg) => (false, msg),
+                }
+            }
             #[cfg(feature = "io")]
-            (Want::AnyCommandValue, _) => match check_any_command_value_type(&t) {
-                Ok(()) => (true, String::new()),
-                Err(msg) => (false, msg),
-            },
+            (Want::AnyCommandValue, _) => {
+                match check_any_command_value_type_id(&self.infer.arena, t) {
+                    Ok(()) => (true, String::new()),
+                    Err(msg) => (false, msg),
+                }
+            }
         };
         if !ok {
             return Err(TypeError {
@@ -1974,187 +1668,1455 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn expr(&mut self, e: &Expr) -> Result<Type, TypeError> {
-        let (ty, _) = self.expr_in(e, false)?;
-        Ok(ty)
+    fn resolve_hint(&mut self, hint: HintId) -> Result<TypeId, TypeError> {
+        let alias_ir = self.aliases.ir();
+        let resolved = self.aliases.resolved();
+        let (arena, mut alloc) = self.infer.split_arena_var_alloc();
+        resolve_hint_into_arena(
+            self.ir,
+            alias_ir,
+            resolved,
+            hint,
+            arena,
+            &mut self.closed_alias_memo,
+            &mut || alloc.fresh_var(),
+        )
+        .map_err(|d| TypeError {
+            msg: d.message,
+            pos: d.pos.unwrap_or_default(),
+            def_idx: None,
+        })
     }
 
-    fn expr_in(&mut self, e: &Expr, in_tail: bool) -> Result<(Type, bool), TypeError> {
-        match &e.kind {
-            Kind::Int(_) => Ok((Type::Int, true)),
-            Kind::Float(_) => Ok((Type::Float, true)),
-            Kind::Bool(_) => Ok((Type::Bool, true)),
-            Kind::Unit => Ok((Type::Unit, true)),
-            Kind::Text(_) => Ok((Type::Text, true)),
-            Kind::Char(_) => Ok((Type::Char, true)),
-            Kind::Nil => Ok((Type::Option(Box::new(self.infer.fresh())), true)),
-            Kind::Var(name, origin) => Ok((self.var(name, *origin, e.pos)?, true)),
-            Kind::If(c, t, f) => self.if_expr(c, t, f, in_tail),
-            Kind::Cond(clauses, default) => self.cond_expr(clauses, default, in_tail),
-            Kind::Let(binds, body) => self.let_expr(binds, body, in_tail),
-            Kind::Loop(binds, body) => self.loop_expr(binds, body, e.pos),
-            Kind::Recur(args) => self.recur_expr(args, in_tail, e.pos),
-            Kind::Match(scrutinee, arms) => self.match_expr(scrutinee, arms, e.pos, in_tail),
-            Kind::Fail(inner) => self.fail_expr(inner, e.pos),
-            Kind::Recover(body, arms) => self.recover_expr(body, arms, e.pos, in_tail),
-            Kind::Finally(body, cleanup) => self.finally_expr(body, cleanup),
-            Kind::Try(inner) => self.try_expr(inner, e.pos),
-            Kind::Call(items) => Ok((self.call(e, items, e.pos)?, true)),
-            Kind::List(items) => {
-                let elem = self.elements(items)?;
-                Ok((Type::List(Box::new(elem)), true))
+    fn resolve_enum(&mut self, enum_id: crate::ir::EnumId) -> Result<TypeId, TypeError> {
+        let alias_ir = self.aliases.ir();
+        let resolved = self.aliases.resolved();
+        let (arena, mut alloc) = self.infer.split_arena_var_alloc();
+        resolve_enum_into_arena(
+            self.ir,
+            alias_ir,
+            resolved,
+            enum_id,
+            arena,
+            &mut self.closed_alias_memo,
+            &mut || alloc.fresh_var(),
+        )
+        .map_err(|d| TypeError {
+            msg: d.message,
+            pos: d.pos.unwrap_or_default(),
+            def_idx: None,
+        })
+    }
+
+    fn infer_lambda(&mut self, lam_id: LambdaId) -> Result<TypeId, TypeError> {
+        let mut stack = Vec::new();
+        let mut vals = Vec::new();
+        self.push_lambda_frame(
+            lam_id,
+            #[cfg(feature = "modules")]
+            None,
+            &mut stack,
+        );
+        self.run_expr_machine(&mut stack, &mut vals)?;
+        Ok(vals.pop().expect("lambda result").0)
+    }
+
+    #[cfg(feature = "modules")]
+    fn infer_lambda_with_sig(
+        &mut self,
+        lam_id: LambdaId,
+        sig_params: Vec<TypeId>,
+        sig_ret: TypeId,
+        sig_eff: EffectRowId,
+    ) -> Result<(), TypeError> {
+        let mut stack = Vec::new();
+        let mut vals = Vec::new();
+        self.push_lambda_frame(lam_id, Some((sig_params, sig_ret, sig_eff)), &mut stack);
+        self.run_expr_machine(&mut stack, &mut vals)?;
+        let _ = vals.pop();
+        Ok(())
+    }
+
+    fn push_lambda_frame(
+        &mut self,
+        lam_id: LambdaId,
+        #[cfg(feature = "modules")] sig: Option<(Vec<TypeId>, TypeId, EffectRowId)>,
+        stack: &mut Vec<ExprFrame>,
+    ) {
+        let lam = self.ir.lambda(lam_id);
+        let ir_params = self.ir.param_slice(lam.params_start, lam.params_len);
+        let env_mark = self.env.mark();
+        let mut params = Vec::with_capacity(ir_params.len());
+        #[cfg(feature = "modules")]
+        let sig_check = if let Some((sig_params, sig_ret, sig_eff)) = sig {
+            for (p, st) in ir_params.iter().zip(sig_params) {
+                self.env.bind(p.name, p.origin, Scheme::mono(st));
+                params.push(st);
             }
-            Kind::Set(items) => {
-                let elem = self.elements(items)?;
-                self.require(&elem, e.pos, Want::Key("set members"));
-                Ok((Type::Set(Box::new(elem)), true))
+            Some(LambdaSigCheck { sig_ret, sig_eff })
+        } else {
+            for p in ir_params {
+                let t = self.infer.fresh_id();
+                self.env.bind(p.name, p.origin, Scheme::mono(t));
+                params.push(t);
             }
-            Kind::Map(pairs) => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                for (key, value) in pairs {
-                    let kt = self.expr(key)?;
-                    self.expect(&k, &kt, key.pos)?;
-                    let vt = self.expr(value)?;
-                    self.expect(&v, &vt, value.pos)?;
-                }
-                self.require(&k, e.pos, Want::Key("map keys"));
-                Ok((Type::Map(Box::new(k), Box::new(v)), true))
-            }
-            Kind::Record(fields) => {
-                let mut field_types = BTreeMap::new();
-                for (name, val) in fields {
-                    let vt = self.expr(val)?;
-                    field_types.insert(Arc::clone(name), vt);
-                }
-                Ok((Type::Record(field_types, None), true))
-            }
-            Kind::GetField(rec, field) => {
-                let rec_ty = self.expr(rec)?;
-                let val_ty = self.infer.fresh();
-                let tail = self.infer.fresh_var();
-                let mut req = BTreeMap::new();
-                req.insert(Arc::clone(field), val_ty.clone());
-                let want = Type::Record(req, Some(tail));
-                self.expect(&want, &rec_ty, rec.pos)?;
-                Ok((val_ty, true))
-            }
-            Kind::SetFields(rec, updates) => {
-                let rec_ty = self.expr(rec)?;
-                let mut req = BTreeMap::new();
-                let mut val_tys = Vec::with_capacity(updates.len());
-                for (field, val) in updates {
-                    let vt = self.expr(val)?;
-                    let expected_ty = self.infer.fresh();
-                    req.insert(Arc::clone(field), expected_ty.clone());
-                    val_tys.push((expected_ty, vt, val.pos));
-                }
-                let tail = self.infer.fresh_var();
-                let want = Type::Record(req, Some(tail));
-                self.expect(&want, &rec_ty, rec.pos)?;
-                for (expected_ty, vt, vpos) in val_tys {
-                    self.expect(&expected_ty, &vt, vpos)?;
-                }
-                Ok((rec_ty, true))
-            }
-            Kind::UpdateField(rec, field, func) => {
-                let rec_ty = self.expr(rec)?;
-                let field_ty = self.infer.fresh();
-                let tail = self.infer.fresh_var();
-                let mut req = BTreeMap::new();
-                req.insert(Arc::clone(field), field_ty.clone());
-                let want = Type::Record(req, Some(tail));
-                self.expect(&want, &rec_ty, rec.pos)?;
-                let func_ty = self.expr(func)?;
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                let expected_fn = Type::Fn(
-                    vec![field_ty.clone()],
-                    Box::new(field_ty),
-                    eff.clone().into_fn_eff(),
-                );
-                self.expect(&expected_fn, &func_ty, func.pos)?;
-                self.add_effect(&eff, func.pos)?;
-                Ok((rec_ty, true))
-            }
-            Kind::Tuple(items) => {
-                let mut tys = Vec::with_capacity(items.len());
-                for item in items {
-                    tys.push(self.expr(item)?);
-                }
-                Ok((Type::Tuple(tys), true))
-            }
-            Kind::Variant {
-                enum_name,
-                tag,
-                variants,
-                payload,
-            } => {
-                let variant_types = hint_enum_variants(&mut self.infer, variants);
-                match (variant_types.get(tag), payload) {
-                    (Some(Some(expected)), Some(expr)) => {
-                        let actual = self.expr(expr)?;
-                        self.expect(expected, &actual, expr.pos)?;
-                    }
-                    (Some(None), None) => {}
-                    (Some(Some(_)), None) => {
-                        return Err(TypeError {
-                            msg: format!("variant `{enum_name}/{tag}` requires a payload"),
-                            pos: e.pos,
-                            def_idx: None,
-                        });
-                    }
-                    (Some(None), Some(expr)) => {
-                        return Err(TypeError {
-                            msg: format!("variant `{enum_name}/{tag}` takes no payload"),
-                            pos: expr.pos,
-                            def_idx: None,
-                        });
-                    }
-                    (None, _) => {
-                        return Err(TypeError {
-                            msg: format!("unknown variant `{enum_name}/{tag}`"),
-                            pos: e.pos,
-                            def_idx: None,
-                        });
-                    }
-                }
-                Ok((Type::Enum(Arc::clone(enum_name), variant_types), true))
-            }
-            Kind::Lambda(def) => Ok((self.lambda(def)?, true)),
+            None
+        };
+        #[cfg(not(feature = "modules"))]
+        for p in ir_params {
+            let t = self.infer.fresh_id();
+            self.env.bind(p.name, p.origin, Scheme::mono(t));
+            params.push(t);
         }
+        self.recur_targets.push(RecurTarget {
+            param_types: params.clone(),
+            is_fn: true,
+            used: false,
+        });
+        let prev_try = self.fn_try_used.replace(false);
+        let prev_eff = std::mem::replace(&mut self.cur_eff, EffectRowId::PURE);
+        stack.push(ExprFrame::LambdaAfterBody(Box::new(LambdaState {
+            lam_id,
+            env_mark,
+            params,
+            prev_try,
+            prev_eff,
+            #[cfg(feature = "modules")]
+            sig_check,
+        })));
+        stack.push(ExprFrame::EnterExpr(lam.body, true));
     }
 
-    fn elements(&mut self, items: &[E]) -> Result<Type, TypeError> {
-        let elem = self.infer.fresh();
-        for item in items {
-            let t = self.expr(item)?;
-            self.expect(&elem, &t, item.pos)?;
+    fn push_let_step(&mut self, state: Box<LetState>, stack: &mut Vec<ExprFrame>) {
+        if state.idx == state.binds_len {
+            let body = state.body;
+            let in_tail = state.in_tail;
+            stack.push(ExprFrame::ExitEnv(state.env_mark));
+            stack.push(ExprFrame::EnterExpr(body, in_tail));
+            return;
         }
-        Ok(elem)
+        let (pat, value) =
+            self.ir.pat_expr_slice(state.binds_start, state.binds_len)[state.idx as usize];
+        if matches!(self.ir.expr(value), ExprNode::Lambda(_)) {
+            if let PatNode::Var(name, origin) = self.ir.pat(pat) {
+                let c_mark = self.constraints.len();
+                stack.push(ExprFrame::LetAfterLambdaBind {
+                    state,
+                    name,
+                    origin,
+                    c_mark,
+                });
+                stack.push(ExprFrame::EnterExpr(value, false));
+                return;
+            }
+        }
+        let val_pos = self.ir.expr_pos(value);
+        stack.push(ExprFrame::LetAfterBind {
+            state,
+            pat,
+            val_pos,
+        });
+        stack.push(ExprFrame::EnterExpr(value, false));
     }
 
-    fn var(&mut self, name: &Arc<str>, origin: SymbolOrigin, pos: Pos) -> Result<Type, TypeError> {
-        if let Some((_, _, scheme)) = self
-            .vars
-            .iter()
-            .rev()
-            .find(|(n, o, _)| n == name && *o == origin)
-        {
-            let scheme = scheme.clone();
+    fn push_loop_step(&mut self, state: Box<LoopState>, stack: &mut Vec<ExprFrame>) {
+        if state.idx == state.binds_len {
+            let body = state.body;
+            let env_mark = state.env_mark;
+            let pos = state.pos;
+            self.recur_targets.push(RecurTarget {
+                param_types: state.bind_types,
+                is_fn: false,
+                used: false,
+            });
+            stack.push(ExprFrame::LoopAfterBody { env_mark, pos });
+            stack.push(ExprFrame::EnterExpr(body, true));
+            return;
+        }
+        let (pat, value) =
+            self.ir.pat_expr_slice(state.binds_start, state.binds_len)[state.idx as usize];
+        let val_pos = self.ir.expr_pos(value);
+        stack.push(ExprFrame::LoopAfterBind {
+            state,
+            pat,
+            val_pos,
+        });
+        stack.push(ExprFrame::EnterExpr(value, false));
+    }
+
+    fn push_cond_step(&self, state: Box<CondState>, stack: &mut Vec<ExprFrame>) {
+        if state.idx == state.clauses_len {
+            let default = state.default;
+            let in_tail = state.in_tail;
+            stack.push(ExprFrame::CondFinish(state));
+            stack.push(ExprFrame::EnterExpr(default, in_tail));
+            return;
+        }
+        let (test, _) = self
+            .ir
+            .expr_pair_slice(state.clauses_start, state.clauses_len)[state.idx as usize];
+        let test_pos = self.ir.expr_pos(test);
+        stack.push(ExprFrame::CondAfterTest(state, test_pos));
+        stack.push(ExprFrame::EnterExpr(test, false));
+    }
+
+    fn push_match_step(
+        &mut self,
+        state: Box<MatchState>,
+        stack: &mut Vec<ExprFrame>,
+        vals: &mut Vec<(TypeId, bool)>,
+    ) -> Result<(), TypeError> {
+        if state.idx == state.arms_len {
+            let scrutinee_ty = self.infer.resolve_id(state.scrutinee_ty);
+            check_match_arms_ir(
+                self.ir,
+                &self.infer.arena,
+                state.arms_start,
+                state.arms_len,
+                scrutinee_ty,
+                state.pos,
+            )?;
+            let ty = state.result.unwrap_or_else(|| self.infer.fresh_id());
+            vals.push((ty, state.any_exit));
+            return Ok(());
+        }
+        let (pat, body) =
+            self.ir.pat_expr_slice(state.arms_start, state.arms_len)[state.idx as usize];
+        let env_mark = self.env.mark();
+        let pt = self.infer_pat(pat)?;
+        self.expect(state.scrutinee_ty, pt, self.ir.pat_pos(pat))?;
+        let in_tail = state.in_tail;
+        let body_pos = self.ir.expr_pos(body);
+        stack.push(ExprFrame::MatchAfterArm {
+            state,
+            env_mark,
+            body_pos,
+        });
+        stack.push(ExprFrame::EnterExpr(body, in_tail));
+        Ok(())
+    }
+
+    fn push_recover_step(
+        &mut self,
+        state: Box<RecoverState>,
+        stack: &mut Vec<ExprFrame>,
+        vals: &mut Vec<(TypeId, bool)>,
+    ) -> Result<(), TypeError> {
+        if state.idx == state.arms_len {
+            let arms = self.ir.pat_expr_slice(state.arms_start, state.arms_len);
+            let has_wild = arms
+                .iter()
+                .any(|&(p, _)| matches!(self.ir.pat(p), PatNode::Wild));
+            let mut remaining_fails: Vec<ArenaFailEffect> = Vec::new();
+            if !has_wild {
+                for fe in &state.expr_eff.fails {
+                    let fail_ty = self.infer.resolve_id(fe.ty);
+                    let mut matching: Vec<PatId> = Vec::new();
+                    let mut has_var_catch = false;
+                    for &(pat, pat_ty) in &state.arm_pats {
+                        let pty = self.infer.resolve_id(pat_ty);
+                        if matches!(self.ir.pat(pat), PatNode::Var(_, _)) {
+                            if self.infer.arena.types_structurally_eq(pty, fail_ty) {
+                                has_var_catch = true;
+                                matching.push(pat);
+                            }
+                        } else if type_matches_fail_shape_id(&self.infer.arena, pty, fail_ty) {
+                            matching.push(pat);
+                        }
+                    }
+                    if has_var_catch {
+                        continue;
+                    }
+                    if !matching.is_empty()
+                        && is_exhaustive_on_ir(
+                            self.ir,
+                            &self.infer.arena,
+                            fail_ty,
+                            &matching,
+                            state.pos,
+                        )?
+                    {
+                        continue;
+                    }
+                    remaining_fails.push(fe.clone());
+                }
+            }
+            let remaining_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
+                io: state.expr_eff.io,
+                io_origin: state.expr_eff.io_origin,
+                fails: remaining_fails,
+                tail: state.expr_eff.tail,
+                tail_origin: state.expr_eff.tail_origin,
+            });
+            self.cur_eff = state.outer_eff;
+            self.add_effect(remaining_eff, state.pos)?;
+            self.add_effect(state.handler_eff, state.pos)?;
+            vals.push((state.result_ty, state.can_exit));
+            return Ok(());
+        }
+        let (pat, body) =
+            self.ir.pat_expr_slice(state.arms_start, state.arms_len)[state.idx as usize];
+        let env_mark = self.env.mark();
+        let pat_ty = self.infer_pat(pat)?;
+        if state.single_closed_fail && !matches!(self.ir.pat(pat), PatNode::Wild) {
+            self.expect(state.expr_eff.fails[0].ty, pat_ty, self.ir.pat_pos(pat))?;
+        }
+        self.cur_eff = EffectRowId::PURE;
+        let in_tail = state.in_tail;
+        let body_pos = self.ir.expr_pos(body);
+        stack.push(ExprFrame::RecoverAfterArm {
+            state,
+            env_mark,
+            pat,
+            pat_ty,
+            body_pos,
+        });
+        stack.push(ExprFrame::EnterExpr(body, in_tail));
+        Ok(())
+    }
+
+    fn run_expr_machine(
+        &mut self,
+        stack: &mut Vec<ExprFrame>,
+        vals: &mut Vec<(TypeId, bool)>,
+    ) -> Result<(), TypeError> {
+        while let Some(frame) = stack.pop() {
+            match frame {
+                ExprFrame::EnterExpr(id, in_tail) => {
+                    let pos = self.ir.expr_pos(id);
+                    match self.ir.expr(id) {
+                        ExprNode::Int(_) => vals.push((TypeId::INT, true)),
+                        ExprNode::Float(_) => vals.push((TypeId::FLOAT, true)),
+                        ExprNode::Bool(_) => vals.push((TypeId::BOOL, true)),
+                        ExprNode::Unit => vals.push((TypeId::UNIT, true)),
+                        ExprNode::Text(_) => vals.push((TypeId::TEXT, true)),
+                        ExprNode::Char(_) => vals.push((TypeId::CHAR, true)),
+                        ExprNode::Nil => {
+                            let fv = self.infer.fresh_id();
+                            let ty = self.infer.arena.intern_option(fv);
+                            vals.push((ty, true));
+                        }
+                        ExprNode::Var(name, origin) => {
+                            let ty = self.var(name, origin, pos)?;
+                            vals.push((ty, true));
+                        }
+                        ExprNode::If {
+                            cond,
+                            then_br,
+                            else_br,
+                        } => {
+                            stack.push(ExprFrame::IfAfterCond {
+                                cond_pos: self.ir.expr_pos(cond),
+                                then_br,
+                                else_br,
+                                in_tail,
+                            });
+                            stack.push(ExprFrame::EnterExpr(cond, false));
+                        }
+                        ExprNode::Cond {
+                            clauses_start,
+                            clauses_len,
+                            default,
+                        } => {
+                            let state = Box::new(CondState {
+                                clauses_start,
+                                clauses_len,
+                                default,
+                                idx: 0,
+                                in_tail,
+                                results: Vec::with_capacity(clauses_len as usize),
+                                any_exit: false,
+                            });
+                            self.push_cond_step(state, stack);
+                        }
+                        ExprNode::Let {
+                            binds_start,
+                            binds_len,
+                            body,
+                        } => {
+                            let env_mark = self.env.mark();
+                            let state = Box::new(LetState {
+                                binds_start,
+                                binds_len,
+                                body,
+                                idx: 0,
+                                env_mark,
+                                in_tail,
+                            });
+                            self.push_let_step(state, stack);
+                        }
+                        ExprNode::Loop {
+                            binds_start,
+                            binds_len,
+                            body,
+                        } => {
+                            let env_mark = self.env.mark();
+                            let state = Box::new(LoopState {
+                                binds_start,
+                                binds_len,
+                                body,
+                                idx: 0,
+                                env_mark,
+                                bind_types: Vec::with_capacity(binds_len as usize),
+                                pos,
+                            });
+                            self.push_loop_step(state, stack);
+                        }
+                        ExprNode::Recur {
+                            args_start,
+                            args_len,
+                        } => {
+                            if !in_tail {
+                                return Err(TypeError {
+                                    msg: "`recur` is only valid in tail position".to_string(),
+                                    pos,
+                                    def_idx: None,
+                                });
+                            }
+                            let Some(target) = self.recur_targets.last_mut() else {
+                                return Err(TypeError {
+                                    msg: "`recur` has no enclosing `loop` or `fn`".to_string(),
+                                    pos,
+                                    def_idx: None,
+                                });
+                            };
+                            target.used = true;
+                            let expected = target.param_types.clone();
+                            let is_fn = target.is_fn;
+                            if args_len as usize != expected.len() {
+                                let what = if is_fn {
+                                    "fn parameters"
+                                } else {
+                                    "loop bindings"
+                                };
+                                return Err(TypeError {
+                                    msg: format!(
+                                        "`recur` expects {} arguments to match {what}, found {}",
+                                        expected.len(),
+                                        args_len
+                                    ),
+                                    pos,
+                                    def_idx: None,
+                                });
+                            }
+                            stack.push(ExprFrame::RecurFinish {
+                                args_start,
+                                args_len,
+                                expected,
+                            });
+                            for &arg in self.ir.expr_slice(args_start, args_len).iter().rev() {
+                                stack.push(ExprFrame::EnterExpr(arg, false));
+                            }
+                        }
+                        ExprNode::Match {
+                            scrutinee,
+                            arms_start,
+                            arms_len,
+                        } => {
+                            stack.push(ExprFrame::MatchAfterScrutinee {
+                                arms_start,
+                                arms_len,
+                                pos,
+                                in_tail,
+                            });
+                            stack.push(ExprFrame::EnterExpr(scrutinee, false));
+                        }
+                        ExprNode::Fail(inner) => {
+                            stack.push(ExprFrame::FailAfter(pos));
+                            stack.push(ExprFrame::EnterExpr(inner, false));
+                        }
+                        ExprNode::Finally { body, cleanup } => {
+                            stack.push(ExprFrame::FinallyAfterBody(cleanup));
+                            stack.push(ExprFrame::EnterExpr(body, false));
+                        }
+                        ExprNode::Try(inner) => {
+                            stack.push(ExprFrame::TryAfter {
+                                inner_pos: self.ir.expr_pos(inner),
+                                pos,
+                            });
+                            stack.push(ExprFrame::EnterExpr(inner, false));
+                        }
+                        ExprNode::Recover {
+                            body,
+                            arms_start,
+                            arms_len,
+                        } => {
+                            let outer_eff = std::mem::replace(&mut self.cur_eff, EffectRowId::PURE);
+                            stack.push(ExprFrame::RecoverAfterBody {
+                                outer_eff,
+                                arms_start,
+                                arms_len,
+                                pos,
+                                in_tail,
+                            });
+                            stack.push(ExprFrame::EnterExpr(body, false));
+                        }
+                        ExprNode::Call {
+                            args_start,
+                            args_len,
+                        } => {
+                            self.enter_call(id, args_start, args_len, pos, stack)?;
+                        }
+                        ExprNode::List {
+                            elems_start,
+                            elems_len,
+                        } => {
+                            stack.push(ExprFrame::ListFinish {
+                                elems_start,
+                                elems_len,
+                                is_set: false,
+                                pos,
+                            });
+                            for &e in self.ir.expr_slice(elems_start, elems_len).iter().rev() {
+                                stack.push(ExprFrame::EnterExpr(e, false));
+                            }
+                        }
+                        ExprNode::Set {
+                            elems_start,
+                            elems_len,
+                        } => {
+                            stack.push(ExprFrame::ListFinish {
+                                elems_start,
+                                elems_len,
+                                is_set: true,
+                                pos,
+                            });
+                            for &e in self.ir.expr_slice(elems_start, elems_len).iter().rev() {
+                                stack.push(ExprFrame::EnterExpr(e, false));
+                            }
+                        }
+                        ExprNode::Map {
+                            pairs_start,
+                            pairs_len,
+                        } => {
+                            stack.push(ExprFrame::MapFinish {
+                                pairs_start,
+                                pairs_len,
+                                pos,
+                            });
+                            for &(k, v) in
+                                self.ir.expr_pair_slice(pairs_start, pairs_len).iter().rev()
+                            {
+                                stack.push(ExprFrame::EnterExpr(v, false));
+                                stack.push(ExprFrame::EnterExpr(k, false));
+                            }
+                        }
+                        ExprNode::Record {
+                            fields_start,
+                            fields_len,
+                        } => {
+                            stack.push(ExprFrame::RecordFinish {
+                                fields_start,
+                                fields_len,
+                            });
+                            for &(_, v) in self
+                                .ir
+                                .field_expr_slice(fields_start, fields_len)
+                                .iter()
+                                .rev()
+                            {
+                                stack.push(ExprFrame::EnterExpr(v, false));
+                            }
+                        }
+                        ExprNode::GetField { target, field } => {
+                            stack.push(ExprFrame::GetFieldFinish {
+                                rec_pos: self.ir.expr_pos(target),
+                                field,
+                            });
+                            stack.push(ExprFrame::EnterExpr(target, false));
+                        }
+                        ExprNode::SetFields {
+                            target,
+                            updates_start,
+                            updates_len,
+                        } => {
+                            stack.push(ExprFrame::SetFieldsFinish {
+                                rec_pos: self.ir.expr_pos(target),
+                                updates_start,
+                                updates_len,
+                            });
+                            for &(_, v) in self
+                                .ir
+                                .field_expr_slice(updates_start, updates_len)
+                                .iter()
+                                .rev()
+                            {
+                                stack.push(ExprFrame::EnterExpr(v, false));
+                            }
+                            stack.push(ExprFrame::EnterExpr(target, false));
+                        }
+                        ExprNode::UpdateField {
+                            target,
+                            field,
+                            func,
+                        } => {
+                            stack.push(ExprFrame::UpdateFieldAfterRec {
+                                rec_pos: self.ir.expr_pos(target),
+                                field,
+                                func,
+                            });
+                            stack.push(ExprFrame::EnterExpr(target, false));
+                        }
+                        ExprNode::Tuple {
+                            elems_start,
+                            elems_len,
+                        } => {
+                            stack.push(ExprFrame::TupleFinish { elems_len });
+                            for &e in self.ir.expr_slice(elems_start, elems_len).iter().rev() {
+                                stack.push(ExprFrame::EnterExpr(e, false));
+                            }
+                        }
+                        ExprNode::Variant {
+                            enum_id,
+                            tag,
+                            payload,
+                        } => {
+                            let enum_ty = self.resolve_enum(enum_id)?;
+                            let enum_name = self.ir.str(self.ir.enum_def(enum_id).name);
+                            let tag_str = self.ir.str(tag);
+                            let expected_opt = match self.infer.arena.node(enum_ty) {
+                                TypeNode::Enum { start, len, .. } => self
+                                    .infer
+                                    .arena
+                                    .variant_slice(start, len)
+                                    .iter()
+                                    .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
+                                    .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
+                                _ => None,
+                            };
+                            match (expected_opt, payload) {
+                                (Some(Some(expected)), Some(expr)) => {
+                                    stack.push(ExprFrame::VariantAfterPayload {
+                                        enum_ty,
+                                        expected,
+                                        payload_pos: self.ir.expr_pos(expr),
+                                    });
+                                    stack.push(ExprFrame::EnterExpr(expr, false));
+                                }
+                                (Some(None), None) => {
+                                    vals.push((enum_ty, true));
+                                }
+                                (Some(Some(_)), None) => {
+                                    return Err(TypeError {
+                                        msg: format!(
+                                            "variant `{enum_name}/{tag_str}` requires a payload"
+                                        ),
+                                        pos,
+                                        def_idx: None,
+                                    });
+                                }
+                                (Some(None), Some(expr)) => {
+                                    return Err(TypeError {
+                                        msg: format!(
+                                            "variant `{enum_name}/{tag_str}` takes no payload"
+                                        ),
+                                        pos: self.ir.expr_pos(expr),
+                                        def_idx: None,
+                                    });
+                                }
+                                (None, _) => {
+                                    return Err(TypeError {
+                                        msg: format!("unknown variant `{enum_name}/{tag_str}`"),
+                                        pos,
+                                        def_idx: None,
+                                    });
+                                }
+                            }
+                        }
+                        ExprNode::Lambda(lam_id) => {
+                            self.push_lambda_frame(
+                                lam_id,
+                                #[cfg(feature = "modules")]
+                                None,
+                                stack,
+                            );
+                        }
+                    }
+                }
+                ExprFrame::IfAfterCond {
+                    cond_pos,
+                    then_br,
+                    else_br,
+                    in_tail,
+                } => {
+                    let (ct, _) = vals.pop().expect("if cond");
+                    self.expect(TypeId::BOOL, ct, cond_pos)?;
+                    stack.push(ExprFrame::IfAfterThen { else_br, in_tail });
+                    stack.push(ExprFrame::EnterExpr(then_br, in_tail));
+                }
+                ExprFrame::IfAfterThen { else_br, in_tail } => {
+                    stack.push(ExprFrame::IfAfterElse {
+                        else_pos: self.ir.expr_pos(else_br),
+                    });
+                    stack.push(ExprFrame::EnterExpr(else_br, in_tail));
+                }
+                ExprFrame::IfAfterElse { else_pos } => {
+                    let (ft, f_exit) = vals.pop().expect("if else");
+                    let (tt, t_exit) = vals.pop().expect("if then");
+                    let ty = self.join_id(tt, ft, else_pos)?;
+                    vals.push((ty, t_exit || f_exit));
+                }
+                ExprFrame::CondAfterTest(state, test_pos) => {
+                    let (ct, _) = vals.pop().expect("cond test");
+                    self.expect(TypeId::BOOL, ct, test_pos)?;
+                    let (_, result) = self
+                        .ir
+                        .expr_pair_slice(state.clauses_start, state.clauses_len)
+                        [state.idx as usize];
+                    let in_tail = state.in_tail;
+                    stack.push(ExprFrame::CondAfterResult(state));
+                    stack.push(ExprFrame::EnterExpr(result, in_tail));
+                }
+                ExprFrame::CondAfterResult(mut state) => {
+                    let (rt, r_exit) = vals.pop().expect("cond result");
+                    state.any_exit |= r_exit;
+                    state.results.push(rt);
+                    state.idx += 1;
+                    self.push_cond_step(state, stack);
+                }
+                ExprFrame::CondFinish(state) => {
+                    let (mut joined, d_exit) = vals.pop().expect("cond default");
+                    let any_exit = state.any_exit || d_exit;
+                    let mut rest_pos = self.ir.expr_pos(state.default);
+                    let clauses = self
+                        .ir
+                        .expr_pair_slice(state.clauses_start, state.clauses_len);
+                    for (&(test, _), &ty) in clauses.iter().zip(&state.results).rev() {
+                        joined = self.join_id(ty, joined, rest_pos)?;
+                        rest_pos = self.ir.expr_pos(test);
+                    }
+                    vals.push((joined, any_exit));
+                }
+                ExprFrame::LetAfterLambdaBind {
+                    mut state,
+                    name,
+                    origin,
+                    c_mark,
+                } => {
+                    let (vt, _) = vals.pop().expect("let lambda val");
+                    let scheme = self.generalize_let(vt, c_mark)?;
+                    self.env.bind(name, origin, scheme);
+                    state.idx += 1;
+                    self.push_let_step(state, stack);
+                }
+                ExprFrame::LetAfterBind {
+                    mut state,
+                    pat,
+                    val_pos,
+                } => {
+                    let (vt, _) = vals.pop().expect("let val");
+                    let pt = self.infer_pat(pat)?;
+                    self.expect(pt, vt, val_pos)?;
+                    state.idx += 1;
+                    self.push_let_step(state, stack);
+                }
+                ExprFrame::ExitEnv(mark) => {
+                    self.env.exit_scope(mark);
+                }
+                ExprFrame::LoopAfterBind {
+                    mut state,
+                    pat,
+                    val_pos,
+                } => {
+                    let (vt, _) = vals.pop().expect("loop val");
+                    let pt = self.infer_pat(pat)?;
+                    self.expect(pt, vt, val_pos)?;
+                    state.bind_types.push(pt);
+                    state.idx += 1;
+                    self.push_loop_step(state, stack);
+                }
+                ExprFrame::LoopAfterBody { env_mark, pos } => {
+                    self.recur_targets.pop();
+                    self.env.exit_scope(env_mark);
+                    let (ty, can_exit) = vals.pop().expect("loop body");
+                    if !can_exit {
+                        return Err(TypeError {
+                            msg: "loop has no exit path: every branch ends in `recur`".to_string(),
+                            pos,
+                            def_idx: None,
+                        });
+                    }
+                    vals.push((ty, true));
+                }
+                ExprFrame::RecurFinish {
+                    args_start,
+                    args_len,
+                    expected,
+                } => {
+                    let n = args_len as usize;
+                    let start = vals.len() - n;
+                    let arg_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let args = self.ir.expr_slice(args_start, args_len);
+                    for ((&arg_id, (at, _)), &exp) in args.iter().zip(arg_vals).zip(&expected) {
+                        self.expect(exp, at, self.ir.expr_pos(arg_id))?;
+                    }
+                    vals.push((self.infer.fresh_id(), false));
+                }
+                ExprFrame::MatchAfterScrutinee {
+                    arms_start,
+                    arms_len,
+                    pos,
+                    in_tail,
+                } => {
+                    let (st, _) = vals.pop().expect("match scrutinee");
+                    let state = Box::new(MatchState {
+                        scrutinee_ty: st,
+                        arms_start,
+                        arms_len,
+                        idx: 0,
+                        result: None,
+                        any_exit: false,
+                        pos,
+                        in_tail,
+                    });
+                    self.push_match_step(state, stack, vals)?;
+                }
+                ExprFrame::MatchAfterArm {
+                    mut state,
+                    env_mark,
+                    body_pos,
+                } => {
+                    self.env.exit_scope(env_mark);
+                    let (bt, b_exit) = vals.pop().expect("match arm");
+                    state.any_exit |= b_exit;
+                    state.result = Some(match state.result {
+                        None => bt,
+                        Some(prev) => self.join_id(prev, bt, body_pos)?,
+                    });
+                    state.idx += 1;
+                    self.push_match_step(state, stack, vals)?;
+                }
+                ExprFrame::FailAfter(pos) => {
+                    let (err_ty, _) = vals.pop().expect("fail arg");
+                    let origin = EffectOrigin {
+                        call: Arc::from("fail"),
+                        pos,
+                    };
+                    let eff = self
+                        .infer
+                        .arena
+                        .intern_effect_row(ArenaEffectRow::fail(err_ty, Some(origin)));
+                    self.add_effect(eff, pos)?;
+                    vals.push((self.infer.fresh_id(), true));
+                }
+                ExprFrame::FinallyAfterBody(cleanup) => {
+                    stack.push(ExprFrame::FinallyAfterCleanup);
+                    stack.push(ExprFrame::EnterExpr(cleanup, false));
+                }
+                ExprFrame::FinallyAfterCleanup => {
+                    let _ = vals.pop().expect("finally cleanup");
+                    let (body_ty, _) = vals.pop().expect("finally body");
+                    vals.push((body_ty, true));
+                }
+                ExprFrame::TryAfter { inner_pos, pos } => {
+                    let (inner_ty, _) = vals.pop().expect("try inner");
+                    let ok_ty = self.infer.fresh_id();
+                    let opt_ty = self.infer.arena.intern_option(ok_ty);
+                    self.expect(opt_ty, inner_ty, inner_pos)?;
+                    let Some(flag) = self.fn_try_used.as_mut() else {
+                        return Err(TypeError {
+                            msg: "`?` can only be used inside a `fn`".to_string(),
+                            pos,
+                            def_idx: None,
+                        });
+                    };
+                    *flag = true;
+                    vals.push((ok_ty, true));
+                }
+                ExprFrame::RecoverAfterBody {
+                    outer_eff,
+                    arms_start,
+                    arms_len,
+                    pos,
+                    in_tail,
+                } => {
+                    let (expr_ty, _) = vals.pop().expect("recover body");
+                    let raw_expr_eff = std::mem::replace(&mut self.cur_eff, EffectRowId::PURE);
+                    let expr_eff_id = self.infer.resolve_effect_row_id(raw_expr_eff);
+                    let expr_eff = self.infer.arena.effect_row(expr_eff_id).clone();
+                    let single_closed_fail = expr_eff.fails.len() == 1 && expr_eff.tail.is_none();
+                    let state = Box::new(RecoverState {
+                        outer_eff,
+                        expr_eff,
+                        single_closed_fail,
+                        result_ty: expr_ty,
+                        can_exit: true,
+                        handler_eff: EffectRowId::PURE,
+                        arm_pats: Vec::with_capacity(arms_len as usize),
+                        arms_start,
+                        arms_len,
+                        idx: 0,
+                        pos,
+                        in_tail,
+                    });
+                    self.push_recover_step(state, stack, vals)?;
+                }
+                ExprFrame::RecoverAfterArm {
+                    mut state,
+                    env_mark,
+                    pat,
+                    pat_ty,
+                    body_pos,
+                } => {
+                    let (body_ty, arm_exit) = vals.pop().expect("recover arm");
+                    let arm_eff = std::mem::replace(&mut self.cur_eff, EffectRowId::PURE);
+                    self.env.exit_scope(env_mark);
+                    self.expect(state.result_ty, body_ty, body_pos)?;
+                    state.result_ty = self.infer.resolve_id(state.result_ty);
+                    state.can_exit = state.can_exit || arm_exit;
+                    if arm_eff != EffectRowId::PURE {
+                        state.handler_eff = match self
+                            .infer
+                            .union_effect_rows_id(state.handler_eff, arm_eff)
+                        {
+                            Ok(merged) => merged,
+                            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                                return Err(Self::format_effect_mismatch(effect, origin, body_pos));
+                            }
+                            Err(_) => {
+                                return Err(TypeError {
+                                    msg: "effect mismatch".to_string(),
+                                    pos: body_pos,
+                                    def_idx: None,
+                                });
+                            }
+                        };
+                    }
+                    let mut resolved_pat_ty = self.infer.resolve_id(pat_ty);
+                    let pat_pos = self.ir.pat_pos(pat);
+                    if !state.single_closed_fail && pat_needs_type_check_ir(self.ir, pat) {
+                        if state.expr_eff.tail.is_none() {
+                            let mut matching_fails = Vec::new();
+                            for fe in &state.expr_eff.fails {
+                                let fty = self.infer.resolve_id(fe.ty);
+                                if type_matches_fail_shape_id(
+                                    &self.infer.arena,
+                                    resolved_pat_ty,
+                                    fty,
+                                ) {
+                                    matching_fails.push(fty);
+                                }
+                            }
+                            if matching_fails.len() == 1 {
+                                self.expect(matching_fails[0], pat_ty, pat_pos)?;
+                                resolved_pat_ty = self.infer.resolve_id(pat_ty);
+                            } else if state.expr_eff.io
+                                && state.expr_eff.fails.is_empty()
+                                && matches!(self.ir.pat(pat), PatNode::Var(_, _))
+                                && matches!(
+                                    self.infer.arena.node(resolved_pat_ty),
+                                    TypeNode::Var(_)
+                                )
+                            {
+                                self.expect(TypeId::TEXT, pat_ty, pat_pos)?;
+                                resolved_pat_ty = self.infer.resolve_id(pat_ty);
+                            }
+                        }
+                        let has_possible_fail = !state.expr_eff.fails.is_empty()
+                            || state.expr_eff.tail.is_some()
+                            || state.expr_eff.io;
+                        if matches!(self.ir.pat(pat), PatNode::Var(_, _))
+                            && matches!(self.infer.arena.node(resolved_pat_ty), TypeNode::Var(_))
+                            && has_possible_fail
+                        {
+                            return Err(TypeError {
+                                msg: "ambiguous failure variable pattern in `recover`: multiple failure types are possible; match a specific pattern or use `_`".to_string(),
+                                pos: pat_pos,
+                                def_idx: None,
+                            });
+                        }
+                        match crate::signature::boundary_type_for_recover_id(
+                            &self.infer.arena,
+                            resolved_pat_ty,
+                        ) {
+                            Ok(bt) => {
+                                self.recover_pat_types.insert(pat, bt);
+                            }
+                            Err(_) if pat_binds_vars_ir(self.ir, pat) && has_possible_fail => {
+                                return Err(TypeError {
+                                    msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(),
+                                    pos: pat_pos,
+                                    def_idx: None,
+                                });
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    state.arm_pats.push((pat, resolved_pat_ty));
+                    state.idx += 1;
+                    self.push_recover_step(state, stack, vals)?;
+                }
+                ExprFrame::CallFinish(kind) => {
+                    let ty = self.finish_call(kind, vals)?;
+                    vals.push((ty, true));
+                }
+                ExprFrame::AssocFinish {
+                    args_start,
+                    args_len,
+                    k,
+                    v,
+                    map_ty,
+                } => {
+                    let n = args_len as usize - 1;
+                    let start = vals.len() - n;
+                    let arg_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let args = &self.ir.expr_slice(args_start, args_len)[1..];
+                    self.expect(map_ty, arg_vals[0].0, self.ir.expr_pos(args[0]))?;
+                    let mut i = 1;
+                    while i + 1 < args.len() {
+                        self.expect(k, arg_vals[i].0, self.ir.expr_pos(args[i]))?;
+                        self.expect(v, arg_vals[i + 1].0, self.ir.expr_pos(args[i + 1]))?;
+                        i += 2;
+                    }
+                    vals.push((map_ty, true));
+                }
+                ExprFrame::DissocFinish {
+                    args_start,
+                    args_len,
+                    k,
+                    map_ty,
+                } => {
+                    let n = args_len as usize - 1;
+                    let start = vals.len() - n;
+                    let arg_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let args = &self.ir.expr_slice(args_start, args_len)[1..];
+                    self.expect(map_ty, arg_vals[0].0, self.ir.expr_pos(args[0]))?;
+                    for (&key_id, (kt, _)) in args[1..].iter().zip(&arg_vals[1..]) {
+                        self.expect(k, *kt, self.ir.expr_pos(key_id))?;
+                    }
+                    vals.push((map_ty, true));
+                }
+                ExprFrame::MergeFinish {
+                    args_start,
+                    args_len,
+                    map_ty,
+                } => {
+                    let n = args_len as usize - 1;
+                    let start = vals.len() - n;
+                    let arg_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let args = &self.ir.expr_slice(args_start, args_len)[1..];
+                    for (&m_id, (mt, _)) in args.iter().zip(arg_vals) {
+                        self.expect(map_ty, mt, self.ir.expr_pos(m_id))?;
+                    }
+                    vals.push((map_ty, true));
+                }
+                ExprFrame::ListFinish {
+                    elems_start,
+                    elems_len,
+                    is_set,
+                    pos,
+                } => {
+                    let n = elems_len as usize;
+                    let start = vals.len() - n;
+                    let elem_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let elem = self.infer.fresh_id();
+                    for (&e_id, (et, _)) in self
+                        .ir
+                        .expr_slice(elems_start, elems_len)
+                        .iter()
+                        .zip(elem_vals)
+                    {
+                        self.expect(elem, et, self.ir.expr_pos(e_id))?;
+                    }
+                    let ty = if is_set {
+                        self.require(elem, pos, Want::Key("set members"));
+                        self.infer.arena.intern_set(elem)
+                    } else {
+                        self.infer.arena.intern_list(elem)
+                    };
+                    vals.push((ty, true));
+                }
+                ExprFrame::MapFinish {
+                    pairs_start,
+                    pairs_len,
+                    pos,
+                } => {
+                    let n = pairs_len as usize * 2;
+                    let start = vals.len() - n;
+                    let pair_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let k = self.infer.fresh_id();
+                    let v = self.infer.fresh_id();
+                    let pairs = self.ir.expr_pair_slice(pairs_start, pairs_len);
+                    for (idx, &(k_id, v_id)) in pairs.iter().enumerate() {
+                        let kt = pair_vals[idx * 2].0;
+                        let vt = pair_vals[idx * 2 + 1].0;
+                        self.expect(k, kt, self.ir.expr_pos(k_id))?;
+                        self.expect(v, vt, self.ir.expr_pos(v_id))?;
+                    }
+                    self.require(k, pos, Want::Key("map keys"));
+                    let ty = self.infer.arena.intern_map(k, v);
+                    vals.push((ty, true));
+                }
+                ExprFrame::RecordFinish {
+                    fields_start,
+                    fields_len,
+                } => {
+                    let n = fields_len as usize;
+                    let start = vals.len() - n;
+                    let field_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let fdefs = self.ir.field_expr_slice(fields_start, fields_len);
+                    let mut fields: Vec<(NameId, TypeId)> = Vec::with_capacity(n);
+                    for (&(fname, _), (vt, _)) in fdefs.iter().zip(field_vals) {
+                        let nid = self.infer.arena.intern_arc_name(self.ir.str_arc(fname));
+                        fields.push((nid, vt));
+                    }
+                    let ty = self.infer.arena.intern_record(&fields, None);
+                    vals.push((ty, true));
+                }
+                ExprFrame::GetFieldFinish { rec_pos, field } => {
+                    let (rec_ty, _) = vals.pop().expect("getfield target");
+                    let val_ty = self.infer.fresh_id();
+                    let tail = self.infer.fresh_var();
+                    let nid = self.infer.arena.intern_arc_name(self.ir.str_arc(field));
+                    let want = self
+                        .infer
+                        .arena
+                        .intern_record_sorted(&[(nid, val_ty)], Some(tail));
+                    self.expect(want, rec_ty, rec_pos)?;
+                    vals.push((val_ty, true));
+                }
+                ExprFrame::SetFieldsFinish {
+                    rec_pos,
+                    updates_start,
+                    updates_len,
+                } => {
+                    let n = updates_len as usize;
+                    let start = vals.len() - n;
+                    let upd_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                    let (rec_ty, _) = vals.pop().expect("setfields target");
+                    let udefs = self.ir.field_expr_slice(updates_start, updates_len);
+                    let mut req: Vec<(NameId, TypeId)> = Vec::with_capacity(n);
+                    let mut checks = Vec::with_capacity(n);
+                    for (&(field, val_id), (vt, _)) in udefs.iter().zip(upd_vals) {
+                        let expected_ty = self.infer.fresh_id();
+                        let nid = self.infer.arena.intern_arc_name(self.ir.str_arc(field));
+                        req.push((nid, expected_ty));
+                        checks.push((expected_ty, vt, self.ir.expr_pos(val_id)));
+                    }
+                    let tail = self.infer.fresh_var();
+                    let want = self.infer.arena.intern_record(&req, Some(tail));
+                    self.expect(want, rec_ty, rec_pos)?;
+                    for (expected_ty, vt, vpos) in checks {
+                        self.expect(expected_ty, vt, vpos)?;
+                    }
+                    vals.push((rec_ty, true));
+                }
+                ExprFrame::UpdateFieldAfterRec {
+                    rec_pos,
+                    field,
+                    func,
+                } => {
+                    let (rec_ty, _) = vals.pop().expect("updatefield target");
+                    let field_ty = self.infer.fresh_id();
+                    let tail = self.infer.fresh_var();
+                    let nid = self.infer.arena.intern_arc_name(self.ir.str_arc(field));
+                    let want = self
+                        .infer
+                        .arena
+                        .intern_record_sorted(&[(nid, field_ty)], Some(tail));
+                    self.expect(want, rec_ty, rec_pos)?;
+                    stack.push(ExprFrame::UpdateFieldAfterFunc {
+                        rec_ty,
+                        field_ty,
+                        func_pos: self.ir.expr_pos(func),
+                    });
+                    stack.push(ExprFrame::EnterExpr(func, false));
+                }
+                ExprFrame::UpdateFieldAfterFunc {
+                    rec_ty,
+                    field_ty,
+                    func_pos,
+                } => {
+                    let (func_ty, _) = vals.pop().expect("updatefield func");
+                    let eff_var = self.infer.fresh_effect_var();
+                    let eff = self
+                        .infer
+                        .arena
+                        .intern_effect_row(ArenaEffectRow::open(eff_var));
+                    let expected_fn = self.infer.arena.intern_fn(&[field_ty], field_ty, eff);
+                    self.expect(expected_fn, func_ty, func_pos)?;
+                    self.add_effect(eff, func_pos)?;
+                    vals.push((rec_ty, true));
+                }
+                ExprFrame::TupleFinish { elems_len } => {
+                    let n = elems_len as usize;
+                    let start = vals.len() - n;
+                    let elems: Vec<TypeId> = vals.drain(start..).map(|(t, _)| t).collect();
+                    let ty = self.infer.arena.intern_tuple(&elems);
+                    vals.push((ty, true));
+                }
+                ExprFrame::VariantAfterPayload {
+                    enum_ty,
+                    expected,
+                    payload_pos,
+                } => {
+                    let (actual, _) = vals.pop().expect("variant payload");
+                    self.expect(expected, actual, payload_pos)?;
+                    vals.push((enum_ty, true));
+                }
+                ExprFrame::LambdaAfterBody(state) => {
+                    let body_eff = std::mem::replace(&mut self.cur_eff, state.prev_eff);
+                    let used_try =
+                        std::mem::replace(&mut self.fn_try_used, state.prev_try).unwrap_or(false);
+                    let target = self.recur_targets.pop().expect("fn recur target");
+                    self.env.exit_scope(state.env_mark);
+                    let (ret, can_exit) = vals.pop().expect("lambda body");
+                    let lam = self.ir.lambda(state.lam_id);
+                    let body_pos = self.ir.expr_pos(lam.body);
+                    if target.used && !can_exit {
+                        return Err(TypeError {
+                            msg: "fn has no exit path: every branch ends in `recur`".to_string(),
+                            pos: lam.pos,
+                            def_idx: None,
+                        });
+                    }
+                    if used_try {
+                        let opt_inner = self.infer.fresh_id();
+                        let opt_ty = self.infer.arena.intern_option(opt_inner);
+                        self.expect(opt_ty, ret, body_pos)?;
+                    }
+                    #[cfg(feature = "modules")]
+                    if let Some(sig_check) = state.sig_check {
+                        self.expect(sig_check.sig_ret, ret, body_pos)?;
+                        if body_eff != EffectRowId::PURE {
+                            self.expect_effects(sig_check.sig_eff, body_eff, body_pos)?;
+                            self.lambda_effs
+                                .push((EffectSite::Lambda(state.lam_id), body_eff));
+                        }
+                        vals.push((TypeId::UNIT, true));
+                        continue;
+                    }
+                    let ir_params = self.ir.param_slice(lam.params_start, lam.params_len);
+                    for (p, &t) in ir_params.iter().zip(&state.params) {
+                        if let Some(h) = p.hint {
+                            let ht = self.resolve_hint(h)?;
+                            if self.infer.unify_id(t, ht).is_err() {
+                                let name = format_hint_ir(self.ir, self.aliases.ir(), h);
+                                let rt = self.infer.resolve_id(t);
+                                return Err(TypeError {
+                                    msg: format!(
+                                        "`{}` is hinted ^{name} but is used as {}",
+                                        self.ir.str(p.name),
+                                        self.infer.arena.render_type(rt)
+                                    ),
+                                    pos: p.pos,
+                                    def_idx: None,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(h) = lam.ret_hint {
+                        let ht = self.resolve_hint(h)?;
+                        if self.infer.unify_id(ret, ht).is_err() {
+                            let name = format_hint_ir(self.ir, self.aliases.ir(), h);
+                            let rt = self.infer.resolve_id(ret);
+                            return Err(TypeError {
+                                msg: format!(
+                                    "the result is hinted ^{name} but the body returns {}",
+                                    self.infer.arena.render_type(rt)
+                                ),
+                                pos: body_pos,
+                                def_idx: None,
+                            });
+                        }
+                    }
+                    let resolved_eff = if body_eff == EffectRowId::PURE {
+                        EffectRowId::PURE
+                    } else {
+                        let r = self.infer.resolve_effect_row_id(body_eff);
+                        if !self.infer.arena.effect_row(r).is_pure() {
+                            self.lambda_effs.push((EffectSite::Lambda(state.lam_id), r));
+                        }
+                        r
+                    };
+                    let fn_ty = self.infer.arena.intern_fn(&state.params, ret, resolved_eff);
+                    vals.push((fn_ty, true));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn infer_pat(&mut self, root: PatId) -> Result<TypeId, TypeError> {
+        enum PatFrame {
+            Enter(PatId),
+            Exit(PatId),
+        }
+        let mut stack = vec![PatFrame::Enter(root)];
+        let mut vals: Vec<TypeId> = Vec::new();
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                PatFrame::Enter(id) => match self.ir.pat(id) {
+                    PatNode::Wild => vals.push(self.infer.fresh_id()),
+                    PatNode::Var(name, origin) => {
+                        let t = self.infer.fresh_id();
+                        self.env.bind(name, origin, Scheme::mono(t));
+                        vals.push(t);
+                    }
+                    PatNode::Int(_) => vals.push(TypeId::INT),
+                    PatNode::Bool(_) => vals.push(TypeId::BOOL),
+                    PatNode::Unit => vals.push(TypeId::UNIT),
+                    PatNode::Text(_) => vals.push(TypeId::TEXT),
+                    PatNode::Char(_) => vals.push(TypeId::CHAR),
+                    PatNode::EmptyList => {
+                        let fv = self.infer.fresh_id();
+                        vals.push(self.infer.arena.intern_list(fv));
+                    }
+                    PatNode::Nil => {
+                        let fv = self.infer.fresh_id();
+                        vals.push(self.infer.arena.intern_option(fv));
+                    }
+                    PatNode::Cons(head, tail) => {
+                        stack.push(PatFrame::Exit(id));
+                        stack.push(PatFrame::Enter(tail));
+                        stack.push(PatFrame::Enter(head));
+                    }
+                    PatNode::Some(inner) => {
+                        stack.push(PatFrame::Exit(id));
+                        stack.push(PatFrame::Enter(inner));
+                    }
+                    PatNode::Tuple { start, len } => {
+                        stack.push(PatFrame::Exit(id));
+                        for &p in self.ir.pat_slice(start, len).iter().rev() {
+                            stack.push(PatFrame::Enter(p));
+                        }
+                    }
+                    PatNode::Record { start, len } => {
+                        stack.push(PatFrame::Exit(id));
+                        for &(_, sub) in self.ir.pat_field_slice(start, len).iter().rev() {
+                            stack.push(PatFrame::Enter(sub));
+                        }
+                    }
+                    PatNode::Variant {
+                        enum_id,
+                        tag,
+                        payload,
+                    } => {
+                        let enum_ty = self.resolve_enum(enum_id)?;
+                        let enum_name = self.ir.str(self.ir.enum_def(enum_id).name);
+                        let tag_str = self.ir.str(tag);
+                        let expected_opt = match self.infer.arena.node(enum_ty) {
+                            TypeNode::Enum { start, len, .. } => self
+                                .infer
+                                .arena
+                                .variant_slice(start, len)
+                                .iter()
+                                .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
+                                .map(|&(_, p)| (p != u32::MAX).then_some(TypeId(p))),
+                            _ => None,
+                        };
+                        match (expected_opt, payload) {
+                            (Some(Some(_)), Some(sub)) => {
+                                stack.push(PatFrame::Exit(id));
+                                stack.push(PatFrame::Enter(sub));
+                            }
+                            (Some(None), None) => vals.push(enum_ty),
+                            (Some(Some(_)), None) => {
+                                return Err(TypeError {
+                                    msg: format!(
+                                        "variant pattern `{enum_name}/{tag_str}` requires a payload pattern"
+                                    ),
+                                    pos: self.ir.pat_pos(id),
+                                    def_idx: None,
+                                });
+                            }
+                            (Some(None), Some(sub)) => {
+                                return Err(TypeError {
+                                    msg: format!(
+                                        "variant pattern `{enum_name}/{tag_str}` takes no payload"
+                                    ),
+                                    pos: self.ir.pat_pos(sub),
+                                    def_idx: None,
+                                });
+                            }
+                            (None, _) => {
+                                return Err(TypeError {
+                                    msg: format!("unknown variant `{enum_name}/{tag_str}`"),
+                                    pos: self.ir.pat_pos(id),
+                                    def_idx: None,
+                                });
+                            }
+                        }
+                    }
+                },
+                PatFrame::Exit(id) => match self.ir.pat(id) {
+                    PatNode::Cons(_, tail) => {
+                        let tt = vals.pop().expect("cons tail");
+                        let ht = vals.pop().expect("cons head");
+                        let list_ht = self.infer.arena.intern_list(ht);
+                        self.expect(tt, list_ht, self.ir.pat_pos(tail))?;
+                        vals.push(tt);
+                    }
+                    PatNode::Some(_) => {
+                        let it = vals.pop().expect("some inner");
+                        vals.push(self.infer.arena.intern_option(it));
+                    }
+                    PatNode::Tuple { len, .. } => {
+                        let n = len as usize;
+                        let start = vals.len() - n;
+                        let tys: Vec<TypeId> = vals.drain(start..).collect();
+                        vals.push(self.infer.arena.intern_tuple(&tys));
+                    }
+                    PatNode::Record { start, len } => {
+                        let n = len as usize;
+                        let ds = vals.len() - n;
+                        let sub_tys: Vec<TypeId> = vals.drain(ds..).collect();
+                        let fdefs = self.ir.pat_field_slice(start, len);
+                        let mut fields = Vec::with_capacity(n);
+                        for (&(fname, _), ty) in fdefs.iter().zip(sub_tys) {
+                            let nid = self.infer.arena.intern_arc_name(self.ir.str_arc(fname));
+                            fields.push((nid, ty));
+                        }
+                        let row = self.infer.fresh_var();
+                        vals.push(self.infer.arena.intern_record(&fields, Some(row)));
+                    }
+                    PatNode::Variant {
+                        enum_id,
+                        tag,
+                        payload: Some(sub),
+                    } => {
+                        let actual = vals.pop().expect("variant pat payload");
+                        let enum_ty = self.resolve_enum(enum_id)?;
+                        let tag_str = self.ir.str(tag);
+                        let expected = match self.infer.arena.node(enum_ty) {
+                            TypeNode::Enum { start, len, .. } => self
+                                .infer
+                                .arena
+                                .variant_slice(start, len)
+                                .iter()
+                                .find(|&&(vt, _)| self.infer.arena.name(vt) == tag_str)
+                                .and_then(|&(_, p)| (p != u32::MAX).then_some(TypeId(p)))
+                                .expect("variant payload type"),
+                            _ => unreachable!(),
+                        };
+                        self.expect(expected, actual, self.ir.pat_pos(sub))?;
+                        vals.push(enum_ty);
+                    }
+                    _ => unreachable!(),
+                },
+            }
+        }
+        Ok(vals.pop().expect("inferred pat"))
+    }
+
+    fn var(&mut self, name: StrId, origin: SymbolOrigin, pos: Pos) -> Result<TypeId, TypeError> {
+        if let Some(scheme) = self.env.get(name, origin).cloned() {
             return Ok(self.instantiate(&scheme, pos));
         }
+        let name_str = self.ir.str(name);
         if origin != SymbolOrigin::Prelude {
-            if **name == *self.self_name {
-                return Ok(self.self_ty.clone());
+            if name_str == self.self_name {
+                return Ok(self.self_ty);
             }
             #[cfg(feature = "modules")]
-            if let Some(scheme) = self.defs.get(name) {
-                let scheme = scheme.clone();
+            if let Some(scheme) = self.defs.get(&name).cloned() {
                 #[cfg(feature = "io")]
                 {
                     let (ty, map) = self.instantiate_with_map(&scheme, pos);
                     if !map.is_empty() {
                         self.sig_insts.push(SigInst {
-                            callee: Arc::clone(name),
+                            callee: name,
                             fmap: map,
                             pos,
                             def_idx: self.current_def,
@@ -2166,62 +3128,66 @@ impl Checker<'_> {
                 return Ok(self.instantiate(&scheme, pos));
             }
         }
-        if name.as_ref() == "partial" {
+        if name_str == "partial" {
             return Err(TypeError {
                 msg: "`partial` can only be called directly as `(partial f arg1 ...)`".to_string(),
                 pos,
                 def_idx: None,
             });
         }
-        if let Some(b) = Builtin::from_name(name) {
-            return Ok(self.scheme(b, pos));
+        if let Some(b) = Builtin::from_name(name_str) {
+            return Ok(self.builtin_scheme(b, pos));
         }
         #[cfg(feature = "io")]
-        if let Some(cmd) = self.commands.iter().find(|c| c.name == name.as_ref()) {
+        if let Some(cmd) = self.commands.iter().find(|c| c.name == name_str) {
             let mut open_records = Vec::new();
             let mut any_values = Vec::new();
-            let params = cmd
+            let params: Vec<TypeId> = cmd
                 .params
                 .iter()
-                .map(|p| p.to_param_type(&mut self.infer, &mut open_records, &mut any_values))
+                .map(|p| p.to_param_type_id(&mut self.infer, &mut open_records, &mut any_values))
                 .collect();
             for rec_ty in open_records {
-                self.require(&rec_ty, pos, Want::BoundaryRecord);
+                self.require(rec_ty, pos, Want::BoundaryRecord);
             }
             for any_ty in any_values {
-                self.require(&any_ty, pos, Want::AnyCommandValue);
+                self.require(any_ty, pos, Want::AnyCommandValue);
             }
-            let ret = cmd.ret.to_type();
-            let eff = EffectRow::io(Some(EffectOrigin {
-                call: Arc::clone(name),
-                pos,
-            }));
-            return Ok(Type::Fn(params, Box::new(ret), eff.into_fn_eff()));
+            let ret = cmd.ret.to_type_id(&mut self.infer.arena);
+            let eff = self
+                .infer
+                .arena
+                .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
+                    call: self.ir.str_arc(name),
+                    pos,
+                })));
+            return Ok(self.infer.arena.intern_fn(&params, ret, eff));
         }
         #[cfg(feature = "pipe")]
-        if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name.as_ref()) {
+        if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name_str) {
             let mut open_records = Vec::new();
             let mut any_values = Vec::new();
-            let params = src
+            let params: Vec<TypeId> = src
                 .params
                 .iter()
-                .map(|p| p.to_param_type(&mut self.infer, &mut open_records, &mut any_values))
+                .map(|p| p.to_param_type_id(&mut self.infer, &mut open_records, &mut any_values))
                 .collect();
             for rec_ty in open_records {
-                self.require(&rec_ty, pos, Want::BoundaryRecord);
+                self.require(rec_ty, pos, Want::BoundaryRecord);
             }
             for any_ty in any_values {
-                self.require(&any_ty, pos, Want::AnyCommandValue);
+                self.require(any_ty, pos, Want::AnyCommandValue);
             }
-            let ret = Type::Pipe(Box::new(src.ret.to_type()), Box::new(EffectRow::pure()));
-            return Ok(Type::Fn(params, Box::new(ret), None));
+            let elem = src.ret.to_type_id(&mut self.infer.arena);
+            let ret = self.infer.arena.intern_pipe(elem, EffectRowId::PURE);
+            return Ok(self.infer.arena.intern_fn(&params, ret, EffectRowId::PURE));
         }
-        let msg = match clojure_hint(name) {
+        let msg = match clojure_hint(name_str) {
             Some(hint) if hint.starts_with("declare") => {
-                format!("unknown symbol `{name}`: {hint}")
+                format!("unknown symbol `{name_str}`: {hint}")
             }
-            Some(hint) => format!("unknown symbol `{name}`; {hint}"),
-            None => format!("unknown symbol `{name}`"),
+            Some(hint) => format!("unknown symbol `{name_str}`; {hint}"),
+            None => format!("unknown symbol `{name_str}`"),
         };
         Err(TypeError {
             msg,
@@ -2230,337 +3196,344 @@ impl Checker<'_> {
         })
     }
 
-    fn scheme(&mut self, b: Builtin, pos: Pos) -> Type {
-        let list = |t: &Type| Type::List(Box::new(t.clone()));
-        let option = |t: &Type| Type::Option(Box::new(t.clone()));
-        let func = |args: Vec<Type>, ret: Type| Type::Fn(args, Box::new(ret), None);
-        let func_eff = |args: Vec<Type>, ret: Type, eff: EffectRow| {
-            Type::Fn(args, Box::new(ret), eff.into_fn_eff())
-        };
+    fn builtin_scheme(&mut self, b: Builtin, pos: Pos) -> TypeId {
         match b {
             Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Num);
-                func(vec![a.clone(), a.clone()], a)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Num);
+                self.infer.arena.intern_fn(&[a, a], a, EffectRowId::PURE)
             }
-            Builtin::Rem => func(vec![Type::Int, Type::Int], Type::Int),
+            Builtin::Rem => self.infer.arena.intern_fn(
+                &[TypeId::INT, TypeId::INT],
+                TypeId::INT,
+                EffectRowId::PURE,
+            ),
             Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Ord);
-                func(vec![a.clone(), a], Type::Bool)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Ord);
+                self.infer
+                    .arena
+                    .intern_fn(&[a, a], TypeId::BOOL, EffectRowId::PURE)
             }
             Builtin::Eq | Builtin::Ne => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Eq);
-                func(vec![a.clone(), a], Type::Bool)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Eq);
+                self.infer
+                    .arena
+                    .intern_fn(&[a, a], TypeId::BOOL, EffectRowId::PURE)
             }
-            Builtin::Not => func(vec![Type::Bool], Type::Bool),
-            Builtin::Chars => func(vec![Type::Text], list(&Type::Char)),
-            Builtin::Str => func(vec![list(&Type::Char)], Type::Text),
+            Builtin::Not => {
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::BOOL], TypeId::BOOL, EffectRowId::PURE)
+            }
+            Builtin::Chars => {
+                let lc = self.infer.arena.intern_list(TypeId::CHAR);
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::TEXT], lc, EffectRowId::PURE)
+            }
+            Builtin::Str => {
+                let lc = self.infer.arena.intern_list(TypeId::CHAR);
+                self.infer
+                    .arena
+                    .intern_fn(&[lc], TypeId::TEXT, EffectRowId::PURE)
+            }
             Builtin::Map => {
-                let (a, r) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func_eff(
-                    vec![func_eff(vec![a.clone()], r.clone(), eff.clone()), list(&a)],
-                    list(&r),
-                    eff,
-                )
+                let (a, r) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let f = self.infer.arena.intern_fn(&[a], r, eff);
+                let la = self.infer.arena.intern_list(a);
+                let lr = self.infer.arena.intern_list(r);
+                self.infer.arena.intern_fn(&[f, la], lr, eff)
             }
             Builtin::Fold => {
-                let (a, acc) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func_eff(
-                    vec![
-                        func_eff(vec![a.clone(), acc.clone()], acc.clone(), eff.clone()),
-                        acc.clone(),
-                        list(&a),
-                    ],
-                    acc,
-                    eff,
-                )
+                let (a, acc) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let f = self.infer.arena.intern_fn(&[a, acc], acc, eff);
+                let la = self.infer.arena.intern_list(a);
+                self.infer.arena.intern_fn(&[f, acc, la], acc, eff)
             }
             Builtin::Filter => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func_eff(
-                    vec![func_eff(vec![a.clone()], Type::Bool, eff.clone()), list(&a)],
-                    list(&a),
-                    eff,
-                )
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let f = self.infer.arena.intern_fn(&[a], TypeId::BOOL, eff);
+                let la = self.infer.arena.intern_list(a);
+                self.infer.arena.intern_fn(&[f, la], la, eff)
             }
-            Builtin::Reverse => {
-                let a = self.infer.fresh();
-                func(vec![list(&a)], list(&a))
+            Builtin::Reverse | Builtin::Cdr => {
+                let a = self.infer.fresh_id();
+                let la = self.infer.arena.intern_list(a);
+                self.infer.arena.intern_fn(&[la], la, EffectRowId::PURE)
             }
             Builtin::Car => {
-                let a = self.infer.fresh();
-                func(vec![list(&a)], option(&a))
-            }
-            Builtin::Cdr => {
-                let a = self.infer.fresh();
-                func(vec![list(&a)], list(&a))
+                let a = self.infer.fresh_id();
+                let la = self.infer.arena.intern_list(a);
+                let oa = self.infer.arena.intern_option(a);
+                self.infer.arena.intern_fn(&[la], oa, EffectRowId::PURE)
             }
             Builtin::Cons => {
-                let a = self.infer.fresh();
-                func(vec![a.clone(), list(&a)], list(&a))
+                let a = self.infer.fresh_id();
+                let la = self.infer.arena.intern_list(a);
+                self.infer.arena.intern_fn(&[a, la], la, EffectRowId::PURE)
             }
             Builtin::Some => {
-                let a = self.infer.fresh();
-                func(vec![a.clone()], option(&a))
+                let a = self.infer.fresh_id();
+                let oa = self.infer.arena.intern_option(a);
+                self.infer.arena.intern_fn(&[a], oa, EffectRowId::PURE)
             }
             Builtin::IsNil => {
-                let a = self.infer.fresh();
-                func(vec![option(&a)], Type::Bool)
+                let a = self.infer.fresh_id();
+                let oa = self.infer.arena.intern_option(a);
+                self.infer
+                    .arena
+                    .intern_fn(&[oa], TypeId::BOOL, EffectRowId::PURE)
             }
-            Builtin::ToFloat => func(vec![Type::Int], Type::Float),
+            Builtin::ToFloat => {
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::INT], TypeId::FLOAT, EffectRowId::PURE)
+            }
             Builtin::GetOr => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(
-                    vec![
-                        Type::Map(Box::new(k.clone()), Box::new(v.clone())),
-                        k,
-                        v.clone(),
-                    ],
-                    v,
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer.arena.intern_fn(&[m, k, v], v, EffectRowId::PURE)
             }
             Builtin::Get => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(
-                    vec![Type::Map(Box::new(k.clone()), Box::new(v.clone())), k],
-                    option(&v),
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                let ov = self.infer.arena.intern_option(v);
+                self.infer.arena.intern_fn(&[m, k], ov, EffectRowId::PURE)
             }
             Builtin::Assoc => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
-                func(vec![m.clone(), k, v], m)
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer.arena.intern_fn(&[m, k, v], m, EffectRowId::PURE)
             }
             Builtin::Dissoc => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                let m = Type::Map(Box::new(k.clone()), Box::new(v));
-                func(vec![m.clone(), k], m)
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer.arena.intern_fn(&[m, k], m, EffectRowId::PURE)
             }
             Builtin::Update => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func_eff(
-                    vec![m.clone(), k, func_eff(vec![v.clone()], v, eff.clone())],
-                    m,
-                    eff,
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let f = self.infer.arena.intern_fn(&[v], v, eff);
+                self.infer.arena.intern_fn(&[m, k, f], m, eff)
             }
             Builtin::UpdateOr => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                let m = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func_eff(
-                    vec![
-                        m.clone(),
-                        k,
-                        v.clone(),
-                        func_eff(vec![v.clone()], v, eff.clone()),
-                    ],
-                    m,
-                    eff,
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let f = self.infer.arena.intern_fn(&[v], v, eff);
+                self.infer.arena.intern_fn(&[m, k, v, f], m, eff)
             }
             Builtin::Merge => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                let m = Type::Map(Box::new(k), Box::new(v));
-                func(vec![m.clone(), m.clone()], m)
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer.arena.intern_fn(&[m, m], m, EffectRowId::PURE)
             }
             Builtin::Keys => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(vec![Type::Map(Box::new(k.clone()), Box::new(v))], list(&k))
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                let lk = self.infer.arena.intern_list(k);
+                self.infer.arena.intern_fn(&[m], lk, EffectRowId::PURE)
             }
             Builtin::Vals => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(vec![Type::Map(Box::new(k), Box::new(v.clone()))], list(&v))
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                let lv = self.infer.arena.intern_list(v);
+                self.infer.arena.intern_fn(&[m], lv, EffectRowId::PURE)
             }
             Builtin::Entries => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(
-                    vec![Type::Map(Box::new(k.clone()), Box::new(v.clone()))],
-                    list(&Type::Tuple(vec![k, v])),
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                let tup = self.infer.arena.intern_tuple(&[k, v]);
+                let lt = self.infer.arena.intern_list(tup);
+                self.infer.arena.intern_fn(&[m], lt, EffectRowId::PURE)
             }
             Builtin::FromEntries => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(
-                    vec![list(&Type::Tuple(vec![k.clone(), v.clone()]))],
-                    Type::Map(Box::new(k), Box::new(v)),
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let tup = self.infer.arena.intern_tuple(&[k, v]);
+                let lt = self.infer.arena.intern_list(tup);
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer.arena.intern_fn(&[lt], m, EffectRowId::PURE)
             }
             Builtin::HasKey => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(
-                    vec![Type::Map(Box::new(k.clone()), Box::new(v)), k],
-                    Type::Bool,
-                )
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer
+                    .arena
+                    .intern_fn(&[m, k], TypeId::BOOL, EffectRowId::PURE)
             }
             Builtin::MapLen => {
-                let (k, v) = (self.infer.fresh(), self.infer.fresh());
-                self.require(&k, pos, Want::Key("map keys"));
-                func(vec![Type::Map(Box::new(k), Box::new(v))], Type::Int)
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let m = self.infer.arena.intern_map(k, v);
+                self.infer
+                    .arena
+                    .intern_fn(&[m], TypeId::INT, EffectRowId::PURE)
             }
             Builtin::Contains => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Key("set members"));
-                func(vec![Type::Set(Box::new(a.clone())), a], Type::Bool)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Key("set members"));
+                let sa = self.infer.arena.intern_set(a);
+                self.infer
+                    .arena
+                    .intern_fn(&[sa, a], TypeId::BOOL, EffectRowId::PURE)
             }
             Builtin::SetConj | Builtin::SetDisj => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Key("set members"));
-                let set_a = Type::Set(Box::new(a.clone()));
-                func(vec![set_a.clone(), a], set_a)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Key("set members"));
+                let sa = self.infer.arena.intern_set(a);
+                self.infer.arena.intern_fn(&[sa, a], sa, EffectRowId::PURE)
             }
             Builtin::SetUnion | Builtin::SetIntersection | Builtin::SetDifference => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Key("set members"));
-                let set_a = Type::Set(Box::new(a));
-                func(vec![set_a.clone(), set_a.clone()], set_a)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Key("set members"));
+                let sa = self.infer.arena.intern_set(a);
+                self.infer.arena.intern_fn(&[sa, sa], sa, EffectRowId::PURE)
             }
             Builtin::SetToList => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Key("set members"));
-                func(vec![Type::Set(Box::new(a.clone()))], list(&a))
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Key("set members"));
+                let sa = self.infer.arena.intern_set(a);
+                let la = self.infer.arena.intern_list(a);
+                self.infer.arena.intern_fn(&[sa], la, EffectRowId::PURE)
             }
             Builtin::SetFromList => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Key("set members"));
-                func(vec![list(&a)], Type::Set(Box::new(a)))
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Key("set members"));
+                let la = self.infer.arena.intern_list(a);
+                let sa = self.infer.arena.intern_set(a);
+                self.infer.arena.intern_fn(&[la], sa, EffectRowId::PURE)
             }
             Builtin::SetLen => {
-                let a = self.infer.fresh();
-                self.require(&a, pos, Want::Key("set members"));
-                func(vec![Type::Set(Box::new(a))], Type::Int)
+                let a = self.infer.fresh_id();
+                self.require(a, pos, Want::Key("set members"));
+                let sa = self.infer.arena.intern_set(a);
+                self.infer
+                    .arena
+                    .intern_fn(&[sa], TypeId::INT, EffectRowId::PURE)
             }
             Builtin::Fst => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                func(vec![Type::Tuple(vec![a.clone(), b])], a)
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let tup = self.infer.arena.intern_tuple(&[a, b]);
+                self.infer.arena.intern_fn(&[tup], a, EffectRowId::PURE)
             }
             Builtin::Snd => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                func(vec![Type::Tuple(vec![a, b.clone()])], b)
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let tup = self.infer.arena.intern_tuple(&[a, b]);
+                self.infer.arena.intern_fn(&[tup], b, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFromList => {
-                let a = self.infer.fresh();
-                func(
-                    vec![list(&a)],
-                    Type::Pipe(Box::new(a), Box::new(EffectRow::pure())),
-                )
+                let a = self.infer.fresh_id();
+                let la = self.infer.arena.intern_list(a);
+                let pa = self.infer.arena.intern_pipe(a, EffectRowId::PURE);
+                self.infer.arena.intern_fn(&[la], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeEmpty => {
-                let a = self.infer.fresh();
-                func(
-                    Vec::new(),
-                    Type::Pipe(Box::new(a), Box::new(EffectRow::pure())),
-                )
+                let a = self.infer.fresh_id();
+                let pa = self.infer.arena.intern_pipe(a, EffectRowId::PURE);
+                self.infer.arena.intern_fn(&[], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeOnce => {
-                let a = self.infer.fresh();
-                func(
-                    vec![a.clone()],
-                    Type::Pipe(Box::new(a), Box::new(EffectRow::pure())),
-                )
+                let a = self.infer.fresh_id();
+                let pa = self.infer.arena.intern_pipe(a, EffectRowId::PURE);
+                self.infer.arena.intern_fn(&[a], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeIterate => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![a.clone(), func_eff(vec![a.clone()], a.clone(), eff.clone())],
-                    Type::Pipe(Box::new(a), Box::new(eff)),
-                )
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let f = self.infer.arena.intern_fn(&[a], a, eff);
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                self.infer.arena.intern_fn(&[a, f], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeUnfold => {
-                let (s, a) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                let step_ret = option(&Type::Tuple(vec![a.clone(), s.clone()]));
-                func(
-                    vec![s.clone(), func_eff(vec![s], step_ret, eff.clone())],
-                    Type::Pipe(Box::new(a), Box::new(eff)),
-                )
+                let (s, a) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let tup = self.infer.arena.intern_tuple(&[a, s]);
+                let step_ret = self.infer.arena.intern_option(tup);
+                let f = self.infer.arena.intern_fn(&[s], step_ret, eff);
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                self.infer.arena.intern_fn(&[s, f], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeMap => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        func_eff(vec![a], b.clone(), eff.clone()),
-                    ],
-                    Type::Pipe(Box::new(b), Box::new(eff)),
-                )
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let f = self.infer.arena.intern_fn(&[a], b, eff);
+                let pb = self.infer.arena.intern_pipe(b, eff);
+                self.infer.arena.intern_fn(&[pa, f], pb, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFilter | Builtin::PipeTakeWhile => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        func_eff(vec![a.clone()], Type::Bool, eff.clone()),
-                    ],
-                    Type::Pipe(Box::new(a), Box::new(eff)),
-                )
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let f = self.infer.arena.intern_fn(&[a], TypeId::BOOL, eff);
+                self.infer.arena.intern_fn(&[pa, f], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFilterMap => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        func_eff(vec![a], option(&b), eff.clone()),
-                    ],
-                    Type::Pipe(Box::new(b), Box::new(eff)),
-                )
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let ob = self.infer.arena.intern_option(b);
+                let f = self.infer.arena.intern_fn(&[a], ob, eff);
+                let pb = self.infer.arena.intern_pipe(b, eff);
+                self.infer.arena.intern_fn(&[pa, f], pb, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFlatMap => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                let pipe_b = Type::Pipe(Box::new(b), Box::new(eff.clone()));
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        func_eff(vec![a], pipe_b.clone(), eff),
-                    ],
-                    pipe_b,
-                )
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let pb = self.infer.arena.intern_pipe(b, eff);
+                let f = self.infer.arena.intern_fn(&[a], pb, eff);
+                self.infer.arena.intern_fn(&[pa, f], pb, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeScan => {
-                let (a, s) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        s.clone(),
-                        func_eff(vec![s.clone(), a], s.clone(), eff.clone()),
-                    ],
-                    Type::Pipe(Box::new(s), Box::new(eff)),
-                )
+                let (a, s) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let f = self.infer.arena.intern_fn(&[s, a], s, eff);
+                let ps = self.infer.arena.intern_pipe(s, eff);
+                self.infer
+                    .arena
+                    .intern_fn(&[pa, s, f], ps, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeTake
@@ -2569,70 +3542,77 @@ impl Checker<'_> {
             | Builtin::PipeDebounce
             | Builtin::PipeTimeout
             | Builtin::PipeDelayBy => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                let pipe_a = Type::Pipe(Box::new(a), Box::new(eff));
-                func(vec![pipe_a.clone(), Type::Int], pipe_a)
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                self.infer
+                    .arena
+                    .intern_fn(&[pa, TypeId::INT], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeChunks => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        Type::Int,
-                    ],
-                    Type::Pipe(Box::new(list(&a)), Box::new(eff)),
-                )
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let la = self.infer.arena.intern_list(a);
+                let pla = self.infer.arena.intern_pipe(la, eff);
+                self.infer
+                    .arena
+                    .intern_fn(&[pa, TypeId::INT], pla, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeChunksTimeout => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        Type::Int,
-                        Type::Int,
-                    ],
-                    Type::Pipe(Box::new(list(&a)), Box::new(eff)),
-                )
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let la = self.infer.arena.intern_list(a);
+                let pla = self.infer.arena.intern_pipe(la, eff);
+                self.infer
+                    .arena
+                    .intern_fn(&[pa, TypeId::INT, TypeId::INT], pla, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeMerge => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                let pipe_a = Type::Pipe(Box::new(a), Box::new(eff));
-                func(vec![list(&pipe_a)], pipe_a)
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let lpa = self.infer.arena.intern_list(pa);
+                self.infer.arena.intern_fn(&[lpa], pa, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeZip => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        Type::Pipe(Box::new(b.clone()), Box::new(eff.clone())),
-                    ],
-                    Type::Pipe(Box::new(Type::Tuple(vec![a, b])), Box::new(eff)),
-                )
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let pb = self.infer.arena.intern_pipe(b, eff);
+                let tup = self.infer.arena.intern_tuple(&[a, b]);
+                let pt = self.infer.arena.intern_pipe(tup, eff);
+                self.infer.arena.intern_fn(&[pa, pb], pt, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeEnumerate => {
-                let a = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                func(
-                    vec![Type::Pipe(Box::new(a.clone()), Box::new(eff.clone()))],
-                    Type::Pipe(Box::new(Type::Tuple(vec![Type::Int, a])), Box::new(eff)),
-                )
+                let a = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let tup = self.infer.arena.intern_tuple(&[TypeId::INT, a]);
+                let pt = self.infer.arena.intern_pipe(tup, eff);
+                self.infer.arena.intern_fn(&[pa], pt, EffectRowId::PURE)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFold => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let tail = self.infer.fresh_effect_var();
-                let eff = EffectRow::open(tail);
-                let term_eff = EffectRow {
+                let eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(tail));
+                let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
                     io: true,
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/fold"),
@@ -2641,23 +3621,20 @@ impl Checker<'_> {
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
-                };
-                func_eff(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        b.clone(),
-                        func_eff(vec![b.clone(), a], b.clone(), eff),
-                    ],
-                    b,
-                    term_eff,
-                )
+                });
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let f = self.infer.arena.intern_fn(&[b, a], b, eff);
+                self.infer.arena.intern_fn(&[pa, b, f], b, term_eff)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeCollect => {
-                let a = self.infer.fresh();
+                let a = self.infer.fresh_id();
                 let tail = self.infer.fresh_effect_var();
-                let eff = EffectRow::open(tail);
-                let term_eff = EffectRow {
+                let eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(tail));
+                let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
                     io: true,
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/collect"),
@@ -2666,19 +3643,20 @@ impl Checker<'_> {
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
-                };
-                func_eff(
-                    vec![Type::Pipe(Box::new(a.clone()), Box::new(eff))],
-                    list(&a),
-                    term_eff,
-                )
+                });
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let la = self.infer.arena.intern_list(a);
+                self.infer.arena.intern_fn(&[pa], la, term_eff)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeFirst => {
-                let a = self.infer.fresh();
+                let a = self.infer.fresh_id();
                 let tail = self.infer.fresh_effect_var();
-                let eff = EffectRow::open(tail);
-                let term_eff = EffectRow {
+                let eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(tail));
+                let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
                     io: true,
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/first"),
@@ -2687,19 +3665,20 @@ impl Checker<'_> {
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
-                };
-                func_eff(
-                    vec![Type::Pipe(Box::new(a.clone()), Box::new(eff))],
-                    option(&a),
-                    term_eff,
-                )
+                });
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let oa = self.infer.arena.intern_option(a);
+                self.infer.arena.intern_fn(&[pa], oa, term_eff)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeCount => {
-                let a = self.infer.fresh();
+                let a = self.infer.fresh_id();
                 let tail = self.infer.fresh_effect_var();
-                let eff = EffectRow::open(tail);
-                let term_eff = EffectRow {
+                let eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(tail));
+                let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
                     io: true,
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/count"),
@@ -2708,19 +3687,19 @@ impl Checker<'_> {
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
-                };
-                func_eff(
-                    vec![Type::Pipe(Box::new(a), Box::new(eff))],
-                    Type::Int,
-                    term_eff,
-                )
+                });
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                self.infer.arena.intern_fn(&[pa], TypeId::INT, term_eff)
             }
             #[cfg(feature = "pipe")]
             Builtin::PipeForEach => {
-                let (a, b) = (self.infer.fresh(), self.infer.fresh());
+                let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let tail = self.infer.fresh_effect_var();
-                let eff = EffectRow::open(tail);
-                let term_eff = EffectRow {
+                let eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(tail));
+                let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
                     io: true,
                     io_origin: Some(EffectOrigin {
                         call: Arc::from("pipe/for_each"),
@@ -2729,711 +3708,197 @@ impl Checker<'_> {
                     fails: Vec::new(),
                     tail: Some(tail),
                     tail_origin: None,
-                };
-                func_eff(
-                    vec![
-                        Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-                        func_eff(vec![a], b, eff),
-                    ],
-                    Type::Int,
-                    term_eff,
-                )
+                });
+                let pa = self.infer.arena.intern_pipe(a, eff);
+                let f = self.infer.arena.intern_fn(&[a], b, eff);
+                self.infer.arena.intern_fn(&[pa, f], TypeId::INT, term_eff)
             }
         }
     }
 
-    fn join(&mut self, a: &Type, b: &Type, pos: Pos) -> Result<Type, TypeError> {
-        let (sa, sb) = (self.infer.shallow(a), self.infer.shallow(b));
-        let plain = |t: &Type| !matches!(t, Type::Var(_) | Type::Option(_));
-        match (&sa, &sb) {
-            (Type::Option(x), other) if plain(other) => {
-                self.expect(x, other, pos)?;
-                Ok(sa.clone())
-            }
-            (other, Type::Option(y)) if plain(other) => {
-                self.expect(y, other, pos)?;
-                Ok(sb.clone())
-            }
-            #[cfg(feature = "pipe")]
-            (Type::Pipe(x, ex), Type::Pipe(y, ey)) => {
-                let elem = self.join(x, y, pos)?;
-                let merged = self.union_effects(ex, ey, pos)?;
-                Ok(Type::Pipe(Box::new(elem), Box::new(merged)))
-            }
-            _ => {
-                self.expect(&sa, &sb, pos)?;
-                Ok(sa)
-            }
-        }
-    }
-
-    fn if_expr(&mut self, c: &E, t: &E, f: &E, in_tail: bool) -> Result<(Type, bool), TypeError> {
-        let ct = self.expr(c)?;
-        self.expect(&Type::Bool, &ct, c.pos)?;
-        let (tt, t_exit) = self.expr_in(t, in_tail)?;
-        let (ft, f_exit) = self.expr_in(f, in_tail)?;
-        let ty = self.join(&tt, &ft, f.pos)?;
-        Ok((ty, t_exit || f_exit))
-    }
-
-    fn cond_expr(
-        &mut self,
-        clauses: &[(E, E)],
-        default: &E,
-        in_tail: bool,
-    ) -> Result<(Type, bool), TypeError> {
-        let mut results = Vec::with_capacity(clauses.len());
-        let mut any_exit = false;
-        for (test, result) in clauses {
-            let ct = self.expr(test)?;
-            self.expect(&Type::Bool, &ct, test.pos)?;
-            let (rt, r_exit) = self.expr_in(result, in_tail)?;
-            any_exit |= r_exit;
-            results.push(rt);
-        }
-        let (mut joined, d_exit) = self.expr_in(default, in_tail)?;
-        any_exit |= d_exit;
-        let mut rest_pos = default.pos;
-        for ((test, _), ty) in clauses.iter().zip(&results).rev() {
-            joined = self.join(ty, &joined, rest_pos)?;
-            rest_pos = test.pos;
-        }
-        Ok((joined, any_exit))
-    }
-
-    fn let_expr(
-        &mut self,
-        binds: &[(Pat, E)],
-        body: &E,
-        in_tail: bool,
-    ) -> Result<(Type, bool), TypeError> {
-        let mark = self.vars.len();
-        for (pat, value) in binds {
-            if matches!(value.kind, Kind::Lambda(_)) {
-                if let PatKind::Var(name, origin) = &pat.kind {
-                    let c_mark = self.constraints.len();
-                    let vt = self.expr(value)?;
-                    let scheme = self.generalize_let(&vt, c_mark)?;
-                    self.vars.push((name.clone(), *origin, scheme));
-                    continue;
+    #[cfg_attr(not(feature = "pipe"), allow(unused_mut, clippy::never_loop))]
+    fn join_id(&mut self, mut a: TypeId, mut b: TypeId, pos: Pos) -> Result<TypeId, TypeError> {
+        #[cfg(feature = "pipe")]
+        let mut pipe_layers: Vec<(EffectRowId, EffectRowId)> = Vec::new();
+        let inner = loop {
+            let sa = self.infer.shallow_id(a);
+            let sb = self.infer.shallow_id(b);
+            let plain = |node: TypeNode| !matches!(node, TypeNode::Var(_) | TypeNode::Option(_));
+            match (self.infer.arena.node(sa), self.infer.arena.node(sb)) {
+                (TypeNode::Option(x), other) if plain(other) => {
+                    self.expect(x, sb, pos)?;
+                    break sa;
+                }
+                (other, TypeNode::Option(y)) if plain(other) => {
+                    self.expect(y, sa, pos)?;
+                    break sb;
+                }
+                #[cfg(feature = "pipe")]
+                (TypeNode::Pipe(x, ex), TypeNode::Pipe(y, ey)) => {
+                    pipe_layers.push((ex, ey));
+                    a = x;
+                    b = y;
+                }
+                _ => {
+                    self.expect(sa, sb, pos)?;
+                    break sa;
                 }
             }
-            let vt = self.expr(value)?;
-            let pt = self.pat(pat)?;
-            self.expect(&pt, &vt, value.pos)?;
-        }
-        let res = self.expr_in(body, in_tail);
-        self.vars.truncate(mark);
-        res
-    }
-
-    fn loop_expr(
-        &mut self,
-        binds: &[(Pat, E)],
-        body: &E,
-        pos: Pos,
-    ) -> Result<(Type, bool), TypeError> {
-        let mark = self.vars.len();
-        let mut bind_types = Vec::with_capacity(binds.len());
-        for (pat, value) in binds {
-            let vt = self.expr(value)?;
-            let pt = self.pat(pat)?;
-            self.expect(&pt, &vt, value.pos)?;
-            bind_types.push(pt);
-        }
-        self.recur_targets.push(RecurTarget {
-            param_types: bind_types,
-            is_fn: false,
-            used: false,
-        });
-        let body_res = self.expr_in(body, true);
-        self.recur_targets.pop();
-        self.vars.truncate(mark);
-        let (ty, can_exit) = body_res?;
-        if !can_exit {
-            return Err(TypeError {
-                msg: "loop has no exit path: every branch ends in `recur`".to_string(),
-                pos,
-                def_idx: None,
-            });
-        }
-        Ok((ty, true))
-    }
-
-    fn recur_expr(
-        &mut self,
-        args: &[E],
-        in_tail: bool,
-        pos: Pos,
-    ) -> Result<(Type, bool), TypeError> {
-        if !in_tail {
-            return Err(TypeError {
-                msg: "`recur` is only valid in tail position".to_string(),
-                pos,
-                def_idx: None,
-            });
-        }
-        let Some(target) = self.recur_targets.last_mut() else {
-            return Err(TypeError {
-                msg: "`recur` has no enclosing `loop` or `fn`".to_string(),
-                pos,
-                def_idx: None,
-            });
         };
-        target.used = true;
-        let expected_types = target.param_types.clone();
-        let is_fn = target.is_fn;
-        if args.len() != expected_types.len() {
-            let what = if is_fn {
-                "fn parameters"
-            } else {
-                "loop bindings"
-            };
-            return Err(TypeError {
-                msg: format!(
-                    "`recur` expects {} arguments to match {what}, found {}",
-                    expected_types.len(),
-                    args.len()
-                ),
-                pos,
-                def_idx: None,
-            });
+        #[cfg(feature = "pipe")]
+        {
+            let mut cur = inner;
+            for (ex, ey) in pipe_layers.into_iter().rev() {
+                let merged = self.union_effects(ex, ey, pos)?;
+                cur = self.infer.arena.intern_pipe(cur, merged);
+            }
+            Ok(cur)
         }
-        for (arg, expected) in args.iter().zip(&expected_types) {
-            let at = self.expr(arg)?;
-            self.expect(expected, &at, arg.pos)?;
-        }
-        Ok((self.infer.fresh(), false))
+        #[cfg(not(feature = "pipe"))]
+        Ok(inner)
     }
 
-    fn match_expr(
-        &mut self,
-        scrutinee: &E,
-        arms: &[(Pat, E)],
-        pos: Pos,
-        in_tail: bool,
-    ) -> Result<(Type, bool), TypeError> {
-        let st = self.expr(scrutinee)?;
-        let mut result: Option<Type> = None;
-        let mut any_exit = false;
-        for (pat, body) in arms {
-            let mark = self.vars.len();
-            let pt = self.pat(pat)?;
-            self.expect(&st, &pt, pat.pos)?;
-            let body_res = self.expr_in(body, in_tail);
-            self.vars.truncate(mark);
-            let (bt, b_exit) = body_res?;
-            any_exit |= b_exit;
-            result = Some(match result {
-                None => bt,
-                Some(prev) => self.join(&prev, &bt, body.pos)?,
-            });
-        }
-        let scrutinee_ty = self.infer.resolve(&st);
-        check_match_arms(arms, &scrutinee_ty, pos)?;
-        Ok((result.unwrap_or_else(|| self.infer.fresh()), any_exit))
-    }
-
-    fn pat(&mut self, p: &Pat) -> Result<Type, TypeError> {
-        match &p.kind {
-            PatKind::Wild => Ok(self.infer.fresh()),
-            PatKind::Var(name, origin) => {
-                let t = self.infer.fresh();
-                self.vars
-                    .push((name.clone(), *origin, Scheme::mono(t.clone())));
-                Ok(t)
-            }
-            PatKind::Int(_) => Ok(Type::Int),
-            PatKind::Bool(_) => Ok(Type::Bool),
-            PatKind::Unit => Ok(Type::Unit),
-            PatKind::Text(_) => Ok(Type::Text),
-            PatKind::Char(_) => Ok(Type::Char),
-            PatKind::EmptyList => Ok(Type::List(Box::new(self.infer.fresh()))),
-            PatKind::Cons(head, tail) => {
-                let ht = self.pat(head)?;
-                let tt = self.pat(tail)?;
-                self.expect(&tt, &Type::List(Box::new(ht)), tail.pos)?;
-                Ok(tt)
-            }
-            PatKind::Nil => Ok(Type::Option(Box::new(self.infer.fresh()))),
-            PatKind::Some(inner) => {
-                let it = self.pat(inner)?;
-                Ok(Type::Option(Box::new(it)))
-            }
-            PatKind::Tuple(pats) => {
-                let mut tys = Vec::with_capacity(pats.len());
-                for pat in pats {
-                    tys.push(self.pat(pat)?);
-                }
-                Ok(Type::Tuple(tys))
-            }
-            PatKind::Record(fields) => {
-                let mut map = BTreeMap::new();
-                for (name, sub) in fields {
-                    let ty = self.pat(sub)?;
-                    map.insert(Arc::clone(name), ty);
-                }
-                Ok(Type::Record(map, Some(self.infer.fresh_var())))
-            }
-            PatKind::Variant {
-                enum_name,
-                tag,
-                variants,
-                payload,
-            } => {
-                let variant_types = hint_enum_variants(&mut self.infer, variants);
-                match (variant_types.get(tag), payload) {
-                    (Some(Some(expected)), Some(sub)) => {
-                        let actual = self.pat(sub)?;
-                        self.expect(expected, &actual, sub.pos)?;
-                    }
-                    (Some(None), None) => {}
-                    (Some(Some(_)), None) => {
-                        return Err(TypeError {
-                            msg: format!(
-                                "variant pattern `{enum_name}/{tag}` requires a payload pattern"
-                            ),
-                            pos: p.pos,
-                            def_idx: None,
-                        });
-                    }
-                    (Some(None), Some(sub)) => {
-                        return Err(TypeError {
-                            msg: format!("variant pattern `{enum_name}/{tag}` takes no payload"),
-                            pos: sub.pos,
-                            def_idx: None,
-                        });
-                    }
-                    (None, _) => {
-                        return Err(TypeError {
-                            msg: format!("unknown variant `{enum_name}/{tag}`"),
-                            pos: p.pos,
-                            def_idx: None,
-                        });
-                    }
-                }
-                Ok(Type::Enum(Arc::clone(enum_name), variant_types))
-            }
-        }
-    }
-
-    fn is_shadowed_for(&self, name: &Arc<str>, origin: SymbolOrigin) -> bool {
-        if self.vars.iter().any(|(n, o, _)| n == name && *o == origin) {
+    fn is_shadowed_for(&self, name: StrId, origin: SymbolOrigin) -> bool {
+        if self.env.get(name, origin).is_some() {
             return true;
         }
         if origin == SymbolOrigin::Prelude {
             return false;
         }
-        let self_def = self.self_name == name.as_ref();
+        let self_def = self.self_name == self.ir.str(name);
         #[cfg(feature = "modules")]
-        let module_def = self.defs.contains_key(name);
+        let module_def = self.defs.contains_key(&name);
         #[cfg(not(feature = "modules"))]
         let module_def = false;
         self_def || module_def
     }
 
-    fn is_unshadowed_partial(&self, head: &Expr) -> bool {
+    fn is_unshadowed_partial(&self, head: ExprId) -> bool {
         matches!(
-            &head.kind,
-            Kind::Var(name, origin)
-                if name.as_ref() == "partial" && !self.is_shadowed_for(name, *origin)
+            self.ir.expr(head),
+            ExprNode::Var(name, origin)
+                if self.ir.str(name) == "partial" && !self.is_shadowed_for(name, origin)
         )
     }
 
-    fn direct_builtin(&self, head: &Expr) -> Option<Builtin> {
-        let Kind::Var(name, origin) = &head.kind else {
+    fn direct_builtin(&self, head: ExprId) -> Option<Builtin> {
+        let ExprNode::Var(name, origin) = self.ir.expr(head) else {
             return None;
         };
-        if self.is_shadowed_for(name, *origin) {
+        if self.is_shadowed_for(name, origin) {
             return None;
         }
-        Builtin::from_name(name)
+        Builtin::from_name(self.ir.str(name))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn apply_partial_target(
+    fn enter_call(
         &mut self,
-        call_id: usize,
-        params: &[Type],
-        ret: Type,
-        eff: EffectRow,
-        bound_tys: &[Type],
-        bound_pos: &[Pos],
+        call_id: ExprId,
+        args_start: u32,
+        args_len: u32,
         pos: Pos,
-    ) -> Result<Type, TypeError> {
-        let n = params.len();
-        let k = bound_tys.len();
-        if n < 2 {
-            return Err(TypeError {
-                msg: format!(
-                "`partial` requires a function of at least 2 arguments, found {n}-argument function"
-            ),
-                pos,
-                def_idx: None,
-            });
-        }
-        if k >= n {
-            return Err(TypeError { msg: format!(
-                "`partial` bound {k} arguments for a {n}-argument function; must leave at least 1 argument"
-            ), pos, def_idx: None });
-        }
-        for ((param, found), &arg_pos) in params[..k].iter().zip(bound_tys).zip(bound_pos) {
-            self.expect(param, found, arg_pos)?;
-        }
-        let remaining = u16::try_from(n - k).map_err(|_| TypeError {
-            msg: "`partial` remaining arity exceeds maximum".to_string(),
-            pos,
-            def_idx: None,
-        })?;
-        self.partial_arities.insert(call_id, remaining);
-        if !eff.is_pure() {
-            self.lambda_effs.push((call_id, eff.clone()));
-        }
-        Ok(Type::Fn(
-            params[k..].to_vec(),
-            Box::new(ret),
-            eff.into_fn_eff(),
-        ))
-    }
-
-    fn partial_call(&mut self, call_expr: &Expr, args: &[E], pos: Pos) -> Result<Type, TypeError> {
-        if args.len() < 2 {
-            return Err(TypeError {
-                msg: "`partial` expects a function and at least one bound argument".to_string(),
-                pos,
-                def_idx: None,
-            });
-        }
-        let call_id = std::ptr::from_ref(call_expr) as usize;
-        let target_ty = self.expr(&args[0])?;
-        let mut bound_tys = Vec::with_capacity(args.len() - 1);
-        let mut bound_pos = Vec::with_capacity(args.len() - 1);
-        for arg in &args[1..] {
-            bound_tys.push(self.expr(arg)?);
-            bound_pos.push(arg.pos);
-        }
-        match self.infer.shallow(&target_ty) {
-            Type::Fn(params, ret, eff) => self.apply_partial_target(
-                call_id,
-                &params,
-                *ret,
-                eff.map_or_else(EffectRow::pure, |e| *e),
-                &bound_tys,
-                &bound_pos,
-                pos,
-            ),
-            Type::Var(_) => {
-                let result_ty = self.infer.fresh();
-                self.constraints
-                    .push(Constraint::Partial(PartialConstraint {
-                        call_id,
-                        target_ty,
-                        target_pos: args[0].pos,
-                        bound_tys,
-                        bound_pos,
-                        result_ty: result_ty.clone(),
-                        pos,
-                        def_idx: self.current_def,
-                    }));
-                Ok(result_ty)
-            }
-            other => Err(TypeError {
-                msg: format!(
-                    "`partial` expects a function, found {}",
-                    self.infer.resolve(&other)
-                ),
-                pos: args[0].pos,
-                def_idx: None,
-            }),
-        }
-    }
-
-    fn str_call(&mut self, args: &[E]) -> Result<Type, TypeError> {
-        let mut types = Vec::with_capacity(args.len());
-        for a in args {
-            types.push(self.expr(a)?);
-        }
-        let single_list =
-            types.len() == 1 && matches!(self.infer.shallow(&types[0]), Type::List(_));
-        if single_list {
-            self.expect(&Type::List(Box::new(Type::Char)), &types[0], args[0].pos)?;
-        } else {
-            for (t, a) in types.iter().zip(args) {
-                self.expect(&Type::Text, t, a.pos)?;
-            }
-        }
-        Ok(Type::Text)
-    }
-
-    fn assoc_call(&mut self, args: &[E], pos: Pos) -> Result<Type, TypeError> {
-        if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
-            return Err(TypeError {
-                msg: "assoc expects a map followed by one or more key/value pairs".to_string(),
-                pos,
-                def_idx: None,
-            });
-        }
-        let (k, v) = (self.infer.fresh(), self.infer.fresh());
-        self.require(&k, pos, Want::Key("map keys"));
-        let map_ty = Type::Map(Box::new(k.clone()), Box::new(v.clone()));
-        let mt = self.expr(&args[0])?;
-        self.expect(&map_ty, &mt, args[0].pos)?;
-        for [key, val] in args[1..].as_chunks::<2>().0 {
-            let kt = self.expr(key)?;
-            self.expect(&k, &kt, key.pos)?;
-            let vt = self.expr(val)?;
-            self.expect(&v, &vt, val.pos)?;
-        }
-        Ok(map_ty)
-    }
-
-    fn dissoc_call(&mut self, args: &[E], pos: Pos) -> Result<Type, TypeError> {
-        if args.len() < 2 {
-            return Err(TypeError {
-                msg: "dissoc expects a map followed by one or more keys".to_string(),
-                pos,
-                def_idx: None,
-            });
-        }
-        let (k, v) = (self.infer.fresh(), self.infer.fresh());
-        self.require(&k, pos, Want::Key("map keys"));
-        let map_ty = Type::Map(Box::new(k.clone()), Box::new(v));
-        let mt = self.expr(&args[0])?;
-        self.expect(&map_ty, &mt, args[0].pos)?;
-        for key in &args[1..] {
-            let kt = self.expr(key)?;
-            self.expect(&k, &kt, key.pos)?;
-        }
-        Ok(map_ty)
-    }
-
-    fn merge_call(&mut self, args: &[E], pos: Pos) -> Result<Type, TypeError> {
-        if args.len() < 2 {
-            return Err(TypeError {
-                msg: "merge expects at least 2 maps".to_string(),
-                pos,
-                def_idx: None,
-            });
-        }
-        let (k, v) = (self.infer.fresh(), self.infer.fresh());
-        self.require(&k, pos, Want::Key("map keys"));
-        let map_ty = Type::Map(Box::new(k), Box::new(v));
-        for m in args {
-            let mt = self.expr(m)?;
-            self.expect(&map_ty, &mt, m.pos)?;
-        }
-        Ok(map_ty)
-    }
-
-    #[cfg(feature = "pipe")]
-    fn union_effects(
-        &mut self,
-        a: &EffectRow,
-        b: &EffectRow,
-        pos: Pos,
-    ) -> Result<EffectRow, TypeError> {
-        match self.infer.union_effect_rows(a, b) {
-            Ok(merged) => Ok(merged),
-            Err(UnifyError::EffectMismatch { effect, origin }) => {
-                Err(Self::format_effect_mismatch(effect, origin, pos))
-            }
-            Err(_) => Err(TypeError {
-                msg: "effect mismatch".to_string(),
-                pos,
-                def_idx: None,
-            }),
-        }
-    }
-
-    #[cfg(feature = "pipe")]
-    fn expect_pipe(&mut self, found: &Type, pos: Pos) -> Result<(Type, EffectRow), TypeError> {
-        let a = self.infer.fresh();
-        let eff = EffectRow::open(self.infer.fresh_effect_var());
-        self.expect(
-            &Type::Pipe(Box::new(a.clone()), Box::new(eff.clone())),
-            found,
-            pos,
-        )?;
-        Ok((self.infer.resolve(&a), self.infer.resolve_effect_row(&eff)))
-    }
-
-    #[cfg(feature = "pipe")]
-    fn pipe_call(&mut self, b: Builtin, args: &[E], pos: Pos) -> Result<Type, TypeError> {
-        let check_arity = |expected: usize| -> Result<(), TypeError> {
-            if args.len() != expected {
+        stack: &mut Vec<ExprFrame>,
+    ) -> Result<(), TypeError> {
+        let items = self.ir.expr_slice(args_start, args_len);
+        let head = items[0];
+        let tail = &items[1..];
+        if self.is_unshadowed_partial(head) {
+            if tail.len() < 2 {
                 return Err(TypeError {
-                    msg: format!("expected {expected} arguments, found {}", args.len()),
+                    msg: "`partial` expects a function and at least one bound argument".to_string(),
                     pos,
                     def_idx: None,
                 });
             }
-            Ok(())
-        };
-        let fn_ty = |params: Vec<Type>, ret: Type, eff: EffectRow| {
-            Type::Fn(params, Box::new(ret), eff.into_fn_eff())
-        };
-        match b {
-            Builtin::PipeMap => {
-                check_arity(2)?;
-                let p_ty = self.expr(&args[0])?;
-                let f_ty = self.expr(&args[1])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let out_elem = self.infer.fresh();
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                self.expect(
-                    &fn_ty(vec![a], out_elem.clone(), f_eff.clone()),
-                    &f_ty,
-                    args[1].pos,
-                )?;
-                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
-                Ok(Type::Pipe(Box::new(out_elem), Box::new(merged)))
+            stack.push(ExprFrame::CallFinish(CallFinishKind::Partial {
+                call_id,
+                args_start,
+                args_len,
+                pos,
+            }));
+            for &a in tail.iter().rev() {
+                stack.push(ExprFrame::EnterExpr(a, false));
             }
-            Builtin::PipeFilter | Builtin::PipeTakeWhile => {
-                check_arity(2)?;
-                let p_ty = self.expr(&args[0])?;
-                let f_ty = self.expr(&args[1])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                self.expect(
-                    &fn_ty(vec![a.clone()], Type::Bool, f_eff.clone()),
-                    &f_ty,
-                    args[1].pos,
-                )?;
-                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
-                Ok(Type::Pipe(Box::new(a), Box::new(merged)))
-            }
-            Builtin::PipeFilterMap => {
-                check_arity(2)?;
-                let p_ty = self.expr(&args[0])?;
-                let f_ty = self.expr(&args[1])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let out_elem = self.infer.fresh();
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                self.expect(
-                    &fn_ty(
-                        vec![a],
-                        Type::Option(Box::new(out_elem.clone())),
-                        f_eff.clone(),
-                    ),
-                    &f_ty,
-                    args[1].pos,
-                )?;
-                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
-                Ok(Type::Pipe(Box::new(out_elem), Box::new(merged)))
-            }
-            Builtin::PipeFlatMap => {
-                check_arity(2)?;
-                let p_ty = self.expr(&args[0])?;
-                let f_ty = self.expr(&args[1])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let out_elem = self.infer.fresh();
-                let inner_eff = EffectRow::open(self.infer.fresh_effect_var());
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                let ret_pipe = Type::Pipe(Box::new(out_elem.clone()), Box::new(inner_eff.clone()));
-                self.expect(&fn_ty(vec![a], ret_pipe, f_eff.clone()), &f_ty, args[1].pos)?;
-                let merged1 = self.union_effects(&p_eff, &f_eff, pos)?;
-                let merged = self.union_effects(&merged1, &inner_eff, pos)?;
-                Ok(Type::Pipe(Box::new(out_elem), Box::new(merged)))
-            }
-            Builtin::PipeScan => {
-                check_arity(3)?;
-                let p_ty = self.expr(&args[0])?;
-                let init_ty = self.expr(&args[1])?;
-                let f_ty = self.expr(&args[2])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                self.expect(
-                    &fn_ty(vec![init_ty.clone(), a], init_ty.clone(), f_eff.clone()),
-                    &f_ty,
-                    args[2].pos,
-                )?;
-                let merged = self.union_effects(&p_eff, &f_eff, pos)?;
-                Ok(Type::Pipe(Box::new(init_ty), Box::new(merged)))
-            }
-            Builtin::PipeZip => {
-                check_arity(2)?;
-                let p1_ty = self.expr(&args[0])?;
-                let p2_ty = self.expr(&args[1])?;
-                let (a, e1) = self.expect_pipe(&p1_ty, args[0].pos)?;
-                let (b_ty, e2) = self.expect_pipe(&p2_ty, args[1].pos)?;
-                let merged = self.union_effects(&e1, &e2, pos)?;
-                Ok(Type::Pipe(
-                    Box::new(Type::Tuple(vec![a, b_ty])),
-                    Box::new(merged),
-                ))
-            }
-            Builtin::PipeFold => {
-                check_arity(3)?;
-                let p_ty = self.expr(&args[0])?;
-                let init_ty = self.expr(&args[1])?;
-                let f_ty = self.expr(&args[2])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                self.expect(
-                    &fn_ty(vec![init_ty.clone(), a], init_ty.clone(), f_eff.clone()),
-                    &f_ty,
-                    args[2].pos,
-                )?;
-                let io_eff = EffectRow::io(Some(EffectOrigin {
-                    call: Arc::from("pipe/fold"),
-                    pos,
-                }));
-                let merged1 = self.union_effects(&io_eff, &p_eff, pos)?;
-                let merged = self.union_effects(&merged1, &f_eff, pos)?;
-                self.add_effect(&merged, pos)?;
-                Ok(init_ty)
-            }
-            Builtin::PipeForEach => {
-                check_arity(2)?;
-                let p_ty = self.expr(&args[0])?;
-                let f_ty = self.expr(&args[1])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let ret_ignored = self.infer.fresh();
-                let f_eff = EffectRow::open(self.infer.fresh_effect_var());
-                self.expect(
-                    &fn_ty(vec![a], ret_ignored, f_eff.clone()),
-                    &f_ty,
-                    args[1].pos,
-                )?;
-                let io_eff = EffectRow::io(Some(EffectOrigin {
-                    call: Arc::from("pipe/for_each"),
-                    pos,
-                }));
-                let merged1 = self.union_effects(&io_eff, &p_eff, pos)?;
-                let merged = self.union_effects(&merged1, &f_eff, pos)?;
-                self.add_effect(&merged, pos)?;
-                Ok(Type::Int)
-            }
-            Builtin::PipeCollect | Builtin::PipeFirst | Builtin::PipeCount => {
-                check_arity(1)?;
-                let p_ty = self.expr(&args[0])?;
-                let (a, p_eff) = self.expect_pipe(&p_ty, args[0].pos)?;
-                let io_eff = EffectRow::io(Some(EffectOrigin {
-                    call: Arc::from(b.name()),
-                    pos,
-                }));
-                let merged = self.union_effects(&io_eff, &p_eff, pos)?;
-                self.add_effect(&merged, pos)?;
-                Ok(match b {
-                    Builtin::PipeCollect => Type::List(Box::new(a)),
-                    Builtin::PipeFirst => Type::Option(Box::new(a)),
-                    Builtin::PipeCount => Type::Int,
-                    _ => unreachable!(),
-                })
-            }
-            _ => unreachable!("non-pipe builtin passed to pipe_call"),
+            return Ok(());
         }
-    }
-
-    fn call(&mut self, call_expr: &Expr, items: &[E], pos: Pos) -> Result<Type, TypeError> {
-        if self.is_unshadowed_partial(&items[0]) {
-            return self.partial_call(call_expr, &items[1..], pos);
-        }
-        match self.direct_builtin(&items[0]) {
-            Some(Builtin::Str) => return self.str_call(&items[1..]),
-            Some(Builtin::Assoc) => return self.assoc_call(&items[1..], pos),
-            Some(Builtin::Dissoc) => return self.dissoc_call(&items[1..], pos),
-            Some(Builtin::Merge) => return self.merge_call(&items[1..], pos),
+        match self.direct_builtin(head) {
+            Some(Builtin::Str) => {
+                stack.push(ExprFrame::CallFinish(CallFinishKind::Str {
+                    args_start,
+                    args_len,
+                }));
+                for &a in tail.iter().rev() {
+                    stack.push(ExprFrame::EnterExpr(a, false));
+                }
+                return Ok(());
+            }
+            Some(Builtin::Assoc) => {
+                if tail.len() < 3 || !(tail.len() - 1).is_multiple_of(2) {
+                    return Err(TypeError {
+                        msg: "assoc expects a map followed by one or more key/value pairs"
+                            .to_string(),
+                        pos,
+                        def_idx: None,
+                    });
+                }
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let map_ty = self.infer.arena.intern_map(k, v);
+                stack.push(ExprFrame::AssocFinish {
+                    args_start,
+                    args_len,
+                    k,
+                    v,
+                    map_ty,
+                });
+                for &a in tail.iter().rev() {
+                    stack.push(ExprFrame::EnterExpr(a, false));
+                }
+                return Ok(());
+            }
+            Some(Builtin::Dissoc) => {
+                if tail.len() < 2 {
+                    return Err(TypeError {
+                        msg: "dissoc expects a map followed by one or more keys".to_string(),
+                        pos,
+                        def_idx: None,
+                    });
+                }
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let map_ty = self.infer.arena.intern_map(k, v);
+                stack.push(ExprFrame::DissocFinish {
+                    args_start,
+                    args_len,
+                    k,
+                    map_ty,
+                });
+                for &a in tail.iter().rev() {
+                    stack.push(ExprFrame::EnterExpr(a, false));
+                }
+                return Ok(());
+            }
+            Some(Builtin::Merge) => {
+                if tail.len() < 2 {
+                    return Err(TypeError {
+                        msg: "merge expects at least 2 maps".to_string(),
+                        pos,
+                        def_idx: None,
+                    });
+                }
+                let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
+                self.require(k, pos, Want::Key("map keys"));
+                let map_ty = self.infer.arena.intern_map(k, v);
+                stack.push(ExprFrame::MergeFinish {
+                    args_start,
+                    args_len,
+                    map_ty,
+                });
+                for &a in tail.iter().rev() {
+                    stack.push(ExprFrame::EnterExpr(a, false));
+                }
+                return Ok(());
+            }
             #[cfg(feature = "pipe")]
             Some(
                 b @ (Builtin::PipeMap
@@ -3448,841 +3913,435 @@ impl Checker<'_> {
                 | Builtin::PipeCollect
                 | Builtin::PipeFirst
                 | Builtin::PipeCount),
-            ) => return self.pipe_call(b, &items[1..], pos),
-            _ => {}
-        }
-        let callee = self.expr(&items[0])?;
-        let mut arg_types = Vec::with_capacity(items.len() - 1);
-        for a in &items[1..] {
-            arg_types.push(self.expr(a)?);
-        }
-        let callee = match callee {
-            Type::Var(_) => self.infer.shallow(&callee),
-            other => other,
-        };
-        match callee {
-            Type::Fn(params, ret, eff) => {
-                if params.len() != arg_types.len() {
+            ) => {
+                let expected = match b {
+                    Builtin::PipeScan | Builtin::PipeFold => 3,
+                    Builtin::PipeCollect | Builtin::PipeFirst | Builtin::PipeCount => 1,
+                    _ => 2,
+                };
+                if tail.len() != expected {
                     return Err(TypeError {
-                        msg: format!(
-                            "expected {} arguments, found {}",
-                            params.len(),
-                            arg_types.len()
-                        ),
+                        msg: format!("expected {expected} arguments, found {}", tail.len()),
                         pos,
                         def_idx: None,
                     });
                 }
-                for ((param, found), arg) in params.iter().zip(&arg_types).zip(&items[1..]) {
-                    self.expect(param, found, arg.pos)?;
+                stack.push(ExprFrame::CallFinish(CallFinishKind::Pipe {
+                    builtin: b,
+                    args_start,
+                    args_len,
+                    pos,
+                }));
+                for &a in tail.iter().rev() {
+                    stack.push(ExprFrame::EnterExpr(a, false));
                 }
-                if let Some(eff) = eff {
-                    let eff = self.infer.resolve_effect_row(&eff);
-                    if !eff.is_pure() {
-                        let eff = match &items[0].kind {
-                            Kind::Var(name, _) => eff.with_origin(Arc::clone(name), pos),
-                            _ => eff,
-                        };
-                        self.add_effect(&eff, pos)?;
-                    }
-                }
-                Ok(*ret)
+                return Ok(());
             }
-            _ => {
-                let ret = self.infer.fresh();
-                let eff = EffectRow::open(self.infer.fresh_effect_var());
-                let want = Type::Fn(arg_types, Box::new(ret.clone()), eff.clone().into_fn_eff());
-                self.expect(&callee, &want, pos)?;
-                self.add_effect(&eff, pos)?;
-                Ok(ret)
-            }
+            _ => {}
         }
-    }
-
-    fn fail_expr(&mut self, inner: &Expr, pos: Pos) -> Result<(Type, bool), TypeError> {
-        let err_ty = self.expr(inner)?;
-        let origin = EffectOrigin {
-            call: Arc::from("fail"),
+        stack.push(ExprFrame::CallFinish(CallFinishKind::Normal {
+            args_start,
+            args_len,
             pos,
-        };
-        self.add_effect(&EffectRow::fail(err_ty, Some(origin)), pos)?;
-        Ok((self.infer.fresh(), true))
-    }
-
-    fn finally_expr(&mut self, body: &Expr, cleanup: &Expr) -> Result<(Type, bool), TypeError> {
-        let body_ty = self.expr(body)?;
-        let _cleanup_ty = self.expr(cleanup)?;
-        Ok((body_ty, true))
-    }
-
-    fn try_expr(&mut self, inner: &Expr, pos: Pos) -> Result<(Type, bool), TypeError> {
-        let inner_ty = self.expr(inner)?;
-        let ok_ty = self.infer.fresh();
-        self.expect(&Type::Option(Box::new(ok_ty.clone())), &inner_ty, inner.pos)?;
-        let Some(flag) = self.fn_try_used.as_mut() else {
-            return Err(TypeError {
-                msg: "`?` can only be used inside a `fn`".to_string(),
-                pos,
-                def_idx: None,
-            });
-        };
-        *flag = true;
-        Ok((ok_ty, true))
-    }
-
-    fn recover_expr(
-        &mut self,
-        expr: &Expr,
-        arms: &[(Pat, E)],
-        pos: Pos,
-        in_tail: bool,
-    ) -> Result<(Type, bool), TypeError> {
-        let outer_eff = self.cur_eff.take();
-        let expr_res = self.expr(expr);
-        let raw_expr_eff = self.cur_eff.take();
-        let expr_ty = match expr_res {
-            Ok(t) => t,
-            Err(e) => {
-                self.cur_eff = outer_eff;
-                return Err(e);
-            }
-        };
-        let expr_eff =
-            raw_expr_eff.map_or_else(EffectRow::pure, |e| self.infer.resolve_effect_row(&e));
-
-        let mut result_ty = expr_ty;
-        let mut can_exit = true;
-        let mut arm_pats: Vec<(&Pat, Type)> = Vec::with_capacity(arms.len());
-        let mut handler_eff = EffectRow::pure();
-        let single_closed_fail = expr_eff.fails.len() == 1 && expr_eff.tail.is_none();
-
-        for (pat, body) in arms {
-            let mark = self.vars.len();
-            let pat_ty = match self.pat(pat) {
-                Ok(t) => t,
-                Err(e) => {
-                    self.vars.truncate(mark);
-                    self.cur_eff = outer_eff;
-                    return Err(e);
-                }
-            };
-            if single_closed_fail && !matches!(pat.kind, PatKind::Wild) {
-                if let Err(e) = self.expect(&expr_eff.fails[0].ty, &pat_ty, pat.pos) {
-                    self.vars.truncate(mark);
-                    self.cur_eff = outer_eff;
-                    return Err(e);
-                }
-            }
-            self.cur_eff = None;
-            let body_res = self.expr_in(body, in_tail);
-            let arm_eff = self.cur_eff.take();
-            self.vars.truncate(mark);
-            let (body_ty, arm_exit) = match body_res {
-                Ok(v) => v,
-                Err(e) => {
-                    self.cur_eff = outer_eff;
-                    return Err(e);
-                }
-            };
-            if let Err(e) = self.expect(&result_ty, &body_ty, body.pos) {
-                self.cur_eff = outer_eff;
-                return Err(e);
-            }
-            result_ty = self.infer.resolve(&result_ty);
-            can_exit = can_exit || arm_exit;
-            if let Some(arm_eff) = arm_eff {
-                handler_eff = match self.infer.union_effect_rows(&handler_eff, &arm_eff) {
-                    Ok(merged) => merged,
-                    Err(UnifyError::EffectMismatch { effect, origin }) => {
-                        self.cur_eff = outer_eff;
-                        return Err(Self::format_effect_mismatch(effect, origin, body.pos));
-                    }
-                    Err(_) => {
-                        self.cur_eff = outer_eff;
-                        return Err(TypeError {
-                            msg: "effect mismatch".to_string(),
-                            pos: body.pos,
-                            def_idx: None,
-                        });
-                    }
-                };
-            }
-            let mut resolved_pat_ty = self.infer.resolve(&pat_ty);
-            if !single_closed_fail && pat_needs_type_check(pat) {
-                if expr_eff.tail.is_none() {
-                    let matching_fails: Vec<Type> = expr_eff
-                        .fails
-                        .iter()
-                        .map(|fe| self.infer.resolve(&fe.ty))
-                        .filter(|fty| type_matches_fail_shape(&resolved_pat_ty, fty))
-                        .collect();
-                    if matching_fails.len() == 1 {
-                        if let Err(e) = self.expect(&matching_fails[0], &pat_ty, pat.pos) {
-                            self.cur_eff = outer_eff;
-                            return Err(e);
-                        }
-                        resolved_pat_ty = self.infer.resolve(&pat_ty);
-                    } else if expr_eff.io
-                        && expr_eff.fails.is_empty()
-                        && matches!(pat.kind, PatKind::Var(_, _))
-                        && matches!(resolved_pat_ty, Type::Var(_))
-                    {
-                        if let Err(e) = self.expect(&Type::Text, &pat_ty, pat.pos) {
-                            self.cur_eff = outer_eff;
-                            return Err(e);
-                        }
-                        resolved_pat_ty = self.infer.resolve(&pat_ty);
-                    }
-                }
-                let has_possible_fail =
-                    !expr_eff.fails.is_empty() || expr_eff.tail.is_some() || expr_eff.io;
-                if matches!(pat.kind, PatKind::Var(_, _))
-                    && matches!(resolved_pat_ty, Type::Var(_))
-                    && has_possible_fail
-                {
-                    self.cur_eff = outer_eff;
-                    return Err(TypeError { msg: "ambiguous failure variable pattern in `recover`: multiple failure types are possible; match a specific pattern or use `_`".to_string(), pos: pat.pos, def_idx: None });
-                }
-                match crate::signature::boundary_type_for_recover(&resolved_pat_ty) {
-                    Ok(bt) => {
-                        self.recover_pat_types
-                            .insert(std::ptr::from_ref(pat) as usize, bt);
-                    }
-                    Err(_) if pat_binds_vars(pat) && has_possible_fail => {
-                        self.cur_eff = outer_eff;
-                        return Err(TypeError { msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(), pos: pat.pos, def_idx: None });
-                    }
-                    Err(_) => {}
-                }
-            }
-            arm_pats.push((pat, resolved_pat_ty));
-        }
-
-        let has_wild = arms.iter().any(|(p, _)| matches!(p.kind, PatKind::Wild));
-        let mut remaining_fails: Vec<FailEffect> = Vec::new();
-        if !has_wild {
-            for fe in &expr_eff.fails {
-                let fail_ty = self.infer.resolve(&fe.ty);
-                let mut matching: Vec<&Pat> = Vec::new();
-                let mut has_var_catch = false;
-                for (pat, pat_ty) in &arm_pats {
-                    let pty = self.infer.resolve(pat_ty);
-                    if matches!(pat.kind, PatKind::Var(_, _)) {
-                        if pty == fail_ty {
-                            has_var_catch = true;
-                            matching.push(*pat);
-                        }
-                    } else if type_matches_fail_shape(&pty, &fail_ty) {
-                        matching.push(*pat);
-                    }
-                }
-                if has_var_catch {
-                    continue;
-                }
-                if !matching.is_empty() && is_exhaustive_on(&fail_ty, &matching, pos)? {
-                    continue;
-                }
-                remaining_fails.push(fe.clone());
-            }
-        }
-
-        let remaining_eff = EffectRow {
-            io: expr_eff.io,
-            io_origin: expr_eff.io_origin,
-            fails: remaining_fails,
-            tail: expr_eff.tail,
-            tail_origin: expr_eff.tail_origin,
-        };
-        self.cur_eff = outer_eff;
-        self.add_effect(&remaining_eff, pos)?;
-        self.add_effect(&handler_eff, pos)?;
-        Ok((result_ty, can_exit))
-    }
-
-    #[cfg(feature = "modules")]
-    fn lambda_with_sig(
-        &mut self,
-        def: &Lambda,
-        sig_params: &[Type],
-        sig_ret: &Type,
-        sig_eff: &EffectRow,
-    ) -> Result<(), TypeError> {
-        let mark = self.vars.len();
-        let mut params = Vec::with_capacity(def.params.len());
-        for (p, st) in def.params.iter().zip(sig_params) {
-            self.vars
-                .push((p.name.clone(), p.origin, Scheme::mono(st.clone())));
-            params.push(st.clone());
-        }
-        self.recur_targets.push(RecurTarget {
-            param_types: params,
-            is_fn: true,
-            used: false,
-        });
-        let prev_try = self.fn_try_used.replace(false);
-        let prev_eff = self.cur_eff.take();
-        let body_res = self.expr_in(&def.body, true);
-        let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
-        let used_try = std::mem::replace(&mut self.fn_try_used, prev_try).unwrap_or(false);
-        let target = self.recur_targets.pop().expect("fn recur target");
-        self.vars.truncate(mark);
-        let (ret, can_exit) = body_res?;
-        if target.used && !can_exit {
-            return Err(TypeError {
-                msg: "fn has no exit path: every branch ends in `recur`".to_string(),
-                pos: def.pos,
-                def_idx: None,
-            });
-        }
-        if used_try {
-            let opt_inner = self.infer.fresh();
-            self.expect(&Type::Option(Box::new(opt_inner)), &ret, def.body.pos)?;
-        }
-        self.expect(sig_ret, &ret, def.body.pos)?;
-        if let Some(body_eff) = body_eff {
-            self.expect_effects(sig_eff, &body_eff, def.body.pos)?;
-            self.lambda_effs
-                .push((std::ptr::from_ref(def) as usize, *body_eff));
+        }));
+        for &a in items.iter().rev() {
+            stack.push(ExprFrame::EnterExpr(a, false));
         }
         Ok(())
     }
 
-    fn lambda(&mut self, def: &Lambda) -> Result<Type, TypeError> {
-        let mark = self.vars.len();
-        let mut params = Vec::with_capacity(def.params.len());
-        for p in &def.params {
-            let t = self.infer.fresh();
-            self.vars
-                .push((p.name.clone(), p.origin, Scheme::mono(t.clone())));
-            params.push(t);
+    fn finish_call(
+        &mut self,
+        kind: CallFinishKind,
+        vals: &mut Vec<(TypeId, bool)>,
+    ) -> Result<TypeId, TypeError> {
+        match kind {
+            CallFinishKind::Partial {
+                call_id,
+                args_start,
+                args_len,
+                pos,
+            } => {
+                let n = args_len as usize - 1;
+                let start = vals.len() - n;
+                let arg_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                let args = &self.ir.expr_slice(args_start, args_len)[1..];
+                let target_ty = arg_vals[0].0;
+                let bound_tys: Vec<TypeId> = arg_vals[1..].iter().map(|&(t, _)| t).collect();
+                let bound_pos: Vec<Pos> = args[1..].iter().map(|&a| self.ir.expr_pos(a)).collect();
+                let shallow_target = self.infer.shallow_id(target_ty);
+                match self.infer.arena.node(shallow_target) {
+                    TypeNode::Fn {
+                        start,
+                        args_len,
+                        eff,
+                    } => {
+                        let slice = self.infer.arena.type_slice(start, args_len + 1);
+                        let params = slice[..args_len as usize].to_vec();
+                        let ret = slice[args_len as usize];
+                        self.apply_partial_target(
+                            call_id, &params, ret, eff, &bound_tys, &bound_pos, pos,
+                        )
+                    }
+                    TypeNode::Var(_) => {
+                        let result_ty = self.infer.fresh_id();
+                        self.constraints
+                            .push(Constraint::Partial(PartialConstraint {
+                                call_id,
+                                target_ty,
+                                target_pos: self.ir.expr_pos(args[0]),
+                                bound_tys,
+                                bound_pos,
+                                result_ty,
+                                pos,
+                                def_idx: self.current_def,
+                            }));
+                        Ok(result_ty)
+                    }
+                    _ => {
+                        let resolved = self.infer.resolve_id(shallow_target);
+                        Err(TypeError {
+                            msg: format!(
+                                "`partial` expects a function, found {}",
+                                self.infer.arena.render_type(resolved)
+                            ),
+                            pos: self.ir.expr_pos(args[0]),
+                            def_idx: None,
+                        })
+                    }
+                }
+            }
+            CallFinishKind::Str {
+                args_start,
+                args_len,
+            } => {
+                let n = args_len as usize - 1;
+                let start = vals.len() - n;
+                let types: Vec<TypeId> = vals.drain(start..).map(|(t, _)| t).collect();
+                let args = &self.ir.expr_slice(args_start, args_len)[1..];
+                let single_list = types.len() == 1
+                    && matches!(
+                        self.infer.arena.node(self.infer.shallow_id(types[0])),
+                        TypeNode::List(_)
+                    );
+                if single_list {
+                    let lc = self.infer.arena.intern_list(TypeId::CHAR);
+                    self.expect(lc, types[0], self.ir.expr_pos(args[0]))?;
+                } else {
+                    for (&t, &a) in types.iter().zip(args) {
+                        self.expect(TypeId::TEXT, t, self.ir.expr_pos(a))?;
+                    }
+                }
+                Ok(TypeId::TEXT)
+            }
+            #[cfg(feature = "pipe")]
+            CallFinishKind::Pipe {
+                builtin,
+                args_start,
+                args_len,
+                pos,
+            } => {
+                let n = args_len as usize - 1;
+                let start = vals.len() - n;
+                let arg_tys: Vec<TypeId> = vals.drain(start..).map(|(t, _)| t).collect();
+                let args = &self.ir.expr_slice(args_start, args_len)[1..];
+                self.finish_pipe_call(builtin, args, &arg_tys, pos)
+            }
+            CallFinishKind::Normal {
+                args_start,
+                args_len,
+                pos,
+            } => {
+                let n = args_len as usize;
+                let start = vals.len() - n;
+                let all_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
+                let items = self.ir.expr_slice(args_start, args_len);
+                let callee = self.infer.shallow_id(all_vals[0].0);
+                let arg_types: Vec<TypeId> = all_vals[1..].iter().map(|&(t, _)| t).collect();
+                match self.infer.arena.node(callee) {
+                    TypeNode::Fn {
+                        start,
+                        args_len: fn_arity,
+                        eff,
+                    } => {
+                        if fn_arity as usize != arg_types.len() {
+                            return Err(TypeError {
+                                msg: format!(
+                                    "expected {} arguments, found {}",
+                                    fn_arity,
+                                    arg_types.len()
+                                ),
+                                pos,
+                                def_idx: None,
+                            });
+                        }
+                        let slice = self.infer.arena.type_slice(start, fn_arity + 1);
+                        let params = slice[..fn_arity as usize].to_vec();
+                        let ret = slice[fn_arity as usize];
+                        for ((&param, &found), &arg_id) in
+                            params.iter().zip(&arg_types).zip(&items[1..])
+                        {
+                            self.expect(param, found, self.ir.expr_pos(arg_id))?;
+                        }
+                        if eff != EffectRowId::PURE {
+                            let resolved_eff = self.infer.resolve_effect_row_id(eff);
+                            if !self.infer.arena.effect_row(resolved_eff).is_pure() {
+                                let eff_with_origin = match self.ir.expr(items[0]) {
+                                    ExprNode::Var(name, _) => self.infer.effect_row_with_origin(
+                                        resolved_eff,
+                                        self.ir.str_arc(name),
+                                        pos,
+                                    ),
+                                    _ => resolved_eff,
+                                };
+                                self.add_effect(eff_with_origin, pos)?;
+                            }
+                        }
+                        Ok(ret)
+                    }
+                    _ => {
+                        let ret = self.infer.fresh_id();
+                        let ev = self.infer.fresh_effect_var();
+                        let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                        let want = self.infer.arena.intern_fn(&arg_types, ret, eff);
+                        self.expect(callee, want, pos)?;
+                        self.add_effect(eff, pos)?;
+                        Ok(ret)
+                    }
+                }
+            }
         }
-        self.recur_targets.push(RecurTarget {
-            param_types: params.clone(),
-            is_fn: true,
-            used: false,
-        });
-        let prev_try = self.fn_try_used.replace(false);
-        let prev_eff = self.cur_eff.take();
-        let body_res = self.expr_in(&def.body, true);
-        let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
-        let used_try = std::mem::replace(&mut self.fn_try_used, prev_try).unwrap_or(false);
-        let target = self.recur_targets.pop().expect("fn recur target");
-        self.vars.truncate(mark);
-        let (ret, can_exit) = body_res?;
-        if target.used && !can_exit {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_partial_target(
+        &mut self,
+        call_id: ExprId,
+        params: &[TypeId],
+        ret: TypeId,
+        eff: EffectRowId,
+        bound_tys: &[TypeId],
+        bound_pos: &[Pos],
+        pos: Pos,
+    ) -> Result<TypeId, TypeError> {
+        let n = params.len();
+        let k = bound_tys.len();
+        if n < 2 {
             return Err(TypeError {
-                msg: "fn has no exit path: every branch ends in `recur`".to_string(),
-                pos: def.pos,
-                def_idx: None,
-            });
-        }
-        if used_try {
-            let opt_inner = self.infer.fresh();
-            self.expect(&Type::Option(Box::new(opt_inner)), &ret, def.body.pos)?;
-        }
-        for (p, t) in def.params.iter().zip(&params) {
-            if let Some(h) = &p.hint {
-                let (ht, name) = hint_type(&mut self.infer, h);
-                if self.infer.unify(t, &ht).is_err() {
-                    return Err(TypeError {
-                        msg: format!(
-                            "`{}` is hinted ^{name} but is used as {}",
-                            p.name,
-                            self.infer.resolve(t)
-                        ),
-                        pos: p.pos,
-                        def_idx: None,
-                    });
-                }
-            }
-        }
-        if let Some(h) = &def.ret_hint {
-            let (ht, name) = hint_type(&mut self.infer, h);
-            if self.infer.unify(&ret, &ht).is_err() {
-                return Err(TypeError {
-                    msg: format!(
-                        "the result is hinted ^{name} but the body returns {}",
-                        self.infer.resolve(&ret)
-                    ),
-                    pos: def.body.pos,
-                    def_idx: None,
-                });
-            }
-        }
-        let resolved_eff = match body_eff {
-            None => None,
-            Some(eff) => {
-                let resolved = self.infer.resolve_effect_row(&eff);
-                if !resolved.is_pure() {
-                    self.lambda_effs
-                        .push((std::ptr::from_ref(def) as usize, resolved.clone()));
-                }
-                resolved.into_fn_eff()
-            }
-        };
-        Ok(Type::Fn(params, Box::new(ret), resolved_eff))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PatView<'a> {
-    Wild,
-    Pat(&'a Pat),
-    VariantWild {
-        tag: &'a Arc<str>,
-        has_payload: bool,
-    },
-}
-
-impl PatView<'_> {
-    fn is_wild(self) -> bool {
-        match self {
-            PatView::Wild => true,
-            PatView::Pat(p) => matches!(p.kind, PatKind::Wild | PatKind::Var(_, _) | PatKind::Unit),
-            PatView::VariantWild { .. } => false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Ctor {
-    Int(i64),
-    Bool(bool),
-    Text(Arc<str>),
-    Char(char),
-    EmptyList,
-    Cons,
-    Nil,
-    Some,
-    Tuple(usize),
-    Record(Vec<Arc<str>>),
-    Variant { tag: Arc<str>, has_payload: bool },
-}
-
-impl Ctor {
-    fn arity(&self) -> usize {
-        match self {
-            Ctor::Int(_)
-            | Ctor::Bool(_)
-            | Ctor::Text(_)
-            | Ctor::Char(_)
-            | Ctor::EmptyList
-            | Ctor::Nil => 0,
-            Ctor::Some => 1,
-            Ctor::Cons => 2,
-            Ctor::Tuple(n) => *n,
-            Ctor::Record(keys) => keys.len(),
-            Ctor::Variant { has_payload, .. } => usize::from(*has_payload),
-        }
-    }
-}
-
-fn pat_contains_variant(pat: &Pat) -> bool {
-    match &pat.kind {
-        PatKind::Variant { .. } => true,
-        PatKind::Cons(h, t) => pat_contains_variant(h) || pat_contains_variant(t),
-        PatKind::Some(inner) => pat_contains_variant(inner),
-        PatKind::Tuple(items) => items.iter().any(pat_contains_variant),
-        PatKind::Record(fields) => fields.iter().any(|(_, p)| pat_contains_variant(p)),
-        _ => false,
-    }
-}
-
-fn collect_record_keys(matrix: &[Vec<PatView<'_>>], row: &[PatView<'_>]) -> Vec<Arc<str>> {
-    let mut keys = BTreeSet::new();
-    let mut add = |pv: PatView<'_>| {
-        if let PatView::Pat(p) = pv {
-            if let PatKind::Record(fields) = &p.kind {
-                for (k, _) in fields {
-                    keys.insert(Arc::clone(k));
-                }
-            }
-        }
-    };
-    for r in matrix {
-        add(r[0]);
-    }
-    add(row[0]);
-    keys.into_iter().collect()
-}
-
-fn ctor_of(pv: PatView<'_>, record_keys: &[Arc<str>]) -> Option<Ctor> {
-    match pv {
-        PatView::Wild => None,
-        PatView::VariantWild { tag, has_payload } => Some(Ctor::Variant {
-            tag: Arc::clone(tag),
-            has_payload,
-        }),
-        PatView::Pat(p) => match &p.kind {
-            PatKind::Wild | PatKind::Var(_, _) | PatKind::Unit => None,
-            PatKind::Int(n) => Some(Ctor::Int(*n)),
-            PatKind::Bool(b) => Some(Ctor::Bool(*b)),
-            PatKind::Text(s) => Some(Ctor::Text(Arc::clone(s))),
-            PatKind::Char(c) => Some(Ctor::Char(*c)),
-            PatKind::EmptyList => Some(Ctor::EmptyList),
-            PatKind::Cons(..) => Some(Ctor::Cons),
-            PatKind::Nil => Some(Ctor::Nil),
-            PatKind::Some(_) => Some(Ctor::Some),
-            PatKind::Tuple(items) => Some(Ctor::Tuple(items.len())),
-            PatKind::Record(_) => Some(Ctor::Record(record_keys.to_vec())),
-            PatKind::Variant { tag, payload, .. } => Some(Ctor::Variant {
-                tag: Arc::clone(tag),
-                has_payload: payload.is_some(),
-            }),
-        },
-    }
-}
-
-fn complete_ctors(ty: &Type, record_keys: &[Arc<str>]) -> Option<Vec<Ctor>> {
-    match ty {
-        Type::Bool => Some(vec![Ctor::Bool(true), Ctor::Bool(false)]),
-        Type::Option(_) => Some(vec![Ctor::Nil, Ctor::Some]),
-        Type::List(_) => Some(vec![Ctor::EmptyList, Ctor::Cons]),
-        Type::Tuple(items) => Some(vec![Ctor::Tuple(items.len())]),
-        Type::Record(_, _) => Some(vec![Ctor::Record(record_keys.to_vec())]),
-        Type::Enum(_, variants) => Some(
-            variants
-                .iter()
-                .map(|(tag, payload)| Ctor::Variant {
-                    tag: Arc::clone(tag),
-                    has_payload: payload.is_some(),
-                })
-                .collect(),
-        ),
-        _ => None,
-    }
-}
-
-fn ctor_sub_tys(ctor: &Ctor, col_ty: &Type) -> Vec<Type> {
-    match ctor {
-        Ctor::Int(_)
-        | Ctor::Bool(_)
-        | Ctor::Text(_)
-        | Ctor::Char(_)
-        | Ctor::EmptyList
-        | Ctor::Nil => Vec::new(),
-        Ctor::Cons => match col_ty {
-            Type::List(elem) => vec![(**elem).clone(), col_ty.clone()],
-            _ => vec![Type::Var(0), Type::List(Box::new(Type::Var(0)))],
-        },
-        Ctor::Some => match col_ty {
-            Type::Option(inner) => vec![(**inner).clone()],
-            _ => vec![Type::Var(0)],
-        },
-        Ctor::Tuple(n) => match col_ty {
-            Type::Tuple(items) if items.len() == *n => items.clone(),
-            _ => vec![Type::Var(0); *n],
-        },
-        Ctor::Record(keys) => match col_ty {
-            Type::Record(fields, _) => keys
-                .iter()
-                .map(|k| fields.get(k).cloned().unwrap_or(Type::Var(0)))
-                .collect(),
-            _ => vec![Type::Var(0); keys.len()],
-        },
-        Ctor::Variant { tag, has_payload } => {
-            if !*has_payload {
-                Vec::new()
-            } else if let Type::Enum(_, variants) = col_ty {
-                vec![variants
-                    .get(tag)
-                    .and_then(|o| o.clone())
-                    .unwrap_or(Type::Var(0))]
-            } else {
-                vec![Type::Var(0)]
-            }
-        }
-    }
-}
-
-fn specialize_row<'a>(row: &[PatView<'a>], ctor: &Ctor) -> Option<Vec<PatView<'a>>> {
-    let tail = &row[1..];
-    match row[0] {
-        pv if pv.is_wild() => {
-            let mut out = Vec::with_capacity(ctor.arity() + tail.len());
-            out.extend(std::iter::repeat_n(PatView::Wild, ctor.arity()));
-            out.extend_from_slice(tail);
-            Some(out)
-        }
-        PatView::VariantWild { tag, has_payload } => match ctor {
-            Ctor::Variant {
-                tag: ct,
-                has_payload: chp,
-            } if ct == tag && *chp == has_payload => {
-                let mut out = Vec::with_capacity(usize::from(has_payload) + tail.len());
-                if has_payload {
-                    out.push(PatView::Wild);
-                }
-                out.extend_from_slice(tail);
-                Some(out)
-            }
-            _ => None,
-        },
-        PatView::Pat(p) => match (&p.kind, ctor) {
-            (PatKind::Int(a), Ctor::Int(b)) if a == b => Some(tail.to_vec()),
-            (PatKind::Bool(a), Ctor::Bool(b)) if a == b => Some(tail.to_vec()),
-            (PatKind::Text(a), Ctor::Text(b)) if a == b => Some(tail.to_vec()),
-            (PatKind::Char(a), Ctor::Char(b)) if a == b => Some(tail.to_vec()),
-            (PatKind::EmptyList, Ctor::EmptyList) => Some(tail.to_vec()),
-            (PatKind::Cons(h, t), Ctor::Cons) => {
-                let mut out = Vec::with_capacity(2 + tail.len());
-                out.push(PatView::Pat(h));
-                out.push(PatView::Pat(t));
-                out.extend_from_slice(tail);
-                Some(out)
-            }
-            (PatKind::Nil, Ctor::Nil) => Some(tail.to_vec()),
-            (PatKind::Some(inner), Ctor::Some) => {
-                let mut out = Vec::with_capacity(1 + tail.len());
-                out.push(PatView::Pat(inner));
-                out.extend_from_slice(tail);
-                Some(out)
-            }
-            (PatKind::Tuple(items), Ctor::Tuple(n)) if items.len() == *n => {
-                let mut out = Vec::with_capacity(*n + tail.len());
-                out.extend(items.iter().map(PatView::Pat));
-                out.extend_from_slice(tail);
-                Some(out)
-            }
-            (PatKind::Record(fields), Ctor::Record(keys)) => {
-                let mut out = Vec::with_capacity(keys.len() + tail.len());
-                for k in keys {
-                    let sub = fields
-                        .iter()
-                        .find(|(fk, _)| fk == k)
-                        .map_or(PatView::Wild, |(_, sp)| PatView::Pat(sp));
-                    out.push(sub);
-                }
-                out.extend_from_slice(tail);
-                Some(out)
-            }
-            (
-                PatKind::Variant {
-                    tag: pt, payload, ..
-                },
-                Ctor::Variant {
-                    tag: ct,
-                    has_payload,
-                },
-            ) if pt == ct => {
-                let mut out = Vec::with_capacity(usize::from(*has_payload) + tail.len());
-                if *has_payload {
-                    out.push(payload.as_deref().map_or(PatView::Wild, PatView::Pat));
-                }
-                out.extend_from_slice(tail);
-                Some(out)
-            }
-            _ => None,
-        },
-        PatView::Wild => unreachable!("handled by is_wild"),
-    }
-}
-
-const MAX_MATCH_MATRIX_STEPS: usize = 50_000;
-
-fn specialize_and_check(
-    matrix: &[Vec<PatView<'_>>],
-    row: &[PatView<'_>],
-    tys: &[Type],
-    ctor: &Ctor,
-    steps: &mut usize,
-    pos: Pos,
-) -> Result<bool, TypeError> {
-    let spec_matrix: Vec<Vec<PatView<'_>>> = matrix
-        .iter()
-        .filter_map(|r| specialize_row(r, ctor))
-        .collect();
-    let Some(spec_row) = specialize_row(row, ctor) else {
-        return Ok(false);
-    };
-    let mut spec_tys = ctor_sub_tys(ctor, &tys[0]);
-    spec_tys.extend_from_slice(&tys[1..]);
-    is_useful(&spec_matrix, &spec_row, &spec_tys, steps, pos)
-}
-
-fn is_useful(
-    matrix: &[Vec<PatView<'_>>],
-    row: &[PatView<'_>],
-    tys: &[Type],
-    steps: &mut usize,
-    pos: Pos,
-) -> Result<bool, TypeError> {
-    if *steps >= MAX_MATCH_MATRIX_STEPS {
-        return Err(TypeError { msg: "match exhaustiveness check exceeded complexity limit: simplify patterns or add a `_` arm"
-            .to_string(), pos, def_idx: None });
-    }
-    *steps += 1;
-    if tys.is_empty() {
-        return Ok(matrix.is_empty());
-    }
-    if matrix.is_empty() {
-        return Ok(true);
-    }
-    let record_keys = collect_record_keys(matrix, row);
-    if let Some(ctor) = ctor_of(row[0], &record_keys) {
-        return specialize_and_check(matrix, row, tys, &ctor, steps, pos);
-    }
-    let mut present = BTreeSet::new();
-    for r in matrix {
-        if let Some(c) = ctor_of(r[0], &record_keys) {
-            present.insert(c);
-        }
-    }
-    if present.is_empty() {
-        let next_matrix: Vec<Vec<PatView<'_>>> = matrix.iter().map(|r| r[1..].to_vec()).collect();
-        return is_useful(&next_matrix, &row[1..], &tys[1..], steps, pos);
-    }
-    if let Some(complete) = complete_ctors(&tys[0], &record_keys) {
-        if complete.iter().all(|c| present.contains(c)) {
-            for c in &complete {
-                if specialize_and_check(matrix, row, tys, c, steps, pos)? {
-                    return Ok(true);
-                }
-            }
-            return Ok(false);
-        }
-    }
-    let default_matrix: Vec<Vec<PatView<'_>>> = matrix
-        .iter()
-        .filter(|r| r[0].is_wild())
-        .map(|r| r[1..].to_vec())
-        .collect();
-    is_useful(&default_matrix, &row[1..], &tys[1..], steps, pos)
-}
-
-fn check_match_arms(
-    arms: &[(Pat, E)],
-    scrutinee_ty: &Type,
-    match_pos: Pos,
-) -> Result<(), TypeError> {
-    let tys = std::slice::from_ref(scrutinee_ty);
-    let mut steps = 0usize;
-    let mut prev_matrix: Vec<Vec<PatView<'_>>> = Vec::with_capacity(arms.len());
-    for (pat, _) in arms {
-        if pat_contains_variant(pat)
-            && !is_useful(&prev_matrix, &[PatView::Pat(pat)], tys, &mut steps, pat.pos)?
-        {
-            let msg = match &pat.kind {
-                PatKind::Variant { enum_name, tag, .. } => format!(
-                    "unreachable match arm: variant `{enum_name}/{tag}` is already covered by previous arms"
+                msg: format!(
+                    "`partial` requires a function of at least 2 arguments, found {n}-argument function"
                 ),
-                _ => "unreachable match arm: pattern is already covered by previous arms"
-                    .to_string(),
-            };
-            return Err(TypeError {
-                msg,
-                pos: pat.pos,
+                pos,
                 def_idx: None,
             });
         }
-        prev_matrix.push(vec![PatView::Pat(pat)]);
-    }
-    if is_useful(&prev_matrix, &[PatView::Wild], tys, &mut steps, match_pos)? {
-        if let Type::Enum(enum_name, variants) = scrutinee_ty {
-            let mut missing = Vec::new();
-            for (tag, payload) in variants {
-                if is_useful(
-                    &prev_matrix,
-                    &[PatView::VariantWild {
-                        tag,
-                        has_payload: payload.is_some(),
-                    }],
-                    tys,
-                    &mut steps,
-                    match_pos,
-                )? {
-                    missing.push(format!("`{enum_name}/{tag}`"));
-                }
-            }
-            let msg = if missing.is_empty() {
-                format!("match is not exhaustive on `{enum_name}`: add a `_` arm")
-            } else {
-                format!(
-                    "match is not exhaustive on `{enum_name}`: missing {} (or add a `_` arm)",
-                    missing.join(", ")
-                )
-            };
+        if k >= n {
             return Err(TypeError {
-                msg,
-                pos: match_pos,
+                msg: format!(
+                    "`partial` bound {k} arguments for a {n}-argument function; must leave at least 1 argument"
+                ),
+                pos,
                 def_idx: None,
             });
         }
-        return Err(TypeError {
-            msg: "match is not exhaustive: add a `_` arm".to_string(),
-            pos: match_pos,
+        for ((&param, &found), &arg_pos) in params[..k].iter().zip(bound_tys).zip(bound_pos) {
+            self.expect(param, found, arg_pos)?;
+        }
+        let remaining = u16::try_from(n - k).map_err(|_| TypeError {
+            msg: "`partial` remaining arity exceeds maximum".to_string(),
+            pos,
             def_idx: None,
-        });
-    }
-    Ok(())
-}
-
-fn is_exhaustive_on(ty: &Type, pats: &[&Pat], pos: Pos) -> Result<bool, TypeError> {
-    let tys = std::slice::from_ref(ty);
-    let matrix: Vec<Vec<PatView<'_>>> = pats.iter().map(|p| vec![PatView::Pat(p)]).collect();
-    let mut steps = 0usize;
-    Ok(!is_useful(&matrix, &[PatView::Wild], tys, &mut steps, pos)?)
-}
-
-fn pat_needs_type_check(pat: &Pat) -> bool {
-    matches!(
-        pat.kind,
-        PatKind::Var(_, _)
-            | PatKind::Nil
-            | PatKind::Some(_)
-            | PatKind::EmptyList
-            | PatKind::Cons(_, _)
-            | PatKind::Tuple(_)
-            | PatKind::Record(_)
-    )
-}
-
-fn pat_binds_vars(pat: &Pat) -> bool {
-    match &pat.kind {
-        PatKind::Var(_, _) => true,
-        PatKind::Some(inner) => pat_binds_vars(inner),
-        PatKind::Cons(h, t) => pat_binds_vars(h) || pat_binds_vars(t),
-        PatKind::Tuple(ps) => ps.iter().any(pat_binds_vars),
-        PatKind::Record(fs) => fs.iter().any(|(_, p)| pat_binds_vars(p)),
-        PatKind::Variant { payload, .. } => payload.as_deref().is_some_and(pat_binds_vars),
-        _ => false,
-    }
-}
-
-fn type_matches_fail_shape(pat_ty: &Type, fail_ty: &Type) -> bool {
-    match (pat_ty, fail_ty) {
-        (Type::Var(_), _) => true,
-        (Type::Option(a), Type::Option(b)) | (Type::List(a), Type::List(b)) => {
-            type_matches_fail_shape(a, b)
+        })?;
+        self.partial_arities.insert(call_id, remaining);
+        if eff != EffectRowId::PURE {
+            self.lambda_effs
+                .push((EffectSite::PartialCall(call_id), eff));
         }
-        (Type::Tuple(xs), Type::Tuple(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| type_matches_fail_shape(x, y))
-        }
-        (Type::Record(f1, t1), Type::Record(f2, None)) => {
-            if t1.is_none() && f1.len() != f2.len() {
-                return false;
+        Ok(self.infer.arena.intern_fn(&params[k..], ret, eff))
+    }
+
+    #[cfg(feature = "pipe")]
+    fn union_effects(
+        &mut self,
+        a: EffectRowId,
+        b: EffectRowId,
+        pos: Pos,
+    ) -> Result<EffectRowId, TypeError> {
+        match self.infer.union_effect_rows_id(a, b) {
+            Ok(merged) => Ok(merged),
+            Err(UnifyError::EffectMismatch { effect, origin }) => {
+                Err(Self::format_effect_mismatch(effect, origin, pos))
             }
-            f1.iter()
-                .all(|(k, v1)| f2.get(k).is_some_and(|v2| type_matches_fail_shape(v1, v2)))
+            Err(_) => Err(TypeError {
+                msg: "effect mismatch".to_string(),
+                pos,
+                def_idx: None,
+            }),
         }
-        (a, b) => a == b,
+    }
+
+    #[cfg(feature = "pipe")]
+    fn expect_pipe(&mut self, found: TypeId, pos: Pos) -> Result<(TypeId, EffectRowId), TypeError> {
+        let a = self.infer.fresh_id();
+        let ev = self.infer.fresh_effect_var();
+        let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+        let want = self.infer.arena.intern_pipe(a, eff);
+        self.expect(want, found, pos)?;
+        let ra = self.infer.resolve_id(a);
+        let re = self.infer.resolve_effect_row_id(eff);
+        Ok((ra, re))
+    }
+
+    #[cfg(feature = "pipe")]
+    fn finish_pipe_call(
+        &mut self,
+        b: Builtin,
+        args: &[ExprId],
+        arg_tys: &[TypeId],
+        pos: Pos,
+    ) -> Result<TypeId, TypeError> {
+        match b {
+            Builtin::PipeMap => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let out_elem = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let f_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let want_fn = self.infer.arena.intern_fn(&[a], out_elem, f_eff);
+                self.expect(want_fn, arg_tys[1], self.ir.expr_pos(args[1]))?;
+                let merged = self.union_effects(p_eff, f_eff, pos)?;
+                Ok(self.infer.arena.intern_pipe(out_elem, merged))
+            }
+            Builtin::PipeFilter | Builtin::PipeTakeWhile => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let ev = self.infer.fresh_effect_var();
+                let f_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let want_fn = self.infer.arena.intern_fn(&[a], TypeId::BOOL, f_eff);
+                self.expect(want_fn, arg_tys[1], self.ir.expr_pos(args[1]))?;
+                let merged = self.union_effects(p_eff, f_eff, pos)?;
+                Ok(self.infer.arena.intern_pipe(a, merged))
+            }
+            Builtin::PipeFilterMap => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let out_elem = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let f_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let opt_out = self.infer.arena.intern_option(out_elem);
+                let want_fn = self.infer.arena.intern_fn(&[a], opt_out, f_eff);
+                self.expect(want_fn, arg_tys[1], self.ir.expr_pos(args[1]))?;
+                let merged = self.union_effects(p_eff, f_eff, pos)?;
+                Ok(self.infer.arena.intern_pipe(out_elem, merged))
+            }
+            Builtin::PipeFlatMap => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let out_elem = self.infer.fresh_id();
+                let inner_ev = self.infer.fresh_effect_var();
+                let inner_eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(inner_ev));
+                let f_ev = self.infer.fresh_effect_var();
+                let f_eff = self
+                    .infer
+                    .arena
+                    .intern_effect_row(ArenaEffectRow::open(f_ev));
+                let ret_pipe = self.infer.arena.intern_pipe(out_elem, inner_eff);
+                let want_fn = self.infer.arena.intern_fn(&[a], ret_pipe, f_eff);
+                self.expect(want_fn, arg_tys[1], self.ir.expr_pos(args[1]))?;
+                let merged1 = self.union_effects(p_eff, f_eff, pos)?;
+                let merged = self.union_effects(merged1, inner_eff, pos)?;
+                Ok(self.infer.arena.intern_pipe(out_elem, merged))
+            }
+            Builtin::PipeScan => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let init_ty = arg_tys[1];
+                let ev = self.infer.fresh_effect_var();
+                let f_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let want_fn = self.infer.arena.intern_fn(&[init_ty, a], init_ty, f_eff);
+                self.expect(want_fn, arg_tys[2], self.ir.expr_pos(args[2]))?;
+                let merged = self.union_effects(p_eff, f_eff, pos)?;
+                Ok(self.infer.arena.intern_pipe(init_ty, merged))
+            }
+            Builtin::PipeZip => {
+                let (a, e1) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let (b_ty, e2) = self.expect_pipe(arg_tys[1], self.ir.expr_pos(args[1]))?;
+                let merged = self.union_effects(e1, e2, pos)?;
+                let tup = self.infer.arena.intern_tuple(&[a, b_ty]);
+                Ok(self.infer.arena.intern_pipe(tup, merged))
+            }
+            Builtin::PipeFold => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let init_ty = arg_tys[1];
+                let ev = self.infer.fresh_effect_var();
+                let f_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let want_fn = self.infer.arena.intern_fn(&[init_ty, a], init_ty, f_eff);
+                self.expect(want_fn, arg_tys[2], self.ir.expr_pos(args[2]))?;
+                let io_eff =
+                    self.infer
+                        .arena
+                        .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
+                            call: Arc::from("pipe/fold"),
+                            pos,
+                        })));
+                let merged1 = self.union_effects(io_eff, p_eff, pos)?;
+                let merged = self.union_effects(merged1, f_eff, pos)?;
+                self.add_effect(merged, pos)?;
+                Ok(init_ty)
+            }
+            Builtin::PipeForEach => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let ret_ignored = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let f_eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let want_fn = self.infer.arena.intern_fn(&[a], ret_ignored, f_eff);
+                self.expect(want_fn, arg_tys[1], self.ir.expr_pos(args[1]))?;
+                let io_eff =
+                    self.infer
+                        .arena
+                        .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
+                            call: Arc::from("pipe/for_each"),
+                            pos,
+                        })));
+                let merged1 = self.union_effects(io_eff, p_eff, pos)?;
+                let merged = self.union_effects(merged1, f_eff, pos)?;
+                self.add_effect(merged, pos)?;
+                Ok(TypeId::INT)
+            }
+            Builtin::PipeCollect | Builtin::PipeFirst | Builtin::PipeCount => {
+                let (a, p_eff) = self.expect_pipe(arg_tys[0], self.ir.expr_pos(args[0]))?;
+                let io_eff =
+                    self.infer
+                        .arena
+                        .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
+                            call: Arc::from(b.name()),
+                            pos,
+                        })));
+                let merged = self.union_effects(io_eff, p_eff, pos)?;
+                self.add_effect(merged, pos)?;
+                Ok(match b {
+                    Builtin::PipeCollect => self.infer.arena.intern_list(a),
+                    Builtin::PipeFirst => self.infer.arena.intern_option(a),
+                    Builtin::PipeCount => TypeId::INT,
+                    _ => unreachable!(),
+                })
+            }
+            _ => unreachable!("non-pipe builtin passed to finish_pipe_call"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{LambdaNode, ParamNode};
 
-    fn test_checker() -> Checker<'static> {
+    fn test_checker<'a>(ir: &'a IrArena, aliases: &'a TypeAliases) -> Checker<'a> {
         Checker {
+            ir,
+            aliases,
             infer: Infer::default(),
-            vars: Vec::new(),
+            env: Env::new(ir.str_count()),
             self_name: "",
-            self_ty: Type::Int,
+            self_ty: TypeId::INT,
             #[cfg(feature = "io")]
             commands: &[],
             #[cfg(feature = "pipe")]
@@ -4293,79 +4352,86 @@ mod tests {
             sig_insts: Vec::new(),
             constraints: Vec::new(),
             recur_targets: Vec::new(),
-            partial_arities: PartialArities::new(),
-            cur_eff: None,
+            partial_arities: BTreeMap::new(),
+            cur_eff: EffectRowId::PURE,
             fn_try_used: None,
-            recover_pat_types: RecoverPatTypes::new(),
+            recover_pat_types: BTreeMap::new(),
             lambda_effs: Vec::new(),
+            closed_alias_memo: BTreeMap::new(),
             current_def: None,
         }
     }
 
-    fn rec(pairs: &[(&str, Type)], tail: Option<u32>) -> Type {
-        let mut fields = BTreeMap::new();
-        for (k, v) in pairs {
-            fields.insert(Arc::from(*k), v.clone());
-        }
-        Type::Record(fields, tail)
+    fn rec(arena: &mut TypeArena, pairs: &[(&str, TypeId)], tail: Option<u32>) -> TypeId {
+        let fields: Vec<(NameId, TypeId)> = pairs
+            .iter()
+            .map(|&(k, v)| (arena.intern_name(k), v))
+            .collect();
+        arena.intern_record(&fields, tail)
+    }
+
+    fn enum_ty(arena: &mut TypeArena, name: &str, variants: &[(&str, Option<TypeId>)]) -> TypeId {
+        let name_id = arena.intern_name(name);
+        let mut vs: Vec<(NameId, u32)> = variants
+            .iter()
+            .map(|&(tag, p)| (arena.intern_name(tag), p.map_or(u32::MAX, |t| t.0)))
+            .collect();
+        crate::ir::heapsort_by(&mut vs, |a, b| arena.name(a.0).cmp(arena.name(b.0)));
+        arena.intern_enum_sorted(name_id, &vs)
     }
 
     #[test]
     fn record_equatability_accepts_closed_equatable_and_rejects_open_or_non_equatable_fields() {
-        let closed_eq = rec(&[("age", Type::Int), ("name", Type::Text)], None);
-        assert!(is_equatable(&closed_eq));
-
-        let nested_eq = rec(&[("user", closed_eq.clone()), ("ok", Type::Bool)], None);
-        assert!(is_equatable(&nested_eq));
-
-        let closed_fn = rec(
-            &[
-                ("age", Type::Int),
-                ("f", Type::Fn(vec![Type::Int], Box::new(Type::Int), None)),
-            ],
+        let mut arena = TypeArena::new();
+        let closed_eq = rec(
+            &mut arena,
+            &[("age", TypeId::INT), ("name", TypeId::TEXT)],
             None,
         );
-        assert!(!is_equatable(&closed_fn));
+        assert!(is_equatable_id(&arena, closed_eq));
 
-        let open_rec = rec(&[("age", Type::Int)], Some(0));
-        assert!(!is_equatable(&open_rec));
-    }
+        let nested_eq = rec(
+            &mut arena,
+            &[("user", closed_eq), ("ok", TypeId::BOOL)],
+            None,
+        );
+        assert!(is_equatable_id(&arena, nested_eq));
 
-    fn enum_ty(name: &str, variants: &[(&str, Option<Type>)]) -> Type {
-        let mut map = BTreeMap::new();
-        for (tag, payload) in variants {
-            map.insert(Arc::from(*tag), payload.clone());
-        }
-        Type::Enum(Arc::from(name), map)
+        let fn_ty = arena.intern_fn(&[TypeId::INT], TypeId::INT, EffectRowId::PURE);
+        let closed_fn = rec(&mut arena, &[("age", TypeId::INT), ("f", fn_ty)], None);
+        assert!(!is_equatable_id(&arena, closed_fn));
+
+        let open_rec = rec(&mut arena, &[("age", TypeId::INT)], Some(0));
+        assert!(!is_equatable_id(&arena, open_rec));
     }
 
     #[test]
     fn enum_equatability_and_class_constraints_match_adr_021_rules() {
+        let ir = IrArena::new();
+        let aliases = TypeAliases::new();
+        let mut c = test_checker(&ir, &aliases);
+        let signup = rec(&mut c.infer.arena, &[("email", TypeId::TEXT)], None);
         let eq_enum = enum_ty(
+            &mut c.infer.arena,
             "Event",
-            &[
-                ("Pending", None),
-                ("Signup", Some(rec(&[("email", Type::Text)], None))),
-            ],
+            &[("Pending", None), ("Signup", Some(signup))],
         );
+        let fn_ty = c
+            .infer
+            .arena
+            .intern_fn(&[TypeId::INT], TypeId::INT, EffectRowId::PURE);
         let non_eq_enum = enum_ty(
+            &mut c.infer.arena,
             "Callback",
-            &[
-                ("None", None),
-                (
-                    "Fn",
-                    Some(Type::Fn(vec![Type::Int], Box::new(Type::Int), None)),
-                ),
-            ],
+            &[("None", None), ("Fn", Some(fn_ty))],
         );
 
-        assert!(is_equatable(&eq_enum));
-        assert!(!is_equatable(&non_eq_enum));
+        assert!(is_equatable_id(&c.infer.arena, eq_enum));
+        assert!(!is_equatable_id(&c.infer.arena, non_eq_enum));
 
-        let mut c = test_checker();
         assert!(c
             .settle_class(ClassConstraint {
-                ty: eq_enum.clone(),
+                ty: eq_enum,
                 pos: Pos::default(),
                 want: Want::Eq,
                 def_idx: None,
@@ -4384,7 +4450,7 @@ mod tests {
         for want in [Want::Num, Want::Ord, Want::Key("map keys")] {
             assert!(
                 c.settle_class(ClassConstraint {
-                    ty: eq_enum.clone(),
+                    ty: eq_enum,
                     pos: Pos::default(),
                     want,
                     def_idx: None,
@@ -4397,14 +4463,16 @@ mod tests {
 
     #[test]
     fn record_class_constraints_reject_key_num_ord_and_open_eq() {
-        let mut c = test_checker();
-        let closed = rec(&[("age", Type::Int)], None);
+        let ir = IrArena::new();
+        let aliases = TypeAliases::new();
+        let mut c = test_checker(&ir, &aliases);
+        let closed = rec(&mut c.infer.arena, &[("age", TypeId::INT)], None);
         let r = c.infer.fresh_var();
-        let open = rec(&[("age", Type::Int)], Some(r));
+        let open = rec(&mut c.infer.arena, &[("age", TypeId::INT)], Some(r));
 
         assert!(c
             .settle_class(ClassConstraint {
-                ty: closed.clone(),
+                ty: closed,
                 pos: Pos::default(),
                 want: Want::Eq,
                 def_idx: None,
@@ -4429,7 +4497,7 @@ mod tests {
 
         let key_err = c
             .settle_class(ClassConstraint {
-                ty: closed.clone(),
+                ty: closed,
                 pos: Pos::default(),
                 want: Want::Key("map keys"),
                 def_idx: None,
@@ -4445,7 +4513,7 @@ mod tests {
 
         let num_err = c
             .settle_class(ClassConstraint {
-                ty: closed.clone(),
+                ty: closed,
                 pos: Pos::default(),
                 want: Want::Num,
                 def_idx: None,
@@ -4478,11 +4546,13 @@ mod tests {
 
     #[test]
     fn record_expect_formats_missing_field_and_cyclic_row_diagnostics() {
-        let mut c = test_checker();
+        let ir = IrArena::new();
+        let aliases = TypeAliases::new();
+        let mut c = test_checker(&ir, &aliases);
         let r = c.infer.fresh_var();
-        let need_age = rec(&[("age", Type::Int)], Some(r));
-        let only_name = rec(&[("name", Type::Text)], None);
-        let err = c.expect(&need_age, &only_name, Pos::default()).unwrap_err();
+        let need_age = rec(&mut c.infer.arena, &[("age", TypeId::INT)], Some(r));
+        let only_name = rec(&mut c.infer.arena, &[("name", TypeId::TEXT)], None);
+        let err = c.expect(need_age, only_name, Pos::default()).unwrap_err();
         assert!(
             err.msg
                 .contains("record {:name text} is missing field `:age`"),
@@ -4491,64 +4561,79 @@ mod tests {
         );
 
         let r2 = c.infer.fresh_var();
-        let lhs = rec(&[("age", Type::Int)], Some(r2));
-        let rhs = rec(&[("age", Type::Int), ("name", Type::Text)], Some(r2));
-        let cyc = c.expect(&lhs, &rhs, Pos::default()).unwrap_err();
+        let lhs = rec(&mut c.infer.arena, &[("age", TypeId::INT)], Some(r2));
+        let rhs = rec(
+            &mut c.infer.arena,
+            &[("age", TypeId::INT), ("name", TypeId::TEXT)],
+            Some(r2),
+        );
+        let cyc = c.expect(lhs, rhs, Pos::default()).unwrap_err();
         assert!(cyc.msg.contains("cyclic record row type"), "{}", cyc.msg);
     }
 
     #[test]
     fn record_row_polymorphic_scheme_instantiates_fresh_row_vars_and_carries_eq_constraints() {
-        let mut c = test_checker();
+        let ir = IrArena::new();
+        let aliases = TypeAliases::new();
+        let mut c = test_checker(&ir, &aliases);
         let row = c.infer.fresh_var();
-        let open_rec = rec(&[("age", Type::Int)], Some(row));
-        let fn_ty = Type::Fn(
-            vec![open_rec.clone(), open_rec.clone()],
-            Box::new(Type::Bool),
-            None,
-        );
+        let open_rec = rec(&mut c.infer.arena, &[("age", TypeId::INT)], Some(row));
+        let fn_ty = c
+            .infer
+            .arena
+            .intern_fn(&[open_rec, open_rec], TypeId::BOOL, EffectRowId::PURE);
         let c_mark = c.constraints.len();
-        c.require(&open_rec, Pos::default(), Want::Eq);
+        c.require(open_rec, Pos::default(), Want::Eq);
         let scheme = c
-            .generalize_let(&fn_ty, c_mark)
+            .generalize_let(fn_ty, c_mark)
             .expect("generalize row-poly eq");
         assert!(scheme.quantified.contains(&row));
         assert_eq!(scheme.constraints.len(), 1);
 
         let inst1 = c.instantiate(&scheme, Pos::default());
-        let user_rec = rec(&[("age", Type::Int), ("name", Type::Text)], None);
-        c.expect(
-            &inst1,
-            &Type::Fn(vec![user_rec.clone(), user_rec], Box::new(Type::Bool), None),
-            Pos::default(),
-        )
-        .expect("call site 1 with {:age int :name text}");
+        let user_rec = rec(
+            &mut c.infer.arena,
+            &[("age", TypeId::INT), ("name", TypeId::TEXT)],
+            None,
+        );
+        let call1 = c
+            .infer
+            .arena
+            .intern_fn(&[user_rec, user_rec], TypeId::BOOL, EffectRowId::PURE);
+        c.expect(inst1, call1, Pos::default())
+            .expect("call site 1 with {:age int :name text}");
 
         let inst2 = c.instantiate(&scheme, Pos::default());
-        let flag_rec = rec(&[("age", Type::Int), ("active", Type::Bool)], None);
-        c.expect(
-            &inst2,
-            &Type::Fn(vec![flag_rec.clone(), flag_rec], Box::new(Type::Bool), None),
-            Pos::default(),
-        )
-        .expect("call site 2 with {:age int :active bool}");
+        let flag_rec = rec(
+            &mut c.infer.arena,
+            &[("age", TypeId::INT), ("active", TypeId::BOOL)],
+            None,
+        );
+        let call2 = c
+            .infer
+            .arena
+            .intern_fn(&[flag_rec, flag_rec], TypeId::BOOL, EffectRowId::PURE);
+        c.expect(inst2, call2, Pos::default())
+            .expect("call site 2 with {:age int :active bool}");
 
         c.settle().expect("both closed equatable call sites settle");
 
         let inst3 = c.instantiate(&scheme, Pos::default());
+        let cb_fn = c
+            .infer
+            .arena
+            .intern_fn(&[TypeId::INT], TypeId::INT, EffectRowId::PURE);
         let bad_rec = rec(
-            &[
-                ("age", Type::Int),
-                ("cb", Type::Fn(vec![Type::Int], Box::new(Type::Int), None)),
-            ],
+            &mut c.infer.arena,
+            &[("age", TypeId::INT), ("cb", cb_fn)],
             None,
         );
-        c.expect(
-            &inst3,
-            &Type::Fn(vec![bad_rec.clone(), bad_rec], Box::new(Type::Bool), None),
-            Pos::default(),
-        )
-        .expect("unification succeeds before Eq settle");
+        let call3 = c
+            .infer
+            .arena
+            .intern_fn(&[bad_rec, bad_rec], TypeId::BOOL, EffectRowId::PURE);
+        c.expect(inst3, call3, Pos::default())
+            .expect("unification succeeds before Eq settle");
         let eq_err = c.settle().unwrap_err();
         assert!(
             eq_err.msg.contains("cannot be compared with `=` or `!=`"),
@@ -4559,66 +4644,74 @@ mod tests {
 
     #[test]
     fn signature_rejects_record_types_as_non_boundary() {
-        let lambda = Lambda {
-            params: vec![crate::ast::Param {
-                name: Arc::from("u"),
-                origin: SymbolOrigin::User,
-                hint: None,
-                pos: Pos::default(),
-            }],
-            ret_hint: None,
-            body: Arc::new(Expr {
-                kind: Kind::Int(0),
-                pos: Pos::default(),
-            }),
+        let mut ir = IrArena::new();
+        let u = ir.intern_str("u");
+        let (pstart, plen) = ir.push_params(&[ParamNode {
+            name: u,
+            origin: SymbolOrigin::User,
+            hint: None,
             pos: Pos::default(),
-        };
-        let inf = Inferred {
-            params: vec![rec(&[("age", Type::Int)], None)],
-            ret: Type::Int,
-            partial_arities: PartialArities::new(),
-            effects: EffectRow::pure(),
-            recover_pat_types: RecoverPatTypes::new(),
-            effectful_lambdas: EffectfulLambdas::new(),
-        };
-        let sig = crate::signature::from_inferred(&inf, &lambda).unwrap();
+        }]);
+        let body = ir.push_expr(ExprNode::Int(0), Pos::default());
+        let root = ir.push_lambda(LambdaNode {
+            params_start: pstart,
+            params_len: plen,
+            body,
+            ret_hint: None,
+            pos: Pos::default(),
+        });
+
+        let mut arena = TypeArena::new();
+        let closed_u = rec(&mut arena, &[("age", TypeId::INT)], None);
+        let open_u = rec(&mut arena, &[("age", TypeId::INT)], Some(0));
+        let empty_open = rec(&mut arena, &[], Some(0));
+
+        let sig = crate::signature::from_arena_sig(
+            &arena,
+            &[closed_u],
+            TypeId::INT,
+            EffectRowId::PURE,
+            &ir,
+            root,
+        )
+        .unwrap();
         assert_eq!(sig.to_string(), "({:age int}) -> int");
 
-        let open_inf = Inferred {
-            params: vec![rec(&[("age", Type::Int)], Some(0))],
-            ret: Type::Int,
-            partial_arities: PartialArities::new(),
-            effects: EffectRow::pure(),
-            recover_pat_types: RecoverPatTypes::new(),
-            effectful_lambdas: EffectfulLambdas::new(),
-        };
-        let open_sig = crate::signature::from_inferred(&open_inf, &lambda).unwrap();
+        let open_sig = crate::signature::from_arena_sig(
+            &arena,
+            &[open_u],
+            TypeId::INT,
+            EffectRowId::PURE,
+            &ir,
+            root,
+        )
+        .unwrap();
         assert_eq!(open_sig.to_string(), "({:age int, ...}) -> int");
 
-        let open_ret_inf = Inferred {
-            params: vec![rec(&[("age", Type::Int)], Some(0))],
-            ret: rec(&[("age", Type::Int)], Some(0)),
-            partial_arities: PartialArities::new(),
-            effects: EffectRow::pure(),
-            recover_pat_types: RecoverPatTypes::new(),
-            effectful_lambdas: EffectfulLambdas::new(),
-        };
-        let err = crate::signature::from_inferred(&open_ret_inf, &lambda).unwrap_err();
+        let err = crate::signature::from_arena_sig(
+            &arena,
+            &[open_u],
+            open_u,
+            EffectRowId::PURE,
+            &ir,
+            root,
+        )
+        .unwrap_err();
         assert!(
             err.message.contains("the result has an open type"),
             "{}",
             err.message
         );
 
-        let empty_open_inf = Inferred {
-            params: vec![rec(&[], Some(0))],
-            ret: Type::Int,
-            partial_arities: PartialArities::new(),
-            effects: EffectRow::pure(),
-            recover_pat_types: RecoverPatTypes::new(),
-            effectful_lambdas: EffectfulLambdas::new(),
-        };
-        let empty_err = crate::signature::from_inferred(&empty_open_inf, &lambda).unwrap_err();
+        let empty_err = crate::signature::from_arena_sig(
+            &arena,
+            &[empty_open],
+            TypeId::INT,
+            EffectRowId::PURE,
+            &ir,
+            root,
+        )
+        .unwrap_err();
         assert!(
             empty_err.message.contains("parameter `u` has an open type"),
             "{}",

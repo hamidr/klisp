@@ -1,15 +1,142 @@
-use crate::ast::Lambda;
+use crate::ast::{Expr, Kind, Lambda, Pat, PatKind};
 use crate::eval::{run, Program, Stop};
+use crate::ir::{ExprId, ExprNode, IrArena, LambdaId, LambdaNode, ParamNode, PatId, PatNode};
+use crate::lower::TypeAliases;
 use crate::testkit::*;
 use crate::typer::{check_lambda, Inferred, PartialArities, TypeError};
-use crate::types::Type;
+use crate::types::TypeId;
 use crate::value::Value;
 use std::sync::Arc;
 
+fn pat_to_ir(pat: &Pat, ir: &mut IrArena) -> PatId {
+    let node = match &pat.kind {
+        PatKind::Wild => PatNode::Wild,
+        PatKind::Var(name, origin) => PatNode::Var(ir.intern_str(name), *origin),
+        PatKind::Int(n) => PatNode::Int(*n),
+        PatKind::Bool(b) => PatNode::Bool(*b),
+        PatKind::Text(s) => PatNode::Text(ir.intern_str(s)),
+        PatKind::Char(c) => PatNode::Char(*c),
+        PatKind::Unit => PatNode::Unit,
+        PatKind::EmptyList => PatNode::EmptyList,
+        PatKind::Cons(a, b) => {
+            let a = pat_to_ir(a, ir);
+            let b = pat_to_ir(b, ir);
+            PatNode::Cons(a, b)
+        }
+        PatKind::Nil => PatNode::Nil,
+        PatKind::Some(inner) => {
+            let inner = pat_to_ir(inner, ir);
+            PatNode::Some(inner)
+        }
+        PatKind::Tuple(ps) => {
+            let ids: Vec<PatId> = ps.iter().map(|p| pat_to_ir(p, ir)).collect();
+            let (start, len) = ir.push_pat_slice(&ids);
+            PatNode::Tuple { start, len }
+        }
+        _ => panic!("unsupported test pat"),
+    };
+    ir.push_pat(node, pat.pos)
+}
+
+fn expr_to_ir(e: &Expr, ir: &mut IrArena) -> ExprId {
+    let node = match &e.kind {
+        Kind::Int(n) => ExprNode::Int(*n),
+        Kind::Float(f) => ExprNode::Float(f.to_bits()),
+        Kind::Bool(b) => ExprNode::Bool(*b),
+        Kind::Text(s) => ExprNode::Text(ir.intern_str(s)),
+        Kind::Char(c) => ExprNode::Char(*c),
+        Kind::Unit => ExprNode::Unit,
+        Kind::Nil => ExprNode::Nil,
+        Kind::Var(s, o) => ExprNode::Var(ir.intern_str(s), *o),
+        Kind::If(c, t, f) => {
+            let cond = expr_to_ir(c, ir);
+            let then_br = expr_to_ir(t, ir);
+            let else_br = expr_to_ir(f, ir);
+            ExprNode::If {
+                cond,
+                then_br,
+                else_br,
+            }
+        }
+        Kind::Let(binds, body) => {
+            let pairs: Vec<(PatId, ExprId)> = binds
+                .iter()
+                .map(|(p, v)| (pat_to_ir(p, ir), expr_to_ir(v, ir)))
+                .collect();
+            let (binds_start, binds_len) = ir.push_pat_expr_slice(&pairs);
+            let body = expr_to_ir(body, ir);
+            ExprNode::Let {
+                binds_start,
+                binds_len,
+                body,
+            }
+        }
+        Kind::Call(items) => {
+            let ids: Vec<ExprId> = items.iter().map(|i| expr_to_ir(i, ir)).collect();
+            let (args_start, args_len) = ir.push_expr_slice(&ids);
+            ExprNode::Call {
+                args_start,
+                args_len,
+            }
+        }
+        Kind::List(items) => {
+            let ids: Vec<ExprId> = items.iter().map(|i| expr_to_ir(i, ir)).collect();
+            let (elems_start, elems_len) = ir.push_expr_slice(&ids);
+            ExprNode::List {
+                elems_start,
+                elems_len,
+            }
+        }
+        Kind::Match(scrut, arms) => {
+            let scrutinee = expr_to_ir(scrut, ir);
+            let pairs: Vec<(PatId, ExprId)> = arms
+                .iter()
+                .map(|(p, b)| (pat_to_ir(p, ir), expr_to_ir(b, ir)))
+                .collect();
+            let (arms_start, arms_len) = ir.push_pat_expr_slice(&pairs);
+            ExprNode::Match {
+                scrutinee,
+                arms_start,
+                arms_len,
+            }
+        }
+        Kind::Lambda(lam) => ExprNode::Lambda(lambda_to_ir(lam, ir)),
+        _ => panic!("unsupported test expr"),
+    };
+    ir.push_expr(node, e.pos)
+}
+
+fn lambda_to_ir(lam: &Lambda, ir: &mut IrArena) -> LambdaId {
+    let params: Vec<ParamNode> = lam
+        .params
+        .iter()
+        .map(|p| ParamNode {
+            name: ir.intern_str(&p.name),
+            origin: p.origin,
+            hint: None,
+            pos: p.pos,
+        })
+        .collect();
+    let (params_start, params_len) = ir.push_params(&params);
+    let body = expr_to_ir(&lam.body, ir);
+    ir.push_lambda(LambdaNode {
+        params_start,
+        params_len,
+        body,
+        ret_hint: None,
+        pos: lam.pos,
+    })
+}
+
 fn check_program(p: &(String, Arc<Lambda>, Program)) -> Result<Inferred, TypeError> {
+    let mut ir = IrArena::new();
+    let root = lambda_to_ir(&p.1, &mut ir);
+    let aliases = TypeAliases::new();
     check_lambda(
+        &ir,
+        &aliases,
         &p.0,
-        &p.1,
+        root,
         #[cfg(feature = "io")]
         &[],
         #[cfg(feature = "pipe")]
@@ -48,8 +175,8 @@ fn as_int(v: Result<Value, Stop>) -> i64 {
 fn given_an_arithmetic_lambda_when_typed_then_signature_is_int_to_int() {
     let p = program("f", lam(&["n"], op("+", vec![var("n"), int(1)])));
     let sig = check_program(&p).unwrap();
-    assert_eq!(sig.params, vec![Type::Int]);
-    assert_eq!(sig.ret, Type::Int);
+    assert_eq!(sig.params, vec![TypeId::INT]);
+    assert_eq!(sig.ret, TypeId::INT);
 }
 
 #[test]
@@ -191,7 +318,7 @@ fn given_text_chars_and_str_when_composed_then_text_round_trips() {
     );
     let p = program("f", lam(&["s"], body));
     let sig = check_program(&p).unwrap();
-    assert_eq!(sig.ret, Type::Text);
+    assert_eq!(sig.ret, TypeId::TEXT);
     let out = eval(&p, vec![Value::text("abc")]);
     assert!(matches!(&out, Ok(Value::Text(t)) if &**t == "cba"));
 }
