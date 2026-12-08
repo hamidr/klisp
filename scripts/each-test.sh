@@ -28,9 +28,13 @@ if [[ "${1:-}" == "--" ]]; then
   shift
 fi
 
-bin=$(cargo test "$@" --lib --no-run --message-format=json 2>/dev/null |
+root="$(git rev-parse --show-toplevel)"
+mkdir -p "$root/tmp"
+err_log="$root/tmp/each-test-build.err"
+bin=$(cargo test "$@" --lib --no-run --message-format=json 2>"$err_log" |
   jq -r 'select(.profile.test == true and .target.kind == ["lib"]) | .executable' | tail -1)
 if [[ -z "$bin" || ! -x "$bin" ]]; then
+  cat "$err_log" >&2
   echo "could not build the lib test binary" >&2
   exit 2
 fi
