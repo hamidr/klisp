@@ -2,22 +2,25 @@
 # Regenerate klisp-capi/include/klisp.h with cbindgen, or check it for drift.
 #
 # Usage: klisp-capi/scripts/gen-header.sh [--check] [--out FILE] [<cargo feature flags>]
-#   --check        write to <repo>/tmp/klisp-capi/klisp.h and diff -u it against
-#                  the committed header; exit 1 on any difference.
+#   --check        write to a scratch directory under $TMPDIR and diff -u it
+#                  against the committed header; exit 1 on any difference.
 #   --out FILE     write the header to FILE instead of include/klisp.h.
 #   feature flags  --no-default-features, --features LIST, --all-features; they
 #                  pick the KLISP_FEATURE_* defines. The committed header is the
 #                  default-feature build.
 # Deps: cargo and cbindgen (the repo flake dev shell: `nix develop -c ...`), or
 # the programs named by the CARGO and CBINDGEN environment variables.
+# Scratch files go to a fresh directory under $TMPDIR (default /tmp), removed on
+# exit, so the script writes nothing into the source tree except the default
+# output include/klisp.h.
 set -euo pipefail
 cargo="${CARGO:-cargo}"
 cbindgen="${CBINDGEN:-cbindgen}"
 
 crate="$(cd "$(dirname "$0")/.." && pwd)"
-root="$(cd "$crate/.." && pwd)"
 committed="$crate/include/klisp.h"
-work="$root/tmp/klisp-capi"
+work="$(mktemp -d "${TMPDIR:-/tmp}/klisp-capi-header.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
 
 check=false
 out="$committed"
@@ -36,7 +39,6 @@ if $check; then
   out="$work/klisp.h"
 fi
 
-mkdir -p "$work"
 features="$("$cargo" tree --manifest-path "$crate/Cargo.toml" -e normal --depth 0 -f '{f}' \
   "${feature_flags[@]+"${feature_flags[@]}"}")"
 
@@ -48,8 +50,7 @@ for feature in "${enabled[@]+"${enabled[@]}"}"; do
   defines+=$'\n'"#define KLISP_FEATURE_$name 1"
 done
 
-config="$(mktemp "$work/cbindgen.toml.XXXXXX")"
-trap 'rm -f "$config"' EXIT
+config="$work/cbindgen.toml"
 {
   printf 'after_includes = """\n\n%s"""\n\n' "$defines"
   cat "$crate/cbindgen.toml"

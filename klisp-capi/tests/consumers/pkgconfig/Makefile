@@ -1,6 +1,7 @@
 PKG_CONFIG ?= pkg-config
 OUT ?= klisp_consumer_pkgconfig
 WARNINGS ?= -Wall -Wextra -Werror -pedantic
+RPATH_FLAGS ?= $$($(PKG_CONFIG) --variable=rpath_flags klisp)
 
 source := $(dir $(lastword $(MAKEFILE_LIST)))main.c
 compile = $(CC) -std=c99 $(WARNINGS) $$($(PKG_CONFIG) --cflags klisp) $(source)
@@ -9,7 +10,7 @@ compile = $(CC) -std=c99 $(WARNINGS) $$($(PKG_CONFIG) --cflags klisp) $(source)
 
 shared:
 	$(PKG_CONFIG) --exists --print-errors klisp
-	$(compile) $$($(PKG_CONFIG) --libs klisp) -o $(OUT)
+	$(compile) $$($(PKG_CONFIG) --libs klisp) $(RPATH_FLAGS) -o $(OUT)
 
 static:
 	$(PKG_CONFIG) --exists --print-errors klisp

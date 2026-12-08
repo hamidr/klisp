@@ -37,11 +37,13 @@ set(KLISP_SHARED_LIBRARY "${klisp_cargo_output_dir}/${klisp_shared_file}")
 
 if(APPLE)
   set(klisp_default_native_libs System c m)
+  set(klisp_shared_installed_file "${klisp_shared_file}")
   set(KLISP_SHARED_LIBRARY_SONAME "@rpath/${klisp_shared_file}")
   set(klisp_shared_link_arg "link-arg=-Wl,-install_name,${KLISP_SHARED_LIBRARY_SONAME}")
 elseif(UNIX)
   set(klisp_default_native_libs gcc_s util rt pthread m dl c)
-  set(KLISP_SHARED_LIBRARY_SONAME "${klisp_shared_file}")
+  set(klisp_shared_installed_file "${klisp_shared_file}.${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}")
+  set(KLISP_SHARED_LIBRARY_SONAME "${klisp_shared_installed_file}")
   set(klisp_shared_link_arg "link-arg=-Wl,-soname,${KLISP_SHARED_LIBRARY_SONAME}")
 else()
   message(FATAL_ERROR "klisp-capi supports Linux and macOS (ADR-031 Decision 11)")
@@ -49,12 +51,21 @@ endif()
 set(KLISP_NATIVE_LIBS "${klisp_default_native_libs}" CACHE STRING
     "System libraries the Rust staticlib needs, as rustc lists them with --print native-static-libs")
 
+set(klisp_shared_soname_link)
+set(klisp_shared_soname_command)
+if(NOT klisp_shared_installed_file STREQUAL klisp_shared_file)
+  set(klisp_shared_soname_link "${klisp_cargo_output_dir}/${klisp_shared_installed_file}")
+  set(klisp_shared_soname_command
+      COMMAND "${CMAKE_COMMAND}" -E create_symlink "${klisp_shared_file}" "${klisp_shared_soname_link}")
+endif()
+
 add_custom_target(klisp_cargo ALL
   COMMAND "${CMAKE_COMMAND}" -E env "CARGO_TARGET_DIR=${KLISP_CARGO_TARGET_DIR}"
           "${KLISP_CARGO}" rustc --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
           --lib --profile "${KLISP_CARGO_PROFILE}" ${klisp_feature_flags}
           -- -C "${klisp_shared_link_arg}"
-  BYPRODUCTS "${KLISP_STATIC_LIBRARY}" "${KLISP_SHARED_LIBRARY}"
+  ${klisp_shared_soname_command}
+  BYPRODUCTS "${KLISP_STATIC_LIBRARY}" "${KLISP_SHARED_LIBRARY}" ${klisp_shared_soname_link}
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
   USES_TERMINAL
   VERBATIM
@@ -90,8 +101,28 @@ target_include_directories(klisp INTERFACE "${KLISP_INCLUDE_DIR}")
 target_link_libraries(klisp INTERFACE "${KLISP_STATIC_LIBRARY}" ${KLISP_NATIVE_LIBS})
 add_dependencies(klisp klisp_cargo klisp_headers)
 
+add_library(klisp::klisp_shared SHARED IMPORTED GLOBAL)
+set_target_properties(klisp::klisp_shared PROPERTIES
+  IMPORTED_LOCATION "${KLISP_CARGO_TARGET_DIR}/debug/${klisp_shared_file}"
+  IMPORTED_SONAME "${KLISP_SHARED_LIBRARY_SONAME}"
+  INTERFACE_INCLUDE_DIRECTORIES "${KLISP_INCLUDE_DIR}")
+string(TOUPPER "${klisp_release_configs}" klisp_release_configs_upper)
+string(REPLACE "," ";" klisp_release_configs_upper "${klisp_release_configs_upper}")
+foreach(config IN LISTS klisp_release_configs_upper)
+  set_target_properties(klisp::klisp_shared PROPERTIES
+    IMPORTED_LOCATION_${config} "${KLISP_CARGO_TARGET_DIR}/release/${klisp_shared_file}")
+endforeach()
+add_dependencies(klisp::klisp_shared klisp_cargo klisp_headers)
+
 install(FILES "${KLISP_STATIC_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
-install(PROGRAMS "${KLISP_SHARED_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+install(PROGRAMS "${KLISP_SHARED_LIBRARY}" DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RENAME "${klisp_shared_installed_file}")
+if(klisp_shared_soname_link)
+  set(klisp_install_link "${CMAKE_CURRENT_BINARY_DIR}/install-link/${klisp_shared_file}")
+  file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/install-link")
+  file(CREATE_LINK "${klisp_shared_installed_file}" "${klisp_install_link}" SYMBOLIC)
+  install(FILES "${klisp_install_link}" DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+endif()
 install(FILES "${klisp_header}" "${KLISP_INCLUDE_DIR}/klisp.hpp" DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
 
 set(KLISP_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/klisp" CACHE STRING

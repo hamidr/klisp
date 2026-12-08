@@ -18,7 +18,7 @@ endif()
 if(NOT TARGET klisp::klisp_shared)
   add_library(klisp::klisp_shared SHARED IMPORTED)
   set_target_properties(klisp::klisp_shared PROPERTIES
-    IMPORTED_LOCATION "${_klisp_libdir}/@klisp_shared_file@"
+    IMPORTED_LOCATION "${_klisp_libdir}/@klisp_shared_installed_file@"
     IMPORTED_SONAME "@KLISP_SHARED_LIBRARY_SONAME@"
     INTERFACE_INCLUDE_DIRECTORIES "${_klisp_includedir}")
 endif()
