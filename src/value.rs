@@ -123,9 +123,10 @@ impl ListVal {
     }
 }
 
+/// Element-wise [`Value`] equality, on the same walk.
 impl PartialEq for ListVal {
     fn eq(&self, other: &ListVal) -> bool {
-        self.as_slice() == other.as_slice()
+        equal_from(|walk| schedule_all(self.as_slice(), other.as_slice(), walk))
     }
 }
 
@@ -301,7 +302,7 @@ impl fmt::Debug for Pipe {
 /// Where a [`PipeVal`] reads its elements from: a source, or a `merge` or
 /// `zip` combinator over other pipes.
 #[cfg(feature = "pipe")]
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum PipeHead {
     FromList(ListVal),
     Empty,
@@ -1046,9 +1047,47 @@ impl<'a> PrefixTable<'_, 'a> {
 #[cfg(feature = "pipe")]
 impl PartialEq for PipeVal {
     fn eq(&self, other: &PipeVal) -> bool {
-        let mut compared = HashSet::new();
-        let mut pending = vec![(self, other)];
-        while let Some((a, b)) = pending.pop() {
+        PipeEqWalk::run(|walk| {
+            walk.pending.enter((self, other));
+            true
+        })
+    }
+}
+
+/// Structural equality of heads, on the same walk as [`PipeVal`]'s, so
+/// inputs nested through `merge` and `zip` compare without recursing.
+#[cfg(feature = "pipe")]
+impl PartialEq for PipeHead {
+    fn eq(&self, other: &PipeHead) -> bool {
+        PipeEqWalk::run(|walk| walk.heads(self, other))
+    }
+}
+
+/// The pipe pairs a pipe equality walk has still to compare, and the input
+/// pairs it has scheduled, so each pair of shared inputs is compared once.
+#[cfg(feature = "pipe")]
+struct PipeEqWalk<'a> {
+    pending: Traversal<(&'a PipeVal, &'a PipeVal), Infallible>,
+    scheduled: HashSet<(*const PipeVal, *const PipeVal)>,
+}
+
+#[cfg(feature = "pipe")]
+impl<'a> PipeEqWalk<'a> {
+    /// Compares the pairs `start` schedules, and the input pairs each
+    /// schedules in turn, until a difference or none is left.
+    fn run(start: impl FnOnce(&mut Self) -> bool) -> bool {
+        let mut walk = PipeEqWalk {
+            pending: Traversal::new(),
+            scheduled: HashSet::new(),
+        };
+        if !start(&mut walk) {
+            return false;
+        }
+        while let Some(event) = walk.pending.next() {
+            let (a, b) = match event {
+                Event::Enter(pair) => pair,
+                Event::Exit(never) => match never {},
+            };
             if std::ptr::eq(a, b) {
                 continue;
             }
@@ -1057,22 +1096,61 @@ impl PartialEq for PipeVal {
             {
                 return false;
             }
-            if Arc::ptr_eq(&a.head, &b.head) {
-                continue;
-            }
-            match (&*a.head, &*b.head) {
-                (PipeHead::Merge(x), PipeHead::Merge(y)) if x.len() == y.len() => {}
-                (PipeHead::Zip(..), PipeHead::Zip(..)) => {}
-                (x, y) if x == y => continue,
-                _ => return false,
-            }
-            for (x, y) in a.head.inputs().zip(b.head.inputs()) {
-                if compared.insert((Arc::as_ptr(x), Arc::as_ptr(y))) {
-                    pending.push((x, y));
-                }
+            if !Arc::ptr_eq(&a.head, &b.head) && !walk.heads(&a.head, &b.head) {
+                return false;
             }
         }
         true
+    }
+
+    /// Compares two heads on their own level and schedules each pair of
+    /// their inputs not scheduled before; `false` on a difference.
+    fn heads(&mut self, a: &'a PipeHead, b: &'a PipeHead) -> bool {
+        let level_equal = match (a, b) {
+            (PipeHead::Merge(x), PipeHead::Merge(y)) => x.len() == y.len(),
+            (PipeHead::Zip(..), PipeHead::Zip(..)) | (PipeHead::Empty, PipeHead::Empty) => true,
+            (PipeHead::FromList(x), PipeHead::FromList(y)) => x == y,
+            (PipeHead::Once(x), PipeHead::Once(y)) => x == y,
+            (
+                PipeHead::Iterate {
+                    init: x,
+                    step: step_x,
+                },
+                PipeHead::Iterate {
+                    init: y,
+                    step: step_y,
+                },
+            )
+            | (
+                PipeHead::Unfold {
+                    seed: x,
+                    step: step_x,
+                },
+                PipeHead::Unfold {
+                    seed: y,
+                    step: step_y,
+                },
+            ) => x == y && step_x == step_y,
+            (
+                PipeHead::Source {
+                    name: name_x,
+                    args: x,
+                },
+                PipeHead::Source {
+                    name: name_y,
+                    args: y,
+                },
+            ) => name_x == name_y && x == y,
+            _ => false,
+        };
+        if level_equal {
+            for (x, y) in a.inputs().zip(b.inputs()) {
+                if self.scheduled.insert((Arc::as_ptr(x), Arc::as_ptr(y))) {
+                    self.pending.enter((x, y));
+                }
+            }
+        }
+        level_equal
     }
 }
 
@@ -1621,25 +1699,120 @@ impl Value {
     }
 }
 
+/// Structural equality. Scalars compare by value, floats as `f64` (so a NaN
+/// equals nothing), and containers of one kind by their children in order:
+/// record fields and map entries by key and value, variants by enum name,
+/// tag and payload. Two maps sharing their root are equal without looking at
+/// their entries. Functions and pipes are never equal.
+///
+/// Values nested at any depth compare on a bounded stack: two scalars or a
+/// map with itself compare in place, and containers on an equality walk of
+/// the traversal engine that stops at the first difference.
 impl PartialEq for Value {
+    #[inline]
     fn eq(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Char(a), Value::Char(b)) => a == b,
-            (Value::Text(a), Value::Text(b)) => a == b,
-            (Value::Unit, Value::Unit) => true,
-            (Value::List(a), Value::List(b)) => a.as_slice() == b.as_slice(),
-            (Value::Tuple(a), Value::Tuple(b)) => a == b,
-            (Value::Map(a), Value::Map(b)) => a == b,
-            (Value::Record(a), Value::Record(b)) => a == b,
-            (Value::Set(a), Value::Set(b)) => a == b,
-            (Value::Option(a), Value::Option(b)) => a == b,
-            (Value::Variant(a), Value::Variant(b)) => a == b,
-            _ => false,
+        match shallow_eq(self, other) {
+            Some(equal) => equal,
+            None => equal_from(|walk| descend(self, other, walk)),
         }
     }
+}
+
+/// The value pairs an equality walk has still to compare.
+type EqWalk<'a> = Traversal<(&'a Value, &'a Value), Infallible>;
+
+/// Whether `a` and `b` are equal, when that shows without their children:
+/// scalars, kinds that differ, empty options, sets and maps sharing their
+/// root. `None` for two containers of one kind, whose children decide.
+#[inline]
+fn shallow_eq(a: &Value, b: &Value) -> Option<bool> {
+    let equal = match (a, b) {
+        (Value::Int(a), Value::Int(b)) => a == b,
+        (Value::Float(a), Value::Float(b)) => a == b,
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Char(a), Value::Char(b)) => a == b,
+        (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => true,
+        (Value::Set(a), Value::Set(b)) => a == b,
+        (Value::Map(a), Value::Map(b)) if a.ptr_eq(b) => true,
+        (Value::List(_), Value::List(_))
+        | (Value::Tuple(_), Value::Tuple(_))
+        | (Value::Map(_), Value::Map(_))
+        | (Value::Record(_), Value::Record(_))
+        | (Value::Option(Some(_)), Value::Option(Some(_)))
+        | (Value::Variant(_), Value::Variant(_)) => return None,
+        _ => false,
+    };
+    Some(equal)
+}
+
+/// Runs an equality walk: `start` compares the first level and schedules
+/// the child pairs it leaves open, and each scheduled pair is compared in
+/// turn, scheduling its own open children, until a difference or none is
+/// left. A level whose children are all scalars schedules nothing, so the
+/// walk's stack allocates only for values nested two containers deep.
+fn equal_from<'a>(start: impl FnOnce(&mut EqWalk<'a>) -> bool) -> bool {
+    let mut walk = Traversal::new();
+    if !start(&mut walk) {
+        return false;
+    }
+    while let Some(event) = walk.next() {
+        let (a, b) = match event {
+            Event::Enter(pair) => pair,
+            Event::Exit(never) => match never {},
+        };
+        if !descend(a, b, &mut walk) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compares two containers of one kind on their own level (lengths, keys,
+/// variant names, children [`shallow_eq`] settles) and schedules the child
+/// pairs left open; `false` on a difference on this level.
+fn descend<'a>(a: &'a Value, b: &'a Value, walk: &mut EqWalk<'a>) -> bool {
+    match (a, b) {
+        (Value::List(a), Value::List(b)) => schedule_all(a.as_slice(), b.as_slice(), walk),
+        (Value::Tuple(a), Value::Tuple(b)) => schedule_all(a, b, walk),
+        (Value::Map(a), Value::Map(b)) => {
+            a.len() == b.len() && schedule_entries(a.iter(), b.iter(), walk)
+        }
+        (Value::Record(a), Value::Record(b)) => {
+            a.len() == b.len() && schedule_entries(a.iter(), b.iter(), walk)
+        }
+        (Value::Option(Some(a)), Value::Option(Some(b))) => schedule(a, b, walk),
+        (Value::Variant(a), Value::Variant(b)) => {
+            a.enum_name == b.enum_name
+                && a.tag == b.tag
+                && match (&a.payload, &b.payload) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => schedule(a, b, walk),
+                    _ => false,
+                }
+        }
+        _ => shallow_eq(a, b).unwrap_or(false),
+    }
+}
+
+fn schedule<'a>(a: &'a Value, b: &'a Value, walk: &mut EqWalk<'a>) -> bool {
+    shallow_eq(a, b).unwrap_or_else(|| {
+        walk.enter((a, b));
+        true
+    })
+}
+
+fn schedule_all<'a>(a: &'a [Value], b: &'a [Value], walk: &mut EqWalk<'a>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| schedule(a, b, walk))
+}
+
+fn schedule_entries<'a, K: PartialEq + 'a>(
+    a: impl Iterator<Item = (&'a K, &'a Value)>,
+    b: impl Iterator<Item = (&'a K, &'a Value)>,
+    walk: &mut EqWalk<'a>,
+) -> bool {
+    a.zip(b)
+        .all(|((ka, a), (kb, b))| ka == kb && schedule(a, b, walk))
 }
 
 impl From<i64> for Value {

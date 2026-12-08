@@ -55,6 +55,8 @@ mod typing_tests;
 #[cfg(test)]
 mod value_drop_tests;
 #[cfg(test)]
+mod value_eq_tests;
+#[cfg(test)]
 mod value_text_tests;
 
 pub use artifact::{artifact_expanded_text, artifact_expanded_text_with, ArtifactError};

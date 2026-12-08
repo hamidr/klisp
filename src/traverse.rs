@@ -25,10 +25,7 @@ pub(crate) enum Event<N, X> {
     Enter(N),
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "the value walks of ADR-032 T4 and T5 schedule exits"
-        )
+        expect(dead_code, reason = "the value walks of ADR-032 T5 schedule exits")
     )]
     Exit(X),
 }
@@ -55,10 +52,7 @@ impl<N, X> Traversal<N, X> {
     /// Schedules `nodes` to be entered next, in the order given.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "the value walks of ADR-032 T4 and T5 enter children"
-        )
+        expect(dead_code, reason = "the value walks of ADR-032 T5 enter children")
     )]
     pub(crate) fn enter_all(&mut self, nodes: impl IntoIterator<Item = N>) {
         let start = self.pending.len();
@@ -69,10 +63,7 @@ impl<N, X> Traversal<N, X> {
     /// Schedules `exit` to be delivered next.
     #[cfg_attr(
         not(test),
-        expect(
-            dead_code,
-            reason = "the value walks of ADR-032 T4 and T5 schedule exits"
-        )
+        expect(dead_code, reason = "the value walks of ADR-032 T5 schedule exits")
     )]
     pub(crate) fn exit(&mut self, exit: X) {
         self.pending.push(Event::Exit(exit));

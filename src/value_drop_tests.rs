@@ -4,14 +4,14 @@ use crate::value::{PipeHead, PipeStage, PipeVal};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-const SMALL_STACK_BYTES: usize = 256 * 1024;
-const DEEP: usize = 1_000_000;
-const DEEP_MAPS: usize = 100_000;
+pub(crate) const SMALL_STACK_BYTES: usize = 256 * 1024;
+pub(crate) const DEEP: usize = 1_000_000;
+pub(crate) const DEEP_MAPS: usize = 100_000;
 
-static ONE_DEEP_VALUE_AT_A_TIME: Mutex<()> = Mutex::new(());
+pub(crate) static ONE_DEEP_VALUE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     List,
     ListTail,
     Tuple,
@@ -71,7 +71,7 @@ struct Names {
     tag: Arc<str>,
 }
 
-fn closure(captures: Vec<Value>) -> Func {
+pub(crate) fn closure(captures: Vec<Value>) -> Func {
     Func(Callable::Closure {
         chunk_id: 0,
         captures: Arc::new(captures),
@@ -131,7 +131,7 @@ fn wrap(kind: Kind, inner: Value, names: &Names) -> Value {
     }
 }
 
-fn nested(levels: usize, leaf: Value, kind_at: impl Fn(usize) -> Kind) -> Value {
+pub(crate) fn nested(levels: usize, leaf: Value, kind_at: impl Fn(usize) -> Kind) -> Value {
     let names = Names {
         field: Arc::from("next"),
         enum_name: Arc::from("Wrap"),

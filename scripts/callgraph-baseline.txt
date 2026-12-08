@@ -1111,35 +1111,6 @@
 <klisp::types::contains_skolem as core::ops::function::FnMut<(&klisp::types::Type,)>>::call_mut	klisp::types::contains_skolem
 <klisp::types::contains_skolem as core::ops::function::FnMut<(&klisp::types::Type,)>>::call_mut	klisp::types::contains_skolem::{closure#0}
 <klisp::types::contains_skolem as core::ops::function::FnMut<(&klisp::types::Type,)>>::call_mut	klisp::types::contains_skolem::{closure#0}::{closure#0}
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&[klisp::value::Value] as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&alloc::sync::Arc<klisp::value::VariantVal> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&core::option::Option<alloc::sync::Arc<klisp::value::Value>> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&imbl::ord::map::GenericOrdMap<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<&klisp::value::Value as core::cmp::PartialEq>::ne
-<klisp::value::Value as core::cmp::PartialEq>::eq	<[klisp::value::Value] as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value> as core::cmp::PartialEq>::eq::{closure#0}
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>> as alloc::sync::ArcEqIdent<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>, alloc::alloc::Global>>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value>> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>> as alloc::sync::ArcEqIdent<alloc::vec::Vec<klisp::value::Value>, alloc::alloc::Global>>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<klisp::value::Value> as alloc::sync::ArcEqIdent<klisp::value::Value, alloc::alloc::Global>>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<klisp::value::Value> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<klisp::value::VariantVal> as alloc::sync::ArcEqIdent<klisp::value::VariantVal, alloc::alloc::Global>>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::sync::Arc<klisp::value::VariantVal> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<alloc::vec::Vec<klisp::value::Value> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<core::iter::adapters::zip::Zip<alloc::collections::btree::map::Iter<alloc::sync::Arc<str>, klisp::value::Value>, alloc::collections::btree::map::Iter<alloc::sync::Arc<str>, klisp::value::Value>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::all::check<((&alloc::sync::Arc<str>, &klisp::value::Value), (&alloc::sync::Arc<str>, &klisp::value::Value)), <alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value> as core::cmp::PartialEq>::eq::{closure#0}>::{closure#0}, core::ops::control_flow::ControlFlow<()>>
-<klisp::value::Value as core::cmp::PartialEq>::eq	<core::option::Option<alloc::sync::Arc<klisp::value::Value>> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<core::option::Option<klisp::value::Value> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<imbl::ord::map::DiffIter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::iterator::Iterator>::next
-<klisp::value::Value as core::cmp::PartialEq>::eq	<imbl::ord::map::GenericOrdMap<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<klisp::value::Value as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	<klisp::value::Value as core::cmp::PartialEq>::ne
-<klisp::value::Value as core::cmp::PartialEq>::eq	<klisp::value::Value as core::slice::cmp::SlicePartialEq<klisp::value::Value>>::equal_same_length
-<klisp::value::Value as core::cmp::PartialEq>::eq	<klisp::value::VariantVal as core::cmp::PartialEq>::eq
-<klisp::value::Value as core::cmp::PartialEq>::eq	core::iter::traits::iterator::Iterator::all::check::<((&alloc::sync::Arc<str>, &klisp::value::Value), (&alloc::sync::Arc<str>, &klisp::value::Value)), <alloc::collections::btree::map::BTreeMap<alloc::sync::Arc<str>, klisp::value::Value> as core::cmp::PartialEq>::eq::{closure#0}>::{closure#0}
 <klisp::value::Value as core::fmt::Display>::fmt	<&alloc::sync::Arc<klisp::value::Value> as core::fmt::Display>::fmt
 <klisp::value::Value as core::fmt::Display>::fmt	<&klisp::value::Value as core::fmt::Display>::fmt
 <klisp::value::Value as core::fmt::Display>::fmt	<alloc::sync::Arc<klisp::value::Value> as core::fmt::Display>::fmt
