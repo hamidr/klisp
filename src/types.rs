@@ -641,14 +641,14 @@ impl TypeArena {
                 TypeNode::Char,
                 TypeNode::Unit,
             ],
-            buckets: vec![EMPTY_BUCKET; 64],
+            buckets: vec![EMPTY_BUCKET; 16],
             type_pool: Vec::new(),
             field_pool: Vec::new(),
             variant_pool: Vec::new(),
             names: Vec::new(),
-            name_buckets: vec![EMPTY_BUCKET; 32],
+            name_buckets: Vec::new(),
             effect_rows: vec![ArenaEffectRow::pure()],
-            effect_buckets: vec![EMPTY_BUCKET; 16],
+            effect_buckets: Vec::new(),
             seen: Vec::new(),
             seen_gen: 0,
             max_nodes: None,
@@ -718,6 +718,9 @@ impl TypeArena {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn intern_name(&mut self, s: &str) -> NameId {
+        if self.name_buckets.is_empty() {
+            self.name_buckets = vec![EMPTY_BUCKET; 16];
+        }
         let h = fx_bytes(0, s.as_bytes());
         let mask = self.name_buckets.len() - 1;
         let mut idx = (h as usize) & mask;
@@ -740,6 +743,9 @@ impl TypeArena {
     }
 
     pub(crate) fn intern_arc_name(&mut self, s: Arc<str>) -> NameId {
+        if self.name_buckets.is_empty() {
+            self.name_buckets = vec![EMPTY_BUCKET; 16];
+        }
         let h = fx_bytes(0, s.as_bytes());
         let mask = self.name_buckets.len() - 1;
         let mut idx = (h as usize) & mask;
@@ -803,6 +809,9 @@ impl TypeArena {
     pub(crate) fn intern_effect_row(&mut self, row: ArenaEffectRow) -> EffectRowId {
         if row.is_pure() {
             return EffectRowId::PURE;
+        }
+        if self.effect_buckets.is_empty() {
+            self.effect_buckets = vec![EMPTY_BUCKET; 8];
         }
         let h = Self::hash_effect_row(&row);
         let mask = self.effect_buckets.len() - 1;

@@ -32,9 +32,10 @@ use predicates::{
 };
 use predicates::{clojure_hint, is_equatable_id, is_equatable_open_id};
 
-pub(crate) type PartialArities = BTreeMap<usize, u16>;
-pub(crate) type RecoverPatTypes = BTreeMap<usize, crate::signature::BoundaryType>;
-pub(crate) type EffectfulLambdas = BTreeSet<usize>;
+pub(crate) type PartialArities = BTreeMap<ExprId, u16>;
+pub(crate) type RecoverPatTypes = BTreeMap<PatId, crate::signature::BoundaryType>;
+pub(crate) type EffectfulLambdas = BTreeSet<LambdaId>;
+pub(crate) type EffectfulPartials = BTreeSet<ExprId>;
 
 #[derive(Debug)]
 pub(crate) struct TypeError {

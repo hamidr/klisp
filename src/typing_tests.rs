@@ -442,24 +442,29 @@ fn given_nested_deferred_partials_when_checked_then_side_table_records_expr_ptrs
     )
     .expect("nested deferred partial should type-check");
 
-    let crate::ast::Kind::Call(map_items) = &core.lambda.body.kind else {
+    let root_body = core.ir.lambda(core.root).body;
+    let crate::ir::ExprNode::Call {
+        args_start: map_start,
+        args_len: map_len,
+    } = core.ir.expr(root_body)
+    else {
         panic!("expected map call");
     };
-    let outer = &map_items[1];
-    let crate::ast::Kind::Call(outer_items) = &outer.kind else {
+    let map_items = core.ir.expr_slice(map_start, map_len);
+    let outer_id = map_items[1];
+    let crate::ir::ExprNode::Call {
+        args_start: outer_start,
+        args_len: outer_len,
+    } = core.ir.expr(outer_id)
+    else {
         panic!("expected outer partial call");
     };
-    let inner = &outer_items[1];
+    let inner_id = core.ir.expr_slice(outer_start, outer_len)[1];
 
-    let outer_id = std::ptr::from_ref(outer.as_ref()) as usize;
-    let inner_id = std::ptr::from_ref(inner.as_ref()) as usize;
     assert_ne!(outer_id, inner_id);
-    let partial_arities = core
-        .materialize_map
-        .remap_partial_arities(&core.inferred.partial_arities);
-    assert_eq!(partial_arities.len(), 2);
-    assert_eq!(partial_arities.get(&outer_id), Some(&1));
-    assert_eq!(partial_arities.get(&inner_id), Some(&2));
+    assert_eq!(core.inferred.partial_arities.len(), 2);
+    assert_eq!(core.inferred.partial_arities.get(&outer_id), Some(&1));
+    assert_eq!(core.inferred.partial_arities.get(&inner_id), Some(&2));
 }
 
 #[cfg(feature = "modules")]

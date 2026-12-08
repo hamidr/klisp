@@ -435,11 +435,7 @@ pub(crate) struct Core {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) ir: ir::IrArena,
     pub(crate) root: ir::LambdaId,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) lambda: Arc<ast::Lambda>,
     pub(crate) inferred: typer::Inferred,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) materialize_map: lower::MaterializeMap,
     pub(crate) expanded: String,
 }
 
@@ -581,19 +577,14 @@ pub(crate) fn compile_core_with(
         &dialect.pipe_sources,
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
-    let mut materialize_map = lower::MaterializeMap::default();
-    let lambda =
-        lower::materialize_lambda_for_bytecode(&lowered.ir, lowered.root, &mut materialize_map);
-    let partial_arities = materialize_map.remap_partial_arities(&inferred.partial_arities);
-    let recover_pat_types = materialize_map.remap_recover_pat_types(&inferred.recover_pat_types);
-    let effectful_lambdas = materialize_map
-        .remap_effectful_lambdas(&inferred.effectful_lambdas, &inferred.effectful_partials);
     let program = Program::new_single(
         Arc::from(name),
-        &lambda,
-        &partial_arities,
-        &recover_pat_types,
-        &effectful_lambdas,
+        &lowered.ir,
+        lowered.root,
+        &inferred.partial_arities,
+        &inferred.recover_pat_types,
+        &inferred.effectful_lambdas,
+        &inferred.effectful_partials,
         #[cfg(feature = "io")]
         dialect.commands.clone(),
         #[cfg(feature = "pipe")]
@@ -603,9 +594,7 @@ pub(crate) fn compile_core_with(
         program,
         ir: lowered.ir,
         root: lowered.root,
-        lambda,
         inferred,
-        materialize_map,
         expanded,
     })
 }

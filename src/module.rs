@@ -1001,26 +1001,14 @@ fn compile_collected(
     })?;
     let inferred_map = module_inferred.defs;
 
-    let mut materialize_map = lower::MaterializeMap::default();
-    let mut ast_defs = Vec::with_capacity(lowered_defs.len());
-    for (def_name, lam_id) in &lowered_defs {
-        let lambda = lower::materialize_lambda_for_bytecode(&ir, *lam_id, &mut materialize_map);
-        ast_defs.push((Arc::clone(def_name), lambda));
-    }
-    let partial_arities = materialize_map.remap_partial_arities(&module_inferred.partial_arities);
-    let recover_pat_types =
-        materialize_map.remap_recover_pat_types(&module_inferred.recover_pat_types);
-    let effectful_lambdas = materialize_map.remap_effectful_lambdas(
+    let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
+        &ir,
+        &lowered_defs,
+        &def_sources,
+        &module_inferred.partial_arities,
+        &module_inferred.recover_pat_types,
         &module_inferred.effectful_lambdas,
         &module_inferred.effectful_partials,
-    );
-
-    let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
-        &ast_defs,
-        &def_sources,
-        &partial_arities,
-        &recover_pat_types,
-        &effectful_lambdas,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]

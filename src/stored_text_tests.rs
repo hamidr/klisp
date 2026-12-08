@@ -1,4 +1,4 @@
-use crate::bytecode::{Chunk, Op, PatRule};
+use crate::bytecode::{Chunk, Op, PatRule, PatRuleNode};
 use crate::edn_codec::{decode_value, is_blank};
 use crate::eval::Program;
 use crate::signature::{BoundaryType, Effects, Signature};
@@ -174,7 +174,7 @@ fn match_artifact() -> String {
     let code = vec![
         Op::LoadInt(1),
         Op::TryMatch {
-            rule: PatRule::Wild,
+            rule: PatRule::leaf(PatRuleNode::Wild),
             fail_target: 4,
         },
         Op::LoadInt(2),

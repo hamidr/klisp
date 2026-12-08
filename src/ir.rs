@@ -407,7 +407,7 @@ impl IrArena {
     pub(crate) fn new() -> Self {
         Self {
             strings: Vec::new(),
-            str_buckets: vec![EMPTY_BUCKET; 32],
+            str_buckets: Vec::new(),
             exprs: Vec::new(),
             expr_pos: Vec::new(),
             expr_pool: Vec::new(),
@@ -441,6 +441,9 @@ impl IrArena {
     }
 
     pub(crate) fn intern_str(&mut self, s: &str) -> StrId {
+        if self.str_buckets.is_empty() {
+            self.str_buckets = vec![EMPTY_BUCKET; 16];
+        }
         let h = fx_bytes(0, s.as_bytes());
         let mask = self.str_buckets.len() - 1;
         let mut idx = (h as usize) & mask;
@@ -463,6 +466,9 @@ impl IrArena {
     }
 
     pub(crate) fn intern_arc_str(&mut self, s: Arc<str>) -> StrId {
+        if self.str_buckets.is_empty() {
+            self.str_buckets = vec![EMPTY_BUCKET; 16];
+        }
         let h = fx_bytes(0, s.as_bytes());
         let mask = self.str_buckets.len() - 1;
         let mut idx = (h as usize) & mask;
@@ -485,6 +491,9 @@ impl IrArena {
     }
 
     pub(crate) fn lookup_str(&self, s: &str) -> Option<StrId> {
+        if self.str_buckets.is_empty() {
+            return None;
+        }
         let h = fx_bytes(0, s.as_bytes());
         let mask = self.str_buckets.len() - 1;
         let mut idx = (h as usize) & mask;
@@ -547,7 +556,6 @@ impl IrArena {
         self.expr_pos[id.0 as usize]
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub(crate) fn expr_count(&self) -> usize {
         self.exprs.len()

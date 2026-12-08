@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::builtins::Builtin;
-use crate::bytecode::{Chunk, Op, PatRule};
+use crate::bytecode::{Chunk, Op, PatRule, PatRuleNode};
 use crate::edn_codec::{
     decode_with, find_field, unescape_str, write_char, write_float, write_str, write_with, Build,
     DecodeWalk, Level, Read, ValueReader, ValueWriter,
@@ -576,93 +576,109 @@ fn write_op(out: &mut String, op: &Op) {
 }
 
 fn write_pat_rule(out: &mut String, rule: &PatRule) {
-    match rule {
-        PatRule::Wild => out.push_str("[\"wild\"]"),
-        PatRule::Var(s) => {
-            out.push_str("[\"var\" ");
-            out.push_str(&s.to_string());
-            out.push(']');
-        }
-        PatRule::Int(n) => {
-            out.push_str("[\"int\" ");
-            out.push_str(&n.to_string());
-            out.push(']');
-        }
-        PatRule::Bool(b) => {
-            out.push_str("[\"bool\" ");
-            out.push_str(if *b { "true" } else { "false" });
-            out.push(']');
-        }
-        PatRule::Text(s) => {
-            out.push_str("[\"text\" ");
-            write_str(out, s);
-            out.push(']');
-        }
-        PatRule::Char(c) => {
-            out.push_str("[\"char\" ");
-            write_char(out, *c);
-            out.push(']');
-        }
-        PatRule::EmptyList => out.push_str("[\"empty\"]"),
-        PatRule::Cons(h, t) => {
-            out.push_str("[\"cons\" ");
-            write_pat_rule(out, h);
-            out.push(' ');
-            write_pat_rule(out, t);
-            out.push(']');
-        }
-        PatRule::Unit => out.push_str("[\"unit\"]"),
-        PatRule::Nil => out.push_str("[\"nil\"]"),
-        PatRule::Some(inner) => {
-            out.push_str("[\"some\" ");
-            write_pat_rule(out, inner);
-            out.push(']');
-        }
-        PatRule::Tuple(rules) => {
-            out.push_str("[\"tuple\" [");
-            for (i, r) in rules.iter().enumerate() {
-                if i > 0 {
-                    out.push(' ');
-                }
-                write_pat_rule(out, r);
-            }
-            out.push_str("]]");
-        }
-        PatRule::Record(fields) => {
-            out.push_str("[\"record\" [");
-            for (i, (k, r)) in fields.iter().enumerate() {
-                if i > 0 {
+    enum Task<'a> {
+        Node(u32),
+        Lit(&'static str),
+        RecordField(&'a str, u32, bool),
+    }
+    let mut stack = vec![Task::Node(rule.root)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Lit(s) => out.push_str(s),
+            Task::RecordField(k, sub, needs_space) => {
+                if needs_space {
                     out.push(' ');
                 }
                 out.push('[');
                 write_str(out, k);
                 out.push(' ');
-                write_pat_rule(out, r);
-                out.push(']');
+                stack.push(Task::Lit("]"));
+                stack.push(Task::Node(sub));
             }
-            out.push_str("]]");
-        }
-        PatRule::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => {
-            out.push_str("[\"variant\" ");
-            write_str(out, enum_name);
-            out.push(' ');
-            write_str(out, tag);
-            if let Some(inner) = payload {
-                out.push(' ');
-                write_pat_rule(out, inner);
-            }
-            out.push(']');
-        }
-        PatRule::TypeCheck(bt, inner) => {
-            out.push_str("[\"type_check\" ");
-            write_boundary_type(out, bt);
-            out.push(' ');
-            write_pat_rule(out, inner);
-            out.push(']');
+            Task::Node(idx) => match &rule.nodes[idx as usize] {
+                PatRuleNode::Wild => out.push_str("[\"wild\"]"),
+                PatRuleNode::Var(s) => {
+                    out.push_str("[\"var\" ");
+                    out.push_str(&s.to_string());
+                    out.push(']');
+                }
+                PatRuleNode::Int(n) => {
+                    out.push_str("[\"int\" ");
+                    out.push_str(&n.to_string());
+                    out.push(']');
+                }
+                PatRuleNode::Bool(b) => {
+                    out.push_str("[\"bool\" ");
+                    out.push_str(if *b { "true" } else { "false" });
+                    out.push(']');
+                }
+                PatRuleNode::Text(s) => {
+                    out.push_str("[\"text\" ");
+                    write_str(out, s);
+                    out.push(']');
+                }
+                PatRuleNode::Char(c) => {
+                    out.push_str("[\"char\" ");
+                    write_char(out, *c);
+                    out.push(']');
+                }
+                PatRuleNode::EmptyList => out.push_str("[\"empty\"]"),
+                PatRuleNode::Cons(h, t) => {
+                    out.push_str("[\"cons\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Node(*t));
+                    stack.push(Task::Lit(" "));
+                    stack.push(Task::Node(*h));
+                }
+                PatRuleNode::Unit => out.push_str("[\"unit\"]"),
+                PatRuleNode::Nil => out.push_str("[\"nil\"]"),
+                PatRuleNode::Some(inner) => {
+                    out.push_str("[\"some\" ");
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Node(*inner));
+                }
+                PatRuleNode::Tuple(rules) => {
+                    out.push_str("[\"tuple\" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, &r) in rules.iter().enumerate().rev() {
+                        stack.push(Task::Node(r));
+                        if i > 0 {
+                            stack.push(Task::Lit(" "));
+                        }
+                    }
+                }
+                PatRuleNode::Record(fields) => {
+                    out.push_str("[\"record\" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, (k, r)) in fields.iter().enumerate().rev() {
+                        stack.push(Task::RecordField(k, *r, i > 0));
+                    }
+                }
+                PatRuleNode::Variant {
+                    enum_name,
+                    tag,
+                    payload,
+                } => {
+                    out.push_str("[\"variant\" ");
+                    write_str(out, enum_name);
+                    out.push(' ');
+                    write_str(out, tag);
+                    if let Some(inner) = payload {
+                        out.push(' ');
+                        stack.push(Task::Lit("]"));
+                        stack.push(Task::Node(*inner));
+                    } else {
+                        out.push(']');
+                    }
+                }
+                PatRuleNode::TypeCheck(bt, inner) => {
+                    out.push_str("[\"type_check\" ");
+                    write_boundary_type(out, bt);
+                    out.push(' ');
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Node(*inner));
+                }
+            },
         }
     }
 }
@@ -2592,157 +2608,269 @@ fn decode_op(node: &Node, max_nesting: usize) -> Result<Op, ArtifactError> {
     }
 }
 
-fn decode_pat_rule(node: &Node) -> Result<PatRule, ArtifactError> {
-    let NodeKind::Vector(items, _) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            "pat rule must be vector".to_string(),
-        ));
-    };
-    let Some(Node {
-        kind: NodeKind::Str(tag),
-        ..
-    }) = items.first()
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "pat rule missing tag".to_string(),
-        ));
-    };
-    match (*tag, items.as_slice()) {
-        ("wild", [_]) => Ok(PatRule::Wild),
-        ("var", [_, s]) => Ok(PatRule::Var(decode_u16(s)?)),
-        (
-            "int",
-            [_, Node {
-                kind: NodeKind::Int(n),
-                ..
-            }],
-        ) => Ok(PatRule::Int(*n)),
-        (
-            "bool",
-            [_, Node {
-                kind: NodeKind::Bool(b),
-                ..
-            }],
-        ) => Ok(PatRule::Bool(*b)),
-        (
-            "text",
-            [_, Node {
-                kind: NodeKind::Str(s),
-                ..
-            }],
-        ) => Ok(PatRule::Text(Arc::from(decode_esc(s)?))),
-        (
-            "char",
-            [_, Node {
-                kind: NodeKind::Char(c),
-                ..
-            }],
-        ) => Ok(PatRule::Char(*c)),
-        ("empty", [_]) => Ok(PatRule::EmptyList),
-        ("cons", [_, h, t]) => Ok(PatRule::Cons(
-            Box::new(decode_pat_rule(h)?),
-            Box::new(decode_pat_rule(t)?),
-        )),
-        ("unit", [_]) => Ok(PatRule::Unit),
-        ("nil", [_]) => Ok(PatRule::Nil),
-        ("some", [_, inner]) => Ok(PatRule::Some(Box::new(decode_pat_rule(inner)?))),
-        (
-            "tuple",
-            [_, Node {
-                kind: NodeKind::Vector(rnodes, _),
-                ..
-            }],
-        ) => {
-            let mut rules = Vec::with_capacity(rnodes.len());
-            for rn in rnodes {
-                rules.push(decode_pat_rule(rn)?);
-            }
-            Ok(PatRule::Tuple(rules))
-        }
-        (
-            "record",
-            [_, Node {
-                kind: NodeKind::Vector(fnodes, _),
-                ..
-            }],
-        ) => {
-            let mut fields = Vec::with_capacity(fnodes.len());
-            for fnode in fnodes {
-                let NodeKind::Vector(pair, _) = &fnode.kind else {
+fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
+    enum Task<'a> {
+        Enter(&'a Node<'a>),
+        FinishCons,
+        FinishSome,
+        FinishTuple(usize),
+        FinishRecord(Vec<Arc<str>>),
+        FinishVariant { enum_name: Arc<str>, tag: Arc<str> },
+        FinishTypeCheck(BoundaryType),
+    }
+    let mut nodes = Vec::new();
+    let mut results: Vec<u32> = Vec::new();
+    let mut stack = vec![Task::Enter(root)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node) => {
+                let NodeKind::Vector(items, _) = &node.kind else {
                     return Err(ArtifactError::InvalidFormat(
-                        "record pat entry must be [key rule]".to_string(),
+                        "pat rule must be vector".to_string(),
                     ));
                 };
-                let [Node {
-                    kind: NodeKind::Str(k),
+                let Some(Node {
+                    kind: NodeKind::Str(tag),
                     ..
-                }, rnode] = pair.as_slice()
+                }) = items.first()
                 else {
                     return Err(ArtifactError::InvalidFormat(
-                        "record pat entry must be [key rule]".to_string(),
+                        "pat rule missing tag".to_string(),
                     ));
                 };
-                fields.push((Arc::from(decode_esc(k)?), decode_pat_rule(rnode)?));
+                match (*tag, items.as_slice()) {
+                    ("wild", [_]) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Wild);
+                        results.push(id);
+                    }
+                    ("var", [_, s]) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Var(decode_u16(s)?));
+                        results.push(id);
+                    }
+                    (
+                        "int",
+                        [_, Node {
+                            kind: NodeKind::Int(n),
+                            ..
+                        }],
+                    ) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Int(*n));
+                        results.push(id);
+                    }
+                    (
+                        "bool",
+                        [_, Node {
+                            kind: NodeKind::Bool(b),
+                            ..
+                        }],
+                    ) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Bool(*b));
+                        results.push(id);
+                    }
+                    (
+                        "text",
+                        [_, Node {
+                            kind: NodeKind::Str(s),
+                            ..
+                        }],
+                    ) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Text(Arc::from(decode_esc(s)?)));
+                        results.push(id);
+                    }
+                    (
+                        "char",
+                        [_, Node {
+                            kind: NodeKind::Char(c),
+                            ..
+                        }],
+                    ) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Char(*c));
+                        results.push(id);
+                    }
+                    ("empty", [_]) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::EmptyList);
+                        results.push(id);
+                    }
+                    ("cons", [_, h, t]) => {
+                        stack.push(Task::FinishCons);
+                        stack.push(Task::Enter(t));
+                        stack.push(Task::Enter(h));
+                    }
+                    ("unit", [_]) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Unit);
+                        results.push(id);
+                    }
+                    ("nil", [_]) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Nil);
+                        results.push(id);
+                    }
+                    ("some", [_, inner]) => {
+                        stack.push(Task::FinishSome);
+                        stack.push(Task::Enter(inner));
+                    }
+                    (
+                        "tuple",
+                        [_, Node {
+                            kind: NodeKind::Vector(rnodes, _),
+                            ..
+                        }],
+                    ) => {
+                        stack.push(Task::FinishTuple(rnodes.len()));
+                        for rn in rnodes.iter().rev() {
+                            stack.push(Task::Enter(rn));
+                        }
+                    }
+                    (
+                        "record",
+                        [_, Node {
+                            kind: NodeKind::Vector(fnodes, _),
+                            ..
+                        }],
+                    ) => {
+                        let mut keys = Vec::with_capacity(fnodes.len());
+                        let mut subnodes = Vec::with_capacity(fnodes.len());
+                        for fnode in fnodes {
+                            let NodeKind::Vector(pair, _) = &fnode.kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "record pat entry must be [key rule]".to_string(),
+                                ));
+                            };
+                            let [Node {
+                                kind: NodeKind::Str(k),
+                                ..
+                            }, rnode] = pair.as_slice()
+                            else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "record pat entry must be [key rule]".to_string(),
+                                ));
+                            };
+                            keys.push(Arc::from(decode_esc(k)?));
+                            subnodes.push(rnode);
+                        }
+                        stack.push(Task::FinishRecord(keys));
+                        for rnode in subnodes.into_iter().rev() {
+                            stack.push(Task::Enter(rnode));
+                        }
+                    }
+                    (
+                        "variant",
+                        [_, Node {
+                            kind: NodeKind::Str(raw_enum),
+                            ..
+                        }, Node {
+                            kind: NodeKind::Str(raw_tag),
+                            ..
+                        }],
+                    ) => {
+                        let enum_name = decode_esc(raw_enum)?;
+                        let tag = decode_esc(raw_tag)?;
+                        if enum_name.is_empty() || tag.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "variant pat rule requires non-empty enum name and tag".to_string(),
+                            ));
+                        }
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Variant {
+                            enum_name: Arc::from(enum_name),
+                            tag: Arc::from(tag),
+                            payload: None,
+                        });
+                        results.push(id);
+                    }
+                    (
+                        "variant",
+                        [_, Node {
+                            kind: NodeKind::Str(raw_enum),
+                            ..
+                        }, Node {
+                            kind: NodeKind::Str(raw_tag),
+                            ..
+                        }, payload_node],
+                    ) => {
+                        let enum_name = decode_esc(raw_enum)?;
+                        let tag = decode_esc(raw_tag)?;
+                        if enum_name.is_empty() || tag.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "variant pat rule requires non-empty enum name and tag".to_string(),
+                            ));
+                        }
+                        stack.push(Task::FinishVariant {
+                            enum_name: Arc::from(enum_name),
+                            tag: Arc::from(tag),
+                        });
+                        stack.push(Task::Enter(payload_node));
+                    }
+                    ("type_check", [_, bt_node, inner_node]) => {
+                        let bt = decode_boundary_node(bt_node)?;
+                        stack.push(Task::FinishTypeCheck(bt));
+                        stack.push(Task::Enter(inner_node));
+                    }
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(format!(
+                            "invalid pat rule `{tag}`"
+                        )));
+                    }
+                }
             }
-            Ok(PatRule::Record(fields))
-        }
-        (
-            "variant",
-            [_, Node {
-                kind: NodeKind::Str(raw_enum),
-                ..
-            }, Node {
-                kind: NodeKind::Str(raw_tag),
-                ..
-            }],
-        ) => {
-            let enum_name = decode_esc(raw_enum)?;
-            let tag = decode_esc(raw_tag)?;
-            if enum_name.is_empty() || tag.is_empty() {
-                return Err(ArtifactError::InvalidFormat(
-                    "variant pat rule requires non-empty enum name and tag".to_string(),
-                ));
+            Task::FinishCons => {
+                let t = results.pop().expect("cons tail");
+                let h = results.pop().expect("cons head");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Cons(h, t));
+                results.push(id);
             }
-            Ok(PatRule::Variant {
-                enum_name: Arc::from(enum_name),
-                tag: Arc::from(tag),
-                payload: None,
-            })
-        }
-        (
-            "variant",
-            [_, Node {
-                kind: NodeKind::Str(raw_enum),
-                ..
-            }, Node {
-                kind: NodeKind::Str(raw_tag),
-                ..
-            }, payload_node],
-        ) => {
-            let enum_name = decode_esc(raw_enum)?;
-            let tag = decode_esc(raw_tag)?;
-            if enum_name.is_empty() || tag.is_empty() {
-                return Err(ArtifactError::InvalidFormat(
-                    "variant pat rule requires non-empty enum name and tag".to_string(),
-                ));
+            Task::FinishSome => {
+                let inner = results.pop().expect("some inner");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Some(inner));
+                results.push(id);
             }
-            Ok(PatRule::Variant {
-                enum_name: Arc::from(enum_name),
-                tag: Arc::from(tag),
-                payload: Some(Box::new(decode_pat_rule(payload_node)?)),
-            })
+            Task::FinishTuple(len) => {
+                let elems = results.split_off(results.len() - len);
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Tuple(elems));
+                results.push(id);
+            }
+            Task::FinishRecord(keys) => {
+                let vals = results.split_off(results.len() - keys.len());
+                let fields: Vec<(Arc<str>, u32)> = keys.into_iter().zip(vals).collect();
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Record(fields));
+                results.push(id);
+            }
+            Task::FinishVariant { enum_name, tag } => {
+                let inner = results.pop().expect("variant payload");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::Variant {
+                    enum_name,
+                    tag,
+                    payload: Some(inner),
+                });
+                results.push(id);
+            }
+            Task::FinishTypeCheck(bt) => {
+                let inner = results.pop().expect("type_check inner");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::TypeCheck(bt, inner));
+                results.push(id);
+            }
         }
-        ("type_check", [_, bt_node, inner_node]) => {
-            let bt = decode_boundary_node(bt_node)?;
-            Ok(PatRule::TypeCheck(
-                bt,
-                Box::new(decode_pat_rule(inner_node)?),
-            ))
-        }
-        _ => Err(ArtifactError::InvalidFormat(format!(
-            "invalid pat rule `{tag}`"
-        ))),
     }
+    let root_idx = results.pop().expect("decoded pat rule root");
+    Ok(PatRule {
+        nodes,
+        root: root_idx,
+    })
 }
 
 fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError> {
@@ -2977,45 +3105,63 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
 }
 
 fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactError> {
-    match rule {
-        PatRule::Var(s) if *s >= locals_count => Err(ArtifactError::InvalidFormat(
-            "pattern var slot out of bounds".to_string(),
-        )),
-        PatRule::Cons(h, t) => {
-            verify_pat_rule(h, locals_count)?;
-            verify_pat_rule(t, locals_count)
-        }
-        PatRule::Some(inner) => verify_pat_rule(inner, locals_count),
-        PatRule::Tuple(rules) => {
-            for r in rules {
-                verify_pat_rule(r, locals_count)?;
-            }
+    let n = rule.nodes.len();
+    if (rule.root as usize) >= n {
+        return Err(ArtifactError::InvalidFormat(
+            "pattern rule root out of bounds".to_string(),
+        ));
+    }
+    let check_child = |idx: u32| -> Result<(), ArtifactError> {
+        if (idx as usize) >= n {
+            Err(ArtifactError::InvalidFormat(
+                "pattern rule child out of bounds".to_string(),
+            ))
+        } else {
             Ok(())
         }
-        PatRule::Record(fields) => {
-            for (_, r) in fields {
-                verify_pat_rule(r, locals_count)?;
-            }
-            Ok(())
-        }
-        PatRule::Variant {
-            enum_name,
-            tag,
-            payload,
-        } => {
-            if enum_name.is_empty() || tag.is_empty() {
+    };
+    for node in &rule.nodes {
+        match node {
+            PatRuleNode::Var(s) if *s >= locals_count => {
                 return Err(ArtifactError::InvalidFormat(
-                    "variant pat rule requires non-empty enum name and tag".to_string(),
+                    "pattern var slot out of bounds".to_string(),
                 ));
             }
-            if let Some(inner) = payload {
-                verify_pat_rule(inner, locals_count)?;
+            PatRuleNode::Cons(h, t) => {
+                check_child(*h)?;
+                check_child(*t)?;
             }
-            Ok(())
+            PatRuleNode::Some(inner) | PatRuleNode::TypeCheck(_, inner) => {
+                check_child(*inner)?;
+            }
+            PatRuleNode::Tuple(rules) => {
+                for &r in rules {
+                    check_child(r)?;
+                }
+            }
+            PatRuleNode::Record(fields) => {
+                for &(_, r) in fields {
+                    check_child(r)?;
+                }
+            }
+            PatRuleNode::Variant {
+                enum_name,
+                tag,
+                payload,
+            } => {
+                if enum_name.is_empty() || tag.is_empty() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "variant pat rule requires non-empty enum name and tag".to_string(),
+                    ));
+                }
+                if let Some(inner) = payload {
+                    check_child(*inner)?;
+                }
+            }
+            _ => {}
         }
-        PatRule::TypeCheck(_, inner) => verify_pat_rule(inner, locals_count),
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 #[cfg(feature = "io")]
@@ -4050,10 +4196,17 @@ mod record_artifact_tests {
                 Op::LoadGlobal(1),
                 Op::UpdateField(Arc::from("age")),
                 Op::TryMatch {
-                    rule: PatRule::Record(vec![
-                        (Arc::from("age"), PatRule::Var(0)),
-                        (Arc::from("name"), PatRule::Text(Arc::from("ada"))),
-                    ]),
+                    rule: PatRule {
+                        nodes: vec![
+                            PatRuleNode::Var(0),
+                            PatRuleNode::Text(Arc::from("ada")),
+                            PatRuleNode::Record(vec![
+                                (Arc::from("age"), 0),
+                                (Arc::from("name"), 1),
+                            ]),
+                        ],
+                        root: 2,
+                    },
                     fail_target: 10,
                 },
                 Op::LoadLocal(0),
@@ -4135,7 +4288,13 @@ mod record_artifact_tests {
                 Op::LoadInt(1),
                 Op::MakeRecord(vec![Arc::from("a")]),
                 Op::TryMatch {
-                    rule: PatRule::Record(vec![(Arc::from("a"), PatRule::Var(1))]),
+                    rule: PatRule {
+                        nodes: vec![
+                            PatRuleNode::Var(1),
+                            PatRuleNode::Record(vec![(Arc::from("a"), 0)]),
+                        ],
+                        root: 1,
+                    },
                     fail_target: 3,
                 },
                 Op::NoMatch,
@@ -4157,11 +4316,11 @@ mod record_artifact_tests {
                     has_payload: false,
                 },
                 Op::TryMatch {
-                    rule: PatRule::Variant {
+                    rule: PatRule::leaf(PatRuleNode::Variant {
                         enum_name: Arc::from("Event"),
                         tag: Arc::from("Pending"),
                         payload: None,
-                    },
+                    }),
                     fail_target: 8,
                 },
                 Op::LoadText(Arc::from("ada@example.test")),
@@ -4172,13 +4331,17 @@ mod record_artifact_tests {
                     has_payload: true,
                 },
                 Op::TryMatch {
-                    rule: PatRule::Variant {
-                        enum_name: Arc::from("Event"),
-                        tag: Arc::from("Signup"),
-                        payload: Some(Box::new(PatRule::Record(vec![(
-                            Arc::from("email"),
-                            PatRule::Var(1),
-                        )]))),
+                    rule: PatRule {
+                        nodes: vec![
+                            PatRuleNode::Var(1),
+                            PatRuleNode::Record(vec![(Arc::from("email"), 0)]),
+                            PatRuleNode::Variant {
+                                enum_name: Arc::from("Event"),
+                                tag: Arc::from("Signup"),
+                                payload: Some(1),
+                            },
+                        ],
+                        root: 2,
                     },
                     fail_target: 8,
                 },
@@ -4267,10 +4430,16 @@ mod record_artifact_tests {
                     has_payload: true,
                 },
                 Op::TryMatch {
-                    rule: PatRule::Variant {
-                        enum_name: Arc::from("Event"),
-                        tag: Arc::from("Id"),
-                        payload: Some(Box::new(PatRule::Var(1))),
+                    rule: PatRule {
+                        nodes: vec![
+                            PatRuleNode::Var(1),
+                            PatRuleNode::Variant {
+                                enum_name: Arc::from("Event"),
+                                tag: Arc::from("Id"),
+                                payload: Some(0),
+                            },
+                        ],
+                        root: 1,
                     },
                     fail_target: 3,
                 },
@@ -4289,11 +4458,11 @@ mod record_artifact_tests {
                     has_payload: false,
                 },
                 Op::TryMatch {
-                    rule: PatRule::Variant {
+                    rule: PatRule::leaf(PatRuleNode::Variant {
                         enum_name: Arc::from("Event"),
                         tag: Arc::from(""),
                         payload: None,
-                    },
+                    }),
                     fail_target: 2,
                 },
                 Op::NoMatch,

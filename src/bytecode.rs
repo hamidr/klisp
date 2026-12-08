@@ -1,13 +1,14 @@
-use crate::ast::{Expr, Kind, Lambda, Pat, PatKind, Pos, E};
+use crate::ast::Pos;
 use crate::builtins::Builtin;
+use crate::ir::{EnumId, ExprId, ExprNode, IrArena, LambdaId, PatId, PatNode, StrId};
 use crate::signature::BoundaryType;
 use crate::syntax::SymbolOrigin;
-use crate::typer::{EffectfulLambdas, PartialArities, RecoverPatTypes};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::typer::{EffectfulLambdas, EffectfulPartials, PartialArities, RecoverPatTypes};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PatRule {
+pub(crate) enum PatRuleNode {
     Wild,
     Var(u16),
     Int(i64),
@@ -16,17 +17,44 @@ pub(crate) enum PatRule {
     Char(char),
     Unit,
     EmptyList,
-    Cons(Box<PatRule>, Box<PatRule>),
+    Cons(u32, u32),
     Nil,
-    Some(Box<PatRule>),
-    Tuple(Vec<PatRule>),
-    Record(Vec<(Arc<str>, PatRule)>),
+    Some(u32),
+    Tuple(Vec<u32>),
+    Record(Vec<(Arc<str>, u32)>),
     Variant {
         enum_name: Arc<str>,
         tag: Arc<str>,
-        payload: Option<Box<PatRule>>,
+        payload: Option<u32>,
     },
-    TypeCheck(BoundaryType, Box<PatRule>),
+    TypeCheck(BoundaryType, u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PatRule {
+    pub(crate) nodes: Vec<PatRuleNode>,
+    pub(crate) root: u32,
+}
+
+impl PatRule {
+    #[cfg(test)]
+    pub(crate) fn leaf(node: PatRuleNode) -> Self {
+        Self {
+            nodes: vec![node],
+            root: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, node: PatRuleNode) -> u32 {
+        let id = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+        self.nodes.push(node);
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_node(&self) -> &PatRuleNode {
+        &self.nodes[self.root as usize]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -97,20 +125,38 @@ pub(crate) struct Chunk {
     pub(crate) has_effects: bool,
 }
 
+impl Chunk {
+    fn empty() -> Self {
+        Self {
+            params_count: 0,
+            locals_count: 0,
+            code: Vec::new(),
+            positions: Vec::new(),
+            source: None,
+            has_effects: false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_functions(
-    defs: &[(Arc<str>, Arc<Lambda>)],
+    ir: &IrArena,
+    defs: &[(Arc<str>, LambdaId)],
     partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
+    effectful_partials: &EffectfulPartials,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
     compile_functions_with_sources(
+        ir,
         defs,
         &[],
         partial_arities,
         recover_pat_types,
         effectful_lambdas,
+        effectful_partials,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -118,62 +164,86 @@ pub(crate) fn compile_functions(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_functions_with_sources(
-    defs: &[(Arc<str>, Arc<Lambda>)],
+    ir: &IrArena,
+    defs: &[(Arc<str>, LambdaId)],
     sources: &[Option<Arc<str>>],
     partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
+    effectful_partials: &EffectfulPartials,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Vec<Chunk> {
     let mut globals = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
-        globals.insert(Arc::clone(name), u32::try_from(idx).unwrap_or(u32::MAX));
+        if let Some(sid) = ir.lookup_str(name) {
+            globals.insert(sid, u32::try_from(idx).unwrap_or(u32::MAX));
+        }
     }
+    #[cfg_attr(not(feature = "io"), allow(unused_mut))]
+    let mut cmd_names = BTreeSet::new();
     #[cfg(feature = "io")]
-    let cmd_names: BTreeSet<Arc<str>> = commands
-        .iter()
-        .map(|c| Arc::from(c.name.as_str()))
-        .collect();
-    #[cfg(not(feature = "io"))]
-    let cmd_names: BTreeSet<Arc<str>> = BTreeSet::new();
+    for c in commands {
+        if let Some(sid) = ir.lookup_str(&c.name) {
+            cmd_names.insert(sid);
+        }
+    }
+    #[cfg_attr(not(feature = "pipe"), allow(unused_mut))]
+    let mut pipe_src_names = BTreeSet::new();
     #[cfg(feature = "pipe")]
-    let pipe_src_names: BTreeSet<Arc<str>> = pipe_sources
-        .iter()
-        .map(|c| Arc::from(c.name.as_str()))
-        .collect();
-    #[cfg(not(feature = "pipe"))]
-    let pipe_src_names: BTreeSet<Arc<str>> = BTreeSet::new();
+    for c in pipe_sources {
+        if let Some(sid) = ir.lookup_str(&c.name) {
+            pipe_src_names.insert(sid);
+        }
+    }
 
-    let mut chunks = vec![
-        Chunk {
-            params_count: 0,
-            locals_count: 0,
-            code: Vec::new(),
-            positions: Vec::new(),
-            source: None,
-            has_effects: false,
-        };
-        defs.len()
-    ];
+    let mut chunks = vec![Chunk::empty(); defs.len()];
+    let mut pending_lambdas = VecDeque::new();
+    let mut non_const_gen = Vec::new();
+    let mut locals_gen = 1u32;
 
-    for (idx, (_, lambda)) in defs.iter().enumerate() {
+    for (idx, &(_, lam_id)) in defs.iter().enumerate() {
         let nested_start = chunks.len();
+        let source = sources.get(idx).and_then(Clone::clone);
         let mut chunk = compile_lambda(
-            lambda,
+            ir,
+            lam_id,
             &[],
             &globals,
             partial_arities,
             recover_pat_types,
             effectful_lambdas,
+            effectful_partials,
             &cmd_names,
             &pipe_src_names,
             &mut chunks,
+            &mut pending_lambdas,
+            &mut non_const_gen,
+            &mut locals_gen,
         );
-        let source = sources.get(idx).and_then(Clone::clone);
         chunk.source = source.clone();
         chunks[idx] = chunk;
+        while let Some(pending) = pending_lambdas.pop_front() {
+            let compiled = compile_lambda(
+                ir,
+                pending.lam_id,
+                &pending.captures,
+                &globals,
+                partial_arities,
+                recover_pat_types,
+                effectful_lambdas,
+                effectful_partials,
+                &cmd_names,
+                &pipe_src_names,
+                &mut chunks,
+                &mut pending_lambdas,
+                &mut non_const_gen,
+                &mut locals_gen,
+            );
+            chunks[pending.chunk_id as usize] = compiled;
+        }
         for nested in &mut chunks[nested_start..] {
             nested.source = source.clone();
         }
@@ -226,37 +296,10 @@ fn fold_const_builtin(op: Builtin, args: &[crate::value::Value]) -> Option<crate
 }
 
 fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
-    match rule {
-        PatRule::Var(s) => out.push(*s),
-        PatRule::Cons(h, t) => {
-            pat_rule_slots(h, out);
-            pat_rule_slots(t, out);
+    for node in &rule.nodes {
+        if let PatRuleNode::Var(s) = node {
+            out.push(*s);
         }
-        PatRule::Some(inner) => pat_rule_slots(inner, out),
-        PatRule::Tuple(elems) => {
-            for elem in elems {
-                pat_rule_slots(elem, out);
-            }
-        }
-        PatRule::Record(fields) => {
-            for (_, sub) in fields {
-                pat_rule_slots(sub, out);
-            }
-        }
-        PatRule::Variant { payload, .. } => {
-            if let Some(inner) = payload {
-                pat_rule_slots(inner, out);
-            }
-        }
-        PatRule::TypeCheck(_, inner) => pat_rule_slots(inner, out),
-        PatRule::Wild
-        | PatRule::Int(_)
-        | PatRule::Bool(_)
-        | PatRule::Text(_)
-        | PatRule::Char(_)
-        | PatRule::EmptyList
-        | PatRule::Unit
-        | PatRule::Nil => {}
     }
 }
 
@@ -435,6 +478,12 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
     }
 }
 
+struct PendingLambda {
+    chunk_id: u32,
+    lam_id: LambdaId,
+    captures: Vec<(StrId, SymbolOrigin)>,
+}
+
 #[derive(Clone)]
 enum RecurBind {
     Slot(u16),
@@ -447,70 +496,280 @@ struct RecurTarget {
     binds: Vec<RecurBind>,
 }
 
+enum EmitTask {
+    Expr {
+        id: ExprId,
+        is_tail: bool,
+    },
+    EmitOp {
+        op: Op,
+        pos: Pos,
+    },
+    IfAfterCond {
+        cond_pos: Pos,
+        then_br: ExprId,
+        else_br: ExprId,
+        is_tail: bool,
+    },
+    IfAfterThen {
+        j_false: usize,
+        then_pos: Pos,
+        else_br: ExprId,
+        is_tail: bool,
+    },
+    PatchJump {
+        jump_idx: usize,
+    },
+    CondNext {
+        clauses_start: u32,
+        clauses_len: u32,
+        idx: u32,
+        default: ExprId,
+        is_tail: bool,
+        to_end: Vec<usize>,
+    },
+    CondAfterTest {
+        clauses_start: u32,
+        clauses_len: u32,
+        idx: u32,
+        result: ExprId,
+        default: ExprId,
+        is_tail: bool,
+        to_end: Vec<usize>,
+        test_pos: Pos,
+    },
+    CondAfterResult {
+        clauses_start: u32,
+        clauses_len: u32,
+        idx: u32,
+        j_next: usize,
+        result_pos: Pos,
+        default: ExprId,
+        is_tail: bool,
+        to_end: Vec<usize>,
+    },
+    PatchJumps(Vec<usize>),
+    BindIrrefutable(PatId),
+    BindLoopPat(PatId),
+    PushRecurTarget {
+        binds_len: usize,
+    },
+    PopRecurTarget,
+    RestoreScope {
+        mark_locals: usize,
+        mark_slot: u16,
+    },
+    FinishRecur {
+        pos: Pos,
+    },
+    MatchAfterScrut {
+        scrut_pos: Pos,
+        arms_start: u32,
+        arms_len: u32,
+        is_tail: bool,
+        pos: Pos,
+    },
+    MatchArmNext {
+        scrut_slot: u16,
+        arms_start: u32,
+        arms_len: u32,
+        idx: u32,
+        is_tail: bool,
+        pos: Pos,
+        end_jumps: Vec<usize>,
+        is_recover: bool,
+    },
+    MatchArmAfter {
+        scrut_slot: u16,
+        arms_start: u32,
+        arms_len: u32,
+        idx: u32,
+        fail_idx: usize,
+        arm_pos: Pos,
+        mark_locals: usize,
+        mark_slot: u16,
+        is_tail: bool,
+        pos: Pos,
+        end_jumps: Vec<usize>,
+        is_recover: bool,
+    },
+    RecoverAfterBody {
+        push_idx: usize,
+        arms_start: u32,
+        arms_len: u32,
+        is_tail: bool,
+        pos: Pos,
+    },
+    FinallyAfterBody {
+        push_idx: usize,
+        cleanup: ExprId,
+        pos: Pos,
+    },
+    StorePartialCap {
+        pos: Pos,
+    },
+    FinishPartial {
+        mark_slot: u16,
+        cap_len: usize,
+        remaining: u16,
+        has_effects: bool,
+        pos: Pos,
+    },
+}
+
+enum ConstTask {
+    Eval(ExprId),
+    FinishList {
+        id: ExprId,
+        len: usize,
+    },
+    FinishTuple {
+        id: ExprId,
+        len: usize,
+    },
+    FinishSet {
+        id: ExprId,
+        len: usize,
+    },
+    FinishMap {
+        id: ExprId,
+        len: usize,
+    },
+    FinishRecord {
+        id: ExprId,
+        fields_start: u32,
+        fields_len: u32,
+    },
+    FinishVariant {
+        id: ExprId,
+        enum_id: EnumId,
+        tag: StrId,
+    },
+    FinishIfCond {
+        id: ExprId,
+        then_br: ExprId,
+        else_br: ExprId,
+    },
+    FinishIfBranch {
+        id: ExprId,
+    },
+    FinishCall {
+        id: ExprId,
+        builtin: Builtin,
+        argc: usize,
+    },
+}
+
+impl ConstTask {
+    fn expr_id(&self) -> ExprId {
+        match *self {
+            ConstTask::Eval(id)
+            | ConstTask::FinishList { id, .. }
+            | ConstTask::FinishTuple { id, .. }
+            | ConstTask::FinishSet { id, .. }
+            | ConstTask::FinishMap { id, .. }
+            | ConstTask::FinishRecord { id, .. }
+            | ConstTask::FinishVariant { id, .. }
+            | ConstTask::FinishIfCond { id, .. }
+            | ConstTask::FinishIfBranch { id }
+            | ConstTask::FinishCall { id, .. } => id,
+        }
+    }
+}
+
+enum PatCompileTask {
+    Enter(PatId),
+    FinishCons,
+    FinishSome,
+    FinishTuple(usize),
+    FinishRecord { fields_start: u32, fields_len: u32 },
+    FinishVariant { enum_name: Arc<str>, tag: Arc<str> },
+}
+
 struct Compiler<'a> {
-    globals: &'a BTreeMap<Arc<str>, u32>,
+    ir: &'a IrArena,
+    globals: &'a BTreeMap<StrId, u32>,
     partial_arities: &'a PartialArities,
     recover_pat_types: &'a RecoverPatTypes,
-    effectful_lambdas: &'a EffectfulLambdas,
     #[cfg_attr(not(feature = "io"), allow(dead_code))]
-    cmd_names: &'a BTreeSet<Arc<str>>,
+    cmd_names: &'a BTreeSet<StrId>,
     #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
-    pipe_src_names: &'a BTreeSet<Arc<str>>,
+    pipe_src_names: &'a BTreeSet<StrId>,
+    effectful_partials: &'a EffectfulPartials,
     chunks: &'a mut Vec<Chunk>,
-    locals: Vec<(Arc<str>, SymbolOrigin, u16)>,
+    pending_lambdas: &'a mut VecDeque<PendingLambda>,
+    non_const_gen: &'a mut Vec<u32>,
+    locals_gen: &'a mut u32,
+    locals: Vec<(StrId, SymbolOrigin, u16)>,
     next_slot: u16,
     max_slot: u16,
     code: Vec<Op>,
     positions: Vec<Pos>,
     recur_targets: Vec<RecurTarget>,
+    loop_binds_stack: Vec<RecurBind>,
+    partial_cap_stack: Vec<u16>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn compile_lambda(
-    lambda: &Lambda,
-    captures: &[(Arc<str>, SymbolOrigin)],
-    globals: &BTreeMap<Arc<str>, u32>,
+    ir: &IrArena,
+    lam_id: LambdaId,
+    captures: &[(StrId, SymbolOrigin)],
+    globals: &BTreeMap<StrId, u32>,
     partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
-    #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<Arc<str>>,
-    #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<Arc<str>>,
+    effectful_partials: &EffectfulPartials,
+    #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<StrId>,
+    #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<StrId>,
     chunks: &mut Vec<Chunk>,
+    pending_lambdas: &mut VecDeque<PendingLambda>,
+    non_const_gen: &mut Vec<u32>,
+    locals_gen: &mut u32,
 ) -> Chunk {
     let mut c = Compiler {
+        ir,
         globals,
         partial_arities,
         recover_pat_types,
-        effectful_lambdas,
         cmd_names,
         pipe_src_names,
+        effectful_partials,
         chunks,
+        pending_lambdas,
+        non_const_gen,
+        locals_gen,
         locals: Vec::new(),
         next_slot: 0,
         max_slot: 0,
         code: Vec::new(),
         positions: Vec::new(),
         recur_targets: Vec::new(),
+        loop_binds_stack: Vec::new(),
+        partial_cap_stack: Vec::new(),
     };
-    for (cap, origin) in captures {
+    c.bump_locals_gen();
+    for &(cap, origin) in captures {
         let slot = c.alloc_slot();
-        c.locals.push((Arc::clone(cap), *origin, slot));
+        c.push_local(cap, origin, slot);
     }
-    let mut param_binds = Vec::with_capacity(lambda.params.len());
-    for p in &lambda.params {
+    let lambda = ir.lambda(lam_id);
+    let params = ir.param_slice(lambda.params_start, lambda.params_len);
+    let mut param_binds = Vec::with_capacity(params.len());
+    for p in params {
         let slot = c.alloc_slot();
-        c.locals.push((Arc::clone(&p.name), p.origin, slot));
+        c.push_local(p.name, p.origin, slot);
         param_binds.push(RecurBind::Slot(slot));
     }
     c.recur_targets.push(RecurTarget {
         target_ip: 0,
         binds: param_binds,
     });
-    let params_count = u16::try_from(lambda.params.len()).unwrap_or(u16::MAX);
-    c.emit_expr(&lambda.body, true);
+    let params_count = u16::try_from(params.len()).unwrap_or(u16::MAX);
+    c.emit_expr(lambda.body, true);
     c.recur_targets.pop();
-    c.emit(Op::Return, lambda.body.pos);
-    let has_effects = effectful_lambdas.contains(&(std::ptr::from_ref(lambda) as usize));
+    c.emit(Op::Return, ir.expr_pos(lambda.body));
+    let has_effects = effectful_lambdas.contains(&lam_id);
     Chunk {
         params_count,
         locals_count: c.max_slot,
@@ -522,6 +781,26 @@ fn compile_lambda(
 }
 
 impl Compiler<'_> {
+    fn bump_locals_gen(&mut self) {
+        *self.locals_gen = self.locals_gen.wrapping_add(1);
+        if *self.locals_gen == 0 {
+            self.non_const_gen.fill(0);
+            *self.locals_gen = 1;
+        }
+    }
+
+    fn push_local(&mut self, name: StrId, origin: SymbolOrigin, slot: u16) {
+        self.locals.push((name, origin, slot));
+        self.bump_locals_gen();
+    }
+
+    fn truncate_locals(&mut self, len: usize) {
+        if self.locals.len() != len {
+            self.locals.truncate(len);
+            self.bump_locals_gen();
+        }
+    }
+
     fn alloc_slot(&mut self) -> u16 {
         let s = self.next_slot;
         self.next_slot = self.next_slot.saturating_add(1);
@@ -531,110 +810,271 @@ impl Compiler<'_> {
         s
     }
 
-    fn lookup_local(&self, name: &Arc<str>, origin: SymbolOrigin) -> Option<u16> {
+    fn lookup_local(&self, name: StrId, origin: SymbolOrigin) -> Option<u16> {
         self.locals
             .iter()
             .rev()
-            .find(|(n, o, _)| n == name && *o == origin)
-            .map(|(_, _, s)| *s)
+            .find(|&&(n, o, _)| n == name && o == origin)
+            .map(|&(_, _, s)| s)
     }
 
-    fn resolve_direct_builtin(&self, e: &Expr) -> Option<Builtin> {
-        let Kind::Var(name, origin) = &e.kind else {
+    fn resolve_direct_builtin(&self, id: ExprId) -> Option<Builtin> {
+        let ExprNode::Var(name, origin) = self.ir.expr(id) else {
             return None;
         };
-        if self.lookup_local(name, *origin).is_some() {
+        if self.lookup_local(name, origin).is_some() {
             return None;
         }
-        if *origin != SymbolOrigin::Prelude && self.globals.contains_key(name) {
+        if origin != SymbolOrigin::Prelude && self.globals.contains_key(&name) {
             return None;
         }
-        Builtin::from_name(name)
+        Builtin::from_name(self.ir.str(name))
     }
 
-    fn try_eval_const(&self, e: &Expr) -> Option<crate::value::Value> {
-        use crate::value::Value;
-        match &e.kind {
-            Kind::Int(n) => Some(Value::Int(*n)),
-            Kind::Float(x) => Some(Value::Float(*x)),
-            Kind::Bool(b) => Some(Value::Bool(*b)),
-            Kind::Char(c) => Some(Value::Char(*c)),
-            Kind::Text(s) => Some(Value::Text(Arc::clone(s))),
-            Kind::Unit => Some(Value::Unit),
-            Kind::Nil => Some(Value::nil()),
-            Kind::List(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.try_eval_const(item)?);
-                }
-                Some(Value::list(out))
-            }
-            Kind::Tuple(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    out.push(self.try_eval_const(item)?);
-                }
-                Some(Value::tuple(out))
-            }
-            Kind::Set(items) => {
-                let mut out = imbl::OrdSet::new();
-                for item in items {
-                    let key = self.try_eval_const(item)?.key()?;
-                    out.insert(key);
-                }
-                Some(Value::Set(out))
-            }
-            Kind::Map(pairs) => {
-                let mut out = imbl::OrdMap::new();
-                for (k, v) in pairs {
-                    let key = self.try_eval_const(k)?.key()?;
-                    let val = self.try_eval_const(v)?;
-                    out.insert(key, val);
-                }
-                Some(Value::Map(out))
-            }
-            Kind::Record(fields) => {
-                let mut out = BTreeMap::new();
-                for (name, v) in fields {
-                    out.insert(Arc::clone(name), self.try_eval_const(v)?);
-                }
-                Some(Value::Record(Arc::new(out)))
-            }
-            Kind::Variant {
-                enum_name,
-                tag,
-                payload,
-                ..
-            } => {
-                let payload_val = match payload {
-                    Some(inner) => Some(self.try_eval_const(inner)?),
-                    None => None,
-                };
-                Some(Value::variant(
-                    Arc::clone(enum_name),
-                    Arc::clone(tag),
-                    payload_val,
-                ))
-            }
-            Kind::If(c, t, f) => match self.try_eval_const(c)? {
-                Value::Bool(true) => self.try_eval_const(t),
-                Value::Bool(false) => self.try_eval_const(f),
-                _ => None,
-            },
-            Kind::Call(items)
-                if !self
-                    .partial_arities
-                    .contains_key(&(std::ptr::from_ref(e) as usize)) =>
-            {
-                let b = self.resolve_direct_builtin(items.first()?)?;
-                let mut args = Vec::with_capacity(items.len().saturating_sub(1));
-                for arg in &items[1..] {
-                    args.push(self.try_eval_const(arg)?);
-                }
-                fold_const_builtin(b, &args)
-            }
-            _ => None,
+    fn mark_non_const(&mut self, id: ExprId, stack: &[ConstTask]) {
+        if self.non_const_gen.is_empty() {
+            self.non_const_gen.resize(self.ir.expr_count(), 0);
         }
+        let gen = *self.locals_gen;
+        self.non_const_gen[id.0 as usize] = gen;
+        for task in stack {
+            if !matches!(task, ConstTask::Eval(_)) {
+                self.non_const_gen[task.expr_id().0 as usize] = gen;
+            }
+        }
+    }
+
+    fn try_eval_const(&mut self, root: ExprId) -> Option<crate::value::Value> {
+        use crate::value::Value;
+        let gen = *self.locals_gen;
+        if self.non_const_gen.get(root.0 as usize).copied() == Some(gen) {
+            return None;
+        }
+        let mut stack = vec![ConstTask::Eval(root)];
+        let mut vals: Vec<Value> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                ConstTask::Eval(id) => {
+                    if self.non_const_gen.get(id.0 as usize).copied() == Some(gen) {
+                        self.mark_non_const(id, &stack);
+                        return None;
+                    }
+                    match self.ir.expr(id) {
+                        ExprNode::Int(n) => vals.push(Value::Int(n)),
+                        ExprNode::Float(bits) => vals.push(Value::Float(f64::from_bits(bits))),
+                        ExprNode::Bool(b) => vals.push(Value::Bool(b)),
+                        ExprNode::Char(c) => vals.push(Value::Char(c)),
+                        ExprNode::Text(s) => vals.push(Value::Text(self.ir.str_arc(s))),
+                        ExprNode::Unit => vals.push(Value::Unit),
+                        ExprNode::Nil => vals.push(Value::nil()),
+                        ExprNode::List {
+                            elems_start,
+                            elems_len,
+                        } => {
+                            let items = self.ir.expr_slice(elems_start, elems_len);
+                            stack.push(ConstTask::FinishList {
+                                id,
+                                len: items.len(),
+                            });
+                            for &item in items.iter().rev() {
+                                stack.push(ConstTask::Eval(item));
+                            }
+                        }
+                        ExprNode::Tuple {
+                            elems_start,
+                            elems_len,
+                        } => {
+                            let items = self.ir.expr_slice(elems_start, elems_len);
+                            stack.push(ConstTask::FinishTuple {
+                                id,
+                                len: items.len(),
+                            });
+                            for &item in items.iter().rev() {
+                                stack.push(ConstTask::Eval(item));
+                            }
+                        }
+                        ExprNode::Set {
+                            elems_start,
+                            elems_len,
+                        } => {
+                            let items = self.ir.expr_slice(elems_start, elems_len);
+                            stack.push(ConstTask::FinishSet {
+                                id,
+                                len: items.len(),
+                            });
+                            for &item in items.iter().rev() {
+                                stack.push(ConstTask::Eval(item));
+                            }
+                        }
+                        ExprNode::Map {
+                            pairs_start,
+                            pairs_len,
+                        } => {
+                            let pairs = self.ir.expr_pair_slice(pairs_start, pairs_len);
+                            stack.push(ConstTask::FinishMap {
+                                id,
+                                len: pairs.len(),
+                            });
+                            for &(k, v) in pairs.iter().rev() {
+                                stack.push(ConstTask::Eval(v));
+                                stack.push(ConstTask::Eval(k));
+                            }
+                        }
+                        ExprNode::Record {
+                            fields_start,
+                            fields_len,
+                        } => {
+                            let fields = self.ir.field_expr_slice(fields_start, fields_len);
+                            stack.push(ConstTask::FinishRecord {
+                                id,
+                                fields_start,
+                                fields_len,
+                            });
+                            for &(_, v) in fields.iter().rev() {
+                                stack.push(ConstTask::Eval(v));
+                            }
+                        }
+                        ExprNode::Variant {
+                            enum_id,
+                            tag,
+                            payload,
+                        } => match payload {
+                            Some(inner) => {
+                                stack.push(ConstTask::FinishVariant { id, enum_id, tag });
+                                stack.push(ConstTask::Eval(inner));
+                            }
+                            None => {
+                                let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
+                                vals.push(Value::variant(enum_name, self.ir.str_arc(tag), None));
+                            }
+                        },
+                        ExprNode::If {
+                            cond,
+                            then_br,
+                            else_br,
+                        } => {
+                            stack.push(ConstTask::FinishIfCond {
+                                id,
+                                then_br,
+                                else_br,
+                            });
+                            stack.push(ConstTask::Eval(cond));
+                        }
+                        ExprNode::Call {
+                            args_start,
+                            args_len,
+                        } if !self.partial_arities.contains_key(&id) => {
+                            let items = self.ir.expr_slice(args_start, args_len);
+                            let Some(&head) = items.first() else {
+                                self.mark_non_const(id, &stack);
+                                return None;
+                            };
+                            let Some(builtin) = self.resolve_direct_builtin(head) else {
+                                self.mark_non_const(id, &stack);
+                                return None;
+                            };
+                            let args = &items[1..];
+                            stack.push(ConstTask::FinishCall {
+                                id,
+                                builtin,
+                                argc: args.len(),
+                            });
+                            for &arg in args.iter().rev() {
+                                stack.push(ConstTask::Eval(arg));
+                            }
+                        }
+                        _ => {
+                            self.mark_non_const(id, &stack);
+                            return None;
+                        }
+                    }
+                }
+                ConstTask::FinishList { len, .. } => {
+                    let items = vals.split_off(vals.len() - len);
+                    vals.push(Value::list(items));
+                }
+                ConstTask::FinishTuple { len, .. } => {
+                    let items = vals.split_off(vals.len() - len);
+                    vals.push(Value::tuple(items));
+                }
+                ConstTask::FinishSet { id, len } => {
+                    let items = vals.split_off(vals.len() - len);
+                    let mut out = imbl::OrdSet::new();
+                    for item in items {
+                        let Some(key) = item.key() else {
+                            self.mark_non_const(id, &stack);
+                            return None;
+                        };
+                        out.insert(key);
+                    }
+                    vals.push(Value::Set(out));
+                }
+                ConstTask::FinishMap { id, len } => {
+                    let flat = vals.split_off(vals.len() - len * 2);
+                    let mut out = imbl::OrdMap::new();
+                    let mut iter = flat.into_iter();
+                    while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
+                        let Some(key) = k.key() else {
+                            self.mark_non_const(id, &stack);
+                            return None;
+                        };
+                        out.insert(key, v);
+                    }
+                    vals.push(Value::Map(out));
+                }
+                ConstTask::FinishRecord {
+                    fields_start,
+                    fields_len,
+                    ..
+                } => {
+                    let field_vals = vals.split_off(vals.len() - fields_len as usize);
+                    let fields = self.ir.field_expr_slice(fields_start, fields_len);
+                    let mut out = BTreeMap::new();
+                    for (&(name, _), v) in fields.iter().zip(field_vals) {
+                        out.insert(self.ir.str_arc(name), v);
+                    }
+                    vals.push(Value::Record(Arc::new(out)));
+                }
+                ConstTask::FinishVariant { enum_id, tag, .. } => {
+                    let payload_val = vals.pop().expect("variant payload");
+                    let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
+                    vals.push(Value::variant(
+                        enum_name,
+                        self.ir.str_arc(tag),
+                        Some(payload_val),
+                    ));
+                }
+                ConstTask::FinishIfCond {
+                    id,
+                    then_br,
+                    else_br,
+                } => match vals.pop().expect("if cond") {
+                    Value::Bool(true) => {
+                        stack.push(ConstTask::FinishIfBranch { id });
+                        stack.push(ConstTask::Eval(then_br));
+                    }
+                    Value::Bool(false) => {
+                        stack.push(ConstTask::FinishIfBranch { id });
+                        stack.push(ConstTask::Eval(else_br));
+                    }
+                    _ => {
+                        self.mark_non_const(id, &stack);
+                        return None;
+                    }
+                },
+                ConstTask::FinishIfBranch { .. } => {}
+                ConstTask::FinishCall { id, builtin, argc } => {
+                    let args = vals.split_off(vals.len() - argc);
+                    let Some(folded) = fold_const_builtin(builtin, &args) else {
+                        self.mark_non_const(id, &stack);
+                        return None;
+                    };
+                    vals.push(folded);
+                }
+            }
+        }
+        vals.pop()
     }
 
     fn emit_const_value(&mut self, val: crate::value::Value, pos: Pos) {
@@ -673,384 +1113,878 @@ impl Compiler<'_> {
         }
     }
 
-    fn emit_expr(&mut self, e: &Expr, is_tail: bool) {
-        let pos = e.pos;
-        match &e.kind {
-            Kind::Int(n) => {
-                self.emit(Op::LoadInt(*n), pos);
+    fn emit_var(&mut self, name: StrId, origin: SymbolOrigin, pos: Pos) {
+        if let Some(slot) = self.lookup_local(name, origin) {
+            self.emit(Op::LoadLocal(slot), pos);
+            return;
+        }
+        if origin != SymbolOrigin::Prelude {
+            if let Some(&gid) = self.globals.get(&name) {
+                self.emit(Op::LoadGlobal(gid), pos);
+                return;
             }
-            Kind::Float(x) => {
-                self.emit(Op::LoadFloat(*x), pos);
+        }
+        if let Some(b) = Builtin::from_name(self.ir.str(name)) {
+            self.emit(Op::LoadBuiltin(b), pos);
+        } else {
+            #[cfg(feature = "io")]
+            if self.cmd_names.contains(&name) {
+                self.emit(Op::LoadCommand(self.ir.str_arc(name)), pos);
+                return;
             }
-            Kind::Bool(b) => {
-                self.emit(Op::LoadBool(*b), pos);
+            #[cfg(feature = "pipe")]
+            if self.pipe_src_names.contains(&name) {
+                self.emit(Op::LoadPipeSource(self.ir.str_arc(name)), pos);
+                return;
             }
-            Kind::Char(ch) => {
-                self.emit(Op::LoadChar(*ch), pos);
+            self.emit(Op::LoadNil, pos);
+        }
+    }
+
+    fn emit_expr(&mut self, root: ExprId, root_is_tail: bool) {
+        let mut stack = vec![EmitTask::Expr {
+            id: root,
+            is_tail: root_is_tail,
+        }];
+        while let Some(task) = stack.pop() {
+            match task {
+                EmitTask::Expr { id, is_tail } => {
+                    self.step_expr(id, is_tail, &mut stack);
+                }
+                EmitTask::EmitOp { op, pos } => {
+                    self.emit(op, pos);
+                }
+                EmitTask::IfAfterCond {
+                    cond_pos,
+                    then_br,
+                    else_br,
+                    is_tail,
+                } => {
+                    let j_false = self.emit(Op::JumpIfFalse(0), cond_pos);
+                    let then_pos = self.ir.expr_pos(then_br);
+                    stack.push(EmitTask::IfAfterThen {
+                        j_false,
+                        then_pos,
+                        else_br,
+                        is_tail,
+                    });
+                    stack.push(EmitTask::Expr {
+                        id: then_br,
+                        is_tail,
+                    });
+                }
+                EmitTask::IfAfterThen {
+                    j_false,
+                    then_pos,
+                    else_br,
+                    is_tail,
+                } => {
+                    let j_end = self.emit(Op::Jump(0), then_pos);
+                    let false_pc = self.current_pc();
+                    self.patch_jump(j_false, false_pc);
+                    stack.push(EmitTask::PatchJump { jump_idx: j_end });
+                    stack.push(EmitTask::Expr {
+                        id: else_br,
+                        is_tail,
+                    });
+                }
+                EmitTask::PatchJump { jump_idx } => {
+                    let pc = self.current_pc();
+                    self.patch_jump(jump_idx, pc);
+                }
+                EmitTask::CondNext {
+                    clauses_start,
+                    clauses_len,
+                    idx,
+                    default,
+                    is_tail,
+                    to_end,
+                } => {
+                    if idx < clauses_len {
+                        let (test, result) =
+                            self.ir.expr_pair_slice(clauses_start, clauses_len)[idx as usize];
+                        let test_pos = self.ir.expr_pos(test);
+                        stack.push(EmitTask::CondAfterTest {
+                            clauses_start,
+                            clauses_len,
+                            idx,
+                            result,
+                            default,
+                            is_tail,
+                            to_end,
+                            test_pos,
+                        });
+                        stack.push(EmitTask::Expr {
+                            id: test,
+                            is_tail: false,
+                        });
+                    } else {
+                        stack.push(EmitTask::PatchJumps(to_end));
+                        stack.push(EmitTask::Expr {
+                            id: default,
+                            is_tail,
+                        });
+                    }
+                }
+                EmitTask::CondAfterTest {
+                    clauses_start,
+                    clauses_len,
+                    idx,
+                    result,
+                    default,
+                    is_tail,
+                    to_end,
+                    test_pos,
+                } => {
+                    let j_next = self.emit(Op::JumpIfFalse(0), test_pos);
+                    let result_pos = self.ir.expr_pos(result);
+                    stack.push(EmitTask::CondAfterResult {
+                        clauses_start,
+                        clauses_len,
+                        idx,
+                        j_next,
+                        result_pos,
+                        default,
+                        is_tail,
+                        to_end,
+                    });
+                    stack.push(EmitTask::Expr {
+                        id: result,
+                        is_tail,
+                    });
+                }
+                EmitTask::CondAfterResult {
+                    clauses_start,
+                    clauses_len,
+                    idx,
+                    j_next,
+                    result_pos,
+                    default,
+                    is_tail,
+                    mut to_end,
+                } => {
+                    to_end.push(self.emit(Op::Jump(0), result_pos));
+                    let next_pc = self.current_pc();
+                    self.patch_jump(j_next, next_pc);
+                    stack.push(EmitTask::CondNext {
+                        clauses_start,
+                        clauses_len,
+                        idx: idx + 1,
+                        default,
+                        is_tail,
+                        to_end,
+                    });
+                }
+                EmitTask::PatchJumps(jumps) => {
+                    let pc = self.current_pc();
+                    for j in jumps {
+                        self.patch_jump(j, pc);
+                    }
+                }
+                EmitTask::BindIrrefutable(pat) => {
+                    self.emit_irrefutable_bind(pat);
+                }
+                EmitTask::BindLoopPat(pat) => {
+                    let bind = self.emit_irrefutable_bind(pat);
+                    self.loop_binds_stack.push(bind);
+                }
+                EmitTask::PushRecurTarget { binds_len } => {
+                    let target_ip = self.current_pc();
+                    let split = self.loop_binds_stack.len() - binds_len;
+                    let binds = self.loop_binds_stack.split_off(split);
+                    self.recur_targets.push(RecurTarget { target_ip, binds });
+                }
+                EmitTask::PopRecurTarget => {
+                    self.recur_targets.pop();
+                }
+                EmitTask::RestoreScope {
+                    mark_locals,
+                    mark_slot,
+                } => {
+                    self.truncate_locals(mark_locals);
+                    self.next_slot = mark_slot;
+                }
+                EmitTask::FinishRecur { pos } => {
+                    if let Some(target) = self.recur_targets.last().cloned() {
+                        for bind in target.binds.iter().rev() {
+                            match bind {
+                                RecurBind::Slot(slot) => {
+                                    self.emit(Op::StoreLocal(*slot), pos);
+                                }
+                                RecurBind::Rule(rule) => {
+                                    self.emit_pat_rebind(rule, pos);
+                                }
+                            }
+                        }
+                        self.emit(Op::Jump(target.target_ip), pos);
+                    }
+                }
+                EmitTask::MatchAfterScrut {
+                    scrut_pos,
+                    arms_start,
+                    arms_len,
+                    is_tail,
+                    pos,
+                } => {
+                    let scrut_slot = self.alloc_slot();
+                    self.emit(Op::StoreLocal(scrut_slot), scrut_pos);
+                    stack.push(EmitTask::MatchArmNext {
+                        scrut_slot,
+                        arms_start,
+                        arms_len,
+                        idx: 0,
+                        is_tail,
+                        pos,
+                        end_jumps: Vec::with_capacity(arms_len as usize),
+                        is_recover: false,
+                    });
+                }
+                EmitTask::MatchArmNext {
+                    scrut_slot,
+                    arms_start,
+                    arms_len,
+                    idx,
+                    is_tail,
+                    pos,
+                    end_jumps,
+                    is_recover,
+                } => {
+                    if idx < arms_len {
+                        let (pat, arm_body) =
+                            self.ir.pat_expr_slice(arms_start, arms_len)[idx as usize];
+                        let mark_locals = self.locals.len();
+                        let mark_slot = self.next_slot;
+                        let pat_pos = self.ir.pat_pos(pat);
+                        self.emit(Op::LoadLocal(scrut_slot), pat_pos);
+                        let mut rule = self.compile_pat_rule(pat);
+                        if is_recover {
+                            if let Some(bt) = self.recover_pat_types.get(&pat) {
+                                let inner = rule.root;
+                                let new_root = rule.push(PatRuleNode::TypeCheck(bt.clone(), inner));
+                                rule.root = new_root;
+                            }
+                        }
+                        let fail_idx = self.emit(
+                            Op::TryMatch {
+                                rule,
+                                fail_target: 0,
+                            },
+                            pat_pos,
+                        );
+                        let arm_pos = self.ir.expr_pos(arm_body);
+                        stack.push(EmitTask::MatchArmAfter {
+                            scrut_slot,
+                            arms_start,
+                            arms_len,
+                            idx,
+                            fail_idx,
+                            arm_pos,
+                            mark_locals,
+                            mark_slot,
+                            is_tail,
+                            pos,
+                            end_jumps,
+                            is_recover,
+                        });
+                        stack.push(EmitTask::Expr {
+                            id: arm_body,
+                            is_tail,
+                        });
+                    } else {
+                        if is_recover {
+                            self.emit(Op::LoadLocal(scrut_slot), pos);
+                            self.emit(Op::Fail, pos);
+                        } else {
+                            self.emit(Op::NoMatch, pos);
+                        }
+                        let end_pc = self.current_pc();
+                        for j in end_jumps {
+                            self.patch_jump(j, end_pc);
+                        }
+                    }
+                }
+                EmitTask::MatchArmAfter {
+                    scrut_slot,
+                    arms_start,
+                    arms_len,
+                    idx,
+                    fail_idx,
+                    arm_pos,
+                    mark_locals,
+                    mark_slot,
+                    is_tail,
+                    pos,
+                    mut end_jumps,
+                    is_recover,
+                } => {
+                    end_jumps.push(self.emit(Op::Jump(0), arm_pos));
+                    let next_arm_pc = self.current_pc();
+                    self.patch_jump(fail_idx, next_arm_pc);
+                    self.truncate_locals(mark_locals);
+                    self.next_slot = mark_slot;
+                    stack.push(EmitTask::MatchArmNext {
+                        scrut_slot,
+                        arms_start,
+                        arms_len,
+                        idx: idx + 1,
+                        is_tail,
+                        pos,
+                        end_jumps,
+                        is_recover,
+                    });
+                }
+                EmitTask::RecoverAfterBody {
+                    push_idx,
+                    arms_start,
+                    arms_len,
+                    is_tail,
+                    pos,
+                } => {
+                    self.emit(Op::PopRecover, pos);
+                    let ok_jump = self.emit(Op::Jump(0), pos);
+                    let handler_pc = self.current_pc();
+                    self.patch_jump(push_idx, handler_pc);
+                    let err_slot = self.alloc_slot();
+                    self.emit(Op::StoreLocal(err_slot), pos);
+                    let mut end_jumps = Vec::with_capacity(arms_len as usize + 1);
+                    end_jumps.push(ok_jump);
+                    stack.push(EmitTask::MatchArmNext {
+                        scrut_slot: err_slot,
+                        arms_start,
+                        arms_len,
+                        idx: 0,
+                        is_tail,
+                        pos,
+                        end_jumps,
+                        is_recover: true,
+                    });
+                }
+                EmitTask::FinallyAfterBody {
+                    push_idx,
+                    cleanup,
+                    pos,
+                } => {
+                    self.emit(Op::PopFinallyNormal, pos);
+                    let cleanup_pc = self.current_pc();
+                    self.patch_jump(push_idx, cleanup_pc);
+                    stack.push(EmitTask::EmitOp {
+                        op: Op::EndFinally,
+                        pos,
+                    });
+                    stack.push(EmitTask::Expr {
+                        id: cleanup,
+                        is_tail: false,
+                    });
+                }
+                EmitTask::StorePartialCap { pos } => {
+                    let slot = self.alloc_slot();
+                    self.emit(Op::StoreLocal(slot), pos);
+                    self.partial_cap_stack.push(slot);
+                }
+                EmitTask::FinishPartial {
+                    mark_slot,
+                    cap_len,
+                    remaining,
+                    has_effects,
+                    pos,
+                } => {
+                    let split = self.partial_cap_stack.len() - cap_len;
+                    let capture_slots = self.partial_cap_stack.split_off(split);
+                    let bound_count = u16::try_from(cap_len.saturating_sub(1)).unwrap_or(u16::MAX);
+                    let total_args = bound_count.saturating_add(remaining);
+                    let locals_count = total_args.saturating_add(1);
+                    let mut code = Vec::with_capacity(usize::from(locals_count) + 2);
+                    for slot in 0..locals_count {
+                        code.push(Op::LoadLocal(slot));
+                    }
+                    code.push(Op::TailCall(total_args));
+                    code.push(Op::Return);
+                    let positions = vec![pos; code.len()];
+                    let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+                    self.chunks.push(Chunk {
+                        params_count: remaining,
+                        locals_count,
+                        code,
+                        positions,
+                        source: None,
+                        has_effects,
+                    });
+                    let move_captures = vec![false; capture_slots.len()];
+                    self.emit(
+                        Op::MakeClosure {
+                            chunk_id,
+                            capture_slots,
+                            move_captures,
+                        },
+                        pos,
+                    );
+                    self.next_slot = mark_slot;
+                }
             }
-            Kind::Text(s) => {
-                self.emit(Op::LoadText(Arc::clone(s)), pos);
+        }
+    }
+
+    fn step_expr(&mut self, id: ExprId, is_tail: bool, stack: &mut Vec<EmitTask>) {
+        let pos = self.ir.expr_pos(id);
+        match self.ir.expr(id) {
+            ExprNode::Int(n) => {
+                self.emit(Op::LoadInt(n), pos);
             }
-            Kind::Unit => {
+            ExprNode::Float(bits) => {
+                self.emit(Op::LoadFloat(f64::from_bits(bits)), pos);
+            }
+            ExprNode::Bool(b) => {
+                self.emit(Op::LoadBool(b), pos);
+            }
+            ExprNode::Char(ch) => {
+                self.emit(Op::LoadChar(ch), pos);
+            }
+            ExprNode::Text(s) => {
+                self.emit(Op::LoadText(self.ir.str_arc(s)), pos);
+            }
+            ExprNode::Unit => {
                 self.emit(Op::LoadUnit, pos);
             }
-            Kind::Nil => {
+            ExprNode::Nil => {
                 self.emit(Op::LoadNil, pos);
             }
-            Kind::Var(name, origin) => {
-                if let Some(slot) = self.lookup_local(name, *origin) {
-                    self.emit(Op::LoadLocal(slot), pos);
-                    return;
-                }
-                if *origin != SymbolOrigin::Prelude {
-                    if let Some(&gid) = self.globals.get(name) {
-                        self.emit(Op::LoadGlobal(gid), pos);
-                        return;
-                    }
-                }
-                if let Some(b) = Builtin::from_name(name) {
-                    self.emit(Op::LoadBuiltin(b), pos);
-                } else {
-                    #[cfg(feature = "io")]
-                    if self.cmd_names.contains(name) {
-                        self.emit(Op::LoadCommand(Arc::clone(name)), pos);
-                        return;
-                    }
-                    #[cfg(feature = "pipe")]
-                    if self.pipe_src_names.contains(name) {
-                        self.emit(Op::LoadPipeSource(Arc::clone(name)), pos);
-                        return;
-                    }
-                    self.emit(Op::LoadNil, pos);
-                }
+            ExprNode::Var(name, origin) => {
+                self.emit_var(name, origin, pos);
             }
-            Kind::List(items) => {
-                if let Some(val) = self.try_eval_const(e) {
+            ExprNode::List {
+                elems_start,
+                elems_len,
+            } => {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
-                for item in items {
-                    self.emit_expr(item, false);
-                }
+                let items = self.ir.expr_slice(elems_start, elems_len);
                 let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
-                self.emit(Op::MakeList(n), pos);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::MakeList(n),
+                    pos,
+                });
+                for &item in items.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: item,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::Set(items) => {
-                if let Some(val) = self.try_eval_const(e) {
+            ExprNode::Set {
+                elems_start,
+                elems_len,
+            } => {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
-                for item in items {
-                    self.emit_expr(item, false);
-                }
+                let items = self.ir.expr_slice(elems_start, elems_len);
                 let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
-                self.emit(Op::MakeSet(n), pos);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::MakeSet(n),
+                    pos,
+                });
+                for &item in items.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: item,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::Map(pairs) => {
-                if let Some(val) = self.try_eval_const(e) {
+            ExprNode::Map {
+                pairs_start,
+                pairs_len,
+            } => {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
-                for (k, v) in pairs {
-                    self.emit_expr(k, false);
-                    self.emit_expr(v, false);
-                }
+                let pairs = self.ir.expr_pair_slice(pairs_start, pairs_len);
                 let n = u16::try_from(pairs.len()).unwrap_or(u16::MAX);
-                self.emit(Op::MakeMap(n), pos);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::MakeMap(n),
+                    pos,
+                });
+                for &(k, v) in pairs.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: v,
+                        is_tail: false,
+                    });
+                    stack.push(EmitTask::Expr {
+                        id: k,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::Record(fields) => {
-                if let Some(val) = self.try_eval_const(e) {
+            ExprNode::Record {
+                fields_start,
+                fields_len,
+            } => {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
+                let fields = self.ir.field_expr_slice(fields_start, fields_len);
                 let mut keys = Vec::with_capacity(fields.len());
-                for (name, val) in fields {
-                    self.emit_expr(val, false);
-                    keys.push(Arc::clone(name));
+                for &(name, _) in fields {
+                    keys.push(self.ir.str_arc(name));
                 }
-                self.emit(Op::MakeRecord(keys), pos);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::MakeRecord(keys),
+                    pos,
+                });
+                for &(_, val) in fields.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: val,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::GetField(rec, field) => {
-                self.emit_expr(rec, false);
-                self.emit(Op::GetField(Arc::clone(field)), pos);
+            ExprNode::GetField { target, field } => {
+                stack.push(EmitTask::EmitOp {
+                    op: Op::GetField(self.ir.str_arc(field)),
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: target,
+                    is_tail: false,
+                });
             }
-            Kind::SetFields(rec, updates) => {
-                self.emit_expr(rec, false);
+            ExprNode::SetFields {
+                target,
+                updates_start,
+                updates_len,
+            } => {
+                let updates = self.ir.field_expr_slice(updates_start, updates_len);
                 let mut keys = Vec::with_capacity(updates.len());
-                for (field, val) in updates {
-                    self.emit_expr(val, false);
-                    keys.push(Arc::clone(field));
+                for &(field, _) in updates {
+                    keys.push(self.ir.str_arc(field));
                 }
-                self.emit(Op::SetFields(keys), pos);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::SetFields(keys),
+                    pos,
+                });
+                for &(_, val) in updates.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: val,
+                        is_tail: false,
+                    });
+                }
+                stack.push(EmitTask::Expr {
+                    id: target,
+                    is_tail: false,
+                });
             }
-            Kind::UpdateField(rec, field, func) => {
-                self.emit_expr(rec, false);
-                self.emit_expr(func, false);
-                self.emit(Op::UpdateField(Arc::clone(field)), pos);
+            ExprNode::UpdateField {
+                target,
+                field,
+                func,
+            } => {
+                stack.push(EmitTask::EmitOp {
+                    op: Op::UpdateField(self.ir.str_arc(field)),
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: func,
+                    is_tail: false,
+                });
+                stack.push(EmitTask::Expr {
+                    id: target,
+                    is_tail: false,
+                });
             }
-            Kind::Tuple(items) => {
-                if let Some(val) = self.try_eval_const(e) {
+            ExprNode::Tuple {
+                elems_start,
+                elems_len,
+            } => {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
-                for item in items {
-                    self.emit_expr(item, false);
-                }
+                let items = self.ir.expr_slice(elems_start, elems_len);
                 let n = u16::try_from(items.len()).unwrap_or(u16::MAX);
-                self.emit(Op::MakeTuple(n), pos);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::MakeTuple(n),
+                    pos,
+                });
+                for &item in items.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: item,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::Variant {
-                enum_name,
+            ExprNode::Variant {
+                enum_id,
                 tag,
                 payload,
-                ..
             } => {
-                if let Some(val) = self.try_eval_const(e) {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit(Op::LoadConst(val), pos);
                     return;
                 }
-                if let Some(inner) = payload {
-                    self.emit_expr(inner, false);
-                }
-                self.emit(
-                    Op::MakeVariant {
-                        enum_name: Arc::clone(enum_name),
-                        tag: Arc::clone(tag),
+                let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
+                let tag_arc = self.ir.str_arc(tag);
+                stack.push(EmitTask::EmitOp {
+                    op: Op::MakeVariant {
+                        enum_name,
+                        tag: tag_arc,
                         has_payload: payload.is_some(),
                     },
                     pos,
-                );
+                });
+                if let Some(inner) = payload {
+                    stack.push(EmitTask::Expr {
+                        id: inner,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::If(c, t, f) => {
-                if let Some(crate::value::Value::Bool(b)) = self.try_eval_const(c) {
-                    self.emit_expr(if b { t } else { f }, is_tail);
+            ExprNode::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                if let Some(crate::value::Value::Bool(b)) = self.try_eval_const(cond) {
+                    stack.push(EmitTask::Expr {
+                        id: if b { then_br } else { else_br },
+                        is_tail,
+                    });
                     return;
                 }
-                self.emit_expr(c, false);
-                let j_false = self.emit(Op::JumpIfFalse(0), c.pos);
-                self.emit_expr(t, is_tail);
-                let j_end = self.emit(Op::Jump(0), t.pos);
-                let false_pc = self.current_pc();
-                self.patch_jump(j_false, false_pc);
-                self.emit_expr(f, is_tail);
-                let end_pc = self.current_pc();
-                self.patch_jump(j_end, end_pc);
-            }
-            Kind::Cond(clauses, default) => {
-                let mut to_end = Vec::with_capacity(clauses.len());
-                for (test, result) in clauses {
-                    self.emit_expr(test, false);
-                    let j_next = self.emit(Op::JumpIfFalse(0), test.pos);
-                    self.emit_expr(result, is_tail);
-                    to_end.push(self.emit(Op::Jump(0), result.pos));
-                    let next_pc = self.current_pc();
-                    self.patch_jump(j_next, next_pc);
-                }
-                self.emit_expr(default, is_tail);
-                let end_pc = self.current_pc();
-                for j in to_end {
-                    self.patch_jump(j, end_pc);
-                }
-            }
-            Kind::Let(binds, body) => {
-                let mark_locals = self.locals.len();
-                let mark_slot = self.next_slot;
-                for (pat, val) in binds {
-                    self.emit_expr(val, false);
-                    self.emit_irrefutable_bind(pat);
-                }
-                self.emit_expr(body, is_tail);
-                self.locals.truncate(mark_locals);
-                self.next_slot = mark_slot;
-            }
-            Kind::Loop(binds, body) => {
-                let mark_locals = self.locals.len();
-                let mark_slot = self.next_slot;
-                let mut target_binds = Vec::with_capacity(binds.len());
-                for (pat, val) in binds {
-                    self.emit_expr(val, false);
-                    target_binds.push(self.emit_irrefutable_bind(pat));
-                }
-                let target_ip = self.current_pc();
-                self.recur_targets.push(RecurTarget {
-                    target_ip,
-                    binds: target_binds,
+                let cond_pos = self.ir.expr_pos(cond);
+                stack.push(EmitTask::IfAfterCond {
+                    cond_pos,
+                    then_br,
+                    else_br,
+                    is_tail,
                 });
-                self.emit_expr(body, is_tail);
-                self.recur_targets.pop();
-                self.locals.truncate(mark_locals);
-                self.next_slot = mark_slot;
+                stack.push(EmitTask::Expr {
+                    id: cond,
+                    is_tail: false,
+                });
             }
-            Kind::Recur(args) => {
-                for arg in args {
-                    self.emit_expr(arg, false);
-                }
-                if let Some(target) = self.recur_targets.last().cloned() {
-                    for bind in target.binds.iter().rev() {
-                        match bind {
-                            RecurBind::Slot(slot) => {
-                                self.emit(Op::StoreLocal(*slot), pos);
-                            }
-                            RecurBind::Rule(rule) => {
-                                self.emit_pat_rebind(rule, pos);
-                            }
-                        }
-                    }
-                    self.emit(Op::Jump(target.target_ip), pos);
-                }
+            ExprNode::Cond {
+                clauses_start,
+                clauses_len,
+                default,
+            } => {
+                stack.push(EmitTask::CondNext {
+                    clauses_start,
+                    clauses_len,
+                    idx: 0,
+                    default,
+                    is_tail,
+                    to_end: Vec::with_capacity(clauses_len as usize),
+                });
             }
-            Kind::Match(scrutinee, arms) => {
-                self.emit_expr(scrutinee, false);
-                let scrut_slot = self.alloc_slot();
-                self.emit(Op::StoreLocal(scrut_slot), scrutinee.pos);
-                let mut end_jumps = Vec::with_capacity(arms.len());
-                for (pat, arm_body) in arms {
-                    let mark_locals = self.locals.len();
-                    let mark_slot = self.next_slot;
-                    self.emit(Op::LoadLocal(scrut_slot), pat.pos);
-                    let rule = self.compile_pat_rule(pat);
-                    let fail_idx = self.emit(
-                        Op::TryMatch {
-                            rule,
-                            fail_target: 0,
-                        },
-                        pat.pos,
-                    );
-                    self.emit_expr(arm_body, is_tail);
-                    end_jumps.push(self.emit(Op::Jump(0), arm_body.pos));
-                    let next_arm_pc = self.current_pc();
-                    self.patch_jump(fail_idx, next_arm_pc);
-                    self.locals.truncate(mark_locals);
-                    self.next_slot = mark_slot;
-                }
-                self.emit(Op::NoMatch, pos);
-                let end_pc = self.current_pc();
-                for j in end_jumps {
-                    self.patch_jump(j, end_pc);
+            ExprNode::Let {
+                binds_start,
+                binds_len,
+                body,
+            } => {
+                let mark_locals = self.locals.len();
+                let mark_slot = self.next_slot;
+                stack.push(EmitTask::RestoreScope {
+                    mark_locals,
+                    mark_slot,
+                });
+                stack.push(EmitTask::Expr { id: body, is_tail });
+                let binds = self.ir.pat_expr_slice(binds_start, binds_len);
+                for &(pat, val) in binds.iter().rev() {
+                    stack.push(EmitTask::BindIrrefutable(pat));
+                    stack.push(EmitTask::Expr {
+                        id: val,
+                        is_tail: false,
+                    });
                 }
             }
-            Kind::Fail(inner) => {
-                self.emit_expr(inner, false);
-                self.emit(Op::Fail, pos);
+            ExprNode::Loop {
+                binds_start,
+                binds_len,
+                body,
+            } => {
+                let mark_locals = self.locals.len();
+                let mark_slot = self.next_slot;
+                let binds = self.ir.pat_expr_slice(binds_start, binds_len);
+                stack.push(EmitTask::RestoreScope {
+                    mark_locals,
+                    mark_slot,
+                });
+                stack.push(EmitTask::PopRecurTarget);
+                stack.push(EmitTask::Expr { id: body, is_tail });
+                stack.push(EmitTask::PushRecurTarget {
+                    binds_len: binds.len(),
+                });
+                for &(pat, val) in binds.iter().rev() {
+                    stack.push(EmitTask::BindLoopPat(pat));
+                    stack.push(EmitTask::Expr {
+                        id: val,
+                        is_tail: false,
+                    });
+                }
             }
-            Kind::Recover(expr, arms) => {
+            ExprNode::Recur {
+                args_start,
+                args_len,
+            } => {
+                let args = self.ir.expr_slice(args_start, args_len);
+                stack.push(EmitTask::FinishRecur { pos });
+                for &arg in args.iter().rev() {
+                    stack.push(EmitTask::Expr {
+                        id: arg,
+                        is_tail: false,
+                    });
+                }
+            }
+            ExprNode::Match {
+                scrutinee,
+                arms_start,
+                arms_len,
+            } => {
+                let scrut_pos = self.ir.expr_pos(scrutinee);
+                stack.push(EmitTask::MatchAfterScrut {
+                    scrut_pos,
+                    arms_start,
+                    arms_len,
+                    is_tail,
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: scrutinee,
+                    is_tail: false,
+                });
+            }
+            ExprNode::Fail(inner) => {
+                stack.push(EmitTask::EmitOp { op: Op::Fail, pos });
+                stack.push(EmitTask::Expr {
+                    id: inner,
+                    is_tail: false,
+                });
+            }
+            ExprNode::Recover {
+                body,
+                arms_start,
+                arms_len,
+            } => {
                 let push_idx = self.emit(Op::PushRecover(0), pos);
-                self.emit_expr(expr, false);
-                self.emit(Op::PopRecover, pos);
-                let ok_jump = self.emit(Op::Jump(0), pos);
-
-                let handler_pc = self.current_pc();
-                self.patch_jump(push_idx, handler_pc);
-                let err_slot = self.alloc_slot();
-                self.emit(Op::StoreLocal(err_slot), pos);
-
-                let mut end_jumps = Vec::with_capacity(arms.len() + 1);
-                end_jumps.push(ok_jump);
-                for (pat, arm_body) in arms {
-                    let mark_locals = self.locals.len();
-                    let mark_slot = self.next_slot;
-                    self.emit(Op::LoadLocal(err_slot), pat.pos);
-                    let mut rule = self.compile_pat_rule(pat);
-                    if let Some(bt) = self
-                        .recover_pat_types
-                        .get(&(std::ptr::from_ref(pat) as usize))
-                    {
-                        rule = PatRule::TypeCheck(bt.clone(), Box::new(rule));
-                    }
-                    let fail_idx = self.emit(
-                        Op::TryMatch {
-                            rule,
-                            fail_target: 0,
-                        },
-                        pat.pos,
-                    );
-                    self.emit_expr(arm_body, is_tail);
-                    end_jumps.push(self.emit(Op::Jump(0), arm_body.pos));
-                    let next_arm_pc = self.current_pc();
-                    self.patch_jump(fail_idx, next_arm_pc);
-                    self.locals.truncate(mark_locals);
-                    self.next_slot = mark_slot;
-                }
-                self.emit(Op::LoadLocal(err_slot), pos);
-                self.emit(Op::Fail, pos);
-
-                let end_pc = self.current_pc();
-                for j in end_jumps {
-                    self.patch_jump(j, end_pc);
-                }
+                stack.push(EmitTask::RecoverAfterBody {
+                    push_idx,
+                    arms_start,
+                    arms_len,
+                    is_tail,
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: body,
+                    is_tail: false,
+                });
             }
-            Kind::Finally(expr, cleanup) => {
+            ExprNode::Finally { body, cleanup } => {
                 let push_idx = self.emit(Op::PushFinally(0), pos);
-                self.emit_expr(expr, false);
-                self.emit(Op::PopFinallyNormal, pos);
-                let cleanup_pc = self.current_pc();
-                self.patch_jump(push_idx, cleanup_pc);
-                self.emit_expr(cleanup, false);
-                self.emit(Op::EndFinally, pos);
+                stack.push(EmitTask::FinallyAfterBody {
+                    push_idx,
+                    cleanup,
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: body,
+                    is_tail: false,
+                });
             }
-            Kind::Try(inner) => {
-                self.emit_expr(inner, false);
-                self.emit(Op::TryOption, pos);
+            ExprNode::Try(inner) => {
+                stack.push(EmitTask::EmitOp {
+                    op: Op::TryOption,
+                    pos,
+                });
+                stack.push(EmitTask::Expr {
+                    id: inner,
+                    is_tail: false,
+                });
             }
-            Kind::Call(items) => {
-                let call_id = std::ptr::from_ref(e) as usize;
-                if let Some(&remaining) = self.partial_arities.get(&call_id) {
-                    let has_effects = self.effectful_lambdas.contains(&call_id);
-                    self.emit_partial(items, remaining, has_effects, pos);
-                } else if let Some(val) = self.try_eval_const(e) {
+            ExprNode::Call {
+                args_start,
+                args_len,
+            } => {
+                let items = self.ir.expr_slice(args_start, args_len);
+                if let Some(&remaining) = self.partial_arities.get(&id) {
+                    let mark_slot = self.next_slot;
+                    let cap_len = items.len().saturating_sub(1);
+                    let has_effects = self.effectful_partials.contains(&id);
+                    stack.push(EmitTask::FinishPartial {
+                        mark_slot,
+                        cap_len,
+                        remaining,
+                        has_effects,
+                        pos,
+                    });
+                    for &item in items[1..].iter().rev() {
+                        stack.push(EmitTask::StorePartialCap {
+                            pos: self.ir.expr_pos(item),
+                        });
+                        stack.push(EmitTask::Expr {
+                            id: item,
+                            is_tail: false,
+                        });
+                    }
+                } else if let Some(val) = self.try_eval_const(id) {
                     self.emit_const_value(val, pos);
                 } else if let Some(b) = items
                     .first()
-                    .and_then(|head| self.resolve_direct_builtin(head))
+                    .and_then(|&head| self.resolve_direct_builtin(head))
                 {
-                    for arg in &items[1..] {
-                        self.emit_expr(arg, false);
-                    }
                     let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
-                    if is_tail {
-                        self.emit(Op::TailCallBuiltin(b, argc), pos);
+                    let op = if is_tail {
+                        Op::TailCallBuiltin(b, argc)
                     } else {
-                        self.emit(Op::CallBuiltin(b, argc), pos);
+                        Op::CallBuiltin(b, argc)
+                    };
+                    stack.push(EmitTask::EmitOp { op, pos });
+                    for &arg in items[1..].iter().rev() {
+                        stack.push(EmitTask::Expr {
+                            id: arg,
+                            is_tail: false,
+                        });
                     }
                 } else {
-                    for item in items {
-                        self.emit_expr(item, false);
-                    }
                     let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
-                    if is_tail {
-                        self.emit(Op::TailCall(argc), pos);
+                    let op = if is_tail {
+                        Op::TailCall(argc)
                     } else {
-                        self.emit(Op::Call(argc), pos);
+                        Op::Call(argc)
+                    };
+                    stack.push(EmitTask::EmitOp { op, pos });
+                    for &item in items.iter().rev() {
+                        stack.push(EmitTask::Expr {
+                            id: item,
+                            is_tail: false,
+                        });
                     }
                 }
             }
-            Kind::Lambda(def) => {
+            ExprNode::Lambda(lam_id) => {
+                let def = self.ir.lambda(lam_id);
                 let mut free = Vec::new();
-                let mut bound: BTreeSet<(Arc<str>, SymbolOrigin)> = def
-                    .params
-                    .iter()
-                    .map(|p| (Arc::clone(&p.name), p.origin))
-                    .collect();
-                collect_lambda_captures(&def.body, &mut bound, &self.locals, &mut free);
+                let mut bound = BTreeSet::new();
+                for p in self.ir.param_slice(def.params_start, def.params_len) {
+                    bound.insert((p.name, p.origin));
+                }
+                collect_lambda_captures(self.ir, def.body, &mut bound, &self.locals, &mut free);
                 let mut capture_names = Vec::with_capacity(free.len());
                 let mut capture_slots = Vec::with_capacity(free.len());
                 for (name, origin, slot) in free {
                     capture_names.push((name, origin));
                     capture_slots.push(slot);
                 }
-                let child = compile_lambda(
-                    def,
-                    &capture_names,
-                    self.globals,
-                    self.partial_arities,
-                    self.recover_pat_types,
-                    self.effectful_lambdas,
-                    self.cmd_names,
-                    self.pipe_src_names,
-                    self.chunks,
-                );
                 let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
-                self.chunks.push(child);
+                self.chunks.push(Chunk::empty());
+                self.pending_lambdas.push_back(PendingLambda {
+                    chunk_id,
+                    lam_id,
+                    captures: capture_names,
+                });
                 self.emit(
                     Op::MakeClosure {
                         chunk_id,
@@ -1063,62 +1997,23 @@ impl Compiler<'_> {
         }
     }
 
-    fn emit_partial(&mut self, items: &[E], remaining: u16, has_effects: bool, pos: Pos) {
-        let mark_slot = self.next_slot;
-        let mut capture_slots = Vec::with_capacity(items.len().saturating_sub(1));
-        for item in &items[1..] {
-            self.emit_expr(item, false);
-            let slot = self.alloc_slot();
-            self.emit(Op::StoreLocal(slot), item.pos);
-            capture_slots.push(slot);
-        }
-        let bound_count = u16::try_from(items.len().saturating_sub(2)).unwrap_or(u16::MAX);
-        let total_args = bound_count.saturating_add(remaining);
-        let locals_count = total_args.saturating_add(1);
-        let mut code = Vec::with_capacity(usize::from(locals_count) + 2);
-        for slot in 0..locals_count {
-            code.push(Op::LoadLocal(slot));
-        }
-        code.push(Op::TailCall(total_args));
-        code.push(Op::Return);
-        let positions = vec![pos; code.len()];
-        let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
-        self.chunks.push(Chunk {
-            params_count: remaining,
-            locals_count,
-            code,
-            positions,
-            source: None,
-            has_effects,
-        });
-        let move_captures = vec![false; capture_slots.len()];
-        self.emit(
-            Op::MakeClosure {
-                chunk_id,
-                capture_slots,
-                move_captures,
-            },
-            pos,
-        );
-        self.next_slot = mark_slot;
-    }
-
-    fn emit_irrefutable_bind(&mut self, pat: &Pat) -> RecurBind {
-        match &pat.kind {
-            PatKind::Wild => {
+    fn emit_irrefutable_bind(&mut self, pat: PatId) -> RecurBind {
+        let pos = self.ir.pat_pos(pat);
+        match self.ir.pat(pat) {
+            PatNode::Wild => {
                 let s = self.alloc_slot();
-                self.emit(Op::StoreLocal(s), pat.pos);
+                self.emit(Op::StoreLocal(s), pos);
                 RecurBind::Slot(s)
             }
-            PatKind::Var(name, origin) => {
+            PatNode::Var(name, origin) => {
                 let s = self.alloc_slot();
-                self.emit(Op::StoreLocal(s), pat.pos);
-                self.locals.push((Arc::clone(name), *origin, s));
+                self.emit(Op::StoreLocal(s), pos);
+                self.push_local(name, origin, s);
                 RecurBind::Slot(s)
             }
             _ => {
                 let rule = self.compile_pat_rule(pat);
-                self.emit_pat_rebind(&rule, pat.pos);
+                self.emit_pat_rebind(&rule, pos);
                 RecurBind::Rule(rule)
             }
         }
@@ -1140,216 +2035,414 @@ impl Compiler<'_> {
         self.patch_jump(ok_jump, ok_pc);
     }
 
-    fn compile_pat_rule(&mut self, pat: &Pat) -> PatRule {
-        match &pat.kind {
-            PatKind::Wild => PatRule::Wild,
-            PatKind::Var(name, origin) => {
-                let slot = self.alloc_slot();
-                self.locals.push((Arc::clone(name), *origin, slot));
-                PatRule::Var(slot)
-            }
-            PatKind::Int(n) => PatRule::Int(*n),
-            PatKind::Bool(b) => PatRule::Bool(*b),
-            PatKind::Text(s) => PatRule::Text(Arc::clone(s)),
-            PatKind::Char(c) => PatRule::Char(*c),
-            PatKind::EmptyList => PatRule::EmptyList,
-            PatKind::Cons(h, t) => {
-                let hr = self.compile_pat_rule(h);
-                let tr = self.compile_pat_rule(t);
-                PatRule::Cons(Box::new(hr), Box::new(tr))
-            }
-            PatKind::Unit => PatRule::Unit,
-            PatKind::Nil => PatRule::Nil,
-            PatKind::Some(inner) => PatRule::Some(Box::new(self.compile_pat_rule(inner))),
-            PatKind::Tuple(pats) => {
-                let mut rules = Vec::with_capacity(pats.len());
-                for p in pats {
-                    rules.push(self.compile_pat_rule(p));
+    fn compile_pat_rule(&mut self, root: PatId) -> PatRule {
+        let mut nodes = Vec::new();
+        let mut results: Vec<u32> = Vec::new();
+        let mut stack = vec![PatCompileTask::Enter(root)];
+
+        while let Some(task) = stack.pop() {
+            match task {
+                PatCompileTask::Enter(pat_id) => match self.ir.pat(pat_id) {
+                    PatNode::Wild => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Wild);
+                        results.push(id);
+                    }
+                    PatNode::Var(name, origin) => {
+                        let slot = self.alloc_slot();
+                        self.push_local(name, origin, slot);
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Var(slot));
+                        results.push(id);
+                    }
+                    PatNode::Int(n) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Int(n));
+                        results.push(id);
+                    }
+                    PatNode::Bool(b) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Bool(b));
+                        results.push(id);
+                    }
+                    PatNode::Text(s) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Text(self.ir.str_arc(s)));
+                        results.push(id);
+                    }
+                    PatNode::Char(c) => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Char(c));
+                        results.push(id);
+                    }
+                    PatNode::EmptyList => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::EmptyList);
+                        results.push(id);
+                    }
+                    PatNode::Unit => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Unit);
+                        results.push(id);
+                    }
+                    PatNode::Nil => {
+                        let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                        nodes.push(PatRuleNode::Nil);
+                        results.push(id);
+                    }
+                    PatNode::Cons(h, t) => {
+                        stack.push(PatCompileTask::FinishCons);
+                        stack.push(PatCompileTask::Enter(t));
+                        stack.push(PatCompileTask::Enter(h));
+                    }
+                    PatNode::Some(inner) => {
+                        stack.push(PatCompileTask::FinishSome);
+                        stack.push(PatCompileTask::Enter(inner));
+                    }
+                    PatNode::Tuple { start, len } => {
+                        let pats = self.ir.pat_slice(start, len);
+                        stack.push(PatCompileTask::FinishTuple(pats.len()));
+                        for &p in pats.iter().rev() {
+                            stack.push(PatCompileTask::Enter(p));
+                        }
+                    }
+                    PatNode::Record { start, len } => {
+                        let fields = self.ir.pat_field_slice(start, len);
+                        stack.push(PatCompileTask::FinishRecord {
+                            fields_start: start,
+                            fields_len: len,
+                        });
+                        for &(_, p) in fields.iter().rev() {
+                            stack.push(PatCompileTask::Enter(p));
+                        }
+                    }
+                    PatNode::Variant {
+                        enum_id,
+                        tag,
+                        payload,
+                    } => {
+                        let enum_name = self.ir.str_arc(self.ir.enum_def(enum_id).name);
+                        let tag_arc = self.ir.str_arc(tag);
+                        match payload {
+                            Some(inner) => {
+                                stack.push(PatCompileTask::FinishVariant {
+                                    enum_name,
+                                    tag: tag_arc,
+                                });
+                                stack.push(PatCompileTask::Enter(inner));
+                            }
+                            None => {
+                                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                                nodes.push(PatRuleNode::Variant {
+                                    enum_name,
+                                    tag: tag_arc,
+                                    payload: None,
+                                });
+                                results.push(id);
+                            }
+                        }
+                    }
+                },
+                PatCompileTask::FinishCons => {
+                    let tr = results.pop().expect("cons tail");
+                    let hr = results.pop().expect("cons head");
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Cons(hr, tr));
+                    results.push(id);
                 }
-                PatRule::Tuple(rules)
-            }
-            PatKind::Record(fields) => {
-                let mut rules = Vec::with_capacity(fields.len());
-                for (name, p) in fields {
-                    rules.push((Arc::clone(name), self.compile_pat_rule(p)));
+                PatCompileTask::FinishSome => {
+                    let inner = results.pop().expect("some inner");
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Some(inner));
+                    results.push(id);
                 }
-                PatRule::Record(rules)
+                PatCompileTask::FinishTuple(len) => {
+                    let elems = results.split_off(results.len() - len);
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Tuple(elems));
+                    results.push(id);
+                }
+                PatCompileTask::FinishRecord {
+                    fields_start,
+                    fields_len,
+                } => {
+                    let field_ids = results.split_off(results.len() - fields_len as usize);
+                    let fields = self.ir.pat_field_slice(fields_start, fields_len);
+                    let mut rules = Vec::with_capacity(fields.len());
+                    for (&(name, _), sub) in fields.iter().zip(field_ids) {
+                        rules.push((self.ir.str_arc(name), sub));
+                    }
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Record(rules));
+                    results.push(id);
+                }
+                PatCompileTask::FinishVariant { enum_name, tag } => {
+                    let inner = results.pop().expect("variant payload");
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::Variant {
+                        enum_name,
+                        tag,
+                        payload: Some(inner),
+                    });
+                    results.push(id);
+                }
             }
-            PatKind::Variant {
-                enum_name,
-                tag,
-                payload,
-                ..
-            } => PatRule::Variant {
-                enum_name: Arc::clone(enum_name),
-                tag: Arc::clone(tag),
-                payload: payload
-                    .as_ref()
-                    .map(|inner| Box::new(self.compile_pat_rule(inner))),
+        }
+        let root_idx = results.pop().expect("pat rule root");
+        PatRule {
+            nodes,
+            root: root_idx,
+        }
+    }
+}
+
+enum CapTask {
+    Expr(ExprId),
+    BindPat(PatId),
+    EnterArm(PatId, ExprId),
+    Unbind(usize),
+}
+
+fn collect_lambda_captures(
+    ir: &IrArena,
+    root: ExprId,
+    bound: &mut BTreeSet<(StrId, SymbolOrigin)>,
+    outer_locals: &[(StrId, SymbolOrigin, u16)],
+    out: &mut Vec<(StrId, SymbolOrigin, u16)>,
+) {
+    let mut stack = vec![CapTask::Expr(root)];
+    let mut added_stack: Vec<(StrId, SymbolOrigin)> = Vec::new();
+    let mut pvars = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            CapTask::Unbind(mark) => {
+                while added_stack.len() > mark {
+                    let key = added_stack.pop().expect("added key");
+                    bound.remove(&key);
+                }
+            }
+            CapTask::BindPat(pat) => {
+                pvars.clear();
+                collect_pat_names(ir, pat, &mut pvars);
+                for &v in &pvars {
+                    if bound.insert(v) {
+                        added_stack.push(v);
+                    }
+                }
+            }
+            CapTask::EnterArm(pat, body) => {
+                let mark = added_stack.len();
+                pvars.clear();
+                collect_pat_names(ir, pat, &mut pvars);
+                for &v in &pvars {
+                    if bound.insert(v) {
+                        added_stack.push(v);
+                    }
+                }
+                stack.push(CapTask::Unbind(mark));
+                stack.push(CapTask::Expr(body));
+            }
+            CapTask::Expr(id) => match ir.expr(id) {
+                ExprNode::Var(name, origin) => {
+                    let key = (name, origin);
+                    if !bound.contains(&key)
+                        && !out.iter().any(|&(n, o, _)| n == name && o == origin)
+                    {
+                        if let Some(&(_, _, slot)) = outer_locals
+                            .iter()
+                            .rev()
+                            .find(|&&(n, o, _)| n == name && o == origin)
+                        {
+                            out.push((name, origin, slot));
+                        }
+                    }
+                }
+                ExprNode::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    stack.push(CapTask::Expr(else_br));
+                    stack.push(CapTask::Expr(then_br));
+                    stack.push(CapTask::Expr(cond));
+                }
+                ExprNode::Cond {
+                    clauses_start,
+                    clauses_len,
+                    default,
+                } => {
+                    stack.push(CapTask::Expr(default));
+                    let clauses = ir.expr_pair_slice(clauses_start, clauses_len);
+                    for &(test, result) in clauses.iter().rev() {
+                        stack.push(CapTask::Expr(result));
+                        stack.push(CapTask::Expr(test));
+                    }
+                }
+                ExprNode::Let {
+                    binds_start,
+                    binds_len,
+                    body,
+                }
+                | ExprNode::Loop {
+                    binds_start,
+                    binds_len,
+                    body,
+                } => {
+                    let mark = added_stack.len();
+                    stack.push(CapTask::Unbind(mark));
+                    stack.push(CapTask::Expr(body));
+                    let binds = ir.pat_expr_slice(binds_start, binds_len);
+                    for &(pat, val) in binds.iter().rev() {
+                        stack.push(CapTask::BindPat(pat));
+                        stack.push(CapTask::Expr(val));
+                    }
+                }
+                ExprNode::Match {
+                    scrutinee,
+                    arms_start,
+                    arms_len,
+                } => {
+                    let arms = ir.pat_expr_slice(arms_start, arms_len);
+                    for &(pat, body) in arms.iter().rev() {
+                        stack.push(CapTask::EnterArm(pat, body));
+                    }
+                    stack.push(CapTask::Expr(scrutinee));
+                }
+                ExprNode::Recover {
+                    body,
+                    arms_start,
+                    arms_len,
+                } => {
+                    let arms = ir.pat_expr_slice(arms_start, arms_len);
+                    for &(pat, arm_body) in arms.iter().rev() {
+                        stack.push(CapTask::EnterArm(pat, arm_body));
+                    }
+                    stack.push(CapTask::Expr(body));
+                }
+                ExprNode::Fail(inner) | ExprNode::Try(inner) => {
+                    stack.push(CapTask::Expr(inner));
+                }
+                ExprNode::Finally { body, cleanup } => {
+                    stack.push(CapTask::Expr(cleanup));
+                    stack.push(CapTask::Expr(body));
+                }
+                ExprNode::Call {
+                    args_start: start,
+                    args_len: len,
+                }
+                | ExprNode::List {
+                    elems_start: start,
+                    elems_len: len,
+                }
+                | ExprNode::Set {
+                    elems_start: start,
+                    elems_len: len,
+                }
+                | ExprNode::Tuple {
+                    elems_start: start,
+                    elems_len: len,
+                }
+                | ExprNode::Recur {
+                    args_start: start,
+                    args_len: len,
+                } => {
+                    for &item in ir.expr_slice(start, len).iter().rev() {
+                        stack.push(CapTask::Expr(item));
+                    }
+                }
+                ExprNode::Map {
+                    pairs_start,
+                    pairs_len,
+                } => {
+                    for &(k, v) in ir.expr_pair_slice(pairs_start, pairs_len).iter().rev() {
+                        stack.push(CapTask::Expr(v));
+                        stack.push(CapTask::Expr(k));
+                    }
+                }
+                ExprNode::Record {
+                    fields_start,
+                    fields_len,
+                } => {
+                    for &(_, v) in ir.field_expr_slice(fields_start, fields_len).iter().rev() {
+                        stack.push(CapTask::Expr(v));
+                    }
+                }
+                ExprNode::GetField { target, .. } => {
+                    stack.push(CapTask::Expr(target));
+                }
+                ExprNode::SetFields {
+                    target,
+                    updates_start,
+                    updates_len,
+                } => {
+                    for &(_, v) in ir.field_expr_slice(updates_start, updates_len).iter().rev() {
+                        stack.push(CapTask::Expr(v));
+                    }
+                    stack.push(CapTask::Expr(target));
+                }
+                ExprNode::UpdateField { target, func, .. } => {
+                    stack.push(CapTask::Expr(func));
+                    stack.push(CapTask::Expr(target));
+                }
+                ExprNode::Variant {
+                    payload: Some(inner),
+                    ..
+                } => {
+                    stack.push(CapTask::Expr(inner));
+                }
+                ExprNode::Lambda(lam_id) => {
+                    let def = ir.lambda(lam_id);
+                    let mark = added_stack.len();
+                    for p in ir.param_slice(def.params_start, def.params_len) {
+                        let key = (p.name, p.origin);
+                        if bound.insert(key) {
+                            added_stack.push(key);
+                        }
+                    }
+                    stack.push(CapTask::Unbind(mark));
+                    stack.push(CapTask::Expr(def.body));
+                }
+                _ => {}
             },
         }
     }
 }
 
-fn collect_lambda_captures(
-    e: &Expr,
-    bound: &mut BTreeSet<(Arc<str>, SymbolOrigin)>,
-    outer_locals: &[(Arc<str>, SymbolOrigin, u16)],
-    out: &mut Vec<(Arc<str>, SymbolOrigin, u16)>,
-) {
-    match &e.kind {
-        Kind::Var(name, origin) => {
-            let key = (Arc::clone(name), *origin);
-            if !bound.contains(&key) && !out.iter().any(|(n, o, _)| n == name && *o == *origin) {
-                if let Some((_, _, slot)) = outer_locals
-                    .iter()
-                    .rev()
-                    .find(|(n, o, _)| n == name && *o == *origin)
-                {
-                    out.push((Arc::clone(name), *origin, *slot));
+fn collect_pat_names(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolOrigin)>) {
+    let mut stack = vec![root];
+    while let Some(pat_id) = stack.pop() {
+        match ir.pat(pat_id) {
+            PatNode::Var(name, origin) => out.push((name, origin)),
+            PatNode::Cons(h, t) => {
+                stack.push(t);
+                stack.push(h);
+            }
+            PatNode::Some(inner) => stack.push(inner),
+            PatNode::Tuple { start, len } => {
+                for &p in ir.pat_slice(start, len).iter().rev() {
+                    stack.push(p);
                 }
             }
-        }
-        Kind::If(c, t, f) => {
-            collect_lambda_captures(c, bound, outer_locals, out);
-            collect_lambda_captures(t, bound, outer_locals, out);
-            collect_lambda_captures(f, bound, outer_locals, out);
-        }
-        Kind::Cond(clauses, default) => {
-            for (test, result) in clauses {
-                collect_lambda_captures(test, bound, outer_locals, out);
-                collect_lambda_captures(result, bound, outer_locals, out);
-            }
-            collect_lambda_captures(default, bound, outer_locals, out);
-        }
-        Kind::Let(binds, body) | Kind::Loop(binds, body) => {
-            let mut added = Vec::new();
-            for (pat, val) in binds {
-                collect_lambda_captures(val, bound, outer_locals, out);
-                let mut pvars = Vec::new();
-                collect_pat_names(pat, &mut pvars);
-                for v in pvars {
-                    if bound.insert(v.clone()) {
-                        added.push(v);
-                    }
+            PatNode::Record { start, len } => {
+                for &(_, p) in ir.pat_field_slice(start, len).iter().rev() {
+                    stack.push(p);
                 }
             }
-            collect_lambda_captures(body, bound, outer_locals, out);
-            for v in added {
-                bound.remove(&v);
-            }
+            PatNode::Variant {
+                payload: Some(inner),
+                ..
+            } => stack.push(inner),
+            _ => {}
         }
-        Kind::Match(scrut, arms) | Kind::Recover(scrut, arms) => {
-            collect_lambda_captures(scrut, bound, outer_locals, out);
-            for (pat, body) in arms {
-                let mut pvars = Vec::new();
-                collect_pat_names(pat, &mut pvars);
-                let mut added = Vec::new();
-                for v in pvars {
-                    if bound.insert(v.clone()) {
-                        added.push(v);
-                    }
-                }
-                collect_lambda_captures(body, bound, outer_locals, out);
-                for v in added {
-                    bound.remove(&v);
-                }
-            }
-        }
-        Kind::Fail(inner) | Kind::Try(inner) => {
-            collect_lambda_captures(inner, bound, outer_locals, out);
-        }
-        Kind::Finally(expr, cleanup) => {
-            collect_lambda_captures(expr, bound, outer_locals, out);
-            collect_lambda_captures(cleanup, bound, outer_locals, out);
-        }
-        Kind::Call(items)
-        | Kind::List(items)
-        | Kind::Set(items)
-        | Kind::Tuple(items)
-        | Kind::Recur(items) => {
-            for item in items {
-                collect_lambda_captures(item, bound, outer_locals, out);
-            }
-        }
-        Kind::Map(pairs) => {
-            for (k, v) in pairs {
-                collect_lambda_captures(k, bound, outer_locals, out);
-                collect_lambda_captures(v, bound, outer_locals, out);
-            }
-        }
-        Kind::Record(fields) => {
-            for (_, v) in fields {
-                collect_lambda_captures(v, bound, outer_locals, out);
-            }
-        }
-        Kind::GetField(rec, _) => {
-            collect_lambda_captures(rec, bound, outer_locals, out);
-        }
-        Kind::SetFields(rec, updates) => {
-            collect_lambda_captures(rec, bound, outer_locals, out);
-            for (_, v) in updates {
-                collect_lambda_captures(v, bound, outer_locals, out);
-            }
-        }
-        Kind::UpdateField(rec, _, func) => {
-            collect_lambda_captures(rec, bound, outer_locals, out);
-            collect_lambda_captures(func, bound, outer_locals, out);
-        }
-        Kind::Variant {
-            payload: Some(inner),
-            ..
-        } => {
-            collect_lambda_captures(inner, bound, outer_locals, out);
-        }
-        Kind::Lambda(def) => {
-            let mut added = Vec::new();
-            for p in &def.params {
-                let key = (Arc::clone(&p.name), p.origin);
-                if bound.insert(key.clone()) {
-                    added.push(key);
-                }
-            }
-            collect_lambda_captures(&def.body, bound, outer_locals, out);
-            for v in added {
-                bound.remove(&v);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_pat_names(pat: &Pat, out: &mut Vec<(Arc<str>, SymbolOrigin)>) {
-    match &pat.kind {
-        PatKind::Var(name, origin) => out.push((Arc::clone(name), *origin)),
-        PatKind::Cons(h, t) => {
-            collect_pat_names(h, out);
-            collect_pat_names(t, out);
-        }
-        PatKind::Some(inner) => collect_pat_names(inner, out),
-        PatKind::Tuple(pats) => {
-            for p in pats {
-                collect_pat_names(p, out);
-            }
-        }
-        PatKind::Record(fields) => {
-            for (_, p) in fields {
-                collect_pat_names(p, out);
-            }
-        }
-        PatKind::Variant {
-            payload: Some(inner),
-            ..
-        } => collect_pat_names(inner, out),
-        _ => {}
     }
 }
 
 #[cfg(test)]
 mod variant_bytecode_tests {
     use super::*;
-    use crate::ast::{Hint, Param};
     use crate::eval::{run, Program};
+    use crate::ir::{HintNode, LambdaNode, ParamNode};
     use crate::value::Value;
 
     fn pos() -> Pos {
@@ -1357,83 +2450,78 @@ mod variant_bytecode_tests {
     }
 
     #[test]
-    fn given_ast_with_variant_expr_and_pat_when_compiled_and_run_then_emits_variant_ops_and_matches(
-    ) {
-        let mut variants = BTreeMap::new();
-        variants.insert(Arc::from("Pending"), None);
-        variants.insert(Arc::from("Num"), Some(Hint::Int));
-        let variants = Arc::new(variants);
+    fn given_ir_with_variant_expr_and_pat_when_compiled_and_run_then_emits_variant_ops_and_matches()
+    {
+        let mut ir = IrArena::new();
+        let int_hint = ir.push_hint(HintNode::Int, pos());
+        let event_name = ir.intern_str("Event");
+        let pending_tag = ir.intern_str("Pending");
+        let num_tag = ir.intern_str("Num");
+        let enum_id = ir.push_enum(
+            event_name,
+            &[(pending_tag, None, pos()), (num_tag, Some(int_hint), pos())],
+        );
 
-        let scrut = Arc::new(Expr {
-            kind: Kind::Variant {
-                enum_name: Arc::from("Event"),
-                tag: Arc::from("Num"),
-                variants: Arc::clone(&variants),
-                payload: Some(Arc::new(Expr {
-                    kind: Kind::Var(Arc::from("x"), SymbolOrigin::User),
-                    pos: pos(),
-                })),
+        let x_str = ir.intern_str("x");
+        let n_str = ir.intern_str("n");
+        let x_expr = ir.push_expr(ExprNode::Var(x_str, SymbolOrigin::User), pos());
+        let scrut = ir.push_expr(
+            ExprNode::Variant {
+                enum_id,
+                tag: num_tag,
+                payload: Some(x_expr),
             },
+            pos(),
+        );
+        let p_pending = ir.push_pat(
+            PatNode::Variant {
+                enum_id,
+                tag: pending_tag,
+                payload: None,
+            },
+            pos(),
+        );
+        let e_zero = ir.push_expr(ExprNode::Int(0), pos());
+        let p_n = ir.push_pat(PatNode::Var(n_str, SymbolOrigin::User), pos());
+        let p_num = ir.push_pat(
+            PatNode::Variant {
+                enum_id,
+                tag: num_tag,
+                payload: Some(p_n),
+            },
+            pos(),
+        );
+        let e_n = ir.push_expr(ExprNode::Var(n_str, SymbolOrigin::User), pos());
+        let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(p_pending, e_zero), (p_num, e_n)]);
+        let match_expr = ir.push_expr(
+            ExprNode::Match {
+                scrutinee: scrut,
+                arms_start,
+                arms_len,
+            },
+            pos(),
+        );
+        let (params_start, params_len) = ir.push_params(&[ParamNode {
+            name: x_str,
+            origin: SymbolOrigin::User,
+            hint: Some(int_hint),
             pos: pos(),
-        });
-        let match_expr = Arc::new(Expr {
-            kind: Kind::Match(
-                scrut,
-                vec![
-                    (
-                        Pat {
-                            kind: PatKind::Variant {
-                                enum_name: Arc::from("Event"),
-                                tag: Arc::from("Pending"),
-                                variants: Arc::clone(&variants),
-                                payload: None,
-                            },
-                            pos: pos(),
-                        },
-                        Arc::new(Expr {
-                            kind: Kind::Int(0),
-                            pos: pos(),
-                        }),
-                    ),
-                    (
-                        Pat {
-                            kind: PatKind::Variant {
-                                enum_name: Arc::from("Event"),
-                                tag: Arc::from("Num"),
-                                variants: Arc::clone(&variants),
-                                payload: Some(Box::new(Pat {
-                                    kind: PatKind::Var(Arc::from("n"), SymbolOrigin::User),
-                                    pos: pos(),
-                                })),
-                            },
-                            pos: pos(),
-                        },
-                        Arc::new(Expr {
-                            kind: Kind::Var(Arc::from("n"), SymbolOrigin::User),
-                            pos: pos(),
-                        }),
-                    ),
-                ],
-            ),
-            pos: pos(),
-        });
-        let lambda = Arc::new(Lambda {
-            params: vec![Param {
-                name: Arc::from("x"),
-                origin: SymbolOrigin::User,
-                hint: Some(Hint::Int),
-                pos: pos(),
-            }],
+        }]);
+        let root = ir.push_lambda(LambdaNode {
+            params_start,
+            params_len,
             body: match_expr,
-            ret_hint: Some(Hint::Int),
+            ret_hint: Some(int_hint),
             pos: pos(),
         });
-        let partial = PartialArities::new();
+
         let chunks = compile_functions(
-            &[(Arc::from("f"), lambda)],
-            &partial,
+            &ir,
+            &[(Arc::from("f"), root)],
+            &PartialArities::new(),
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
+            &EffectfulPartials::new(),
             #[cfg(feature = "io")]
             &[],
             #[cfg(feature = "pipe")]
@@ -1449,14 +2537,15 @@ mod variant_bytecode_tests {
         )));
         assert!(chunks[0].code.iter().any(|op| matches!(
             op,
-            Op::TryMatch {
-                rule: PatRule::Variant {
-                    enum_name,
-                    tag,
-                    payload: Some(_),
-                },
-                ..
-            } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
+            Op::TryMatch { rule, .. }
+                if matches!(
+                    rule.root_node(),
+                    PatRuleNode::Variant {
+                        enum_name,
+                        tag,
+                        payload: Some(_),
+                    } if enum_name.as_ref() == "Event" && tag.as_ref() == "Num"
+                )
         )));
 
         let prog = Program::from_bytecode(
@@ -1470,5 +2559,280 @@ mod variant_bytecode_tests {
         );
         let (res, _) = run(&prog, vec![Value::Int(42)], 1000);
         assert_eq!(res.unwrap(), Value::Int(42));
+    }
+}
+
+#[cfg(test)]
+mod stack_safe_bytecode_tests {
+    use super::*;
+    use crate::eval::{run, Program};
+    use crate::ir::{LambdaNode, ParamNode};
+    use crate::value::Value;
+
+    const DEPTH: usize = 2000;
+
+    fn run_on_256kib<F: FnOnce() + Send + 'static>(f: F) {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(f)
+            .expect("spawn 256 KiB thread");
+        handle.join().expect("256 KiB thread should not overflow");
+    }
+
+    fn compile_and_run_single(ir: &IrArena, root: LambdaId, args: Vec<Value>) -> Value {
+        let chunks = compile_functions(
+            ir,
+            &[(Arc::from("f"), root)],
+            &PartialArities::new(),
+            &RecoverPatTypes::new(),
+            &EffectfulLambdas::new(),
+            &EffectfulPartials::new(),
+            #[cfg(feature = "io")]
+            &[],
+            #[cfg(feature = "pipe")]
+            &[],
+        );
+        let prog = Program::from_bytecode(
+            Arc::from("f"),
+            Arc::new(chunks),
+            0,
+            #[cfg(feature = "io")]
+            Vec::new(),
+            #[cfg(feature = "pipe")]
+            Vec::new(),
+        );
+        let (res, _) = run(&prog, args, 10_000_000);
+        res.expect("program should succeed")
+    }
+
+    #[test]
+    fn given_5000_binding_let_chain_when_declared_and_called_on_256kib_stack_then_succeeds() {
+        let mut binds = String::from("a 1");
+        for _ in 0..5000 {
+            binds.push_str(" a [a 0]");
+        }
+        let src = format!("(fn [] (let [{binds}] a))");
+        run_on_256kib(move || {
+            let f = crate::declare("let5000", &src).expect("declare let5000 on 256 KiB stack");
+            let out = f.call(&[], &crate::Limits::unbounded(10_000_000));
+            assert!(out.result.is_ok(), "call failed: {:?}", out.result);
+        });
+    }
+
+    #[test]
+    fn given_deep_nested_if_when_compiled_and_run_on_256kib_stack_then_succeeds() {
+        run_on_256kib(|| {
+            let pos = Pos { line: 1, col: 1 };
+            let mut ir = IrArena::new();
+            let flag = ir.intern_str("flag");
+            let x = ir.intern_str("x");
+            let mut body = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+            for _ in 0..DEPTH {
+                let cond = ir.push_expr(ExprNode::Var(flag, SymbolOrigin::User), pos);
+                let alt = ir.push_expr(ExprNode::Int(0), pos);
+                body = ir.push_expr(
+                    ExprNode::If {
+                        cond,
+                        then_br: body,
+                        else_br: alt,
+                    },
+                    pos,
+                );
+            }
+            let (params_start, params_len) = ir.push_params(&[
+                ParamNode {
+                    name: flag,
+                    origin: SymbolOrigin::User,
+                    hint: None,
+                    pos,
+                },
+                ParamNode {
+                    name: x,
+                    origin: SymbolOrigin::User,
+                    hint: None,
+                    pos,
+                },
+            ]);
+            let root = ir.push_lambda(LambdaNode {
+                params_start,
+                params_len,
+                body,
+                ret_hint: None,
+                pos,
+            });
+            let v = compile_and_run_single(&ir, root, vec![Value::Bool(true), Value::Int(77)]);
+            assert_eq!(v, Value::Int(77));
+        });
+    }
+
+    #[test]
+    fn given_deep_nested_let_and_match_and_pat_when_compiled_and_run_on_256kib_stack_then_succeeds()
+    {
+        run_on_256kib(|| {
+            let pos = Pos { line: 1, col: 1 };
+            let mut ir = IrArena::new();
+            let x = ir.intern_str("x");
+            let mut body = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+            for _ in 0..DEPTH {
+                let pat = ir.push_pat(PatNode::Var(x, SymbolOrigin::User), pos);
+                let val = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+                let (binds_start, binds_len) = ir.push_pat_expr_slice(&[(pat, val)]);
+                body = ir.push_expr(
+                    ExprNode::Let {
+                        binds_start,
+                        binds_len,
+                        body,
+                    },
+                    pos,
+                );
+            }
+            let mut deep_pat = ir.push_pat(PatNode::Var(x, SymbolOrigin::User), pos);
+            let mut deep_val = Value::Int(99);
+            for _ in 0..DEPTH {
+                let (start, len) = ir.push_pat_slice(&[deep_pat]);
+                deep_pat = ir.push_pat(PatNode::Tuple { start, len }, pos);
+                deep_val = Value::tuple(vec![deep_val]);
+            }
+            let scrut = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+            let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(deep_pat, body)]);
+            let match_expr = ir.push_expr(
+                ExprNode::Match {
+                    scrutinee: scrut,
+                    arms_start,
+                    arms_len,
+                },
+                pos,
+            );
+            let (params_start, params_len) = ir.push_params(&[ParamNode {
+                name: x,
+                origin: SymbolOrigin::User,
+                hint: None,
+                pos,
+            }]);
+            let root = ir.push_lambda(LambdaNode {
+                params_start,
+                params_len,
+                body: match_expr,
+                ret_hint: None,
+                pos,
+            });
+            let v = compile_and_run_single(&ir, root, vec![deep_val]);
+            assert_eq!(v, Value::Int(99));
+        });
+    }
+
+    #[test]
+    fn given_deep_nested_lambdas_with_capture_when_compiled_on_256kib_stack_then_succeeds() {
+        run_on_256kib(|| {
+            let pos = Pos { line: 1, col: 1 };
+            let mut ir = IrArena::new();
+            let x = ir.intern_str("x");
+            let mut body = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+            for _ in 0..500 {
+                let lam = ir.push_lambda(LambdaNode {
+                    params_start: 0,
+                    params_len: 0,
+                    body,
+                    ret_hint: None,
+                    pos,
+                });
+                body = ir.push_expr(ExprNode::Lambda(lam), pos);
+            }
+            let (params_start, params_len) = ir.push_params(&[ParamNode {
+                name: x,
+                origin: SymbolOrigin::User,
+                hint: None,
+                pos,
+            }]);
+            let root = ir.push_lambda(LambdaNode {
+                params_start,
+                params_len,
+                body,
+                ret_hint: None,
+                pos,
+            });
+            let chunks = compile_functions(
+                &ir,
+                &[(Arc::from("nested_fn"), root)],
+                &PartialArities::new(),
+                &RecoverPatTypes::new(),
+                &EffectfulLambdas::new(),
+                &EffectfulPartials::new(),
+                #[cfg(feature = "io")]
+                &[],
+                #[cfg(feature = "pipe")]
+                &[],
+            );
+            assert_eq!(chunks.len(), 501);
+        });
+    }
+
+    #[test]
+    fn given_deep_nested_loop_record_recover_const_when_compiled_and_run_on_256kib_stack_then_succeeds(
+    ) {
+        run_on_256kib(|| {
+            let pos = Pos { line: 1, col: 1 };
+            let mut ir = IrArena::new();
+            let x = ir.intern_str("x");
+            let fld = ir.intern_str("a");
+
+            let mut rec_expr = ir.push_expr(ExprNode::Int(5), pos);
+            for _ in 0..DEPTH {
+                let (fields_start, fields_len) = ir.push_field_expr_slice(&[(fld, rec_expr)]);
+                rec_expr = ir.push_expr(
+                    ExprNode::Record {
+                        fields_start,
+                        fields_len,
+                    },
+                    pos,
+                );
+            }
+            for _ in 0..DEPTH {
+                rec_expr = ir.push_expr(
+                    ExprNode::GetField {
+                        target: rec_expr,
+                        field: fld,
+                    },
+                    pos,
+                );
+            }
+
+            let mut body = rec_expr;
+            for _ in 0..500 {
+                let pat = ir.push_pat(PatNode::Wild, pos);
+                let arm_val = ir.push_expr(ExprNode::Int(0), pos);
+                let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(pat, arm_val)]);
+                body = ir.push_expr(
+                    ExprNode::Recover {
+                        body,
+                        arms_start,
+                        arms_len,
+                    },
+                    pos,
+                );
+            }
+            for _ in 0..500 {
+                let pat = ir.push_pat(PatNode::Var(x, SymbolOrigin::User), pos);
+                let init = ir.push_expr(ExprNode::Int(1), pos);
+                let (binds_start, binds_len) = ir.push_pat_expr_slice(&[(pat, init)]);
+                body = ir.push_expr(
+                    ExprNode::Loop {
+                        binds_start,
+                        binds_len,
+                        body,
+                    },
+                    pos,
+                );
+            }
+            let root = ir.push_lambda(LambdaNode {
+                params_start: 0,
+                params_len: 0,
+                body,
+                ret_hint: None,
+                pos,
+            });
+            let v = compile_and_run_single(&ir, root, vec![]);
+            assert_eq!(v, Value::Int(5));
+        });
     }
 }

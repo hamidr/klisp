@@ -1,142 +1,29 @@
-use crate::ast::{Expr, Kind, Lambda, Pat, PatKind};
 use crate::eval::{run, Program, Stop};
-use crate::ir::{ExprId, ExprNode, IrArena, LambdaId, LambdaNode, ParamNode, PatId, PatNode};
+use crate::ir::{IrArena, LambdaId};
 use crate::lower::TypeAliases;
-use crate::testkit::*;
-use crate::typer::{check_lambda, Inferred, PartialArities, TypeError};
+use crate::testkit::IrBuilder;
+use crate::typer::{
+    check_lambda, EffectfulLambdas, EffectfulPartials, Inferred, PartialArities, RecoverPatTypes,
+    TypeError,
+};
 use crate::types::TypeId;
 use crate::value::Value;
 use std::sync::Arc;
 
-fn pat_to_ir(pat: &Pat, ir: &mut IrArena) -> PatId {
-    let node = match &pat.kind {
-        PatKind::Wild => PatNode::Wild,
-        PatKind::Var(name, origin) => PatNode::Var(ir.intern_str(name), *origin),
-        PatKind::Int(n) => PatNode::Int(*n),
-        PatKind::Bool(b) => PatNode::Bool(*b),
-        PatKind::Text(s) => PatNode::Text(ir.intern_str(s)),
-        PatKind::Char(c) => PatNode::Char(*c),
-        PatKind::Unit => PatNode::Unit,
-        PatKind::EmptyList => PatNode::EmptyList,
-        PatKind::Cons(a, b) => {
-            let a = pat_to_ir(a, ir);
-            let b = pat_to_ir(b, ir);
-            PatNode::Cons(a, b)
-        }
-        PatKind::Nil => PatNode::Nil,
-        PatKind::Some(inner) => {
-            let inner = pat_to_ir(inner, ir);
-            PatNode::Some(inner)
-        }
-        PatKind::Tuple(ps) => {
-            let ids: Vec<PatId> = ps.iter().map(|p| pat_to_ir(p, ir)).collect();
-            let (start, len) = ir.push_pat_slice(&ids);
-            PatNode::Tuple { start, len }
-        }
-        _ => panic!("unsupported test pat"),
-    };
-    ir.push_pat(node, pat.pos)
+struct TestProg {
+    name: String,
+    ir: IrArena,
+    root: LambdaId,
+    program: Program,
 }
 
-fn expr_to_ir(e: &Expr, ir: &mut IrArena) -> ExprId {
-    let node = match &e.kind {
-        Kind::Int(n) => ExprNode::Int(*n),
-        Kind::Float(f) => ExprNode::Float(f.to_bits()),
-        Kind::Bool(b) => ExprNode::Bool(*b),
-        Kind::Text(s) => ExprNode::Text(ir.intern_str(s)),
-        Kind::Char(c) => ExprNode::Char(*c),
-        Kind::Unit => ExprNode::Unit,
-        Kind::Nil => ExprNode::Nil,
-        Kind::Var(s, o) => ExprNode::Var(ir.intern_str(s), *o),
-        Kind::If(c, t, f) => {
-            let cond = expr_to_ir(c, ir);
-            let then_br = expr_to_ir(t, ir);
-            let else_br = expr_to_ir(f, ir);
-            ExprNode::If {
-                cond,
-                then_br,
-                else_br,
-            }
-        }
-        Kind::Let(binds, body) => {
-            let pairs: Vec<(PatId, ExprId)> = binds
-                .iter()
-                .map(|(p, v)| (pat_to_ir(p, ir), expr_to_ir(v, ir)))
-                .collect();
-            let (binds_start, binds_len) = ir.push_pat_expr_slice(&pairs);
-            let body = expr_to_ir(body, ir);
-            ExprNode::Let {
-                binds_start,
-                binds_len,
-                body,
-            }
-        }
-        Kind::Call(items) => {
-            let ids: Vec<ExprId> = items.iter().map(|i| expr_to_ir(i, ir)).collect();
-            let (args_start, args_len) = ir.push_expr_slice(&ids);
-            ExprNode::Call {
-                args_start,
-                args_len,
-            }
-        }
-        Kind::List(items) => {
-            let ids: Vec<ExprId> = items.iter().map(|i| expr_to_ir(i, ir)).collect();
-            let (elems_start, elems_len) = ir.push_expr_slice(&ids);
-            ExprNode::List {
-                elems_start,
-                elems_len,
-            }
-        }
-        Kind::Match(scrut, arms) => {
-            let scrutinee = expr_to_ir(scrut, ir);
-            let pairs: Vec<(PatId, ExprId)> = arms
-                .iter()
-                .map(|(p, b)| (pat_to_ir(p, ir), expr_to_ir(b, ir)))
-                .collect();
-            let (arms_start, arms_len) = ir.push_pat_expr_slice(&pairs);
-            ExprNode::Match {
-                scrutinee,
-                arms_start,
-                arms_len,
-            }
-        }
-        Kind::Lambda(lam) => ExprNode::Lambda(lambda_to_ir(lam, ir)),
-        _ => panic!("unsupported test expr"),
-    };
-    ir.push_expr(node, e.pos)
-}
-
-fn lambda_to_ir(lam: &Lambda, ir: &mut IrArena) -> LambdaId {
-    let params: Vec<ParamNode> = lam
-        .params
-        .iter()
-        .map(|p| ParamNode {
-            name: ir.intern_str(&p.name),
-            origin: p.origin,
-            hint: None,
-            pos: p.pos,
-        })
-        .collect();
-    let (params_start, params_len) = ir.push_params(&params);
-    let body = expr_to_ir(&lam.body, ir);
-    ir.push_lambda(LambdaNode {
-        params_start,
-        params_len,
-        body,
-        ret_hint: None,
-        pos: lam.pos,
-    })
-}
-
-fn check_program(p: &(String, Arc<Lambda>, Program)) -> Result<Inferred, TypeError> {
-    let mut ir = IrArena::new();
-    let root = lambda_to_ir(&p.1, &mut ir);
+fn check_program(p: &TestProg) -> Result<Inferred, TypeError> {
     let aliases = TypeAliases::new();
     check_lambda(
-        &ir,
+        &p.ir,
         &aliases,
-        &p.0,
-        root,
+        &p.name,
+        p.root,
         #[cfg(feature = "io")]
         &[],
         #[cfg(feature = "pipe")]
@@ -144,23 +31,30 @@ fn check_program(p: &(String, Arc<Lambda>, Program)) -> Result<Inferred, TypeErr
     )
 }
 
-fn program(name: &str, lambda: Arc<Lambda>) -> (String, Arc<Lambda>, Program) {
+fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {
     let prog = Program::new_single(
         Arc::from(name),
-        &lambda,
+        &ir,
+        root,
         &PartialArities::new(),
-        &crate::typer::RecoverPatTypes::new(),
-        &crate::typer::EffectfulLambdas::new(),
+        &RecoverPatTypes::new(),
+        &EffectfulLambdas::new(),
+        &EffectfulPartials::new(),
         #[cfg(feature = "io")]
         Vec::new(),
         #[cfg(feature = "pipe")]
         Vec::new(),
     );
-    (name.to_string(), lambda, prog)
+    TestProg {
+        name: name.to_string(),
+        ir,
+        root,
+        program: prog,
+    }
 }
 
-fn eval(p: &(String, Arc<Lambda>, Program), args: Vec<Value>) -> Result<Value, Stop> {
-    run(&p.2, args, 10_000_000).0
+fn eval(p: &TestProg, args: Vec<Value>) -> Result<Value, Stop> {
+    run(&p.program, args, 10_000_000).0
 }
 
 fn as_int(v: Result<Value, Stop>) -> i64 {
@@ -173,7 +67,12 @@ fn as_int(v: Result<Value, Stop>) -> i64 {
 
 #[test]
 fn given_an_arithmetic_lambda_when_typed_then_signature_is_int_to_int() {
-    let p = program("f", lam(&["n"], op("+", vec![var("n"), int(1)])));
+    let mut b = IrBuilder::new();
+    let n = b.var("n");
+    let one = b.int(1);
+    let body = b.op("+", vec![n, one]);
+    let root = b.lam(&["n"], body);
+    let p = program("f", b.ir, root);
     let sig = check_program(&p).unwrap();
     assert_eq!(sig.params, vec![TypeId::INT]);
     assert_eq!(sig.ret, TypeId::INT);
@@ -181,29 +80,36 @@ fn given_an_arithmetic_lambda_when_typed_then_signature_is_int_to_int() {
 
 #[test]
 fn given_an_arithmetic_lambda_when_called_then_it_computes() {
-    let p = program(
-        "f",
-        lam(
-            &["a", "b"],
-            op("+", vec![var("a"), op("*", vec![var("b"), int(2)])]),
-        ),
-    );
+    let mut b = IrBuilder::new();
+    let va = b.var("a");
+    let vb = b.var("b");
+    let two = b.int(2);
+    let mul = b.op("*", vec![vb, two]);
+    let body = b.op("+", vec![va, mul]);
+    let root = b.lam(&["a", "b"], body);
+    let p = program("f", b.ir, root);
     check_program(&p).unwrap();
     assert_eq!(as_int(eval(&p, vec![Value::Int(3), Value::Int(4)])), 11);
 }
 
 #[test]
 fn given_a_self_recursive_tail_loop_when_run_100000_times_then_it_does_not_grow_the_stack() {
-    let body = iff(
-        op("=", vec![var("n"), int(0)]),
-        var("acc"),
-        call(vec![
-            var("loop"),
-            op("-", vec![var("n"), int(1)]),
-            op("+", vec![var("acc"), var("n")]),
-        ]),
-    );
-    let p = program("loop", lam(&["n", "acc"], body));
+    let mut b = IrBuilder::new();
+    let n1 = b.var("n");
+    let zero = b.int(0);
+    let cond = b.op("=", vec![n1, zero]);
+    let acc1 = b.var("acc");
+    let loop_v = b.var("loop");
+    let n2 = b.var("n");
+    let one = b.int(1);
+    let dec = b.op("-", vec![n2, one]);
+    let acc2 = b.var("acc");
+    let n3 = b.var("n");
+    let add = b.op("+", vec![acc2, n3]);
+    let rec = b.call(vec![loop_v, dec, add]);
+    let body = b.iff(cond, acc1, rec);
+    let root = b.lam(&["n", "acc"], body);
+    let p = program("loop", b.ir, root);
     check_program(&p).unwrap();
     assert_eq!(
         as_int(eval(&p, vec![Value::Int(100_000), Value::Int(0)])),
@@ -213,44 +119,68 @@ fn given_a_self_recursive_tail_loop_when_run_100000_times_then_it_does_not_grow_
 
 #[test]
 fn given_branches_of_different_types_when_typed_then_the_error_names_both() {
-    let p = program("f", lam(&["x"], iff(var("x"), int(1), text("a"))));
+    let mut b = IrBuilder::new();
+    let x = b.var("x");
+    let one = b.int(1);
+    let a = b.text("a");
+    let body = b.iff(x, one, a);
+    let root = b.lam(&["x"], body);
+    let p = program("f", b.ir, root);
     let err = check_program(&p).unwrap_err();
     assert_eq!(err.msg, "expected int, found text");
 }
 
 #[test]
 fn given_a_non_bool_condition_when_typed_then_it_is_refused() {
-    let p = program("f", lam(&["x"], iff(int(1), var("x"), var("x"))));
+    let mut b = IrBuilder::new();
+    let one = b.int(1);
+    let x1 = b.var("x");
+    let x2 = b.var("x");
+    let body = b.iff(one, x1, x2);
+    let root = b.lam(&["x"], body);
+    let p = program("f", b.ir, root);
     let err = check_program(&p).unwrap_err();
     assert_eq!(err.msg, "expected bool, found int");
 }
 
 #[test]
 fn given_an_unknown_symbol_when_typed_then_the_error_names_it() {
-    let p = program("f", lam(&["x"], op("frobnicate", vec![var("x")])));
+    let mut b = IrBuilder::new();
+    let x = b.var("x");
+    let body = b.op("frobnicate", vec![x]);
+    let root = b.lam(&["x"], body);
+    let p = program("f", b.ir, root);
     let err = check_program(&p).unwrap_err();
     assert_eq!(err.msg, "unknown symbol `frobnicate`");
 }
 
 #[test]
 fn given_a_wrong_arity_call_when_typed_then_it_is_refused() {
-    let p = program("f", lam(&["x"], op("+", vec![var("x")])));
+    let mut b = IrBuilder::new();
+    let x = b.var("x");
+    let body = b.op("+", vec![x]);
+    let root = b.lam(&["x"], body);
+    let p = program("f", b.ir, root);
     assert!(check_program(&p).is_err());
 }
 
 #[test]
 fn given_a_match_on_a_list_when_run_then_it_walks_the_list() {
-    let body = matches(
-        var("xs"),
-        vec![
-            (pnil_list(), int(0)),
-            (
-                pcons(pwild(), pvar("rest")),
-                op("+", vec![int(1), call(vec![var("len"), var("rest")])]),
-            ),
-        ],
-    );
-    let p = program("len", lam(&["xs"], body));
+    let mut b = IrBuilder::new();
+    let xs = b.var("xs");
+    let pnil = b.pnil_list();
+    let zero = b.int(0);
+    let pw = b.pwild();
+    let prest = b.pvar("rest");
+    let pc = b.pcons(pw, prest);
+    let one = b.int(1);
+    let len_v = b.var("len");
+    let rest_v = b.var("rest");
+    let rec = b.call(vec![len_v, rest_v]);
+    let arm2 = b.op("+", vec![one, rec]);
+    let body = b.matches(xs, vec![(pnil, zero), (pc, arm2)]);
+    let root = b.lam(&["xs"], body);
+    let p = program("len", b.ir, root);
     check_program(&p).unwrap();
     let xs = Value::List(crate::value::ListVal::new(vec![
         Value::Int(7),
@@ -262,61 +192,85 @@ fn given_a_match_on_a_list_when_run_then_it_walks_the_list() {
 
 #[test]
 fn given_a_match_without_a_catch_all_when_typed_then_it_is_refused() {
-    let body = matches(var("xs"), vec![(pcons(pwild(), pwild()), int(1))]);
-    let p = program("f", lam(&["xs"], body));
+    let mut b = IrBuilder::new();
+    let xs = b.var("xs");
+    let pw1 = b.pwild();
+    let pw2 = b.pwild();
+    let pc = b.pcons(pw1, pw2);
+    let one = b.int(1);
+    let body = b.matches(xs, vec![(pc, one)]);
+    let root = b.lam(&["xs"], body);
+    let p = program("f", b.ir, root);
     let err = check_program(&p).unwrap_err();
     assert_eq!(err.msg, "match is not exhaustive: add a `_` arm");
 }
 
 #[test]
 fn given_map_fold_and_filter_when_run_then_closures_apply_per_element() {
-    let xs = list(vec![int(1), int(2), int(3), int(4)]);
-    let doubled = op(
-        "map",
-        vec![lambda_expr(&["x"], op("*", vec![var("x"), int(2)])), xs],
-    );
-    let evens_of_doubled = op(
-        "filter",
-        vec![
-            lambda_expr(&["x"], op(">", vec![var("x"), int(4)])),
-            doubled,
-        ],
-    );
-    let body = op("fold", vec![var("+"), int(0), evens_of_doubled]);
-    let p = program("f", lam(&[], body));
+    let mut b = IrBuilder::new();
+    let i1 = b.int(1);
+    let i2 = b.int(2);
+    let i3 = b.int(3);
+    let i4 = b.int(4);
+    let xs = b.list(vec![i1, i2, i3, i4]);
+    let x1 = b.var("x");
+    let two = b.int(2);
+    let mul = b.op("*", vec![x1, two]);
+    let f1 = b.lambda_expr(&["x"], mul);
+    let doubled = b.op("map", vec![f1, xs]);
+    let x2 = b.var("x");
+    let four = b.int(4);
+    let gt = b.op(">", vec![x2, four]);
+    let f2 = b.lambda_expr(&["x"], gt);
+    let evens_of_doubled = b.op("filter", vec![f2, doubled]);
+    let plus = b.var("+");
+    let zero = b.int(0);
+    let body = b.op("fold", vec![plus, zero, evens_of_doubled]);
+    let root = b.lam(&[], body);
+    let p = program("f", b.ir, root);
     check_program(&p).unwrap();
     assert_eq!(as_int(eval(&p, vec![])), 14);
 }
 
 #[test]
 fn given_let_when_run_then_the_binding_is_visible_in_the_body() {
-    let body = let1(
-        "m",
-        op("*", vec![var("x"), int(3)]),
-        op("+", vec![var("m"), var("m")]),
-    );
-    let p = program("f", lam(&["x"], body));
+    let mut b = IrBuilder::new();
+    let x = b.var("x");
+    let three = b.int(3);
+    let mul = b.op("*", vec![x, three]);
+    let m1 = b.var("m");
+    let m2 = b.var("m");
+    let add = b.op("+", vec![m1, m2]);
+    let body = b.let1("m", mul, add);
+    let root = b.lam(&["x"], body);
+    let p = program("f", b.ir, root);
     check_program(&p).unwrap();
     assert_eq!(as_int(eval(&p, vec![Value::Int(5)])), 30);
 }
 
 #[test]
 fn given_a_never_ending_loop_when_run_then_it_stops_on_fuel() {
-    let body = call(vec![var("spin"), var("n")]);
-    let p = program("spin", lam(&["n"], body));
+    let mut b = IrBuilder::new();
+    let spin = b.var("spin");
+    let n = b.var("n");
+    let body = b.call(vec![spin, n]);
+    let root = b.lam(&["n"], body);
+    let p = program("spin", b.ir, root);
     check_program(&p).unwrap();
-    let (result, used) = run(&p.2, vec![Value::Int(1)], 1_000);
+    let (result, used) = run(&p.program, vec![Value::Int(1)], 1_000);
     assert!(matches!(result, Err(Stop::Fuel)));
     assert_eq!(used, 1_000);
 }
 
 #[test]
 fn given_text_chars_and_str_when_composed_then_text_round_trips() {
-    let body = op(
-        "str",
-        vec![op("reverse", vec![op("chars", vec![var("s")])])],
-    );
-    let p = program("f", lam(&["s"], body));
+    let mut b = IrBuilder::new();
+    let s = b.var("s");
+    let cs = b.op("chars", vec![s]);
+    let rev = b.op("reverse", vec![cs]);
+    let body = b.op("str", vec![rev]);
+    let root = b.lam(&["s"], body);
+    let p = program("f", b.ir, root);
     let sig = check_program(&p).unwrap();
     assert_eq!(sig.ret, TypeId::TEXT);
     let out = eval(&p, vec![Value::text("abc")]);

@@ -1816,12 +1816,8 @@ fn given_strict_lowering_when_unknown_hint_or_variant_pattern_appears_then_still
     ] {
         let form = parsed(source);
         assert!(
-            crate::lower::lower_form_with_aliases(
-                &form,
-                &aliases,
-                crate::lower::Reservation::none(),
-            )
-            .is_err(),
+            crate::lower::lower_form_to_ir(&form, &aliases, crate::lower::Reservation::none(),)
+                .is_err(),
             "expected strict lowering to reject `{source}`"
         );
     }
