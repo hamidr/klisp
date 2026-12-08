@@ -5,7 +5,7 @@ status: implementing
 date: 2026-12-08
 status_date: 2026-12-08
 summary: Move compiler trees to arenas, intern types, walk public trees on one engine, classify the remaining cycles
-depends_on: [ADR-003, ADR-014, ADR-022, ADR-031]
+depends_on: [ADR-003, ADR-014, ADR-018, ADR-022, ADR-031]
 supersedes: []
 superseded_by: []
 ---
@@ -14,7 +14,7 @@ superseded_by: []
 
 ## Context
 
-klisp stores everything the input shapes as owned trees: `Type` holds
+As of 5325d74, before this ADR's tasks, klisp stores everything the input shapes as owned trees: `Type` holds
 `Box<Type>` and derives `Clone`, `PartialEq` and `Debug` (`src/types.rs:172`),
 patterns hold `Box<Pat>` (`src/ast.rs:376`), `Syntax` holds `Box<Syntax>`
 and `Vec<Syntax>` (`src/syntax.rs:417-423`), and `Value` holds `Arc`
@@ -118,15 +118,21 @@ depend on it.
    engine (`src/traverse.rs`) walks them on a heap stack with enter and exit
    events. Their `Drop` hands uniquely owned children to a per-thread drain
    on that engine, with a frame-local walk when the drain is gone at thread
-   exit; `Clone`, equality, ordering, hashing, `Display`, `Debug`, EDN encode
-   and decode and size accounting run on it too. The reader and every walk
+   exit; `Clone`, equality, `Display`, `Debug`, EDN encode and decode and
+   size accounting run on it too (none of these types implements `Ord` or
+   `Hash`). The reader and every walk
    reachable from `call`, `step*` or the value API are iterative: runtime
    pattern matching and value sizing (`src/eval.rs`), argument checks
-   (`src/signature.rs`) and io checks (`src/io.rs`). `Value` implementing
+   (`src/signature.rs`) and io checks (`src/io.rs`). The public `CommandType`
+   (`src/io.rs:21`, children in `Box` and `Vec`) is the same kind of tree and
+   gets the same treatment, and `klisp-capi`'s internal `TypeNode`
+   (`klisp-capi/src/type_node.rs:17`), which cannot reach the core's private
+   engine, frees and renders on its own work list. `Value` implementing
    `Drop` forbids moving payloads out by pattern, so `into_list`,
    `into_record`, `into_map` and `into_set` give hosts a by-value path.
 5. **Stored text drops its nesting check.** Journal, artifact, IO cache and
    value text keep byte limits only; `max_nesting` stays a source-text rule.
+   ADR-011's flat pipe encoding no longer leans on the 100-level read cap.
    `ValueTextError::TooDeep` and the C `max_nesting` parameter of
    `klisp_value_from_edn_with` go, in the same 0.x minor release, with an
    upgrading entry and a `KLISP_ABI_VERSION` bump. Decoded values may now be
@@ -140,18 +146,23 @@ depend on it.
    itself, so a cycle is allowed only in a named class with a proven bound:
    **drop-glue**, the generated drop of a public tree whose `Drop` empties
    uniquely owned children onto the engine (`Value`, `Syntax`,
-   `BoundaryType`); and **std-log**, std sort and `imbl` B-tree recursion,
+   `BoundaryType`, `CommandType`); and **std-log**, std sort and `imbl` B-tree recursion,
    whose depth is logarithmic in the input. Each class names the deep test
    that proves its bound. The gate fails on any unclassified cycle, on a new
    member joining a classified cycle, on new indirect-call sites and on new
    address-taken functions.
 7. **A designed stack constant.** With no unbounded recursion left, the
    stack a call needs is the longest call chain plus the classified bounds.
-   `KLISP_MIN_STACK_BYTES` becomes the peak measured across the deep-input
-   shapes in debug, release and ASan builds, doubled, and published only if
-   the full suite and G2 pass at exactly that size. The change that ships it
-   amends ADR-031 Decision 4 and the constant's doc comment, so ADR-031 never
-   describes behaviour that is not built.
+   `KLISP_MIN_STACK_BYTES` covers release builds, which hosts ship: it is the
+   peak measured across the deep-input shapes in a release build, found by
+   bisecting thread stack sizes as ADR-031 T15 did, doubled, and published
+   only if the full suite and G2 pass at exactly that size. Debug and ASan
+   builds need larger stacks (ASan frames run about 7x larger); their
+   multipliers are measured the same way and published beside the constant
+   in `klisp.h` and the guides, and G2 runs them at the constant times their
+   multiplier. The change that ships it amends ADR-031 Decision 4 and the
+   constant's doc comment, so ADR-031 never describes behaviour that is not
+   built.
 
 ### Rejected alternatives
 
@@ -167,8 +178,8 @@ depend on it.
 - Deferred frees to reach zero cycles: frees happen late and whatever is
   queued at thread exit leaks.
 - `Drop` on wrapper types instead of on `Value`: breaks every `Option`,
-  `Tuple`, `Record` and `Map` pattern and constructor (about 70 sites outside
-  core in this repository) and the static cycle stays.
+  `Tuple`, `Record` and `Map` pattern and constructor (217 sites in this
+  repository, 35 outside core) and the static cycle stays.
 - A runtime heap with handles and garbage collection for `Value`: breaks
   every host and takes months.
 - Depth limits only: makes deep but honest programs errors; the user chose
@@ -197,8 +208,11 @@ depend on it.
   `-Z emit-stack-sizes`: a per-architecture analyzer that breaks across LLVM
   versions, or a nightly dependency, for a constant that measurement already
   sets with a margin.
-- A 1 MiB budget: above the 512 KiB macOS secondary-thread default, so hosts
-  on default threads would break the contract.
+- One constant valid for every build, set by the ASan peak: release hosts
+  would reserve several times what they need, likely above the 512 KiB
+  macOS secondary-thread default.
+- Separate constants per build: more API, and a C host would have to know
+  how its `libklisp` was built to pick one.
 
 ## Consequences
 
@@ -211,7 +225,7 @@ depend on it.
   reference or through `into_*`), and stored-text decoders lose
   `max_nesting` and `TooDeep`; C hosts recompile against the new ABI
   version.
-- Drop-glue cycles of `Value`, `Syntax` and `BoundaryType` stay in the call
+- Drop-glue cycles of `Value`, `Syntax`, `BoundaryType` and `CommandType` stay in the call
   graph permanently; their safety rests on their deep tests, with G7 fuzzing
   as the backstop. The gate keeps their membership from growing.
 - Everything runs on the calling thread; the include loader keeps ADR-031
@@ -232,7 +246,8 @@ depend on it.
 - G2 Deep inputs: a test suite declares, calls, encodes, decodes and drops
   each Demand shape at 100,000 levels (let, alias and include chains, nested
   values, patterns, journal, artifact, cache and value text) on a thread of
-  exactly `KLISP_MIN_STACK_BYTES`, in debug, release and ASan, with no abort;
+  exactly `KLISP_MIN_STACK_BYTES` in release, and of exactly that times the
+  published multiplier in debug and ASan, with no abort;
   the `.min_stack` ctest runs of ADR-031 pass.
 - G3 Exponential shapes: the 592-byte alias doubling and a 64 KiB `let`
   doubling each finish declare in under 1 s and 100 MB peak RSS, compiled or
@@ -248,8 +263,8 @@ depend on it.
 - G6 No regression: `scripts/gates.sh` (fmt, clippy, tests with all and zero
   features, klisp-spec) and the klisp-capi ctest pass; the declare cases in
   `benches/function_cost.rs` (extended with type-heavy declarations), and the
-  `step_replay` bench, regress by at most 10% against a criterion baseline
-  saved on `main` before the type port.
+  `step_replay` bench, regress by at most 10% against the criterion baseline
+  `adr032-before`, saved on `main` after T1 and before T3.
 - G7 Fuzz: the nightly deep-shape fuzz target runs 300 s without a crash.
 - G8 Budget charge: a declaration charged to a small host `Budget` is
   refused.
@@ -259,13 +274,13 @@ depend on it.
 - [x] T1 Extend the declare cases in benches/function_cost.rs with type-heavy declarations (alias chains, records, modules) for the G6 baseline
 - [x] T2 Add the call-graph gate in ratchet mode: scripts/callgraph-gate.sh with a committed baseline of today's cycles, wired into scripts/gates.sh and CI, with a fixture self-test
 - [x] T3 Add the traversal engine and make Value's drop iterative on it (after: T2)
-- [ ] T4 Move Value equality, ordering and hashing onto the engine (after: T3)
+- [ ] T4 Move Value equality onto the engine (Value has no ordering or hashing) (after: T3)
 - [ ] T5 Move EDN encode and decode, heap_bytes, value sizing and Value's Display and Debug onto the engine (after: T4)
 - [ ] T6 Drop the nesting check from stored text (journal, artifact, IO cache, value text), remove TooDeep and the C max_nesting parameter, bump KLISP_ABI_VERSION, update docs/guide/upgrading.md and the C guide to tell hosts to walk decoded values iteratively (after: T5)
 - [ ] T7 Classify every baseline cycle as drop-glue, std-log or to-remove, name each class's deep test, and make the gate print classes and fail on unclassified cycles outside the to-remove list (after: T3)
 - [ ] T8 Give Syntax an iterative Drop, Clone, Eq and Display on the engine and make the reader iterative (after: T3)
 - [ ] T9 Make the runtime walks in eval.rs iterative: match_rule, value_bytes, value_has_effectful_func (after: T3)
-- [ ] T10 Make the boundary walks in signature.rs and the io.rs checks iterative, including BoundaryType Display and Debug and CommandType Debug (after: T3)
+- [ ] T10 Make the boundary walks in signature.rs and the io.rs checks iterative, with Drop, Clone, Eq, Display and Debug of BoundaryType and CommandType on the engine, and klisp-capi TypeNode's drop and Display on a work list (after: T3)
 - [ ] T11 Spike: port one inference path onto a TypeArena over a flat-IR prototype and report arena size, copy-out cost and speed against the ADR's claims (after: T3)
 - [ ] T12 Add TypeArena with hash-consed TypeId and port types.rs (unify, resolve, substitute, occurs, free_vars) and type rendering onto it (after: T1, T11)
 - [ ] T13 Lower Syntax iteratively into per-compilation post-order arrays for Expr, Pat, Hint and SigType, with alias and hint resolution on the type arena and memoized aliases (after: T8, T12)
@@ -274,13 +289,13 @@ depend on it.
 - [ ] T16 Generate bytecode from the arrays without recursion (after: T14)
 - [ ] T17 Make macro expansion iterative on explicit work lists (after: T8)
 - [ ] T18 Make include chains, module loading and artifact load iterative (after: T6, T14)
-- [ ] T19 Measure the peak stack across the deep-input shapes in debug, release and ASan, publish KLISP_MIN_STACK_BYTES at twice that peak, and amend ADR-031 Decision 4 and the constant's doc (after: T9, T10, T16, T17, T18)
-- [ ] T20 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES to the Rust tests and the C++ ctest min_stack runs, in debug, release and ASan (after: T6, T19)
+- [ ] T19 Measure the release peak stack across the deep-input shapes by bisection, publish KLISP_MIN_STACK_BYTES at twice that peak with measured debug and ASan multipliers, and amend ADR-031 Decision 4 and the constant's doc (after: T9, T10, T16, T17, T18)
+- [ ] T20 Add the deep-input suite at exactly KLISP_MIN_STACK_BYTES (times the published multiplier in debug and ASan) to the Rust tests and the C++ ctest min_stack runs (after: T6, T19)
 - [ ] T21 Add the deep-shape generator to the nightly fuzz job (after: T20)
 - [ ] T22 Empty the to-remove class: the gate passes with every cycle drop-glue or std-log (after: T5, T7, T16, T17, T18)
 - [ ] T23 Charge arena bytes to the host Budget on the caller's thread (after: T14)
 - [ ] G1 Run the call-graph gate: exit 0 on main with every cycle classified, exit 1 when a fixture adds a recursive function or a new member to a classified cycle (after: T22)
-- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in debug, release and ASan with no abort, and the ADR-031 min_stack ctest runs (after: T20)
+- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in release, and that times the published multiplier in debug and ASan, with no abort, and the ADR-031 min_stack ctest runs (after: T20)
 - [ ] G3 Declare the 592-byte alias doubling and a 64 KiB let doubling in under 1 s and 100 MB peak RSS (after: T15)
 - [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic, a public signature, module export and artifact signature over it by expansion are refused within 1 s and 100 MB, and the default is at least 10x the largest arena across the suites (after: T15)
 - [ ] G5 Round-trip 100,000-deep journal, artifact, cache and value text; check the KLISP_ABI_VERSION bump and the upgrading entry (after: T6)
