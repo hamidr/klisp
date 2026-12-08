@@ -2,11 +2,13 @@ use crate::ast::{Lambda, Pos};
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
 use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule};
+use crate::traverse::{Event, Traversal};
 use crate::typer::{EffectfulLambdas, PartialArities, RecoverPatTypes};
 use crate::value::{Callable, Func, Key, Value};
 use imbl::{OrdMap, OrdSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::sync::{Arc, OnceLock};
 
 fn empty_captures() -> Arc<Vec<Value>> {
@@ -292,6 +294,32 @@ pub(crate) enum VmStep {
 }
 
 #[cfg(feature = "pipe")]
+fn check_func_effects<'a>(
+    program: &Program,
+    func: &'a Func,
+    walk: &mut Traversal<&'a Value, Infallible>,
+) -> bool {
+    match &func.0 {
+        Callable::Command(_) => true,
+        Callable::PipeSource(_) => false,
+        Callable::Builtin(b) => b.is_pipe_terminal(),
+        Callable::Closure { chunk_id, captures } => {
+            if program
+                .chunks
+                .get(*chunk_id as usize)
+                .is_some_and(|c| c.has_effects)
+            {
+                return true;
+            }
+            for v in captures.iter() {
+                walk.enter(v);
+            }
+            false
+        }
+    }
+}
+
+#[cfg(feature = "pipe")]
 pub(crate) fn func_has_effects(program: &Program, func: &Func) -> bool {
     match &func.0 {
         Callable::Command(_) => true,
@@ -314,22 +342,49 @@ pub(crate) fn func_has_effects(program: &Program, func: &Func) -> bool {
 
 #[cfg(feature = "pipe")]
 fn value_has_effectful_func(program: &Program, val: &Value) -> bool {
-    match val {
-        Value::Func(f) => func_has_effects(program, f),
-        Value::List(l) => l
-            .as_slice()
-            .iter()
-            .any(|v| value_has_effectful_func(program, v)),
-        Value::Tuple(items) => items.iter().any(|v| value_has_effectful_func(program, v)),
-        Value::Map(m) => m.values().any(|v| value_has_effectful_func(program, v)),
-        Value::Record(r) => r.values().any(|v| value_has_effectful_func(program, v)),
-        Value::Option(Some(v)) => value_has_effectful_func(program, v),
-        Value::Variant(v) => v
-            .payload
-            .as_ref()
-            .is_some_and(|p| value_has_effectful_func(program, p)),
-        _ => false,
+    let mut walk: Traversal<&Value, Infallible> = Traversal::new();
+    walk.enter(val);
+    while let Some(event) = walk.next() {
+        let current = match event {
+            Event::Enter(v) => v,
+            Event::Exit(never) => match never {},
+        };
+        match current {
+            Value::Func(f) => {
+                if check_func_effects(program, f, &mut walk) {
+                    return true;
+                }
+            }
+            Value::List(l) => {
+                for v in l.as_slice() {
+                    walk.enter(v);
+                }
+            }
+            Value::Tuple(items) => {
+                for v in items.iter() {
+                    walk.enter(v);
+                }
+            }
+            Value::Map(m) => {
+                for v in m.values() {
+                    walk.enter(v);
+                }
+            }
+            Value::Record(r) => {
+                for v in r.values() {
+                    walk.enter(v);
+                }
+            }
+            Value::Option(Some(v)) => walk.enter(v),
+            Value::Variant(v) => {
+                if let Some(p) = v.payload.as_ref() {
+                    walk.enter(p);
+                }
+            }
+            _ => {}
+        }
     }
+    false
 }
 
 pub(crate) struct Machine<'p, 'l> {
@@ -1937,11 +1992,81 @@ impl<'p, 'l> Machine<'p, 'l> {
     }
 }
 
-fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
-    match (rule, v) {
+enum MatchValue<'a> {
+    Borrowed(&'a Value),
+    Owned(Value),
+}
+
+impl MatchValue<'_> {
+    fn as_value(&self) -> &Value {
+        match self {
+            MatchValue::Borrowed(v) => v,
+            MatchValue::Owned(v) => v,
+        }
+    }
+
+    fn into_value(self) -> Value {
+        match self {
+            MatchValue::Borrowed(v) => v.clone(),
+            MatchValue::Owned(v) => v,
+        }
+    }
+}
+
+enum MatchTask<'a> {
+    Check(&'a PatRule, MatchValue<'a>),
+    Fail,
+}
+
+fn schedule_record_fields<'a>(
+    fields: &'a [(Arc<str>, PatRule)],
+    scrut: MatchValue<'a>,
+    walk: &mut Traversal<MatchTask<'a>, Infallible>,
+) -> bool {
+    let Value::Record(rec) = scrut.as_value() else {
+        return false;
+    };
+    let missing_at = fields.iter().position(|(k, _)| !rec.contains_key(k));
+    if missing_at == Some(0) {
+        return false;
+    }
+    let present = match missing_at {
+        Some(idx) => {
+            walk.enter(MatchTask::Fail);
+            &fields[..idx]
+        }
+        None => fields,
+    };
+    match &scrut {
+        MatchValue::Borrowed(Value::Record(rec)) => {
+            walk.enter_all(
+                present
+                    .iter()
+                    .map(|(k, r)| MatchTask::Check(r, MatchValue::Borrowed(&rec[k]))),
+            );
+        }
+        MatchValue::Owned(Value::Record(rec)) => {
+            walk.enter_all(
+                present
+                    .iter()
+                    .map(|(k, r)| MatchTask::Check(r, MatchValue::Owned(rec[k].clone()))),
+            );
+        }
+        _ => unreachable!(),
+    }
+    true
+}
+
+fn match_step<'a>(
+    rule: &'a PatRule,
+    scrut: MatchValue<'a>,
+    locals: &mut [Value],
+    walk: &mut Traversal<MatchTask<'a>, Infallible>,
+) -> bool {
+    match (rule, scrut.as_value()) {
         (PatRule::Wild, _) => true,
         (PatRule::Var(slot), _) => {
-            locals[usize::from(*slot)] = v.clone();
+            locals[usize::from(*slot)] = scrut.into_value();
             true
         }
         (PatRule::Int(a), Value::Int(b)) => a == b,
@@ -1950,26 +2075,71 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
         (PatRule::Text(a), Value::Text(b)) => a == b,
         (PatRule::Unit, Value::Unit) => true,
         (PatRule::Nil, Value::Option(None)) => true,
-        (PatRule::Some(inner), Value::Option(Some(x))) => match_rule(inner, x, locals),
+        (PatRule::Some(inner), Value::Option(Some(_))) => {
+            let next = match &scrut {
+                MatchValue::Borrowed(Value::Option(Some(x))) => MatchValue::Borrowed(x),
+                MatchValue::Owned(Value::Option(Some(x))) => MatchValue::Owned((**x).clone()),
+                _ => unreachable!(),
+            };
+            walk.enter(MatchTask::Check(inner, next));
+            true
+        }
         (PatRule::Some(_), Value::Option(None)) => false,
-        (PatRule::Some(inner), plain) => match_rule(inner, plain, locals),
+        (PatRule::Some(inner), _) => {
+            walk.enter(MatchTask::Check(inner, scrut));
+            true
+        }
         (PatRule::EmptyList, Value::List(l)) => l.is_empty(),
-        (PatRule::Cons(head, tail), Value::List(l)) => match l.head() {
-            Some(first) => {
-                match_rule(head, first, locals) && match_rule(tail, &Value::List(l.tail()), locals)
-            }
-            None => false,
+        (PatRule::Cons(head, tail), Value::List(_)) => match &scrut {
+            MatchValue::Borrowed(Value::List(l)) => match l.head() {
+                Some(first) => {
+                    walk.enter(MatchTask::Check(
+                        tail,
+                        MatchValue::Owned(Value::List(l.tail())),
+                    ));
+                    walk.enter(MatchTask::Check(head, MatchValue::Borrowed(first)));
+                    true
+                }
+                None => false,
+            },
+            MatchValue::Owned(Value::List(l)) => match l.head() {
+                Some(first) => {
+                    let first_owned = first.clone();
+                    let tail_owned = Value::List(l.tail());
+                    walk.enter(MatchTask::Check(tail, MatchValue::Owned(tail_owned)));
+                    walk.enter(MatchTask::Check(head, MatchValue::Owned(first_owned)));
+                    true
+                }
+                None => false,
+            },
+            _ => unreachable!(),
         },
         (PatRule::Tuple(rules), Value::Tuple(items)) => {
-            rules.len() == items.len()
-                && rules
-                    .iter()
-                    .zip(items.iter())
-                    .all(|(r, item)| match_rule(r, item, locals))
+            if rules.len() != items.len() {
+                return false;
+            }
+            match &scrut {
+                MatchValue::Borrowed(Value::Tuple(items)) => {
+                    walk.enter_all(
+                        rules
+                            .iter()
+                            .zip(items.iter())
+                            .map(|(r, item)| MatchTask::Check(r, MatchValue::Borrowed(item))),
+                    );
+                }
+                MatchValue::Owned(Value::Tuple(items)) => {
+                    walk.enter_all(
+                        rules
+                            .iter()
+                            .zip(items.iter())
+                            .map(|(r, item)| MatchTask::Check(r, MatchValue::Owned(item.clone()))),
+                    );
+                }
+                _ => unreachable!(),
+            }
+            true
         }
-        (PatRule::Record(fields), Value::Record(rec)) => fields
-            .iter()
-            .all(|(k, r)| rec.get(k).is_some_and(|val| match_rule(r, val, locals))),
+        (PatRule::Record(fields), Value::Record(_)) => schedule_record_fields(fields, scrut, walk),
         (
             PatRule::Variant {
                 enum_name: pat_enum,
@@ -1978,19 +2148,58 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
             },
             Value::Variant(variant),
         ) => {
-            pat_enum == &variant.enum_name
-                && pat_tag == &variant.tag
-                && match (pat_payload, &variant.payload) {
-                    (None, None) => true,
-                    (Some(rule), Some(val)) => match_rule(rule, val, locals),
-                    _ => false,
+            if pat_enum != &variant.enum_name || pat_tag != &variant.tag {
+                return false;
+            }
+            match (pat_payload, &variant.payload) {
+                (None, None) => true,
+                (Some(inner), Some(_)) => {
+                    let next = match &scrut {
+                        MatchValue::Borrowed(Value::Variant(v)) => {
+                            MatchValue::Borrowed(v.payload.as_ref().expect("checked Some"))
+                        }
+                        MatchValue::Owned(Value::Variant(v)) => {
+                            MatchValue::Owned(v.payload.as_ref().expect("checked Some").clone())
+                        }
+                        _ => unreachable!(),
+                    };
+                    walk.enter(MatchTask::Check(inner, next));
+                    true
                 }
+                _ => false,
+            }
         }
         (PatRule::TypeCheck(bt, inner), val) => {
-            bt.matches_value(val) && match_rule(inner, val, locals)
+            if !bt.matches_value(val) {
+                return false;
+            }
+            walk.enter(MatchTask::Check(inner, scrut));
+            true
         }
         _ => false,
     }
+}
+
+fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
+    let mut walk: Traversal<MatchTask<'_>, Infallible> = Traversal::new();
+    if !match_step(rule, MatchValue::Borrowed(v), locals, &mut walk) {
+        return false;
+    }
+    while let Some(event) = walk.next() {
+        let task = match event {
+            Event::Enter(t) => t,
+            Event::Exit(never) => match never {},
+        };
+        match task {
+            MatchTask::Fail => return false,
+            MatchTask::Check(r, scrut) => {
+                if !match_step(r, scrut, locals, &mut walk) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn key_bytes(k: &Key) -> usize {
@@ -2001,38 +2210,69 @@ fn key_bytes(k: &Key) -> usize {
     }
 }
 
-fn value_bytes(v: &Value) -> usize {
+fn value_own_bytes<'a>(v: &'a Value, walk: &mut Traversal<&'a Value, Infallible>) -> usize {
     let base = std::mem::size_of::<Value>();
     match v {
         Value::Text(s) => base.saturating_add(s.len()),
-        Value::Option(Some(inner)) => base.saturating_add(value_bytes(inner)),
-        Value::List(l) => l
-            .as_slice()
-            .iter()
-            .fold(base, |acc, item| acc.saturating_add(value_bytes(item))),
-        Value::Tuple(items) => items
-            .iter()
-            .fold(base, |acc, item| acc.saturating_add(value_bytes(item))),
-        Value::Map(m) => m.iter().fold(base, |acc, (k, val)| {
-            acc.saturating_add(key_bytes(k))
-                .saturating_add(value_bytes(val))
-        }),
+        Value::Option(Some(inner)) => {
+            walk.enter(inner);
+            base
+        }
+        Value::List(l) => {
+            for item in l.as_slice() {
+                walk.enter(item);
+            }
+            base
+        }
+        Value::Tuple(items) => {
+            for item in items.iter() {
+                walk.enter(item);
+            }
+            base
+        }
+        Value::Map(m) => {
+            let mut acc = base;
+            for (k, val) in m.iter() {
+                acc = acc.saturating_add(key_bytes(k));
+                walk.enter(val);
+            }
+            acc
+        }
         Value::Set(s) => s
             .iter()
             .fold(base, |acc, k| acc.saturating_add(key_bytes(k))),
-        Value::Record(r) => r.iter().fold(base, |acc, (k, val)| {
-            acc.saturating_add(k.len()).saturating_add(value_bytes(val))
-        }),
+        Value::Record(r) => {
+            let mut acc = base;
+            for (k, val) in r.iter() {
+                acc = acc.saturating_add(k.len());
+                walk.enter(val);
+            }
+            acc
+        }
         Value::Variant(var) => {
             let b = base
                 .saturating_add(var.enum_name.len())
                 .saturating_add(var.tag.len());
-            var.payload
-                .as_ref()
-                .map_or(b, |p| b.saturating_add(value_bytes(p)))
+            if let Some(p) = var.payload.as_ref() {
+                walk.enter(p);
+            }
+            b
         }
         _ => base,
     }
+}
+
+fn value_bytes(v: &Value) -> usize {
+    let mut walk: Traversal<&Value, Infallible> = Traversal::new();
+    let mut total = value_own_bytes(v, &mut walk);
+    while let Some(event) = walk.next() {
+        let val = match event {
+            Event::Enter(val) => val,
+            Event::Exit(never) => match never {},
+        };
+        total = total.saturating_add(value_own_bytes(val, &mut walk));
+    }
+    total
 }
 
 #[cfg(test)]
@@ -2428,5 +2668,344 @@ mod record_vm_tests {
 
         let (r6, _) = run(&prog, vec![Value::variant("Event", "Signup", None)], 1000);
         assert_eq!(r6.unwrap(), Value::text("other"));
+    }
+}
+
+#[cfg(test)]
+mod runtime_walk_tests {
+    use super::*;
+    use crate::signature::BoundaryType;
+
+    const DEEP_LEVELS: usize = 100_000;
+    const SMALL_STACK_BYTES: usize = 256 * 1024;
+
+    fn run_on_small_stack<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> R {
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK_BYTES)
+            .spawn(f)
+            .expect("spawns 256 KiB thread")
+            .join()
+            .expect("thread completes without stack overflow")
+    }
+
+    fn drop_pat_rule(root: PatRule) {
+        let mut stack = vec![root];
+        while let Some(rule) = stack.pop() {
+            match rule {
+                PatRule::Cons(h, t) => {
+                    stack.push(*h);
+                    stack.push(*t);
+                }
+                PatRule::Some(inner) | PatRule::TypeCheck(_, inner) => stack.push(*inner),
+                PatRule::Tuple(elems) => stack.extend(elems),
+                PatRule::Record(fields) => stack.extend(fields.into_iter().map(|(_, r)| r)),
+                PatRule::Variant {
+                    payload: Some(inner),
+                    ..
+                } => stack.push(*inner),
+                _ => {}
+            }
+        }
+    }
+
+    fn build_deep_pattern_and_value(
+        depth: usize,
+        leaf_rule: PatRule,
+        leaf_val: Value,
+    ) -> (PatRule, Value) {
+        let mut rule = leaf_rule;
+        let mut val = leaf_val;
+        let field: Arc<str> = Arc::from("f");
+        let enum_name: Arc<str> = Arc::from("E");
+        let tag: Arc<str> = Arc::from("T");
+        for i in 0..depth {
+            match i % 4 {
+                0 => {
+                    rule = PatRule::Some(Box::new(rule));
+                    val = Value::Option(Some(Arc::new(val)));
+                }
+                1 => {
+                    rule = PatRule::Tuple(vec![rule]);
+                    val = Value::Tuple(Arc::new(vec![val]));
+                }
+                2 => {
+                    rule = PatRule::Record(vec![(Arc::clone(&field), rule)]);
+                    let mut rec = BTreeMap::new();
+                    rec.insert(Arc::clone(&field), val);
+                    val = Value::record(rec);
+                }
+                _ => {
+                    rule = PatRule::Variant {
+                        enum_name: Arc::clone(&enum_name),
+                        tag: Arc::clone(&tag),
+                        payload: Some(Box::new(rule)),
+                    };
+                    val = Value::variant(Arc::clone(&enum_name), Arc::clone(&tag), Some(val));
+                }
+            }
+        }
+        (rule, val)
+    }
+
+    #[test]
+    fn given_100k_deep_type_check_pattern_when_matched_on_256_kib_thread_then_it_matches_and_mismatches(
+    ) {
+        run_on_small_stack(|| {
+            let mut rule = PatRule::Var(0);
+            for _ in 0..DEEP_LEVELS {
+                rule = PatRule::TypeCheck(BoundaryType::Int, Box::new(rule));
+            }
+            let mut locals = vec![Value::Unit];
+            let matched = match_rule(&rule, &Value::Int(7), &mut locals);
+            let mismatched = match_rule(&rule, &Value::Bool(true), &mut locals);
+            drop_pat_rule(rule);
+            assert!(matched);
+            assert!(!mismatched);
+            assert_eq!(locals[0], Value::Int(7));
+        });
+    }
+
+    #[test]
+    fn given_100k_deep_nested_pattern_when_matched_on_256_kib_thread_then_it_matches_and_binds() {
+        run_on_small_stack(|| {
+            let (rule, val) =
+                build_deep_pattern_and_value(DEEP_LEVELS, PatRule::Var(0), Value::Int(42));
+            let mut locals = vec![Value::Unit];
+            let matched = match_rule(&rule, &val, &mut locals);
+            drop_pat_rule(rule);
+            assert!(matched);
+            assert_eq!(locals[0], Value::Int(42));
+        });
+    }
+
+    #[test]
+    fn given_100k_deep_nested_pattern_when_leaf_mismatches_on_256_kib_thread_then_it_returns_false()
+    {
+        run_on_small_stack(|| {
+            let (rule, val) =
+                build_deep_pattern_and_value(DEEP_LEVELS, PatRule::Int(42), Value::Int(99));
+            let mut locals = vec![Value::Unit];
+            let matched = match_rule(&rule, &val, &mut locals);
+            drop_pat_rule(rule);
+            assert!(!matched);
+        });
+    }
+
+    #[test]
+    fn given_100k_deep_cons_pattern_when_matched_and_mismatched_on_256_kib_thread_then_it_succeeds()
+    {
+        run_on_small_stack(|| {
+            let items: Vec<Value> = (0..DEEP_LEVELS).map(|i| Value::Int(i as i64)).collect();
+            let list_val = Value::list(items);
+
+            let mut rule_match = PatRule::Var(1);
+            for _ in 0..DEEP_LEVELS {
+                rule_match = PatRule::Cons(Box::new(PatRule::Var(0)), Box::new(rule_match));
+            }
+            let mut locals = vec![Value::Unit, Value::Unit];
+            let matched = match_rule(&rule_match, &list_val, &mut locals);
+            drop_pat_rule(rule_match);
+            assert!(matched);
+            assert_eq!(locals[0], Value::Int((DEEP_LEVELS - 1) as i64));
+            assert_eq!(locals[1], Value::list(vec![]));
+
+            let mut rule_miss = PatRule::Int(0);
+            for _ in 0..DEEP_LEVELS {
+                rule_miss = PatRule::Cons(Box::new(PatRule::Wild), Box::new(rule_miss));
+            }
+            let mut locals_miss = vec![Value::Unit];
+            let matched_miss = match_rule(&rule_miss, &list_val, &mut locals_miss);
+            drop_pat_rule(rule_miss);
+            assert!(!matched_miss);
+        });
+    }
+
+    #[test]
+    fn given_pattern_with_multiple_bindings_when_later_subpattern_fails_then_binding_order_and_short_circuit_match(
+    ) {
+        let mut rec = BTreeMap::new();
+        rec.insert(Arc::from("a"), Value::Int(1));
+        rec.insert(Arc::from("b"), Value::Int(2));
+        let val = Value::record(rec);
+
+        let rule = PatRule::Record(vec![
+            (Arc::from("a"), PatRule::Var(0)),
+            (Arc::from("missing"), PatRule::Wild),
+            (Arc::from("b"), PatRule::Var(1)),
+        ]);
+        let mut locals = vec![Value::Unit, Value::Unit];
+        assert!(!match_rule(&rule, &val, &mut locals));
+        assert_eq!(locals[0], Value::Int(1));
+        assert_eq!(locals[1], Value::Unit);
+
+        let tuple_val = Value::Tuple(Arc::new(vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+        ]));
+        let tuple_rule = PatRule::Tuple(vec![PatRule::Var(0), PatRule::Int(999), PatRule::Var(1)]);
+        let mut tuple_locals = vec![Value::Unit, Value::Unit];
+        assert!(!match_rule(&tuple_rule, &tuple_val, &mut tuple_locals));
+        assert_eq!(tuple_locals[0], Value::Int(10));
+        assert_eq!(tuple_locals[1], Value::Unit);
+
+        let overwrite_rule =
+            PatRule::Tuple(vec![PatRule::Var(0), PatRule::Var(0), PatRule::Var(0)]);
+        let mut overwrite_locals = vec![Value::Unit];
+        assert!(match_rule(
+            &overwrite_rule,
+            &tuple_val,
+            &mut overwrite_locals
+        ));
+        assert_eq!(overwrite_locals[0], Value::Int(30));
+    }
+
+    #[test]
+    fn given_100k_deep_value_when_value_bytes_runs_on_256_kib_thread_then_exact_byte_count_matches()
+    {
+        run_on_small_stack(|| {
+            let base = std::mem::size_of::<Value>();
+            let key_base = std::mem::size_of::<Key>();
+            let mut val = Value::text("leaf");
+            let mut expected = base + "leaf".len();
+            let field: Arc<str> = Arc::from("fld");
+            let enum_name: Arc<str> = Arc::from("En");
+            let tag: Arc<str> = Arc::from("Tg");
+            let map_key = Key::Text(Arc::from("mk"));
+
+            for i in 0..DEEP_LEVELS {
+                match i % 6 {
+                    0 => {
+                        val = Value::Option(Some(Arc::new(val)));
+                        expected += base;
+                    }
+                    1 => {
+                        val = Value::list(vec![val]);
+                        expected += base;
+                    }
+                    2 => {
+                        val = Value::Tuple(Arc::new(vec![val]));
+                        expected += base;
+                    }
+                    3 => {
+                        let mut m = imbl::OrdMap::new();
+                        m.insert(map_key.clone(), val);
+                        val = Value::Map(m);
+                        expected += base + key_base + "mk".len();
+                    }
+                    4 => {
+                        let mut r = BTreeMap::new();
+                        r.insert(Arc::clone(&field), val);
+                        val = Value::record(r);
+                        expected += base + field.len();
+                    }
+                    _ => {
+                        val = Value::variant(Arc::clone(&enum_name), Arc::clone(&tag), Some(val));
+                        expected += base + enum_name.len() + tag.len();
+                    }
+                }
+            }
+
+            assert_eq!(value_bytes(&val), expected);
+        });
+    }
+
+    #[cfg(feature = "pipe")]
+    #[test]
+    fn given_100k_deep_value_when_value_has_effectful_func_runs_on_256_kib_thread_then_it_detects_effects(
+    ) {
+        run_on_small_stack(|| {
+            let prog = Program::from_bytecode(
+                Arc::from("test"),
+                Arc::new(vec![
+                    Chunk {
+                        params_count: 0,
+                        locals_count: 0,
+                        code: vec![],
+                        positions: vec![],
+                        source: None,
+                        has_effects: false,
+                    },
+                    Chunk {
+                        params_count: 0,
+                        locals_count: 0,
+                        code: vec![],
+                        positions: vec![],
+                        source: None,
+                        has_effects: true,
+                    },
+                ]),
+                0,
+                #[cfg(feature = "io")]
+                Vec::new(),
+                #[cfg(feature = "pipe")]
+                Vec::new(),
+            );
+
+            let wrap_containers = |mut val: Value| -> Value {
+                let field: Arc<str> = Arc::from("f");
+                let enum_name: Arc<str> = Arc::from("E");
+                let tag: Arc<str> = Arc::from("T");
+                for i in 0..DEEP_LEVELS {
+                    val = match i % 6 {
+                        0 => Value::Option(Some(Arc::new(val))),
+                        1 => Value::list(vec![val]),
+                        2 => Value::Tuple(Arc::new(vec![val])),
+                        3 => {
+                            let mut m = imbl::OrdMap::new();
+                            m.insert(Key::Int(1), val);
+                            Value::Map(m)
+                        }
+                        4 => {
+                            let mut r = BTreeMap::new();
+                            r.insert(Arc::clone(&field), val);
+                            Value::record(r)
+                        }
+                        _ => Value::variant(Arc::clone(&enum_name), Arc::clone(&tag), Some(val)),
+                    };
+                }
+                val
+            };
+
+            let pure_leaf = Value::Func(Func(Callable::Closure {
+                chunk_id: 0,
+                captures: Arc::new(vec![]),
+            }));
+            let effectful_leaf = Value::Func(Func(Callable::Closure {
+                chunk_id: 1,
+                captures: Arc::new(vec![]),
+            }));
+
+            let deep_pure = wrap_containers(pure_leaf);
+            assert!(!value_has_effectful_func(&prog, &deep_pure));
+            drop(deep_pure);
+
+            let deep_effectful = wrap_containers(effectful_leaf);
+            assert!(value_has_effectful_func(&prog, &deep_effectful));
+            drop(deep_effectful);
+
+            let mut pure_closure = Func(Callable::Closure {
+                chunk_id: 0,
+                captures: Arc::new(vec![]),
+            });
+            for _ in 0..DEEP_LEVELS {
+                pure_closure = Func(Callable::Closure {
+                    chunk_id: 0,
+                    captures: Arc::new(vec![Value::Func(pure_closure)]),
+                });
+            }
+            assert!(!func_has_effects(&prog, &pure_closure));
+            drop(pure_closure);
+
+            let mut effectful_closure = Func(Callable::Command(Arc::from("cmd")));
+            for _ in 0..DEEP_LEVELS {
+                effectful_closure = Func(Callable::Closure {
+                    chunk_id: 0,
+                    captures: Arc::new(vec![Value::Func(effectful_closure)]),
+                });
+            }
+            assert!(func_has_effects(&prog, &effectful_closure));
+            drop(effectful_closure);
+        });
     }
 }

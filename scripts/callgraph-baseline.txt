@@ -1373,26 +1373,6 @@ to-remove	klisp::artifact::write_pat_rule	klisp::artifact::write_pat_rule
 to-remove	klisp::bytecode::collect_lambda_captures	klisp::bytecode::collect_lambda_captures
 to-remove	klisp::bytecode::collect_pat_names	klisp::bytecode::collect_pat_names
 to-remove	klisp::bytecode::pat_rule_slots	klisp::bytecode::pat_rule_slots
-to-remove	klisp::eval::match_rule	<core::iter::adapters::zip::Zip<core::slice::iter::Iter<klisp::bytecode::PatRule>, core::slice::iter::Iter<klisp::value::Value>> as core::iter::traits::iterator::Iterator>::all::<klisp::eval::match_rule::{closure#0}>
-to-remove	klisp::eval::match_rule	<core::iter::adapters::zip::Zip<core::slice::iter::Iter<klisp::bytecode::PatRule>, core::slice::iter::Iter<klisp::value::Value>> as core::iter::traits::iterator::Iterator>::try_fold::<(), core::iter::traits::iterator::Iterator::all::check<(&klisp::bytecode::PatRule, &klisp::value::Value), klisp::eval::match_rule::{closure#0}>::{closure#0}, core::ops::control_flow::ControlFlow<()>>
-to-remove	klisp::eval::match_rule	<core::option::Option<&klisp::value::Value>>::is_some_and::<klisp::eval::match_rule::{closure#1}::{closure#0}>
-to-remove	klisp::eval::match_rule	<core::slice::iter::Iter<(alloc::sync::Arc<str>, klisp::bytecode::PatRule)> as core::iter::traits::iterator::Iterator>::all::<klisp::eval::match_rule::{closure#1}>
-to-remove	klisp::eval::match_rule	core::iter::traits::iterator::Iterator::all::check::<(&klisp::bytecode::PatRule, &klisp::value::Value), klisp::eval::match_rule::{closure#0}>::{closure#0}
-to-remove	klisp::eval::match_rule	klisp::eval::match_rule
-to-remove	klisp::eval::match_rule	klisp::eval::match_rule::{closure#0}
-to-remove	klisp::eval::match_rule	klisp::eval::match_rule::{closure#1}
-to-remove	klisp::eval::match_rule	klisp::eval::match_rule::{closure#1}::{closure#0}
-to-remove	klisp::eval::value_bytes	<alloc::collections::btree::map::Iter<alloc::sync::Arc<str>, klisp::value::Value> as core::iter::traits::iterator::Iterator>::fold::<usize, klisp::eval::value_bytes::{closure#4}>
-to-remove	klisp::eval::value_bytes	<core::option::Option<&klisp::value::Value>>::map_or::<usize, klisp::eval::value_bytes::{closure#5}>
-to-remove	klisp::eval::value_bytes	<core::slice::iter::Iter<klisp::value::Value> as core::iter::traits::iterator::Iterator>::fold::<usize, klisp::eval::value_bytes::{closure#0}>
-to-remove	klisp::eval::value_bytes	<core::slice::iter::Iter<klisp::value::Value> as core::iter::traits::iterator::Iterator>::fold::<usize, klisp::eval::value_bytes::{closure#1}>
-to-remove	klisp::eval::value_bytes	<imbl::ord::map::Iter<klisp::value::Key, klisp::value::Value, archery::shared_pointer::kind::arc::ArcK> as core::iter::traits::iterator::Iterator>::fold::<usize, klisp::eval::value_bytes::{closure#2}>
-to-remove	klisp::eval::value_bytes	klisp::eval::value_bytes
-to-remove	klisp::eval::value_bytes	klisp::eval::value_bytes::{closure#0}
-to-remove	klisp::eval::value_bytes	klisp::eval::value_bytes::{closure#1}
-to-remove	klisp::eval::value_bytes	klisp::eval::value_bytes::{closure#2}
-to-remove	klisp::eval::value_bytes	klisp::eval::value_bytes::{closure#4}
-to-remove	klisp::eval::value_bytes	klisp::eval::value_bytes::{closure#5}
 to-remove	klisp::lower::check_unique_pat_vars	klisp::lower::check_unique_pat_vars
 to-remove	klisp::lower::list_pattern	klisp::lower::list_pattern
 to-remove	klisp::lower::list_pattern	klisp::lower::pattern
