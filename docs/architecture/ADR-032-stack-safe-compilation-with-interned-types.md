@@ -1,9 +1,9 @@
 ---
 id: ADR-032
 title: Stack-safe klisp with arena compiler structures, interned types and classified call-graph cycles
-status: implementing
+status: implemented
 date: 2026-12-08
-status_date: 2026-12-08
+status_date: 2026-12-09
 summary: Move compiler trees to arenas, intern types, walk public trees on one engine, classify the remaining cycles
 depends_on: [ADR-003, ADR-014, ADR-018, ADR-022, ADR-031]
 supersedes: []
@@ -322,5 +322,5 @@ depend on it.
 - [x] G5 Round-trip 100,000-deep journal, artifact, cache and value text; check the KLISP_ABI_VERSION bump and the upgrading entry (after: T6)
 - [x] G6 Run scripts/gates.sh and the klisp-capi ctest, and check the declare, function_cost and step_replay benches regress by at most 10% (after: T21)
 - [x] G7 Run the nightly deep-shape fuzz target for 300 s without a crash (after: T21)
-- [ ] G8 Check that a declaration charged to a small host Budget is refused (after: T23)
-- [ ] I1 Set ADR-032 implemented once every item is ticked and the last /adr-review passed (after: G1, G2, G3, G4, G5, G6, G7, G8)
+- [x] G8 Check that a declaration charged to a small host Budget is refused (after: T23)
+- [x] I1 Set ADR-032 implemented once every item is ticked and the last /adr-review passed (after: G1, G2, G3, G4, G5, G6, G7, G8)
