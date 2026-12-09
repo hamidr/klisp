@@ -92,6 +92,11 @@
  */
 #define KLISP_FEATURE_BIT_FS_LOADER (1 << 4)
 
+/**
+ * `klisp_features()` bit: the `pipe` feature (stream blueprints and callbacks).
+ */
+#define KLISP_FEATURE_BIT_PIPE (1 << 5)
+
 #if defined(KLISP_FEATURE_MACROS)
 /**
  * The macro expansion depth a new builder allows, klisp's default
@@ -212,6 +217,17 @@ typedef struct klisp_error klisp_error;
  */
 typedef struct klisp_form_info klisp_form_info;
 
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A captured klisp function callback (`klisp::Func`, `pipe` feature) extracted
+ * from a pipe head, stage, or terminal. Opaque, immutable, and refcounted;
+ * run it with `klisp_compiled_fn_apply_func` or `klisp_compiled_fn_step_func`
+ * against the `klisp_compiled_fn` that produced it, and free it with
+ * `klisp_func_free`.
+ */
+typedef struct klisp_func klisp_func;
+#endif
+
 #if defined(KLISP_FEATURE_IO)
 /**
  * The continuation cache a cached step keeps between calls so it resumes
@@ -288,6 +304,23 @@ typedef struct klisp_loader_result klisp_loader_result;
  * a handle stay valid until that handle is freed.
  */
 typedef struct klisp_module klisp_module;
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A pure, immutable stream pipeline blueprint (`Arc<klisp::PipeVal>`, `pipe`
+ * feature): one head (`PipeHead`) followed by zero or more stages
+ * (`PipeStage`). Opaque and refcounted; free with `klisp_pipe_free`.
+ */
+typedef struct klisp_pipe klisp_pipe;
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A yielded stream terminal operation (`klisp::PipeTerminal`, `pipe` feature).
+ * Opaque, immutable, and refcounted; free with `klisp_pipe_terminal_free`.
+ */
+typedef struct klisp_pipe_terminal klisp_pipe_terminal;
 #endif
 
 /**
@@ -429,6 +462,27 @@ typedef void (*klisp_loader_fn)(void *user_data,
 typedef void (*klisp_user_data_free_fn)(void *user_data);
 #endif
 
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * The head source kind of a `klisp_pipe` (`PipeHead`, `pipe` feature).
+ */
+typedef int32_t klisp_pipe_head_kind;
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * The operator kind of one stage in a `klisp_pipe` (`PipeStage`, `pipe` feature).
+ */
+typedef int32_t klisp_pipe_stage_kind;
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * The terminal operation kind of a `klisp_pipe_terminal` (`PipeTerminal`, `pipe` feature).
+ */
+typedef int32_t klisp_pipe_terminal_kind;
+#endif
+
 #if defined(KLISP_FEATURE_IO)
 /**
  * What a step outcome holds (`io` feature).
@@ -558,6 +612,244 @@ typedef int32_t klisp_value_kind;
  */
 #define KLISP_CALL_ERROR_UNKNOWN 255
 
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Not a pipe: `klisp_pipe_get_head_kind` returns it for a null handle.
+ */
+#define KLISP_PIPE_HEAD_KIND_INVALID 0
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/from_list xs)`: read items with `klisp_pipe_get_head_list_length` and `_item`.
+ */
+#define KLISP_PIPE_HEAD_KIND_FROM_LIST 1
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/empty)`: yields no elements.
+ */
+#define KLISP_PIPE_HEAD_KIND_EMPTY 2
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/once v)`: read `v` with `klisp_pipe_get_head_value`.
+ */
+#define KLISP_PIPE_HEAD_KIND_ONCE 3
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/iterate init step)`: read `init` with `klisp_pipe_get_head_value` and `step` with `klisp_pipe_get_head_func`.
+ */
+#define KLISP_PIPE_HEAD_KIND_ITERATE 4
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/unfold seed step)`: read `seed` with `klisp_pipe_get_head_value` and `step` with `klisp_pipe_get_head_func`.
+ */
+#define KLISP_PIPE_HEAD_KIND_UNFOLD 5
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Host source registered via `klisp_dialect_builder_add_pipe_source`: read name and args with `klisp_pipe_get_head_source_*`.
+ */
+#define KLISP_PIPE_HEAD_KIND_SOURCE 6
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/merge p1 p2 ...)`: read input pipes with `klisp_pipe_get_head_input_count` and `_input`.
+ */
+#define KLISP_PIPE_HEAD_KIND_MERGE 7
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/zip p1 p2)`: read the two input pipes with `klisp_pipe_get_head_input_count` (2) and `_input`.
+ */
+#define KLISP_PIPE_HEAD_KIND_ZIP 8
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A head kind this header does not name, from a newer klisp.
+ */
+#define KLISP_PIPE_HEAD_KIND_UNKNOWN 255
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Not a stage: `klisp_pipe_get_stage_kind` returns it for a null handle or out-of-range index.
+ */
+#define KLISP_PIPE_STAGE_KIND_INVALID 0
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ */
+#define KLISP_PIPE_STAGE_KIND_MAP 1
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/filter p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ */
+#define KLISP_PIPE_STAGE_KIND_FILTER 2
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/filter_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ */
+#define KLISP_PIPE_STAGE_KIND_FILTER_MAP 3
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/flat_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ */
+#define KLISP_PIPE_STAGE_KIND_FLAT_MAP 4
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/scan p init step)`: read `init` with `klisp_pipe_get_stage_init` and `step` with `klisp_pipe_get_stage_func`.
+ */
+#define KLISP_PIPE_STAGE_KIND_SCAN 5
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/take p n)`: read `n` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_TAKE 6
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/drop p n)`: read `n` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_DROP 7
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/take_while p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ */
+#define KLISP_PIPE_STAGE_KIND_TAKE_WHILE 8
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/chunks p n)`: read `n` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_CHUNKS 9
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/enumerate p)`: pairs each element with its zero-based index.
+ */
+#define KLISP_PIPE_STAGE_KIND_ENUMERATE 10
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/chunks_timeout p size timeout_ms)`: read `size` with `klisp_pipe_get_stage_int` and `timeout_ms` with `klisp_pipe_get_stage_timeout_ms`.
+ */
+#define KLISP_PIPE_STAGE_KIND_CHUNKS_TIMEOUT 11
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/throttle p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_THROTTLE 12
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/debounce p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_DEBOUNCE 13
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/timeout p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_TIMEOUT 14
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/delay_by p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
+ */
+#define KLISP_PIPE_STAGE_KIND_DELAY_BY 15
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A stage kind this header does not name, from a newer klisp.
+ */
+#define KLISP_PIPE_STAGE_KIND_UNKNOWN 255
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Not a terminal: `klisp_pipe_terminal_get_kind` returns it for a null handle.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_INVALID 0
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/fold pipe init step)`: read `pipe`, `init`, and `step`.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_FOLD 1
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/collect pipe)`: read `pipe`.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_COLLECT 2
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/first pipe)`: read `pipe`.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_FIRST 3
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/count pipe)`: read `pipe`.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_COUNT 4
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe/for_each pipe action)`: read `pipe` and `action`.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_FOR_EACH 5
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A terminal kind this header does not name, from a newer klisp.
+ */
+#define KLISP_PIPE_TERMINAL_KIND_UNKNOWN 255
+#endif
+
 /**
  * The call succeeded.
  */
@@ -633,6 +925,23 @@ typedef int32_t klisp_value_kind;
  * function waits on, each with its journal index, name and arguments.
  */
 #define KLISP_STEP_KIND_COMMANDS 3
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * A `klisp_step_outcome` holding a yielded pipe terminal (`pipe` feature):
+ * read its journal index and terminal with `klisp_step_outcome_get_pipe_*`.
+ */
+#define KLISP_STEP_KIND_PIPE 4
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * A `klisp_batch_step_outcome` holding yielded pipe terminals (`pipe`
+ * feature): read count, indices and terminals with
+ * `klisp_batch_step_outcome_get_pipe_*`.
+ */
+#define KLISP_STEP_KIND_PIPES 5
 #endif
 
 #if defined(KLISP_FEATURE_IO)
@@ -722,6 +1031,13 @@ typedef int32_t klisp_value_kind;
  * The command-only `any`, which accepts every serializable value.
  */
 #define KLISP_TYPE_KIND_ANY 14
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * `(pipe T)` (`klisp_type_get_element`, `pipe` feature).
+ */
+#define KLISP_TYPE_KIND_PIPE 15
+#endif
 
 /**
  * A type this header does not name, from a newer klisp. Its value stays
@@ -825,6 +1141,13 @@ typedef int32_t klisp_value_kind;
  * `klisp_value_get_payload`).
  */
 #define KLISP_VALUE_KIND_VARIANT 13
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * A lazy stream blueprint (`klisp_value_get_pipe`, `pipe` feature).
+ */
+#define KLISP_VALUE_KIND_PIPE 14
+#endif
 
 /**
  * A value this header does not name, such as a function, which never
@@ -1512,6 +1835,32 @@ klisp_status klisp_dialect_builder_add_command(klisp_dialect_builder *builder,
                                                klisp_error **out_error);
 #endif
 
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`
+ * feature): its name is the `name_len` bytes of UTF-8 at `name`, its
+ * parameter types the `len` types in `params`, and its stream element type
+ * `element`, all copied. `params` may be null when `len` is 0. A function
+ * declared under a dialect built from this builder may call the source as a
+ * pure constructor returning `(pipe element)`.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `name` is null or valid for reading `name_len` bytes. `params` is null
+ * or valid for reading `len` pointers, each null or a live type handle.
+ * `element` is null or a live type handle. `out_error` is null or valid for
+ * one write.
+ */
+klisp_status klisp_dialect_builder_add_pipe_source(klisp_dialect_builder *builder,
+                                                   const char *name,
+                                                   size_t name_len,
+                                                   const klisp_type *const *params,
+                                                   size_t len,
+                                                   const klisp_type *element,
+                                                   klisp_error **out_error);
+#endif
+
 /**
  * The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
  *
@@ -1792,6 +2141,60 @@ klisp_status klisp_journal_push_error(klisp_journal *journal,
                                       const char *message,
                                       size_t message_len,
                                       klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Appends a completed pipe terminal and its result value to `journal`
+ * (`PipeTerminal::to_journal_command` + `Journal::push`, `pipe` feature).
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call uses meanwhile.
+ * `terminal` and `result` are null or live handles. `out_error` is null or
+ * valid for one write.
+ */
+klisp_status klisp_journal_push_pipe(klisp_journal *journal,
+                                     const klisp_pipe_terminal *terminal,
+                                     const klisp_value *result,
+                                     klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Appends a failed pipe terminal and its typed failure value to `journal`
+ * (`PipeTerminal::to_journal_command` + `Journal::push_failed`, `pipe`
+ * feature).
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call uses meanwhile.
+ * `terminal` and `failed` are null or live handles. `out_error` is null or
+ * valid for one write.
+ */
+klisp_status klisp_journal_push_pipe_failed(klisp_journal *journal,
+                                            const klisp_pipe_terminal *terminal,
+                                            const klisp_value *failed,
+                                            klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Appends a pipe terminal that failed with a text message to `journal`
+ * (`PipeTerminal::to_journal_command` + `Journal::push_error`, `pipe`
+ * feature).
+ *
+ * # Safety
+ *
+ * `journal` is null or a live journal handle no other call uses meanwhile.
+ * `terminal` is null or a live handle. `message` is null or valid for reading
+ * `message_len` bytes. `out_error` is null or valid for one write.
+ */
+klisp_status klisp_journal_push_pipe_error(klisp_journal *journal,
+                                           const klisp_pipe_terminal *terminal,
+                                           const char *message,
+                                           size_t message_len,
+                                           klisp_error **out_error);
 #endif
 
 #if defined(KLISP_FEATURE_IO)
@@ -2388,6 +2791,425 @@ klisp_status klisp_builtin_names(klisp_string_list **out_list, klisp_error **out
  */
 klisp_status klisp_special_forms(klisp_string_list **out_list, klisp_error **out_error);
 
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Returns a new handle to the same captured function; free it with
+ * `klisp_func_free`. Returns `NULL` when `func` is null.
+ *
+ * # Safety
+ *
+ * `func` is null or a live `klisp_func` handle.
+ */
+klisp_func *klisp_func_clone(const klisp_func *func);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Releases one handle to a captured function. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `func` is null or a handle from this library not freed again or used after.
+ */
+void klisp_func_free(klisp_func *func);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Returns a new handle to the same pipe blueprint; free it with
+ * `klisp_pipe_free`. Returns `NULL` when `pipe` is null.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle.
+ */
+klisp_pipe *klisp_pipe_clone(const klisp_pipe *pipe);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Releases one handle to a pipe blueprint. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a handle from this library not freed again or used after.
+ */
+void klisp_pipe_free(klisp_pipe *pipe);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Returns the head kind of `pipe`, or `KLISP_PIPE_HEAD_KIND_INVALID` if null.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle.
+ */
+klisp_pipe_head_kind klisp_pipe_get_head_kind(const klisp_pipe *pipe);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the item count of a `KLISP_PIPE_HEAD_KIND_FROM_LIST` head to `*out_len`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_len` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_list_length(const klisp_pipe *pipe,
+                                             size_t *out_len,
+                                             klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes item `index` of a `KLISP_PIPE_HEAD_KIND_FROM_LIST` head to `*out_value`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_list_item(const klisp_pipe *pipe,
+                                           size_t index,
+                                           klisp_value **out_value,
+                                           klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the initial value of a `ONCE`, `ITERATE` (`init`), or `UNFOLD` (`seed`)
+ * head to `*out_value`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_value(const klisp_pipe *pipe,
+                                       klisp_value **out_value,
+                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the step function of an `ITERATE` or `UNFOLD` head to `*out_func`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_func` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_func(const klisp_pipe *pipe,
+                                      klisp_func **out_func,
+                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes a borrowed UTF-8 view of the host source name of a `SOURCE` head.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. Each output is null or valid
+ * for one write.
+ */
+klisp_status klisp_pipe_get_head_source_name(const klisp_pipe *pipe,
+                                             const char **out_text,
+                                             size_t *out_len,
+                                             klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the argument count of a `SOURCE` head to `*out_count`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_count` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_source_arg_count(const klisp_pipe *pipe,
+                                                  size_t *out_count,
+                                                  klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes argument `index` of a `SOURCE` head to `*out_value`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_source_arg(const klisp_pipe *pipe,
+                                            size_t index,
+                                            klisp_value **out_value,
+                                            klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the number of input pipes of a `MERGE` or `ZIP` head to `*out_count`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_count` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_input_count(const klisp_pipe *pipe,
+                                             size_t *out_count,
+                                             klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes input pipe `index` of a `MERGE` or `ZIP` head to `*out_pipe`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_pipe` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_head_input(const klisp_pipe *pipe,
+                                       size_t index,
+                                       klisp_pipe **out_pipe,
+                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the number of operator stages in `pipe` to `*out_count`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_count` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_stage_count(const klisp_pipe *pipe,
+                                        size_t *out_count,
+                                        klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Returns the kind of stage `index` of `pipe`, or `KLISP_PIPE_STAGE_KIND_INVALID`
+ * if `pipe` is null or `index` is out of range.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle.
+ */
+klisp_pipe_stage_kind klisp_pipe_get_stage_kind(const klisp_pipe *pipe, size_t index);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the callback function of stage `index` (`MAP`, `FILTER`, `FILTER_MAP`,
+ * `FLAT_MAP`, `SCAN`, or `TAKE_WHILE`) to `*out_func`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_func` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_stage_func(const klisp_pipe *pipe,
+                                       size_t index,
+                                       klisp_func **out_func,
+                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the initial accumulator value of a `SCAN` stage to `*out_value`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_stage_init(const klisp_pipe *pipe,
+                                       size_t index,
+                                       klisp_value **out_value,
+                                       klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the integer parameter of stage `index` (`TAKE`, `DROP`, `CHUNKS`,
+ * `CHUNKS_TIMEOUT` size, `THROTTLE`, `DEBOUNCE`, `TIMEOUT`, or `DELAY_BY`)
+ * to `*out_int`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_int` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_stage_int(const klisp_pipe *pipe,
+                                      size_t index,
+                                      int64_t *out_int,
+                                      klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the `timeout_ms` parameter of a `CHUNKS_TIMEOUT` stage to `*out_ms`.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_ms` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_stage_timeout_ms(const klisp_pipe *pipe,
+                                             size_t index,
+                                             int64_t *out_ms,
+                                             klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Returns a new handle to the same pipe terminal; free it with
+ * `klisp_pipe_terminal_free`. Returns `NULL` when `terminal` is null.
+ *
+ * # Safety
+ *
+ * `terminal` is null or a live `klisp_pipe_terminal` handle.
+ */
+klisp_pipe_terminal *klisp_pipe_terminal_clone(const klisp_pipe_terminal *terminal);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Releases one handle to a pipe terminal. Null is a no-op.
+ *
+ * # Safety
+ *
+ * `terminal` is null or a handle from this library not freed again or used after.
+ */
+void klisp_pipe_terminal_free(klisp_pipe_terminal *terminal);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Returns the kind of `terminal`, or `KLISP_PIPE_TERMINAL_KIND_INVALID` if null.
+ *
+ * # Safety
+ *
+ * `terminal` is null or a live `klisp_pipe_terminal` handle.
+ */
+klisp_pipe_terminal_kind klisp_pipe_terminal_get_kind(const klisp_pipe_terminal *terminal);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the pipe blueprint of `terminal` to `*out_pipe`.
+ *
+ * # Safety
+ *
+ * `terminal` is null or a live `klisp_pipe_terminal` handle. `out_pipe` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pipe_terminal_get_pipe(const klisp_pipe_terminal *terminal,
+                                          klisp_pipe **out_pipe,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the initial accumulator value of a `FOLD` terminal to `*out_value`.
+ *
+ * # Safety
+ *
+ * `terminal` is null or a live `klisp_pipe_terminal` handle. `out_value` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pipe_terminal_get_init(const klisp_pipe_terminal *terminal,
+                                          klisp_value **out_value,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes the callback function of a `FOLD` (`step`) or `FOR_EACH` (`action`)
+ * terminal to `*out_func`.
+ *
+ * # Safety
+ *
+ * `terminal` is null or a live `klisp_pipe_terminal` handle. `out_func` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pipe_terminal_get_func(const klisp_pipe_terminal *terminal,
+                                          klisp_func **out_func,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes `true` to `*out_has_effects` when `func` has a non-empty effect row
+ * (`io` or `fail`) under `function` (`CompiledFn::func_has_effects`, `pipe`
+ * feature).
+ *
+ * # Safety
+ *
+ * `function` is null or a live `klisp_compiled_fn` handle. `func` is null or
+ * a live `klisp_func` handle. `out_has_effects` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_compiled_fn_func_has_effects(const klisp_compiled_fn *function,
+                                                const klisp_func *func,
+                                                bool *out_has_effects,
+                                                klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Invokes a captured pure `klisp_func` with `len` argument values under
+ * `limits` (`CompiledFn::apply_func`, `pipe` feature).
+ *
+ * # Safety
+ *
+ * `function` is null or a live `klisp_compiled_fn` handle. `func` is null or
+ * a live `klisp_func` handle. When `len` is not 0, `args` is null or valid
+ * for reading `len` pointers, each null or a live value handle. `limits` is
+ * null or a live limits handle. `out_result`, `out_fuel_used` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_apply_func(const klisp_compiled_fn *function,
+                                          const klisp_func *func,
+                                          const klisp_value *const *args,
+                                          size_t len,
+                                          const klisp_limits *limits,
+                                          klisp_value **out_result,
+                                          uint64_t *out_fuel_used,
+                                          klisp_error **out_error);
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Steps a captured effectful `klisp_func` with `len` argument values against
+ * `journal` under `limits` (`CompiledFn::step_func`, `pipe` feature).
+ *
+ * # Safety
+ *
+ * `function`, `func`, and `journal` are null or live handles. When `len` is
+ * not 0, `args` is null or valid for reading `len` pointers. `limits` is null
+ * or a live limits handle. `out_outcome`, `out_fuel_used` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_compiled_fn_step_func(const klisp_compiled_fn *function,
+                                         const klisp_func *func,
+                                         const klisp_value *const *args,
+                                         size_t len,
+                                         const klisp_journal *journal,
+                                         const klisp_limits *limits,
+                                         uint64_t fuel_spent,
+                                         klisp_step_outcome **out_outcome,
+                                         uint64_t *out_fuel_used,
+                                         klisp_error **out_error);
+#endif
+
 /**
  * Writes the number of parameters to `*out`.
  *
@@ -2866,6 +3688,84 @@ klisp_status klisp_batch_step_outcome_get_command_arg(const klisp_batch_step_out
                                                       klisp_error **out_error);
 #endif
 
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Writes the journal index of the pipe terminal a `KLISP_STEP_KIND_PIPE`
+ * outcome holds to `*out_index` (`pipe` feature).
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. `out_index` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_step_outcome_get_pipe_index(const klisp_step_outcome *outcome,
+                                               size_t *out_index,
+                                               klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Writes a new handle to the pipe terminal a `KLISP_STEP_KIND_PIPE` outcome
+ * holds to `*out_terminal`; free with `klisp_pipe_terminal_free` (`pipe`
+ * feature).
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live step outcome handle. `out_terminal` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_step_outcome_get_pipe_terminal(const klisp_step_outcome *outcome,
+                                                  klisp_pipe_terminal **out_terminal,
+                                                  klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Writes the number of pipe terminals in a `KLISP_STEP_KIND_PIPES` batch
+ * outcome to `*out_count` (`pipe` feature).
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_count` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_pipe_count(const klisp_batch_step_outcome *outcome,
+                                                     size_t *out_count,
+                                                     klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Writes the journal index of pipe terminal `index` in a batch outcome to
+ * `*out_index` (`pipe` feature).
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_index` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_pipe_index(const klisp_batch_step_outcome *outcome,
+                                                     size_t index,
+                                                     size_t *out_index,
+                                                     klisp_error **out_error);
+#endif
+
+#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
+/**
+ * Writes a new handle to pipe terminal `index` in a batch outcome to
+ * `*out_terminal`; free with `klisp_pipe_terminal_free` (`pipe` feature).
+ *
+ * # Safety
+ *
+ * `outcome` is null or a live batch step outcome handle. `out_terminal` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_batch_step_outcome_get_pipe_terminal(const klisp_batch_step_outcome *outcome,
+                                                        size_t index,
+                                                        klisp_pipe_terminal **out_terminal,
+                                                        klisp_error **out_error);
+#endif
+
 /**
  * Writes the string's UTF-8 text to `*out_text` and its length in bytes to
  * `*out_len`. The text is borrowed from `string` and lives until
@@ -3150,8 +4050,8 @@ klisp_status klisp_type_get_inner(const klisp_type *ty,
                                   klisp_error **out_error);
 
 /**
- * Writes a new handle to the element type of a list to `*out_element`; the
- * caller frees it.
+ * Writes a new handle to the element type of a list or pipe to `*out_element`;
+ * the caller frees it.
  *
  * # Safety
  *
@@ -3400,6 +4300,20 @@ klisp_status klisp_type_new_option(const klisp_type *inner,
 klisp_status klisp_type_new_list(const klisp_type *element,
                                  klisp_type **out_type,
                                  klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Builds `(pipe element)` (`pipe` feature). `element` is borrowed.
+ *
+ * # Safety
+ *
+ * `element` is null or a live type handle. `out_type` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_type_new_pipe(const klisp_type *element,
+                                 klisp_type **out_type,
+                                 klisp_error **out_error);
+#endif
 
 /**
  * Builds `(tuple items...)` from the `len` types at `items`, in order. The
@@ -3834,6 +4748,22 @@ klisp_status klisp_value_get_payload(const klisp_value *value,
                                      klisp_value **out_payload,
                                      klisp_error **out_error);
 
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Writes a new handle to the pipe blueprint of a `KLISP_VALUE_KIND_PIPE`
+ * value to `*out_pipe`; the caller frees it with `klisp_pipe_free` (`pipe`
+ * feature).
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_pipe` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_value_get_pipe(const klisp_value *value,
+                                  klisp_pipe **out_pipe,
+                                  klisp_error **out_error);
+#endif
+
 /**
  * Builds an int value and writes the new handle to `*out_value`.
  *
@@ -4038,6 +4968,21 @@ klisp_status klisp_value_new_variant(const char *enum_name,
                                      const klisp_value *payload,
                                      klisp_value **out_value,
                                      klisp_error **out_error);
+
+#if defined(KLISP_FEATURE_PIPE)
+/**
+ * Builds a `KLISP_VALUE_KIND_PIPE` value wrapping `pipe` (`pipe` feature).
+ * `pipe` is borrowed.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_value_new_pipe(const klisp_pipe *pipe,
+                                  klisp_value **out_value,
+                                  klisp_error **out_error);
+#endif
 
 #ifdef __cplusplus
 }  // extern "C"

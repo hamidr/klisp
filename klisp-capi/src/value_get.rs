@@ -464,3 +464,35 @@ pub unsafe extern "C" fn klisp_value_get_payload(
         })
     }
 }
+
+/// Writes a new handle to the pipe blueprint of a `KLISP_VALUE_KIND_PIPE`
+/// value to `*out_pipe`; the caller frees it with `klisp_pipe_free` (`pipe`
+/// feature).
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_pipe` and `out_error` are
+/// null or valid for one write each.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_pipe(
+    value: *const klisp_value,
+    out_pipe: *mut *mut crate::pipe::klisp_pipe,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(
+            value,
+            "value",
+            out_pipe,
+            ptr::null_mut(),
+            out_error,
+            |handle| match handle.value() {
+                Value::Pipe(pipe) => Ok(crate::pipe::klisp_pipe::into_raw(std::sync::Arc::clone(
+                    &pipe.0,
+                ))),
+                other => Err(wrong_kind("a pipe", other)),
+            },
+        )
+    }
+}

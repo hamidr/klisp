@@ -58,6 +58,9 @@ pub const KLISP_FEATURE_BIT_INCLUDE: u32 = 1 << 3;
 /// `klisp_features()` bit: the `fs-loader` feature (filesystem include loader).
 pub const KLISP_FEATURE_BIT_FS_LOADER: u32 = 1 << 4;
 
+/// `klisp_features()` bit: the `pipe` feature (stream blueprints and callbacks).
+pub const KLISP_FEATURE_BIT_PIPE: u32 = 1 << 5;
+
 const fn bit_if(enabled: bool, bit: u32) -> u32 {
     if enabled { bit } else { 0 }
 }
@@ -66,7 +69,8 @@ const COMPILED_FEATURES: u32 = bit_if(cfg!(feature = "io"), KLISP_FEATURE_BIT_IO
     | bit_if(cfg!(feature = "macros"), KLISP_FEATURE_BIT_MACROS)
     | bit_if(cfg!(feature = "modules"), KLISP_FEATURE_BIT_MODULES)
     | bit_if(cfg!(feature = "include"), KLISP_FEATURE_BIT_INCLUDE)
-    | bit_if(cfg!(feature = "fs-loader"), KLISP_FEATURE_BIT_FS_LOADER);
+    | bit_if(cfg!(feature = "fs-loader"), KLISP_FEATURE_BIT_FS_LOADER)
+    | bit_if(cfg!(feature = "pipe"), KLISP_FEATURE_BIT_PIPE);
 
 /// The ABI version of the linked library. A host compares it with
 /// `KLISP_ABI_VERSION` from the header it was compiled against. Never 0.

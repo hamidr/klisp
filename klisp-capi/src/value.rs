@@ -63,6 +63,10 @@ pub const KLISP_VALUE_KIND_OPTION: klisp_value_kind = 12;
 /// `klisp_value_get_payload`).
 pub const KLISP_VALUE_KIND_VARIANT: klisp_value_kind = 13;
 
+/// A lazy stream blueprint (`klisp_value_get_pipe`, `pipe` feature).
+#[cfg(feature = "pipe")]
+pub const KLISP_VALUE_KIND_PIPE: klisp_value_kind = 14;
+
 /// A value this header does not name, such as a function, which never
 /// crosses the C boundary in this version, or a variant from a newer klisp.
 /// Its value stays apart from the named kinds so new ones never collide.
@@ -185,6 +189,8 @@ fn kind_of(value: &Value) -> klisp_value_kind {
         Value::Record(_) => KLISP_VALUE_KIND_RECORD,
         Value::Option(_) => KLISP_VALUE_KIND_OPTION,
         Value::Variant(_) => KLISP_VALUE_KIND_VARIANT,
+        #[cfg(feature = "pipe")]
+        Value::Pipe(_) => KLISP_VALUE_KIND_PIPE,
         _ => KLISP_VALUE_KIND_UNKNOWN,
     }
 }

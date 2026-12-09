@@ -26,8 +26,13 @@ pub(crate) enum TypeNode {
     Set(KeyType),
     Record(Fields),
     OpenRecord(Fields),
-    Enum { name: String, variants: Variants },
+    Enum {
+        name: String,
+        variants: Variants,
+    },
     Any,
+    #[cfg(feature = "pipe")]
+    Pipe(Box<TypeNode>),
 }
 
 impl TypeNode {
@@ -98,6 +103,8 @@ impl TypeNode {
     fn has_children(&self) -> bool {
         match self {
             TypeNode::Option(_) | TypeNode::List(_) | TypeNode::Map(_, _) => true,
+            #[cfg(feature = "pipe")]
+            TypeNode::Pipe(_) => true,
             TypeNode::Tuple(items) => !items.is_empty(),
             TypeNode::Record(fields) | TypeNode::OpenRecord(fields) => !fields.is_empty(),
             TypeNode::Enum { variants, .. } => !variants.is_empty(),
@@ -114,6 +121,13 @@ impl TypeNode {
     fn take_children_into(&mut self, stack: &mut Vec<TypeNode>) {
         match self {
             TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
+                let child = std::mem::replace(inner.as_mut(), TypeNode::Unit);
+                if child.has_children() {
+                    stack.push(child);
+                }
+            }
+            #[cfg(feature = "pipe")]
+            TypeNode::Pipe(inner) => {
                 let child = std::mem::replace(inner.as_mut(), TypeNode::Unit);
                 if child.has_children() {
                     stack.push(child);
@@ -139,6 +153,8 @@ impl TypeNode {
                 TypeNode::Option(inner) | TypeNode::List(inner) | TypeNode::Map(_, inner) => {
                     stack.push(inner);
                 }
+                #[cfg(feature = "pipe")]
+                TypeNode::Pipe(inner) => stack.push(inner),
                 TypeNode::Tuple(items) => stack.extend(items.iter()),
                 TypeNode::Record(fields) => stack.extend(fields.values()),
                 TypeNode::OpenRecord(_) => return true,
@@ -154,6 +170,8 @@ impl TypeNode {
             Enter(&'a BoundaryType),
             Option,
             List,
+            #[cfg(feature = "pipe")]
+            Pipe,
             Tuple(usize),
             Map(KeyType),
             Record(Vec<String>),
@@ -181,6 +199,11 @@ impl TypeNode {
                     }
                     BoundaryType::List(item) => {
                         stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    #[cfg(feature = "pipe")]
+                    BoundaryType::Pipe(item) => {
+                        stack.push(Step::Pipe);
                         stack.push(Step::Enter(item));
                     }
                     BoundaryType::Tuple(items) => {
@@ -220,6 +243,11 @@ impl TypeNode {
                 Step::List => {
                     let item = built.pop().expect("list");
                     built.push(TypeNode::List(Box::new(item)));
+                }
+                #[cfg(feature = "pipe")]
+                Step::Pipe => {
+                    let item = built.pop().expect("pipe");
+                    built.push(TypeNode::Pipe(Box::new(item)));
                 }
                 Step::Tuple(len) => {
                     let start = built.len() - len;
@@ -269,6 +297,8 @@ impl TypeNode {
             Enter(&'a TypeNode),
             Option,
             List,
+            #[cfg(feature = "pipe")]
+            Pipe,
             Tuple(usize),
             Map(KeyType),
             Record(Vec<String>),
@@ -296,6 +326,11 @@ impl TypeNode {
                     }
                     TypeNode::List(item) => {
                         stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(item) => {
+                        stack.push(Step::Pipe);
                         stack.push(Step::Enter(item));
                     }
                     TypeNode::Tuple(items) => {
@@ -339,6 +374,11 @@ impl TypeNode {
                 Step::List => {
                     let item = built.pop().expect("list");
                     built.push(BoundaryType::list(item));
+                }
+                #[cfg(feature = "pipe")]
+                Step::Pipe => {
+                    let item = built.pop().expect("pipe");
+                    built.push(BoundaryType::pipe(item));
                 }
                 Step::Tuple(len) => {
                     let start = built.len() - len;
@@ -429,6 +469,10 @@ impl TypeNode {
                         stack.extend(fields.values().rev().map(Step::Enter));
                     }
                     TypeNode::Any => built.push(CommandType::Any),
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(_) => {
+                        return Err("a command or pipe source type cannot hold a pipe".to_string());
+                    }
                     scalar => built.push(CommandType::Scalar(scalar.to_boundary()?)),
                 },
                 Step::List => {
@@ -480,6 +524,8 @@ impl Clone for TypeNode {
             Enter(&'a TypeNode),
             Option,
             List,
+            #[cfg(feature = "pipe")]
+            Pipe,
             Tuple(usize),
             Map(KeyType),
             Record(Vec<String>),
@@ -508,6 +554,11 @@ impl Clone for TypeNode {
                     }
                     TypeNode::List(item) => {
                         stack.push(Step::List);
+                        stack.push(Step::Enter(item));
+                    }
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(item) => {
+                        stack.push(Step::Pipe);
                         stack.push(Step::Enter(item));
                     }
                     TypeNode::Tuple(items) => {
@@ -547,6 +598,11 @@ impl Clone for TypeNode {
                 Step::List => {
                     let item = built.pop().expect("list");
                     built.push(TypeNode::List(Box::new(item)));
+                }
+                #[cfg(feature = "pipe")]
+                Step::Pipe => {
+                    let item = built.pop().expect("pipe");
+                    built.push(TypeNode::Pipe(Box::new(item)));
                 }
                 Step::Tuple(len) => {
                     let start = built.len() - len;
@@ -608,6 +664,8 @@ impl PartialEq for TypeNode {
                 }
                 (TypeNode::Option(x), TypeNode::Option(y))
                 | (TypeNode::List(x), TypeNode::List(y)) => stack.push((x, y)),
+                #[cfg(feature = "pipe")]
+                (TypeNode::Pipe(x), TypeNode::Pipe(y)) => stack.push((x, y)),
                 (TypeNode::Map(kx, vx), TypeNode::Map(ky, vy)) => {
                     if kx != ky {
                         return false;
@@ -703,6 +761,12 @@ impl fmt::Debug for TypeNode {
                         stack.push(Step::Text(")"));
                         stack.push(Step::Node(item));
                     }
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(item) => {
+                        f.write_str("Pipe(")?;
+                        stack.push(Step::Text(")"));
+                        stack.push(Step::Node(item));
+                    }
                     TypeNode::Map(k, v) => {
                         write!(f, "Map({k:?}, ")?;
                         stack.push(Step::Text(")"));
@@ -792,6 +856,12 @@ impl fmt::Display for TypeNode {
                     }
                     TypeNode::List(item) => {
                         f.write_str("(list ")?;
+                        stack.push(Frame::Close(")"));
+                        node = item;
+                    }
+                    #[cfg(feature = "pipe")]
+                    TypeNode::Pipe(item) => {
+                        f.write_str("(pipe ")?;
                         stack.push(Frame::Close(")"));
                         node = item;
                     }

@@ -365,3 +365,25 @@ pub unsafe extern "C" fn klisp_value_new_variant(
         })
     }
 }
+
+/// Builds a `KLISP_VALUE_KIND_PIPE` value wrapping `pipe` (`pipe` feature).
+/// `pipe` is borrowed.
+///
+/// # Safety
+///
+/// `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
+/// are null or valid for one write each.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_pipe(
+    pipe: *const crate::pipe::klisp_pipe,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        value_status(out_value, out_error, || {
+            let pipe = crate::handle::handle_arg(pipe, "pipe")?.pipe();
+            Ok(Value::Pipe(klisp::Pipe(std::sync::Arc::clone(pipe))))
+        })
+    }
+}

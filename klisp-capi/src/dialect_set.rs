@@ -365,6 +365,46 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_command(
     }
 }
 
+/// Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`
+/// feature): its name is the `name_len` bytes of UTF-8 at `name`, its
+/// parameter types the `len` types in `params`, and its stream element type
+/// `element`, all copied. `params` may be null when `len` is 0. A function
+/// declared under a dialect built from this builder may call the source as a
+/// pure constructor returning `(pipe element)`.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `name` is null or valid for reading `name_len` bytes. `params` is null
+/// or valid for reading `len` pointers, each null or a live type handle.
+/// `element` is null or a live type handle. `out_error` is null or valid for
+/// one write.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_pipe_source(
+    builder: *mut klisp_dialect_builder,
+    name: *const c_char,
+    name_len: usize,
+    params: *const *const klisp_type,
+    len: usize,
+    element: *const klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let name = non_empty(text_arg(name, name_len, "name")?, "name")?.to_string();
+            let params = types_arg(params, len, "params")?
+                .iter()
+                .enumerate()
+                .map(|(index, param)| command_type(param, &format!("params[{index}]")))
+                .collect::<Result<Vec<_>, klisp_error>>()?;
+            let element = command_type(&type_arg(element, "element")?, "element")?;
+            builder.update(|dialect| dialect.pipe_source(CommandSig::new(name, params, element)));
+            Ok(())
+        })
+    }
+}
+
 #[cfg(feature = "io")]
 fn command_type(node: &TypeNode, what: &str) -> Result<CommandType, klisp_error> {
     node.to_command()

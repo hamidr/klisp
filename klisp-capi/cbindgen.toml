@@ -20,6 +20,7 @@ style = "type"
 "feature = modules" = "KLISP_FEATURE_MODULES"
 "feature = include" = "KLISP_FEATURE_INCLUDE"
 "feature = fs-loader" = "KLISP_FEATURE_FS_LOADER"
+"feature = pipe" = "KLISP_FEATURE_PIPE"
 
 [export]
 include = ["klisp_status"]

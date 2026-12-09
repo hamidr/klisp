@@ -236,6 +236,93 @@ pub unsafe extern "C" fn klisp_journal_push_error(
     }
 }
 
+/// Appends a completed pipe terminal and its result value to `journal`
+/// (`PipeTerminal::to_journal_command` + `Journal::push`, `pipe` feature).
+///
+/// # Safety
+///
+/// `journal` is null or a live journal handle no other call uses meanwhile.
+/// `terminal` and `result` are null or live handles. `out_error` is null or
+/// valid for one write.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_journal_push_pipe(
+    journal: *mut klisp_journal,
+    terminal: *const crate::pipe::klisp_pipe_terminal,
+    result: *const klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            let journal = handle_arg_mut(journal, "journal")?;
+            let terminal = crate::handle::handle_arg(terminal, "terminal")?.terminal();
+            let result = value_arg(result, "result")?.value().clone();
+            let cmd = terminal.to_journal_command();
+            journal.journal.push(cmd.name, cmd.args, result);
+            Ok(())
+        })
+    }
+}
+
+/// Appends a failed pipe terminal and its typed failure value to `journal`
+/// (`PipeTerminal::to_journal_command` + `Journal::push_failed`, `pipe`
+/// feature).
+///
+/// # Safety
+///
+/// `journal` is null or a live journal handle no other call uses meanwhile.
+/// `terminal` and `failed` are null or live handles. `out_error` is null or
+/// valid for one write.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_journal_push_pipe_failed(
+    journal: *mut klisp_journal,
+    terminal: *const crate::pipe::klisp_pipe_terminal,
+    failed: *const klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            let journal = handle_arg_mut(journal, "journal")?;
+            let terminal = crate::handle::handle_arg(terminal, "terminal")?.terminal();
+            let failed = value_arg(failed, "failed")?.value().clone();
+            let cmd = terminal.to_journal_command();
+            journal.journal.push_failed(cmd.name, cmd.args, failed);
+            Ok(())
+        })
+    }
+}
+
+/// Appends a pipe terminal that failed with a text message to `journal`
+/// (`PipeTerminal::to_journal_command` + `Journal::push_error`, `pipe`
+/// feature).
+///
+/// # Safety
+///
+/// `journal` is null or a live journal handle no other call uses meanwhile.
+/// `terminal` is null or a live handle. `message` is null or valid for reading
+/// `message_len` bytes. `out_error` is null or valid for one write.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_journal_push_pipe_error(
+    journal: *mut klisp_journal,
+    terminal: *const crate::pipe::klisp_pipe_terminal,
+    message: *const c_char,
+    message_len: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            let journal = handle_arg_mut(journal, "journal")?;
+            let terminal = crate::handle::handle_arg(terminal, "terminal")?.terminal();
+            let message = text_arg(message, message_len, "message")?;
+            let cmd = terminal.to_journal_command();
+            journal.journal.push_error(cmd.name, cmd.args, message);
+            Ok(())
+        })
+    }
+}
+
 /// Writes the number of entries in the journal to `*out_len` (0 on
 /// failure).
 ///

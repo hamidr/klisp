@@ -113,8 +113,8 @@ pub unsafe extern "C" fn klisp_type_get_inner(
     }
 }
 
-/// Writes a new handle to the element type of a list to `*out_element`; the
-/// caller frees it.
+/// Writes a new handle to the element type of a list or pipe to `*out_element`;
+/// the caller frees it.
 ///
 /// # Safety
 ///
@@ -129,7 +129,9 @@ pub unsafe extern "C" fn klisp_type_get_element(
     unsafe {
         read_child(ty, out_element, out_error, |node| match node {
             TypeNode::List(element) => Ok((**element).clone()),
-            other => Err(wrong_kind("a list", other)),
+            #[cfg(feature = "pipe")]
+            TypeNode::Pipe(element) => Ok((**element).clone()),
+            other => Err(wrong_kind("a list or pipe", other)),
         })
     }
 }

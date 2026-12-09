@@ -20,6 +20,7 @@ macros = ["klisp/macros"]
 modules = ["klisp/modules"]
 include = ["klisp/include"]
 fs-loader = ["include", "klisp/fs-loader"]
+pipe = ["io", "klisp/pipe"]
 
 [dependencies]
 klisp = { version = "0.10.0", path = ".." }

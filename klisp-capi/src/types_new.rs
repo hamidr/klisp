@@ -150,6 +150,26 @@ pub unsafe extern "C" fn klisp_type_new_list(
     }
 }
 
+/// Builds `(pipe element)` (`pipe` feature). `element` is borrowed.
+///
+/// # Safety
+///
+/// `element` is null or a live type handle. `out_type` and `out_error` are
+/// null or valid for one write each.
+#[cfg(feature = "pipe")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_new_pipe(
+    element: *const klisp_type,
+    out_type: *mut *mut klisp_type,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        type_status(out_type, out_error, || {
+            Ok(TypeNode::Pipe(Box::new(type_arg(element, "element")?)))
+        })
+    }
+}
+
 /// Builds `(tuple items...)` from the `len` types at `items`, in order. The
 /// handles are borrowed. A tuple has at least two items: a smaller `len` or
 /// a null item returns `KLISP_STATUS_INVALID_ARGUMENT`.

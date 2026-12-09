@@ -102,6 +102,9 @@ enum class ValueKind : std::int32_t {
   Record = KLISP_VALUE_KIND_RECORD,
   Option = KLISP_VALUE_KIND_OPTION,
   Variant = KLISP_VALUE_KIND_VARIANT,
+#if defined(KLISP_FEATURE_PIPE)
+  Pipe = KLISP_VALUE_KIND_PIPE,
+#endif
   Unknown = KLISP_VALUE_KIND_UNKNOWN,
 };
 
@@ -122,6 +125,9 @@ enum class TypeKind : std::int32_t {
   OpenRecord = KLISP_TYPE_KIND_OPEN_RECORD,
   Enum = KLISP_TYPE_KIND_ENUM,
   Any = KLISP_TYPE_KIND_ANY,
+#if defined(KLISP_FEATURE_PIPE)
+  Pipe = KLISP_TYPE_KIND_PIPE,
+#endif
   Unknown = KLISP_TYPE_KIND_UNKNOWN,
 };
 
@@ -361,6 +367,11 @@ struct Position {
 };
 
 class Value;
+#if defined(KLISP_FEATURE_PIPE)
+class Func;
+class Pipe;
+class PipeTerminal;
+#endif
 
 /// An error a klisp call reported (`klisp_error`): kind, message, position,
 /// source attribution, call error variant and the value passed to `fail`.
@@ -840,6 +851,14 @@ class Value
     });
   }
 
+#if defined(KLISP_FEATURE_PIPE)
+  /// Builds a `(pipe T)` value wrapping `pipe`.
+  static result<Value> pipe(const Pipe &pipe);
+
+  /// Reads the pipe blueprint of a `ValueKind::Pipe` value.
+  result<Pipe> as_pipe() const;
+#endif
+
  private:
   static result<Value> variant_of(std::string_view enum_name, std::string_view tag,
                                   const klisp_value *payload) {
@@ -912,6 +931,15 @@ class Type
       return klisp_type_new_set(static_cast<klisp_key_kind>(key), out, error);
     });
   }
+
+#if defined(KLISP_FEATURE_PIPE)
+  /// Builds `(pipe element)`.
+  static result<Type> pipe(const Type &element) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_pipe(element.raw(), out, error);
+    });
+  }
+#endif
 
   /// A closed record of one or more uniquely named fields.
   static result<Type> record(const std::vector<std::pair<std::string_view, Type>> &fields) {
@@ -1323,6 +1351,20 @@ class CompiledFn
                                             std::uint64_t fuel_spent = 0) const;
 #endif
 
+#if defined(KLISP_FEATURE_PIPE)
+  /// Returns true when `func` has a non-empty effect row (`io` or `fail`).
+  result<bool> func_has_effects(const Func &func) const;
+
+  /// Invokes a captured pure `Func` with `args` under `limits`.
+  CallOutcome apply_func(const Func &func, const std::vector<Value> &args,
+                         const Limits &limits = Limits()) const;
+
+  /// Steps a captured effectful `Func` with `args` against `journal`.
+  [[nodiscard]] StepOutcome step_func(const Func &func, const std::vector<Value> &args,
+                                      const Journal &journal, const Limits &limits = Limits(),
+                                      std::uint64_t fuel_spent = 0) const;
+#endif
+
   /// Versioned EDN artifact text: signature, expanded source and bytecode.
   result<std::string> to_artifact_text() const {
     return detail::take_string([&](klisp_string **out, klisp_error **error) {
@@ -1547,6 +1589,19 @@ class DialectBuilder
     return detail::to_result(
         klisp_dialect_builder_add_command(raw(), name.data(), name.size(), handles.data(),
                                           handles.size(), ret.raw(), &error),
+        error);
+  }
+#endif
+
+#if defined(KLISP_FEATURE_PIPE)
+  /// Registers the host pipe source `name` with its parameter and element types.
+  result<void> pipe_source(std::string_view name, const std::vector<Type> &params,
+                           const Type &element) {
+    auto handles = detail::raws(params);
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_pipe_source(raw(), name.data(), name.size(), handles.data(),
+                                              handles.size(), element.raw(), &error),
         error);
   }
 #endif
@@ -1827,6 +1882,17 @@ class Journal
                              error);
   }
 
+#if defined(KLISP_FEATURE_PIPE)
+  /// Appends a completed pipe terminal and its result value.
+  result<void> push_pipe(const PipeTerminal &terminal, const Value &value);
+
+  /// Appends a failed pipe terminal and its typed failure value.
+  result<void> push_pipe_failed(const PipeTerminal &terminal, const Value &failed);
+
+  /// Appends a pipe terminal that failed with a text message.
+  result<void> push_pipe_error(const PipeTerminal &terminal, std::string_view message);
+#endif
+
   /// The number of entries.
   result<std::size_t> size() const {
     return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
@@ -1944,6 +2010,205 @@ class IoCache
   }
 };
 
+#if defined(KLISP_FEATURE_PIPE)
+/// The head source kind of a `Pipe` (`PipeHead`).
+enum class PipeHeadKind : std::int32_t {
+  Invalid = KLISP_PIPE_HEAD_KIND_INVALID,
+  FromList = KLISP_PIPE_HEAD_KIND_FROM_LIST,
+  Empty = KLISP_PIPE_HEAD_KIND_EMPTY,
+  Once = KLISP_PIPE_HEAD_KIND_ONCE,
+  Iterate = KLISP_PIPE_HEAD_KIND_ITERATE,
+  Unfold = KLISP_PIPE_HEAD_KIND_UNFOLD,
+  Source = KLISP_PIPE_HEAD_KIND_SOURCE,
+  Merge = KLISP_PIPE_HEAD_KIND_MERGE,
+  Zip = KLISP_PIPE_HEAD_KIND_ZIP,
+  Unknown = KLISP_PIPE_HEAD_KIND_UNKNOWN,
+};
+
+/// The operator kind of one stage in a `Pipe` (`PipeStage`).
+enum class PipeStageKind : std::int32_t {
+  Invalid = KLISP_PIPE_STAGE_KIND_INVALID,
+  Map = KLISP_PIPE_STAGE_KIND_MAP,
+  Filter = KLISP_PIPE_STAGE_KIND_FILTER,
+  FilterMap = KLISP_PIPE_STAGE_KIND_FILTER_MAP,
+  FlatMap = KLISP_PIPE_STAGE_KIND_FLAT_MAP,
+  Scan = KLISP_PIPE_STAGE_KIND_SCAN,
+  Take = KLISP_PIPE_STAGE_KIND_TAKE,
+  Drop = KLISP_PIPE_STAGE_KIND_DROP,
+  TakeWhile = KLISP_PIPE_STAGE_KIND_TAKE_WHILE,
+  Chunks = KLISP_PIPE_STAGE_KIND_CHUNKS,
+  Enumerate = KLISP_PIPE_STAGE_KIND_ENUMERATE,
+  ChunksTimeout = KLISP_PIPE_STAGE_KIND_CHUNKS_TIMEOUT,
+  Throttle = KLISP_PIPE_STAGE_KIND_THROTTLE,
+  Debounce = KLISP_PIPE_STAGE_KIND_DEBOUNCE,
+  Timeout = KLISP_PIPE_STAGE_KIND_TIMEOUT,
+  DelayBy = KLISP_PIPE_STAGE_KIND_DELAY_BY,
+  Unknown = KLISP_PIPE_STAGE_KIND_UNKNOWN,
+};
+
+/// The terminal operation kind of a `PipeTerminal` (`PipeTerminal`).
+enum class PipeTerminalKind : std::int32_t {
+  Invalid = KLISP_PIPE_TERMINAL_KIND_INVALID,
+  Fold = KLISP_PIPE_TERMINAL_KIND_FOLD,
+  Collect = KLISP_PIPE_TERMINAL_KIND_COLLECT,
+  First = KLISP_PIPE_TERMINAL_KIND_FIRST,
+  Count = KLISP_PIPE_TERMINAL_KIND_COUNT,
+  ForEach = KLISP_PIPE_TERMINAL_KIND_FOR_EACH,
+  Unknown = KLISP_PIPE_TERMINAL_KIND_UNKNOWN,
+};
+
+/// A captured klisp callback function (`klisp_func`). Copying adds a reference.
+class Func
+    : public detail::handle_owner<
+          Func, detail::shared_handle<klisp_func, klisp_func_free, klisp_func_clone>> {
+ public:
+  using handle_owner::release;
+
+  Func() noexcept = default;
+};
+
+/// An immutable stream pipeline blueprint (`klisp_pipe`). Copying adds a reference.
+class Pipe
+    : public detail::handle_owner<
+          Pipe, detail::shared_handle<klisp_pipe, klisp_pipe_free, klisp_pipe_clone>> {
+ public:
+  using handle_owner::release;
+
+  Pipe() noexcept = default;
+
+  PipeHeadKind head_kind() const noexcept {
+    return static_cast<PipeHeadKind>(klisp_pipe_get_head_kind(raw()));
+  }
+
+  result<std::size_t> head_list_length() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_pipe_get_head_list_length(raw(), out, error);
+    });
+  }
+
+  result<Value> head_list_item(std::size_t index) const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_pipe_get_head_list_item(raw(), index, out, error);
+    });
+  }
+
+  result<Value> head_value() const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_pipe_get_head_value(raw(), out, error);
+    });
+  }
+
+  result<Func> head_func() const {
+    return detail::make<Func>([&](klisp_func **out, klisp_error **error) {
+      return klisp_pipe_get_head_func(raw(), out, error);
+    });
+  }
+
+  result<std::string_view> head_source_name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_pipe_get_head_source_name(raw(), text, len, error);
+    });
+  }
+
+  result<std::size_t> head_source_arg_count() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_pipe_get_head_source_arg_count(raw(), out, error);
+    });
+  }
+
+  result<Value> head_source_arg(std::size_t index) const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_pipe_get_head_source_arg(raw(), index, out, error);
+    });
+  }
+
+  result<std::size_t> head_input_count() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_pipe_get_head_input_count(raw(), out, error);
+    });
+  }
+
+  result<Pipe> head_input(std::size_t index) const {
+    return detail::make<Pipe>([&](klisp_pipe **out, klisp_error **error) {
+      return klisp_pipe_get_head_input(raw(), index, out, error);
+    });
+  }
+
+  result<std::size_t> stage_count() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_pipe_get_stage_count(raw(), out, error);
+    });
+  }
+
+  PipeStageKind stage_kind(std::size_t index) const noexcept {
+    return static_cast<PipeStageKind>(klisp_pipe_get_stage_kind(raw(), index));
+  }
+
+  result<Func> stage_func(std::size_t index) const {
+    return detail::make<Func>([&](klisp_func **out, klisp_error **error) {
+      return klisp_pipe_get_stage_func(raw(), index, out, error);
+    });
+  }
+
+  result<Value> stage_init(std::size_t index) const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_pipe_get_stage_init(raw(), index, out, error);
+    });
+  }
+
+  result<std::int64_t> stage_int(std::size_t index) const {
+    return detail::read<std::int64_t>([&](std::int64_t *out, klisp_error **error) {
+      return klisp_pipe_get_stage_int(raw(), index, out, error);
+    });
+  }
+
+  result<std::int64_t> stage_timeout_ms(std::size_t index) const {
+    return detail::read<std::int64_t>([&](std::int64_t *out, klisp_error **error) {
+      return klisp_pipe_get_stage_timeout_ms(raw(), index, out, error);
+    });
+  }
+};
+
+/// A yielded stream terminal operation (`klisp_pipe_terminal`). Copying adds a reference.
+class PipeTerminal
+    : public detail::handle_owner<
+          PipeTerminal, detail::shared_handle<klisp_pipe_terminal, klisp_pipe_terminal_free,
+                                              klisp_pipe_terminal_clone>> {
+ public:
+  using handle_owner::release;
+
+  PipeTerminal() noexcept = default;
+
+  PipeTerminalKind kind() const noexcept {
+    return static_cast<PipeTerminalKind>(klisp_pipe_terminal_get_kind(raw()));
+  }
+
+  result<Pipe> pipe() const {
+    return detail::make<Pipe>([&](klisp_pipe **out, klisp_error **error) {
+      return klisp_pipe_terminal_get_pipe(raw(), out, error);
+    });
+  }
+
+  result<Value> init() const {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_pipe_terminal_get_init(raw(), out, error);
+    });
+  }
+
+  result<Func> func() const {
+    return detail::make<Func>([&](klisp_func **out, klisp_error **error) {
+      return klisp_pipe_terminal_get_func(raw(), out, error);
+    });
+  }
+};
+
+/// A yielded pipe terminal with its journal index.
+struct IndexedPipe {
+  std::size_t index = 0;
+  PipeTerminal terminal;
+};
+#endif
+
 /// What a step produced.
 enum class StepKind : std::int32_t {
   Invalid = KLISP_STEP_KIND_INVALID,
@@ -1953,6 +2218,12 @@ enum class StepKind : std::int32_t {
   Command = KLISP_STEP_KIND_COMMAND,
   /// A `step_batch` waits on the frontier `commands`.
   Commands = KLISP_STEP_KIND_COMMANDS,
+#if defined(KLISP_FEATURE_PIPE)
+  /// A `step` or `step_cached` waits on the one `pipe` terminal.
+  Pipe = KLISP_STEP_KIND_PIPE,
+  /// A `step_batch` waits on the `pipes` terminals.
+  Pipes = KLISP_STEP_KIND_PIPES,
+#endif
   /// An outcome this header does not name, from a newer klisp.
   Unknown = KLISP_STEP_KIND_UNKNOWN,
 };
@@ -1977,6 +2248,10 @@ struct StepResult {
   std::optional<Value> value;
   /// Set when `kind` is `StepKind::Command`.
   std::optional<IndexedCommand> command;
+#if defined(KLISP_FEATURE_PIPE)
+  /// Set when `kind` is `StepKind::Pipe`.
+  std::optional<IndexedPipe> pipe;
+#endif
 };
 
 /// What one `step_batch` produced, copied out of the C outcome.
@@ -1986,6 +2261,10 @@ struct BatchStepResult {
   std::optional<Value> value;
   /// The frontier in klisp's order when `kind` is `StepKind::Commands`.
   std::vector<IndexedCommand> commands;
+#if defined(KLISP_FEATURE_PIPE)
+  /// Yielded pipe terminals when `kind` is `StepKind::Pipes`.
+  std::vector<IndexedPipe> pipes;
+#endif
 };
 
 /// The result of one `step` or `step_cached` and the fuel it used (0 when
@@ -2064,6 +2343,24 @@ inline result<StepResult> read_step(klisp_step_outcome *raw) {
     }
     step.command = std::move(command).value();
   }
+#if defined(KLISP_FEATURE_PIPE)
+  else if (step.kind == StepKind::Pipe) {
+    result<std::size_t> index = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_step_outcome_get_pipe_index(outcome, out, error);
+    });
+    if (!index) {
+      return unexpected<Error>(std::move(index).error());
+    }
+    result<PipeTerminal> terminal =
+        make<PipeTerminal>([&](klisp_pipe_terminal **out, klisp_error **error) {
+          return klisp_step_outcome_get_pipe_terminal(outcome, out, error);
+        });
+    if (!terminal) {
+      return unexpected<Error>(std::move(terminal).error());
+    }
+    step.pipe = IndexedPipe{*index, std::move(terminal).value()};
+  }
+#endif
   return step;
 }
 
@@ -2108,6 +2405,33 @@ inline result<BatchStepResult> read_batch(klisp_batch_step_outcome *raw) {
       batch.commands.push_back(std::move(command).value());
     }
   }
+#if defined(KLISP_FEATURE_PIPE)
+  else if (batch.kind == StepKind::Pipes) {
+    result<std::size_t> count = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_batch_step_outcome_get_pipe_count(outcome, out, error);
+    });
+    if (!count) {
+      return unexpected<Error>(std::move(count).error());
+    }
+    batch.pipes.reserve(*count);
+    for (std::size_t i = 0; i < *count; ++i) {
+      result<std::size_t> index = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+        return klisp_batch_step_outcome_get_pipe_index(outcome, i, out, error);
+      });
+      if (!index) {
+        return unexpected<Error>(std::move(index).error());
+      }
+      result<PipeTerminal> terminal =
+          make<PipeTerminal>([&](klisp_pipe_terminal **out, klisp_error **error) {
+            return klisp_batch_step_outcome_get_pipe_terminal(outcome, i, out, error);
+          });
+      if (!terminal) {
+        return unexpected<Error>(std::move(terminal).error());
+      }
+      batch.pipes.push_back(IndexedPipe{*index, std::move(terminal).value()});
+    }
+  }
+#endif
   return batch;
 }
 
@@ -2162,6 +2486,73 @@ inline BatchStepOutcome CompiledFn::step_batch(const std::vector<Value> &args,
       },
       detail::read_batch);
 }
+
+#if defined(KLISP_FEATURE_PIPE)
+inline result<Value> Value::pipe(const Pipe &pipe) {
+  return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+    return klisp_value_new_pipe(pipe.raw(), out, error);
+  });
+}
+
+inline result<Pipe> Value::as_pipe() const {
+  return detail::make<Pipe>([&](klisp_pipe **out, klisp_error **error) {
+    return klisp_value_get_pipe(raw(), out, error);
+  });
+}
+
+inline result<bool> CompiledFn::func_has_effects(const Func &func) const {
+  return detail::read<bool>([&](bool *out, klisp_error **error) {
+    return klisp_compiled_fn_func_has_effects(raw(), func.raw(), out, error);
+  });
+}
+
+inline CallOutcome CompiledFn::apply_func(const Func &func, const std::vector<Value> &args,
+                                          const Limits &limits) const {
+  auto handles = detail::raws(args);
+  klisp_value *out = nullptr;
+  std::uint64_t fuel_used = 0;
+  klisp_error *error = nullptr;
+  klisp_status status = klisp_compiled_fn_apply_func(raw(), func.raw(), handles.data(),
+                                                     handles.size(), limits.raw(), &out,
+                                                     &fuel_used, &error);
+  if (status != KLISP_STATUS_OK) {
+    return CallOutcome{detail::failure(status, error), fuel_used};
+  }
+  return CallOutcome{Value::adopt(out), fuel_used};
+}
+
+inline StepOutcome CompiledFn::step_func(const Func &func, const std::vector<Value> &args,
+                                         const Journal &journal, const Limits &limits,
+                                         std::uint64_t fuel_spent) const {
+  auto handles = detail::raws(args);
+  return detail::run_step<StepOutcome, klisp_step_outcome>(
+      [&](klisp_step_outcome **out, std::uint64_t *fuel_used, klisp_error **error) {
+        return klisp_compiled_fn_step_func(raw(), func.raw(), handles.data(), handles.size(),
+                                           journal.raw(), limits.raw(), fuel_spent, out, fuel_used,
+                                           error);
+      },
+      detail::read_step);
+}
+
+inline result<void> Journal::push_pipe(const PipeTerminal &terminal, const Value &value) {
+  klisp_error *error = nullptr;
+  return detail::to_result(klisp_journal_push_pipe(raw(), terminal.raw(), value.raw(), &error),
+                           error);
+}
+
+inline result<void> Journal::push_pipe_failed(const PipeTerminal &terminal, const Value &failed) {
+  klisp_error *error = nullptr;
+  return detail::to_result(
+      klisp_journal_push_pipe_failed(raw(), terminal.raw(), failed.raw(), &error), error);
+}
+
+inline result<void> Journal::push_pipe_error(const PipeTerminal &terminal, std::string_view message) {
+  klisp_error *error = nullptr;
+  return detail::to_result(klisp_journal_push_pipe_error(raw(), terminal.raw(), message.data(),
+                                                         message.size(), &error),
+                           error);
+}
+#endif
 #endif
 
 }
