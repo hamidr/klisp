@@ -4,10 +4,10 @@
 [![docs.rs](https://docs.rs/klisp/badge.svg)](https://docs.rs/klisp)
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-**A statically typed, sandboxed, Clojure-flavored Lisp you embed in Rust.**
+**A statically typed, sandboxed, Clojure-flavored Lisp you embed in Rust, C, or C++.**
 
 Let users write rules, expressions, plugins, and durable workflows, and run them
-inside your Rust program with type checking, deterministic execution, and hard
+inside your host program with type checking, deterministic execution, and hard
 resource limits.
 
 ## Highlights
@@ -15,14 +15,16 @@ resource limits.
 - **Type-checked before it runs.** Hindley-Milner inference hands your host an
   exact signature such as `(int) -> text`. Annotations, records, and tagged
   unions with exhaustive `match` are there when you want them.
-- **Sandboxed by default.** No ambient IO, no mutation. Every call runs on a
-  bytecode VM under fuel, depth, and memory budgets.
+- **Sandboxed and stack-safe.** No ambient IO, no mutation. Every call runs on a
+  bytecode VM under fuel, depth, and memory budgets; compiler passes, codecs,
+  and value drops run iteratively on a 64 KiB host stack.
 - **Resumable IO, owned by the host.** Commands carry the `io` effect;
   your host runs the typed commands, batches them, and journals results so a
   workflow can resume after a restart.
 - **Compile once, ship as text.** Compiled functions round-trip through a
   plain-text bytecode artifact.
-- **Pay for what you use.** The default build is just the pure core.
+- **Rust, C, and C++ hosts.** The default Rust build is just the pure core;
+  `klisp-capi/` adds a C ABI (`klisp.h`) and C++20 wrapper (`klisp.hpp`).
 
 ## Example
 
@@ -74,6 +76,8 @@ cargo run --example host_app --all-features
 ## Docs
 
 - [User guide](docs/guide/index.md): language, IO, pipes, macros, modules, Rust API
+- [C and C++ API](klisp-capi/README.md): C ABI (`klisp.h`), C++20 wrapper (`klisp.hpp`), CMake integration
+- [Upgrading](docs/guide/upgrading.md): breaking changes and migration notes
 - [Architecture](docs/ARCHITECTURE.md): pipeline, VM, invariants
 - [Contributing](docs/CONTRIBUTING.md): setup and tests
 

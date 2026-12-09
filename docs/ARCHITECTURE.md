@@ -1,9 +1,10 @@
 # klisp Architecture Guide
 
-klisp is an embeddable, statically typed, pure Clojure-flavored Lisp for Rust
-hosts. Source text is parsed with `clojure-reader`, optionally macro-expanded,
-lowered to a typed core AST, inferred with Hindley-Milner type inference,
-compiled to stack bytecode, and executed on a bounded VM.
+klisp is an embeddable, statically typed, pure Clojure-flavored Lisp for Rust,
+C, and C++ hosts. Source text is parsed with `clojure-reader`, optionally
+macro-expanded, lowered to an arena-backed core IR (`ir.rs`), inferred with
+Hindley-Milner type inference over an interned `TypeArena` (`types.rs`),
+compiled iteratively to stack bytecode, and executed on a bounded VM.
 
 This document is split into three parts:
 
@@ -37,15 +38,15 @@ module.rs       (include resolution with cycle detection and cumulative SourceLi
 macros.rs       (hygienic defsyntax expansion under ExpansionLimits -> macro-free source)
   |
   v
-lower.rs        (EDN forms -> core AST in ast.rs: fn, let, loop/recur, partial, match, records, maps, sets, deftype, defdata, ^ hints)
+lower.rs        (EDN forms -> arena-backed core IR in ir.rs: fn, let, loop/recur, partial, match, records, maps, sets, deftype, defdata, ^ hints)
   |
   v
-typer.rs        (Hindley-Milner inference over types.rs, row polymorphism, boundary Signature validation)
+typer.rs        (Hindley-Milner inference over TypeArena in types.rs, row polymorphism, TypeLimits, boundary Signature validation)
   |
   v
-bytecode.rs     (typed core AST -> stack bytecode chunks, constant pool, jump/tail-call/loop opcodes)
+bytecode.rs     (core IR -> stack bytecode chunks, constant pool, jump/tail-call/loop opcodes, u16::MAX local-slot check)
   |
-  +--> artifact.rs  (plain-text bytecode + expanded source serialization/deserialization)
+  +--> artifact.rs  (plain-text bytecode + expanded source serialization/deserialization via stored_text.rs)
   |
   v
 eval.rs         (stack bytecode VM under budget.rs: fuel, depth, memory, cooperative cancellation)
@@ -62,7 +63,13 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
   hosts pay only for what they enable (ADR-004).
 - **`klisp-lazyflow/`**: separate companion crate (excluded from the published
   `klisp` crate) that lowers `(pipe T)` `PipeVal` and `PipeTerminal` blueprints
-  onto `lazyflow` `Pipe<Value>` streams on Tokio (ADR-009, ADR-011, ADR-014).
+  onto `lazyflow` `Pipe<Value>` streams on Tokio (ADR-009, ADR-011, ADR-014,
+  ADR-030).
+- **`klisp-capi/`**: separate workspace crate exposing a C11 ABI
+  (`include/klisp.h`), header-only C++20 RAII wrapper (`include/klisp.hpp`),
+  and CMake package with `KLISP_ABI_VERSION` and panic guards (ADR-031).
+- **`klisp-spec/`**: specification test runner for `.klisp` spec suites
+  (ADR-023).
 
 ## Feature Boundaries
 
@@ -108,7 +115,23 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 - **Cancellation**: cooperative cancellation is polled every
   `CANCEL_POLL_STEPS` VM steps.
 - **Compile-time bounds**: `SourceLimits` bounds source bytes and reader
-  nesting; `ExpansionLimits` bounds macro depth and expanded node count.
+  nesting; `ExpansionLimits` bounds macro depth and expanded node count;
+  `TypeLimits` bounds `TypeArena` node count during inference and alias
+  expansion; `Budget` charges compiler arena growth on the caller thread
+  (ADR-032); each compiled chunk enforces at most `65,535` (`u16::MAX`)
+  simultaneous local slots.
+
+## Stack Safety and Call-Graph Gate
+
+- Every compiler pass, stored-text codec (`stored_text.rs`), and recursive
+  runtime/type traversal (`Value`, `Syntax`, `BoundaryType`, `CommandType`
+  `Drop`/`Display`/`Clone`/`Eq`) executes iteratively on bounded call stacks
+  using `traverse.rs` and arena indices (ADR-032).
+- `scripts/callgraph-gate.sh` inspects LLVM IR call graphs for both `klisp`
+  and `klisp-capi` in CI, enforcing zero unclassified cycles.
+- Release builds guarantee bounded-stack completion on a 64 KiB host thread
+  stack (`KLISP_MIN_STACK_BYTES = 65536`, with `3x` debug and `4x` ASan/UBSan
+  multipliers).
 
 ## Type Soundness and Boundary Signatures
 
@@ -165,31 +188,39 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `syntax.rs` | EDN reader wrapper, `SourceLimits`, `scan_balanced_form`, `inspect_form`. |
 | `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits` (`macros` feature). |
 | `module.rs` | Multi-function `declare_module`, `Module`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`). |
-| `ast.rs` | Core expression, pattern, and `Pos` types. |
-| `lower.rs` | EDN-to-AST lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype`/`defdata` resolution). |
-| `types.rs` | Internal type representation, type variables, row types, and nominal `Type::Enum`. |
-| `typer.rs` | Hindley-Milner type inference, unification, exhaustiveness/exit-path checks. |
-| `signature.rs` | `BoundaryType` and `Signature` validation and formatting. |
+| `ast.rs` | Core `Pos`, `SymbolOrigin`, and shared AST/IR metadata types. |
+| `ir.rs` | Arena-backed core IR (`IrArena`, `ExprId`, `PatId`, `LambdaId`, `TypeHintId`) used by lowering, typing, and bytecode compilation. |
+| `lower.rs` | Iterative EDN-to-IR lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype`/`defdata` resolution). |
+| `types.rs` | Interned `TypeArena`, type variables, row types, `TypeLimits`, and nominal `Type::Enum`. |
+| `typer.rs` | Iterative Hindley-Milner type inference, unification, exhaustiveness/exit-path checks. |
+| `signature.rs` | `BoundaryType` and `Signature` validation, iterative `Drop`/`Display`, and formatting. |
 | `builtins.rs` | Builtin registry, signatures, and runtime implementations. |
-| `bytecode.rs` | Stack bytecode instruction set (`Op::MakeVariant`, `PatRule::Variant`, etc.) and AST-to-bytecode compiler. |
+| `bytecode.rs` | Stack bytecode instruction set (`Op::MakeVariant`, `PatRule::Variant`, etc.) and iterative IR-to-bytecode compiler with `u16::MAX` local-slot enforcement. |
 | `eval.rs` | Stack bytecode VM, call frames, tail calls, and delimited continuation capture. |
-| `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`. |
-| `value.rs` | Runtime `Value`, `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
+| `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`, and compiler arena charging. |
+| `value.rs` | Runtime `Value` (iterative `Drop`/`Eq`/`Display`), `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
+| `traverse.rs` | Shared iterative work-list traversal helpers for bounded-stack walks. |
 | `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `BatchStepResult`, `IoCache`, `ChainLimits` (`io` feature). |
 | `journal.rs` | `Journal`, `JournalEntry`, `JournalError`, text codec (`io` feature). |
 | `artifact.rs` | Plain-text bytecode artifact encoder/decoder and `artifact_expanded_text`. |
+| `stored_text.rs` | Iterative, linear-time EDN reader for the subset klisp writes (artifacts, journals, IO caches, value text). |
 | `edn_codec.rs` | Shared deterministic EDN text codec used by artifacts, journals, and caches. |
-| `diag.rs` | `Diagnostic` error formatting and host offset framing. |
+| `diag.rs` | `Diagnostic` error formatting, source attribution, and host offset framing. |
 
 ## Tests, Fuzzing, and Benchmarks
 
 - **Unit tests**: `src/*_tests.rs` (`core_tests`, `builtin_tests`,
   `lower_tests`, `typing_tests`, `call_tests`, `io_tests`, `macro_tests`,
-  `module_tests`).
+  `module_tests`, `ir_tests`, `type_arena_tests`, `type_limits_tests`,
+  `compile_budget_tests`, `stored_text_tests`, `value_drop_tests`).
 - **Integration tests**: `tests/e2e.rs`, `tests/adr_examples.rs`,
-  `tests/clause_chains.rs`, `tests/runtime_chains.rs`.
-- **Doc-tests**: `README.md` (via `#![doc = include_str!("../README.md")]`) and
-  rustdoc comments across `src/`.
+  `tests/clause_chains.rs`, `tests/runtime_chains.rs`, `tests/deep_stack.rs`.
+- **Call-graph gate**: `scripts/callgraph-gate.sh` (verifies zero unclassified
+  recursive cycles across `klisp` and `klisp-capi`).
+- **C/C++ tests**: `cargo test --manifest-path klisp-capi/Cargo.toml` and
+  CMake `ctest` in `klisp-capi/`.
+- **Doc-tests**: `README.md` (via `#![doc = include_str!("../README.md")]`),
+  `src/guide_doctests.rs`, and rustdoc comments across `src/`.
 - **Fuzzing**: `fuzz/` targets driven via `scripts/fuzz.sh` (nightly shell).
 - **Benchmarks**: `benches/function_cost.rs` and `benches/step_replay.rs`,
   gated on `KLISP_RUN_BENCH=1`.

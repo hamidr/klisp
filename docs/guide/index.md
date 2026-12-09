@@ -21,6 +21,10 @@ bytecode, and executed under explicit fuel, depth, and memory budgets.
   `(defdata ...)` tagged unions, mutual recursion, and `include` loaders.
 - [Rust API Reference](rust-api.md): `Dialect`, `CompiledFn`, `Limits`,
   `Value`, artifacts, parser composition helpers, and Cargo features.
+- [C and C++ API](../../klisp-capi/README.md): C11 ABI (`klisp.h`), C++20
+  wrapper (`klisp.hpp`), and CMake integration.
+- [Upgrading](upgrading.md): breaking changes and migration notes across
+  releases.
 
 ## Cargo features
 
@@ -58,3 +62,4 @@ cargo run --example host_app --all-features
 - **License:** MIT (contains code derived from BLisp 0.4.7)
 - **Type system:** Hindley-Milner inference with row-polymorphic records
 - **Execution model:** Stack bytecode VM with fuel, depth, and memory budgets
+- **Stack guarantee:** 64 KiB minimum host thread stack in release builds (ADR-032)

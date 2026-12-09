@@ -59,6 +59,10 @@ and how to migrate host code.
   its error can differ (a radix-looking token is `InvalidNumber`, not
   `InvalidRadix`, and an unsupported tag is reported before any later
   error).
+- **Compile-time local-slot limit (`65,535` simultaneous locals)**: a single
+  compiled function (or partial wrapper) exceeding `u16::MAX` simultaneous
+  local slots now returns a compile-time `Diagnostic` instead of saturating
+  slot indices. Sequential scopes continue to reuse slots.
 
 ## Upgrading to `0.9.0`
 
