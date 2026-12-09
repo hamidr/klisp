@@ -638,7 +638,7 @@ fn compile_core_with_budget(
         dialect.commands.clone(),
         #[cfg(feature = "pipe")]
         dialect.pipe_sources.clone(),
-    );
+    )?;
     Ok(Core {
         program,
         ir: lowered.ir,

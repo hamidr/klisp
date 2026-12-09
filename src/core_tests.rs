@@ -44,7 +44,8 @@ fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {
         Vec::new(),
         #[cfg(feature = "pipe")]
         Vec::new(),
-    );
+    )
+    .expect("compile");
     TestProg {
         name: name.to_string(),
         ir,

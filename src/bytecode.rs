@@ -4,6 +4,7 @@ use crate::ir::{EnumId, ExprId, ExprNode, IrArena, LambdaId, PatId, PatNode, Str
 use crate::signature::BoundaryType;
 use crate::syntax::SymbolOrigin;
 use crate::typer::{EffectfulLambdas, EffectfulPartials, PartialArities, RecoverPatTypes};
+use crate::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -148,7 +149,7 @@ pub(crate) fn compile_functions(
     effectful_partials: &EffectfulPartials,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
-) -> Vec<Chunk> {
+) -> Result<Vec<Chunk>, Diagnostic> {
     compile_functions_with_sources(
         ir,
         defs,
@@ -175,7 +176,7 @@ pub(crate) fn compile_functions_with_sources(
     effectful_partials: &EffectfulPartials,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
-) -> Vec<Chunk> {
+) -> Result<Vec<Chunk>, Diagnostic> {
     let mut globals = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
         if let Some(sid) = ir.lookup_str(name) {
@@ -207,6 +208,10 @@ pub(crate) fn compile_functions_with_sources(
     for (idx, &(_, lam_id)) in defs.iter().enumerate() {
         let nested_start = chunks.len();
         let source = sources.get(idx).and_then(Clone::clone);
+        let with_src = |d: Diagnostic| match source.as_deref() {
+            Some(s) => d.with_source(s),
+            None => d,
+        };
         let mut chunk = compile_lambda(
             ir,
             lam_id,
@@ -222,7 +227,8 @@ pub(crate) fn compile_functions_with_sources(
             &mut pending_lambdas,
             &mut non_const_gen,
             &mut locals_gen,
-        );
+        )
+        .map_err(&with_src)?;
         chunk.source = source.clone();
         chunks[idx] = chunk;
         while let Some(pending) = pending_lambdas.pop_front() {
@@ -241,7 +247,8 @@ pub(crate) fn compile_functions_with_sources(
                 &mut pending_lambdas,
                 &mut non_const_gen,
                 &mut locals_gen,
-            );
+            )
+            .map_err(&with_src)?;
             chunks[pending.chunk_id as usize] = compiled;
         }
         for nested in &mut chunks[nested_start..] {
@@ -251,7 +258,7 @@ pub(crate) fn compile_functions_with_sources(
     for chunk in &mut chunks {
         optimize_last_use_moves(chunk);
     }
-    chunks
+    Ok(chunks)
 }
 
 fn fold_const_builtin(op: Builtin, args: &[crate::value::Value]) -> Option<crate::value::Value> {
@@ -669,7 +676,7 @@ enum EmitTask {
     PopRecurTarget,
     RestoreScope {
         mark_locals: usize,
-        mark_slot: u16,
+        mark_slot: u32,
     },
     FinishRecur {
         pos: Pos,
@@ -699,7 +706,7 @@ enum EmitTask {
         fail_idx: usize,
         arm_pos: Pos,
         mark_locals: usize,
-        mark_slot: u16,
+        mark_slot: u32,
         is_tail: bool,
         pos: Pos,
         end_jumps: Vec<usize>,
@@ -721,7 +728,7 @@ enum EmitTask {
         pos: Pos,
     },
     FinishPartial {
-        mark_slot: u16,
+        mark_slot: u32,
         cap_len: usize,
         remaining: u16,
         has_effects: bool,
@@ -813,8 +820,9 @@ struct Compiler<'a> {
     non_const_gen: &'a mut Vec<u32>,
     locals_gen: &'a mut u32,
     locals: Vec<(StrId, SymbolOrigin, u16)>,
-    next_slot: u16,
-    max_slot: u16,
+    next_slot: u32,
+    max_slot: u32,
+    slot_overflow: Option<Pos>,
     code: Vec<Op>,
     positions: Vec<Pos>,
     recur_targets: Vec<RecurTarget>,
@@ -840,7 +848,7 @@ fn compile_lambda(
     pending_lambdas: &mut VecDeque<PendingLambda>,
     non_const_gen: &mut Vec<u32>,
     locals_gen: &mut u32,
-) -> Chunk {
+) -> Result<Chunk, Diagnostic> {
     let mut c = Compiler {
         ir,
         globals,
@@ -856,6 +864,7 @@ fn compile_lambda(
         locals: Vec::with_capacity(8),
         next_slot: 0,
         max_slot: 0,
+        slot_overflow: None,
         code: Vec::with_capacity(16),
         positions: Vec::with_capacity(16),
         recur_targets: Vec::with_capacity(2),
@@ -865,15 +874,15 @@ fn compile_lambda(
         const_vals: Vec::new(),
     };
     c.bump_locals_gen();
+    let lambda = ir.lambda(lam_id);
     for &(cap, origin) in captures {
-        let slot = c.alloc_slot();
+        let slot = c.alloc_slot(lambda.pos);
         c.push_local(cap, origin, slot);
     }
-    let lambda = ir.lambda(lam_id);
     let params = ir.param_slice(lambda.params_start, lambda.params_len);
     let mut param_binds = Vec::with_capacity(params.len());
     for p in params {
-        let slot = c.alloc_slot();
+        let slot = c.alloc_slot(p.pos);
         c.push_local(p.name, p.origin, slot);
         param_binds.push(RecurBind::Slot(slot));
     }
@@ -884,16 +893,22 @@ fn compile_lambda(
     let params_count = u16::try_from(params.len()).unwrap_or(u16::MAX);
     c.emit_expr(lambda.body, true);
     c.recur_targets.pop();
+    if let Some(pos) = c.slot_overflow {
+        return Err(Diagnostic::new(
+            format!("function exceeds maximum local slots ({})", u16::MAX),
+            pos,
+        ));
+    }
     c.emit(Op::Return, ir.expr_pos(lambda.body));
     let has_effects = effectful_lambdas.contains(&lam_id);
-    Chunk {
+    Ok(Chunk {
         params_count,
-        locals_count: c.max_slot,
+        locals_count: u16::try_from(c.max_slot).unwrap_or(u16::MAX),
         code: c.code,
         positions: c.positions,
         source: None,
         has_effects,
-    }
+    })
 }
 
 impl Compiler<'_> {
@@ -917,13 +932,17 @@ impl Compiler<'_> {
         }
     }
 
-    fn alloc_slot(&mut self) -> u16 {
+    fn alloc_slot(&mut self, pos: Pos) -> u16 {
         let s = self.next_slot;
-        self.next_slot = self.next_slot.saturating_add(1);
+        if s >= u32::from(u16::MAX) {
+            self.slot_overflow.get_or_insert(pos);
+            return 0;
+        }
+        self.next_slot = s + 1;
         if self.next_slot > self.max_slot {
             self.max_slot = self.next_slot;
         }
-        s
+        s as u16
     }
 
     fn lookup_local(&self, name: StrId, origin: SymbolOrigin) -> Option<u16> {
@@ -1282,6 +1301,9 @@ impl Compiler<'_> {
             is_tail: root_is_tail,
         });
         while let Some(task) = stack.pop() {
+            if self.slot_overflow.is_some() {
+                break;
+            }
             match task {
                 EmitTask::Expr { id, is_tail } => {
                     self.step_expr(id, is_tail, &mut stack);
@@ -1461,7 +1483,7 @@ impl Compiler<'_> {
                     is_tail,
                     pos,
                 } => {
-                    let scrut_slot = self.alloc_slot();
+                    let scrut_slot = self.alloc_slot(scrut_pos);
                     self.emit(Op::StoreLocal(scrut_slot), scrut_pos);
                     stack.push(EmitTask::MatchArmNext {
                         scrut_slot,
@@ -1579,7 +1601,7 @@ impl Compiler<'_> {
                     let ok_jump = self.emit(Op::Jump(0), pos);
                     let handler_pc = self.current_pc();
                     self.patch_jump(push_idx, handler_pc);
-                    let err_slot = self.alloc_slot();
+                    let err_slot = self.alloc_slot(pos);
                     self.emit(Op::StoreLocal(err_slot), pos);
                     let mut end_jumps = Vec::with_capacity(arms_len as usize + 1);
                     end_jumps.push(ok_jump);
@@ -1612,7 +1634,7 @@ impl Compiler<'_> {
                     });
                 }
                 EmitTask::StorePartialCap { pos } => {
-                    let slot = self.alloc_slot();
+                    let slot = self.alloc_slot(pos);
                     self.emit(Op::StoreLocal(slot), pos);
                     self.partial_cap_stack.push(slot);
                 }
@@ -1625,9 +1647,16 @@ impl Compiler<'_> {
                 } => {
                     let split = self.partial_cap_stack.len() - cap_len;
                     let capture_slots = self.partial_cap_stack.split_off(split);
-                    let bound_count = u16::try_from(cap_len.saturating_sub(1)).unwrap_or(u16::MAX);
-                    let total_args = bound_count.saturating_add(remaining);
-                    let locals_count = total_args.saturating_add(1);
+                    let bound_count_usize = cap_len.saturating_sub(1);
+                    let locals_count_usize = bound_count_usize + usize::from(remaining) + 1;
+                    if locals_count_usize > usize::from(u16::MAX) {
+                        self.slot_overflow.get_or_insert(pos);
+                        self.next_slot = mark_slot;
+                        continue;
+                    }
+                    let bound_count = bound_count_usize as u16;
+                    let total_args = bound_count + remaining;
+                    let locals_count = locals_count_usize as u16;
                     let mut code = Vec::with_capacity(usize::from(locals_count) + 2);
                     for slot in 0..locals_count {
                         code.push(Op::LoadLocal(slot));
@@ -2136,12 +2165,12 @@ impl Compiler<'_> {
         let pos = self.ir.pat_pos(pat);
         match self.ir.pat(pat) {
             PatNode::Wild => {
-                let s = self.alloc_slot();
+                let s = self.alloc_slot(pos);
                 self.emit(Op::StoreLocal(s), pos);
                 RecurBind::Slot(s)
             }
             PatNode::Var(name, origin) => {
-                let s = self.alloc_slot();
+                let s = self.alloc_slot(pos);
                 self.emit(Op::StoreLocal(s), pos);
                 self.push_local(name, origin, s);
                 RecurBind::Slot(s)
@@ -2184,7 +2213,7 @@ impl Compiler<'_> {
                         results.push(id);
                     }
                     PatNode::Var(name, origin) => {
-                        let slot = self.alloc_slot();
+                        let slot = self.alloc_slot(self.ir.pat_pos(pat_id));
                         self.push_local(name, origin, slot);
                         let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                         nodes.push(PatRuleNode::Var(slot));
@@ -2661,7 +2690,8 @@ mod variant_bytecode_tests {
             &[],
             #[cfg(feature = "pipe")]
             &[],
-        );
+        )
+        .expect("compile");
         assert!(chunks[0].code.iter().any(|op| matches!(
             op,
             Op::MakeVariant {
@@ -2726,7 +2756,8 @@ mod stack_safe_bytecode_tests {
             &[],
             #[cfg(feature = "pipe")]
             &[],
-        );
+        )
+        .expect("compile");
         let prog = Program::from_bytecode(
             Arc::from("f"),
             Arc::new(chunks),
@@ -2897,7 +2928,8 @@ mod stack_safe_bytecode_tests {
                 &[],
                 #[cfg(feature = "pipe")]
                 &[],
-            );
+            )
+            .expect("compile");
             assert_eq!(chunks.len(), 501);
         });
     }
@@ -2969,5 +3001,141 @@ mod stack_safe_bytecode_tests {
             let v = compile_and_run_single(&ir, root, vec![]);
             assert_eq!(v, Value::Int(5));
         });
+    }
+
+    #[test]
+    fn given_declared_function_exceeding_local_slot_limit_when_declared_then_returns_diagnostic() {
+        let count = usize::from(u16::MAX) + 1;
+        let mut src = String::with_capacity(count * 8 + 32);
+        src.push_str("(fn [] (let [");
+        for _ in 0..count {
+            src.push_str("a 1 ");
+        }
+        src.push_str("] a))");
+        let limits = crate::SourceLimits {
+            max_bytes: src.len() + 64,
+            ..crate::SourceLimits::default()
+        };
+        let dialect = crate::Dialect::default().with_source_limits(limits);
+        let err = crate::declare_with(&dialect, "too_many_locals", &src)
+            .expect_err("65,536 simultaneous locals must be refused at compile time");
+        assert!(
+            err.message.contains("local slots"),
+            "unexpected diagnostic: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn given_function_at_exact_local_slot_limit_when_compiled_then_succeeds_with_in_bounds_slots() {
+        let pos = Pos { line: 1, col: 1 };
+        let mut ir = IrArena::new();
+        let x = ir.intern_str("x");
+        let count = usize::from(u16::MAX);
+        let mut binds = Vec::with_capacity(count);
+        for _ in 0..count {
+            let pat = ir.push_pat(PatNode::Var(x, SymbolOrigin::User), pos);
+            let val = ir.push_expr(ExprNode::Int(1), pos);
+            binds.push((pat, val));
+        }
+        let (binds_start, binds_len) = ir.push_pat_expr_slice(&binds);
+        let body_var = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+        let body = ir.push_expr(
+            ExprNode::Let {
+                binds_start,
+                binds_len,
+                body: body_var,
+            },
+            pos,
+        );
+        let root = ir.push_lambda(LambdaNode {
+            params_start: 0,
+            params_len: 0,
+            body,
+            ret_hint: None,
+            pos,
+        });
+        let chunks = compile_functions(
+            &ir,
+            &[(Arc::from("exact_max_locals"), root)],
+            &PartialArities::new(),
+            &RecoverPatTypes::new(),
+            &EffectfulLambdas::new(),
+            &EffectfulPartials::new(),
+            #[cfg(feature = "io")]
+            &[],
+            #[cfg(feature = "pipe")]
+            &[],
+        )
+        .expect("65,535 simultaneous locals must succeed");
+        assert_eq!(chunks[0].locals_count, u16::MAX);
+        for op in &chunks[0].code {
+            match *op {
+                Op::LoadLocal(s) | Op::StoreLocal(s) => {
+                    assert!(s < chunks[0].locals_count, "slot {s} out of bounds");
+                }
+                _ => {}
+            }
+        }
+        let v = compile_and_run_single(&ir, root, vec![]);
+        assert_eq!(v, Value::Int(1));
+    }
+
+    #[test]
+    fn given_sequential_scopes_exceeding_u16_max_total_bindings_when_compiled_then_reuses_slots() {
+        let pos = Pos { line: 1, col: 1 };
+        let mut ir = IrArena::new();
+        let x = ir.intern_str("x");
+        let count = usize::from(u16::MAX) + 5_000;
+        let mut clauses = Vec::with_capacity(count);
+        for _ in 0..count {
+            let pat = ir.push_pat(PatNode::Var(x, SymbolOrigin::User), pos);
+            let val = ir.push_expr(ExprNode::Bool(false), pos);
+            let (binds_start, binds_len) = ir.push_pat_expr_slice(&[(pat, val)]);
+            let test_body = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
+            let test = ir.push_expr(
+                ExprNode::Let {
+                    binds_start,
+                    binds_len,
+                    body: test_body,
+                },
+                pos,
+            );
+            let res = ir.push_expr(ExprNode::Int(0), pos);
+            clauses.push((test, res));
+        }
+        let (clauses_start, clauses_len) = ir.push_expr_pair_slice(&clauses);
+        let default = ir.push_expr(ExprNode::Int(7), pos);
+        let body = ir.push_expr(
+            ExprNode::Cond {
+                clauses_start,
+                clauses_len,
+                default,
+            },
+            pos,
+        );
+        let root = ir.push_lambda(LambdaNode {
+            params_start: 0,
+            params_len: 0,
+            body,
+            ret_hint: None,
+            pos,
+        });
+        let chunks = compile_functions(
+            &ir,
+            &[(Arc::from("reused_slots"), root)],
+            &PartialArities::new(),
+            &RecoverPatTypes::new(),
+            &EffectfulLambdas::new(),
+            &EffectfulPartials::new(),
+            #[cfg(feature = "io")]
+            &[],
+            #[cfg(feature = "pipe")]
+            &[],
+        )
+        .expect("sequential scopes must reuse slots");
+        assert_eq!(chunks[0].locals_count, 1);
+        let v = compile_and_run_single(&ir, root, vec![]);
+        assert_eq!(v, Value::Int(7));
     }
 }

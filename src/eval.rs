@@ -153,7 +153,7 @@ impl Program {
         effectful_partials: &EffectfulPartials,
         #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
-    ) -> Self {
+    ) -> Result<Self, crate::Diagnostic> {
         #[cfg(feature = "io")]
         let commands = commands.into();
         #[cfg(feature = "pipe")]
@@ -170,8 +170,8 @@ impl Program {
             &commands,
             #[cfg(feature = "pipe")]
             &pipe_sources,
-        );
-        Program {
+        )?;
+        Ok(Program {
             name,
             #[cfg(feature = "io")]
             commands,
@@ -181,7 +181,7 @@ impl Program {
             #[cfg(feature = "io")]
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
-        }
+        })
     }
 
     pub(crate) fn from_bytecode(

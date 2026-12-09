@@ -1116,7 +1116,7 @@ fn compile_collected(
         &dialect.commands,
         #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
-    ));
+    )?);
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
