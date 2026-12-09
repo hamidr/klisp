@@ -548,7 +548,6 @@ fn given_null_outputs_when_called_then_a_null_result_is_refused_and_a_null_fuel_
     unsafe { klisp_value_free(out) };
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_an_io_function_when_called_then_it_fails_like_rusts_call_pointing_to_step() {
     use klisp::{BoundaryType, CommandSig, CommandType, Dialect};

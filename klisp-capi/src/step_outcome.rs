@@ -1,14 +1,12 @@
 use std::ffi::c_char;
 use std::ptr;
 
-#[cfg(feature = "pipe")]
 use klisp::IndexedPipe;
 use klisp::{BatchStepResult, IndexedCommand, StepResult, Value};
 
 use crate::error::klisp_error;
 use crate::guard::value_guard;
 use crate::handle::{at, read, read_text};
-#[cfg(feature = "pipe")]
 use crate::pipe::klisp_pipe_terminal;
 use crate::status::klisp_status;
 use crate::value::klisp_value;
@@ -33,13 +31,11 @@ pub const KLISP_STEP_KIND_COMMANDS: klisp_step_kind = 3;
 
 /// A `klisp_step_outcome` holding a yielded pipe terminal (`pipe` feature):
 /// read its journal index and terminal with `klisp_step_outcome_get_pipe_*`.
-#[cfg(feature = "pipe")]
 pub const KLISP_STEP_KIND_PIPE: klisp_step_kind = 4;
 
 /// A `klisp_batch_step_outcome` holding yielded pipe terminals (`pipe`
 /// feature): read count, indices and terminals with
 /// `klisp_batch_step_outcome_get_pipe_*`.
-#[cfg(feature = "pipe")]
 pub const KLISP_STEP_KIND_PIPES: klisp_step_kind = 5;
 
 /// An outcome this header does not name, from a newer klisp. Its value
@@ -52,7 +48,6 @@ struct Outcome {
     kind: klisp_step_kind,
     done: Option<Value>,
     commands: Vec<IndexedCommand>,
-    #[cfg(feature = "pipe")]
     pipes: Vec<IndexedPipe>,
 }
 
@@ -62,7 +57,6 @@ impl Outcome {
             kind: KLISP_STEP_KIND_DONE,
             done: Some(value),
             commands: Vec::new(),
-            #[cfg(feature = "pipe")]
             pipes: Vec::new(),
         }
     }
@@ -72,12 +66,10 @@ impl Outcome {
             kind,
             done: None,
             commands,
-            #[cfg(feature = "pipe")]
             pipes: Vec::new(),
         }
     }
 
-    #[cfg(feature = "pipe")]
     fn waiting_pipes(kind: klisp_step_kind, pipes: Vec<IndexedPipe>) -> Outcome {
         Outcome {
             kind,
@@ -113,7 +105,6 @@ impl Outcome {
         at(args.get(arg), arg, args.len()).map(|value| klisp_value::into_raw(value.clone()))
     }
 
-    #[cfg(feature = "pipe")]
     fn pipes(&self) -> Result<&[IndexedPipe], klisp_error> {
         match self.kind {
             KLISP_STEP_KIND_PIPE | KLISP_STEP_KIND_PIPES => Ok(&self.pipes),
@@ -123,7 +114,6 @@ impl Outcome {
         }
     }
 
-    #[cfg(feature = "pipe")]
     fn pipe(&self, index: usize) -> Result<&IndexedPipe, klisp_error> {
         let pipes = self.pipes()?;
         at(pipes.get(index), index, pipes.len())
@@ -150,7 +140,6 @@ impl klisp_step_outcome {
                 KLISP_STEP_KIND_COMMAND,
                 vec![IndexedCommand { index, command }],
             ),
-            #[cfg(feature = "pipe")]
             StepResult::Pipe { index, terminal } => {
                 Outcome::waiting_pipes(KLISP_STEP_KIND_PIPE, vec![IndexedPipe { index, terminal }])
             }
@@ -178,7 +167,6 @@ impl klisp_batch_step_outcome {
             BatchStepResult::Commands(commands) => {
                 Outcome::waiting(KLISP_STEP_KIND_COMMANDS, commands)
             }
-            #[cfg(feature = "pipe")]
             BatchStepResult::Pipes(pipes) => Outcome::waiting_pipes(KLISP_STEP_KIND_PIPES, pipes),
             #[allow(unreachable_patterns)]
             _ => Outcome::waiting(KLISP_STEP_KIND_UNKNOWN, Vec::new()),
@@ -525,7 +513,6 @@ pub unsafe extern "C" fn klisp_batch_step_outcome_get_command_arg(
 ///
 /// `outcome` is null or a live step outcome handle. `out_index` and
 /// `out_error` are null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_step_outcome_get_pipe_index(
     outcome: *const klisp_step_outcome,
@@ -547,7 +534,6 @@ pub unsafe extern "C" fn klisp_step_outcome_get_pipe_index(
 ///
 /// `outcome` is null or a live step outcome handle. `out_terminal` and
 /// `out_error` are null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_step_outcome_get_pipe_terminal(
     outcome: *const klisp_step_outcome,
@@ -577,7 +563,6 @@ pub unsafe extern "C" fn klisp_step_outcome_get_pipe_terminal(
 ///
 /// `outcome` is null or a live batch step outcome handle. `out_count` and
 /// `out_error` are null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_count(
     outcome: *const klisp_batch_step_outcome,
@@ -598,7 +583,6 @@ pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_count(
 ///
 /// `outcome` is null or a live batch step outcome handle. `out_index` and
 /// `out_error` are null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_index(
     outcome: *const klisp_batch_step_outcome,
@@ -620,7 +604,6 @@ pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_index(
 ///
 /// `outcome` is null or a live batch step outcome handle. `out_terminal` and
 /// `out_error` are null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_batch_step_outcome_get_pipe_terminal(
     outcome: *const klisp_batch_step_outcome,

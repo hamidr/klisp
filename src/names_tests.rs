@@ -56,7 +56,7 @@ fn given_any_build_when_listing_builtin_names_then_the_core_builtins_are_listed(
 fn given_the_enabled_features_when_listing_builtin_names_then_pipe_names_follow_them() {
     let names: BTreeSet<&str> = builtin_names().collect();
     for name in ["pipe/map", "pipe/collect"] {
-        assert_eq!(names.contains(name), cfg!(feature = "pipe"), "{name}");
+        assert!(names.contains(name), "{name}");
     }
 }
 
@@ -102,7 +102,7 @@ fn given_the_enabled_features_when_listing_special_forms_then_top_level_forms_fo
         );
     }
     assert_eq!(forms.contains("include"), cfg!(feature = "include"));
-    assert_eq!(forms.contains("defsyntax"), cfg!(feature = "macros"));
+    assert!(forms.contains("defsyntax"));
 }
 
 #[test]
@@ -128,13 +128,7 @@ fn given_builtins_and_special_forms_when_listed_then_no_name_is_both() {
     assert!(both.is_empty(), "{both:?}");
 }
 
-#[cfg(all(
-    feature = "io",
-    feature = "pipe",
-    feature = "macros",
-    feature = "modules",
-    feature = "include"
-))]
+#[cfg(all(feature = "modules", feature = "include"))]
 mod drift {
     use std::collections::BTreeSet;
 
@@ -273,7 +267,6 @@ mod drift {
     }
 }
 
-#[cfg(feature = "macros")]
 mod prelude_macros {
     use std::collections::BTreeSet;
 

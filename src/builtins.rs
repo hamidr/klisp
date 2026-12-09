@@ -54,59 +54,32 @@ pub(crate) enum Builtin {
     SetLen,
     Fst,
     Snd,
-    #[cfg(feature = "pipe")]
     PipeFromList,
-    #[cfg(feature = "pipe")]
     PipeEmpty,
-    #[cfg(feature = "pipe")]
     PipeOnce,
-    #[cfg(feature = "pipe")]
     PipeIterate,
-    #[cfg(feature = "pipe")]
     PipeUnfold,
-    #[cfg(feature = "pipe")]
     PipeMap,
-    #[cfg(feature = "pipe")]
     PipeFilter,
-    #[cfg(feature = "pipe")]
     PipeFilterMap,
-    #[cfg(feature = "pipe")]
     PipeFlatMap,
-    #[cfg(feature = "pipe")]
     PipeScan,
-    #[cfg(feature = "pipe")]
     PipeTake,
-    #[cfg(feature = "pipe")]
     PipeDrop,
-    #[cfg(feature = "pipe")]
     PipeTakeWhile,
-    #[cfg(feature = "pipe")]
     PipeChunks,
-    #[cfg(feature = "pipe")]
     PipeMerge,
-    #[cfg(feature = "pipe")]
     PipeZip,
-    #[cfg(feature = "pipe")]
     PipeEnumerate,
-    #[cfg(feature = "pipe")]
     PipeChunksTimeout,
-    #[cfg(feature = "pipe")]
     PipeThrottle,
-    #[cfg(feature = "pipe")]
     PipeDebounce,
-    #[cfg(feature = "pipe")]
     PipeTimeout,
-    #[cfg(feature = "pipe")]
     PipeDelayBy,
-    #[cfg(feature = "pipe")]
     PipeFold,
-    #[cfg(feature = "pipe")]
     PipeCollect,
-    #[cfg(feature = "pipe")]
     PipeFirst,
-    #[cfg(feature = "pipe")]
     PipeCount,
-    #[cfg(feature = "pipe")]
     PipeForEach,
 }
 
@@ -141,59 +114,32 @@ const TABLE: &[(&str, Builtin)] = &[
     ("set/len", Builtin::SetLen),
     ("fst", Builtin::Fst),
     ("snd", Builtin::Snd),
-    #[cfg(feature = "pipe")]
     ("pipe/from_list", Builtin::PipeFromList),
-    #[cfg(feature = "pipe")]
     ("pipe/empty", Builtin::PipeEmpty),
-    #[cfg(feature = "pipe")]
     ("pipe/once", Builtin::PipeOnce),
-    #[cfg(feature = "pipe")]
     ("pipe/iterate", Builtin::PipeIterate),
-    #[cfg(feature = "pipe")]
     ("pipe/unfold", Builtin::PipeUnfold),
-    #[cfg(feature = "pipe")]
     ("pipe/map", Builtin::PipeMap),
-    #[cfg(feature = "pipe")]
     ("pipe/filter", Builtin::PipeFilter),
-    #[cfg(feature = "pipe")]
     ("pipe/filter_map", Builtin::PipeFilterMap),
-    #[cfg(feature = "pipe")]
     ("pipe/flat_map", Builtin::PipeFlatMap),
-    #[cfg(feature = "pipe")]
     ("pipe/scan", Builtin::PipeScan),
-    #[cfg(feature = "pipe")]
     ("pipe/take", Builtin::PipeTake),
-    #[cfg(feature = "pipe")]
     ("pipe/drop", Builtin::PipeDrop),
-    #[cfg(feature = "pipe")]
     ("pipe/take_while", Builtin::PipeTakeWhile),
-    #[cfg(feature = "pipe")]
     ("pipe/chunks", Builtin::PipeChunks),
-    #[cfg(feature = "pipe")]
     ("pipe/merge", Builtin::PipeMerge),
-    #[cfg(feature = "pipe")]
     ("pipe/zip", Builtin::PipeZip),
-    #[cfg(feature = "pipe")]
     ("pipe/enumerate", Builtin::PipeEnumerate),
-    #[cfg(feature = "pipe")]
     ("pipe/chunks_timeout", Builtin::PipeChunksTimeout),
-    #[cfg(feature = "pipe")]
     ("pipe/throttle", Builtin::PipeThrottle),
-    #[cfg(feature = "pipe")]
     ("pipe/debounce", Builtin::PipeDebounce),
-    #[cfg(feature = "pipe")]
     ("pipe/timeout", Builtin::PipeTimeout),
-    #[cfg(feature = "pipe")]
     ("pipe/delay_by", Builtin::PipeDelayBy),
-    #[cfg(feature = "pipe")]
     ("pipe/fold", Builtin::PipeFold),
-    #[cfg(feature = "pipe")]
     ("pipe/collect", Builtin::PipeCollect),
-    #[cfg(feature = "pipe")]
     ("pipe/first", Builtin::PipeFirst),
-    #[cfg(feature = "pipe")]
     ("pipe/count", Builtin::PipeCount),
-    #[cfg(feature = "pipe")]
     ("pipe/for_each", Builtin::PipeForEach),
     ("+", Builtin::Add),
     ("-", Builtin::Sub),
@@ -231,7 +177,6 @@ impl Builtin {
             .map_or("?", |(n, _)| n)
     }
 
-    #[cfg(feature = "pipe")]
     pub(crate) fn is_pipe_terminal(self) -> bool {
         matches!(
             self,
@@ -533,7 +478,6 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a set", pos),
             },
             Builtin::SetFromList => self.set_from_list(&args, pos),
-            #[cfg(feature = "pipe")]
             Builtin::PipeFromList => match args.as_slice() {
                 [Value::List(l)] => {
                     self.alloc_values(1)?;
@@ -544,7 +488,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("argument is not a list", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeEmpty => {
                 self.alloc_values(1)?;
                 self.pipe_stage(
@@ -552,7 +495,6 @@ impl Machine<'_, '_> {
                     pos,
                 )
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeOnce => match args.as_slice() {
                 [v] => {
                     self.alloc_values(1)?;
@@ -563,7 +505,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("expected 1 argument", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeIterate => match args.as_slice() {
                 [init, Value::Func(step)] => {
                     self.alloc_values(2)?;
@@ -577,7 +518,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a seed and a step function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeUnfold => match args.as_slice() {
                 [seed, Value::Func(step)] => {
                     self.alloc_values(2)?;
@@ -591,7 +531,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a seed and a step function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeMap => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
@@ -599,7 +538,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeFilter => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
@@ -607,7 +545,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeFilterMap => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
@@ -618,7 +555,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeFlatMap => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
@@ -626,7 +562,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeScan => match args.as_slice() {
                 [Value::Pipe(p), init, Value::Func(step)] => {
                     self.alloc_values(3)?;
@@ -643,7 +578,6 @@ impl Machine<'_, '_> {
                     pos,
                 ),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeTake => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(n)] => {
                     self.alloc_values(2)?;
@@ -651,7 +585,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeDrop => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(n)] => {
                     self.alloc_values(2)?;
@@ -659,7 +592,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeTakeWhile => match args.as_slice() {
                 [Value::Pipe(p), Value::Func(f)] => {
                     self.alloc_values(2)?;
@@ -670,7 +602,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and a function", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeChunks => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(n)] => {
                     self.alloc_values(2)?;
@@ -678,7 +609,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeMerge => match args.as_slice() {
                 [Value::List(l)] => {
                     self.alloc_values(l.len().saturating_add(1))?;
@@ -696,7 +626,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("argument is not a list of pipes", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeZip => match args.as_slice() {
                 [Value::Pipe(a), Value::Pipe(b)] => {
                     self.alloc_values(2)?;
@@ -710,7 +639,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not two pipes", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeEnumerate => match args.as_slice() {
                 [Value::Pipe(p)] => {
                     self.alloc_values(1)?;
@@ -718,7 +646,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("argument is not a pipe", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeChunksTimeout => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(size), Value::Int(timeout_ms)] => {
                     self.alloc_values(3)?;
@@ -732,7 +659,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and two ints", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeThrottle => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
@@ -743,7 +669,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeDebounce => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
@@ -754,7 +679,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeTimeout => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
@@ -765,7 +689,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeDelayBy => match args.as_slice() {
                 [Value::Pipe(p), Value::Int(ms)] => {
                     self.alloc_values(2)?;
@@ -776,7 +699,6 @@ impl Machine<'_, '_> {
                 }
                 _ => body_error("arguments are not a pipe and an int", pos),
             },
-            #[cfg(feature = "pipe")]
             Builtin::PipeFold
             | Builtin::PipeCollect
             | Builtin::PipeFirst
@@ -785,7 +707,6 @@ impl Machine<'_, '_> {
         }
     }
 
-    #[cfg(feature = "pipe")]
     pub(crate) fn build_pipe_terminal(
         &mut self,
         b: Builtin,

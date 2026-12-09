@@ -1,4 +1,3 @@
-#[cfg(feature = "pipe")]
 use crate::ast::Pos;
 use crate::budget::Limits;
 use crate::eval::{CallFrame, Machine, PendingIo, Program, Stop, VmStep};
@@ -7,7 +6,6 @@ use crate::signature::{is_boundary_value, BoundaryType, KeyType};
 use crate::traverse::{DropDrain, Event, Traversal};
 use crate::types::Infer;
 use crate::value::Value;
-#[cfg(feature = "pipe")]
 use crate::value::{Callable, Func, PipeHead, PipeNode, PipeTerminal, PipeVal, StageArg};
 use crate::CallError;
 use std::collections::BTreeMap;
@@ -826,7 +824,6 @@ fn is_any_command_value(v: &Value) -> bool {
         | Value::Option(None)
         | Value::Set(_) => true,
         Value::Func(_) => false,
-        #[cfg(feature = "pipe")]
         Value::Pipe(_) => false,
         _ => is_any_command_value_compound(v),
     }
@@ -874,7 +871,6 @@ fn is_any_command_value_compound(v: &Value) -> bool {
                 }
             }
             Value::Func(_) => return false,
-            #[cfg(feature = "pipe")]
             Value::Pipe(_) => return false,
         }
     }
@@ -1123,7 +1119,6 @@ pub enum StepResult {
         index: usize,
         command: Command,
     },
-    #[cfg(feature = "pipe")]
     Pipe {
         index: usize,
         terminal: PipeTerminal,
@@ -1138,7 +1133,6 @@ pub struct IndexedCommand {
 }
 
 /// A stream terminal paired with its journal step index in a batch frontier.
-#[cfg(feature = "pipe")]
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexedPipe {
     pub index: usize,
@@ -1151,7 +1145,6 @@ pub struct IndexedPipe {
 pub enum BatchStepResult {
     Done(Value),
     Commands(Vec<IndexedCommand>),
-    #[cfg(feature = "pipe")]
     Pipes(Vec<IndexedPipe>),
 }
 
@@ -1179,7 +1172,6 @@ pub(crate) struct CachedSnapshot {
     pub(crate) stack: Vec<Value>,
     pub(crate) pending_name: Arc<str>,
     pub(crate) pending_args: Vec<Value>,
-    #[cfg(feature = "pipe")]
     pub(crate) pending_pipe: Option<PipeTerminal>,
 }
 
@@ -1308,7 +1300,6 @@ pub(crate) fn drive_step_batch(
         StepResult::Command { index, command } => {
             BatchStepResult::Commands(vec![IndexedCommand { index, command }])
         }
-        #[cfg(feature = "pipe")]
         StepResult::Pipe { index, terminal } => {
             BatchStepResult::Pipes(vec![IndexedPipe { index, terminal }])
         }
@@ -1340,7 +1331,6 @@ fn try_resume_cache(
         return None;
     }
     let Some(entry) = journal.entries().get(prev_len) else {
-        #[cfg(feature = "pipe")]
         if let Some(terminal) = snap.pending_pipe.clone() {
             cache.snapshot = Some(snap);
             return Some(Ok(StepResult::Pipe {
@@ -1362,7 +1352,6 @@ fn try_resume_cache(
         return Some(Err(map_stop(stop)));
     }
     let replayed = {
-        #[cfg(feature = "pipe")]
         if let Some(terminal) = &snap.pending_pipe {
             let jcmd = Command {
                 name: snap.pending_name.to_string(),
@@ -1379,15 +1368,6 @@ fn try_resume_cache(
                 entry,
             )
         }
-        #[cfg(not(feature = "pipe"))]
-        replay_entry(
-            m,
-            program,
-            prev_len,
-            &snap.pending_name,
-            &snap.pending_args,
-            entry,
-        )
     };
     let next_step = match replayed {
         Ok(Ok(val)) => m.resume_frames_step(snap.frames, snap.stack, val),
@@ -1496,7 +1476,6 @@ fn drive_vm_steps(
                                 stack,
                                 pending_name: Arc::clone(&name),
                                 pending_args: cmd_args.clone(),
-                                #[cfg(feature = "pipe")]
                                 pending_pipe: None,
                             });
                             return Ok(StepResult::Command {
@@ -1522,7 +1501,6 @@ fn drive_vm_steps(
                             }
                         }
                     }
-                    #[cfg(feature = "pipe")]
                     PendingIo::Pipe(terminal) => {
                         let jcmd = terminal.to_journal_command();
                         let Some(entry) = journal.entries().get(cmd_index) else {
@@ -1614,7 +1592,6 @@ fn replay_entry(
     Ok(Ok(entry.result.clone()))
 }
 
-#[cfg(feature = "pipe")]
 fn replay_pipe_entry(
     m: &mut Machine<'_, '_>,
     index: usize,
@@ -1655,7 +1632,6 @@ fn replay_pipe_entry(
     Ok(Ok(entry.result.clone()))
 }
 
-#[cfg(feature = "pipe")]
 pub(crate) fn drive_step_func(
     program: &Program,
     func: &Func,
@@ -1684,7 +1660,6 @@ pub(crate) fn drive_step_func(
     StepOutcome { result, fuel_used }
 }
 
-#[cfg(feature = "pipe")]
 fn encode_journal_value(v: &Value) -> Value {
     match v {
         Value::Int(_)
@@ -1722,7 +1697,6 @@ fn encode_journal_value(v: &Value) -> Value {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn encode_journal_func(f: &Func) -> Value {
     match &f.0 {
         Callable::Closure { chunk_id, captures } => Value::tuple(vec![
@@ -1740,7 +1714,6 @@ fn encode_journal_func(f: &Func) -> Value {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn encode_journal_pipe(p: &PipeVal) -> Value {
     let nodes = crate::artifact::pipe_node_table(p);
     let root = journal_node_index(nodes.len() - 1);
@@ -1748,12 +1721,10 @@ fn encode_journal_pipe(p: &PipeVal) -> Value {
     Value::tuple(vec![Value::text("pipes"), Value::list(nodes), root])
 }
 
-#[cfg(feature = "pipe")]
 fn journal_node_index(index: usize) -> Value {
     Value::Int(i64::try_from(index).unwrap_or(i64::MAX))
 }
 
-#[cfg(feature = "pipe")]
 fn encode_journal_pipe_node(node: &PipeNode<'_>) -> Value {
     let (tag, from, stages) = match node {
         PipeNode::Chain {
@@ -1788,7 +1759,6 @@ fn encode_journal_pipe_node(node: &PipeNode<'_>) -> Value {
     Value::tuple(vec![Value::text(tag), from, Value::list(stages)])
 }
 
-#[cfg(feature = "pipe")]
 fn encode_journal_pipe_head(head: &PipeHead, inputs: &[usize]) -> Value {
     let input = |index: &usize| journal_node_index(*index);
     match head {
@@ -1825,7 +1795,6 @@ fn encode_journal_pipe_head(head: &PipeHead, inputs: &[usize]) -> Value {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn encode_journal_stage_arg(arg: StageArg<'_>) -> Value {
     match arg {
         StageArg::Func(f) => encode_journal_func(f),
@@ -1834,7 +1803,6 @@ fn encode_journal_stage_arg(arg: StageArg<'_>) -> Value {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn is_pure_data_value(v: &Value) -> bool {
     match v {
         Value::Int(_)
@@ -1859,7 +1827,6 @@ fn is_pure_data_value(v: &Value) -> bool {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn matches_init_shape(init: &Value, v: &Value) -> bool {
     if !is_pure_data_value(v) {
         return false;
@@ -1892,7 +1859,6 @@ fn matches_init_shape(init: &Value, v: &Value) -> bool {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl PipeTerminal {
     /// Converts this stream terminal AST into a deterministic [`Command`]
     /// descriptor suitable for recording and verifying a single terminal entry

@@ -45,29 +45,27 @@ foreach(mode IN ITEMS exceptions noexcept)
     CXX_EXTENSIONS OFF)
 endforeach()
 
-if(KLISP_FEATURES MATCHES "(^|,)pipe(,|$)")
-  set(klisp_pipe_app_expected "${PROJECT_SOURCE_DIR}/tests/pipe_app.expected")
-  foreach(mode IN ITEMS exceptions noexcept)
-    set(target pipe_app_cpp)
-    set(extra)
-    if(mode STREQUAL "noexcept")
-      set(target pipe_app_cpp_noexcept)
-      set(extra -fno-exceptions)
-    endif()
-    add_executable(${target} pipe_app.cpp)
-    klisp_use_stack_runner(${target} pipe_app.cpp)
-    target_link_libraries(${target} PRIVATE klisp::klisp)
-    target_compile_options(${target} PRIVATE ${klisp_example_warnings} ${extra})
-    set_target_properties(${target} PROPERTIES
-      CXX_STANDARD 17
-      CXX_STANDARD_REQUIRED ON
-      CXX_EXTENSIONS OFF)
-    add_test(NAME ${target}
-      COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${target}>"
-              "-DEXPECTED=${klisp_pipe_app_expected}"
-              -P "${PROJECT_SOURCE_DIR}/cmake/expect-output.cmake")
-    set_tests_properties(${target} PROPERTIES
-      TIMEOUT 120
-      ENVIRONMENT "${klisp_example_environment}")
-  endforeach()
-endif()
+set(klisp_pipe_app_expected "${PROJECT_SOURCE_DIR}/tests/pipe_app.expected")
+foreach(mode IN ITEMS exceptions noexcept)
+  set(target pipe_app_cpp)
+  set(extra)
+  if(mode STREQUAL "noexcept")
+    set(target pipe_app_cpp_noexcept)
+    set(extra -fno-exceptions)
+  endif()
+  add_executable(${target} pipe_app.cpp)
+  klisp_use_stack_runner(${target} pipe_app.cpp)
+  target_link_libraries(${target} PRIVATE klisp::klisp)
+  target_compile_options(${target} PRIVATE ${klisp_example_warnings} ${extra})
+  set_target_properties(${target} PROPERTIES
+    CXX_STANDARD 17
+    CXX_STANDARD_REQUIRED ON
+    CXX_EXTENSIONS OFF)
+  add_test(NAME ${target}
+    COMMAND "${CMAKE_COMMAND}" "-DPROGRAM=$<TARGET_FILE:${target}>"
+            "-DEXPECTED=${klisp_pipe_app_expected}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/expect-output.cmake")
+  set_tests_properties(${target} PROPERTIES
+    TIMEOUT 120
+    ENVIRONMENT "${klisp_example_environment}")
+endforeach()

@@ -37,11 +37,7 @@ fn given_a_standard_dialect_when_checked_then_builtins_special_forms_and_prelude
     ] {
         assert!(report.names.contains(name), "{name} missing");
     }
-    assert_eq!(
-        report.names.contains("pipe/map"),
-        cfg!(feature = "pipe"),
-        "pipe names follow the build"
-    );
+    assert!(report.names.contains("pipe/map"), "pipe/map missing");
 }
 
 #[test]

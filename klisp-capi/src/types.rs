@@ -67,7 +67,6 @@ pub const KLISP_TYPE_KIND_ENUM: klisp_type_kind = 13;
 pub const KLISP_TYPE_KIND_ANY: klisp_type_kind = 14;
 
 /// `(pipe T)` (`klisp_type_get_element`, `pipe` feature).
-#[cfg(feature = "pipe")]
 pub const KLISP_TYPE_KIND_PIPE: klisp_type_kind = 15;
 
 /// A type this header does not name, from a newer klisp. Its value stays
@@ -197,7 +196,6 @@ fn kind_of(node: &TypeNode) -> klisp_type_kind {
         TypeNode::OpenRecord(_) => KLISP_TYPE_KIND_OPEN_RECORD,
         TypeNode::Enum { .. } => KLISP_TYPE_KIND_ENUM,
         TypeNode::Any => KLISP_TYPE_KIND_ANY,
-        #[cfg(feature = "pipe")]
         TypeNode::Pipe(_) => KLISP_TYPE_KIND_PIPE,
     }
 }

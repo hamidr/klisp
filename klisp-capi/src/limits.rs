@@ -2,7 +2,6 @@ use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
 
-#[cfg(feature = "io")]
 use klisp::ChainLimits;
 use klisp::{Budget, BudgetExceeded, Limits};
 
@@ -21,7 +20,6 @@ pub const KLISP_DEFAULT_MAX_DEPTH: usize = 250;
 
 /// The io commands a new `klisp_limits` lets one chain of steps issue,
 /// klisp's `DEFAULT_MAX_STEPS` (`io` feature).
-#[cfg(feature = "io")]
 pub const KLISP_DEFAULT_MAX_STEPS: usize = 16;
 
 /// A cancel check: called with the `user_data` given to
@@ -88,7 +86,6 @@ pub struct klisp_limits {
     memory_cap: usize,
     cancel: Option<HostCancel>,
     budget: Option<HostBudget>,
-    #[cfg(feature = "io")]
     max_steps: usize,
 }
 
@@ -100,7 +97,6 @@ impl Default for klisp_limits {
             memory_cap: usize::MAX,
             cancel: None,
             budget: None,
-            #[cfg(feature = "io")]
             max_steps: KLISP_DEFAULT_MAX_STEPS,
         }
     }
@@ -125,7 +121,6 @@ impl klisp_limits {
     /// Runs `step` under klisp `ChainLimits` built from these settings,
     /// with `fuel_spent` counted against the fuel as already used by the
     /// chain's earlier steps.
-    #[cfg(feature = "io")]
     pub(crate) fn apply_chain<R>(
         &self,
         fuel_spent: u64,
@@ -344,7 +339,6 @@ pub unsafe extern "C" fn klisp_limits_set_memory_cap(
 /// # Safety
 ///
 /// As for `klisp_limits_set_fuel`.
-#[cfg(feature = "io")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_limits_set_max_steps(
     limits: *mut klisp_limits,

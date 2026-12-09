@@ -12,7 +12,7 @@ option(KLISP_SANITIZE "Build C and C++ targets with AddressSanitizer and Undefin
 option(KLISP_BUILD_TESTS "Build the klisp.hpp ctest suite" ${PROJECT_IS_TOP_LEVEL})
 option(KLISP_NO_DEFAULT_FEATURES "Build klisp-capi without its default Cargo features" OFF)
 set(KLISP_FEATURES "" CACHE STRING
-    "Comma-separated Cargo features of klisp-capi to enable (io, macros, modules, include, fs-loader, pipe)")
+    "Comma-separated Cargo features of klisp-capi to enable (modules, include, fs-loader)")
 
 find_program(KLISP_CARGO cargo REQUIRED)
 find_program(KLISP_CBINDGEN cbindgen)

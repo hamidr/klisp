@@ -1,7 +1,6 @@
 use klisp_capi::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
-    KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES,
-    KLISP_FEATURE_BIT_PIPE, KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES,
+    KLISP_FEATURE_BIT_MODULES, KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES,
     KLISP_MIN_STACK_DEBUG_MULTIPLIER, KLISP_STATUS_ARTIFACT_ERROR, KLISP_STATUS_CALL_ERROR,
     KLISP_STATUS_DIAGNOSTIC, KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR,
     KLISP_STATUS_OK, KLISP_STATUS_PANIC, KLISP_STATUS_VALUE_TEXT_ERROR, klisp_abi_version,
@@ -10,12 +9,9 @@ use klisp_capi::{
 
 fn compiled_feature_bits() -> u32 {
     [
-        (cfg!(feature = "io"), KLISP_FEATURE_BIT_IO),
-        (cfg!(feature = "macros"), KLISP_FEATURE_BIT_MACROS),
         (cfg!(feature = "modules"), KLISP_FEATURE_BIT_MODULES),
         (cfg!(feature = "include"), KLISP_FEATURE_BIT_INCLUDE),
         (cfg!(feature = "fs-loader"), KLISP_FEATURE_BIT_FS_LOADER),
-        (cfg!(feature = "pipe"), KLISP_FEATURE_BIT_PIPE),
     ]
     .into_iter()
     .filter(|(on, _)| *on)
@@ -42,15 +38,12 @@ fn features_call_reports_exactly_the_compiled_cargo_features() {
 #[test]
 fn feature_bits_are_distinct_single_bits() {
     let bits = [
-        KLISP_FEATURE_BIT_IO,
-        KLISP_FEATURE_BIT_MACROS,
         KLISP_FEATURE_BIT_MODULES,
         KLISP_FEATURE_BIT_INCLUDE,
         KLISP_FEATURE_BIT_FS_LOADER,
-        KLISP_FEATURE_BIT_PIPE,
     ];
     assert!(bits.iter().all(|bit| bit.count_ones() == 1));
-    assert_eq!(bits.iter().fold(0, |all, bit| all | bit).count_ones(), 6);
+    assert_eq!(bits.iter().fold(0, |all, bit| all | bit).count_ones(), 3);
 }
 
 #[test]

@@ -26,7 +26,6 @@ use exhaustiveness::{
 };
 #[cfg(feature = "modules")]
 use module_scc::{scc_order_ir, sig_to_rigid_ir, sig_to_scheme_ir, SigSchemeBuild};
-#[cfg(feature = "io")]
 use predicates::{
     check_any_command_value_type_id, check_boundary_record_type_id, validate_command_sigs,
 };
@@ -117,9 +116,7 @@ enum Want {
     Ord,
     Eq,
     Key(&'static str),
-    #[cfg(feature = "io")]
     BoundaryRecord,
-    #[cfg(feature = "io")]
     AnyCommandValue,
 }
 
@@ -274,7 +271,7 @@ struct RecurTarget {
     used: bool,
 }
 
-#[cfg(all(feature = "modules", feature = "io"))]
+#[cfg(feature = "modules")]
 struct SigInst {
     callee: StrId,
     fmap: BTreeMap<u32, u32>,
@@ -289,13 +286,11 @@ struct Checker<'a, 'b, 'g> {
     env: Env,
     self_name: &'a str,
     self_ty: TypeId,
-    #[cfg(feature = "io")]
     commands: &'a [crate::io::CommandSig],
-    #[cfg(feature = "pipe")]
     pipe_sources: &'a [crate::io::CommandSig],
     #[cfg(feature = "modules")]
     defs: BTreeMap<StrId, Scheme>,
-    #[cfg(all(feature = "modules", feature = "io"))]
+    #[cfg(feature = "modules")]
     sig_insts: Vec<SigInst>,
     constraints: Vec<Constraint>,
     recur_targets: Vec<RecurTarget>,
@@ -396,7 +391,6 @@ enum CallFinishKind {
         args_start: u32,
         args_len: u32,
     },
-    #[cfg(feature = "pipe")]
     Pipe {
         builtin: Builtin,
         args_start: u32,
@@ -551,8 +545,8 @@ pub(crate) fn check_lambda(
     aliases: &TypeAliases,
     name: &str,
     root: LambdaId,
-    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    commands: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
     check_lambda_with_limits(
@@ -562,9 +556,7 @@ pub(crate) fn check_lambda(
         root,
         crate::types::TypeLimits::default(),
         &mut none,
-        #[cfg(feature = "io")]
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
     )
 }
@@ -577,14 +569,12 @@ pub(crate) fn check_lambda_with_limits(
     root: LambdaId,
     type_limits: crate::types::TypeLimits,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
-    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    commands: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
     let root_pos = ir.lambda(root).pos;
-    #[cfg(feature = "io")]
     validate_command_sigs(
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
         root_pos,
     )?;
@@ -595,13 +585,11 @@ pub(crate) fn check_lambda_with_limits(
         env: Env::new(ir.str_count()),
         self_name: name,
         self_ty: TypeId::INT,
-        #[cfg(feature = "io")]
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
-        #[cfg(all(feature = "modules", feature = "io"))]
+        #[cfg(feature = "modules")]
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
@@ -658,8 +646,8 @@ pub(crate) fn check_module_defs(
     aliases: &TypeAliases,
     defs: &[(Arc<str>, LambdaId)],
     sigs: &BTreeMap<Arc<str>, DefSigIr>,
-    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    commands: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
     check_module_defs_with_limits(
@@ -669,9 +657,7 @@ pub(crate) fn check_module_defs(
         sigs,
         crate::types::TypeLimits::default(),
         &mut none,
-        #[cfg(feature = "io")]
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
     )
 }
@@ -685,13 +671,11 @@ pub(crate) fn check_module_defs_with_limits(
     sigs: &BTreeMap<Arc<str>, DefSigIr>,
     type_limits: crate::types::TypeLimits,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
-    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    commands: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
-    #[cfg(feature = "io")]
     validate_command_sigs(
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
         defs.first()
             .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
@@ -704,12 +688,9 @@ pub(crate) fn check_module_defs_with_limits(
         env: Env::new(ir.str_count()),
         self_name: "",
         self_ty: TypeId::INT,
-        #[cfg(feature = "io")]
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
         defs: BTreeMap::new(),
-        #[cfg(feature = "io")]
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
@@ -762,10 +743,8 @@ pub(crate) fn check_module_defs_with_limits(
     }
     for group in sccs {
         let c_mark = c.constraints.len();
-        #[cfg(feature = "io")]
         c.sig_insts.clear();
         let mut group_tys = Vec::with_capacity(group.len());
-        #[cfg(feature = "io")]
         let mut rigid_row_maps: Vec<(StrId, BTreeMap<u32, u32>)> = Vec::new();
         for &idx in &group {
             if sig_builds.contains_key(&idx) {
@@ -795,7 +774,6 @@ pub(crate) fn check_module_defs_with_limits(
                     pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
                     def_idx: Some(idx),
                 })?;
-                #[cfg(feature = "io")]
                 if !rigid.rigid_rows.is_empty() {
                     if let Some(name_id) = def_name_ids[idx] {
                         let mut row_map = BTreeMap::new();
@@ -809,8 +787,6 @@ pub(crate) fn check_module_defs_with_limits(
                         rigid_row_maps.push((name_id, row_map));
                     }
                 }
-                #[cfg(not(feature = "io"))]
-                let _ = built;
                 c.infer_lambda_with_sig(*lam_id, rigid.params, rigid.ret, rigid.effects)
                     .map_err(|e| e.with_def_if_none(idx))?;
             } else {
@@ -830,7 +806,6 @@ pub(crate) fn check_module_defs_with_limits(
             defs,
             &def_name_ids,
             &group_tys,
-            #[cfg(feature = "io")]
             &rigid_row_maps,
             c_mark,
             &mut final_schemes,
@@ -1094,14 +1069,12 @@ impl Checker<'_, '_, '_> {
                     self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
-            #[cfg(feature = "io")]
             (Want::BoundaryRecord, _) => {
                 match check_boundary_record_type_id(&self.infer.arena, t, Some(allowed_open)) {
                     Ok(()) => (true, String::new()),
                     Err(msg) => (false, msg),
                 }
             }
-            #[cfg(feature = "io")]
             (Want::AnyCommandValue, _) => {
                 match check_any_command_value_type_id(&self.infer.arena, t) {
                     Ok(()) => (true, String::new()),
@@ -1401,7 +1374,7 @@ impl Checker<'_, '_, '_> {
         defs: &[(Arc<str>, LambdaId)],
         def_name_ids: &[Option<StrId>],
         group_tys: &[(usize, TypeId)],
-        #[cfg(feature = "io")] rigid_row_maps: &[(StrId, BTreeMap<u32, u32>)],
+        rigid_row_maps: &[(StrId, BTreeMap<u32, u32>)],
         c_mark: usize,
         final_schemes: &mut [Option<Scheme>],
     ) -> Result<(), TypeError> {
@@ -1424,9 +1397,7 @@ impl Checker<'_, '_, '_> {
             resolved_tys.push((idx, rt));
         }
 
-        #[cfg(feature = "io")]
         let mut remaining_classes = Vec::new();
-        #[cfg(feature = "io")]
         {
             let mut worklist = classes;
             while !worklist.is_empty() {
@@ -1499,8 +1470,6 @@ impl Checker<'_, '_, '_> {
                 worklist = next;
             }
         }
-        #[cfg(not(feature = "io"))]
-        let remaining_classes = classes;
 
         let mut open_classes: Vec<(TypeId, Want, BTreeSet<u32>)> = Vec::new();
         let mut closed_classes = Vec::new();
@@ -1612,7 +1581,6 @@ impl Checker<'_, '_, '_> {
                 def_idx: None,
             });
         }
-        #[cfg(feature = "io")]
         {
             let mut export_vars = BTreeSet::new();
             self.infer.arena.free_vars_id(resolved, &mut export_vars);
@@ -1655,11 +1623,9 @@ impl Checker<'_, '_, '_> {
             return Ok(());
         }
         if !all.iter().any(|c| matches!(c, Constraint::Partial(_))) {
-            #[cfg(feature = "io")]
             let mut deferred = Vec::new();
             for c in all {
                 if let Constraint::Class(cl) = c {
-                    #[cfg(feature = "io")]
                     if matches!(cl.want, Want::BoundaryRecord | Want::AnyCommandValue) {
                         deferred.push(cl);
                         continue;
@@ -1667,7 +1633,6 @@ impl Checker<'_, '_, '_> {
                     self.settle_class(cl)?;
                 }
             }
-            #[cfg(feature = "io")]
             for cl in deferred {
                 self.settle_class(cl)?;
             }
@@ -1687,17 +1652,14 @@ impl Checker<'_, '_, '_> {
     }
 
     fn settle_classes(&mut self, classes: Vec<ClassConstraint>) -> Result<(), TypeError> {
-        #[cfg(feature = "io")]
         let mut deferred = Vec::new();
         for c in classes {
-            #[cfg(feature = "io")]
             if matches!(c.want, Want::BoundaryRecord | Want::AnyCommandValue) {
                 deferred.push(c);
                 continue;
             }
             self.settle_class(c)?;
         }
-        #[cfg(feature = "io")]
         for c in deferred {
             self.settle_class(c)?;
         }
@@ -1856,14 +1818,12 @@ impl Checker<'_, '_, '_> {
                     self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
-            #[cfg(feature = "io")]
             (Want::BoundaryRecord, _) => {
                 match check_boundary_record_type_id(&self.infer.arena, t, None) {
                     Ok(()) => (true, String::new()),
                     Err(msg) => (false, msg),
                 }
             }
-            #[cfg(feature = "io")]
             (Want::AnyCommandValue, _) => {
                 match check_any_command_value_type_id(&self.infer.arena, t) {
                     Ok(()) => (true, String::new()),
@@ -3373,7 +3333,6 @@ impl Checker<'_, '_, '_> {
             }
             #[cfg(feature = "modules")]
             if let Some(scheme) = self.defs.get(&name).cloned() {
-                #[cfg(feature = "io")]
                 {
                     let (ty, map) = self.instantiate_with_map(&scheme, pos);
                     if !map.is_empty() {
@@ -3386,8 +3345,6 @@ impl Checker<'_, '_, '_> {
                     }
                     return Ok(ty);
                 }
-                #[cfg(not(feature = "io"))]
-                return Ok(self.instantiate(&scheme, pos));
             }
         }
         if name_str == "partial" {
@@ -3400,7 +3357,6 @@ impl Checker<'_, '_, '_> {
         if let Some(b) = Builtin::from_name(name_str) {
             return Ok(self.builtin_scheme(b, pos));
         }
-        #[cfg(feature = "io")]
         if let Some(cmd) = self.commands.iter().find(|c| c.name == name_str) {
             let mut open_records = Vec::new();
             let mut any_values = Vec::new();
@@ -3425,7 +3381,6 @@ impl Checker<'_, '_, '_> {
                 })));
             return Ok(self.infer.arena.intern_fn(&params, ret, eff));
         }
-        #[cfg(feature = "pipe")]
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name_str) {
             let mut open_records = Vec::new();
             let mut any_values = Vec::new();
@@ -3706,26 +3661,22 @@ impl Checker<'_, '_, '_> {
                 let tup = self.infer.arena.intern_tuple(&[a, b]);
                 self.infer.arena.intern_fn(&[tup], b, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeFromList => {
                 let a = self.infer.fresh_id();
                 let la = self.infer.arena.intern_list(a);
                 let pa = self.infer.arena.intern_pipe(a, EffectRowId::PURE);
                 self.infer.arena.intern_fn(&[la], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeEmpty => {
                 let a = self.infer.fresh_id();
                 let pa = self.infer.arena.intern_pipe(a, EffectRowId::PURE);
                 self.infer.arena.intern_fn(&[], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeOnce => {
                 let a = self.infer.fresh_id();
                 let pa = self.infer.arena.intern_pipe(a, EffectRowId::PURE);
                 self.infer.arena.intern_fn(&[a], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeIterate => {
                 let a = self.infer.fresh_id();
                 let ev = self.infer.fresh_effect_var();
@@ -3734,7 +3685,6 @@ impl Checker<'_, '_, '_> {
                 let pa = self.infer.arena.intern_pipe(a, eff);
                 self.infer.arena.intern_fn(&[a, f], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeUnfold => {
                 let (s, a) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let ev = self.infer.fresh_effect_var();
@@ -3745,7 +3695,6 @@ impl Checker<'_, '_, '_> {
                 let pa = self.infer.arena.intern_pipe(a, eff);
                 self.infer.arena.intern_fn(&[s, f], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeMap => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let ev = self.infer.fresh_effect_var();
@@ -3755,7 +3704,6 @@ impl Checker<'_, '_, '_> {
                 let pb = self.infer.arena.intern_pipe(b, eff);
                 self.infer.arena.intern_fn(&[pa, f], pb, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeFilter | Builtin::PipeTakeWhile => {
                 let a = self.infer.fresh_id();
                 let ev = self.infer.fresh_effect_var();
@@ -3764,7 +3712,6 @@ impl Checker<'_, '_, '_> {
                 let f = self.infer.arena.intern_fn(&[a], TypeId::BOOL, eff);
                 self.infer.arena.intern_fn(&[pa, f], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeFilterMap => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let ev = self.infer.fresh_effect_var();
@@ -3775,7 +3722,6 @@ impl Checker<'_, '_, '_> {
                 let pb = self.infer.arena.intern_pipe(b, eff);
                 self.infer.arena.intern_fn(&[pa, f], pb, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeFlatMap => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let ev = self.infer.fresh_effect_var();
@@ -3785,7 +3731,6 @@ impl Checker<'_, '_, '_> {
                 let f = self.infer.arena.intern_fn(&[a], pb, eff);
                 self.infer.arena.intern_fn(&[pa, f], pb, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeScan => {
                 let (a, s) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let ev = self.infer.fresh_effect_var();
@@ -3797,7 +3742,6 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_fn(&[pa, s, f], ps, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeTake
             | Builtin::PipeDrop
             | Builtin::PipeThrottle
@@ -3812,7 +3756,6 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_fn(&[pa, TypeId::INT], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeChunks => {
                 let a = self.infer.fresh_id();
                 let ev = self.infer.fresh_effect_var();
@@ -3824,7 +3767,6 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_fn(&[pa, TypeId::INT], pla, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeChunksTimeout => {
                 let a = self.infer.fresh_id();
                 let ev = self.infer.fresh_effect_var();
@@ -3836,7 +3778,6 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_fn(&[pa, TypeId::INT, TypeId::INT], pla, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeMerge => {
                 let a = self.infer.fresh_id();
                 let ev = self.infer.fresh_effect_var();
@@ -3845,7 +3786,6 @@ impl Checker<'_, '_, '_> {
                 let lpa = self.infer.arena.intern_list(pa);
                 self.infer.arena.intern_fn(&[lpa], pa, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeZip => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let ev = self.infer.fresh_effect_var();
@@ -3856,7 +3796,6 @@ impl Checker<'_, '_, '_> {
                 let pt = self.infer.arena.intern_pipe(tup, eff);
                 self.infer.arena.intern_fn(&[pa, pb], pt, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeEnumerate => {
                 let a = self.infer.fresh_id();
                 let ev = self.infer.fresh_effect_var();
@@ -3866,7 +3805,6 @@ impl Checker<'_, '_, '_> {
                 let pt = self.infer.arena.intern_pipe(tup, eff);
                 self.infer.arena.intern_fn(&[pa], pt, EffectRowId::PURE)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeFold => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let tail = self.infer.fresh_effect_var();
@@ -3888,7 +3826,6 @@ impl Checker<'_, '_, '_> {
                 let f = self.infer.arena.intern_fn(&[b, a], b, eff);
                 self.infer.arena.intern_fn(&[pa, b, f], b, term_eff)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeCollect => {
                 let a = self.infer.fresh_id();
                 let tail = self.infer.fresh_effect_var();
@@ -3910,7 +3847,6 @@ impl Checker<'_, '_, '_> {
                 let la = self.infer.arena.intern_list(a);
                 self.infer.arena.intern_fn(&[pa], la, term_eff)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeFirst => {
                 let a = self.infer.fresh_id();
                 let tail = self.infer.fresh_effect_var();
@@ -3932,7 +3868,6 @@ impl Checker<'_, '_, '_> {
                 let oa = self.infer.arena.intern_option(a);
                 self.infer.arena.intern_fn(&[pa], oa, term_eff)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeCount => {
                 let a = self.infer.fresh_id();
                 let tail = self.infer.fresh_effect_var();
@@ -3953,7 +3888,6 @@ impl Checker<'_, '_, '_> {
                 let pa = self.infer.arena.intern_pipe(a, eff);
                 self.infer.arena.intern_fn(&[pa], TypeId::INT, term_eff)
             }
-            #[cfg(feature = "pipe")]
             Builtin::PipeForEach => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let tail = self.infer.fresh_effect_var();
@@ -3978,9 +3912,7 @@ impl Checker<'_, '_, '_> {
         }
     }
 
-    #[cfg_attr(not(feature = "pipe"), allow(unused_mut, clippy::never_loop))]
-    fn join_id(&mut self, mut a: TypeId, mut b: TypeId, pos: Pos) -> Result<TypeId, TypeError> {
-        #[cfg(feature = "pipe")]
+fn join_id(&mut self, mut a: TypeId, mut b: TypeId, pos: Pos) -> Result<TypeId, TypeError> {
         let mut pipe_layers: Vec<(EffectRowId, EffectRowId)> = Vec::new();
         let inner = loop {
             let sa = self.infer.shallow_id(a);
@@ -3995,7 +3927,6 @@ impl Checker<'_, '_, '_> {
                     self.expect(y, sa, pos)?;
                     break sb;
                 }
-                #[cfg(feature = "pipe")]
                 (TypeNode::Pipe(x, ex), TypeNode::Pipe(y, ey)) => {
                     pipe_layers.push((ex, ey));
                     a = x;
@@ -4007,7 +3938,6 @@ impl Checker<'_, '_, '_> {
                 }
             }
         };
-        #[cfg(feature = "pipe")]
         {
             let mut cur = inner;
             for (ex, ey) in pipe_layers.into_iter().rev() {
@@ -4016,8 +3946,6 @@ impl Checker<'_, '_, '_> {
             }
             Ok(cur)
         }
-        #[cfg(not(feature = "pipe"))]
-        Ok(inner)
     }
 
     fn is_shadowed_for(&self, name: StrId, origin: SymbolOrigin) -> bool {
@@ -4161,7 +4089,6 @@ impl Checker<'_, '_, '_> {
                 }
                 return Ok(());
             }
-            #[cfg(feature = "pipe")]
             Some(
                 b @ (Builtin::PipeMap
                 | Builtin::PipeFilter
@@ -4296,7 +4223,6 @@ impl Checker<'_, '_, '_> {
                 }
                 Ok(TypeId::TEXT)
             }
-            #[cfg(feature = "pipe")]
             CallFinishKind::Pipe {
                 builtin,
                 args_start,
@@ -4422,7 +4348,6 @@ impl Checker<'_, '_, '_> {
         Ok(self.infer.arena.intern_fn(&params[k..], ret, eff))
     }
 
-    #[cfg(feature = "pipe")]
     fn union_effects(
         &mut self,
         a: EffectRowId,
@@ -4446,7 +4371,6 @@ impl Checker<'_, '_, '_> {
         }
     }
 
-    #[cfg(feature = "pipe")]
     fn expect_pipe(&mut self, found: TypeId, pos: Pos) -> Result<(TypeId, EffectRowId), TypeError> {
         let a = self.infer.fresh_id();
         let ev = self.infer.fresh_effect_var();
@@ -4458,7 +4382,6 @@ impl Checker<'_, '_, '_> {
         Ok((ra, re))
     }
 
-    #[cfg(feature = "pipe")]
     fn finish_pipe_call(
         &mut self,
         b: Builtin,
@@ -4611,13 +4534,11 @@ mod tests {
             env: Env::new(ir.str_count()),
             self_name: "",
             self_ty: TypeId::INT,
-            #[cfg(feature = "io")]
             commands: &[],
-            #[cfg(feature = "pipe")]
             pipe_sources: &[],
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
-            #[cfg(all(feature = "modules", feature = "io"))]
+            #[cfg(feature = "modules")]
             sig_insts: Vec::new(),
             constraints: Vec::new(),
             recur_targets: Vec::new(),

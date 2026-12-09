@@ -3,12 +3,7 @@
 //! Run with:
 //!   cargo run --example host_app --all-features
 
-#[cfg(all(
-    feature = "io",
-    feature = "macros",
-    feature = "modules",
-    feature = "include"
-))]
+#[cfg(all(feature = "modules", feature = "include"))]
 pub mod app {
     use klisp::{
         declare_module, BatchStepResult, BoundaryType, Budget, BudgetExceeded, CallError,
@@ -337,13 +332,7 @@ pub mod app {
     }
 }
 
-#[cfg(all(
-    test,
-    feature = "io",
-    feature = "macros",
-    feature = "modules",
-    feature = "include"
-))]
+#[cfg(all(test, feature = "modules", feature = "include"))]
 mod tests {
     use super::app::*;
     use klisp::{CallError, Value};
@@ -428,19 +417,9 @@ mod tests {
 }
 
 fn main() {
-    #[cfg(all(
-        feature = "io",
-        feature = "macros",
-        feature = "modules",
-        feature = "include"
-    ))]
+    #[cfg(all(feature = "modules", feature = "include"))]
     app::run_demo();
 
-    #[cfg(not(all(
-        feature = "io",
-        feature = "macros",
-        feature = "modules",
-        feature = "include"
-    )))]
+    #[cfg(not(all(feature = "modules", feature = "include")))]
     eprintln!("Run with: cargo run --example host_app --all-features");
 }

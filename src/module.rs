@@ -2,7 +2,7 @@
 use crate::diag::Diagnostic;
 #[cfg(feature = "modules")]
 use crate::eval::Program;
-#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use crate::lower;
 #[cfg(feature = "modules")]
 use crate::signature;
@@ -14,13 +14,13 @@ use crate::typer;
 use crate::CompiledFn;
 #[cfg(any(feature = "modules", feature = "include"))]
 use crate::Dialect;
-#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use std::collections::BTreeMap;
 #[cfg(feature = "include")]
 use std::collections::BTreeSet;
 #[cfg(feature = "fs-loader")]
 use std::path::{Component, Path};
-#[cfg(any(feature = "modules", all(feature = "include", feature = "macros")))]
+#[cfg(any(feature = "modules", feature = "include"))]
 use std::sync::Arc;
 
 /// Reads a UTF-8 file at `name` confined under `root`, refusing `..`, absolute
@@ -70,7 +70,6 @@ pub(crate) fn load_confined_file(root: &Path, name: &str) -> Result<String, Stri
 
 #[cfg(feature = "include")]
 pub(crate) struct ParsedDeclaration {
-    #[cfg(feature = "macros")]
     pub(crate) macro_defs: Vec<(String, Option<String>, Syntax)>,
     pub(crate) type_defs: Vec<(String, Syntax)>,
     pub(crate) body: Syntax,
@@ -81,7 +80,6 @@ struct SingleDeclState {
     included: BTreeSet<String>,
     active_set: BTreeSet<String>,
     total_bytes: usize,
-    #[cfg(feature = "macros")]
     macro_defs: Vec<(String, Option<String>, Syntax)>,
     type_defs: Vec<(String, Syntax)>,
     body_forms: Vec<Syntax>,
@@ -104,7 +102,6 @@ fn tag_if_included(d: Diagnostic, source_name: &str, is_root: bool) -> Diagnosti
 }
 
 #[cfg(feature = "include")]
-#[cfg_attr(not(feature = "macros"), allow(unused_variables))]
 pub(crate) fn parse_declaration_with_includes(
     dialect: &Dialect,
     name: &str,
@@ -117,14 +114,12 @@ pub(crate) fn parse_declaration_with_includes(
         included: BTreeSet::new(),
         active_set,
         total_bytes: 0,
-        #[cfg(feature = "macros")]
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
         body_forms: Vec::new(),
     };
     collect_single_decl(dialect, name, source, &mut state)?;
     if state.body_forms.is_empty() {
-        #[cfg(feature = "macros")]
         if !state.macro_defs.is_empty() {
             return Err(Diagnostic::unplaced(
                 "the declaration has no function form after defsyntax",
@@ -143,7 +138,6 @@ pub(crate) fn parse_declaration_with_includes(
             state.body_forms[1].pos,
         ));
     }
-    #[cfg(feature = "macros")]
     let out_macros = {
         let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
         let mut out_macros = Vec::with_capacity(state.macro_defs.len());
@@ -175,7 +169,6 @@ pub(crate) fn parse_declaration_with_includes(
         out_macros
     };
     Ok(ParsedDeclaration {
-        #[cfg(feature = "macros")]
         macro_defs: out_macros,
         type_defs: state.type_defs,
         body: state.body_forms.remove(0),
@@ -281,7 +274,6 @@ fn collect_single_decl(
             continue;
         }
         if form.is_defsyntax() {
-            #[cfg(feature = "macros")]
             {
                 if dialect.forbid_user_macros {
                     return Err(tag_if_included(
@@ -305,14 +297,6 @@ fn collect_single_decl(
                     .macro_defs
                     .push((source_name.to_string(), diag_src, form));
                 continue;
-            }
-            #[cfg(not(feature = "macros"))]
-            {
-                return Err(tag_if_included(
-                    Diagnostic::new("defsyntax requires the `macros` feature", form.pos),
-                    source_name,
-                    is_root,
-                ));
             }
         }
         if !is_root && (form.is_deftype() || form.is_defdata()) {
@@ -597,7 +581,6 @@ fn collect_single_fn_body(
     let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)
         .map_err(|d| d.with_source_if_none(source_name))?;
     let mut body_form: Option<Syntax> = None;
-    #[cfg(feature = "macros")]
     let mut saw_macro = false;
     let mut saw_include_or_type = false;
     for form in forms {
@@ -616,7 +599,6 @@ fn collect_single_fn_body(
             continue;
         }
         if form.is_defsyntax() {
-            #[cfg(feature = "macros")]
             {
                 if dialect.forbid_user_macros {
                     return Err(Diagnostic::new(
@@ -636,13 +618,6 @@ fn collect_single_fn_body(
                 saw_macro = true;
                 continue;
             }
-            #[cfg(not(feature = "macros"))]
-            {
-                return Err(
-                    Diagnostic::new("defsyntax requires the `macros` feature", form.pos)
-                        .with_source(source_name),
-                );
-            }
         }
         if form.is_deftype() || form.is_defdata() {
             if body_form.is_some() {
@@ -656,7 +631,6 @@ fn collect_single_fn_body(
             saw_include_or_type = true;
             continue;
         }
-        #[cfg(feature = "macros")]
         if dialect.forbid_user_macros {
             if let Some(pos) = form.contains_defsyntax() {
                 return Err(
@@ -675,7 +649,6 @@ fn collect_single_fn_body(
         body_form = Some(form);
     }
     let Some(body) = body_form else {
-        #[cfg(feature = "macros")]
         if saw_macro {
             return Err(Diagnostic::unplaced(
                 "the declaration has no function form after defsyntax",
@@ -757,7 +730,6 @@ fn collect_source_frames(
             continue;
         }
         if form.is_defsyntax() {
-            #[cfg(feature = "macros")]
             {
                 if dialect.forbid_user_macros {
                     return Err(Diagnostic::new(
@@ -769,13 +741,6 @@ fn collect_source_frames(
                 state.macro_defs.push((source_name.to_string(), form));
                 continue;
             }
-            #[cfg(not(feature = "macros"))]
-            {
-                return Err(
-                    Diagnostic::new("defsyntax requires the `macros` feature", form.pos)
-                        .with_source(source_name),
-                );
-            }
         }
         if form.is_deftype() || form.is_defdata() {
             state.type_defs.push((source_name.to_string(), form));
@@ -785,7 +750,6 @@ fn collect_source_frames(
             state.sig_defs.push((source_name.to_string(), form));
             continue;
         }
-        #[cfg(feature = "macros")]
         if dialect.forbid_user_macros {
             if let Some(pos) = form.contains_defsyntax() {
                 return Err(
@@ -858,7 +822,7 @@ fn handle_include(
     Ok(())
 }
 
-#[cfg(all(feature = "modules", feature = "macros"))]
+#[cfg(feature = "modules")]
 fn is_def_form(node: &Syntax) -> bool {
     matches!(
         &node.kind,
@@ -873,10 +837,9 @@ fn is_def_form(node: &Syntax) -> bool {
 #[cfg(feature = "modules")]
 fn expand_top_level_def(
     dialect: &Dialect,
-    #[cfg(feature = "macros")] local_macros: &[(String, Syntax)],
+    local_macros: &[(String, Syntax)],
     form: Syntax,
 ) -> Result<(Arc<str>, Syntax), Diagnostic> {
-    #[cfg(feature = "macros")]
     {
         if is_def_form(&form) {
             let (def_name, body) = lower::parse_def_header(&form)?;
@@ -902,11 +865,6 @@ fn expand_top_level_def(
             )?;
             lower::parse_def_header(&expanded_form)
         }
-    }
-    #[cfg(not(feature = "macros"))]
-    {
-        let _ = dialect;
-        lower::parse_def_header(&form)
     }
 }
 
@@ -957,7 +915,6 @@ fn compile_collected(
         sig_map.insert(sig_name, sig);
     }
     let mut defined_owners: BTreeMap<Arc<str>, String> = BTreeMap::new();
-    #[cfg(feature = "macros")]
     let local_macros: Vec<(String, Syntax)> = {
         let mut out = Vec::with_capacity(macro_defs.len());
         for (src_name, mform) in macro_defs {
@@ -988,7 +945,6 @@ fn compile_collected(
     for raw in raw_forms {
         let written_at = raw.form.pos;
         let (def_name, expanded_body, reserve_pos) = if let Some(def_name) = raw.pre_named {
-            #[cfg(feature = "macros")]
             let expanded_body = crate::macros::expand_reserving(
                 dialect.prelude_macros()?,
                 local_macros
@@ -999,13 +955,10 @@ fn compile_collected(
                 dialect.expansion_limits,
             )
             .map_err(|d| d.with_source_if_none(&raw.source_name))?;
-            #[cfg(not(feature = "macros"))]
-            let expanded_body = raw.form;
             (def_name, expanded_body, crate::ast::Pos { line: 1, col: 1 })
         } else {
             let (def_name, expanded_body) = expand_top_level_def(
                 dialect,
-                #[cfg(feature = "macros")]
                 &local_macros,
                 raw.form,
             )
@@ -1089,9 +1042,7 @@ fn compile_collected(
         &sig_map,
         dialect.type_limits,
         &mut budget,
-        #[cfg(feature = "io")]
         &dialect.commands,
-        #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )
     .map_err(|e| {
@@ -1112,9 +1063,7 @@ fn compile_collected(
         &module_inferred.recover_pat_types,
         &module_inferred.effectful_lambdas,
         &module_inferred.effectful_partials,
-        #[cfg(feature = "io")]
         &dialect.commands,
-        #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )?);
     let mut public_fns = BTreeMap::new();
@@ -1135,12 +1084,9 @@ fn compile_collected(
                 let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
                 let program = Program {
                     name: Arc::clone(&def_name),
-                    #[cfg(feature = "io")]
                     commands: dialect.commands.clone(),
-                    #[cfg(feature = "pipe")]
                     pipe_sources: dialect.pipe_sources.clone(),
                     chunks: Arc::clone(&shared_chunks),
-                    #[cfg(feature = "io")]
                     chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),
                 };

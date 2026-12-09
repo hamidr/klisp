@@ -1,9 +1,6 @@
-#[cfg(feature = "io")]
 use super::TypeError;
-#[cfg(feature = "io")]
 use crate::ast::Pos;
 use crate::builtins::Builtin;
-#[cfg(feature = "io")]
 use crate::types::NameId;
 use crate::types::{TypeArena, TypeId, TypeNode};
 use std::collections::BTreeSet;
@@ -59,17 +56,15 @@ fn is_equatable_inner(arena: &TypeArena, root: TypeId, allow_open: bool) -> bool
             #[cfg(feature = "modules")]
             TypeNode::Skolem(..) => return false,
             TypeNode::Fn { .. } => return false,
-            #[cfg(feature = "pipe")]
             TypeNode::Pipe(..) => return false,
         }
     }
     true
 }
 
-#[cfg(feature = "io")]
 pub(super) fn validate_command_sigs(
     commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
     pos: Pos,
 ) -> Result<(), TypeError> {
     for sig in commands {
@@ -81,7 +76,6 @@ pub(super) fn validate_command_sigs(
             });
         }
     }
-    #[cfg(feature = "pipe")]
     for sig in pipe_sources {
         if let Err(msg) = sig.validate("pipe source") {
             return Err(TypeError {
@@ -94,13 +88,11 @@ pub(super) fn validate_command_sigs(
     Ok(())
 }
 
-#[cfg(feature = "io")]
 enum PathStep {
     Field(NameId),
     Variant(NameId, NameId),
 }
 
-#[cfg(feature = "io")]
 fn wrap_path(arena: &TypeArena, path: &[PathStep], mut msg: String) -> String {
     for step in path.iter().rev() {
         match *step {
@@ -115,7 +107,6 @@ fn wrap_path(arena: &TypeArena, path: &[PathStep], mut msg: String) -> String {
     msg
 }
 
-#[cfg(feature = "io")]
 fn check_boundary_key_type_id(
     arena: &TypeArena,
     k: TypeId,
@@ -135,7 +126,6 @@ fn check_boundary_key_type_id(
     }
 }
 
-#[cfg(feature = "io")]
 fn check_boundary_value_type_id(
     arena: &TypeArena,
     root: TypeId,
@@ -248,7 +238,6 @@ fn check_boundary_value_type_id(
                         "function values are not boundary-serializable in open-record command arguments"
                             .to_string(),
                     ),
-                    #[cfg(feature = "pipe")]
                     TypeNode::Pipe(..) => Some(
                         "`pipe` handles are not boundary-serializable in open-record command arguments"
                             .to_string(),
@@ -263,7 +252,6 @@ fn check_boundary_value_type_id(
     Ok(())
 }
 
-#[cfg(feature = "io")]
 pub(super) fn check_boundary_record_type_id(
     arena: &TypeArena,
     t: TypeId,
@@ -279,7 +267,6 @@ pub(super) fn check_boundary_record_type_id(
     }
 }
 
-#[cfg(feature = "io")]
 pub(super) fn check_any_command_value_type_id(
     arena: &TypeArena,
     root: TypeId,
@@ -387,7 +374,6 @@ pub(super) fn check_any_command_value_type_id(
                     TypeNode::Fn { .. } => {
                         Some("function values are not allowed in `any` command arguments".into())
                     }
-                    #[cfg(feature = "pipe")]
                     TypeNode::Pipe(..) => {
                         Some("`pipe` handles are not allowed in `any` command arguments".into())
                     }

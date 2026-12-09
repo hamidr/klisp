@@ -1,6 +1,5 @@
 use super::*;
 use crate::edn_codec::{decode_record_key, decode_tuple_items, decode_variant_parts, unescape_str};
-#[cfg(feature = "pipe")]
 use crate::value_drop_tests::closure;
 use crate::value_drop_tests::{
     nested, on_small_stack, on_stack, Kind, DEEP, DEEP_MAPS, ONE_DEEP_VALUE_AT_A_TIME,
@@ -219,7 +218,6 @@ fn given_record_and_map_nodes_nested_100000_deep_when_decoded_and_freed_on_a_256
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipes_over_a_million_deep_chain_when_built_and_sized_on_a_256_kib_thread_then_every_level_is_counted(
 ) {
@@ -511,7 +509,6 @@ impl fmt::Display for OldDisplay<'_> {
                 Some(v) => write!(f, "({}/{} {})", variant.enum_name, variant.tag, show(v)),
             },
             Value::Func(func) => write!(f, "{func:?}"),
-            #[cfg(feature = "pipe")]
             Value::Pipe(_) => f.write_str("#<pipe>"),
         }
     }
@@ -544,7 +541,6 @@ impl fmt::Debug for Old<'_> {
                 .finish(),
             Value::Variant(v) => f.debug_tuple("Variant").field(&OldVariant(v)).finish(),
             Value::Func(func) => f.debug_tuple("Func").field(func).finish(),
-            #[cfg(feature = "pipe")]
             Value::Pipe(p) => f.debug_tuple("Pipe").field(p).finish(),
         }
     }
@@ -609,7 +605,6 @@ fn old_heap_bytes(value: &Value) -> usize {
                 None => base,
             }
         }
-        #[cfg(feature = "pipe")]
         Value::Pipe(pipe) => pipe.0.heap_bytes(),
         _ => 0,
     }
@@ -694,7 +689,6 @@ fn old_write_value(out: &mut String, v: &Value) {
             out.push('}');
         }
         Value::Func(_) => out.push_str("nil"),
-        #[cfg(feature = "pipe")]
         Value::Pipe(_) => out.push_str("nil"),
     }
 }
@@ -785,7 +779,6 @@ fn old_decode_map_form(pairs: &[(Node, Node)]) -> Result<Value, String> {
     Ok(Value::Map(map))
 }
 
-#[cfg(feature = "pipe")]
 mod pipes {
     use super::*;
     use crate::builtins::Builtin;

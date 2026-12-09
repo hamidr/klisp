@@ -159,8 +159,7 @@ fn given_null_handles_when_freeing_cloning_or_reading_then_nothing_happens_or_th
 fn given_a_null_builder_when_calling_any_setter_then_each_is_refused_naming_the_builder() {
     let name: *const c_char = c"x".as_ptr();
     let name_len = 1usize;
-    #[cfg_attr(not(feature = "macros"), allow(unused_mut))]
-    let mut setters: Vec<Box<dyn Fn(*mut *mut klisp_error) -> klisp_status>> = vec![
+let mut setters: Vec<Box<dyn Fn(*mut *mut klisp_error) -> klisp_status>> = vec![
         Box::new(|error| unsafe {
             klisp_dialect_builder_set_source_limits(ptr::null_mut(), 1, 1, error)
         }),
@@ -168,7 +167,6 @@ fn given_a_null_builder_when_calling_any_setter_then_each_is_refused_naming_the_
             klisp_dialect_builder_reserve_names(ptr::null_mut(), &name, &name_len, 1, error)
         }),
     ];
-    #[cfg(feature = "macros")]
     setters.extend::<[Box<dyn Fn(*mut *mut klisp_error) -> klisp_status>; 5]>([
         Box::new(move |error| unsafe {
             klisp_dialect_builder_add_prelude(ptr::null_mut(), name, 1, error)
@@ -184,7 +182,7 @@ fn given_a_null_builder_when_calling_any_setter_then_each_is_refused_naming_the_
             klisp_dialect_builder_set_forbid_user_macros(ptr::null_mut(), true, error)
         }),
     ]);
-    #[cfg(all(feature = "macros", feature = "modules"))]
+    #[cfg(feature = "modules")]
     setters.push(Box::new(|error| unsafe {
         klisp_dialect_builder_add_module_prelude(ptr::null_mut(), error)
     }));
@@ -382,7 +380,6 @@ fn dialect_handles_are_send_and_sync_so_one_dialect_serves_many_threads() {
     shareable::<klisp_dialect>();
 }
 
-#[cfg(feature = "macros")]
 mod macros {
     use klisp::{DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPANSION_NODES};
 

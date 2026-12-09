@@ -30,7 +30,7 @@ fn module_visibility_exposes_boundary_defs_and_hides_non_boundary_helpers() {
     assert_eq!(out.result.unwrap(), Value::Int(42));
 }
 
-#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[cfg(all(feature = "modules", feature = "include"))]
 #[test]
 fn include_loader_shares_macros_and_defs_once_and_refuses_cycles_and_duplicates() {
     let dialect = Dialect::new()
@@ -148,7 +148,7 @@ fn include_without_loader_refused_single_fn() {
     );
 }
 
-#[cfg(all(feature = "fs-loader", feature = "macros", not(feature = "modules")))]
+#[cfg(all(feature = "fs-loader", not(feature = "modules")))]
 #[test]
 fn fs_loader_confined_shares_macros_in_single_fn_mode() {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -181,7 +181,7 @@ fn fs_loader_confined_shares_macros_in_single_fn_mode() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-#[cfg(all(feature = "modules", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[test]
 fn top_level_prelude_macro_expands_to_def_with_forbid_user_macros() {
     let dialect = Dialect::new()
@@ -223,7 +223,7 @@ fn top_level_prelude_macro_expands_to_def_with_forbid_user_macros() {
     );
 }
 
-#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[cfg(all(feature = "modules", feature = "include"))]
 #[test]
 fn included_module_exports_top_level_def_macro() {
     let dialect = Dialect::new().with_loader(|name| match name {
@@ -268,7 +268,7 @@ fn included_module_exports_top_level_def_macro() {
     );
 }
 
-#[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_io_deftype_aliases_when_used_in_defn_then_return_succeeds_and_bad_positions_fail() {
     use crate::{BoundaryType, CommandSig, CommandType};
@@ -493,7 +493,7 @@ fn given_declare_with_included_defdata_without_modules_then_variants_work_and_lo
     );
 }
 
-#[cfg(all(feature = "modules", feature = "macros", feature = "io"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_defdata_with_io_effect_when_declared_then_enum_io_signature_works() {
     use crate::{BoundaryType, CommandSig, CommandType};
@@ -694,7 +694,7 @@ fn runtime_error_in_included_function_carries_included_source_name() {
     }
 }
 
-#[cfg(all(feature = "modules", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[test]
 fn module_refuses_pipe_prefix_defs_and_macros_while_allowing_io_prefix_and_unqualified_shadowing() {
     let dialect = Dialect::new().with_standard_prelude();
@@ -849,7 +849,7 @@ fn given_defsig_in_included_module_file_when_declared_then_checks_across_files()
     );
 }
 
-#[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_defsig_with_io_return_when_declared_then_enables_bang_and_wrap_io() {
     use crate::{BoundaryType, CommandSig, CommandType};
@@ -1095,7 +1095,7 @@ fn given_defsig_invalid_forms_when_declared_then_refused_with_diagnostics() {
     }
 }
 
-#[cfg(all(feature = "modules", feature = "io", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_defsig_rigid_open_row_passed_to_boundary_command_when_called_then_enforces_boundary_safety(
 ) {
@@ -1266,7 +1266,7 @@ fn diag_source_declare_module_and_includes_attribute_all_phases() {
     assert_eq!(d_defsig.pos.unwrap().line, 2);
 }
 
-#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[cfg(all(feature = "modules", feature = "include"))]
 #[test]
 fn diag_source_declare_module_macro_errors() {
     use std::collections::BTreeMap;
@@ -1421,7 +1421,7 @@ fn helper_compilation_ordering_mutual_recursion_polymorphic_and_runtime_source()
     }
 }
 
-#[cfg(all(feature = "modules", feature = "include", feature = "macros"))]
+#[cfg(all(feature = "modules", feature = "include"))]
 #[test]
 fn helper_compilation_error_attribution_all_stages() {
     use crate::{declare_with_helpers, Pos};
@@ -1702,7 +1702,7 @@ fn helper_compilation_rejections_and_type_defs() {
     assert_eq!(res, Value::text("boom"));
 }
 
-#[cfg(all(feature = "modules", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[test]
 fn helper_compilation_forbid_user_macros_and_prelude_roles() {
     use crate::{declare_with_helpers, Limits, Value, DEFAULT_FUEL};

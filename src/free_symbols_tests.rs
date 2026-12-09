@@ -114,7 +114,6 @@ fn given_malformed_input_when_querying_free_symbols_then_exact_diagnostics_retur
     }
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_io_commands_when_querying_free_symbols_then_dialect_commands_excluded() {
     use crate::{BoundaryType, CommandSig, CommandType};
@@ -129,7 +128,6 @@ fn given_io_commands_when_querying_free_symbols_then_dialect_commands_excluded()
     assert_eq!(found, sym_set(&["format_row"]));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipe_sources_when_querying_free_symbols_then_pipe_sources_and_builtins_excluded() {
     use crate::{BoundaryType, CommandSig, CommandType};
@@ -146,7 +144,6 @@ fn given_pipe_sources_when_querying_free_symbols_then_pipe_sources_and_builtins_
     assert_eq!(found, sym_set(&["transform"]));
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_prelude_macros_when_querying_free_symbols_then_prelude_origin_excluded_and_user_args_kept()
 {
@@ -162,7 +159,6 @@ fn given_prelude_macros_when_querying_free_symbols_then_prelude_origin_excluded_
     assert_eq!(found, sym_set(&["helper_one", "helper_two"]));
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_macro_policy_and_limits_when_querying_free_symbols_then_enforced_without_reserve_names() {
     use crate::ExpansionLimits;

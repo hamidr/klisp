@@ -373,7 +373,6 @@ pub unsafe extern "C" fn klisp_value_new_variant(
 ///
 /// `pipe` is null or a live `klisp_pipe` handle. `out_value` and `out_error`
 /// are null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_value_new_pipe(
     pipe: *const crate::pipe::klisp_pipe,

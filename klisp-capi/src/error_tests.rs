@@ -216,7 +216,6 @@ fn given_each_call_error_variant_then_it_maps_to_its_c_constant_and_message() {
             "failed with 3",
         ),
     ];
-    #[cfg(feature = "io")]
     cases.extend([
         (
             CallError::Steps,
@@ -290,7 +289,6 @@ fn given_bad_artifact_text_then_the_artifact_error_reports_its_display_message()
     assert_eq!(call_variant(&error), KLISP_CALL_ERROR_NONE);
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_bad_journal_text_then_the_journal_error_reports_its_display_message() {
     let journal = klisp::Journal::from_text("not a journal").unwrap_err();

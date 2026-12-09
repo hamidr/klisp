@@ -1,6 +1,5 @@
 use crate::builtins::Builtin;
 use crate::value::{Callable, Func, Key, ListVal, Value};
-#[cfg(feature = "pipe")]
 use crate::value::{PipeHead, PipeStage, PipeVal};
 use crate::value_drop_tests::{
     closure, nested, on_small_stack, Kind, DEEP, DEEP_MAPS, ONE_DEEP_VALUE_AT_A_TIME,
@@ -134,7 +133,6 @@ fn given_closures_capturing_a_million_deep_chain_when_compared_on_a_256_kib_thre
     assert_equal_and_differing_on_small_stack(&triple);
 }
 
-#[cfg(feature = "pipe")]
 fn assert_deep_pipes_compare<T: PartialEq + Send + Sync>(build: impl Fn(Value) -> T + Sync) {
     let _one_at_a_time = ONE_DEEP_VALUE_AT_A_TIME
         .lock()
@@ -149,14 +147,12 @@ fn assert_deep_pipes_compare<T: PartialEq + Send + Sync>(build: impl Fn(Value) -
     assert_equal_and_differing_on_small_stack(&triple);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_once_pipes_over_a_million_deep_chain_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
     assert_deep_pipes_compare(|chain| PipeVal::new(PipeHead::Once(chain)));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_source_pipes_with_a_million_deep_argument_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
@@ -168,7 +164,6 @@ fn given_source_pipes_with_a_million_deep_argument_built_on_a_256_kib_thread_whe
     });
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_scan_stages_seeded_with_a_million_deep_chain_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
@@ -180,7 +175,6 @@ fn given_scan_stages_seeded_with_a_million_deep_chain_built_on_a_256_kib_thread_
     });
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_merges_nested_a_million_deep_when_compared_on_a_256_kib_thread_then_equal_and_leaf_differences_are_found(
 ) {
@@ -195,7 +189,6 @@ fn given_merges_nested_a_million_deep_when_compared_on_a_256_kib_thread_then_equ
     assert_equal_and_differing_on_small_stack(&triple);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_merge_heads_over_a_million_deep_chain_built_on_a_256_kib_thread_when_compared_there_then_equal_and_leaf_differences_are_found(
 ) {
@@ -204,7 +197,6 @@ fn given_merge_heads_over_a_million_deep_chain_built_on_a_256_kib_thread_when_co
     });
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_zip_heads_over_merges_nested_a_million_deep_when_compared_on_a_256_kib_thread_then_equal_and_leaf_differences_are_found(
 ) {

@@ -10,7 +10,6 @@ fn must_declare(name: &str, source: &str) -> CompiledFn {
     }
 }
 
-#[cfg(feature = "macros")]
 fn call_ok(f: &CompiledFn, args: &[Value]) -> Value {
     match f.call(args, &Limits::unbounded(500_000)).result {
         Ok(v) => v,
@@ -180,7 +179,6 @@ fn given_heavy_programs_when_limits_apply_then_fuel_depth_memory_and_cancel_stop
     assert_eq!(cancel_err, CallError::Cancelled);
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_host_dsl_embedding_when_scanned_inspected_and_expanded_then_macros_compose_and_strip_cleanly(
 ) {
@@ -246,12 +244,7 @@ fn given_host_dsl_embedding_when_scanned_inspected_and_expanded_then_macros_comp
     }
 }
 
-#[cfg(all(
-    feature = "macros",
-    feature = "modules",
-    feature = "include",
-    feature = "fs-loader"
-))]
+#[cfg(all(feature = "modules", feature = "include", feature = "fs-loader"))]
 #[test]
 fn given_fs_loaded_module_graph_with_defn_when_forbid_user_macros_enabled_then_cross_module_workflow_runs(
 ) {
@@ -352,7 +345,7 @@ fn given_fs_loaded_module_graph_with_defn_when_forbid_user_macros_enabled_then_c
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(all(feature = "macros", feature = "modules", feature = "io"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every_step_then_iocache_resumes_and_journal_replays(
 ) {
@@ -490,7 +483,6 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
     }
 }
 
-#[cfg(all(feature = "macros", feature = "pipe"))]
 #[test]
 fn given_pipe_blueprint_with_prelude_threading_when_stepped_then_fused_stages_and_host_source_survive_artifact_round_trip(
 ) {

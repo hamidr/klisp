@@ -15,20 +15,16 @@ static void given_builder_settings_when_built_then_the_dialect_reports_them() {
   DialectBuilder builder = OK(DialectBuilder::create());
   OK(builder.with_source_limits(4096, 32));
   OK(builder.with_type_limits(2048));
-#if defined(KLISP_FEATURE_MACROS)
   OK(builder.with_expansion_limits(16, 500, 40));
   OK(builder.forbid_user_macros(true));
-#endif
   Dialect dialect = OK(builder.build());
   klisp::SourceLimits source = OK(dialect.source_limits());
   CHECK(source.max_bytes == 4096 && source.max_nesting == 32);
   klisp::TypeLimits type_limits = OK(dialect.type_limits());
   CHECK(type_limits.max_nodes == 2048);
-#if defined(KLISP_FEATURE_MACROS)
   klisp::ExpansionLimits expansion = OK(dialect.expansion_limits());
   CHECK(expansion.max_depth == 16 && expansion.max_nodes == 500 && expansion.max_nesting == 40);
   CHECK(OK(dialect.user_macros_forbidden()));
-#endif
   OK(builder.with_source_limits(10, 32));
   CHECK(OK(dialect.source_limits()).max_bytes == 4096);
   CHECK(OK(OK(builder.build()).source_limits()).max_bytes == 10);
@@ -43,7 +39,6 @@ static void given_builder_settings_when_built_then_the_dialect_reports_them() {
   CHECK(refused.error().message().find("maximum type nodes (8)") != std::string_view::npos);
 }
 
-#if defined(KLISP_FEATURE_MACROS)
 static void given_preludes_when_added_then_declarations_may_use_their_macros() {
   DialectBuilder builder = OK(DialectBuilder::create());
   OK(builder.prelude("(defsyntax twice ([?x] (+ ?x ?x)))"));
@@ -54,7 +49,6 @@ static void given_preludes_when_added_then_declarations_may_use_their_macros() {
   CHECK(!klisp::declare("d", "(fn ^int [^int x] (twice x))"));
   CHECK(!builder.prelude(std::string_view("\xff", 1)));
 }
-#endif
 
 static void given_reserved_names_when_user_source_binds_one_then_it_is_refused() {
   DialectBuilder builder = OK(DialectBuilder::create());
@@ -152,9 +146,7 @@ static void given_an_fs_loader_when_source_includes_a_parent_path_then_it_is_ref
 
 int main() {
   RUN(given_builder_settings_when_built_then_the_dialect_reports_them);
-#if defined(KLISP_FEATURE_MACROS)
   RUN(given_preludes_when_added_then_declarations_may_use_their_macros);
-#endif
   RUN(given_reserved_names_when_user_source_binds_one_then_it_is_refused);
 #if defined(KLISP_FEATURE_INCLUDE)
   RUN(given_a_function_loader_when_source_includes_a_file_then_the_loader_answers);

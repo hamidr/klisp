@@ -121,7 +121,6 @@ fn given_a_function_that_fails_with_text_then_the_effects_row_lists_the_fail_typ
     assert_eq!(sig.text(), "(int) -> int ! {fail text}");
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_an_io_function_then_the_io_flag_and_return_type_read_back() {
     use klisp::{BoundaryType, CommandSig, CommandType, Dialect, declare_with};
@@ -186,7 +185,7 @@ fn given_a_function_that_fails_with_defdata_types_then_each_fail_type_reads_back
     assert_eq!(sig.text(), "(int) -> int ! {fail Err, fail Other}");
 }
 
-#[cfg(all(feature = "io", feature = "modules"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_a_function_with_io_and_a_defdata_failure_then_both_effects_read_back() {
     use klisp::{BoundaryType, CommandSig, CommandType, Dialect, declare_module};

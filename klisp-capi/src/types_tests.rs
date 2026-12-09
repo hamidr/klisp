@@ -4,7 +4,6 @@ use std::ptr;
 use std::slice;
 use std::thread;
 
-#[cfg(feature = "io")]
 use klisp::CommandType;
 use klisp::{BoundaryType, KeyType};
 
@@ -1039,7 +1038,6 @@ fn given_any_or_any_record_anywhere_then_the_boundary_conversion_refuses_it() {
     }
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_types_built_from_c_then_the_command_conversion_matches_klisp_command_types() {
     let user = BTreeMap::from([("id".to_string(), CommandType::Scalar(BoundaryType::Int))]);
@@ -1089,7 +1087,6 @@ fn given_types_built_from_c_then_the_command_conversion_matches_klisp_command_ty
     }
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_an_open_record_inside_an_option_then_the_command_conversion_refuses_what_boundary_accepts()
 {

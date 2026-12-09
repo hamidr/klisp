@@ -168,7 +168,6 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             out.push_str("nil");
             return None;
         }
-        #[cfg(feature = "pipe")]
         Value::Pipe(_) => {
             out.push_str("nil");
             return None;
@@ -242,7 +241,6 @@ pub(crate) enum Build {
         tag: String,
         payload: bool,
     },
-    #[cfg(feature = "io")]
     Closure {
         chunk_id: u32,
         captures: usize,
@@ -534,7 +532,6 @@ impl Build {
                 let payload = if payload { built.pop() } else { None };
                 Value::variant(enum_name, tag, payload)
             }
-            #[cfg(feature = "io")]
             Build::Closure { chunk_id, captures } => {
                 Value::Func(crate::value::Func(crate::value::Callable::Closure {
                     chunk_id,

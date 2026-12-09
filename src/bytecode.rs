@@ -73,9 +73,7 @@ pub(crate) enum Op {
     StoreLocal(u16),
     LoadGlobal(u32),
     LoadBuiltin(Builtin),
-    #[cfg(feature = "io")]
     LoadCommand(Arc<str>),
-    #[cfg(feature = "pipe")]
     LoadPipeSource(Arc<str>),
     MakeClosure {
         chunk_id: u32,
@@ -147,8 +145,8 @@ pub(crate) fn compile_functions(
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
     effectful_partials: &EffectfulPartials,
-    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    commands: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Vec<Chunk>, Diagnostic> {
     compile_functions_with_sources(
         ir,
@@ -158,9 +156,7 @@ pub(crate) fn compile_functions(
         recover_pat_types,
         effectful_lambdas,
         effectful_partials,
-        #[cfg(feature = "io")]
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
     )
 }
@@ -174,8 +170,8 @@ pub(crate) fn compile_functions_with_sources(
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
     effectful_partials: &EffectfulPartials,
-    #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
-    #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
+    commands: &[crate::io::CommandSig],
+    pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Vec<Chunk>, Diagnostic> {
     let mut globals = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
@@ -183,17 +179,13 @@ pub(crate) fn compile_functions_with_sources(
             globals.insert(sid, u32::try_from(idx).unwrap_or(u32::MAX));
         }
     }
-    #[cfg_attr(not(feature = "io"), allow(unused_mut))]
-    let mut cmd_names = BTreeSet::new();
-    #[cfg(feature = "io")]
+let mut cmd_names = BTreeSet::new();
     for c in commands {
         if let Some(sid) = ir.lookup_str(&c.name) {
             cmd_names.insert(sid);
         }
     }
-    #[cfg_attr(not(feature = "pipe"), allow(unused_mut))]
-    let mut pipe_src_names = BTreeSet::new();
-    #[cfg(feature = "pipe")]
+let mut pipe_src_names = BTreeSet::new();
     for c in pipe_sources {
         if let Some(sid) = ir.lookup_str(&c.name) {
             pipe_src_names.insert(sid);
@@ -810,10 +802,8 @@ struct Compiler<'a> {
     globals: &'a BTreeMap<StrId, u32>,
     partial_arities: &'a PartialArities,
     recover_pat_types: &'a RecoverPatTypes,
-    #[cfg_attr(not(feature = "io"), allow(dead_code))]
-    cmd_names: &'a BTreeSet<StrId>,
-    #[cfg_attr(not(feature = "pipe"), allow(dead_code))]
-    pipe_src_names: &'a BTreeSet<StrId>,
+cmd_names: &'a BTreeSet<StrId>,
+pipe_src_names: &'a BTreeSet<StrId>,
     effectful_partials: &'a EffectfulPartials,
     chunks: &'a mut Vec<Chunk>,
     pending_lambdas: &'a mut VecDeque<PendingLambda>,
@@ -842,8 +832,8 @@ fn compile_lambda(
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
     effectful_partials: &EffectfulPartials,
-    #[cfg_attr(not(feature = "io"), allow(unused_variables))] cmd_names: &BTreeSet<StrId>,
-    #[cfg_attr(not(feature = "pipe"), allow(unused_variables))] pipe_src_names: &BTreeSet<StrId>,
+cmd_names: &BTreeSet<StrId>,
+pipe_src_names: &BTreeSet<StrId>,
     chunks: &mut Vec<Chunk>,
     pending_lambdas: &mut VecDeque<PendingLambda>,
     non_const_gen: &mut Vec<u32>,
@@ -1280,12 +1270,10 @@ impl Compiler<'_> {
         if let Some(b) = Builtin::from_name(self.ir.str(name)) {
             self.emit(Op::LoadBuiltin(b), pos);
         } else {
-            #[cfg(feature = "io")]
             if self.cmd_names.contains(&name) {
                 self.emit(Op::LoadCommand(self.ir.str_arc(name)), pos);
                 return;
             }
-            #[cfg(feature = "pipe")]
             if self.pipe_src_names.contains(&name) {
                 self.emit(Op::LoadPipeSource(self.ir.str_arc(name)), pos);
                 return;
@@ -2686,9 +2674,7 @@ mod variant_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
-            #[cfg(feature = "io")]
             &[],
-            #[cfg(feature = "pipe")]
             &[],
         )
         .expect("compile");
@@ -2717,9 +2703,7 @@ mod variant_bytecode_tests {
             Arc::from("f"),
             Arc::new(chunks),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         );
         let (res, _) = run(&prog, vec![Value::Int(42)], 1000);
@@ -2752,9 +2736,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
-            #[cfg(feature = "io")]
             &[],
-            #[cfg(feature = "pipe")]
             &[],
         )
         .expect("compile");
@@ -2762,9 +2744,7 @@ mod stack_safe_bytecode_tests {
             Arc::from("f"),
             Arc::new(chunks),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         );
         let (res, _) = run(&prog, args, 10_000_000);
@@ -2924,9 +2904,7 @@ mod stack_safe_bytecode_tests {
                 &RecoverPatTypes::new(),
                 &EffectfulLambdas::new(),
                 &EffectfulPartials::new(),
-                #[cfg(feature = "io")]
                 &[],
-                #[cfg(feature = "pipe")]
                 &[],
             )
             .expect("compile");
@@ -3062,9 +3040,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
-            #[cfg(feature = "io")]
             &[],
-            #[cfg(feature = "pipe")]
             &[],
         )
         .expect("65,535 simultaneous locals must succeed");
@@ -3128,9 +3104,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
-            #[cfg(feature = "io")]
             &[],
-            #[cfg(feature = "pipe")]
             &[],
         )
         .expect("sequential scopes must reuse slots");
@@ -3172,9 +3146,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
-            #[cfg(feature = "io")]
             &[],
-            #[cfg(feature = "pipe")]
             &[],
         )
         .expect_err("partial wrapper needing 65,536 local slots must be refused");
@@ -3219,9 +3191,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
-            #[cfg(feature = "io")]
             &[],
-            #[cfg(feature = "pipe")]
             &[],
         )
         .expect("partial wrapper needing 65,535 local slots must succeed");

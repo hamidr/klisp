@@ -13,27 +13,21 @@ struct Index;
 #[doc = include_str!("../docs/guide/rust-api.md")]
 struct RustApi;
 
-#[cfg(all(feature = "modules", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[doc = include_str!("../docs/guide/language.md")]
 struct Language;
 
-#[cfg(all(feature = "io", feature = "modules"))]
+#[cfg(feature = "modules")]
 #[doc = include_str!("../docs/guide/io.md")]
 struct Io;
 
-#[cfg(feature = "pipe")]
 #[doc = include_str!("../docs/guide/pipes.md")]
 struct Pipes;
 
-#[cfg(all(feature = "macros", feature = "modules"))]
+#[cfg(feature = "modules")]
 #[doc = include_str!("../docs/guide/macros.md")]
 struct Macros;
 
-#[cfg(all(
-    feature = "modules",
-    feature = "include",
-    feature = "macros",
-    feature = "io"
-))]
+#[cfg(all(feature = "modules", feature = "include"))]
 #[doc = include_str!("../docs/guide/modules.md")]
 struct Modules;

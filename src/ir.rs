@@ -120,7 +120,6 @@ pub(crate) enum HintNode {
         start: u32,
         len: u32,
     },
-    #[cfg(feature = "pipe")]
     Pipe(HintId),
 }
 
@@ -161,7 +160,6 @@ pub(crate) enum SigTypeNode {
         len: u32,
     },
     Enum(EnumId),
-    #[cfg(feature = "pipe")]
     Pipe(SigTypeId),
     Fn {
         args_start: u32,
@@ -998,7 +996,6 @@ impl IrArena {
                         stack.push(v);
                     }
                 }
-                #[cfg(feature = "pipe")]
                 HintNode::Pipe(h) => stack.push(h),
                 HintNode::Int
                 | HintNode::Float
@@ -1041,7 +1038,6 @@ impl IrArena {
                         stack.push(v);
                     }
                 }
-                #[cfg(feature = "pipe")]
                 SigTypeNode::Pipe(h) => stack.push(h),
                 SigTypeNode::Fn {
                     args_start,
@@ -1084,7 +1080,6 @@ impl IrArena {
                 | SigTypeNode::Var(_)
                 | SigTypeNode::OpenRecord { .. }
                 | SigTypeNode::Fn { .. } => return false,
-                #[cfg(feature = "pipe")]
                 SigTypeNode::Pipe(_) => return false,
                 SigTypeNode::Alias(name) => {
                     if !alias_is_concrete(self.str(name)) {
@@ -1145,7 +1140,6 @@ impl IrArena {
                         stack.push(v);
                     }
                 }
-                #[cfg(feature = "pipe")]
                 SigTypeNode::Pipe(h) => stack.push(h),
                 SigTypeNode::Fn {
                     args_start,
@@ -1521,7 +1515,6 @@ pub(crate) fn resolve_type_defs_on_arena(
                         });
                         frames.push(DefResolveFrame::EnterHint { hint: inner, owner });
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(inner) => {
                         frames.push(DefResolveFrame::ExitHint {
                             hint,
@@ -1710,7 +1703,6 @@ pub(crate) fn resolve_type_defs_on_arena(
                             is_key_type: false,
                         });
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(_) => {
                         let inner = vals.pop().expect("pipe eval");
                         let ty = if inner.has_open {
@@ -1878,7 +1870,6 @@ pub(crate) fn resolve_hint_into_arena(
                         frames.push(HintToTypeFrame::Exit { src, hint });
                         frames.push(HintToTypeFrame::Enter { src, hint: inner });
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(inner) => {
                         frames.push(HintToTypeFrame::Exit { src, hint });
                         frames.push(HintToTypeFrame::Enter { src, hint: inner });
@@ -1983,7 +1974,6 @@ pub(crate) fn resolve_hint_into_arena(
                         let row = fresh_var();
                         vals.push(arena.intern_record(&fields, Some(row)));
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(_) => {
                         let inner = vals.pop().expect("pipe inner");
                         vals.push(arena.intern_pipe(inner, crate::types::EffectRowId::PURE));
@@ -2103,7 +2093,6 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                         tasks.push(Task::Lit(")"));
                         tasks.push(Task::Hint(src, inner));
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(inner) => {
                         out.push_str("(pipe ");
                         tasks.push(Task::Lit(")"));

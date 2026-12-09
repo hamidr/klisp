@@ -298,7 +298,6 @@ fn given_a_deep_pattern_match_when_declared_and_called_on_min_stack_then_it_matc
     });
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_a_100k_deep_journal_when_round_tripped_on_min_stack_then_it_matches() {
     on_min_stack(move || {
@@ -313,7 +312,6 @@ fn given_a_100k_deep_journal_when_round_tripped_on_min_stack_then_it_matches() {
     });
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_a_100k_deep_io_cache_when_round_tripped_and_resumed_on_min_stack_then_it_returns_the_value(
 ) {

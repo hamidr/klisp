@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(KLISP_FEATURE_IO)
 
 using klisp::BatchStepOutcome;
 using klisp::BatchStepResult;
@@ -458,8 +457,3 @@ int main() {
   return check::finish("io");
 }
 
-#else
-
-int main() { return check::finish("io (io feature off)"); }
-
-#endif

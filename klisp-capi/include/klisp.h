@@ -12,8 +12,6 @@
 /* Cargo features of the build this header describes. */
 #define KLISP_FEATURE_FS_LOADER 1
 #define KLISP_FEATURE_INCLUDE 1
-#define KLISP_FEATURE_IO 1
-#define KLISP_FEATURE_MACROS 1
 #define KLISP_FEATURE_MODULES 1
 
 /**
@@ -68,51 +66,32 @@
 #define KLISP_MIN_STACK_ASAN_MULTIPLIER 4
 
 /**
- * `klisp_features()` bit: the `io` feature (step, journal, io cache).
- */
-#define KLISP_FEATURE_BIT_IO (1 << 0)
-
-/**
- * `klisp_features()` bit: the `macros` feature (`defmacro`).
- */
-#define KLISP_FEATURE_BIT_MACROS (1 << 1)
-
-/**
  * `klisp_features()` bit: the `modules` feature (`declare_module`).
  */
-#define KLISP_FEATURE_BIT_MODULES (1 << 2)
+#define KLISP_FEATURE_BIT_MODULES (1 << 0)
 
 /**
  * `klisp_features()` bit: the `include` feature (include loader).
  */
-#define KLISP_FEATURE_BIT_INCLUDE (1 << 3)
+#define KLISP_FEATURE_BIT_INCLUDE (1 << 1)
 
 /**
  * `klisp_features()` bit: the `fs-loader` feature (filesystem include loader).
  */
-#define KLISP_FEATURE_BIT_FS_LOADER (1 << 4)
+#define KLISP_FEATURE_BIT_FS_LOADER (1 << 2)
 
-/**
- * `klisp_features()` bit: the `pipe` feature (stream blueprints and callbacks).
- */
-#define KLISP_FEATURE_BIT_PIPE (1 << 5)
-
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * The macro expansion depth a new builder allows, klisp's default
  * `ExpansionLimits::max_depth`.
  */
 #define KLISP_DEFAULT_MAX_EXPANSION_DEPTH 128
-#endif
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * The number of syntax nodes macro expansion may produce under a new
  * builder, klisp's default `ExpansionLimits::max_nodes`. The default
  * expanded nesting limit is `KLISP_DEFAULT_MAX_NESTING`.
  */
 #define KLISP_DEFAULT_MAX_EXPANSION_NODES 10000
-#endif
 
 /**
  * The maximum number of type-arena nodes and copied-out signature tree nodes
@@ -132,13 +111,11 @@
  */
 #define KLISP_DEFAULT_MAX_DEPTH 250
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * The io commands a new `klisp_limits` lets one chain of steps issue,
  * klisp's `DEFAULT_MAX_STEPS` (`io` feature).
  */
 #define KLISP_DEFAULT_MAX_STEPS 16
-#endif
 
 /**
  * The byte length `klisp_value_from_edn` accepts, klisp's default
@@ -152,7 +129,6 @@
  */
 #define KLISP_DEFAULT_MAX_NESTING 100
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * What one `klisp_compiled_fn_step_batch` produced
  * (`klisp::BatchStepResult`, `io` feature): the function's result
@@ -161,7 +137,6 @@
  * `klisp_step_outcome`; free it with `klisp_batch_step_outcome_free`.
  */
 typedef struct klisp_batch_step_outcome klisp_batch_step_outcome;
-#endif
 
 /**
  * A type-checked function compiled to bytecode by a `klisp_declare*`
@@ -217,7 +192,6 @@ typedef struct klisp_error klisp_error;
  */
 typedef struct klisp_form_info klisp_form_info;
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A captured klisp function callback (`klisp::Func`, `pipe` feature) extracted
  * from a pipe head, stage, or terminal. Opaque, immutable, and refcounted;
@@ -226,9 +200,7 @@ typedef struct klisp_form_info klisp_form_info;
  * `klisp_func_free`.
  */
 typedef struct klisp_func klisp_func;
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * The continuation cache a cached step keeps between calls so it resumes
  * a suspended function without replaying its journal (`klisp::IoCache`,
@@ -239,9 +211,7 @@ typedef struct klisp_func klisp_func;
  * reads included, while a step may change it.
  */
 typedef struct klisp_io_cache klisp_io_cache;
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * The ordered log of completed io commands a stepped function replays to
  * resume (`klisp::Journal`, `io` feature). Opaque and mutable. Create one
@@ -254,7 +224,6 @@ typedef struct klisp_io_cache klisp_io_cache;
  * journal is changed or freed.
  */
 typedef struct klisp_journal klisp_journal;
-#endif
 
 /**
  * What `klisp_compiled_fn_call` and the `klisp_compiled_fn_step*` calls
@@ -306,22 +275,18 @@ typedef struct klisp_loader_result klisp_loader_result;
 typedef struct klisp_module klisp_module;
 #endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A pure, immutable stream pipeline blueprint (`Arc<klisp::PipeVal>`, `pipe`
  * feature): one head (`PipeHead`) followed by zero or more stages
  * (`PipeStage`). Opaque and refcounted; free with `klisp_pipe_free`.
  */
 typedef struct klisp_pipe klisp_pipe;
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A yielded stream terminal operation (`klisp::PipeTerminal`, `pipe` feature).
  * Opaque, immutable, and refcounted; free with `klisp_pipe_terminal_free`.
  */
 typedef struct klisp_pipe_terminal klisp_pipe_terminal;
-#endif
 
 /**
  * The inferred signature of a compiled function: parameter types, return
@@ -332,7 +297,6 @@ typedef struct klisp_pipe_terminal klisp_pipe_terminal;
  */
 typedef struct klisp_signature klisp_signature;
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * What one `klisp_compiled_fn_step` or `klisp_compiled_fn_step_cached`
  * produced (`klisp::StepResult`, `io` feature): the function's result
@@ -343,7 +307,6 @@ typedef struct klisp_signature klisp_signature;
  * borrowed from it live until it is freed.
  */
 typedef struct klisp_step_outcome klisp_step_outcome;
-#endif
 
 /**
  * Owned UTF-8 text returned by a klisp call, such as `klisp_value_to_edn`.
@@ -462,33 +425,25 @@ typedef void (*klisp_loader_fn)(void *user_data,
 typedef void (*klisp_user_data_free_fn)(void *user_data);
 #endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * The head source kind of a `klisp_pipe` (`PipeHead`, `pipe` feature).
  */
 typedef int32_t klisp_pipe_head_kind;
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * The operator kind of one stage in a `klisp_pipe` (`PipeStage`, `pipe` feature).
  */
 typedef int32_t klisp_pipe_stage_kind;
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * The terminal operation kind of a `klisp_pipe_terminal` (`PipeTerminal`, `pipe` feature).
  */
 typedef int32_t klisp_pipe_terminal_kind;
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * What a step outcome holds (`io` feature).
  */
 typedef int32_t klisp_step_kind;
-#endif
 
 /**
  * The kind of a `klisp_type`: which shape of klisp type it describes.
@@ -612,243 +567,175 @@ typedef int32_t klisp_value_kind;
  */
 #define KLISP_CALL_ERROR_UNKNOWN 255
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Not a pipe: `klisp_pipe_get_head_kind` returns it for a null handle.
  */
 #define KLISP_PIPE_HEAD_KIND_INVALID 0
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/from_list xs)`: read items with `klisp_pipe_get_head_list_length` and `_item`.
  */
 #define KLISP_PIPE_HEAD_KIND_FROM_LIST 1
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/empty)`: yields no elements.
  */
 #define KLISP_PIPE_HEAD_KIND_EMPTY 2
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/once v)`: read `v` with `klisp_pipe_get_head_value`.
  */
 #define KLISP_PIPE_HEAD_KIND_ONCE 3
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/iterate init step)`: read `init` with `klisp_pipe_get_head_value` and `step` with `klisp_pipe_get_head_func`.
  */
 #define KLISP_PIPE_HEAD_KIND_ITERATE 4
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/unfold seed step)`: read `seed` with `klisp_pipe_get_head_value` and `step` with `klisp_pipe_get_head_func`.
  */
 #define KLISP_PIPE_HEAD_KIND_UNFOLD 5
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Host source registered via `klisp_dialect_builder_add_pipe_source`: read name and args with `klisp_pipe_get_head_source_*`.
  */
 #define KLISP_PIPE_HEAD_KIND_SOURCE 6
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/merge p1 p2 ...)`: read input pipes with `klisp_pipe_get_head_input_count` and `_input`.
  */
 #define KLISP_PIPE_HEAD_KIND_MERGE 7
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/zip p1 p2)`: read the two input pipes with `klisp_pipe_get_head_input_count` (2) and `_input`.
  */
 #define KLISP_PIPE_HEAD_KIND_ZIP 8
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A head kind this header does not name, from a newer klisp.
  */
 #define KLISP_PIPE_HEAD_KIND_UNKNOWN 255
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Not a stage: `klisp_pipe_get_stage_kind` returns it for a null handle or out-of-range index.
  */
 #define KLISP_PIPE_STAGE_KIND_INVALID 0
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/map p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_MAP 1
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/filter p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_FILTER 2
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/filter_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_FILTER_MAP 3
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/flat_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_FLAT_MAP 4
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/scan p init step)`: read `init` with `klisp_pipe_get_stage_init` and `step` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_SCAN 5
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/take p n)`: read `n` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_TAKE 6
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/drop p n)`: read `n` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_DROP 7
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/take_while p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_TAKE_WHILE 8
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/chunks p n)`: read `n` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_CHUNKS 9
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/enumerate p)`: pairs each element with its zero-based index.
  */
 #define KLISP_PIPE_STAGE_KIND_ENUMERATE 10
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/chunks_timeout p size timeout_ms)`: read `size` with `klisp_pipe_get_stage_int` and `timeout_ms` with `klisp_pipe_get_stage_timeout_ms`.
  */
 #define KLISP_PIPE_STAGE_KIND_CHUNKS_TIMEOUT 11
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/throttle p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_THROTTLE 12
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/debounce p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_DEBOUNCE 13
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/timeout p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_TIMEOUT 14
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/delay_by p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_DELAY_BY 15
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A stage kind this header does not name, from a newer klisp.
  */
 #define KLISP_PIPE_STAGE_KIND_UNKNOWN 255
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Not a terminal: `klisp_pipe_terminal_get_kind` returns it for a null handle.
  */
 #define KLISP_PIPE_TERMINAL_KIND_INVALID 0
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/fold pipe init step)`: read `pipe`, `init`, and `step`.
  */
 #define KLISP_PIPE_TERMINAL_KIND_FOLD 1
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/collect pipe)`: read `pipe`.
  */
 #define KLISP_PIPE_TERMINAL_KIND_COLLECT 2
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/first pipe)`: read `pipe`.
  */
 #define KLISP_PIPE_TERMINAL_KIND_FIRST 3
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/count pipe)`: read `pipe`.
  */
 #define KLISP_PIPE_TERMINAL_KIND_COUNT 4
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe/for_each pipe action)`: read `pipe` and `action`.
  */
 #define KLISP_PIPE_TERMINAL_KIND_FOR_EACH 5
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A terminal kind this header does not name, from a newer klisp.
  */
 #define KLISP_PIPE_TERMINAL_KIND_UNKNOWN 255
-#endif
 
 /**
  * The call succeeded.
@@ -897,60 +784,46 @@ typedef int32_t klisp_value_kind;
  */
 #define KLISP_STATUS_VALUE_TEXT_ERROR 7
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Not an outcome: the get_kind functions return it for a null handle.
  */
 #define KLISP_STEP_KIND_INVALID 0
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * The function finished; its result is the outcome's value.
  */
 #define KLISP_STEP_KIND_DONE 1
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * A `klisp_step_outcome` holding the one io command the function waits
  * on: its journal index, name and arguments.
  */
 #define KLISP_STEP_KIND_COMMAND 2
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * A `klisp_batch_step_outcome` holding the frontier of io commands the
  * function waits on, each with its journal index, name and arguments.
  */
 #define KLISP_STEP_KIND_COMMANDS 3
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * A `klisp_step_outcome` holding a yielded pipe terminal (`pipe` feature):
  * read its journal index and terminal with `klisp_step_outcome_get_pipe_*`.
  */
 #define KLISP_STEP_KIND_PIPE 4
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * A `klisp_batch_step_outcome` holding yielded pipe terminals (`pipe`
  * feature): read count, indices and terminals with
  * `klisp_batch_step_outcome_get_pipe_*`.
  */
 #define KLISP_STEP_KIND_PIPES 5
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * An outcome this header does not name, from a newer klisp. Its value
  * stays apart from the named kinds so new ones never collide.
  */
 #define KLISP_STEP_KIND_UNKNOWN 255
-#endif
 
 /**
  * Not a type: `klisp_type_get_kind` returns it for a null handle.
@@ -1032,12 +905,10 @@ typedef int32_t klisp_value_kind;
  */
 #define KLISP_TYPE_KIND_ANY 14
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * `(pipe T)` (`klisp_type_get_element`, `pipe` feature).
  */
 #define KLISP_TYPE_KIND_PIPE 15
-#endif
 
 /**
  * A type this header does not name, from a newer klisp. Its value stays
@@ -1142,12 +1013,10 @@ typedef int32_t klisp_value_kind;
  */
 #define KLISP_VALUE_KIND_VARIANT 13
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * A lazy stream blueprint (`klisp_value_get_pipe`, `pipe` feature).
  */
 #define KLISP_VALUE_KIND_PIPE 14
-#endif
 
 /**
  * A value this header does not name, such as a function, which never
@@ -1579,7 +1448,6 @@ klisp_status klisp_dialect_get_type_limits(const klisp_dialect *dialect,
                                            size_t *out_max_nodes,
                                            klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * Writes the dialect's macro expansion depth, node budget and expanded
  * nesting limits, as set by `klisp_dialect_builder_set_expansion_limits`.
@@ -1595,9 +1463,7 @@ klisp_status klisp_dialect_get_expansion_limits(const klisp_dialect *dialect,
                                                 size_t *out_max_nodes,
                                                 size_t *out_max_nesting,
                                                 klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * Writes whether the dialect refuses `defsyntax` in user source, as set by
  * `klisp_dialect_builder_set_forbid_user_macros`, to `*out_forbidden`
@@ -1611,7 +1477,6 @@ klisp_status klisp_dialect_get_expansion_limits(const klisp_dialect *dialect,
 klisp_status klisp_dialect_get_user_macros_forbidden(const klisp_dialect *dialect,
                                                      bool *out_forbidden,
                                                      klisp_error **out_error);
-#endif
 
 /**
  * Sets the largest source, in bytes, and the deepest nesting a declaration
@@ -1648,7 +1513,6 @@ klisp_status klisp_dialect_builder_set_type_limits(klisp_dialect_builder *builde
                                                    size_t max_nodes,
                                                    klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * Adds a macro prelude, `len` bytes of UTF-8 klisp source holding
  * `defsyntax` forms, after the preludes added before
@@ -1667,9 +1531,7 @@ klisp_status klisp_dialect_builder_add_prelude(klisp_dialect_builder *builder,
                                                const char *source,
                                                size_t len,
                                                klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
  * `if_let`, `when_let`, `do`, `or-fail`, `try-opt`), as
@@ -1682,9 +1544,8 @@ klisp_status klisp_dialect_builder_add_prelude(klisp_dialect_builder *builder,
  */
 klisp_status klisp_dialect_builder_add_core_prelude(klisp_dialect_builder *builder,
                                                     klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_MACROS) && defined(KLISP_FEATURE_MODULES))
+#if defined(KLISP_FEATURE_MODULES)
 /**
  * Adds klisp's module prelude (`defn`), as `Dialect::with_module_prelude`
  * does.
@@ -1698,7 +1559,6 @@ klisp_status klisp_dialect_builder_add_module_prelude(klisp_dialect_builder *bui
                                                       klisp_error **out_error);
 #endif
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * Adds klisp's standard prelude slices for this build's features: `pred`,
  * the core prelude and, with `modules`, the module prelude, as
@@ -1711,9 +1571,7 @@ klisp_status klisp_dialect_builder_add_module_prelude(klisp_dialect_builder *bui
  */
 klisp_status klisp_dialect_builder_add_standard_prelude(klisp_dialect_builder *builder,
                                                         klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * Sets the macro expansion bounds (`Dialect::with_expansion_limits`): the
  * deepest nesting of macro calls expanding inside one another, the number
@@ -1732,9 +1590,7 @@ klisp_status klisp_dialect_builder_set_expansion_limits(klisp_dialect_builder *b
                                                         size_t max_nodes,
                                                         size_t max_nesting,
                                                         klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_MACROS)
 /**
  * When `forbid` is true, declarations and modules may not define macros
  * with `defsyntax`; the dialect's preludes still expand
@@ -1748,7 +1604,6 @@ klisp_status klisp_dialect_builder_set_expansion_limits(klisp_dialect_builder *b
 klisp_status klisp_dialect_builder_set_forbid_user_macros(klisp_dialect_builder *builder,
                                                           bool forbid,
                                                           klisp_error **out_error);
-#endif
 
 /**
  * Reserves `len` names for the host, adding to those reserved before
@@ -1795,7 +1650,6 @@ klisp_status klisp_dialect_builder_set_fs_loader(klisp_dialect_builder *builder,
                                                  klisp_error **out_error);
 #endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Registers a host io command (`Dialect::command`, `io` feature): its
  * name is the `name_len` bytes of UTF-8 at `name`, its parameter types
@@ -1833,9 +1687,7 @@ klisp_status klisp_dialect_builder_add_command(klisp_dialect_builder *builder,
                                                size_t len,
                                                const klisp_type *ret,
                                                klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Registers a host pipe stream source (`Dialect::pipe_source`, `pipe`
  * feature): its name is the `name_len` bytes of UTF-8 at `name`, its
@@ -1859,7 +1711,6 @@ klisp_status klisp_dialect_builder_add_pipe_source(klisp_dialect_builder *builde
                                                    size_t len,
                                                    const klisp_type *element,
                                                    klisp_error **out_error);
-#endif
 
 /**
  * The kind of `error`, or `KLISP_ERROR_KIND_NONE` when `error` is null.
@@ -1957,7 +1808,6 @@ klisp_status klisp_error_get_failed_value(const klisp_error *error, klisp_value 
  */
 void klisp_error_free(klisp_error *error);
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Creates an empty cache (`IoCache::new`) and writes it to `*out_cache`;
  * the caller frees it with `klisp_io_cache_free`. A null `out_cache`
@@ -1968,9 +1818,7 @@ void klisp_error_free(klisp_error *error);
  * `out_cache` and `out_error` are null or valid for one write each.
  */
 klisp_status klisp_io_cache_new(klisp_io_cache **out_cache, klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Frees a cache. Null is a no-op.
  *
@@ -1980,9 +1828,7 @@ klisp_status klisp_io_cache_new(klisp_io_cache **out_cache, klisp_error **out_er
  * and not used after this call.
  */
 void klisp_io_cache_free(klisp_io_cache *cache);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the cache's suspended state as versioned EDN text
  * (`IoCache::to_text`) to `*out_text` as a new `klisp_string`; the
@@ -1998,9 +1844,7 @@ void klisp_io_cache_free(klisp_io_cache *cache);
 klisp_status klisp_io_cache_to_text(const klisp_io_cache *cache,
                                     klisp_string **out_text,
                                     klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Restores a cache from `len` bytes of UTF-8 text at `text`, written by
  * `klisp_io_cache_to_text`, under the default byte limit
@@ -2026,9 +1870,7 @@ klisp_status klisp_io_cache_from_text(const char *text,
                                       size_t len,
                                       klisp_io_cache **out_cache,
                                       klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * `klisp_io_cache_from_text` under a custom byte limit
  * (`IoCache::from_text_with`): text longer than `max_bytes` bytes returns
@@ -2044,9 +1886,7 @@ klisp_status klisp_io_cache_from_text_with(const char *text,
                                            size_t max_bytes,
                                            klisp_io_cache **out_cache,
                                            klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Creates an empty journal (`Journal::new`) and writes it to
  * `*out_journal`; the caller frees it with `klisp_journal_free`. A null
@@ -2057,9 +1897,7 @@ klisp_status klisp_io_cache_from_text_with(const char *text,
  * `out_journal` and `out_error` are null or valid for one write each.
  */
 klisp_status klisp_journal_new(klisp_journal **out_journal, klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Frees a journal and the text views borrowed from it. Null is a no-op.
  *
@@ -2069,9 +1907,7 @@ klisp_status klisp_journal_new(klisp_journal **out_journal, klisp_error **out_er
  * and not used after this call.
  */
 void klisp_journal_free(klisp_journal *journal);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Appends a completed command and its result (`Journal::push`): the
  * command name is `command_len` bytes of UTF-8 at `command`, its
@@ -2098,9 +1934,7 @@ klisp_status klisp_journal_push(klisp_journal *journal,
                                 size_t len,
                                 const klisp_value *result,
                                 klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Appends a command that failed with a typed failure value, such as a
  * `defdata` variant (`Journal::push_failed`); replaying it makes the
@@ -2118,9 +1952,7 @@ klisp_status klisp_journal_push_failed(klisp_journal *journal,
                                        size_t len,
                                        const klisp_value *failed,
                                        klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Appends a command that failed with a text message
  * (`Journal::push_error`): `message_len` bytes of UTF-8 at `message`,
@@ -2141,9 +1973,7 @@ klisp_status klisp_journal_push_error(klisp_journal *journal,
                                       const char *message,
                                       size_t message_len,
                                       klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Appends a completed pipe terminal and its result value to `journal`
  * (`PipeTerminal::to_journal_command` + `Journal::push`, `pipe` feature).
@@ -2158,9 +1988,7 @@ klisp_status klisp_journal_push_pipe(klisp_journal *journal,
                                      const klisp_pipe_terminal *terminal,
                                      const klisp_value *result,
                                      klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Appends a failed pipe terminal and its typed failure value to `journal`
  * (`PipeTerminal::to_journal_command` + `Journal::push_failed`, `pipe`
@@ -2176,9 +2004,7 @@ klisp_status klisp_journal_push_pipe_failed(klisp_journal *journal,
                                             const klisp_pipe_terminal *terminal,
                                             const klisp_value *failed,
                                             klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Appends a pipe terminal that failed with a text message to `journal`
  * (`PipeTerminal::to_journal_command` + `Journal::push_error`, `pipe`
@@ -2195,9 +2021,7 @@ klisp_status klisp_journal_push_pipe_error(klisp_journal *journal,
                                            const char *message,
                                            size_t message_len,
                                            klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the number of entries in the journal to `*out_len` (0 on
  * failure).
@@ -2211,9 +2035,7 @@ klisp_status klisp_journal_push_pipe_error(klisp_journal *journal,
 klisp_status klisp_journal_get_length(const klisp_journal *journal,
                                       size_t *out_len,
                                       klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a view of the command name of entry `index` (in execution
  * order) to `*out_text` and its byte length to `*out_len`. The view lives
@@ -2231,9 +2053,7 @@ klisp_status klisp_journal_get_entry_command(const klisp_journal *journal,
                                              const char **out_text,
                                              size_t *out_len,
                                              klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the number of arguments of entry `index` to `*out_count` (0 on
  * failure). An index past the end returns `KLISP_STATUS_INVALID_ARGUMENT`.
@@ -2248,9 +2068,7 @@ klisp_status klisp_journal_get_entry_arg_count(const klisp_journal *journal,
                                                size_t index,
                                                size_t *out_count,
                                                klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to argument `arg` of entry `index` to `*out_value`;
  * the caller frees it with `klisp_value_free`. Either index past its end
@@ -2268,9 +2086,7 @@ klisp_status klisp_journal_get_entry_arg(const klisp_journal *journal,
                                          size_t arg,
                                          klisp_value **out_value,
                                          klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to the result of entry `index` to `*out_value`; the
  * caller frees it with `klisp_value_free`. A failed entry's result is
@@ -2285,9 +2101,7 @@ klisp_status klisp_journal_get_entry_result(const klisp_journal *journal,
                                             size_t index,
                                             klisp_value **out_value,
                                             klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes whether entry `index` records a failure, from
  * `klisp_journal_push_failed` or `klisp_journal_push_error`, to `*out`
@@ -2302,9 +2116,7 @@ klisp_status klisp_journal_get_entry_has_failed(const klisp_journal *journal,
                                                 size_t index,
                                                 bool *out,
                                                 klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to the failure value of entry `index` to
  * `*out_value`: the value given to `klisp_journal_push_failed`, or the
@@ -2322,9 +2134,7 @@ klisp_status klisp_journal_get_entry_failed(const klisp_journal *journal,
                                             size_t index,
                                             klisp_value **out_value,
                                             klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the journal as versioned klisp data text (`Journal::to_text`) to
  * `*out_text` as a new `klisp_string`; the caller frees it with
@@ -2342,9 +2152,7 @@ klisp_status klisp_journal_get_entry_failed(const klisp_journal *journal,
 klisp_status klisp_journal_to_text(const klisp_journal *journal,
                                    klisp_string **out_text,
                                    klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Reads a journal from `len` bytes of UTF-8 text at `text`, written by
  * `klisp_journal_to_text`, under the default byte limit
@@ -2370,9 +2178,7 @@ klisp_status klisp_journal_from_text(const char *text,
                                      size_t len,
                                      klisp_journal **out_journal,
                                      klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * `klisp_journal_from_text` under a custom byte limit
  * (`Journal::from_text_with`): text longer than `max_bytes` bytes returns
@@ -2387,7 +2193,6 @@ klisp_status klisp_journal_from_text_with(const char *text,
                                           size_t max_bytes,
                                           klisp_journal **out_journal,
                                           klisp_error **out_error);
-#endif
 
 /**
  * Creates limits with `KLISP_DEFAULT_FUEL`, `KLISP_DEFAULT_MAX_DEPTH`, no
@@ -2456,7 +2261,6 @@ klisp_status klisp_limits_set_memory_cap(klisp_limits *limits,
                                          size_t bytes,
                                          klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Sets the io commands one chain of steps may issue, counted by journal
  * index: a step that reaches command `max_steps` fails with
@@ -2470,7 +2274,6 @@ klisp_status klisp_limits_set_memory_cap(klisp_limits *limits,
 klisp_status klisp_limits_set_max_steps(klisp_limits *limits,
                                         size_t max_steps,
                                         klisp_error **out_error);
-#endif
 
 /**
  * Sets the cancel check (see `klisp_cancel_fn`), replacing any set
@@ -2791,7 +2594,6 @@ klisp_status klisp_builtin_names(klisp_string_list **out_list, klisp_error **out
  */
 klisp_status klisp_special_forms(klisp_string_list **out_list, klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Returns a new handle to the same captured function; free it with
  * `klisp_func_free`. Returns `NULL` when `func` is null.
@@ -2801,9 +2603,7 @@ klisp_status klisp_special_forms(klisp_string_list **out_list, klisp_error **out
  * `func` is null or a live `klisp_func` handle.
  */
 klisp_func *klisp_func_clone(const klisp_func *func);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Releases one handle to a captured function. Null is a no-op.
  *
@@ -2812,9 +2612,7 @@ klisp_func *klisp_func_clone(const klisp_func *func);
  * `func` is null or a handle from this library not freed again or used after.
  */
 void klisp_func_free(klisp_func *func);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Returns a new handle to the same pipe blueprint; free it with
  * `klisp_pipe_free`. Returns `NULL` when `pipe` is null.
@@ -2824,9 +2622,7 @@ void klisp_func_free(klisp_func *func);
  * `pipe` is null or a live `klisp_pipe` handle.
  */
 klisp_pipe *klisp_pipe_clone(const klisp_pipe *pipe);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Releases one handle to a pipe blueprint. Null is a no-op.
  *
@@ -2835,9 +2631,7 @@ klisp_pipe *klisp_pipe_clone(const klisp_pipe *pipe);
  * `pipe` is null or a handle from this library not freed again or used after.
  */
 void klisp_pipe_free(klisp_pipe *pipe);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Returns the head kind of `pipe`, or `KLISP_PIPE_HEAD_KIND_INVALID` if null.
  *
@@ -2846,9 +2640,7 @@ void klisp_pipe_free(klisp_pipe *pipe);
  * `pipe` is null or a live `klisp_pipe` handle.
  */
 klisp_pipe_head_kind klisp_pipe_get_head_kind(const klisp_pipe *pipe);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the item count of a `KLISP_PIPE_HEAD_KIND_FROM_LIST` head to `*out_len`.
  *
@@ -2860,9 +2652,7 @@ klisp_pipe_head_kind klisp_pipe_get_head_kind(const klisp_pipe *pipe);
 klisp_status klisp_pipe_get_head_list_length(const klisp_pipe *pipe,
                                              size_t *out_len,
                                              klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes item `index` of a `KLISP_PIPE_HEAD_KIND_FROM_LIST` head to `*out_value`.
  *
@@ -2875,9 +2665,7 @@ klisp_status klisp_pipe_get_head_list_item(const klisp_pipe *pipe,
                                            size_t index,
                                            klisp_value **out_value,
                                            klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the initial value of a `ONCE`, `ITERATE` (`init`), or `UNFOLD` (`seed`)
  * head to `*out_value`.
@@ -2890,9 +2678,7 @@ klisp_status klisp_pipe_get_head_list_item(const klisp_pipe *pipe,
 klisp_status klisp_pipe_get_head_value(const klisp_pipe *pipe,
                                        klisp_value **out_value,
                                        klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the step function of an `ITERATE` or `UNFOLD` head to `*out_func`.
  *
@@ -2904,9 +2690,7 @@ klisp_status klisp_pipe_get_head_value(const klisp_pipe *pipe,
 klisp_status klisp_pipe_get_head_func(const klisp_pipe *pipe,
                                       klisp_func **out_func,
                                       klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes a borrowed UTF-8 view of the host source name of a `SOURCE` head.
  *
@@ -2919,9 +2703,7 @@ klisp_status klisp_pipe_get_head_source_name(const klisp_pipe *pipe,
                                              const char **out_text,
                                              size_t *out_len,
                                              klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the argument count of a `SOURCE` head to `*out_count`.
  *
@@ -2933,9 +2715,7 @@ klisp_status klisp_pipe_get_head_source_name(const klisp_pipe *pipe,
 klisp_status klisp_pipe_get_head_source_arg_count(const klisp_pipe *pipe,
                                                   size_t *out_count,
                                                   klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes argument `index` of a `SOURCE` head to `*out_value`.
  *
@@ -2948,9 +2728,7 @@ klisp_status klisp_pipe_get_head_source_arg(const klisp_pipe *pipe,
                                             size_t index,
                                             klisp_value **out_value,
                                             klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the number of input pipes of a `MERGE` or `ZIP` head to `*out_count`.
  *
@@ -2962,9 +2740,7 @@ klisp_status klisp_pipe_get_head_source_arg(const klisp_pipe *pipe,
 klisp_status klisp_pipe_get_head_input_count(const klisp_pipe *pipe,
                                              size_t *out_count,
                                              klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes input pipe `index` of a `MERGE` or `ZIP` head to `*out_pipe`.
  *
@@ -2977,9 +2753,7 @@ klisp_status klisp_pipe_get_head_input(const klisp_pipe *pipe,
                                        size_t index,
                                        klisp_pipe **out_pipe,
                                        klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the number of operator stages in `pipe` to `*out_count`.
  *
@@ -2991,9 +2765,7 @@ klisp_status klisp_pipe_get_head_input(const klisp_pipe *pipe,
 klisp_status klisp_pipe_get_stage_count(const klisp_pipe *pipe,
                                         size_t *out_count,
                                         klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Returns the kind of stage `index` of `pipe`, or `KLISP_PIPE_STAGE_KIND_INVALID`
  * if `pipe` is null or `index` is out of range.
@@ -3003,9 +2775,7 @@ klisp_status klisp_pipe_get_stage_count(const klisp_pipe *pipe,
  * `pipe` is null or a live `klisp_pipe` handle.
  */
 klisp_pipe_stage_kind klisp_pipe_get_stage_kind(const klisp_pipe *pipe, size_t index);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the callback function of stage `index` (`MAP`, `FILTER`, `FILTER_MAP`,
  * `FLAT_MAP`, `SCAN`, or `TAKE_WHILE`) to `*out_func`.
@@ -3019,9 +2789,7 @@ klisp_status klisp_pipe_get_stage_func(const klisp_pipe *pipe,
                                        size_t index,
                                        klisp_func **out_func,
                                        klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the initial accumulator value of a `SCAN` stage to `*out_value`.
  *
@@ -3034,9 +2802,7 @@ klisp_status klisp_pipe_get_stage_init(const klisp_pipe *pipe,
                                        size_t index,
                                        klisp_value **out_value,
                                        klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the integer parameter of stage `index` (`TAKE`, `DROP`, `CHUNKS`,
  * `CHUNKS_TIMEOUT` size, `THROTTLE`, `DEBOUNCE`, `TIMEOUT`, or `DELAY_BY`)
@@ -3051,9 +2817,7 @@ klisp_status klisp_pipe_get_stage_int(const klisp_pipe *pipe,
                                       size_t index,
                                       int64_t *out_int,
                                       klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the `timeout_ms` parameter of a `CHUNKS_TIMEOUT` stage to `*out_ms`.
  *
@@ -3066,9 +2830,7 @@ klisp_status klisp_pipe_get_stage_timeout_ms(const klisp_pipe *pipe,
                                              size_t index,
                                              int64_t *out_ms,
                                              klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Returns a new handle to the same pipe terminal; free it with
  * `klisp_pipe_terminal_free`. Returns `NULL` when `terminal` is null.
@@ -3078,9 +2840,7 @@ klisp_status klisp_pipe_get_stage_timeout_ms(const klisp_pipe *pipe,
  * `terminal` is null or a live `klisp_pipe_terminal` handle.
  */
 klisp_pipe_terminal *klisp_pipe_terminal_clone(const klisp_pipe_terminal *terminal);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Releases one handle to a pipe terminal. Null is a no-op.
  *
@@ -3089,9 +2849,7 @@ klisp_pipe_terminal *klisp_pipe_terminal_clone(const klisp_pipe_terminal *termin
  * `terminal` is null or a handle from this library not freed again or used after.
  */
 void klisp_pipe_terminal_free(klisp_pipe_terminal *terminal);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Returns the kind of `terminal`, or `KLISP_PIPE_TERMINAL_KIND_INVALID` if null.
  *
@@ -3100,9 +2858,7 @@ void klisp_pipe_terminal_free(klisp_pipe_terminal *terminal);
  * `terminal` is null or a live `klisp_pipe_terminal` handle.
  */
 klisp_pipe_terminal_kind klisp_pipe_terminal_get_kind(const klisp_pipe_terminal *terminal);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the pipe blueprint of `terminal` to `*out_pipe`.
  *
@@ -3114,9 +2870,7 @@ klisp_pipe_terminal_kind klisp_pipe_terminal_get_kind(const klisp_pipe_terminal 
 klisp_status klisp_pipe_terminal_get_pipe(const klisp_pipe_terminal *terminal,
                                           klisp_pipe **out_pipe,
                                           klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the initial accumulator value of a `FOLD` terminal to `*out_value`.
  *
@@ -3128,9 +2882,7 @@ klisp_status klisp_pipe_terminal_get_pipe(const klisp_pipe_terminal *terminal,
 klisp_status klisp_pipe_terminal_get_init(const klisp_pipe_terminal *terminal,
                                           klisp_value **out_value,
                                           klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes the callback function of a `FOLD` (`step`) or `FOR_EACH` (`action`)
  * terminal to `*out_func`.
@@ -3143,9 +2895,7 @@ klisp_status klisp_pipe_terminal_get_init(const klisp_pipe_terminal *terminal,
 klisp_status klisp_pipe_terminal_get_func(const klisp_pipe_terminal *terminal,
                                           klisp_func **out_func,
                                           klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes `true` to `*out_has_effects` when `func` has a non-empty effect row
  * (`io` or `fail`) under `function` (`CompiledFn::func_has_effects`, `pipe`
@@ -3161,9 +2911,7 @@ klisp_status klisp_compiled_fn_func_has_effects(const klisp_compiled_fn *functio
                                                 const klisp_func *func,
                                                 bool *out_has_effects,
                                                 klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Invokes a captured pure `klisp_func` with `len` argument values under
  * `limits` (`CompiledFn::apply_func`, `pipe` feature).
@@ -3184,9 +2932,7 @@ klisp_status klisp_compiled_fn_apply_func(const klisp_compiled_fn *function,
                                           klisp_value **out_result,
                                           uint64_t *out_fuel_used,
                                           klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Steps a captured effectful `klisp_func` with `len` argument values against
  * `journal` under `limits` (`CompiledFn::step_func`, `pipe` feature).
@@ -3208,7 +2954,6 @@ klisp_status klisp_compiled_fn_step_func(const klisp_compiled_fn *function,
                                          klisp_step_outcome **out_outcome,
                                          uint64_t *out_fuel_used,
                                          klisp_error **out_error);
-#endif
 
 /**
  * Writes the number of parameters to `*out`.
@@ -3336,7 +3081,6 @@ klisp_status klisp_signature_to_text(const klisp_signature *signature,
  */
 void klisp_signature_free(klisp_signature *signature);
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Runs an io function with `len` argument values by replaying `journal`
  * from the start, and stops at the next io command the journal does not
@@ -3396,9 +3140,7 @@ klisp_status klisp_compiled_fn_step(const klisp_compiled_fn *function,
                                     klisp_step_outcome **out_outcome,
                                     uint64_t *out_fuel_used,
                                     klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * `klisp_compiled_fn_step` with a continuation cache
  * (`CompiledFn::step_cached`): when `journal` extends the journal the
@@ -3425,9 +3167,7 @@ klisp_status klisp_compiled_fn_step_cached(const klisp_compiled_fn *function,
                                            klisp_step_outcome **out_outcome,
                                            uint64_t *out_fuel_used,
                                            klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * `klisp_compiled_fn_step` that stops at the frontier of io commands the
  * journal does not record and returns them as one batch
@@ -3450,9 +3190,7 @@ klisp_status klisp_compiled_fn_step_batch(const klisp_compiled_fn *function,
                                           klisp_batch_step_outcome **out_outcome,
                                           uint64_t *out_fuel_used,
                                           klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Frees a step outcome and the views borrowed from it. Null is a no-op.
  *
@@ -3462,9 +3200,7 @@ klisp_status klisp_compiled_fn_step_batch(const klisp_compiled_fn *function,
  * and not used after this call.
  */
 void klisp_step_outcome_free(klisp_step_outcome *outcome);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * The kind of `outcome`: `KLISP_STEP_KIND_DONE` or
  * `KLISP_STEP_KIND_COMMAND`, or `KLISP_STEP_KIND_INVALID` when `outcome`
@@ -3475,9 +3211,7 @@ void klisp_step_outcome_free(klisp_step_outcome *outcome);
  * `outcome` is null or a live step outcome handle.
  */
 klisp_step_kind klisp_step_outcome_get_kind(const klisp_step_outcome *outcome);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to the function's result to `*out_value`; the
  * caller frees it with `klisp_value_free`. An outcome that is not
@@ -3498,9 +3232,7 @@ klisp_step_kind klisp_step_outcome_get_kind(const klisp_step_outcome *outcome);
 klisp_status klisp_step_outcome_get_value(const klisp_step_outcome *outcome,
                                           klisp_value **out_value,
                                           klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the journal index of the command the function waits on to
  * `*out_index`: the position its entry takes when the host pushes it.
@@ -3513,9 +3245,7 @@ klisp_status klisp_step_outcome_get_value(const klisp_step_outcome *outcome,
 klisp_status klisp_step_outcome_get_command_index(const klisp_step_outcome *outcome,
                                                   size_t *out_index,
                                                   klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a view of the command's name to `*out_text` and its byte length
  * to `*out_len`: UTF-8, not NUL-terminated, borrowed from `outcome` until
@@ -3530,9 +3260,7 @@ klisp_status klisp_step_outcome_get_command_name(const klisp_step_outcome *outco
                                                  const char **out_text,
                                                  size_t *out_len,
                                                  klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the number of the command's arguments to `*out_count`.
  *
@@ -3544,9 +3272,7 @@ klisp_status klisp_step_outcome_get_command_name(const klisp_step_outcome *outco
 klisp_status klisp_step_outcome_get_command_arg_count(const klisp_step_outcome *outcome,
                                                       size_t *out_count,
                                                       klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to argument `arg` of the command to `*out_value`;
  * the caller frees it with `klisp_value_free`. An index past the end
@@ -3561,9 +3287,7 @@ klisp_status klisp_step_outcome_get_command_arg(const klisp_step_outcome *outcom
                                                 size_t arg,
                                                 klisp_value **out_value,
                                                 klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Frees a batch step outcome and the views borrowed from it. Null is a
  * no-op.
@@ -3574,9 +3298,7 @@ klisp_status klisp_step_outcome_get_command_arg(const klisp_step_outcome *outcom
  * and not used after this call.
  */
 void klisp_batch_step_outcome_free(klisp_batch_step_outcome *outcome);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * The kind of `outcome`: `KLISP_STEP_KIND_DONE` or
  * `KLISP_STEP_KIND_COMMANDS`, or `KLISP_STEP_KIND_INVALID` when `outcome`
@@ -3587,9 +3309,7 @@ void klisp_batch_step_outcome_free(klisp_batch_step_outcome *outcome);
  * `outcome` is null or a live batch step outcome handle.
  */
 klisp_step_kind klisp_batch_step_outcome_get_kind(const klisp_batch_step_outcome *outcome);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to the function's result to `*out_value`, as
  * `klisp_step_outcome_get_value` does.
@@ -3602,9 +3322,7 @@ klisp_step_kind klisp_batch_step_outcome_get_kind(const klisp_batch_step_outcome
 klisp_status klisp_batch_step_outcome_get_value(const klisp_batch_step_outcome *outcome,
                                                 klisp_value **out_value,
                                                 klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the number of commands in the frontier to `*out_count`; the
  * command accessors take an index below it, in klisp's order.
@@ -3617,9 +3335,7 @@ klisp_status klisp_batch_step_outcome_get_value(const klisp_batch_step_outcome *
 klisp_status klisp_batch_step_outcome_get_command_count(const klisp_batch_step_outcome *outcome,
                                                         size_t *out_count,
                                                         klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the journal index of command `index` of the frontier to
  * `*out_index`. An `index` past the end returns
@@ -3634,9 +3350,7 @@ klisp_status klisp_batch_step_outcome_get_command_index(const klisp_batch_step_o
                                                         size_t index,
                                                         size_t *out_index,
                                                         klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a view of the name of command `index` of the frontier to
  * `*out_text` and its byte length to `*out_len`, borrowed as
@@ -3652,9 +3366,7 @@ klisp_status klisp_batch_step_outcome_get_command_name(const klisp_batch_step_ou
                                                        const char **out_text,
                                                        size_t *out_len,
                                                        klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes the number of arguments of command `index` of the frontier to
  * `*out_count`.
@@ -3668,9 +3380,7 @@ klisp_status klisp_batch_step_outcome_get_command_arg_count(const klisp_batch_st
                                                             size_t index,
                                                             size_t *out_count,
                                                             klisp_error **out_error);
-#endif
 
-#if defined(KLISP_FEATURE_IO)
 /**
  * Writes a new handle to argument `arg` of command `index` of the
  * frontier to `*out_value`; the caller frees it with `klisp_value_free`.
@@ -3686,9 +3396,7 @@ klisp_status klisp_batch_step_outcome_get_command_arg(const klisp_batch_step_out
                                                       size_t arg,
                                                       klisp_value **out_value,
                                                       klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Writes the journal index of the pipe terminal a `KLISP_STEP_KIND_PIPE`
  * outcome holds to `*out_index` (`pipe` feature).
@@ -3701,9 +3409,7 @@ klisp_status klisp_batch_step_outcome_get_command_arg(const klisp_batch_step_out
 klisp_status klisp_step_outcome_get_pipe_index(const klisp_step_outcome *outcome,
                                                size_t *out_index,
                                                klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Writes a new handle to the pipe terminal a `KLISP_STEP_KIND_PIPE` outcome
  * holds to `*out_terminal`; free with `klisp_pipe_terminal_free` (`pipe`
@@ -3717,9 +3423,7 @@ klisp_status klisp_step_outcome_get_pipe_index(const klisp_step_outcome *outcome
 klisp_status klisp_step_outcome_get_pipe_terminal(const klisp_step_outcome *outcome,
                                                   klisp_pipe_terminal **out_terminal,
                                                   klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Writes the number of pipe terminals in a `KLISP_STEP_KIND_PIPES` batch
  * outcome to `*out_count` (`pipe` feature).
@@ -3732,9 +3436,7 @@ klisp_status klisp_step_outcome_get_pipe_terminal(const klisp_step_outcome *outc
 klisp_status klisp_batch_step_outcome_get_pipe_count(const klisp_batch_step_outcome *outcome,
                                                      size_t *out_count,
                                                      klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Writes the journal index of pipe terminal `index` in a batch outcome to
  * `*out_index` (`pipe` feature).
@@ -3748,9 +3450,7 @@ klisp_status klisp_batch_step_outcome_get_pipe_index(const klisp_batch_step_outc
                                                      size_t index,
                                                      size_t *out_index,
                                                      klisp_error **out_error);
-#endif
 
-#if (defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_PIPE))
 /**
  * Writes a new handle to pipe terminal `index` in a batch outcome to
  * `*out_terminal`; free with `klisp_pipe_terminal_free` (`pipe` feature).
@@ -3764,7 +3464,6 @@ klisp_status klisp_batch_step_outcome_get_pipe_terminal(const klisp_batch_step_o
                                                         size_t index,
                                                         klisp_pipe_terminal **out_terminal,
                                                         klisp_error **out_error);
-#endif
 
 /**
  * Writes the string's UTF-8 text to `*out_text` and its length in bytes to
@@ -4301,7 +4000,6 @@ klisp_status klisp_type_new_list(const klisp_type *element,
                                  klisp_type **out_type,
                                  klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Builds `(pipe element)` (`pipe` feature). `element` is borrowed.
  *
@@ -4313,7 +4011,6 @@ klisp_status klisp_type_new_list(const klisp_type *element,
 klisp_status klisp_type_new_pipe(const klisp_type *element,
                                  klisp_type **out_type,
                                  klisp_error **out_error);
-#endif
 
 /**
  * Builds `(tuple items...)` from the `len` types at `items`, in order. The
@@ -4748,7 +4445,6 @@ klisp_status klisp_value_get_payload(const klisp_value *value,
                                      klisp_value **out_payload,
                                      klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Writes a new handle to the pipe blueprint of a `KLISP_VALUE_KIND_PIPE`
  * value to `*out_pipe`; the caller frees it with `klisp_pipe_free` (`pipe`
@@ -4762,7 +4458,6 @@ klisp_status klisp_value_get_payload(const klisp_value *value,
 klisp_status klisp_value_get_pipe(const klisp_value *value,
                                   klisp_pipe **out_pipe,
                                   klisp_error **out_error);
-#endif
 
 /**
  * Builds an int value and writes the new handle to `*out_value`.
@@ -4969,7 +4664,6 @@ klisp_status klisp_value_new_variant(const char *enum_name,
                                      klisp_value **out_value,
                                      klisp_error **out_error);
 
-#if defined(KLISP_FEATURE_PIPE)
 /**
  * Builds a `KLISP_VALUE_KIND_PIPE` value wrapping `pipe` (`pipe` feature).
  * `pipe` is borrowed.
@@ -4982,7 +4676,6 @@ klisp_status klisp_value_new_variant(const char *enum_name,
 klisp_status klisp_value_new_pipe(const klisp_pipe *pipe,
                                   klisp_value **out_value,
                                   klisp_error **out_error);
-#endif
 
 #ifdef __cplusplus
 }  // extern "C"

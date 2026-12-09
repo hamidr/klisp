@@ -11,7 +11,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(KLISP_FEATURE_PIPE)
 
 namespace {
 
@@ -274,11 +273,3 @@ int main() {
   return EXIT_SUCCESS;
 }
 
-#else
-
-int main() {
-  std::fputs("pipe_app needs klisp-capi built with the pipe feature\n", stderr);
-  return EXIT_FAILURE;
-}
-
-#endif

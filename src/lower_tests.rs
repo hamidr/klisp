@@ -373,7 +373,6 @@ fn host_dialect_and_diagnostics() {
     );
 
     // 2. Dialect::forbid_user_macros allows host prelude macros but refuses user defsyntax
-    #[cfg(feature = "macros")]
     {
         use crate::{declare_with, Dialect};
 
@@ -446,7 +445,6 @@ fn artifact_version_fallback() {
         }
     }
 
-    #[cfg(feature = "macros")]
     {
         use crate::{declare_with, Dialect};
 
@@ -475,7 +473,6 @@ fn artifact_version_fallback() {
         );
     }
 
-    #[cfg(feature = "io")]
     {
         use crate::IoCache;
         let cache = IoCache::new();
@@ -1255,7 +1252,7 @@ fn given_a_defsyntax_followed_by_a_quoted_form_when_inspected_then_the_quote_is_
     assert_eq!(info.byte_len, source.len());
 }
 
-#[cfg(all(feature = "macros", not(feature = "include")))]
+#[cfg(not(feature = "include"))]
 #[test]
 fn given_a_defsyntax_template_with_a_quoted_map_value_when_read_as_a_declaration_then_the_quote_is_kept(
 ) {
@@ -1270,7 +1267,6 @@ fn given_a_defsyntax_template_with_a_quoted_map_value_when_read_as_a_declaration
     assert_eq!(crate::syntax::format_syntax(&body), "(fn [] (wrap 3))");
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_a_defsyntax_template_with_a_quoted_map_value_when_declared_then_it_expands_and_runs() {
     let c = compiled(
@@ -1327,7 +1323,6 @@ fn given_io_or_pipe_prefixed_local_binding_when_declared_then_it_is_refused() {
     }
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_a_defsyntax_named_with_syntax_prefix_when_declared_then_it_is_refused() {
     let err = crate::declare_with(
@@ -1343,7 +1338,7 @@ fn given_a_defsyntax_named_with_syntax_prefix_when_declared_then_it_is_refused()
     );
 }
 
-#[cfg(all(feature = "modules", feature = "macros"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_a_module_def_or_defsyntax_named_with_syntax_prefix_when_declared_then_it_is_refused() {
     for (label, source) in [
@@ -1594,7 +1589,6 @@ fn given_tag_discard_and_quote_chains_when_stored_text_loaders_read_them_on_a_51
                     crate::CompiledFn::from_artifact_text(text).err().as_ref(),
                     Some(refused)
                 );
-                #[cfg(feature = "io")]
                 {
                     let journal_refused = match refused {
                         crate::ArtifactError::Parse(code) => {
@@ -1630,7 +1624,6 @@ fn given_synthetic_syntax_node_when_span_queried_then_returns_none_and_equals_pa
     assert_eq!(parsed_sym, synthetic);
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_macro_synthesized_nodes_when_expanded_then_span_is_none() {
     let prelude = "(defsyntax double ([?x] (+ ?x ?x)))".to_string();

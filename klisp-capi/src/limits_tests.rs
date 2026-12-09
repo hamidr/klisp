@@ -42,7 +42,6 @@ impl OwnedLimits {
         self
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn max_steps(self, max_steps: usize) -> OwnedLimits {
         succeeds(|error| unsafe { klisp_limits_set_max_steps(self.0, max_steps, error) });
         self
@@ -87,7 +86,6 @@ fn given_the_default_limit_constants_then_they_equal_klisps_defaults() {
     assert_eq!(KLISP_DEFAULT_MAX_DEPTH, klisp::DEFAULT_MAX_DEPTH);
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_the_default_max_steps_constant_then_it_equals_klisps_and_new_limits_hold_it() {
     assert_eq!(KLISP_DEFAULT_MAX_STEPS, klisp::DEFAULT_MAX_STEPS);
@@ -95,7 +93,6 @@ fn given_the_default_max_steps_constant_then_it_equals_klisps_and_new_limits_hol
     assert_eq!(OwnedLimits::new().get().max_steps, KLISP_DEFAULT_MAX_STEPS);
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_limits_when_max_steps_is_set_then_they_hold_it_and_null_limits_are_refused() {
     assert_eq!(OwnedLimits::new().max_steps(3).get().max_steps, 3);

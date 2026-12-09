@@ -24,9 +24,7 @@ fn check_program(p: &TestProg) -> Result<Inferred, TypeError> {
         &aliases,
         &p.name,
         p.root,
-        #[cfg(feature = "io")]
         &[],
-        #[cfg(feature = "pipe")]
         &[],
     )
 }
@@ -40,9 +38,7 @@ fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {
         &RecoverPatTypes::new(),
         &EffectfulLambdas::new(),
         &EffectfulPartials::new(),
-        #[cfg(feature = "io")]
         Vec::new(),
-        #[cfg(feature = "pipe")]
         Vec::new(),
     )
     .expect("compile");

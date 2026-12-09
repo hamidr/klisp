@@ -37,8 +37,9 @@ ctest --test-dir klisp-capi/build --output-on-failure
 ./klisp-capi/scripts/gen-header.sh
 ```
 
-CMake options: `KLISP_FEATURES` (comma-separated Cargo features, including
-optional `pipe`), `KLISP_NO_DEFAULT_FEATURES`, `KLISP_SANITIZE` (ASan/UBSan),
-and `KLISP_BUILD_TESTS`. See `examples/host_app.c` / `examples/host_app.cpp`
-for an end-to-end host and `examples/pipe_app.cpp` (with `-DKLISP_FEATURES=pipe`)
-for a custom C++ stream runner over `pipe` blueprints.
+CMake options: `KLISP_FEATURES` (comma-separated Cargo features: `modules`,
+`include`, `fs-loader`), `KLISP_NO_DEFAULT_FEATURES`, `KLISP_SANITIZE`
+(ASan/UBSan), and `KLISP_BUILD_TESTS`. `io`, `macros`, and `pipe` are always
+included in core. See `examples/host_app.c` / `examples/host_app.cpp` for an
+end-to-end host and `examples/pipe_app.cpp` for a custom C++ stream runner
+over `pipe` blueprints.

@@ -14,13 +14,10 @@ publish = false
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["io", "macros", "modules", "include", "fs-loader"]
-io = ["klisp/io"]
-macros = ["klisp/macros"]
+default = ["modules", "include", "fs-loader"]
 modules = ["klisp/modules"]
 include = ["klisp/include"]
 fs-loader = ["include", "klisp/fs-loader"]
-pipe = ["io", "klisp/pipe"]
 
 [dependencies]
 klisp = { version = "0.10.0", path = ".." }

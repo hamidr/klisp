@@ -10,10 +10,10 @@ description = "Runner for klisp spec files (*.spec.klisp) that hosts add as a de
 repository = "https://github.com/hamidr/klisp"
 
 [features]
-pipe = ["klisp/pipe", "dep:klisp-lazyflow", "dep:tokio"]
+pipe = ["dep:klisp-lazyflow", "dep:tokio"]
 
 [dependencies]
-klisp = { version = "0.10.0", path = "..", features = ["io", "macros", "modules", "include", "fs-loader"] }
+klisp = { version = "0.10.0", path = "..", features = ["modules", "include", "fs-loader"] }
 libtest-mimic = "0.8.2"
 klisp-lazyflow = { version = "0.10.0", path = "../klisp-lazyflow", optional = true }
 tokio = { version = "1.44", features = ["rt"], optional = true }

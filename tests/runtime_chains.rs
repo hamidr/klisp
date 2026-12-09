@@ -28,7 +28,6 @@ fn given_a_closure_chain_built_in_a_loop_when_called_and_dropped_on_a_host_threa
     assert_eq!(out, Value::Int(1));
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_chain_with_cap(
     grow: &'static str,
     rounds: usize,
@@ -56,18 +55,14 @@ fn pipe_chain_with_cap(
     })
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_chain(grow: &'static str, rounds: usize) -> Result<klisp::PipeVal, klisp::CallError> {
     pipe_chain_with_cap(grow, rounds, klisp::DEFAULT_MAX_PIPE_OPERATORS)
 }
 
-#[cfg(feature = "pipe")]
 const MAP_STAGE: &str = "(pipe/map p (fn [x] (+ x 1)))";
 
-#[cfg(feature = "pipe")]
 const TAKE_STAGE: &str = "(pipe/take p 1000)";
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_300_take_stages_when_stepped_then_they_are_accepted_without_depth_cap() {
     let pipe = pipe_chain(TAKE_STAGE, 300).expect("300 take stages are accepted");
@@ -75,7 +70,6 @@ fn given_300_take_stages_when_stepped_then_they_are_accepted_without_depth_cap()
     assert_eq!(pipe.expanded_operators(), 301);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_10000_map_stages_built_in_script_when_stepped_on_a_host_thread_then_the_fused_run_counts_as_one(
 ) {
@@ -84,7 +78,6 @@ fn given_10000_map_stages_built_in_script_when_stepped_on_a_host_thread_then_the
     assert_eq!(pipe.expanded_operators(), 2);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_300_alternating_map_and_take_stages_when_stepped_then_they_are_accepted() {
     let pipe = pipe_chain("(pipe/take (pipe/map p (fn [x] (+ x 1))) 1000)", 150)
@@ -93,7 +86,6 @@ fn given_300_alternating_map_and_take_stages_when_stepped_then_they_are_accepted
     assert_eq!(pipe.expanded_operators(), 301);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_stricter_limits_max_pipe_operators_when_stepped_then_pipe_past_cap_is_refused() {
     let ok = pipe_chain_with_cap(TAKE_STAGE, 3, 4).expect("4 operators allowed");
@@ -105,7 +97,6 @@ fn given_stricter_limits_max_pipe_operators_when_stepped_then_pipe_past_cap_is_r
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_looser_limits_max_pipe_operators_when_stepped_then_pipe_above_default_is_allowed() {
     let self_merge = "(pipe/merge (cons p (cons p '())))";
@@ -121,7 +112,6 @@ fn given_looser_limits_max_pipe_operators_when_stepped_then_pipe_above_default_i
     assert_eq!(pipe.expanded_operators(), (1usize << 15) - 1);
 }
 
-#[cfg(feature = "pipe")]
 fn script_stage(grow: &'static str) -> klisp::PipeStage {
     pipe_chain(grow, 1)
         .expect("one stage")
@@ -131,7 +121,6 @@ fn script_stage(grow: &'static str) -> klisp::PipeStage {
         .expect("a stage")
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_map_run_split_by_a_take_when_counted_then_it_is_two_runs_plus_the_take() {
     let map = script_stage(MAP_STAGE);
@@ -145,7 +134,6 @@ fn given_a_map_run_split_by_a_take_when_counted_then_it_is_two_runs_plus_the_tak
     assert_eq!(pipe.expanded_operators(), 1 + 1 + 1 + 1);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_filter_and_filter_map_beside_map_when_counted_then_they_join_one_fused_run() {
     let pipe = from_list_pipe()
@@ -156,7 +144,6 @@ fn given_filter_and_filter_map_beside_map_when_counted_then_they_join_one_fused_
     assert_eq!(pipe.expanded_operators(), 1 + 1 + 1);
 }
 
-#[cfg(feature = "pipe")]
 fn expected_to_fuse(stage: &klisp::PipeStage) -> bool {
     use klisp::PipeStage;
     match stage {
@@ -176,7 +163,6 @@ fn expected_to_fuse(stage: &klisp::PipeStage) -> bool {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn one_stage_of_every_kind() -> Vec<klisp::PipeStage> {
     use klisp::PipeStage;
     let scripted = [
@@ -205,7 +191,6 @@ fn one_stage_of_every_kind() -> Vec<klisp::PipeStage> {
     stages
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_each_stage_kind_when_asked_if_fusable_then_only_map_filter_and_filter_map_are() {
     use klisp::{FusableStage, PipeStage};
@@ -226,7 +211,6 @@ fn given_each_stage_kind_when_asked_if_fusable_then_only_map_filter_and_filter_m
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_merge_and_zip_over_fused_runs_when_counted_then_expanded_operators_counts_each_input_and_run(
 ) {
@@ -251,14 +235,12 @@ fn given_merge_and_zip_over_fused_runs_when_counted_then_expanded_operators_coun
     assert_eq!(zipped.expanded_operators(), 7 + 2 + 1 + 1);
 }
 
-#[cfg(feature = "pipe")]
 fn from_list_pipe() -> klisp::PipeVal {
     klisp::PipeVal::new(klisp::PipeHead::FromList(klisp::ListVal::new(vec![
         Value::Int(1),
     ])))
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_shared_prefix_when_stages_are_appended_then_the_earlier_pipe_keeps_its_stages() {
     use klisp::PipeStage;
@@ -277,7 +259,6 @@ fn given_a_shared_prefix_when_stages_are_appended_then_the_earlier_pipe_keeps_it
     assert_eq!(left.head(), prefix.head());
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_stages_appended_one_by_one_when_iterated_then_stages_yields_them_in_append_order() {
     use klisp::PipeStage;
@@ -294,7 +275,6 @@ fn given_stages_appended_one_by_one_when_iterated_then_stages_yields_them_in_app
     assert_eq!(pipe.expanded_operators(), 6);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_100000_stage_chain_when_compared_and_dropped_on_a_host_thread_then_it_does_not_overflow()
 {
@@ -309,7 +289,6 @@ fn given_a_100000_stage_chain_when_compared_and_dropped_on_a_host_thread_then_it
     });
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_merge_of_4000_once_pipes_and_4000_fused_maps_built_in_script_when_stepped_then_each_depth_check_is_constant_time(
 ) {
@@ -344,7 +323,6 @@ fn given_a_merge_of_4000_once_pipes_and_4000_fused_maps_built_in_script_when_ste
     );
 }
 
-#[cfg(feature = "pipe")]
 fn every_head_kind_and_nested_merge_and_zip_with_shared_prefixes() -> [klisp::PipeVal; 10] {
     use klisp::{PipeHead, PipeStage, PipeVal};
     use std::sync::Arc;
@@ -388,7 +366,6 @@ fn every_head_kind_and_nested_merge_and_zip_with_shared_prefixes() -> [klisp::Pi
     ]
 }
 
-#[cfg(feature = "pipe")]
 fn reference_operators(pipe: &klisp::PipeVal) -> usize {
     use klisp::PipeHead;
     let inputs: usize = match pipe.head() {
@@ -407,7 +384,6 @@ fn reference_operators(pipe: &klisp::PipeVal) -> usize {
     inputs + 1 + operators
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_counted_then_expanded_operators_match_the_tree_walk(
 ) {
@@ -421,7 +397,6 @@ fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_coun
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_heap_bytes_is_read_then_each_use_of_an_input_counts(
 ) {
@@ -432,7 +407,6 @@ fn given_every_head_kind_and_nested_merge_and_zip_with_shared_prefixes_when_heap
     }
 }
 
-#[cfg(feature = "pipe")]
 fn heads_and_stages_holding_values() -> Vec<klisp::PipeVal> {
     use klisp::{PipeHead, PipeStage, PipeVal};
     use std::sync::Arc;
@@ -473,7 +447,6 @@ fn heads_and_stages_holding_values() -> Vec<klisp::PipeVal> {
     vec![iterate, unfold, source, once, merged, zipped]
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_heads_and_stages_holding_values_when_heap_bytes_is_read_then_the_values_count() {
     for pipe in heads_and_stages_holding_values() {
@@ -483,7 +456,6 @@ fn given_heads_and_stages_holding_values_when_heap_bytes_is_read_then_the_values
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipes_with_and_without_a_host_source_when_asked_then_only_those_reading_one_say_so() {
     let readers = heads_and_stages_holding_values()
@@ -498,7 +470,6 @@ fn given_pipes_with_and_without_a_host_source_when_asked_then_only_those_reading
     );
 }
 
-#[cfg(feature = "pipe")]
 fn reference_heap_bytes(pipe: &klisp::PipeVal) -> usize {
     use klisp::{PipeHead, PipeStage};
     let word = std::mem::size_of::<Value>();
@@ -529,7 +500,6 @@ fn reference_heap_bytes(pipe: &klisp::PipeVal) -> usize {
     head + stages
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_stage_prefix_id_when_debug_formatted_then_it_names_no_address() {
     let pipe = from_list_pipe().append(klisp::PipeStage::Take(1));
@@ -538,12 +508,10 @@ fn given_a_stage_prefix_id_when_debug_formatted_then_it_names_no_address() {
     assert_eq!(format!("{id:#?}"), "StagePrefixId(..)");
 }
 
-#[cfg(feature = "pipe")]
 fn prefix_ids(pipe: &klisp::PipeVal) -> Vec<klisp::StagePrefixId> {
     pipe.stage_prefixes().map(|(id, _)| id).collect()
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_two_pipes_extending_one_prefix_when_stage_prefixes_are_read_then_shared_stages_share_ids_and_the_branches_diverge(
 ) {
@@ -565,7 +533,6 @@ fn given_two_pipes_extending_one_prefix_when_stage_prefixes_are_read_then_shared
     assert_eq!(stages, left.stages().rev().collect::<Vec<_>>());
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_built_apart_with_equal_stages_when_stage_prefixes_are_read_then_no_id_is_shared() {
     use klisp::PipeStage;

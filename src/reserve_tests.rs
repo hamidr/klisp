@@ -210,7 +210,6 @@ mod module_reservations {
         );
     }
 
-    #[cfg(feature = "macros")]
     mod macros {
         use super::{assert_declared, assert_refused, reserving_is};
         use crate::Dialect;
@@ -486,7 +485,6 @@ mod declaration_reservations {
         }
     }
 
-    #[cfg(feature = "macros")]
     mod macros {
         #[cfg(feature = "include")]
         use super::assert_refused_at;

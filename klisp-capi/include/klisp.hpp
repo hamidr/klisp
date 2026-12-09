@@ -102,9 +102,7 @@ enum class ValueKind : std::int32_t {
   Record = KLISP_VALUE_KIND_RECORD,
   Option = KLISP_VALUE_KIND_OPTION,
   Variant = KLISP_VALUE_KIND_VARIANT,
-#if defined(KLISP_FEATURE_PIPE)
   Pipe = KLISP_VALUE_KIND_PIPE,
-#endif
   Unknown = KLISP_VALUE_KIND_UNKNOWN,
 };
 
@@ -125,9 +123,7 @@ enum class TypeKind : std::int32_t {
   OpenRecord = KLISP_TYPE_KIND_OPEN_RECORD,
   Enum = KLISP_TYPE_KIND_ENUM,
   Any = KLISP_TYPE_KIND_ANY,
-#if defined(KLISP_FEATURE_PIPE)
   Pipe = KLISP_TYPE_KIND_PIPE,
-#endif
   Unknown = KLISP_TYPE_KIND_UNKNOWN,
 };
 
@@ -367,11 +363,9 @@ struct Position {
 };
 
 class Value;
-#if defined(KLISP_FEATURE_PIPE)
 class Func;
 class Pipe;
 class PipeTerminal;
-#endif
 
 /// An error a klisp call reported (`klisp_error`): kind, message, position,
 /// source attribution, call error variant and the value passed to `fail`.
@@ -851,13 +845,11 @@ class Value
     });
   }
 
-#if defined(KLISP_FEATURE_PIPE)
   /// Builds a `(pipe T)` value wrapping `pipe`.
   static result<Value> pipe(const Pipe &pipe);
 
   /// Reads the pipe blueprint of a `ValueKind::Pipe` value.
   result<Pipe> as_pipe() const;
-#endif
 
  private:
   static result<Value> variant_of(std::string_view enum_name, std::string_view tag,
@@ -932,14 +924,12 @@ class Type
     });
   }
 
-#if defined(KLISP_FEATURE_PIPE)
   /// Builds `(pipe element)`.
   static result<Type> pipe(const Type &element) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
       return klisp_type_new_pipe(element.raw(), out, error);
     });
   }
-#endif
 
   /// A closed record of one or more uniquely named fields.
   static result<Type> record(const std::vector<std::pair<std::string_view, Type>> &fields) {
@@ -1193,13 +1183,11 @@ class Limits
     return detail::to_result(klisp_limits_set_memory_cap(raw(), bytes, &error), error);
   }
 
-#if defined(KLISP_FEATURE_IO)
   /// The io commands one chain of steps may issue.
   result<void> set_max_steps(std::size_t max_steps) {
     klisp_error *error = nullptr;
     return detail::to_result(klisp_limits_set_max_steps(raw(), max_steps, &error), error);
   }
-#endif
 
   /// Sets the cancel check, or removes it when `cancel` is empty.
   result<void> set_cancel(Cancel cancel) {
@@ -1264,12 +1252,10 @@ struct [[nodiscard]] CallOutcome {
   std::uint64_t fuel_used = 0;
 };
 
-#if defined(KLISP_FEATURE_IO)
 class Journal;
 class IoCache;
 struct StepOutcome;
 struct BatchStepOutcome;
-#endif
 
 /// A type-checked function compiled to bytecode (`klisp_compiled_fn`).
 /// Immutable and shareable across threads; copying adds a reference.
@@ -1326,7 +1312,6 @@ class CompiledFn
     return invoke(args, limits.raw());
   }
 
-#if defined(KLISP_FEATURE_IO)
   /// Runs an io function until it finishes or issues a command `journal`
   /// does not record (`CompiledFn::step`). The host runs the command, pushes
   /// its entry and steps again with the same arguments. `limits` (empty for
@@ -1349,9 +1334,7 @@ class CompiledFn
                                             const Journal &journal,
                                             const Limits &limits = Limits(),
                                             std::uint64_t fuel_spent = 0) const;
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
   /// Returns true when `func` has a non-empty effect row (`io` or `fail`).
   result<bool> func_has_effects(const Func &func) const;
 
@@ -1363,7 +1346,6 @@ class CompiledFn
   [[nodiscard]] StepOutcome step_func(const Func &func, const std::vector<Value> &args,
                                       const Journal &journal, const Limits &limits = Limits(),
                                       std::uint64_t fuel_spent = 0) const;
-#endif
 
   /// Versioned EDN artifact text: signature, expanded source and bytecode.
   result<std::string> to_artifact_text() const {
@@ -1413,14 +1395,12 @@ struct TypeLimits {
   std::size_t max_nodes = KLISP_DEFAULT_MAX_TYPE_NODES;
 };
 
-#if defined(KLISP_FEATURE_MACROS)
 /// Bounds on macro expansion.
 struct ExpansionLimits {
   std::size_t max_depth = KLISP_DEFAULT_MAX_EXPANSION_DEPTH;
   std::size_t max_nodes = KLISP_DEFAULT_MAX_EXPANSION_NODES;
   std::size_t max_nesting = KLISP_DEFAULT_MAX_NESTING;
 };
-#endif
 
 #if defined(KLISP_FEATURE_INCLUDE)
 /// An include loader: the source text of the include `name`, or an error
@@ -1452,7 +1432,6 @@ class Dialect
     });
   }
 
-#if defined(KLISP_FEATURE_MACROS)
   result<ExpansionLimits> expansion_limits() const {
     return detail::read<ExpansionLimits>([&](ExpansionLimits *out, klisp_error **error) {
       return klisp_dialect_get_expansion_limits(raw(), &out->max_depth, &out->max_nodes,
@@ -1466,7 +1445,6 @@ class Dialect
       return klisp_dialect_get_user_macros_forbidden(raw(), out, error);
     });
   }
-#endif
 };
 
 /// A mutable dialect under construction (`klisp_dialect_builder`, Rust's
@@ -1515,7 +1493,6 @@ class DialectBuilder
                              error);
   }
 
-#if defined(KLISP_FEATURE_MACROS)
   /// Adds a macro prelude of `defsyntax` forms after those added before.
   result<void> prelude(std::string_view source) {
     klisp_error *error = nullptr;
@@ -1546,9 +1523,8 @@ class DialectBuilder
     return detail::to_result(
         klisp_dialect_builder_set_forbid_user_macros(raw(), forbid, &error), error);
   }
-#endif
 
-#if defined(KLISP_FEATURE_MACROS) && defined(KLISP_FEATURE_MODULES)
+#if defined(KLISP_FEATURE_MODULES)
   result<void> with_module_prelude() {
     klisp_error *error = nullptr;
     return detail::to_result(klisp_dialect_builder_add_module_prelude(raw(), &error), error);
@@ -1581,7 +1557,6 @@ class DialectBuilder
   }
 #endif
 
-#if defined(KLISP_FEATURE_IO)
   /// Registers the host io command `name` with its parameter and return types.
   result<void> command(std::string_view name, const std::vector<Type> &params, const Type &ret) {
     auto handles = detail::raws(params);
@@ -1591,9 +1566,7 @@ class DialectBuilder
                                           handles.size(), ret.raw(), &error),
         error);
   }
-#endif
 
-#if defined(KLISP_FEATURE_PIPE)
   /// Registers the host pipe source `name` with its parameter and element types.
   result<void> pipe_source(std::string_view name, const std::vector<Type> &params,
                            const Type &element) {
@@ -1604,7 +1577,6 @@ class DialectBuilder
                                               handles.size(), element.raw(), &error),
         error);
   }
-#endif
 
  private:
 #if defined(KLISP_FEATURE_INCLUDE)
@@ -1814,7 +1786,6 @@ inline result<CompiledFn> declare_with_helpers(
 }
 #endif
 
-#if defined(KLISP_FEATURE_IO)
 /// The ordered log of completed io commands a stepped function replays
 /// (`klisp_journal`, Rust's `Journal`). Move-only and not thread-safe: the
 /// host serializes every call on one journal while any call pushes to it.
@@ -1882,7 +1853,6 @@ class Journal
                              error);
   }
 
-#if defined(KLISP_FEATURE_PIPE)
   /// Appends a completed pipe terminal and its result value.
   result<void> push_pipe(const PipeTerminal &terminal, const Value &value);
 
@@ -1891,7 +1861,6 @@ class Journal
 
   /// Appends a pipe terminal that failed with a text message.
   result<void> push_pipe_error(const PipeTerminal &terminal, std::string_view message);
-#endif
 
   /// The number of entries.
   result<std::size_t> size() const {
@@ -2010,7 +1979,6 @@ class IoCache
   }
 };
 
-#if defined(KLISP_FEATURE_PIPE)
 /// The head source kind of a `Pipe` (`PipeHead`).
 enum class PipeHeadKind : std::int32_t {
   Invalid = KLISP_PIPE_HEAD_KIND_INVALID,
@@ -2207,7 +2175,6 @@ struct IndexedPipe {
   std::size_t index = 0;
   PipeTerminal terminal;
 };
-#endif
 
 /// What a step produced.
 enum class StepKind : std::int32_t {
@@ -2218,12 +2185,10 @@ enum class StepKind : std::int32_t {
   Command = KLISP_STEP_KIND_COMMAND,
   /// A `step_batch` waits on the frontier `commands`.
   Commands = KLISP_STEP_KIND_COMMANDS,
-#if defined(KLISP_FEATURE_PIPE)
   /// A `step` or `step_cached` waits on the one `pipe` terminal.
   Pipe = KLISP_STEP_KIND_PIPE,
   /// A `step_batch` waits on the `pipes` terminals.
   Pipes = KLISP_STEP_KIND_PIPES,
-#endif
   /// An outcome this header does not name, from a newer klisp.
   Unknown = KLISP_STEP_KIND_UNKNOWN,
 };
@@ -2248,10 +2213,8 @@ struct StepResult {
   std::optional<Value> value;
   /// Set when `kind` is `StepKind::Command`.
   std::optional<IndexedCommand> command;
-#if defined(KLISP_FEATURE_PIPE)
   /// Set when `kind` is `StepKind::Pipe`.
   std::optional<IndexedPipe> pipe;
-#endif
 };
 
 /// What one `step_batch` produced, copied out of the C outcome.
@@ -2261,10 +2224,8 @@ struct BatchStepResult {
   std::optional<Value> value;
   /// The frontier in klisp's order when `kind` is `StepKind::Commands`.
   std::vector<IndexedCommand> commands;
-#if defined(KLISP_FEATURE_PIPE)
   /// Yielded pipe terminals when `kind` is `StepKind::Pipes`.
   std::vector<IndexedPipe> pipes;
-#endif
 };
 
 /// The result of one `step` or `step_cached` and the fuel it used (0 when
@@ -2343,7 +2304,6 @@ inline result<StepResult> read_step(klisp_step_outcome *raw) {
     }
     step.command = std::move(command).value();
   }
-#if defined(KLISP_FEATURE_PIPE)
   else if (step.kind == StepKind::Pipe) {
     result<std::size_t> index = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
       return klisp_step_outcome_get_pipe_index(outcome, out, error);
@@ -2360,7 +2320,6 @@ inline result<StepResult> read_step(klisp_step_outcome *raw) {
     }
     step.pipe = IndexedPipe{*index, std::move(terminal).value()};
   }
-#endif
   return step;
 }
 
@@ -2405,7 +2364,6 @@ inline result<BatchStepResult> read_batch(klisp_batch_step_outcome *raw) {
       batch.commands.push_back(std::move(command).value());
     }
   }
-#if defined(KLISP_FEATURE_PIPE)
   else if (batch.kind == StepKind::Pipes) {
     result<std::size_t> count = read<std::size_t>([&](std::size_t *out, klisp_error **error) {
       return klisp_batch_step_outcome_get_pipe_count(outcome, out, error);
@@ -2431,7 +2389,6 @@ inline result<BatchStepResult> read_batch(klisp_batch_step_outcome *raw) {
       batch.pipes.push_back(IndexedPipe{*index, std::move(terminal).value()});
     }
   }
-#endif
   return batch;
 }
 
@@ -2487,7 +2444,6 @@ inline BatchStepOutcome CompiledFn::step_batch(const std::vector<Value> &args,
       detail::read_batch);
 }
 
-#if defined(KLISP_FEATURE_PIPE)
 inline result<Value> Value::pipe(const Pipe &pipe) {
   return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
     return klisp_value_new_pipe(pipe.raw(), out, error);
@@ -2552,8 +2508,6 @@ inline result<void> Journal::push_pipe_error(const PipeTerminal &terminal, std::
                                                          message.size(), &error),
                            error);
 }
-#endif
-#endif
 
 }
 

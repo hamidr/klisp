@@ -129,7 +129,6 @@ pub unsafe extern "C" fn klisp_type_get_element(
     unsafe {
         read_child(ty, out_element, out_error, |node| match node {
             TypeNode::List(element) => Ok((**element).clone()),
-            #[cfg(feature = "pipe")]
             TypeNode::Pipe(element) => Ok((**element).clone()),
             other => Err(wrong_kind("a list or pipe", other)),
         })

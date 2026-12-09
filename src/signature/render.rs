@@ -100,7 +100,6 @@ fn display_node<'a>(
                 walk.enter(DisplayFrame::Close(")"));
                 node = v;
             }
-            #[cfg(feature = "pipe")]
             BoundaryType::Pipe(inner) => {
                 f.write_str("(pipe ")?;
                 walk.enter(DisplayFrame::Close(")"));
@@ -238,7 +237,6 @@ impl<'a> DebugNode<'a> {
                         Some(DebugNode::Variants(variants)),
                     ],
                 },
-                #[cfg(feature = "pipe")]
                 BoundaryType::Pipe(inner) => tuple1("Pipe", DebugNode::Type(inner)),
             },
         }

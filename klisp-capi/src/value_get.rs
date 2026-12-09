@@ -473,7 +473,6 @@ pub unsafe extern "C" fn klisp_value_get_payload(
 ///
 /// `value` is null or a live value handle. `out_pipe` and `out_error` are
 /// null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_value_get_pipe(
     value: *const klisp_value,

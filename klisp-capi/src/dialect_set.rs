@@ -1,31 +1,24 @@
 use std::ffi::c_char;
 
-#[cfg(feature = "macros")]
 use klisp::ExpansionLimits;
-#[cfg(feature = "io")]
 use klisp::{CommandSig, CommandType};
 use klisp::{SourceLimits, TypeLimits};
 
-#[cfg(any(feature = "macros", feature = "fs-loader", feature = "io"))]
 use crate::args::text_arg;
 use crate::args::{names_arg, non_empty};
 use crate::dialect::{change_builder, klisp_dialect_builder};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
-#[cfg(feature = "io")]
 use crate::type_node::TypeNode;
-#[cfg(feature = "io")]
 use crate::types::{klisp_type, type_arg, types_arg};
 
 /// The macro expansion depth a new builder allows, klisp's default
 /// `ExpansionLimits::max_depth`.
-#[cfg(feature = "macros")]
 pub const KLISP_DEFAULT_MAX_EXPANSION_DEPTH: usize = 128;
 
 /// The number of syntax nodes macro expansion may produce under a new
 /// builder, klisp's default `ExpansionLimits::max_nodes`. The default
 /// expanded nesting limit is `KLISP_DEFAULT_MAX_NESTING`.
-#[cfg(feature = "macros")]
 pub const KLISP_DEFAULT_MAX_EXPANSION_NODES: usize = 10_000;
 
 /// The maximum number of type-arena nodes and copied-out signature tree nodes
@@ -104,7 +97,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_set_type_limits(
 /// `builder` is null or a live builder handle no other call uses meanwhile.
 /// `source` is null or valid for reading `len` bytes. `out_error` is null
 /// or valid for one write.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_add_prelude(
     builder: *mut klisp_dialect_builder,
@@ -129,7 +121,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_prelude(
 ///
 /// `builder` is null or a live builder handle no other call uses meanwhile.
 /// `out_error` is null or valid for one write.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_add_core_prelude(
     builder: *mut klisp_dialect_builder,
@@ -145,7 +136,7 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_core_prelude(
 ///
 /// `builder` is null or a live builder handle no other call uses meanwhile.
 /// `out_error` is null or valid for one write.
-#[cfg(all(feature = "macros", feature = "modules"))]
+#[cfg(feature = "modules")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_add_module_prelude(
     builder: *mut klisp_dialect_builder,
@@ -162,7 +153,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_module_prelude(
 ///
 /// `builder` is null or a live builder handle no other call uses meanwhile.
 /// `out_error` is null or valid for one write.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_add_standard_prelude(
     builder: *mut klisp_dialect_builder,
@@ -174,7 +164,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_standard_prelude(
 /// # Safety
 ///
 /// As for `klisp_dialect_builder_add_core_prelude`.
-#[cfg(feature = "macros")]
 unsafe fn add_preludes(
     builder: *mut klisp_dialect_builder,
     out_error: *mut *mut klisp_error,
@@ -199,7 +188,6 @@ unsafe fn add_preludes(
 ///
 /// `builder` is null or a live builder handle no other call uses meanwhile.
 /// `out_error` is null or valid for one write.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_set_expansion_limits(
     builder: *mut klisp_dialect_builder,
@@ -229,7 +217,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_set_expansion_limits(
 ///
 /// `builder` is null or a live builder handle no other call uses meanwhile.
 /// `out_error` is null or valid for one write.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_set_forbid_user_macros(
     builder: *mut klisp_dialect_builder,
@@ -339,7 +326,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_set_fs_loader(
 /// or valid for reading `len` pointers, each null or a live type handle.
 /// `ret` is null or a live type handle. `out_error` is null or valid for
 /// one write.
-#[cfg(feature = "io")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_add_command(
     builder: *mut klisp_dialect_builder,
@@ -379,7 +365,6 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_command(
 /// or valid for reading `len` pointers, each null or a live type handle.
 /// `element` is null or a live type handle. `out_error` is null or valid for
 /// one write.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_builder_add_pipe_source(
     builder: *mut klisp_dialect_builder,
@@ -405,12 +390,11 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_pipe_source(
     }
 }
 
-#[cfg(feature = "io")]
 fn command_type(node: &TypeNode, what: &str) -> Result<CommandType, klisp_error> {
     node.to_command()
         .map_err(|reason| klisp_error::invalid_argument(format!("{what}: {reason}")))
 }
 
-#[cfg(all(test, feature = "io"))]
+#[cfg(test)]
 #[path = "command_tests.rs"]
 mod command_tests;

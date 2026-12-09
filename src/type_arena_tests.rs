@@ -324,7 +324,6 @@ fn given_every_type_and_effect_variant_when_roundtripped_and_operated_on_then_ar
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipe_type_when_interned_unified_and_rendered_then_matches_owned_behavior() {
     let mut inf = Infer::default();

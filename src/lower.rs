@@ -193,7 +193,6 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "defdata",
     #[cfg(feature = "include")]
     "include",
-    #[cfg(feature = "macros")]
     "defsyntax",
 ];
 
@@ -270,7 +269,6 @@ enum HintTask<'a> {
         open: bool,
         keys: Vec<StrId>,
     },
-    #[cfg(feature = "pipe")]
     BuildPipe(Pos),
 }
 
@@ -437,7 +435,6 @@ fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> 
                 };
                 vals.push(ir.push_hint(node, pos));
             }
-            #[cfg(feature = "pipe")]
             HintTask::BuildPipe(pos) => {
                 let inner = vals.pop().expect("pipe inner");
                 vals.push(ir.push_hint(HintNode::Pipe(inner), pos));
@@ -565,7 +562,6 @@ fn push_list_hint_tasks<'a>(
             push_record_hint_tasks(entries, rec_node.pos, true, ir, stack)
         }
         "pipe" => {
-            #[cfg(feature = "pipe")]
             {
                 let [_, inner] = elems else {
                     return Err(Diagnostic::new(
@@ -577,11 +573,6 @@ fn push_list_hint_tasks<'a>(
                 stack.push(HintTask::Visit(inner));
                 Ok(())
             }
-            #[cfg(not(feature = "pipe"))]
-            Err(Diagnostic::new(
-                "`(pipe ...)` type hints require the `pipe` feature",
-                pos,
-            ))
         }
         other => Err(Diagnostic::new(
             format!("unknown compound type hint `({other} ...)`"),
@@ -1043,7 +1034,6 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                         stack.push(Frame::Exit(id));
                         stack.push(Frame::Enter(inner));
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(inner) => {
                         stack.push(Frame::Exit(id));
                         stack.push(Frame::Enter(inner));
@@ -1118,7 +1108,6 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                         let (ps, pl) = dst.push_hint_field_slice(&fields);
                         vals.push(dst.push_hint(HintNode::OpenRecord { start: ps, len: pl }, pos));
                     }
-                    #[cfg(feature = "pipe")]
                     HintNode::Pipe(_) => {
                         let inner = vals.pop().expect("pipe");
                         vals.push(dst.push_hint(HintNode::Pipe(inner), pos));
@@ -1677,7 +1666,6 @@ enum SigTask<'a> {
         fails_len: usize,
         tail: Option<StrId>,
     },
-    #[cfg(feature = "pipe")]
     BuildPipe(Pos),
 }
 
@@ -1830,24 +1818,13 @@ fn run_sig_tasks<'a>(
                         }
                         match &elem.kind {
                             SyntaxKind::Symbol(s) if s.as_ref() == "io" => {
-                                #[cfg(not(feature = "io"))]
-                                {
-                                    let _ = &mut io;
+                                if io {
                                     return Err(Diagnostic::new(
-                                        "`io` effect in defsig requires the `io` feature",
+                                        "duplicate `io` effect in defsig effect row",
                                         elem.pos,
                                     ));
                                 }
-                                #[cfg(feature = "io")]
-                                {
-                                    if io {
-                                        return Err(Diagnostic::new(
-                                            "duplicate `io` effect in defsig effect row",
-                                            elem.pos,
-                                        ));
-                                    }
-                                    io = true;
-                                }
+                                io = true;
                             }
                             SyntaxKind::List(list_elems) => {
                                 let [head, ty_node] = list_elems.as_slice() else {
@@ -2034,7 +2011,6 @@ fn run_sig_tasks<'a>(
                 });
                 eff_vals.push(eff_id);
             }
-            #[cfg(feature = "pipe")]
             SigTask::BuildPipe(pos) => {
                 let inner = type_vals.pop().expect("sig pipe");
                 type_vals.push(ir.push_sig_type(SigTypeNode::Pipe(inner), pos));
@@ -2252,7 +2228,6 @@ fn push_sig_list_tasks<'a>(
             Ok(())
         }
         "pipe" => {
-            #[cfg(feature = "pipe")]
             {
                 let [_, inner] = elems else {
                     return Err(Diagnostic::new("`pipe` expects 1 argument: (pipe T)", pos));
@@ -2261,11 +2236,6 @@ fn push_sig_list_tasks<'a>(
                 stack.push(SigTask::VisitType(inner));
                 Ok(())
             }
-            #[cfg(not(feature = "pipe"))]
-            Err(Diagnostic::new(
-                "`(pipe ...)` requires the `pipe` feature",
-                pos,
-            ))
         }
         other => Err(Diagnostic::new(
             format!("unknown compound type `({other} ...)` in defsig"),

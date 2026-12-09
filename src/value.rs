@@ -3,7 +3,6 @@ use crate::traverse::{DropDrain, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-#[cfg(feature = "pipe")]
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
@@ -145,7 +144,6 @@ enum Orphans {
     Fields(BTreeMap<Arc<str>, Value>),
     Entries(OrdMap<Key, Value>),
     Value(Value),
-    #[cfg(feature = "pipe")]
     Pipe(Option<PipeHead>, StageChain),
 }
 
@@ -191,7 +189,6 @@ impl Orphans {
             Orphans::Fields(fields) => out.extend(fields.into_values()),
             Orphans::Entries(entries) => out.extend(entries.into_iter().map(|(_, value)| value)),
             Orphans::Value(value) => out.push(value),
-            #[cfg(feature = "pipe")]
             Orphans::Pipe(head, chain) => {
                 if let Some(head) = head {
                     head.into_values(out);
@@ -219,9 +216,7 @@ pub(crate) enum Callable {
         captures: Arc<Vec<Value>>,
     },
     Builtin(Builtin),
-    #[cfg(feature = "io")]
     Command(Arc<str>),
-    #[cfg(feature = "pipe")]
     PipeSource(Arc<str>),
 }
 
@@ -230,20 +225,16 @@ impl fmt::Debug for Func {
         match &self.0 {
             Callable::Closure { .. } => f.write_str("#<fn>"),
             Callable::Builtin(b) => write!(f, "#<builtin {}>", b.name()),
-            #[cfg(feature = "io")]
             Callable::Command(name) => write!(f, "#<command {name}>"),
-            #[cfg(feature = "pipe")]
             Callable::PipeSource(name) => write!(f, "#<pipe-source {name}>"),
         }
     }
 }
 
 /// A pure, inert stream pipeline blueprint value (`(pipe T)`).
-#[cfg(feature = "pipe")]
 #[derive(Clone, PartialEq)]
 pub struct Pipe(pub Arc<PipeVal>);
 
-#[cfg(feature = "pipe")]
 impl fmt::Debug for Pipe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("#<pipe>")
@@ -252,7 +243,6 @@ impl fmt::Debug for Pipe {
 
 /// Where a [`PipeVal`] reads its elements from: a source, or a `merge` or
 /// `zip` combinator over other pipes.
-#[cfg(feature = "pipe")]
 #[derive(Clone)]
 pub enum PipeHead {
     FromList(ListVal),
@@ -267,7 +257,6 @@ pub enum PipeHead {
 
 /// One operator stage of a [`PipeVal`], applied to the elements the stages
 /// before it produce.
-#[cfg(feature = "pipe")]
 #[derive(Clone, PartialEq)]
 pub enum PipeStage {
     Map(Func),
@@ -291,7 +280,6 @@ pub enum PipeStage {
 /// [`PipeStage::fusable`]. This is the one definition of the fusable set:
 /// klisp's depth count and a host's lowering both read it, and a host that
 /// matches it exhaustively stops compiling when a fusable kind is added.
-#[cfg(feature = "pipe")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FusableStage<'a> {
     /// A `map` stage and its element function.
@@ -302,7 +290,6 @@ pub enum FusableStage<'a> {
     FilterMap(&'a Func),
 }
 
-#[cfg(feature = "pipe")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StageArg<'a> {
     Func(&'a Func),
@@ -310,7 +297,6 @@ pub(crate) enum StageArg<'a> {
     Int(i64),
 }
 
-#[cfg(feature = "pipe")]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum StageArgs<'a> {
     Zero,
@@ -318,7 +304,6 @@ pub(crate) enum StageArgs<'a> {
     Two([StageArg<'a>; 2]),
 }
 
-#[cfg(feature = "pipe")]
 impl<'a> StageArgs<'a> {
     pub(crate) fn as_slice(&self) -> &[StageArg<'a>] {
         match self {
@@ -329,7 +314,6 @@ impl<'a> StageArgs<'a> {
     }
 }
 
-#[cfg(feature = "pipe")]
 pub(crate) trait StageArgReader {
     type Error;
 
@@ -339,7 +323,6 @@ pub(crate) trait StageArgReader {
     fn finish(&mut self) -> Result<(), Self::Error>;
 }
 
-#[cfg(feature = "pipe")]
 impl PipeStage {
     /// This stage as a [`FusableStage`] when it joins a fused run, else
     /// `None`. A maximal run of consecutive fusable stages lowers to one
@@ -459,7 +442,6 @@ impl PipeStage {
 /// A linear run of lazy stream stages over a [`PipeHead`]: the AST inside a
 /// [`Pipe`]. Stages live on a shared, append-only chain, so appending is
 /// `O(1)` and pipes built from a common prefix share it.
-#[cfg(feature = "pipe")]
 #[derive(Clone)]
 pub struct PipeVal {
     head: Arc<PipeHead>,
@@ -476,22 +458,18 @@ pub struct PipeVal {
 /// while a pipe built apart with equal stages yields different ids. An id
 /// names its prefix only while a pipe holding the prefix is alive; once the
 /// prefix is freed, a new one may reuse the id. Its `Debug` output is opaque.
-#[cfg(feature = "pipe")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StagePrefixId(usize);
 
-#[cfg(feature = "pipe")]
 impl fmt::Debug for StagePrefixId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("StagePrefixId(..)")
     }
 }
 
-#[cfg(feature = "pipe")]
 #[derive(Clone, Default)]
 struct StageChain(Option<Arc<StageLink>>);
 
-#[cfg(feature = "pipe")]
 struct StageLink {
     prev: StageChain,
     stage: PipeStage,
@@ -500,7 +478,6 @@ struct StageLink {
     bytes: usize,
 }
 
-#[cfg(feature = "pipe")]
 impl StageChain {
     fn len(&self) -> usize {
         self.0.as_ref().map_or(0, |link| link.len)
@@ -534,7 +511,6 @@ impl StageChain {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl Drop for StageChain {
     fn drop(&mut self) {
         let mut next = self.0.take();
@@ -544,7 +520,6 @@ impl Drop for StageChain {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl Drop for PipeVal {
     /// Gives the head, when this pipe owns it alone, and the stages to the
     /// thread's drain, so pipes nested through heads, merge and zip inputs
@@ -556,7 +531,6 @@ impl Drop for PipeVal {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl PipeVal {
     fn take_parts(&mut self) -> Option<Orphans> {
         let head = Arc::get_mut(&mut self.head)
@@ -567,7 +541,6 @@ impl PipeVal {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl PipeHead {
     fn into_values(self, out: &mut Vec<Value>) {
         match self {
@@ -584,7 +557,6 @@ impl PipeHead {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl StageChain {
     fn into_values(mut self, out: &mut Vec<Value>) {
         let mut next = self.0.take();
@@ -614,7 +586,6 @@ impl StageChain {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl PartialEq for StageChain {
     fn eq(&self, other: &StageChain) -> bool {
         let (mut a, mut b) = (self.0.as_ref(), other.0.as_ref());
@@ -632,14 +603,12 @@ impl PartialEq for StageChain {
     }
 }
 
-#[cfg(feature = "pipe")]
 const WORD: usize = std::mem::size_of::<Value>();
 
 fn saturating_sum(parts: impl IntoIterator<Item = usize>) -> usize {
     parts.into_iter().fold(0, usize::saturating_add)
 }
 
-#[cfg(feature = "pipe")]
 impl PipeVal {
     /// A pipe with no stages reading from `head`.
     pub fn new(head: PipeHead) -> PipeVal {
@@ -832,12 +801,10 @@ impl PipeVal {
 
 /// A node's structural key: its head's id and its chain's id, both from
 /// [`NodeKeys`].
-#[cfg(feature = "pipe")]
 type NodeKey = (usize, usize);
 
 /// One structurally distinct pipe of a node table, its inputs named by their
 /// indices among the distinct pipes before it.
-#[cfg(feature = "pipe")]
 struct DistinctNode<'a> {
     pipe: &'a PipeVal,
     inputs: Vec<usize>,
@@ -851,7 +818,6 @@ struct DistinctNode<'a> {
 /// each link is rendered once and equal stage sequences share an id however
 /// they were allocated. The chain ids form a trie: each non-empty id names
 /// its parent id and one link that ends it.
-#[cfg(feature = "pipe")]
 #[derive(Default)]
 struct NodeKeys<'a> {
     head_by_address: HashMap<*const PipeHead, usize>,
@@ -861,13 +827,11 @@ struct NodeKeys<'a> {
     links: Vec<InternedLink<'a>>,
 }
 
-#[cfg(feature = "pipe")]
 struct InternedLink<'a> {
     parent: usize,
     link: &'a StageLink,
 }
 
-#[cfg(feature = "pipe")]
 impl<'a> NodeKeys<'a> {
     const EMPTY_CHAIN: usize = 0;
 
@@ -953,7 +917,6 @@ impl<'a> NodeKeys<'a> {
 /// Writes a node table: each point from [`NodeKeys::prefix_points`] once,
 /// as a chain over its head or as an extension of the nearest non-empty point
 /// it continues, emitted just before the first node that needs it.
-#[cfg(feature = "pipe")]
 struct PrefixTable<'k, 'a> {
     keys: &'k NodeKeys<'a>,
     points: HashSet<NodeKey>,
@@ -961,7 +924,6 @@ struct PrefixTable<'k, 'a> {
     nodes: Vec<PipeNode<'a>>,
 }
 
-#[cfg(feature = "pipe")]
 impl<'a> PrefixTable<'_, 'a> {
     fn emit(&mut self, head: &'a PipeHead, inputs: Vec<usize>, key: NodeKey) -> usize {
         let mut unwritten = Vec::new();
@@ -1014,7 +976,6 @@ impl<'a> PrefixTable<'_, 'a> {
 /// Structural equality that compares each pair of inputs once: a `merge` of
 /// one input with itself, nested n deep, compares in `O(n)` rather than
 /// `O(2^n)`, and nothing recurses per level.
-#[cfg(feature = "pipe")]
 impl PartialEq for PipeVal {
     fn eq(&self, other: &PipeVal) -> bool {
         PipeEqWalk::run(|walk| {
@@ -1026,7 +987,6 @@ impl PartialEq for PipeVal {
 
 /// Structural equality of heads, on the same walk as [`PipeVal`]'s, so
 /// inputs nested through `merge` and `zip` compare without recursing.
-#[cfg(feature = "pipe")]
 impl PartialEq for PipeHead {
     fn eq(&self, other: &PipeHead) -> bool {
         PipeEqWalk::run(|walk| walk.heads(self, other))
@@ -1035,13 +995,11 @@ impl PartialEq for PipeHead {
 
 /// The pipe pairs a pipe equality walk has still to compare, and the input
 /// pairs it has scheduled, so each pair of shared inputs is compared once.
-#[cfg(feature = "pipe")]
 struct PipeEqWalk<'a> {
     pending: Traversal<(&'a PipeVal, &'a PipeVal), Infallible>,
     scheduled: HashSet<(*const PipeVal, *const PipeVal)>,
 }
 
-#[cfg(feature = "pipe")]
 impl<'a> PipeEqWalk<'a> {
     /// Compares the pairs `start` schedules, and the input pairs each
     /// schedules in turn, until a difference or none is left.
@@ -1124,7 +1082,6 @@ impl<'a> PipeEqWalk<'a> {
     }
 }
 
-#[cfg(feature = "pipe")]
 pub(crate) enum PipeNode<'a> {
     Chain {
         head: &'a PipeHead,
@@ -1137,7 +1094,6 @@ pub(crate) enum PipeNode<'a> {
     },
 }
 
-#[cfg(feature = "pipe")]
 impl PipeHead {
     fn inputs(&self) -> impl DoubleEndedIterator<Item = &Arc<PipeVal>> {
         let (many, a, b): (&[Arc<PipeVal>], _, _) = match self {
@@ -1155,7 +1111,6 @@ impl PipeHead {
 }
 
 /// Stream terminal operation performing the `io` effect and yielded via [`crate::StepResult::Pipe`].
-#[cfg(feature = "pipe")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum PipeTerminal {
     Fold {
@@ -1230,7 +1185,6 @@ pub enum Value {
     /// structurally; cloning is O(1) via a single `Arc`.
     Variant(Arc<VariantVal>),
     Func(Func),
-    #[cfg(feature = "pipe")]
     Pipe(Pipe),
 }
 
@@ -1263,7 +1217,6 @@ impl Value {
     }
 
     /// Builds an inert stream pipeline value from a [`PipeVal`].
-    #[cfg(feature = "pipe")]
     pub fn pipe(pipe: PipeVal) -> Value {
         Value::Pipe(Pipe(Arc::new(pipe)))
     }
@@ -1391,7 +1344,6 @@ impl Value {
             Value::Option(_) => "option",
             Value::Variant(_) => "variant",
             Value::Func(_) => "function",
-            #[cfg(feature = "pipe")]
             Value::Pipe(_) => "pipe",
         }
     }
@@ -1473,7 +1425,6 @@ impl Value {
                     names.saturating_add(word)
                 })
             }
-            #[cfg(feature = "pipe")]
             Value::Pipe(pipe) => pipe.0.heap_bytes(),
             _ => 0,
         }
@@ -1550,7 +1501,6 @@ impl<'a> Iterator for Children<'a> {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn head_heap_bytes(head: &PipeHead) -> usize {
     let values =
         |items: &[Value]| saturating_sum(items.iter().map(|v| WORD.saturating_add(v.heap_bytes())));
@@ -1568,7 +1518,6 @@ fn head_heap_bytes(head: &PipeHead) -> usize {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn stage_heap_bytes(stage: &PipeStage) -> usize {
     match stage {
         PipeStage::Scan { init, .. } => (WORD * 3).saturating_add(init.heap_bytes()),
@@ -1621,7 +1570,6 @@ impl Value {
             Value::Variant(variant) => Arc::strong_count(variant) == 1,
             Value::Map(map) => !map.is_empty(),
             Value::Option(Some(inner)) => Arc::strong_count(inner) == 1,
-            #[cfg(feature = "pipe")]
             Value::Pipe(pipe) => Arc::strong_count(&pipe.0) == 1,
             _ => false,
         }
@@ -1655,7 +1603,6 @@ impl Value {
                 .and_then(|variant| variant.payload.take())
                 .filter(|payload| !payload.holds_no_values())
                 .map(Orphans::Value),
-            #[cfg(feature = "pipe")]
             Value::Pipe(pipe) => Arc::get_mut(&mut pipe.0).and_then(PipeVal::take_parts),
             _ => None,
         }
@@ -1926,7 +1873,7 @@ fn write_char(f: &mut fmt::Formatter<'_>, c: char) -> fmt::Result {
     }
 }
 
-#[cfg(all(test, feature = "pipe"))]
+#[cfg(test)]
 mod pipe_drop_tests {
     use super::*;
 

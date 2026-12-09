@@ -13,8 +13,7 @@
 #include <utility>
 #include <vector>
 
-#if defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_MACROS) && \
-    defined(KLISP_FEATURE_MODULES) && defined(KLISP_FEATURE_INCLUDE)
+#if defined(KLISP_FEATURE_MODULES) && defined(KLISP_FEATURE_INCLUDE)
 
 namespace {
 

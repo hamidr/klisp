@@ -2,7 +2,6 @@ use crate::diag::Diagnostic;
 use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{DropDrain, Event, Traversal};
 use crate::typer::Inferred;
-#[cfg(feature = "pipe")]
 use crate::types::EffectRowId;
 use crate::types::{TypeArena, TypeId, TypeNode};
 use crate::value::{Key, Value};
@@ -12,7 +11,6 @@ use std::fmt;
 
 mod render;
 
-#[cfg(feature = "io")]
 pub(crate) use render::debug_boundary_into;
 
 /// Boundary scalar types allowed as map keys or set elements (`int`, `bool`, `text`).
@@ -33,7 +31,6 @@ impl KeyType {
         }
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn to_type_id(self) -> TypeId {
         match self {
             KeyType::Int => TypeId::INT,
@@ -103,7 +100,6 @@ pub enum BoundaryType {
         name: String,
         variants: BTreeMap<String, Option<BoundaryType>>,
     },
-    #[cfg(feature = "pipe")]
     Pipe(Box<BoundaryType>),
 }
 
@@ -198,7 +194,6 @@ impl BoundaryType {
     fn has_children(&self) -> bool {
         match self {
             BoundaryType::Option(_) | BoundaryType::List(_) | BoundaryType::Map(_, _) => true,
-            #[cfg(feature = "pipe")]
             BoundaryType::Pipe(_) => true,
             BoundaryType::Tuple(items) => !items.is_empty(),
             BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => !fields.is_empty(),
@@ -228,7 +223,6 @@ impl BoundaryType {
                 let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
                 child.has_children().then_some(BoundaryOrphans::Node(child))
             }
-            #[cfg(feature = "pipe")]
             BoundaryType::Pipe(inner) => {
                 let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
                 child.has_children().then_some(BoundaryOrphans::Node(child))
@@ -260,7 +254,6 @@ enum BoundaryCloneExit {
         name: String,
         tags: Vec<(String, bool)>,
     },
-    #[cfg(feature = "pipe")]
     Pipe,
 }
 
@@ -331,7 +324,6 @@ impl BoundaryType {
                         });
                         walk.enter_all(variants.values().flatten());
                     }
-                    #[cfg(feature = "pipe")]
                     BoundaryType::Pipe(inner) => {
                         walk.exit(BoundaryCloneExit::Pipe);
                         walk.enter(inner);
@@ -377,7 +369,6 @@ impl BoundaryType {
                             }
                             BoundaryType::Enum { name, variants }
                         }
-                        #[cfg(feature = "pipe")]
                         BoundaryCloneExit::Pipe => {
                             BoundaryType::pipe(built.pop().expect("pipe elem"))
                         }
@@ -487,7 +478,6 @@ impl BoundaryType {
                         }
                     }
                 }
-                #[cfg(feature = "pipe")]
                 (BoundaryType::Pipe(x), BoundaryType::Pipe(y)) => {
                     walk.enter((x, y));
                 }
@@ -514,7 +504,6 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
         | Value::Unit
         | Value::Option(None) => true,
         Value::Char(_) | Value::Func(_) => false,
-        #[cfg(feature = "pipe")]
         Value::Pipe(_) => false,
         _ => is_boundary_value_compound(v),
     }
@@ -572,7 +561,6 @@ fn is_boundary_value_compound(v: &Value) -> bool {
                 }
             }
             Value::Char(_) | Value::Func(_) => return false,
-            #[cfg(feature = "pipe")]
             Value::Pipe(_) => return false,
         }
     }
@@ -698,7 +686,6 @@ impl BoundaryType {
     }
 
     /// Builds a stream pipeline boundary type `(pipe elem)`.
-    #[cfg(feature = "pipe")]
     pub fn pipe(elem: BoundaryType) -> Self {
         BoundaryType::Pipe(Box::new(elem))
     }
@@ -718,7 +705,6 @@ impl BoundaryType {
             | BoundaryType::Text
             | BoundaryType::Unit
             | BoundaryType::Set(_) => false,
-            #[cfg(feature = "pipe")]
             BoundaryType::Pipe(_) => true,
             _ => self.contains_pipe_compound(),
         }
@@ -750,7 +736,6 @@ impl BoundaryType {
                 BoundaryType::Enum { variants, .. } => {
                     walk.enter_all(variants.values().flatten());
                 }
-                #[cfg(feature = "pipe")]
                 BoundaryType::Pipe(_) => return true,
             }
         }
@@ -796,7 +781,6 @@ impl BoundaryType {
                 BoundaryType::Enum { variants, .. } => {
                     walk.enter_all(variants.values().flatten());
                 }
-                #[cfg(feature = "pipe")]
                 BoundaryType::Pipe(elem) => walk.enter(elem),
             }
         }
@@ -813,7 +797,6 @@ impl BoundaryType {
             | (BoundaryType::Text, Value::Text(_))
             | (BoundaryType::Unit, Value::Unit)
             | (BoundaryType::Option(_), Value::Option(None)) => true,
-            #[cfg(feature = "pipe")]
             (BoundaryType::Pipe(_), Value::Pipe(_)) => true,
             (
                 BoundaryType::Int
@@ -905,7 +888,6 @@ impl BoundaryType {
                         _ => return false,
                     }
                 }
-                #[cfg(feature = "pipe")]
                 (BoundaryType::Pipe(_), Value::Pipe(_)) => {}
                 _ => return false,
             }
@@ -913,7 +895,6 @@ impl BoundaryType {
         true
     }
 
-    #[cfg(feature = "io")]
     #[inline]
     pub(crate) fn to_type_id(&self, arena: &mut TypeArena) -> TypeId {
         match self {
@@ -927,7 +908,6 @@ impl BoundaryType {
         }
     }
 
-    #[cfg(feature = "io")]
     #[inline(never)]
     fn to_type_id_compound(&self, arena: &mut TypeArena) -> TypeId {
         enum Exit {
@@ -940,7 +920,6 @@ impl BoundaryType {
                 name: crate::types::NameId,
                 tags: Vec<(crate::types::NameId, bool)>,
             },
-            #[cfg(feature = "pipe")]
             Pipe,
         }
 
@@ -994,7 +973,6 @@ impl BoundaryType {
                         });
                         walk.enter_all(variants.values().flatten());
                     }
-                    #[cfg(feature = "pipe")]
                     BoundaryType::Pipe(elem) => {
                         walk.exit(Exit::Pipe);
                         walk.enter(elem);
@@ -1034,7 +1012,6 @@ impl BoundaryType {
                             }
                             arena.intern_enum_sorted(name, &variants)
                         }
-                        #[cfg(feature = "pipe")]
                         Exit::Pipe => {
                             let elem = built.pop().expect("pipe elem");
                             arena.intern_pipe(elem, EffectRowId::PURE)
@@ -1084,7 +1061,6 @@ impl BoundaryType {
                 name: String,
                 tags: Vec<(String, bool)>,
             },
-            #[cfg(feature = "pipe")]
             Pipe,
         }
 
@@ -1159,7 +1135,6 @@ impl BoundaryType {
                             (p != u32::MAX).then_some((TypeId(p), Position::Return))
                         }));
                     }
-                    #[cfg(feature = "pipe")]
                     TypeNode::Pipe(elem, _) => {
                         walk.exit(Exit::Pipe);
                         walk.enter((elem, cur_pos));
@@ -1207,7 +1182,6 @@ impl BoundaryType {
                             }
                             BoundaryType::Enum { name, variants }
                         }
-                        #[cfg(feature = "pipe")]
                         Exit::Pipe => BoundaryType::pipe(built.pop().expect("pipe elem")),
                     };
                     built.push(node);
@@ -1845,7 +1819,6 @@ mod tests {
         );
         assert!(!open_ty.matches_value(&Value::record(func_extra_rec)));
 
-        #[cfg(feature = "pipe")]
         {
             let mut pipe_extra_rec = BTreeMap::new();
             pipe_extra_rec.insert(Arc::from("email"), Value::text("a@b.c"));
@@ -1973,7 +1946,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_pipe_param_and_return_when_declared_then_signature_and_artifact_work() {
         let f_stream = declare("inc_pipe", "(fn [s] (pipe/map s (fn [x] (+ x 1))))")
@@ -2090,7 +2062,6 @@ mod tests {
             KeyType::from_type_id(&arena, enum_id),
             Err(BoundaryReject::Unsupported)
         );
-        #[cfg(feature = "io")]
         assert_eq!(event_ty.to_type_id(&mut arena), enum_id);
     }
 }

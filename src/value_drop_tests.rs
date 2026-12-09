@@ -1,5 +1,4 @@
 use crate::value::{Callable, Func, Key, ListVal, Value};
-#[cfg(feature = "pipe")]
 use crate::value::{PipeHead, PipeStage, PipeVal};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,21 +35,13 @@ pub(crate) enum Kind {
     Option,
     Variant,
     Closure,
-    #[cfg(feature = "pipe")]
     PipeOnce,
-    #[cfg(feature = "pipe")]
     PipeStage,
-    #[cfg(feature = "pipe")]
     PipeMerge,
-    #[cfg(feature = "pipe")]
     PipeZip,
-    #[cfg(feature = "pipe")]
     PipeSource,
-    #[cfg(feature = "pipe")]
     PipeIterate,
-    #[cfg(feature = "pipe")]
     PipeUnfold,
-    #[cfg(feature = "pipe")]
     PipeScan,
 }
 
@@ -63,21 +54,13 @@ const EVERY_KIND: &[Kind] = &[
     Kind::Option,
     Kind::Variant,
     Kind::Closure,
-    #[cfg(feature = "pipe")]
     Kind::PipeOnce,
-    #[cfg(feature = "pipe")]
     Kind::PipeStage,
-    #[cfg(feature = "pipe")]
     Kind::PipeMerge,
-    #[cfg(feature = "pipe")]
     Kind::PipeZip,
-    #[cfg(feature = "pipe")]
     Kind::PipeSource,
-    #[cfg(feature = "pipe")]
     Kind::PipeIterate,
-    #[cfg(feature = "pipe")]
     Kind::PipeUnfold,
-    #[cfg(feature = "pipe")]
     Kind::PipeScan,
 ];
 
@@ -104,13 +87,10 @@ fn wrap(kind: Kind, inner: Value, names: &Names) -> Value {
         Kind::Option => Value::some(inner),
         Kind::Variant => Value::variant(names.enum_name.clone(), names.tag.clone(), Some(inner)),
         Kind::Closure => Value::Func(closure(vec![inner])),
-        #[cfg(feature = "pipe")]
         Kind::PipeOnce => Value::pipe(PipeVal::new(PipeHead::Once(inner))),
-        #[cfg(feature = "pipe")]
         Kind::PipeStage => {
             Value::pipe(PipeVal::new(PipeHead::Empty).append(PipeStage::Map(closure(vec![inner]))))
         }
-        #[cfg(feature = "pipe")]
         Kind::PipeMerge => {
             let once = PipeVal::new(PipeHead::Once(inner));
             let other = PipeVal::new(PipeHead::Empty);
@@ -119,27 +99,22 @@ fn wrap(kind: Kind, inner: Value, names: &Names) -> Value {
                 Arc::new(other),
             ])))
         }
-        #[cfg(feature = "pipe")]
         Kind::PipeZip => Value::pipe(PipeVal::new(PipeHead::Zip(
             Arc::new(PipeVal::new(PipeHead::Empty)),
             Arc::new(PipeVal::new(PipeHead::Once(inner))),
         ))),
-        #[cfg(feature = "pipe")]
         Kind::PipeSource => Value::pipe(PipeVal::new(PipeHead::Source {
             name: names.field.clone(),
             args: vec![Value::Int(0), inner],
         })),
-        #[cfg(feature = "pipe")]
         Kind::PipeIterate => Value::pipe(PipeVal::new(PipeHead::Iterate {
             init: inner,
             step: closure(Vec::new()),
         })),
-        #[cfg(feature = "pipe")]
         Kind::PipeUnfold => Value::pipe(PipeVal::new(PipeHead::Unfold {
             seed: Value::Int(0),
             step: closure(vec![inner]),
         })),
-        #[cfg(feature = "pipe")]
         Kind::PipeScan => Value::pipe(PipeVal::new(PipeHead::Empty).append(PipeStage::Scan {
             init: inner,
             step: closure(Vec::new()),
@@ -229,56 +204,48 @@ fn given_closures_capturing_closures_a_million_deep_when_dropped_on_a_256_kib_th
     assert_nested_value_frees_every_level(Kind::Closure, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_once_pipes_nested_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeOnce, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipe_stages_capturing_pipes_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeStage, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_merge_pipes_nested_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeMerge, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_zip_pipes_nested_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeZip, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_source_pipe_args_nested_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeSource, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_iterate_pipe_seeds_nested_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeIterate, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_unfold_steps_capturing_pipes_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {
     assert_nested_value_frees_every_level(Kind::PipeUnfold, DEEP);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_scan_stage_seeds_nested_a_million_deep_when_dropped_on_a_256_kib_thread_then_every_level_is_freed(
 ) {

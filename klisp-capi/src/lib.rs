@@ -18,9 +18,7 @@ mod dialect_set;
 mod error;
 mod guard;
 mod handle;
-#[cfg(feature = "io")]
 mod io_cache;
-#[cfg(feature = "io")]
 mod journal;
 mod limits;
 #[cfg(feature = "include")]
@@ -29,15 +27,11 @@ mod loader;
 mod module;
 mod names;
 mod out;
-#[cfg(feature = "pipe")]
 mod pipe;
-#[cfg(feature = "pipe")]
 mod pipe_exec;
 mod signature;
 mod status;
-#[cfg(feature = "io")]
 mod step;
-#[cfg(feature = "io")]
 mod step_outcome;
 mod string;
 mod string_list;
@@ -58,8 +52,7 @@ pub use artifact::{
 };
 pub use build_info::{
     KLISP_ABI_VERSION, KLISP_FEATURE_BIT_FS_LOADER, KLISP_FEATURE_BIT_INCLUDE,
-    KLISP_FEATURE_BIT_IO, KLISP_FEATURE_BIT_MACROS, KLISP_FEATURE_BIT_MODULES,
-    KLISP_FEATURE_BIT_PIPE, KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES,
+    KLISP_FEATURE_BIT_MODULES, KLISP_MIN_STACK_ASAN_MULTIPLIER, KLISP_MIN_STACK_BYTES,
     KLISP_MIN_STACK_DEBUG_MULTIPLIER, klisp_abi_version, klisp_features,
 };
 pub use call::klisp_compiled_fn_call;
@@ -75,17 +68,13 @@ pub use dialect::{
     klisp_dialect_builder_new, klisp_dialect_clone, klisp_dialect_free,
     klisp_dialect_get_source_limits, klisp_dialect_get_type_limits,
 };
-#[cfg(feature = "macros")]
 pub use dialect::{klisp_dialect_get_expansion_limits, klisp_dialect_get_user_macros_forbidden};
-#[cfg(feature = "io")]
 pub use dialect_set::klisp_dialect_builder_add_command;
-#[cfg(all(feature = "macros", feature = "modules"))]
+#[cfg(feature = "modules")]
 pub use dialect_set::klisp_dialect_builder_add_module_prelude;
-#[cfg(feature = "pipe")]
 pub use dialect_set::klisp_dialect_builder_add_pipe_source;
 #[cfg(feature = "fs-loader")]
 pub use dialect_set::klisp_dialect_builder_set_fs_loader;
-#[cfg(feature = "macros")]
 pub use dialect_set::{
     KLISP_DEFAULT_MAX_EXPANSION_DEPTH, KLISP_DEFAULT_MAX_EXPANSION_NODES,
     klisp_dialect_builder_add_core_prelude, klisp_dialect_builder_add_prelude,
@@ -108,12 +97,10 @@ pub use error::{
     klisp_error_get_kind, klisp_error_get_message, klisp_error_get_position,
     klisp_error_get_source, klisp_error_kind,
 };
-#[cfg(feature = "io")]
 pub use io_cache::{
     klisp_io_cache, klisp_io_cache_free, klisp_io_cache_from_text, klisp_io_cache_from_text_with,
     klisp_io_cache_new, klisp_io_cache_to_text,
 };
-#[cfg(feature = "io")]
 pub use journal::{
     klisp_journal, klisp_journal_free, klisp_journal_from_text, klisp_journal_from_text_with,
     klisp_journal_get_entry_arg, klisp_journal_get_entry_arg_count,
@@ -122,7 +109,6 @@ pub use journal::{
     klisp_journal_new, klisp_journal_push, klisp_journal_push_error, klisp_journal_push_failed,
     klisp_journal_to_text,
 };
-#[cfg(feature = "pipe")]
 pub use journal::{
     klisp_journal_push_pipe, klisp_journal_push_pipe_error, klisp_journal_push_pipe_failed,
 };
@@ -132,7 +118,6 @@ pub use limits::{
     klisp_limits_set_cancel, klisp_limits_set_fuel, klisp_limits_set_max_depth,
     klisp_limits_set_memory_cap,
 };
-#[cfg(feature = "io")]
 pub use limits::{KLISP_DEFAULT_MAX_STEPS, klisp_limits_set_max_steps};
 #[cfg(feature = "include")]
 pub use loader::{
@@ -146,7 +131,6 @@ pub use module::{
     klisp_module_get_function_name, klisp_module_get_name,
 };
 pub use names::{klisp_builtin_names, klisp_free_symbols, klisp_special_forms};
-#[cfg(feature = "pipe")]
 pub use pipe::{
     KLISP_PIPE_HEAD_KIND_EMPTY, KLISP_PIPE_HEAD_KIND_FROM_LIST, KLISP_PIPE_HEAD_KIND_INVALID,
     KLISP_PIPE_HEAD_KIND_ITERATE, KLISP_PIPE_HEAD_KIND_MERGE, KLISP_PIPE_HEAD_KIND_ONCE,
@@ -172,7 +156,6 @@ pub use pipe::{
     klisp_pipe_terminal_get_func, klisp_pipe_terminal_get_init, klisp_pipe_terminal_get_kind,
     klisp_pipe_terminal_get_pipe, klisp_pipe_terminal_kind,
 };
-#[cfg(feature = "pipe")]
 pub use pipe_exec::{
     klisp_compiled_fn_apply_func, klisp_compiled_fn_func_has_effects, klisp_compiled_fn_step_func,
 };
@@ -187,11 +170,9 @@ pub use status::{
     KLISP_STATUS_INVALID_ARGUMENT, KLISP_STATUS_JOURNAL_ERROR, KLISP_STATUS_OK, KLISP_STATUS_PANIC,
     KLISP_STATUS_VALUE_TEXT_ERROR, klisp_status,
 };
-#[cfg(feature = "io")]
 pub use step::{
     klisp_compiled_fn_step, klisp_compiled_fn_step_batch, klisp_compiled_fn_step_cached,
 };
-#[cfg(feature = "io")]
 pub use step_outcome::{
     KLISP_STEP_KIND_COMMAND, KLISP_STEP_KIND_COMMANDS, KLISP_STEP_KIND_DONE,
     KLISP_STEP_KIND_INVALID, KLISP_STEP_KIND_UNKNOWN, klisp_batch_step_outcome,
@@ -203,7 +184,6 @@ pub use step_outcome::{
     klisp_step_outcome_get_command_arg_count, klisp_step_outcome_get_command_index,
     klisp_step_outcome_get_command_name, klisp_step_outcome_get_kind, klisp_step_outcome_get_value,
 };
-#[cfg(feature = "pipe")]
 pub use step_outcome::{
     KLISP_STEP_KIND_PIPE, KLISP_STEP_KIND_PIPES, klisp_batch_step_outcome_get_pipe_count,
     klisp_batch_step_outcome_get_pipe_index, klisp_batch_step_outcome_get_pipe_terminal,
@@ -219,7 +199,6 @@ pub use syntax::{
     klisp_form_info_get_form_position, klisp_form_info_get_has_defsyntax, klisp_form_info_get_head,
     klisp_form_info_get_head_position, klisp_inspect_form, klisp_scan_balanced_form,
 };
-#[cfg(feature = "pipe")]
 pub use types::KLISP_TYPE_KIND_PIPE;
 pub use types::{
     KLISP_KEY_KIND_BOOL, KLISP_KEY_KIND_INT, KLISP_KEY_KIND_INVALID, KLISP_KEY_KIND_TEXT,
@@ -236,7 +215,6 @@ pub use types_get::{
     klisp_type_get_item, klisp_type_get_key_kind, klisp_type_get_length, klisp_type_get_payload,
     klisp_type_get_tag, klisp_type_get_value,
 };
-#[cfg(feature = "pipe")]
 pub use types_new::klisp_type_new_pipe;
 pub use types_new::{
     klisp_type_new_any, klisp_type_new_any_record, klisp_type_new_bool, klisp_type_new_enum,
@@ -244,7 +222,6 @@ pub use types_new::{
     klisp_type_new_open_record, klisp_type_new_option, klisp_type_new_record, klisp_type_new_set,
     klisp_type_new_text, klisp_type_new_tuple, klisp_type_new_unit,
 };
-#[cfg(feature = "pipe")]
 pub use value::KLISP_VALUE_KIND_PIPE;
 pub use value::{
     KLISP_VALUE_KIND_BOOL, KLISP_VALUE_KIND_CHAR, KLISP_VALUE_KIND_FLOAT, KLISP_VALUE_KIND_INT,
@@ -257,7 +234,6 @@ pub use value_edn::{
     KLISP_DEFAULT_MAX_NESTING, KLISP_DEFAULT_MAX_SOURCE_BYTES, klisp_value_from_edn,
     klisp_value_from_edn_with, klisp_value_to_edn,
 };
-#[cfg(feature = "pipe")]
 pub use value_get::klisp_value_get_pipe;
 pub use value_get::{
     klisp_value_get_bool, klisp_value_get_char, klisp_value_get_entry, klisp_value_get_enum_name,
@@ -266,7 +242,6 @@ pub use value_get::{
     klisp_value_get_item, klisp_value_get_length, klisp_value_get_payload, klisp_value_get_some,
     klisp_value_get_tag, klisp_value_get_text,
 };
-#[cfg(feature = "pipe")]
 pub use value_new::klisp_value_new_pipe;
 pub use value_new::{
     klisp_value_new_bool, klisp_value_new_char, klisp_value_new_float, klisp_value_new_int,

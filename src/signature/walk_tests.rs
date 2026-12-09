@@ -20,7 +20,6 @@ enum Kind {
     Record,
     OpenRecord,
     Enum,
-    #[cfg(feature = "pipe")]
     Pipe,
 }
 
@@ -32,7 +31,6 @@ const EVERY_KIND: &[Kind] = &[
     Kind::Record,
     Kind::OpenRecord,
     Kind::Enum,
-    #[cfg(feature = "pipe")]
     Kind::Pipe,
 ];
 
@@ -43,7 +41,6 @@ const DISPLAY_KINDS: &[Kind] = &[
     Kind::Map,
     Kind::Record,
     Kind::OpenRecord,
-    #[cfg(feature = "pipe")]
     Kind::Pipe,
 ];
 
@@ -80,7 +77,6 @@ fn wrap_type(kind: Kind, inner: BoundaryType) -> BoundaryType {
         Kind::Enum => {
             BoundaryType::enum_type("E", BTreeMap::from([("V".to_string(), Some(inner))]))
         }
-        #[cfg(feature = "pipe")]
         Kind::Pipe => BoundaryType::pipe(inner),
     }
 }
@@ -97,7 +93,6 @@ fn wrap_value(kind: Kind, inner: Value) -> Value {
             (Arc::from("extra"), Value::Int(9)),
         ])),
         Kind::Enum => Value::variant("E", "V", Some(inner)),
-        #[cfg(feature = "pipe")]
         Kind::Pipe => unreachable!("pipe value not used in match_kind"),
     }
 }
@@ -119,7 +114,6 @@ fn display_forms(kind: Kind) -> (&'static str, &'static str) {
         Kind::Record => ("{:a ", "}"),
         Kind::OpenRecord => ("{:a ", ", ...}"),
         Kind::Enum => ("E", ""),
-        #[cfg(feature = "pipe")]
         Kind::Pipe => ("(pipe ", ")"),
     }
 }
@@ -133,7 +127,6 @@ fn debug_forms(kind: Kind) -> (&'static str, &'static str) {
         Kind::Record => ("Record({\"a\": ", "})"),
         Kind::OpenRecord => ("OpenRecord({\"a\": ", "})"),
         Kind::Enum => ("Enum { name: \"E\", variants: {\"V\": Some(", ")} }"),
-        #[cfg(feature = "pipe")]
         Kind::Pipe => ("Pipe(", ")"),
     }
 }
@@ -290,7 +283,6 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             name: String,
             variants: BTreeMap<String, Option<Mirror>>,
         },
-        #[cfg(feature = "pipe")]
         Pipe(Box<Mirror>),
     }
 
@@ -325,7 +317,6 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
                     .map(|(k, v)| (k.clone(), v.as_ref().map(to_mirror)))
                     .collect(),
             },
-            #[cfg(feature = "pipe")]
             BoundaryType::Pipe(inner) => Mirror::Pipe(Box::new(to_mirror(inner))),
         }
     }
@@ -358,7 +349,6 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
                 ),
             )])),
         ),
-        #[cfg(feature = "pipe")]
         ("j".to_string(), BoundaryType::pipe(BoundaryType::Text)),
     ]));
 

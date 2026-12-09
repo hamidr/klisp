@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 004
 
-**Next ADR number:** 034
+**Next ADR number:** 035
 
 ## PRDs
 
@@ -53,3 +53,4 @@ document, then regenerate.
 | [ADR-031](architecture/ADR-031-c-abi-and-cpp-wrapper-for-non-rust-hosts.md) | C ABI and header-only C++ wrapper for non-Rust hosts | implementing | 16/27 | ADR-004, ADR-005, ADR-006, ADR-008, ADR-022, ADR-029 | Add a klisp-capi crate exposing a stable-per-version C ABI plus a header-only C++17 wrapper for non-Rust hosts |  |
 | [ADR-032](architecture/ADR-032-stack-safe-compilation-with-interned-types.md) | Stack-safe klisp with arena compiler structures, interned types and classified call-graph cycles | implemented | 33/33 | ADR-003, ADR-014, ADR-018, ADR-022, ADR-031 | Move compiler trees to arenas, intern types, walk public trees on one engine, classify the remaining cycles |  |
 | [ADR-033](architecture/ADR-033-pipe-blueprint-and-callback-c-abi.md) | Optional pipe blueprint and callback FFI in klisp-capi | implemented | 10/10 | ADR-009, ADR-011, ADR-031 | Expose pipe blueprints, terminals, and Func callbacks behind an optional pipe feature in klisp-capi without Tokio |  |
+| [ADR-034](architecture/ADR-034-promote-io-macros-and-pipe-to-core.md) | Promote io, macros, and pipe to unconditional core features | implemented | 8/8 | ADR-004, ADR-031, ADR-033 | Make io, macros, and pipe unconditional in klisp and klisp-capi, keeping only modules, include, and fs-loader gated |  |

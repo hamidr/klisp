@@ -220,7 +220,6 @@ fn expanded_preserves_all_literals_and_hints() {
     }
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn expanded_round_trip_io_action() {
     use crate::{BoundaryType, ChainLimits, CommandSig, CommandType, Journal};
@@ -424,7 +423,6 @@ fn standard_prelude_is_opt_in_and_loads_without_io() {
     assert_eq!(pinned.signature().to_string(), "(bool) -> bool");
 }
 
-#[cfg(feature = "io")]
 fn io_do_dialect() -> Dialect {
     use crate::{BoundaryType, CommandSig, CommandType};
     Dialect::new()
@@ -448,7 +446,6 @@ fn io_do_dialect() -> Dialect {
         ))
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn do_sequencing_with_direct_io_matches_nested_let_signature_and_steps() {
     use crate::{ChainLimits, Command, Journal, StepResult};
@@ -712,7 +709,6 @@ fn given_defsyntax_emitting_multiple_partials_with_different_arities_when_compil
     assert_eq!(restored.call(&args, &limits).result.unwrap(), expected);
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn defsyntax_hygiene_with_record_patterns_and_command_type_record_io() {
     use crate::{BoundaryType, ChainLimits, Command, CommandSig, CommandType, Journal, StepResult};
@@ -1088,7 +1084,6 @@ fn given_module_def_shadowing_some_and_plus_when_calling_standard_prelude_macros
     );
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_caller_let_shadowing_builtins_when_calling_do_then_prelude_do_is_not_hijacked() {
     use crate::{ChainLimits, Journal, StepResult};

@@ -5,35 +5,27 @@ use crate::edn_codec::{
     decode_with, find_field, unescape_str, write_char, write_float, write_str, write_with, Build,
     DecodeWalk, Level, Read, ValueReader, ValueWriter,
 };
-#[cfg(feature = "io")]
 use crate::edn_codec::{open_value_text, read_edn_level, write_key, write_record_key, EdnDialect};
 use crate::eval::Program;
-#[cfg(feature = "io")]
 use crate::eval::{CallFrame, FinallyPending, HandlerFrame};
-#[cfg(feature = "io")]
 use crate::io::{CachedSnapshot, CommandSig, CommandType, IoCache, Journal};
 use crate::signature::{BoundaryType, Effects, KeyType, Signature};
 use crate::stored_text::{read_stored_form, StoredForm, StoredTextError};
 use crate::syntax::SourceLimits;
 use crate::value::Value;
-#[cfg(feature = "io")]
 use crate::value::{Callable, Func};
-#[cfg(feature = "io")]
 use crate::value::{Children, Key};
-#[cfg(feature = "pipe")]
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
 };
 use crate::CompiledFn;
 use clojure_reader::parse::{Node, NodeKind};
 use std::collections::BTreeMap;
-#[cfg(feature = "pipe")]
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 const ARTIFACT_VERSION: i64 = 3;
-#[cfg(feature = "io")]
 const CACHE_VERSION: i64 = 2;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
@@ -98,7 +90,6 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     }
     out.push_str("]}");
     out.push('}');
-    #[cfg(feature = "io")]
     {
         out.push_str(" :commands [");
         for (i, cmd) in f.program.commands.iter().enumerate() {
@@ -109,7 +100,6 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
         }
         out.push(']');
     }
-    #[cfg(feature = "pipe")]
     if !f.program.pipe_sources.is_empty() {
         out.push_str(" :pipe_sources [");
         for (i, src) in f.program.pipe_sources.iter().enumerate() {
@@ -230,7 +220,6 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                         stack.push(Task::Variant(tag, payload.as_ref(), i > 0));
                     }
                 }
-                #[cfg(feature = "pipe")]
                 BoundaryType::Pipe(elem) => {
                     out.push_str("[\"pipe\" ");
                     stack.push(Task::Lit("]"));
@@ -241,7 +230,6 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
     }
 }
 
-#[cfg(feature = "io")]
 fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
     out.push_str("{:name ");
     write_str(out, &sig.name);
@@ -257,7 +245,6 @@ fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
     out.push('}');
 }
 
-#[cfg(feature = "io")]
 fn write_cmd_type(out: &mut String, ty: &CommandType) {
     enum Task<'a> {
         Type(&'a CommandType),
@@ -336,7 +323,6 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
     }
 }
 
-#[cfg(feature = "io")]
 pub(crate) fn chunks_text(chunks: &[Chunk]) -> String {
     let mut out = String::new();
     out.push('[');
@@ -350,7 +336,6 @@ pub(crate) fn chunks_text(chunks: &[Chunk]) -> String {
     out
 }
 
-#[cfg(feature = "io")]
 pub(crate) fn chunks_digest(chunks: &[Chunk]) -> i64 {
     let text = chunks_text(chunks);
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -444,13 +429,11 @@ fn write_op(out: &mut String, op: &Op) {
             write_str(out, b.name());
             out.push(']');
         }
-        #[cfg(feature = "io")]
         Op::LoadCommand(name) => {
             out.push_str("[\"load_command\" ");
             write_str(out, name);
             out.push(']');
         }
-        #[cfg(feature = "pipe")]
         Op::LoadPipeSource(name) => {
             out.push_str("[\"load_pipe_source\" ");
             write_str(out, name);
@@ -718,7 +701,6 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
     }
 }
 
-#[cfg(feature = "io")]
 pub(crate) fn cache_to_text(cache: &IoCache) -> String {
     let mut out = String::new();
     out.push_str("{:version ");
@@ -738,7 +720,6 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
             }
             out.push_str("] :journal ");
             out.push_str(&snap.journal.to_text());
-            #[cfg(feature = "pipe")]
             match &snap.pending_pipe {
                 Some(term) => {
                     out.push_str(" :pending_pipe ");
@@ -746,8 +727,6 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
                 }
                 None => write_pending_command(&mut out, snap),
             }
-            #[cfg(not(feature = "pipe"))]
-            write_pending_command(&mut out, snap);
             out.push_str(" :frames [");
             for (i, f) in snap.frames.iter().enumerate() {
                 if i > 0 {
@@ -769,7 +748,6 @@ pub(crate) fn cache_to_text(cache: &IoCache) -> String {
     out
 }
 
-#[cfg(feature = "io")]
 fn write_pending_command(out: &mut String, snap: &CachedSnapshot) {
     out.push_str(" :pending_name ");
     write_str(out, &snap.pending_name);
@@ -783,7 +761,6 @@ fn write_pending_command(out: &mut String, snap: &CachedSnapshot) {
     out.push(']');
 }
 
-#[cfg(feature = "io")]
 fn write_handler_frame(out: &mut String, h: &HandlerFrame) {
     match h {
         HandlerFrame::Recover {
@@ -828,7 +805,6 @@ fn write_handler_frame(out: &mut String, h: &HandlerFrame) {
     }
 }
 
-#[cfg(feature = "io")]
 fn write_call_frame(out: &mut String, frame: &CallFrame) {
     match frame {
         CallFrame::Bytecode {
@@ -1012,14 +988,12 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
     }
 }
 
-#[cfg(feature = "io")]
 fn write_closure_head(out: &mut String, chunk_id: u32) {
     out.push_str("[\"closure\" ");
     out.push_str(&chunk_id.to_string());
     out.push_str(" [");
 }
 
-#[cfg(feature = "pipe")]
 fn write_func_with_pipes(
     out: &mut String,
     func: &Func,
@@ -1040,14 +1014,12 @@ fn write_func_with_pipes(
     }
 }
 
-#[cfg(feature = "pipe")]
 fn write_func(out: &mut String, func: &Func) {
     write_func_with_pipes(out, func, None);
 }
 
 /// Writes a function that holds no values: a builtin, a command or a pipe
 /// source.
-#[cfg(feature = "io")]
 fn write_named_func(out: &mut String, func: &Func) {
     match &func.0 {
         Callable::Closure { .. } => unreachable!("closures hold captured values"),
@@ -1056,13 +1028,11 @@ fn write_named_func(out: &mut String, func: &Func) {
             write_str(out, b.name());
             out.push(']');
         }
-        #[cfg(feature = "io")]
         Callable::Command(name) => {
             out.push_str("[\"command\" ");
             write_str(out, name);
             out.push(']');
         }
-        #[cfg(feature = "pipe")]
         Callable::PipeSource(name) => {
             out.push_str("[\"pipe_source\" ");
             write_str(out, name);
@@ -1071,13 +1041,11 @@ fn write_named_func(out: &mut String, func: &Func) {
     }
 }
 
-#[cfg(feature = "pipe")]
 struct PipeFormCache {
     heads: HashMap<*const PipeHead, String>,
     stages: HashMap<*const PipeStage, String>,
 }
 
-#[cfg(feature = "pipe")]
 fn scan_value_pipes<'a>(roots: impl IntoIterator<Item = &'a Value>, out: &mut Vec<&'a PipeVal>) {
     let mut stack: Vec<&'a Value> = roots.into_iter().collect();
     while let Some(v) = stack.pop() {
@@ -1097,7 +1065,6 @@ fn scan_value_pipes<'a>(roots: impl IntoIterator<Item = &'a Value>, out: &mut Ve
     }
 }
 
-#[cfg(feature = "pipe")]
 fn direct_child_pipes(pipe: &PipeVal) -> Vec<&PipeVal> {
     let mut child_pipes = Vec::new();
     let (heads, stages) = pipe.unique_parts();
@@ -1131,7 +1098,6 @@ fn direct_child_pipes(pipe: &PipeVal) -> Vec<&PipeVal> {
     child_pipes
 }
 
-#[cfg(feature = "pipe")]
 fn serialize_nested_pipes(root: &PipeVal) -> HashMap<*const PipeVal, String> {
     let mut cache: HashMap<*const PipeVal, String> = HashMap::new();
     let mut stack: Vec<(&PipeVal, bool)> = direct_child_pipes(root)
@@ -1159,13 +1125,11 @@ fn serialize_nested_pipes(root: &PipeVal) -> HashMap<*const PipeVal, String> {
     cache
 }
 
-#[cfg(feature = "pipe")]
 fn write_pipe_val(out: &mut String, pipe: &PipeVal) {
     let cache = serialize_nested_pipes(pipe);
     write_pipe_val_with_cache(out, pipe, &cache);
 }
 
-#[cfg(feature = "pipe")]
 fn write_pipe_val_with_cache(
     out: &mut String,
     pipe: &PipeVal,
@@ -1203,7 +1167,6 @@ fn write_pipe_val_with_cache(
     out.push(']');
 }
 
-#[cfg(feature = "pipe")]
 pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
     let cache = serialize_nested_pipes(pipe);
     pipe.node_table(
@@ -1220,7 +1183,6 @@ pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
     )
 }
 
-#[cfg(feature = "pipe")]
 fn write_cached_head(
     out: &mut String,
     head: &PipeHead,
@@ -1235,7 +1197,6 @@ fn write_cached_head(
     }
 }
 
-#[cfg(feature = "pipe")]
 fn write_pipe_node(
     out: &mut String,
     node: &PipeNode<'_>,
@@ -1280,7 +1241,6 @@ fn write_pipe_node(
     out.push_str("]]");
 }
 
-#[cfg(feature = "pipe")]
 fn write_pipe_stage(
     out: &mut String,
     stage: &PipeStage,
@@ -1300,7 +1260,6 @@ fn write_pipe_stage(
     out.push(']');
 }
 
-#[cfg(feature = "pipe")]
 fn write_node_indices(out: &mut String, indices: &[usize]) {
     for (i, index) in indices.iter().enumerate() {
         if i > 0 {
@@ -1310,7 +1269,6 @@ fn write_node_indices(out: &mut String, indices: &[usize]) {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn write_pipe_head(
     out: &mut String,
     head: &PipeHead,
@@ -1373,7 +1331,6 @@ fn write_pipe_head(
     }
 }
 
-#[cfg(feature = "pipe")]
 fn write_pipe_terminal(out: &mut String, term: &PipeTerminal) {
     match term {
         PipeTerminal::Fold { pipe, init, step } => {
@@ -1410,15 +1367,10 @@ fn write_pipe_terminal(out: &mut String, term: &PipeTerminal) {
     }
 }
 
-#[cfg(feature = "io")]
 fn write_rt_value(out: &mut String, v: &Value) {
-    #[cfg(feature = "pipe")]
     write_rt_value_with_pipes(out, v, None);
-    #[cfg(not(feature = "pipe"))]
-    write_with(out, v, &mut RuntimeText);
 }
 
-#[cfg(feature = "pipe")]
 fn write_rt_value_with_pipes(
     out: &mut String,
     v: &Value,
@@ -1429,15 +1381,10 @@ fn write_rt_value_with_pipes(
 
 /// The text form of runtime values in an IO cache: value text, with
 /// functions as `(func ...)` and pipes as `(pipe ...)`.
-#[cfg(all(feature = "io", feature = "pipe"))]
 struct RuntimeText<'p> {
     pipes: Option<&'p HashMap<*const PipeVal, String>>,
 }
 
-#[cfg(all(feature = "io", not(feature = "pipe")))]
-struct RuntimeText;
-
-#[cfg(all(feature = "io", feature = "pipe"))]
 impl<'a> ValueWriter<'a> for RuntimeText<'_> {
     fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
         match v {
@@ -1466,38 +1413,6 @@ impl<'a> ValueWriter<'a> for RuntimeText<'_> {
                 } else {
                     write_pipe_val(out, &pipe.0);
                 }
-                out.push(')');
-                None
-            }
-            _ => open_value_text(out, v),
-        }
-    }
-
-    fn entry_key(&mut self, out: &mut String, key: &Key) {
-        write_key(out, key);
-    }
-
-    fn field_name(&mut self, out: &mut String, name: &str) {
-        write_record_key(out, name);
-    }
-}
-
-#[cfg(all(feature = "io", not(feature = "pipe")))]
-impl<'a> ValueWriter<'a> for RuntimeText {
-    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
-        match v {
-            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
-                out.push_str("(func ");
-                write_closure_head(out, *chunk_id);
-                Some(Level {
-                    children: Children::Items(captures.iter()),
-                    close: "]])",
-                    spaced: false,
-                })
-            }
-            Value::Func(func) => {
-                out.push_str("(func ");
-                write_named_func(out, func);
                 out.push(')');
                 None
             }
@@ -1624,7 +1539,6 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
             name: String,
             variants: Vec<(String, bool)>,
         },
-        #[cfg(feature = "pipe")]
         FinishPipe,
     }
 
@@ -1781,7 +1695,6 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                                 stack.push(Task::Enter(sub));
                             }
                         }
-                        #[cfg(feature = "pipe")]
                         "pipe" if items.len() == 2 => {
                             stack.push(Task::FinishPipe);
                             stack.push(Task::Enter(&items[1]));
@@ -1879,7 +1792,6 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                     flags,
                 ));
             }
-            #[cfg(feature = "pipe")]
             Task::FinishPipe => {
                 let (elem, flags) = results.pop().expect("pipe elem");
                 results.push((BoundaryType::pipe(elem), flags | HAS_PIPE));
@@ -2002,7 +1914,6 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         None => Effects::default(),
     };
 
-    #[cfg(feature = "io")]
     let commands = {
         let mut cmds = Vec::new();
         if let Some(Node {
@@ -2017,7 +1928,6 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         cmds
     };
 
-    #[cfg(feature = "pipe")]
     let pipe_sources = {
         let mut srcs = Vec::new();
         if let Some(Node {
@@ -2053,9 +1963,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         Arc::from(name.as_str()),
         Arc::new(chunks),
         entry_chunk,
-        #[cfg(feature = "io")]
         commands,
-        #[cfg(feature = "pipe")]
         pipe_sources,
     );
     let signature = Signature {
@@ -2071,7 +1979,6 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     })
 }
 
-#[cfg(feature = "io")]
 fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -2103,7 +2010,6 @@ fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> 
     Ok(sig)
 }
 
-#[cfg(feature = "io")]
 fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
     enum Task<'a> {
         Enter(&'a Node<'a>),
@@ -2700,7 +2606,6 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             };
             Ok(Op::LoadBuiltin(b))
         }
-        #[cfg(feature = "io")]
         (
             "load_command",
             [_, Node {
@@ -2708,7 +2613,6 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 ..
             }],
         ) => Ok(Op::LoadCommand(Arc::from(decode_esc(s)?))),
-        #[cfg(feature = "pipe")]
         (
             "load_pipe_source",
             [_, Node {
@@ -3286,11 +3190,9 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::MakeClosure { .. } => {
                 height += 1;
             }
-            #[cfg(feature = "io")]
             Op::LoadCommand(_) => {
                 height += 1;
             }
-            #[cfg(feature = "pipe")]
             Op::LoadPipeSource(_) => {
                 height += 1;
             }
@@ -3469,28 +3371,16 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
     Ok(())
 }
 
-#[cfg(all(feature = "io", feature = "pipe"))]
 #[derive(Clone, Copy)]
 struct SnapshotDecoder<'p> {
     max_pipe_operators: usize,
     decoded_pipes: Option<&'p HashMap<usize, Arc<PipeVal>>>,
 }
 
-#[cfg(all(feature = "io", not(feature = "pipe")))]
-#[derive(Clone, Copy)]
-struct SnapshotDecoder<'p> {
-    _marker: std::marker::PhantomData<&'p ()>,
-}
-
-#[cfg(feature = "io")]
 pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCache, ArtifactError> {
     let decoder = SnapshotDecoder {
-        #[cfg(feature = "pipe")]
         max_pipe_operators: limits.max_pipe_operators,
-        #[cfg(feature = "pipe")]
         decoded_pipes: None,
-        #[cfg(not(feature = "pipe"))]
-        _marker: std::marker::PhantomData,
     };
     let root = parse_single_root(text, limits)?;
     let pairs = root_map(&root)?;
@@ -3533,30 +3423,18 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     let j_slice = &text[jnode.span.0.ptr..jnode.span.1.ptr];
     let journal = Journal::from_text_with(j_slice, limits)
         .map_err(|e| ArtifactError::InvalidFormat(format!("invalid snapshot journal: {e}")))?;
-    #[cfg(feature = "pipe")]
     let pending_pipe = match find_field(spairs, "pending_pipe") {
         Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => {
             Some(decoder.decode_pipe_terminal(pnode)?)
         }
         _ => None,
     };
-    #[cfg(feature = "pipe")]
     let (pending_name, pending_args) = match &pending_pipe {
         Some(term) => {
             let cmd = term.to_journal_command();
             (Arc::from(cmd.name), cmd.args)
         }
         None => decoder.decode_pending_command(spairs)?,
-    };
-    #[cfg(not(feature = "pipe"))]
-    let (pending_name, pending_args) = match find_field(spairs, "pending_pipe") {
-        Some(pnode) if !matches!(pnode.kind, NodeKind::Nil) => {
-            return Err(ArtifactError::InvalidFormat(
-                "snapshot is paused on a pipe terminal; enable the `pipe` feature to restore it"
-                    .to_string(),
-            ));
-        }
-        _ => decoder.decode_pending_command(spairs)?,
     };
     let Some(Node {
         kind: NodeKind::Vector(f_nodes, _),
@@ -3594,13 +3472,11 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
             stack,
             pending_name,
             pending_args,
-            #[cfg(feature = "pipe")]
             pending_pipe,
         }),
     })
 }
 
-#[cfg(feature = "io")]
 impl SnapshotDecoder<'_> {
     fn decode_pending_command(
         self,
@@ -3919,7 +3795,6 @@ impl SnapshotDecoder<'_> {
         }
     }
 
-    #[cfg(feature = "pipe")]
     fn decode_func(self, node: &Node) -> Result<Func, ArtifactError> {
         match self.func_form(node)? {
             FuncForm::Closure(chunk_id, capture_nodes) => {
@@ -3972,7 +3847,6 @@ impl SnapshotDecoder<'_> {
                 };
                 Ok(FuncForm::Whole(Func(Callable::Builtin(b))))
             }
-            #[cfg(feature = "io")]
             (
                 "command",
                 [_, Node {
@@ -3982,7 +3856,6 @@ impl SnapshotDecoder<'_> {
             ) => Ok(FuncForm::Whole(Func(Callable::Command(Arc::from(
                 decode_esc(s)?,
             ))))),
-            #[cfg(feature = "pipe")]
             (
                 "pipe_source",
                 [_, Node {
@@ -3997,7 +3870,6 @@ impl SnapshotDecoder<'_> {
     }
 }
 
-#[cfg(feature = "io")]
 fn decode_usize(node: &Node) -> Result<usize, ArtifactError> {
     let NodeKind::Int(n) = node.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -4007,7 +3879,6 @@ fn decode_usize(node: &Node) -> Result<usize, ArtifactError> {
     usize::try_from(n).map_err(|_| ArtifactError::InvalidFormat("usize out of range".to_string()))
 }
 
-#[cfg(feature = "io")]
 fn decode_pos(node: &Node) -> Result<Pos, ArtifactError> {
     let NodeKind::Vector(parts, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -4025,7 +3896,6 @@ fn decode_pos(node: &Node) -> Result<Pos, ArtifactError> {
     })
 }
 
-#[cfg(feature = "pipe")]
 fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
     let NodeKind::Int(n) = node.kind else {
         return Err(ArtifactError::InvalidFormat("expected int".to_string()));
@@ -4033,21 +3903,17 @@ fn decode_i64(node: &Node) -> Result<i64, ArtifactError> {
     Ok(n)
 }
 
-#[cfg(feature = "pipe")]
 type ResolveInput<'r> = dyn FnMut(&Node<'_>) -> Result<Arc<PipeVal>, ArtifactError> + 'r;
 
-#[cfg(feature = "pipe")]
 fn pipe_refused(msg: String) -> ArtifactError {
     ArtifactError::InvalidFormat(format!("stored pipe refused: {msg}"))
 }
 
-#[cfg(feature = "pipe")]
 struct ArtifactStageArgReader<'a, 'src, 'p> {
     decoder: SnapshotDecoder<'p>,
     args: std::slice::Iter<'a, Node<'src>>,
 }
 
-#[cfg(feature = "pipe")]
 impl<'a, 'src> ArtifactStageArgReader<'a, 'src, '_> {
     fn next_node(&mut self) -> Result<&'a Node<'src>, ArtifactError> {
         self.args
@@ -4056,7 +3922,6 @@ impl<'a, 'src> ArtifactStageArgReader<'a, 'src, '_> {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl StageArgReader for ArtifactStageArgReader<'_, '_, '_> {
     type Error = ArtifactError;
 
@@ -4082,7 +3947,6 @@ impl StageArgReader for ArtifactStageArgReader<'_, '_, '_> {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn scan_value_node_for_pipes<'a, 'e>(root: &'a Node<'e>, out: &mut Vec<&'a Node<'e>>) {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
@@ -4117,7 +3981,6 @@ fn scan_value_node_for_pipes<'a, 'e>(root: &'a Node<'e>, out: &mut Vec<&'a Node<
     }
 }
 
-#[cfg(feature = "pipe")]
 fn scan_pipe_node_for_child_pipes<'a, 'e>(pipe_node: &'a Node<'e>, out: &mut Vec<&'a Node<'e>>) {
     match tagged_pipe_form(pipe_node) {
         Ok((
@@ -4194,7 +4057,6 @@ fn scan_pipe_node_for_child_pipes<'a, 'e>(pipe_node: &'a Node<'e>, out: &mut Vec
     }
 }
 
-#[cfg(feature = "pipe")]
 impl SnapshotDecoder<'_> {
     fn decode_top_pipe_val(self, root: &Node) -> Result<PipeVal, ArtifactError> {
         let mut decoded: HashMap<usize, Arc<PipeVal>> = HashMap::new();
@@ -4499,7 +4361,6 @@ impl SnapshotDecoder<'_> {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn earlier_pipe_node(built: &[Arc<PipeVal>], input: &Node) -> Result<Arc<PipeVal>, ArtifactError> {
     let NodeKind::Int(index) = input.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -4515,7 +4376,6 @@ fn earlier_pipe_node(built: &[Arc<PipeVal>], input: &Node) -> Result<Arc<PipeVal
         })
 }
 
-#[cfg(feature = "pipe")]
 fn tagged_pipe_form<'n, 'e>(
     node: &'n Node<'e>,
 ) -> Result<(&'e str, &'n [Node<'e>]), ArtifactError> {
@@ -4536,7 +4396,6 @@ fn tagged_pipe_form<'n, 'e>(
     Ok((tag, items))
 }
 
-#[cfg(feature = "io")]
 impl SnapshotDecoder<'_> {
     fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
         decode_with(node, &self)
@@ -4545,13 +4404,11 @@ impl SnapshotDecoder<'_> {
 
 /// A stored function: a closure whose captures are still to read, or a
 /// function read whole.
-#[cfg(feature = "io")]
 enum FuncForm<'a, 'e> {
     Closure(u32, &'a [Node<'e>]),
     Whole(Func),
 }
 
-#[cfg(feature = "io")]
 impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder<'_> {
     type Error = ArtifactError;
 
@@ -4568,7 +4425,6 @@ impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder<'_> {
     }
 }
 
-#[cfg(feature = "io")]
 impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_> {
     const UNSUPPORTED_LIST: &'static str = "unsupported list form in value";
     const UNSUPPORTED_VALUE: &'static str = "unsupported value in artifact";
@@ -4594,7 +4450,6 @@ impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_> {
                 }
                 FuncForm::Whole(func) => Some(Value::Func(func)),
             })),
-            #[cfg(feature = "pipe")]
             "pipe" => Some(if let Some(cache) = self.decoded_pipes {
                 cache
                     .get(&(std::ptr::from_ref(inner) as usize))
@@ -4667,9 +4522,7 @@ mod record_artifact_tests {
             Arc::from("rec_test"),
             Arc::new(vec![chunk.clone(), helper.clone()]),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         );
         let compiled = CompiledFn {
@@ -4798,9 +4651,7 @@ mod record_artifact_tests {
             Arc::from("variant_test"),
             Arc::new(vec![chunk.clone()]),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         );
         let compiled = CompiledFn {
@@ -4915,7 +4766,6 @@ mod record_artifact_tests {
         assert!(verify_chunks(&[empty_names_pat], 0).is_err());
     }
 
-    #[cfg(feature = "io")]
     #[test]
     fn given_io_cache_with_update_record_frame_and_record_values_when_round_tripped_then_preserved_and_empty_braces_stay_map(
     ) {
@@ -4943,7 +4793,6 @@ mod record_artifact_tests {
                 stack: vec![Value::Record(Arc::clone(&rec)), empty_map.clone()],
                 pending_name: Arc::from("bump"),
                 pending_args: vec![Value::Record(Arc::clone(&rec))],
-                #[cfg(feature = "pipe")]
                 pending_pipe: None,
             }),
         };
@@ -4992,7 +4841,6 @@ mod record_artifact_tests {
             Arc::from("emit_event"),
             Arc::new(vec![chunk]),
             0,
-            #[cfg(feature = "io")]
             vec![CommandSig::new(
                 "audit/emit",
                 vec![CommandType::enum_type(
@@ -5004,7 +4852,6 @@ mod record_artifact_tests {
                 )],
                 CommandType::unit(),
             )],
-            #[cfg(feature = "pipe")]
             vec![],
         );
         let func = CompiledFn {
@@ -5048,7 +4895,6 @@ mod record_artifact_tests {
         ));
     }
 
-    #[cfg(feature = "io")]
     #[test]
     fn given_io_cache_with_variant_values_when_round_tripped_then_preserved() {
         let pending = Value::variant("Event", "Pending", None);
@@ -5073,7 +4919,6 @@ mod record_artifact_tests {
                 stack: vec![pending.clone(), signup.clone()],
                 pending_name: Arc::from("next"),
                 pending_args: vec![signup.clone()],
-                #[cfg(feature = "pipe")]
                 pending_pipe: None,
             }),
         };
@@ -5089,7 +4934,6 @@ mod record_artifact_tests {
         assert_eq!(snap.stack, vec![pending, signup]);
     }
 
-    #[cfg(feature = "pipe")]
     fn cache_with_pipe(pipe: PipeVal) -> IoCache {
         IoCache {
             snapshot: Some(CachedSnapshot {
@@ -5106,7 +4950,6 @@ mod record_artifact_tests {
         }
     }
 
-    #[cfg(feature = "pipe")]
     fn nested_once_pipe(depth: usize) -> PipeVal {
         let mut pipe = PipeVal::new(PipeHead::Empty);
         for _ in 0..depth {
@@ -5115,7 +4958,6 @@ mod record_artifact_tests {
         pipe
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_deeply_nested_pipe_heads_when_io_cache_round_tripped_then_linear_and_preserved() {
         let shallow = cache_to_text(&cache_with_pipe(nested_once_pipe(10)));
@@ -5166,7 +5008,6 @@ mod record_artifact_tests {
         assert_eq!(cache_to_text(&default_decoded), default_text);
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_deeply_nested_pipe_stages_when_io_cache_round_tripped_then_linear_and_preserved() {
         let step = Func(Callable::Builtin(Builtin::Add));
@@ -5215,7 +5056,6 @@ mod record_artifact_tests {
         assert_eq!(cur.stage_count(), 0);
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_pipe_merge_and_zip_with_shared_prefixes_and_nested_head_when_round_tripped_then_preserved(
     ) {

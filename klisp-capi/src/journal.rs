@@ -244,7 +244,6 @@ pub unsafe extern "C" fn klisp_journal_push_error(
 /// `journal` is null or a live journal handle no other call uses meanwhile.
 /// `terminal` and `result` are null or live handles. `out_error` is null or
 /// valid for one write.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_journal_push_pipe(
     journal: *mut klisp_journal,
@@ -273,7 +272,6 @@ pub unsafe extern "C" fn klisp_journal_push_pipe(
 /// `journal` is null or a live journal handle no other call uses meanwhile.
 /// `terminal` and `failed` are null or live handles. `out_error` is null or
 /// valid for one write.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_journal_push_pipe_failed(
     journal: *mut klisp_journal,
@@ -302,7 +300,6 @@ pub unsafe extern "C" fn klisp_journal_push_pipe_failed(
 /// `journal` is null or a live journal handle no other call uses meanwhile.
 /// `terminal` is null or a live handle. `message` is null or valid for reading
 /// `message_len` bytes. `out_error` is null or valid for one write.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_journal_push_pipe_error(
     journal: *mut klisp_journal,

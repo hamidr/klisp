@@ -117,18 +117,14 @@ pub(crate) fn body_error<T>(msg: impl Into<String>, pos: Pos) -> Result<T, Stop>
 #[derive(Debug)]
 pub(crate) struct Program {
     pub(crate) name: Arc<str>,
-    #[cfg(feature = "io")]
     pub(crate) commands: Arc<Vec<crate::io::CommandSig>>,
-    #[cfg(feature = "pipe")]
     pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) chunks: Arc<Vec<Chunk>>,
-    #[cfg(feature = "io")]
     pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
 }
 
 impl Program {
-    #[cfg(feature = "io")]
     pub(crate) fn chunks_digest(&self) -> i64 {
         let cached = self
             .chunks_digest
@@ -151,12 +147,10 @@ impl Program {
         recover_pat_types: &RecoverPatTypes,
         effectful_lambdas: &EffectfulLambdas,
         effectful_partials: &EffectfulPartials,
-        #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
-        #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Result<Self, crate::Diagnostic> {
-        #[cfg(feature = "io")]
         let commands = commands.into();
-        #[cfg(feature = "pipe")]
         let pipe_sources = pipe_sources.into();
         let defs = [(Arc::clone(&name), root)];
         let chunks = compile_functions(
@@ -166,19 +160,14 @@ impl Program {
             recover_pat_types,
             effectful_lambdas,
             effectful_partials,
-            #[cfg(feature = "io")]
             &commands,
-            #[cfg(feature = "pipe")]
             &pipe_sources,
         )?;
         Ok(Program {
             name,
-            #[cfg(feature = "io")]
             commands,
-            #[cfg(feature = "pipe")]
             pipe_sources,
             chunks: Arc::new(chunks),
-            #[cfg(feature = "io")]
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
         })
@@ -188,17 +177,14 @@ impl Program {
         name: Arc<str>,
         chunks: Arc<Vec<Chunk>>,
         entry_chunk: u32,
-        #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
-        #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Self {
         Program {
             name,
-            #[cfg(feature = "io")]
             commands: commands.into(),
-            #[cfg(feature = "pipe")]
             pipe_sources: pipe_sources.into(),
             chunks,
-            #[cfg(feature = "io")]
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk,
         }
@@ -272,7 +258,6 @@ pub(crate) enum CallFrame {
     },
 }
 
-#[cfg(feature = "io")]
 impl CallFrame {
     pub(crate) fn charged_values(&self) -> usize {
         match self {
@@ -285,21 +270,18 @@ impl CallFrame {
     }
 }
 
-#[cfg(feature = "io")]
 #[derive(Clone, Debug)]
 pub(crate) enum PendingIo {
     Command {
         name: Arc<str>,
         args: Vec<Value>,
     },
-    #[cfg(feature = "pipe")]
     Pipe(crate::value::PipeTerminal),
 }
 
 #[derive(Debug)]
 pub(crate) enum VmStep {
     Done(Value),
-    #[cfg(feature = "io")]
     Suspend {
         pending: PendingIo,
         frames: Vec<CallFrame>,
@@ -309,7 +291,6 @@ pub(crate) enum VmStep {
     },
 }
 
-#[cfg(feature = "pipe")]
 fn check_func_effects<'a>(
     program: &Program,
     func: &'a Func,
@@ -335,7 +316,6 @@ fn check_func_effects<'a>(
     }
 }
 
-#[cfg(feature = "pipe")]
 pub(crate) fn func_has_effects(program: &Program, func: &Func) -> bool {
     match &func.0 {
         Callable::Command(_) => true,
@@ -356,7 +336,6 @@ pub(crate) fn func_has_effects(program: &Program, func: &Func) -> bool {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn value_has_effectful_func(program: &Program, val: &Value) -> bool {
     let mut walk: Traversal<&Value, Infallible> = Traversal::new();
     walk.enter(val);
@@ -429,18 +408,6 @@ pub(crate) fn run_with(
     (result, m.used)
 }
 
-#[cfg(not(feature = "io"))]
-pub(crate) fn run_with_slice(
-    program: &Program,
-    args: &[Value],
-    limits: &Limits<'_>,
-) -> (Result<Value, Stop>, u64) {
-    let mut m = Machine::with_used(program, limits, 0);
-    let result = m.call_top_slice(args);
-    m.release_all();
-    (result, m.used)
-}
-
 impl<'p, 'l> Machine<'p, 'l> {
     pub(crate) fn with_used(program: &'p Program, limits: &'l Limits<'l>, used: u64) -> Self {
         Machine {
@@ -458,7 +425,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.charged = 0;
     }
 
-    #[cfg(feature = "pipe")]
     pub(crate) fn pipe_stage(&self, stage: crate::value::PipeVal, pos: Pos) -> Result<Value, Stop> {
         if let Err(msg) = stage.check_operator_limit(self.limits.max_pipe_operators) {
             return body_error(msg, pos);
@@ -466,7 +432,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         Ok(Value::Pipe(crate::value::Pipe(Arc::new(stage))))
     }
 
-    #[cfg(any(test, feature = "io"))]
     pub(crate) fn call_top(&mut self, args: Vec<Value>) -> Result<Value, Stop> {
         self.run_closure_iter(
             self.program.entry_chunk,
@@ -476,17 +441,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         )
     }
 
-    #[cfg(not(feature = "io"))]
-    pub(crate) fn call_top_slice(&mut self, args: &[Value]) -> Result<Value, Stop> {
-        self.run_closure_iter(
-            self.program.entry_chunk,
-            &[],
-            args.iter().cloned(),
-            Pos::default(),
-        )
-    }
-
-    #[cfg(feature = "io")]
     pub(crate) fn call_top_step(&mut self, args: Vec<Value>) -> Result<VmStep, Stop> {
         let f = Value::Func(Func(Callable::Closure {
             chunk_id: self.program.entry_chunk,
@@ -495,7 +449,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.apply_step(&f, args, Pos::default())
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn apply_step(
         &mut self,
         f: &Value,
@@ -525,7 +478,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     pos,
                 })
             }
-            #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 let pipe = self.pipe_stage(
@@ -548,7 +500,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn resume_frames_step(
         &mut self,
         frames: Vec<CallFrame>,
@@ -562,7 +513,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.run_frames_step(frames, stack, 0)
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn resume_frames_fail(
         &mut self,
         mut frames: Vec<CallFrame>,
@@ -573,7 +523,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.run_frames_step(frames, stack, 0)
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn charge_suspended_frames(&mut self, frames: &[CallFrame]) -> Result<(), Stop> {
         let mut total_values = 0usize;
         for f in frames {
@@ -582,7 +531,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         self.alloc_values(total_values)
     }
 
-    #[cfg(feature = "io")]
     pub(crate) fn release_suspended_frames(&mut self, frames: &[CallFrame]) {
         for f in frames {
             self.release_frame(f);
@@ -647,7 +595,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         Ok(Value::Record(record))
     }
 
-    #[cfg(any(test, feature = "pipe"))]
     pub(crate) fn apply(&mut self, f: &Value, args: Vec<Value>, pos: Pos) -> Result<Value, Stop> {
         match f {
             Value::Func(Func(Callable::Builtin(b))) => {
@@ -661,7 +608,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     &mut scratch.stack,
                     base_depth,
                     true,
-                    #[cfg(feature = "io")]
                     false,
                 ) {
                     Ok(Some(v)) => Ok(v),
@@ -679,11 +625,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                 self.depth = base_depth;
                 res
             }
-            #[cfg(feature = "io")]
             Value::Func(Func(Callable::Command(_))) => {
                 body_error("IO command requires step driver", pos)
             }
-            #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 self.pipe_stage(
@@ -871,7 +815,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
-    #[cfg(any(test, feature = "pipe"))]
     fn run_closure(
         &mut self,
         chunk_id: u32,
@@ -932,7 +875,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
-    #[cfg(feature = "io")]
     fn run_frames_step(
         &mut self,
         mut frames: Vec<CallFrame>,
@@ -984,7 +926,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut Vec<Value>,
         base_depth: usize,
         is_tail: bool,
-        #[cfg(feature = "io")] _can_await: bool,
+        _can_await: bool,
     ) -> Result<Option<Value>, Stop> {
         match callee {
             Value::Func(Func(Callable::Builtin(b))) => match b {
@@ -1144,11 +1086,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                     Ok(None)
                 }
             },
-            #[cfg(feature = "io")]
             Value::Func(Func(Callable::Command(_))) => {
                 body_error("IO command requires step driver", pos)
             }
-            #[cfg(feature = "pipe")]
             Value::Func(Func(Callable::PipeSource(ref name))) => {
                 self.alloc_values(args.len() + 1)?;
                 let res = self.pipe_stage(
@@ -1219,7 +1159,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         frames: &mut Vec<CallFrame>,
         stack: &mut Vec<Value>,
         base_depth: usize,
-        #[cfg(feature = "io")] can_await: bool,
+        can_await: bool,
     ) -> Result<Option<VmStep>, Stop> {
         match callee {
             Value::Func(Func(Callable::Builtin(b))) => {
@@ -1228,7 +1168,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     return Ok(None);
                 }
                 let args = args.into_iter().collect();
-                #[cfg(feature = "io")]
                 if can_await {
                     return self
                         .invoke_builtin_in_vm(b, args, pos, frames, stack, base_depth, false);
@@ -1241,7 +1180,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     stack,
                     base_depth,
                     false,
-                    #[cfg(feature = "io")]
                     can_await,
                 )? {
                     return Ok(Some(VmStep::Done(res)));
@@ -1265,7 +1203,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                 self.depth = base_depth + frames.len();
                 Ok(None)
             }
-            #[cfg(feature = "io")]
             Value::Func(Func(Callable::Command(ref name))) if can_await => {
                 let name = Arc::clone(name);
                 self.alloc_values(N + 1)?;
@@ -1288,7 +1225,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                     stack,
                     base_depth,
                     false,
-                    #[cfg(feature = "io")]
                     can_await,
                 )? {
                     return Ok(Some(VmStep::Done(res)));
@@ -1298,7 +1234,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         }
     }
 
-    #[cfg(feature = "io")]
     #[allow(clippy::too_many_arguments)]
     fn invoke_builtin_in_vm(
         &mut self,
@@ -1310,7 +1245,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         base_depth: usize,
         is_tail: bool,
     ) -> Result<Option<VmStep>, Stop> {
-        #[cfg(feature = "pipe")]
         if b.is_pipe_terminal() {
             let terminal = self.build_pipe_terminal(b, args, pos)?;
             if is_tail {
@@ -1352,12 +1286,10 @@ impl<'p, 'l> Machine<'p, 'l> {
                 frames,
                 stack,
                 base_depth,
-                #[cfg(feature = "io")]
                 false,
             )? {
                 match res {
                     VmStep::Done(v) => return Ok(v),
-                    #[cfg(feature = "io")]
                     VmStep::Suspend { .. } => {
                         unreachable!("pure exec_frames cannot suspend on IO")
                     }
@@ -1367,7 +1299,6 @@ impl<'p, 'l> Machine<'p, 'l> {
         body_error("empty call frame stack", Pos::default())
     }
 
-    #[cfg(feature = "io")]
     fn exec_frames_step(
         &mut self,
         frames: &mut Vec<CallFrame>,
@@ -1389,7 +1320,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         frames: &mut Vec<CallFrame>,
         stack: &mut Vec<Value>,
         base_depth: usize,
-        #[cfg(feature = "io")] can_await: bool,
+        can_await: bool,
     ) -> Result<Option<VmStep>, Stop> {
         match frames.last_mut().expect("non-empty frames") {
             CallFrame::MapLoop {
@@ -1416,7 +1347,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                         frames,
                         stack,
                         base_depth,
-                        #[cfg(feature = "io")]
                         can_await,
                     );
                 }
@@ -1469,7 +1399,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                         frames,
                         stack,
                         base_depth,
-                        #[cfg(feature = "io")]
                         can_await,
                     );
                 }
@@ -1502,7 +1431,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                         frames,
                         stack,
                         base_depth,
-                        #[cfg(feature = "io")]
                         can_await,
                     );
                 }
@@ -1526,7 +1454,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                         frames,
                         stack,
                         base_depth,
-                        #[cfg(feature = "io")]
                         can_await,
                     );
                 }
@@ -1553,7 +1480,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                         frames,
                         stack,
                         base_depth,
-                        #[cfg(feature = "io")]
                         can_await,
                     );
                 }
@@ -1618,11 +1544,9 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::LoadBuiltin(b) => {
                             stack.push(Value::Func(Func(Callable::Builtin(*b))));
                         }
-                        #[cfg(feature = "io")]
                         Op::LoadCommand(name) => {
                             stack.push(Value::Func(Func(Callable::Command(Arc::clone(name)))));
                         }
-                        #[cfg(feature = "pipe")]
                         Op::LoadPipeSource(name) => {
                             stack.push(Value::Func(Func(Callable::PipeSource(Arc::clone(name)))));
                         }
@@ -1895,7 +1819,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 continue;
                             }
                             let args = stack.split_off(split);
-                            #[cfg(feature = "io")]
                             if can_await {
                                 return self.invoke_builtin_in_vm(
                                     b, args, pos, frames, stack, base_depth, is_tail,
@@ -1909,7 +1832,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 stack,
                                 base_depth,
                                 is_tail,
-                                #[cfg(feature = "io")]
                                 can_await,
                             )? {
                                 return Ok(Some(VmStep::Done(res)));
@@ -1981,7 +1903,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             let args = stack.split_off(split);
                             let callee = stack.pop().expect("callee on stack");
-                            #[cfg(feature = "io")]
                             if can_await {
                                 match &callee {
                                     Value::Func(Func(Callable::Builtin(b))) => {
@@ -2014,7 +1935,6 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 stack,
                                 base_depth,
                                 is_tail,
-                                #[cfg(feature = "io")]
                                 can_await,
                             )? {
                                 return Ok(Some(VmStep::Done(res)));
@@ -2376,9 +2296,7 @@ mod record_vm_tests {
             Arc::from("test"),
             Arc::new(chunks),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         )
     }
@@ -2517,7 +2435,6 @@ mod record_vm_tests {
         assert!(matches!(res, Err(Stop::Memory)));
     }
 
-    #[cfg(feature = "io")]
     #[test]
     fn given_update_field_with_io_command_callback_when_stepped_and_resumed_then_suspends_update_record_frame_and_completes(
     ) {
@@ -2978,7 +2895,6 @@ mod runtime_walk_tests {
         });
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_100k_deep_value_when_value_has_effectful_func_runs_on_256_kib_thread_then_it_detects_effects(
     ) {
@@ -3004,9 +2920,7 @@ mod runtime_walk_tests {
                     },
                 ]),
                 0,
-                #[cfg(feature = "io")]
                 Vec::new(),
-                #[cfg(feature = "pipe")]
                 Vec::new(),
             );
 
@@ -3133,9 +3047,7 @@ mod runtime_walk_tests {
             Arc::from("ho_apply"),
             Arc::new(vec![inc_chunk, is_even_chunk, add2_chunk, fail_chunk]),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         );
         let limits = Limits::unbounded(10_000);
@@ -3286,9 +3198,7 @@ mod runtime_walk_tests {
                 Arc::from("deep_ho"),
                 Arc::new(vec![chunk0]),
                 0,
-                #[cfg(feature = "io")]
                 Vec::new(),
-                #[cfg(feature = "pipe")]
                 Vec::new(),
             );
             let limits = Limits::unbounded(10_000_000).with_max_depth(5_000);

@@ -11,10 +11,7 @@ exclude = ["fuzz/", "klisp-lazyflow/", "klisp-capi/", "tools/", "scripts/callgra
 
 [features]
 default = []
-macros = []
 include = []
-io = []
-pipe = ["io"]
 modules = []
 fs-loader = ["include"]
 
@@ -37,4 +34,3 @@ harness = false
 [[bench]]
 name = "step_replay"
 harness = false
-required-features = ["io"]

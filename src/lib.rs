@@ -10,13 +10,10 @@ mod edn_codec;
 mod eval;
 #[cfg(doctest)]
 mod guide_doctests;
-#[cfg(feature = "io")]
 mod io;
 mod ir;
-#[cfg(feature = "io")]
 mod journal;
 mod lower;
-#[cfg(feature = "macros")]
 mod macros;
 #[cfg(any(feature = "modules", feature = "include"))]
 mod module;
@@ -40,13 +37,13 @@ mod core_tests;
 mod effects_tests;
 #[cfg(test)]
 mod free_symbols_tests;
-#[cfg(all(test, feature = "io"))]
+#[cfg(test)]
 mod io_tests;
 #[cfg(test)]
 mod ir_tests;
 #[cfg(test)]
 mod lower_tests;
-#[cfg(all(test, feature = "macros"))]
+#[cfg(test)]
 mod macro_tests;
 #[cfg(all(test, any(feature = "modules", feature = "include")))]
 mod module_tests;
@@ -80,16 +77,12 @@ pub use budget::{
 pub use diag::Diagnostic;
 pub use edn_codec::ValueTextError;
 pub use imbl::{OrdMap, OrdSet};
-#[cfg(feature = "pipe")]
 pub use io::IndexedPipe;
-#[cfg(feature = "io")]
 pub use io::{
     BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandType,
     IndexedCommand, IoCache, Journal, JournalEntry, StepOutcome, StepResult, DEFAULT_MAX_STEPS,
 };
-#[cfg(feature = "io")]
 pub use journal::JournalError;
-#[cfg(feature = "macros")]
 pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPANSION_NODES};
 #[cfg(feature = "fs-loader")]
 pub use module::read_confined_file;
@@ -101,14 +94,12 @@ pub use syntax::{
     SyntaxKind, DEFAULT_MAX_NESTING, DEFAULT_MAX_SOURCE_BYTES,
 };
 pub use types::{TypeLimits, DEFAULT_MAX_TYPE_NODES};
-#[cfg(feature = "pipe")]
 pub use value::{
     Func, FusableStage, Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId,
 };
 pub use value::{Key, ListVal, Value, VariantVal};
 
 /// Opt-in predicate role macro (`pred`) expanding to `(fn ^bool [params] body)`.
-#[cfg(feature = "macros")]
 pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");
 
 /// Opt-in pure body macros usable in any dialect with `macros` enabled:
@@ -118,14 +109,13 @@ pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");
 ///
 /// Register it on a [`Dialect`] with [`Dialect::with_core_prelude`] or
 /// [`Dialect::prelude`].
-#[cfg(feature = "macros")]
 pub const CORE_PRELUDE: &str = include_str!("../prelude/core.klisp");
 
 /// Opt-in module definition macro (`defn`) requiring the `modules` feature.
 ///
 /// Register it on a [`Dialect`] with [`Dialect::with_module_prelude`] or
 /// [`Dialect::prelude`].
-#[cfg(all(feature = "macros", feature = "modules"))]
+#[cfg(feature = "modules")]
 pub const MODULE_PRELUDE: &str = include_str!("../prelude/module.klisp");
 
 /// Full standard prelude source combining `PRED_PRELUDE`, `CORE_PRELUDE`,
@@ -134,12 +124,9 @@ pub const MODULE_PRELUDE: &str = include_str!("../prelude/module.klisp");
 /// Prefer [`Dialect::with_standard_prelude`] (which registers only the slices
 /// matching enabled Cargo features) or [`Dialect::with_core_prelude`] for pure
 /// body macros without role or module macros.
-#[cfg(feature = "macros")]
 pub const STANDARD_PRELUDE: &str = include_str!("../prelude/standard.klisp");
 
 use eval::Program;
-#[cfg(not(feature = "io"))]
-use eval::Stop;
 use std::sync::Arc;
 
 #[cfg(feature = "include")]
@@ -153,17 +140,11 @@ pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
     pub(crate) type_limits: TypeLimits,
     pub(crate) compile_budget: Option<CompileBudget>,
-    #[cfg(feature = "io")]
     commands: Arc<Vec<CommandSig>>,
-    #[cfg(feature = "pipe")]
     pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
-    #[cfg(feature = "macros")]
     preludes: Vec<String>,
-    #[cfg(feature = "macros")]
     compiled_preludes: macros::PreludeCache,
-    #[cfg(feature = "macros")]
     expansion_limits: ExpansionLimits,
-    #[cfg(feature = "macros")]
     pub(crate) forbid_user_macros: bool,
     #[cfg(feature = "include")]
     loader: Option<IncludeLoader>,
@@ -176,11 +157,8 @@ impl std::fmt::Debug for Dialect {
         s.field("source_limits", &self.source_limits);
         s.field("type_limits", &self.type_limits);
         s.field("has_compile_budget", &self.compile_budget.is_some());
-        #[cfg(feature = "io")]
         s.field("commands", &self.commands);
-        #[cfg(feature = "pipe")]
         s.field("pipe_sources", &self.pipe_sources);
-        #[cfg(feature = "macros")]
         {
             s.field("preludes", &self.preludes);
             s.field("expansion_limits", &self.expansion_limits);
@@ -205,7 +183,6 @@ impl Dialect {
     /// (delimiters inside strings, character literals, and comments do not).
     pub fn with_source_limits(mut self, limits: SourceLimits) -> Self {
         self.source_limits = limits;
-        #[cfg(feature = "macros")]
         {
             self.compiled_preludes = macros::PreludeCache::default();
         }
@@ -256,14 +233,12 @@ impl Dialect {
     /// Signatures are validated at compile/declare time: [`CommandType::OpenRecord`]
     /// (including [`CommandType::any_record`]) and [`CommandType::Any`] are
     /// allowed in parameter positions and rejected in return position.
-    #[cfg(feature = "io")]
     pub fn command(mut self, sig: CommandSig) -> Self {
         Arc::make_mut(&mut self.commands).push(sig);
         self
     }
 
     /// Returns the registered host IO commands.
-    #[cfg(feature = "io")]
     pub fn commands(&self) -> &[CommandSig] {
         &self.commands
     }
@@ -273,20 +248,17 @@ impl Dialect {
     /// Signatures are validated at compile/declare time: [`CommandType::OpenRecord`]
     /// and [`CommandType::Any`] are allowed in parameter positions and rejected
     /// in the stream element return type.
-    #[cfg(feature = "pipe")]
     pub fn pipe_source(mut self, sig: CommandSig) -> Self {
         Arc::make_mut(&mut self.pipe_sources).push(sig);
         self
     }
 
     /// Returns the registered host stream sources.
-    #[cfg(feature = "pipe")]
     pub fn pipe_sources(&self) -> &[CommandSig] {
         &self.pipe_sources
     }
 
     /// Registers a macro prelude source containing `defsyntax` definitions.
-    #[cfg(feature = "macros")]
     pub fn prelude(mut self, source: impl Into<String>) -> Self {
         self.preludes.push(source.into());
         self.compiled_preludes = macros::PreludeCache::default();
@@ -295,13 +267,12 @@ impl Dialect {
 
     /// Registers [`CORE_PRELUDE`] (`->`, `->>`, `as->`, `some->`, `some->>`,
     /// `if_let`, `when_let`) without role, IO, or module macros.
-    #[cfg(feature = "macros")]
     pub fn with_core_prelude(self) -> Self {
         self.prelude(CORE_PRELUDE)
     }
 
     /// Registers [`MODULE_PRELUDE`] (`defn`).
-    #[cfg(all(feature = "macros", feature = "modules"))]
+    #[cfg(feature = "modules")]
     pub fn with_module_prelude(self) -> Self {
         self.prelude(MODULE_PRELUDE)
     }
@@ -312,7 +283,6 @@ impl Dialect {
     /// `try-opt`), plus `MODULE_PRELUDE` (`defn`) when `modules` is enabled.
     ///
     /// The standard prelude is never loaded by default.
-    #[cfg(feature = "macros")]
     pub fn with_standard_prelude(self) -> Self {
         let dialect = self.prelude(PRED_PRELUDE).with_core_prelude();
         #[cfg(feature = "modules")]
@@ -321,7 +291,6 @@ impl Dialect {
     }
 
     /// Returns the registered macro prelude sources in registration order.
-    #[cfg(feature = "macros")]
     pub fn preludes(&self) -> &[String] {
         &self.preludes
     }
@@ -341,26 +310,22 @@ impl Dialect {
     /// assert!(names.contains("->"));
     /// assert!(names.contains("inc"));
     /// ```
-    #[cfg(feature = "macros")]
     pub fn prelude_macro_names(&self) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
         Ok(self.prelude_macros()?.names())
     }
 
-    #[cfg(feature = "macros")]
     pub(crate) fn prelude_macros(&self) -> Result<&macros::PreludeMacros, Diagnostic> {
         self.compiled_preludes
             .get_or_compile(&self.preludes, self.source_limits)
     }
 
     /// Sets the nesting depth and node budget for macro expansion.
-    #[cfg(feature = "macros")]
     pub fn with_expansion_limits(mut self, limits: ExpansionLimits) -> Self {
         self.expansion_limits = limits;
         self
     }
 
     /// Returns the active macro expansion bounds.
-    #[cfg(feature = "macros")]
     pub fn expansion_limits(&self) -> ExpansionLimits {
         self.expansion_limits
     }
@@ -368,14 +333,12 @@ impl Dialect {
     /// When set to `true`, refuses `(defsyntax ...)` in user-supplied declaration
     /// and module sources while still expanding macros registered via
     /// [`Dialect::prelude`] or [`Dialect::with_standard_prelude`].
-    #[cfg(feature = "macros")]
     pub fn forbid_user_macros(mut self, forbid: bool) -> Self {
         self.forbid_user_macros = forbid;
         self
     }
 
     /// Returns `true` if user-supplied `(defsyntax ...)` forms are forbidden.
-    #[cfg(feature = "macros")]
     pub fn user_macros_forbidden(&self) -> bool {
         self.forbid_user_macros
     }
@@ -503,7 +466,6 @@ fn expand_declaration(
                 budget,
             )?
         };
-        #[cfg(feature = "macros")]
         let expanded_node = {
             if dialect.forbid_user_macros {
                 if let Some((_, diag_src, def)) = parsed.macro_defs.first() {
@@ -532,13 +494,10 @@ fn expand_declaration(
                 dialect.expansion_limits,
             )?
         };
-        #[cfg(not(feature = "macros"))]
-        let expanded_node = parsed.body;
         Ok((expanded_node, aliases))
     }
     #[cfg(not(feature = "include"))]
     {
-        #[cfg(feature = "macros")]
         let expanded_node = {
             let (local_defs, body) = syntax::parse_declaration_forms_with(
                 source,
@@ -575,8 +534,6 @@ fn expand_declaration(
                 dialect.expansion_limits,
             )?
         };
-        #[cfg(not(feature = "macros"))]
-        let expanded_node = syntax::parse_form(source, dialect.source_limits)?;
         Ok((expanded_node, lower::TypeAliases::new()))
     }
 }
@@ -620,9 +577,7 @@ fn compile_core_with_budget(
         lowered.root,
         dialect.type_limits,
         budget,
-        #[cfg(feature = "io")]
         &dialect.commands,
-        #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
@@ -634,9 +589,7 @@ fn compile_core_with_budget(
         &inferred.recover_pat_types,
         &inferred.effectful_lambdas,
         &inferred.effectful_partials,
-        #[cfg(feature = "io")]
         dialect.commands.clone(),
-        #[cfg(feature = "pipe")]
         dialect.pipe_sources.clone(),
     )?;
     Ok(Core {
@@ -693,14 +646,11 @@ pub enum CallError {
     Cancelled,
     Memory,
     Failed(Value),
-    #[cfg(feature = "io")]
     Steps,
-    #[cfg(feature = "io")]
     ResultType {
         index: usize,
         command: String,
     },
-    #[cfg(feature = "io")]
     Journal {
         index: usize,
         reason: String,
@@ -790,11 +740,9 @@ pub fn free_symbols(
     for builtin in builtin_names() {
         free.remove(builtin);
     }
-    #[cfg(feature = "io")]
     for cmd in dialect.commands.iter() {
         free.remove(cmd.name.as_str());
     }
-    #[cfg(feature = "pipe")]
     for src in dialect.pipe_sources.iter() {
         free.remove(src.name.as_str());
     }
@@ -835,7 +783,7 @@ pub fn declare(name: &str, source: &str) -> Result<CompiledFn, Diagnostic> {
 /// `io`-effect commands, `^(open {:k T})`, and shared `(deftype ...)` aliases:
 ///
 /// ```
-/// # #[cfg(all(feature = "io", feature = "include"))]
+/// # #[cfg(feature = "include")]
 /// # {
 /// use klisp::{declare_with, BoundaryType, CommandSig, CommandType, Dialect};
 ///
@@ -949,7 +897,6 @@ impl CompiledFn {
 
     /// Evaluates a function by replaying `journal` and stopping at the next
     /// unrecorded IO command or the final return value.
-    #[cfg(feature = "io")]
     pub fn step(&self, args: &[Value], journal: &Journal, limits: &ChainLimits<'_>) -> StepOutcome {
         if let Err(e) = self.check_args(args) {
             return StepOutcome {
@@ -969,7 +916,6 @@ impl CompiledFn {
 
     /// Evaluates or resumes an IO function using an in-memory [`IoCache`] to
     /// avoid replaying prior steps when `journal` extends the cached prefix.
-    #[cfg(feature = "io")]
     pub fn step_cached(
         &self,
         args: &[Value],
@@ -996,7 +942,6 @@ impl CompiledFn {
 
     /// Evaluates an IO function by replaying `journal` and collecting the batch
     /// of all unrecorded frontier IO commands.
-    #[cfg(feature = "io")]
     pub fn step_batch(
         &self,
         args: &[Value],
@@ -1022,7 +967,6 @@ impl CompiledFn {
     /// Calls a pure function with `args` under the fuel, stack, cancellation,
     /// and memory `limits`.
     pub fn call(&self, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
-        #[cfg(feature = "io")]
         {
             let outcome = self.step(args, &Journal::new(), &ChainLimits::new(*limits));
             let result = match outcome.result {
@@ -1032,7 +976,6 @@ impl CompiledFn {
                     pos: Pos::default(),
                     source: None,
                 }),
-                #[cfg(feature = "pipe")]
                 Ok(StepResult::Pipe { .. }) => Err(CallError::Body {
                     reason: "IO function must be run with step".to_string(),
                     pos: Pos::default(),
@@ -1045,36 +988,9 @@ impl CompiledFn {
                 fuel_used: outcome.fuel_used,
             }
         }
-        #[cfg(not(feature = "io"))]
-        {
-            if let Err(e) = self.check_args(args) {
-                return CallOutcome {
-                    result: Err(e),
-                    fuel_used: 0,
-                };
-            }
-            let (result, fuel_used) = eval::run_with_slice(&self.program, args, limits);
-            let result = match result {
-                Ok(v) if self.signature.ret_optional && !matches!(v, Value::Option(_)) => {
-                    Ok(Value::some(v))
-                }
-                Ok(v) => Ok(v),
-                Err(Stop::Fuel) => Err(CallError::Fuel),
-                Err(Stop::Cancelled) => Err(CallError::Cancelled),
-                Err(Stop::Memory) => Err(CallError::Memory),
-                Err(Stop::Failed(val)) => Err(CallError::Failed(val)),
-                Err(Stop::Body(reason, pos, source)) => Err(CallError::Body {
-                    reason,
-                    pos,
-                    source: source.map(|s| s.to_string()),
-                }),
-            };
-            CallOutcome { result, fuel_used }
-        }
     }
 
     /// Invokes a captured pure [`Func`] with `args` under per-element `limits`.
-    #[cfg(feature = "pipe")]
     pub fn apply_func(&self, func: &Func, args: &[Value], limits: &Limits<'_>) -> CallOutcome {
         let mut m = eval::Machine::with_used(&self.program, limits, 0);
         let res = m.apply(&Value::Func(func.clone()), args.to_vec(), Pos::default());
@@ -1097,13 +1013,11 @@ impl CompiledFn {
 
     /// Returns `true` when `func` has a non-empty effect row (`io` or `fail`),
     /// either directly or via captured effectful callables.
-    #[cfg(feature = "pipe")]
     pub fn func_has_effects(&self, func: &Func) -> bool {
         eval::func_has_effects(&self.program, func)
     }
 
     /// Steps a captured effectful [`Func`] with `args` against `journal` under `limits`.
-    #[cfg(feature = "pipe")]
     pub fn step_func(
         &self,
         func: &Func,

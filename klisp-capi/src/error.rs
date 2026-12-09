@@ -1,7 +1,6 @@
 use std::ffi::c_char;
 use std::ptr;
 
-#[cfg(feature = "io")]
 use klisp::JournalError;
 use klisp::{ArtifactError, CallError, Diagnostic, Pos, ValueTextError};
 
@@ -173,7 +172,6 @@ impl From<ArtifactError> for klisp_error {
     }
 }
 
-#[cfg(feature = "io")]
 impl From<JournalError> for klisp_error {
     fn from(error: JournalError) -> klisp_error {
         klisp_error::new(KLISP_ERROR_KIND_JOURNAL, error.to_string())
@@ -204,13 +202,10 @@ fn call_error_message(error: &CallError) -> String {
         CallError::Cancelled => "cancelled".to_string(),
         CallError::Memory => "memory budget exceeded".to_string(),
         CallError::Failed(value) => format!("failed with {}", value.to_edn_text()),
-        #[cfg(feature = "io")]
         CallError::Steps => "io step limit exceeded".to_string(),
-        #[cfg(feature = "io")]
         CallError::ResultType { index, command } => {
             format!("journal entry {index} for `{command}` has the wrong result type")
         }
-        #[cfg(feature = "io")]
         CallError::Journal { index, reason } => {
             format!("journal mismatch at step {index}: {reason}")
         }
@@ -227,11 +222,8 @@ fn call_error_variant(error: &CallError) -> klisp_call_error {
         CallError::Cancelled => KLISP_CALL_ERROR_CANCELLED,
         CallError::Memory => KLISP_CALL_ERROR_MEMORY,
         CallError::Failed(_) => KLISP_CALL_ERROR_FAILED,
-        #[cfg(feature = "io")]
         CallError::Steps => KLISP_CALL_ERROR_STEPS,
-        #[cfg(feature = "io")]
         CallError::ResultType { .. } => KLISP_CALL_ERROR_RESULT_TYPE,
-        #[cfg(feature = "io")]
         CallError::Journal { .. } => KLISP_CALL_ERROR_JOURNAL,
         CallError::Body { .. } => KLISP_CALL_ERROR_BODY,
         _ => KLISP_CALL_ERROR_UNKNOWN,

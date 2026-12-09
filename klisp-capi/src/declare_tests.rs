@@ -192,7 +192,6 @@ fn given_a_failing_declaration_without_an_error_out_param_then_only_the_status_i
     assert!(out.is_null());
 }
 
-#[cfg(feature = "macros")]
 mod macros {
     use super::*;
     use crate::dialect_set::{

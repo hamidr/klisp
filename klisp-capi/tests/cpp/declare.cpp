@@ -71,7 +71,7 @@ static void given_bad_source_when_declared_then_the_diagnostic_has_message_and_p
   CHECK(!error.source().has_value());
 }
 
-#if defined(KLISP_FEATURE_MODULES) && defined(KLISP_FEATURE_MACROS)
+#if defined(KLISP_FEATURE_MODULES)
 static klisp::Dialect standard_dialect() {
   klisp::DialectBuilder builder = OK(klisp::DialectBuilder::create());
   OK(builder.with_standard_prelude());
@@ -109,7 +109,6 @@ static void given_helpers_when_declared_with_them_then_the_target_calls_them_and
 }
 #endif
 
-#if defined(KLISP_FEATURE_IO)
 static void given_a_dialect_with_a_command_when_a_function_uses_it_then_its_signature_has_io() {
   klisp::DialectBuilder builder = OK(klisp::DialectBuilder::create());
   OK(builder.command("db/get", {OK(klisp::Type::integer())}, OK(klisp::Type::text())));
@@ -124,7 +123,6 @@ static void given_a_dialect_with_a_command_when_a_function_uses_it_then_its_sign
   CHECK(outcome.result.error().call_error() == CallError::Body);
   CHECK(outcome.result.error().message() == "IO function must be run with step");
 }
-#endif
 
 static void given_names_queries_when_run_then_builtins_special_forms_and_free_symbols_list() {
   std::vector<std::string> builtins = OK(klisp::builtin_names());
@@ -158,13 +156,11 @@ int main() {
   RUN(given_wrong_arguments_when_called_then_the_error_names_the_call_error_variant);
   RUN(given_a_program_that_fails_when_called_then_the_error_carries_the_failed_value);
   RUN(given_bad_source_when_declared_then_the_diagnostic_has_message_and_position);
-#if defined(KLISP_FEATURE_MODULES) && defined(KLISP_FEATURE_MACROS)
+#if defined(KLISP_FEATURE_MODULES)
   RUN(given_a_module_when_declared_then_its_functions_are_listed_by_name_and_callable);
   RUN(given_helpers_when_declared_with_them_then_the_target_calls_them_and_errors_name_them);
 #endif
-#if defined(KLISP_FEATURE_IO)
   RUN(given_a_dialect_with_a_command_when_a_function_uses_it_then_its_signature_has_io);
-#endif
   RUN(given_names_queries_when_run_then_builtins_special_forms_and_free_symbols_list);
   RUN(given_a_declaration_when_inspected_then_head_positions_and_length_are_reported);
   return check::finish("declare");

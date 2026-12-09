@@ -249,7 +249,6 @@ fn given_value_text_errors_when_displayed_then_messages_name_the_value_text() {
     );
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_every_boundary_value_kind_when_journaled_then_journal_text_embeds_the_edn_form_unchanged()
 {

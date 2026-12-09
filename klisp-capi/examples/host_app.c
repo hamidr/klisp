@@ -10,8 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(KLISP_FEATURE_IO) && defined(KLISP_FEATURE_MACROS) && \
-    defined(KLISP_FEATURE_MODULES) && defined(KLISP_FEATURE_INCLUDE)
+#if defined(KLISP_FEATURE_MODULES) && defined(KLISP_FEATURE_INCLUDE)
 
 static const char PRICING_INCLUDE[] =
     "\n"

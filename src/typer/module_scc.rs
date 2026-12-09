@@ -14,16 +14,14 @@ use std::sync::Arc;
 
 pub(super) struct SigSchemeBuild {
     pub(super) scheme: Scheme,
-    #[cfg_attr(not(feature = "io"), allow(dead_code))]
-    pub(super) row_vars: Vec<u32>,
+pub(super) row_vars: Vec<u32>,
 }
 
 pub(super) struct SigRigidBuild {
     pub(super) params: Vec<TypeId>,
     pub(super) ret: TypeId,
     pub(super) effects: EffectRowId,
-    #[cfg_attr(not(feature = "io"), allow(dead_code))]
-    pub(super) rigid_rows: Vec<u32>,
+pub(super) rigid_rows: Vec<u32>,
 }
 
 enum SigMode<'a> {
@@ -196,7 +194,6 @@ fn eval_sig_tasks(
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(inner));
                 }
-                #[cfg(feature = "pipe")]
                 SigTypeNode::Pipe(inner) => {
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(inner));
@@ -245,7 +242,6 @@ fn eval_sig_tasks(
                     let k = ty_vals.pop().expect("sig set");
                     ty_vals.push(infer.arena.intern_set(k));
                 }
-                #[cfg(feature = "pipe")]
                 SigTypeNode::Pipe(_) => {
                     let inner = ty_vals.pop().expect("sig pipe");
                     ty_vals.push(infer.arena.intern_pipe(inner, EffectRowId::PURE));

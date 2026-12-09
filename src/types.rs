@@ -141,7 +141,6 @@ impl EffectRow {
         Self::default()
     }
 
-    #[cfg(any(feature = "io", test))]
     pub(crate) fn io(origin: Option<EffectOrigin>) -> Self {
         EffectRow {
             io: true,
@@ -229,7 +228,6 @@ pub(crate) enum Type {
     Record(BTreeMap<Arc<str>, Type>, Option<u32>),
     Option(Box<Type>),
     Enum(Arc<str>, BTreeMap<Arc<str>, Option<Type>>),
-    #[cfg(feature = "pipe")]
     Pipe(Box<Type>, Box<EffectRow>),
     Fn(Vec<Type>, Box<Type>, Option<Box<EffectRow>>),
 }
@@ -369,7 +367,6 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
                     stack.push(OwnedFmtTask::Str("(option "));
                 }
                 Type::Enum(name, _) => bufs.last_mut().expect("buf").push_str(name),
-                #[cfg(feature = "pipe")]
                 Type::Pipe(t, _) => {
                     stack.push(OwnedFmtTask::Str(")"));
                     stack.push(OwnedFmtTask::Type(t));
@@ -501,7 +498,6 @@ pub(crate) enum TypeNode {
         start: u32,
         len: u32,
     },
-    #[cfg(feature = "pipe")]
     Pipe(TypeId, EffectRowId),
     Fn {
         start: u32,
@@ -532,7 +528,6 @@ impl ArenaEffectRow {
         Self::default()
     }
 
-    #[cfg(any(feature = "io", feature = "pipe"))]
     pub(crate) fn io(origin: Option<EffectOrigin>) -> Self {
         ArenaEffectRow {
             io: true,
@@ -926,7 +921,6 @@ impl TypeArena {
                 }
                 h
             }
-            #[cfg(feature = "pipe")]
             TypeNode::Pipe(e, eff) => fx_mix(fx_mix(19, u64::from(e.0)), u64::from(eff.0)),
             TypeNode::Fn {
                 start,
@@ -1008,7 +1002,6 @@ impl TypeArena {
         self.intern_fixed(TypeNode::Map(k, v))
     }
 
-    #[cfg(feature = "pipe")]
     pub(crate) fn intern_pipe(&mut self, elem: TypeId, eff: EffectRowId) -> TypeId {
         self.intern_fixed(TypeNode::Pipe(elem, eff))
     }
@@ -1280,7 +1273,6 @@ impl TypeArena {
                         }
                     }
                 }
-                #[cfg(feature = "pipe")]
                 (TypeNode::Pipe(a, ea), TypeNode::Pipe(b, eb)) => {
                     let ra = self.effect_row(ea);
                     let rb = self.effect_row(eb);
@@ -1348,7 +1340,6 @@ impl TypeArena {
                 TypeNode::Tuple { .. } => 12,
                 TypeNode::Record { .. } => 13,
                 TypeNode::Enum { .. } => 14,
-                #[cfg(feature = "pipe")]
                 TypeNode::Pipe(_, _) => 15,
                 TypeNode::Fn { .. } => 16,
             }
@@ -1478,7 +1469,6 @@ impl TypeArena {
                         }
                     }
                 }
-                #[cfg(feature = "pipe")]
                 (TypeNode::Pipe(e1, eff1), TypeNode::Pipe(e2, eff2)) => {
                     let ra = self.effect_row(eff1);
                     let rb = self.effect_row(eff2);
@@ -1568,7 +1558,6 @@ impl TypeArena {
                 name: NameId,
                 tags: Vec<(NameId, bool)>,
             },
-            #[cfg(feature = "pipe")]
             BuildPipe(OwnedEffectMeta),
             BuildFn {
                 args_len: usize,
@@ -1641,7 +1630,6 @@ impl TypeArena {
                             stack.push(Frame::Enter(payload));
                         }
                     }
-                    #[cfg(feature = "pipe")]
                     Type::Pipe(e, eff) => {
                         let meta = OwnedEffectMeta::from_row(eff);
                         stack.push(Frame::BuildPipe(meta));
@@ -1717,7 +1705,6 @@ impl TypeArena {
                     drop(payloads);
                     results.push(self.intern_enum_sorted(name, &variants));
                 }
-                #[cfg(feature = "pipe")]
                 Frame::BuildPipe(meta) => {
                     let fail_start = results.len() - meta.fail_origins.len();
                     let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
@@ -1783,7 +1770,6 @@ impl TypeArena {
                 name: Arc<str>,
                 tags: Vec<(Arc<str>, bool)>,
             },
-            #[cfg(feature = "pipe")]
             BuildPipe(OwnedEffectMeta),
             BuildFn {
                 args_len: usize,
@@ -1859,7 +1845,6 @@ impl TypeArena {
                             }
                         }
                     }
-                    #[cfg(feature = "pipe")]
                     TypeNode::Pipe(e, eff_id) => {
                         let eff = self.effect_row(eff_id);
                         let meta = OwnedEffectMeta::from_arena_row(eff);
@@ -1939,7 +1924,6 @@ impl TypeArena {
                     drop(payloads);
                     results.push(Type::Enum(name, map));
                 }
-                #[cfg(feature = "pipe")]
                 Frame::BuildPipe(meta) => {
                     let fail_start = results.len() - meta.fail_origins.len();
                     let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
@@ -2146,7 +2130,6 @@ impl TypeArena {
                         bufs.last_mut().expect("buf").push_str(s);
                         total_len += s.len();
                     }
-                    #[cfg(feature = "pipe")]
                     TypeNode::Pipe(t, _) => {
                         stack.push(ArenaFmtTask::Str(")"));
                         stack.push(ArenaFmtTask::Type(t));
@@ -2221,7 +2204,6 @@ impl TypeArena {
                     out.insert(v);
                 }
                 TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
-                #[cfg(feature = "pipe")]
                 TypeNode::Pipe(e, eff) => {
                     stack.push(e);
                     for fe in &self.effect_rows[eff.0 as usize].fails {
@@ -2284,7 +2266,6 @@ impl TypeArena {
             self.seen[idx] = gen;
             match self.node(id) {
                 TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
-                #[cfg(feature = "pipe")]
                 TypeNode::Pipe(e, eff) => {
                     stack.push(e);
                     let row = &self.effect_rows[eff.0 as usize];
@@ -2355,7 +2336,6 @@ impl TypeArena {
             match self.node(id) {
                 TypeNode::Skolem(..) => return true,
                 TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
-                #[cfg(feature = "pipe")]
                 TypeNode::Pipe(e, eff) => {
                     stack.push(e);
                     for fe in &self.effect_rows[eff.0 as usize].fails {
@@ -2434,7 +2414,6 @@ impl TypeArena {
                 name: NameId,
                 tags: Vec<(NameId, bool)>,
             },
-            #[cfg(feature = "pipe")]
             BuildPipe {
                 orig: TypeId,
                 eff_meta: OwnedEffectMeta,
@@ -2541,7 +2520,6 @@ impl TypeArena {
                                 stack.push(Frame::Enter(p));
                             }
                         }
-                        #[cfg(feature = "pipe")]
                         TypeNode::Pipe(e, eff_id) => {
                             let eff = self.effect_row(eff_id).clone();
                             let mut meta = OwnedEffectMeta::from_arena_row(&eff);
@@ -2658,7 +2636,6 @@ impl TypeArena {
                     }
                     results.push(out);
                 }
-                #[cfg(feature = "pipe")]
                 Frame::BuildPipe { orig, eff_meta } => {
                     let fail_start = results.len() - eff_meta.fail_origins.len();
                     let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
@@ -2795,7 +2772,6 @@ impl TypeArena {
                                 }
                             }
                         }
-                        #[cfg(feature = "pipe")]
                         TypeNode::Pipe(e, eff) => {
                             let fails = &self.effect_row(eff).fails;
                             stack.push(Frame::Finish {
@@ -2936,7 +2912,6 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
                 out.insert(*id);
             }
             Type::List(e) | Type::Set(e) | Type::Option(e) => stack.push(e),
-            #[cfg(feature = "pipe")]
             Type::Pipe(e, eff) => {
                 stack.push(e);
                 for fe in &eff.fails {
@@ -2989,7 +2964,6 @@ pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
     while let Some(cur) = stack.pop() {
         match cur {
             Type::List(e) | Type::Set(e) | Type::Option(e) => stack.push(e),
-            #[cfg(feature = "pipe")]
             Type::Pipe(e, eff) => {
                 stack.push(e);
                 for fe in &eff.fails {
@@ -3066,7 +3040,6 @@ pub(crate) fn substitute_vars_and_effects(
             name: Arc<str>,
             tags: Vec<(Arc<str>, bool)>,
         },
-        #[cfg(feature = "pipe")]
         BuildPipe(OwnedEffectMeta),
         BuildFn {
             args_len: usize,
@@ -3136,7 +3109,6 @@ pub(crate) fn substitute_vars_and_effects(
                         stack.push(Frame::Enter(p));
                     }
                 }
-                #[cfg(feature = "pipe")]
                 Type::Pipe(e, eff) => {
                     let mut meta = OwnedEffectMeta::from_row(eff);
                     meta.tail = meta.tail.map(|id| *eff_map.get(&id).unwrap_or(&id));
@@ -3213,7 +3185,6 @@ pub(crate) fn substitute_vars_and_effects(
                 drop(payloads);
                 results.push(Type::Enum(name, out));
             }
-            #[cfg(feature = "pipe")]
             Frame::BuildPipe(meta) => {
                 let fail_start = results.len() - meta.fail_origins.len();
                 let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
@@ -3679,7 +3650,6 @@ impl Infer {
                     Type::List(e) | Type::Set(e) | Type::Option(e) => {
                         stack.push(ResolveSrc::Owned(e));
                     }
-                    #[cfg(feature = "pipe")]
                     Type::Pipe(e, eff) => {
                         let raw = self.collect_raw_effect_row_owned(eff);
                         if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
@@ -3742,7 +3712,6 @@ impl Infer {
                         TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => {
                             stack.push(ResolveSrc::Arena(e));
                         }
-                        #[cfg(feature = "pipe")]
                         TypeNode::Pipe(e, eff) => {
                             let raw = self.collect_raw_effect_row_id(eff);
                             if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
@@ -3826,7 +3795,6 @@ impl Infer {
                 TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => {
                     stack.push(e);
                 }
-                #[cfg(feature = "pipe")]
                 TypeNode::Pipe(e, eff) => {
                     let raw = self.collect_raw_effect_row_id(eff);
                     if raw.tail.is_some_and(|id| self.is_rigid_effect_row(id)) {
@@ -3913,7 +3881,6 @@ impl Infer {
                 name: Arc<str>,
                 tags: Vec<(Arc<str>, bool)>,
             },
-            #[cfg(feature = "pipe")]
             BuildPipe(OwnedEffectMeta),
             BuildFn {
                 args_len: usize,
@@ -3994,7 +3961,6 @@ impl Infer {
                             stack.push(Frame::Enter(ResolveSrc::Owned(p)));
                         }
                     }
-                    #[cfg(feature = "pipe")]
                     Type::Pipe(e, eff) => {
                         let raw = self.collect_raw_effect_row_owned(eff);
                         let meta = OwnedEffectMeta {
@@ -4109,7 +4075,6 @@ impl Infer {
                                 }
                             }
                         }
-                        #[cfg(feature = "pipe")]
                         TypeNode::Pipe(e, eff_id) => {
                             let raw = self.collect_raw_effect_row_arena_src(eff_id);
                             let meta = OwnedEffectMeta {
@@ -4209,7 +4174,6 @@ impl Infer {
                     drop(payloads);
                     results.push(Type::Enum(name, out));
                 }
-                #[cfg(feature = "pipe")]
                 Frame::BuildPipe(meta) => {
                     let fail_start = results.len() - meta.fail_origins.len();
                     let fail_tys: Vec<Type> = results.drain(fail_start..).collect();
@@ -4268,7 +4232,6 @@ impl Infer {
                 name: NameId,
                 tags: Vec<(NameId, bool)>,
             },
-            #[cfg(feature = "pipe")]
             BuildPipe {
                 orig: TypeId,
                 eff_meta: OwnedEffectMeta,
@@ -4359,7 +4322,6 @@ impl Infer {
                                 stack.push(Frame::Enter(p));
                             }
                         }
-                        #[cfg(feature = "pipe")]
                         TypeNode::Pipe(e, eff_id) => {
                             let raw = self.collect_raw_effect_row_id(eff_id);
                             let meta = OwnedEffectMeta {
@@ -4489,7 +4451,6 @@ impl Infer {
                     }
                     results.push(out);
                 }
-                #[cfg(feature = "pipe")]
                 Frame::BuildPipe { orig, eff_meta } => {
                     let fail_start = results.len() - eff_meta.fail_origins.len();
                     let fail_tys: Vec<TypeId> = results.drain(fail_start..).collect();
@@ -4732,7 +4693,6 @@ impl Infer {
                     }
                 }
                 TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
-                #[cfg(feature = "pipe")]
                 TypeNode::Pipe(e, eff) => {
                     stack.push(e);
                     let raw = self.collect_raw_effect_row_id(eff);
@@ -4913,7 +4873,6 @@ impl Infer {
                         | (TypeNode::Option(x), TypeNode::Option(y)) => {
                             work.push(UnifyWork::Pair(x, y));
                         }
-                        #[cfg(feature = "pipe")]
                         (TypeNode::Pipe(x, ex), TypeNode::Pipe(y, ey)) => {
                             if ex != EffectRowId::PURE || ey != EffectRowId::PURE {
                                 work.push(UnifyWork::EffectRows(ex, ey));

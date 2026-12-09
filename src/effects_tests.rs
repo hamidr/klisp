@@ -852,7 +852,6 @@ fn recover_on_defdata_removes_exhaustively_handled_enum_and_keeps_partial() {
     );
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn standard_prelude_do_or_fail_and_try_opt_macros_work_hygienically() {
     use crate::{declare_with, Dialect};
@@ -906,7 +905,6 @@ fn standard_prelude_do_or_fail_and_try_opt_macros_work_hygienically() {
     );
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn journal_v2_round_trips_typed_variant_failures_and_reads_v1_string_errors() {
     use crate::Journal;
@@ -930,7 +928,6 @@ fn journal_v2_round_trips_typed_variant_failures_and_reads_v1_string_errors() {
     assert_eq!(decoded_v1.entries()[0].error, Some("v1-boom".to_string()));
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn io_cache_v2_round_trips_recover_and_finally_frames_and_rejects_v1() {
     use crate::{
@@ -1003,7 +1000,7 @@ fn given_pure_defsig_when_body_fails_then_rejected_with_effect_and_call() {
     );
 }
 
-#[cfg(all(feature = "modules", feature = "io"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_pure_defsig_when_body_calls_io_defsig_then_rejected_with_effect_and_call() {
     use crate::{declare_module, Dialect};
@@ -1303,7 +1300,6 @@ fn given_malformed_defsig_effect_clauses_when_declared_then_refused_with_diagnos
         );
     }
 
-    #[cfg(feature = "io")]
     {
         let io_cases = [(
             "duplicate io",
@@ -1317,7 +1313,6 @@ fn given_malformed_defsig_effect_clauses_when_declared_then_refused_with_diagnos
         }
     }
 
-    #[cfg(feature = "pipe")]
     {
         let pipe_fail = "(defsig f [int] -> int ! #{(fail (pipe int))})\n(def f (fn [x] x))";
         assert!(
@@ -1325,20 +1320,6 @@ fn given_malformed_defsig_effect_clauses_when_declared_then_refused_with_diagnos
             "expected pipe in fail to be refused"
         );
     }
-}
-
-#[cfg(all(feature = "modules", not(feature = "io")))]
-#[test]
-fn given_no_io_feature_when_defsig_uses_io_effect_then_refused() {
-    use crate::{declare_module, Dialect};
-
-    let src = "(defsig f [int] -> int ! #{io})\n(def f (fn [x] x))";
-    let err = declare_module(&Dialect::new(), "test", src).unwrap_err();
-    assert!(
-        err.message.contains("io"),
-        "expected diagnostic mentioning `io` feature, got: {}",
-        err.message
-    );
 }
 
 #[cfg(feature = "modules")]
@@ -1441,7 +1422,6 @@ fn given_flexible_effect_tail_in_recover_when_var_pattern_is_unconstrained_then_
     );
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_io_only_command_in_recover_when_var_pattern_is_used_then_type_checked_and_never_unsound() {
     use crate::{declare_with, ChainLimits, CommandSig, CommandType, Dialect, Journal};

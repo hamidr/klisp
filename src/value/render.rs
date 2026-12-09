@@ -5,7 +5,6 @@
 //! alternate (`{:#?}`) form, and passes the caller's flags to every leaf.
 
 use super::{write_char, Child, Children, Key, ListVal, Value, VariantVal};
-#[cfg(feature = "pipe")]
 use super::{Pipe, PipeHead, PipeStage, PipeVal, StageChain};
 use crate::traverse::{DebugOut, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
@@ -115,7 +114,6 @@ fn display_level<'a>(
         }
         Value::Option(None) => return f.write_str("nil"),
         Value::Func(func) => return write!(f, "{func:?}"),
-        #[cfg(feature = "pipe")]
         Value::Pipe(_) => return f.write_str("#<pipe>"),
         Value::Variant(variant) if variant.payload.is_none() => {
             return write!(f, "{}/{}", variant.enum_name, variant.tag);
@@ -171,21 +169,18 @@ impl fmt::Debug for VariantVal {
 
 /// Shows the head without its inputs, so a pipe over shared inputs prints in
 /// size linear in its own stages, never in its expanded size.
-#[cfg(feature = "pipe")]
 impl fmt::Debug for PipeVal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug(Node::Pipe(self), f)
     }
 }
 
-#[cfg(feature = "pipe")]
 impl fmt::Debug for PipeHead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug(Node::Head(self), f)
     }
 }
 
-#[cfg(feature = "pipe")]
 impl fmt::Debug for PipeStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         debug(Node::Stage(self), f)
@@ -207,15 +202,10 @@ enum Node<'a> {
     Payload(&'a Option<Value>),
     Variant(&'a VariantVal),
     Leaf(Leaf<'a>),
-    #[cfg(feature = "pipe")]
     Pipe(&'a PipeVal),
-    #[cfg(feature = "pipe")]
     Head(&'a PipeHead),
-    #[cfg(feature = "pipe")]
     Stage(&'a PipeStage),
-    #[cfg(feature = "pipe")]
     Stages(&'a StageChain),
-    #[cfg(feature = "pipe")]
     Inputs(&'a [Arc<PipeVal>]),
 }
 
@@ -228,11 +218,8 @@ enum Leaf<'a> {
     Usize(usize),
     Str(&'a Arc<str>),
     Func(&'a super::Func),
-    #[cfg(feature = "pipe")]
     Pipe(&'a Pipe),
-    #[cfg(feature = "pipe")]
     MergeOf(usize),
-    #[cfg(feature = "pipe")]
     ZipOf,
 }
 
@@ -274,9 +261,7 @@ impl Brackets {
 enum Items<'a> {
     Children(Children<'a>),
     Keys(Box<imbl::ordset::Iter<'a, Key, imbl::shared_ptr::DefaultSharedPtr>>),
-    #[cfg(feature = "pipe")]
     Inputs(std::slice::Iter<'a, Arc<PipeVal>>),
-    #[cfg(feature = "pipe")]
     Stages(std::iter::Rev<std::vec::IntoIter<&'a PipeStage>>),
 }
 
@@ -299,9 +284,7 @@ impl<'a> Iterator for Items<'a> {
                 }
             },
             Items::Keys(keys) => Item::One(Node::Key(keys.next()?)),
-            #[cfg(feature = "pipe")]
             Items::Inputs(inputs) => Item::One(Node::Pipe(inputs.next()?)),
-            #[cfg(feature = "pipe")]
             Items::Stages(stages) => Item::One(Node::Stage(stages.next()?)),
         })
     }
@@ -382,15 +365,10 @@ impl<'a> Node<'a> {
                     Node::Payload(&variant.payload),
                 ],
             ),
-            #[cfg(feature = "pipe")]
             Node::Pipe(pipe) => pipe_shape(pipe),
-            #[cfg(feature = "pipe")]
             Node::Head(head) => head_shape(head),
-            #[cfg(feature = "pipe")]
             Node::Stage(stage) => stage_shape(stage),
-            #[cfg(feature = "pipe")]
             Node::Stages(chain) => Shape::Items(Brackets::List, Items::Stages(chain.in_order())),
-            #[cfg(feature = "pipe")]
             Node::Inputs(inputs) => Shape::Items(Brackets::List, Items::Inputs(inputs.iter())),
         }
     }
@@ -412,12 +390,10 @@ fn value_shape(value: &Value) -> Shape<'_> {
         Value::Option(option) => tuple("Option", Node::Shared(option)),
         Value::Variant(variant) => tuple("Variant", Node::Variant(variant)),
         Value::Func(func) => leaf("Func", Leaf::Func(func)),
-        #[cfg(feature = "pipe")]
         Value::Pipe(pipe) => leaf("Pipe", Leaf::Pipe(pipe)),
     }
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_shape(pipe: &PipeVal) -> Shape<'_> {
     let head = match &*pipe.head {
         PipeHead::Merge(inputs) => Node::Leaf(Leaf::MergeOf(inputs.len())),
@@ -435,7 +411,6 @@ fn pipe_shape(pipe: &PipeVal) -> Shape<'_> {
     )
 }
 
-#[cfg(feature = "pipe")]
 fn head_shape(head: &PipeHead) -> Shape<'_> {
     match head {
         PipeHead::FromList(list) => tuple("FromList", Node::List(list)),
@@ -461,7 +436,6 @@ fn head_shape(head: &PipeHead) -> Shape<'_> {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn stage_shape(stage: &PipeStage) -> Shape<'_> {
     let ms = |name, ms: &i64| fields(name, &["ms"], &[Node::Leaf(Leaf::Int(*ms))]);
     match stage {
@@ -519,11 +493,8 @@ fn write_leaf(out: &mut DebugOut<'_, '_>, leaf: Leaf<'_>) -> fmt::Result {
         Leaf::Usize(n) => return out.flagged(&n),
         Leaf::Str(s) => return out.flagged(&**s),
         Leaf::Func(func) => format!("{func:?}"),
-        #[cfg(feature = "pipe")]
         Leaf::Pipe(pipe) => format!("{pipe:?}"),
-        #[cfg(feature = "pipe")]
         Leaf::MergeOf(n) => format!("Merge({n} inputs)"),
-        #[cfg(feature = "pipe")]
         Leaf::ZipOf => return out.text("Zip(2 inputs)"),
     };
     out.text(&flagless)

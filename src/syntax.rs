@@ -371,8 +371,7 @@ pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diag
 pub(crate) enum SymbolOrigin {
     #[default]
     User,
-    #[cfg_attr(not(feature = "macros"), allow(dead_code))]
-    Module,
+Module,
     Prelude,
 }
 
@@ -811,7 +810,6 @@ impl Syntax {
         self.span.clone()
     }
 
-    #[cfg(any(feature = "macros", test))]
     pub(crate) fn new(kind: SyntaxKind, pos: Pos) -> Self {
         Self {
             kind,
@@ -830,7 +828,6 @@ impl Syntax {
         }
     }
 
-    #[cfg(feature = "macros")]
     pub(crate) fn with_origin(kind: SyntaxKind, pos: Pos, origin: SymbolOrigin) -> Self {
         Self {
             kind,
@@ -1602,7 +1599,6 @@ pub fn parse_form(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnost
     Ok(form)
 }
 
-#[cfg(any(feature = "macros", feature = "modules", feature = "include"))]
 pub(crate) fn parse_prelude_forms_with(
     source: &str,
     limits: SourceLimits,
@@ -1616,7 +1612,7 @@ pub(crate) fn parse_prelude_forms_with(
     Ok(out)
 }
 
-#[cfg(all(feature = "macros", not(feature = "include")))]
+#[cfg(not(feature = "include"))]
 pub(crate) fn parse_declaration_forms_with(
     source: &str,
     limits: SourceLimits,

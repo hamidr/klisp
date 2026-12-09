@@ -147,7 +147,6 @@ fn given_reserved_names_when_querying_free_symbols_then_they_do_not_block_discov
     );
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_a_prelude_macro_when_querying_free_symbols_then_names_it_introduces_are_left_out() {
     use crate::dialect_set::{
@@ -193,7 +192,6 @@ fn given_malformed_sources_when_querying_free_symbols_then_each_diagnostic_equal
     }
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_registered_commands_when_querying_free_symbols_then_the_commands_are_left_out() {
     use crate::type_node::TypeNode;

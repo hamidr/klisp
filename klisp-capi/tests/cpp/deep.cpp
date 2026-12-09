@@ -283,7 +283,6 @@ static void given_a_deep_pattern_artifact_when_restored_and_called_then_it_match
   CHECK(OK(out.as_int()) == 1);
 }
 
-#if defined(KLISP_FEATURE_IO)
 static void given_a_100k_deep_journal_when_round_tripped_then_it_matches() {
   constexpr std::size_t levels = 100000;
   std::string edn = std::string(levels, '[') + "1" + std::string(levels, ']');
@@ -320,7 +319,6 @@ static void given_a_deep_io_cache_when_round_tripped_and_resumed_then_it_returns
   CHECK(done.value.has_value());
   CHECK(OK(done.value->as_int()) == 42);
 }
-#endif
 
 int main() {
   RUN(given_a_value_nested_to_the_default_max_nesting_when_encoded_decoded_and_dropped_then_it_round_trips);
@@ -339,9 +337,7 @@ int main() {
   RUN(given_a_deep_include_chain_when_declared_called_and_dropped_then_it_answers);
 #endif
   RUN(given_a_deep_pattern_artifact_when_restored_and_called_then_it_matches);
-#if defined(KLISP_FEATURE_IO)
   RUN(given_a_100k_deep_journal_when_round_tripped_then_it_matches);
   RUN(given_a_deep_io_cache_when_round_tripped_and_resumed_then_it_returns_the_value);
-#endif
   return check::finish("deep");
 }

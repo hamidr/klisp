@@ -61,7 +61,6 @@ fn given_a_wrong_argument_type_to_a_built_in_when_declared_then_the_argument_is_
     );
 }
 
-#[cfg(feature = "io")]
 fn io_dialect() -> crate::Dialect {
     use crate::{BoundaryType, CommandSig, CommandType, Dialect};
     Dialect::new()
@@ -77,7 +76,6 @@ fn io_dialect() -> crate::Dialect {
         ))
 }
 
-#[cfg(feature = "io")]
 fn io_sig(name: &str, source: &str) -> String {
     let d = io_dialect();
     match crate::compile_with(&d, name, source) {
@@ -86,7 +84,6 @@ fn io_sig(name: &str, source: &str) -> String {
     }
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn io_effect_typing_infers_io_row_for_commands_and_higher_order_callbacks() {
     assert_eq!(io_sig("f", "(fn [x] (fetch x))"), "(int) -> text ! {io}");
@@ -116,7 +113,6 @@ fn io_effect_typing_infers_io_row_for_commands_and_higher_order_callbacks() {
     );
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_dialect() -> crate::Dialect {
     use crate::{BoundaryType, CommandSig, CommandType};
     io_dialect().pipe_source(CommandSig::new(
@@ -126,7 +122,6 @@ fn pipe_dialect() -> crate::Dialect {
     ))
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_sig(name: &str, source: &str) -> String {
     let d = pipe_dialect();
     match crate::compile_with(&d, name, source) {
@@ -135,7 +130,6 @@ fn pipe_sig(name: &str, source: &str) -> String {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_core_ret(name: &str, source: &str) -> String {
     let d = pipe_dialect();
     match crate::compile_core_with(&d, name, source) {
@@ -144,7 +138,6 @@ fn pipe_core_ret(name: &str, source: &str) -> String {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_refused(name: &str, source: &str) -> String {
     let d = pipe_dialect();
     match crate::compile_with(&d, name, source) {
@@ -153,7 +146,6 @@ fn pipe_refused(name: &str, source: &str) -> String {
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn pipe_type_rules_sources_operators_and_terminals() {
     // Pure sources
@@ -306,7 +298,6 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn pipe_type_rules_equatability_and_boundary_support() {
     let eq_err = pipe_refused("f", "(fn [] (= (pipe/once 1) (pipe/once 1)))");
@@ -342,7 +333,6 @@ fn pipe_type_rules_equatability_and_boundary_support() {
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn pipe_type_rules_allow_io_and_fail_in_every_stage_callback() {
     for (op, expr) in [
@@ -501,9 +491,7 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
         &aliases,
         &bad_defs,
         &no_sigs,
-        #[cfg(feature = "io")]
         &[],
-        #[cfg(feature = "pipe")]
         &[],
     )
     .expect_err("standalone arity-polymorphic partial helper must be refused");
@@ -518,9 +506,7 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
         &aliases,
         &good_defs,
         &no_sigs,
-        #[cfg(feature = "io")]
         &[],
-        #[cfg(feature = "pipe")]
         &[],
     )
     .expect("module partial on def should succeed");
@@ -543,9 +529,7 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
         &aliases,
         &shadowed_defs,
         &no_sigs,
-        #[cfg(feature = "io")]
         &[],
-        #[cfg(feature = "pipe")]
         &[],
     )
     .expect("module def named partial should shadow core partial");
@@ -691,7 +675,6 @@ fn given_unit_type_class_constraints_when_checked_then_eq_allowed_and_num_ord_ke
     assert!(!crate::BoundaryType::Unit.matches_value(&crate::Value::Int(0)));
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_io_commands_with_return_hints_when_declared_then_payload_and_io_effect_are_checked() {
     let d = crate::Dialect::new()
@@ -719,7 +702,6 @@ fn given_io_commands_with_return_hints_when_declared_then_payload_and_io_effect_
     assert_eq!(f_text.signature().to_string(), "(text) -> text ! {io}");
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipe_compound_hints_when_declared_then_pipe_types_unify() {
     assert_eq!(
@@ -785,9 +767,7 @@ fn given_5000_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
                 &aliases,
                 "let5000",
                 lowered.root,
-                #[cfg(feature = "io")]
                 &[],
-                #[cfg(feature = "pipe")]
                 &[],
             )
             .expect("infer let5000");
@@ -821,9 +801,7 @@ fn given_600_distinct_binding_let_chain_when_inferred_on_256kib_stack_then_succe
                 &aliases,
                 "let600",
                 lowered.root,
-                #[cfg(feature = "io")]
                 &[],
-                #[cfg(feature = "pipe")]
                 &[],
             )
             .expect("infer let600");
@@ -862,9 +840,7 @@ fn given_250_level_deftype_alias_chain_when_inferred_on_256kib_stack_then_succee
                 &aliases,
                 "alias250",
                 lowered.root,
-                #[cfg(feature = "io")]
                 &[],
-                #[cfg(feature = "pipe")]
                 &[],
             )
             .expect("infer alias250");
@@ -908,9 +884,7 @@ fn given_25_level_alias_doubling_when_inferred_then_under_100ms_and_under_100_ar
         &aliases,
         "doubling25",
         lowered.root,
-        #[cfg(feature = "io")]
         &[],
-        #[cfg(feature = "pipe")]
         &[],
     )
     .expect("infer doubling25");
@@ -1051,9 +1025,7 @@ fn given_deep_forms_in_ir_when_inferred_on_256kib_stack_then_succeeds() {
                 &aliases,
                 "deep_all",
                 root,
-                #[cfg(feature = "io")]
                 &[],
-                #[cfg(feature = "pipe")]
                 &[],
             )
             .expect("infer deep forms");

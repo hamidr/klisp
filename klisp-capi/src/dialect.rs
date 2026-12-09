@@ -5,11 +5,9 @@ use klisp::Dialect;
 
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};
-#[cfg(feature = "macros")]
 use crate::handle::read;
 use crate::handle::{handle_arg, handle_arg_mut};
 use crate::out::{fill, fill_pair};
-#[cfg(feature = "macros")]
 use crate::out::{null_output, write_if_present};
 use crate::status::klisp_status;
 
@@ -237,7 +235,6 @@ pub unsafe extern "C" fn klisp_dialect_get_type_limits(
 ///
 /// `dialect` is null or a live dialect handle. Each output is null or valid
 /// for one write.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_get_expansion_limits(
     dialect: *const klisp_dialect,
@@ -272,7 +269,6 @@ pub unsafe extern "C" fn klisp_dialect_get_expansion_limits(
 ///
 /// `dialect` is null or a live dialect handle. `out_forbidden` and
 /// `out_error` are null or valid for one write each.
-#[cfg(feature = "macros")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_dialect_get_user_macros_forbidden(
     dialect: *const klisp_dialect,

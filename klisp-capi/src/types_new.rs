@@ -156,7 +156,6 @@ pub unsafe extern "C" fn klisp_type_new_list(
 ///
 /// `element` is null or a live type handle. `out_type` and `out_error` are
 /// null or valid for one write each.
-#[cfg(feature = "pipe")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn klisp_type_new_pipe(
     element: *const klisp_type,

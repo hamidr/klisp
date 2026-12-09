@@ -131,7 +131,6 @@ fn given_the_preds_when_called_then_they_return_plain_bools() {
     assert_eq!(run(&adult, &[Value::Int(17)]), Value::Bool(false));
 }
 
-#[cfg(feature = "macros")]
 #[test]
 fn given_standard_prelude_preds_when_declared_then_they_pin_bool_and_run() {
     let dialect = klisp::Dialect::new().with_standard_prelude();

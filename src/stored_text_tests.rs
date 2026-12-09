@@ -198,9 +198,7 @@ fn artifact_of(chunks: Vec<Chunk>) -> CompiledFn {
             Arc::from("consts"),
             Arc::new(chunks),
             0,
-            #[cfg(feature = "io")]
             Vec::new(),
-            #[cfg(feature = "pipe")]
             Vec::new(),
         ),
         signature: Signature {
@@ -616,7 +614,6 @@ fn given_a_deep_pattern_in_an_artifact_when_round_tripped_on_a_256_kib_thread_th
     assert_eq!(same, Ok(true));
 }
 
-#[cfg(feature = "io")]
 #[test]
 fn given_a_deep_command_type_in_an_artifact_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
 ) {
@@ -637,7 +634,6 @@ fn given_a_deep_command_type_in_an_artifact_when_round_tripped_on_a_256_kib_thre
     assert_eq!(same, Ok(true));
 }
 
-#[cfg(feature = "io")]
 mod io {
     use super::*;
     use crate::builtins::Builtin;
@@ -697,7 +693,6 @@ mod io {
                 stack: values.to_vec(),
                 pending_name: Arc::from("cmd/next"),
                 pending_args: vec![value(6), Value::Func(Func(Callable::Builtin(Builtin::Add)))],
-                #[cfg(feature = "pipe")]
                 pending_pipe: None,
             }),
         }
@@ -780,7 +775,6 @@ mod io {
         assert_eq!(same, Ok(true));
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_pipes_nested_deeply_in_an_io_cache_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
     ) {
@@ -795,7 +789,6 @@ mod io {
         assert_eq!(same, Ok(true));
     }
 
-    #[cfg(feature = "pipe")]
     #[test]
     fn given_pipes_captured_in_nested_closures_in_an_io_cache_when_round_tripped_on_a_256_kib_thread_then_the_text_is_the_same(
     ) {

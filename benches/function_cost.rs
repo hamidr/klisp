@@ -293,7 +293,6 @@ fn bench_function_cost(c: &mut Criterion) {
     compile.bench_function("typed_lets_records_tuples_lists", |b| {
         b.iter(|| declare("typed_lets", black_box(TYPED_LETS)).unwrap())
     });
-    #[cfg(feature = "macros")]
     {
         let dialect = klisp::Dialect::new().with_standard_prelude();
         klisp::declare_with(&dialect, "adult", ADULT).unwrap();

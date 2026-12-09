@@ -83,7 +83,6 @@ fn given_cached_step_when_resumed_across_a_chain_then_it_avoids_replay_and_match
                 let next_n = 4 - (index as i64);
                 journal.push(command.name, command.args, Value::Int(next_n));
             }
-            #[cfg(feature = "pipe")]
             StepResult::Pipe { .. } => unreachable!(),
         }
     }
@@ -1119,7 +1118,6 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
     assert_eq!(u_done.result, Err(CallError::Failed(Value::text("boom"))));
 
     // 5. Also verify `cond`, first-class command passed to `map`, and module helper
-    #[cfg(feature = "macros")]
     {
         let dialect_std = dialect.clone().with_standard_prelude();
         let f_cond = declare_with(
@@ -1380,7 +1378,6 @@ fn given_update_and_update_or_with_io_await_callbacks_when_suspended_then_iocach
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_and_cache_snapshots(
 ) {
@@ -1852,10 +1849,8 @@ proptest! {
     }
 }
 
-#[cfg(feature = "pipe")]
 const COUNT_ARGS: [Value; 1] = [Value::Int(1)];
 
-#[cfg(feature = "pipe")]
 fn suspended_counting(pipe: crate::PipeVal) -> (crate::CompiledFn, IoCache, crate::PipeTerminal) {
     let f = declare_with(
         &Dialect::new(),
@@ -1880,7 +1875,6 @@ fn suspended_counting(pipe: crate::PipeVal) -> (crate::CompiledFn, IoCache, crat
     (f, cache, terminal)
 }
 
-#[cfg(feature = "pipe")]
 fn resumed_from_saved_journal_and_cache(
     f: &crate::CompiledFn,
     args: &[Value],
@@ -1906,7 +1900,6 @@ fn resumed_from_saved_journal_and_cache(
     (from_cache.result, from_journal.result)
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_300_stage_pipe_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache()
 {
@@ -1940,14 +1933,12 @@ fn given_a_300_stage_pipe_when_snapshotted_mid_run_then_it_resumes_from_the_jour
     assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(2))));
 }
 
-#[cfg(feature = "pipe")]
 fn reverse_func() -> crate::value::Func {
     crate::value::Func(crate::value::Callable::Builtin(
         crate::builtins::Builtin::Reverse,
     ))
 }
 
-#[cfg(feature = "pipe")]
 fn from_list_123() -> crate::PipeVal {
     crate::PipeVal::new(crate::PipeHead::FromList(crate::ListVal::new(vec![
         Value::Int(1),
@@ -1956,7 +1947,6 @@ fn from_list_123() -> crate::PipeVal {
     ])))
 }
 
-#[cfg(feature = "pipe")]
 fn linear_plan_of_300_stages() -> String {
     (0..300)
         .map(|n| match n {
@@ -1968,7 +1958,6 @@ fn linear_plan_of_300_stages() -> String {
         .collect()
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
@@ -2011,7 +2000,6 @@ fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_fro
     assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(2))));
 }
 
-#[cfg(feature = "pipe")]
 fn take_stages_snapshot(stages: i64) -> (IoCache, crate::PipeTerminal, String, String) {
     let pipe = (0..stages).fold(from_list_123(), |p, n| p.append(crate::PipeStage::Take(n)));
     let (_, cache, terminal) = suspended_counting(pipe);
@@ -2025,7 +2013,6 @@ fn take_stages_snapshot(stages: i64) -> (IoCache, crate::PipeTerminal, String, S
     (cache, terminal, nested, flat)
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_adr009_nested_encoding_when_decoded_then_flat() {
     let (cache, terminal, nested, flat) = take_stages_snapshot(10);
@@ -2041,7 +2028,6 @@ fn given_adr009_nested_encoding_when_decoded_then_flat() {
     assert_eq!(decoded.to_text(), flat_text);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_adr009_nested_encoding_deeper_than_the_source_nesting_limit_when_decoded_then_it_reads_as_the_flat_encoding(
 ) {
@@ -2052,18 +2038,15 @@ fn given_adr009_nested_encoding_deeper_than_the_source_nesting_limit_when_decode
     assert_eq!(decoded.to_text(), flat_text);
 }
 
-#[cfg(feature = "pipe")]
 fn take_pipe(stages: usize) -> crate::PipeVal {
     (0..stages as i64).fold(from_list_123(), |p, n| p.append(crate::PipeStage::Take(n)))
 }
 
-#[cfg(feature = "pipe")]
 fn snapshot_text_pending(terminal_pipe: crate::PipeVal) -> String {
     let (_, cache, _) = suspended_counting(terminal_pipe);
     cache.to_text()
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_pending_300_take_stages_when_decoded_then_it_restores() {
     let pipe = take_pipe(300);
@@ -2074,7 +2057,6 @@ fn given_a_snapshot_pending_300_take_stages_when_decoded_then_it_restores() {
     assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_pending_a_10000_stage_map_pipe_when_decoded_then_the_fused_run_is_within_the_cap(
 ) {
@@ -2092,7 +2074,6 @@ fn given_a_snapshot_pending_a_10000_stage_map_pipe_when_decoded_then_the_fused_r
     assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_stricter_source_limits_max_pipe_operators_when_decoded_then_pipe_past_cap_is_refused() {
     let pipe4 = take_pipe(3);
@@ -2118,7 +2099,6 @@ fn given_stricter_source_limits_max_pipe_operators_when_decoded_then_pipe_past_c
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_looser_source_limits_max_pipe_operators_when_decoded_then_pipe_above_default_is_allowed() {
     let pipe = merge_of_one_shared_input_nested(14);
@@ -2140,7 +2120,6 @@ fn given_looser_source_limits_max_pipe_operators_when_decoded_then_pipe_above_de
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_each_run_is_one_node_naming_earlier_inputs(
 ) {
@@ -2188,7 +2167,6 @@ fn given_stages_on_both_sides_of_merge_and_zip_when_round_tripped_then_each_run_
     assert_eq!(from_cache, Ok(StepResult::Done(Value::Int(3))));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_pending_nested_merge_and_zip_over_fused_runs_when_decoded_then_depth_is_unchanged(
 ) {
@@ -2224,7 +2202,6 @@ fn given_a_snapshot_pending_nested_merge_and_zip_over_fused_runs_when_decoded_th
     assert!(decoded_merge.expanded_operators() > decoded_left.expanded_operators());
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_on_a_2_mib_thread_then_nothing_refuses_or_overflows(
 ) {
@@ -2290,7 +2267,6 @@ fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_o
         .expect("no refusal or stack overflow on a 2 MiB thread");
 }
 
-#[cfg(feature = "pipe")]
 fn suspended_on_combinators_nested_by_fold(
     init: &str,
     combinator: &str,
@@ -2316,7 +2292,6 @@ fn suspended_on_combinators_nested_by_fold(
     (f, args, cache, terminal)
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_of_200_nested_merges_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
@@ -2335,7 +2310,6 @@ fn given_a_pipe_of_200_nested_merges_when_snapshotted_mid_run_then_it_resumes_fr
     assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(2))));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_of_200_nested_zips_projected_by_fst_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
@@ -2354,7 +2328,6 @@ fn given_a_pipe_of_200_nested_zips_projected_by_fst_when_snapshotted_mid_run_the
     assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(1))));
 }
 
-#[cfg(feature = "pipe")]
 fn suspended_summing_shifted() -> (crate::CompiledFn, [Value; 1], IoCache, crate::PipeTerminal) {
     let f = declare_with(
         &Dialect::new(),
@@ -2376,7 +2349,6 @@ fn suspended_summing_shifted() -> (crate::CompiledFn, [Value; 1], IoCache, crate
     (f, args, cache, terminal)
 }
 
-#[cfg(feature = "pipe")]
 fn assert_pending_command_rebuilt(restored: &IoCache, terminal: &crate::PipeTerminal) {
     let snapshot = restored.snapshot.as_ref().expect("suspended");
     let cmd = terminal.to_journal_command();
@@ -2389,7 +2361,6 @@ fn assert_pending_command_rebuilt(restored: &IoCache, terminal: &crate::PipeTerm
     assert_eq!(decoded, Some(cmd));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_pending_on_a_pipe_terminal_when_written_then_the_pipe_table_appears_once_and_it_resumes_and_replays_as_before(
 ) {
@@ -2408,7 +2379,6 @@ fn given_a_snapshot_pending_on_a_pipe_terminal_when_written_then_the_pipe_table_
     assert_eq!(from_journal, Ok(StepResult::Done(Value::Int(36))));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_pending_on_a_pipe_terminal_that_still_carries_its_command_when_decoded_then_the_command_is_rebuilt_from_the_pipe(
 ) {
@@ -2422,7 +2392,6 @@ fn given_a_snapshot_pending_on_a_pipe_terminal_that_still_carries_its_command_wh
     assert_pending_command_rebuilt(&restored, &terminal);
 }
 
-#[cfg(feature = "pipe")]
 fn suspended_on_derived_command(
     dialect: &Dialect,
     source: &str,
@@ -2442,7 +2411,6 @@ fn suspended_on_derived_command(
     (f, cache, terminal)
 }
 
-#[cfg(feature = "pipe")]
 fn assert_derived_command_restores_and_resumes(
     dialect: &Dialect,
     source: &str,
@@ -2461,7 +2429,6 @@ fn assert_derived_command_restores_and_resumes(
     text
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_paused_on_collect_over_zip_and_flat_map_with_a_closure_capturing_a_pipe_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
 ) {
@@ -2475,7 +2442,6 @@ fn given_a_snapshot_paused_on_collect_over_zip_and_flat_map_with_a_closure_captu
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_paused_on_first_over_a_merge_of_take_and_drop_of_one_shared_prefix_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
 ) {
@@ -2492,7 +2458,6 @@ fn given_a_snapshot_paused_on_first_over_a_merge_of_take_and_drop_of_one_shared_
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_paused_on_for_each_over_a_merge_of_a_host_source_and_iterate_with_scan_and_an_action_capturing_an_io_value_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
 ) {
@@ -2516,7 +2481,6 @@ fn given_a_snapshot_paused_on_for_each_over_a_merge_of_a_host_source_and_iterate
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_paused_on_fold_over_unfold_with_a_captured_negative_zero_when_decoded_then_its_command_is_rebuilt_and_it_resumes_as_replay(
 ) {
@@ -2531,58 +2495,6 @@ fn given_a_snapshot_paused_on_fold_over_unfold_with_a_captured_negative_zero_whe
     assert_eq!(restored.to_text(), text);
 }
 
-#[cfg(not(feature = "pipe"))]
-fn snapshot_text_with_pending(pending: &str) -> String {
-    let f =
-        declare_with(&post_dialect(), "notify", r#"(fn [url] (post url "hi"))"#).expect("declares");
-    let mut cache = IoCache::new();
-    let step = f.step_cached(
-        &[Value::text("https://example.test")],
-        &Journal::new(),
-        &mut cache,
-        &ChainLimits::unbounded(DEFAULT_FUEL),
-    );
-    assert!(matches!(step.result, Ok(StepResult::Command { .. })));
-    let text = cache.to_text();
-    let start = text.find(" :pending_name ").expect("pending command");
-    let end = text.find(" :conts ").expect("conts");
-    format!("{}{pending}{}", &text[..start], &text[end..])
-}
-
-#[cfg(not(feature = "pipe"))]
-#[test]
-fn given_an_io_only_build_when_a_snapshot_paused_on_a_pipe_terminal_is_decoded_then_the_error_names_the_pipe_feature(
-) {
-    let text = snapshot_text_with_pending(
-        r#" :pending_pipe ["count" ["pipes" [["chain" ["from_list" [1 2 3]] []]] 0]]"#,
-    );
-    let err = IoCache::from_text(&text).expect_err("an io-only build cannot restore a pipe");
-    assert_eq!(
-        err,
-        crate::ArtifactError::InvalidFormat(
-            "snapshot is paused on a pipe terminal; enable the `pipe` feature to restore it"
-                .to_string()
-        )
-    );
-}
-
-#[cfg(not(feature = "pipe"))]
-#[test]
-fn given_an_io_only_build_when_a_snapshot_with_a_nil_pending_pipe_is_decoded_then_its_command_restores(
-) {
-    let text = snapshot_text_with_pending(
-        r#" :pending_name "post" :pending_args ["https://example.test" "hi"] :pending_pipe nil"#,
-    );
-    let restored = IoCache::from_text(&text).expect("snapshot restores");
-    let snapshot = restored.snapshot.expect("suspended");
-    assert_eq!(&*snapshot.pending_name, "post");
-    assert_eq!(
-        snapshot.pending_args,
-        vec![Value::text("https://example.test"), Value::text("hi")]
-    );
-}
-
-#[cfg(feature = "pipe")]
 fn merge_of_one_shared_input_nested(levels: usize) -> crate::PipeVal {
     (0..levels).fold(from_list_123(), |input, _| {
         let shared = Arc::new(input);
@@ -2590,7 +2502,6 @@ fn merge_of_one_shared_input_nested(levels: usize) -> crate::PipeVal {
     })
 }
 
-#[cfg(feature = "pipe")]
 fn snapshot_and_journal_text(pipe: crate::PipeVal) -> (String, String) {
     let (_, cache, terminal) = suspended_counting(pipe);
     let cmd = terminal.to_journal_command();
@@ -2599,7 +2510,6 @@ fn snapshot_and_journal_text(pipe: crate::PipeVal) -> (String, String) {
     (cache.to_text(), journal.to_text())
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_is_linear_in_node_count_and_at_8_levels_decodes_shared(
 ) {
@@ -2631,7 +2541,6 @@ fn given_a_merge_of_one_shared_input_nested_40_deep_when_encoded_then_the_text_i
     assert_merges_of_one_shared_input(&decoded, 8);
 }
 
-#[cfg(feature = "pipe")]
 fn self_merges_nested_by_fold(levels: usize) -> Result<crate::PipeTerminal, crate::CallError> {
     let f = declare_with(
         &Dialect::new(),
@@ -2650,12 +2559,10 @@ fn self_merges_nested_by_fold(levels: usize) -> Result<crate::PipeTerminal, crat
     }
 }
 
-#[cfg(feature = "pipe")]
 fn operator_cap_message() -> String {
     format!("at most {} operators", crate::DEFAULT_MAX_PIPE_OPERATORS)
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_self_merge_nested_past_the_operator_cap_when_built_by_a_fold_then_the_builtin_refuses_it(
 ) {
@@ -2670,7 +2577,6 @@ fn given_a_self_merge_nested_past_the_operator_cap_when_built_by_a_fold_then_the
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_self_merge_nested_past_the_operator_cap_when_its_table_is_decoded_then_it_is_refused() {
     let text = snapshot_text_pending(merge_of_one_shared_input_nested(40));
@@ -2681,10 +2587,8 @@ fn given_a_self_merge_nested_past_the_operator_cap_when_its_table_is_decoded_the
     );
 }
 
-#[cfg(feature = "pipe")]
 const INSTANT: std::time::Duration = std::time::Duration::from_millis(100);
 
-#[cfg(feature = "pipe")]
 fn within_an_instant<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (done, answer) = std::sync::mpsc::channel();
     std::thread::spawn(move || done.send(f()));
@@ -2693,7 +2597,6 @@ fn within_an_instant<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send
         .unwrap_or_else(|_| panic!("{what} did not return within {INSTANT:?}"))
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_self_merge_nested_past_the_operator_cap_when_heap_bytes_is_read_then_it_returns_at_once()
 {
@@ -2702,7 +2605,6 @@ fn given_a_self_merge_nested_past_the_operator_cap_when_heap_bytes_is_read_then_
     assert!(bytes > 0);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_self_merges_built_apart_when_compared_then_equality_is_structural_and_at_once() {
     let leaf_124 = || {
@@ -2727,7 +2629,6 @@ fn given_self_merges_built_apart_when_compared_then_equality_is_structural_and_a
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_1000_pipes_built_apart_that_each_extend_one_10000_stage_prefix_by_one_stage_when_encoded_then_the_work_follows_the_output(
 ) {
@@ -2755,14 +2656,12 @@ fn given_1000_pipes_built_apart_that_each_extend_one_10000_stage_prefix_by_one_s
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_self_merge_when_debug_formatted_then_the_output_does_not_expand_shared_inputs() {
     let text = format!("{:?}", merge_of_one_shared_input_nested(12));
     assert!(text.len() < 1_000, "debug output is {} bytes", text.len());
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_self_merge_nested_70_deep_when_counted_then_operators_and_heap_bytes_saturate() {
     let pipe = merge_of_one_shared_input_nested(70);
@@ -2777,7 +2676,6 @@ fn given_a_self_merge_nested_70_deep_when_counted_then_operators_and_heap_bytes_
     );
 }
 
-#[cfg(feature = "pipe")]
 fn assert_merges_of_one_shared_input(pipe: &crate::PipeVal, levels: usize) {
     let mut current = pipe;
     for level in 0..levels {
@@ -2793,7 +2691,6 @@ fn assert_merges_of_one_shared_input(pipe: &crate::PipeVal, levels: usize) {
     assert_eq!(current, &from_list_123());
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_snapshot_holding_shared_merges_in_a_list_and_a_closure_env_when_round_tripped_then_each_decodes_shared(
 ) {
@@ -2828,7 +2725,6 @@ fn given_a_snapshot_holding_shared_merges_in_a_list_and_a_closure_env_when_round
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_tree_of_chain_forms_when_decoded_then_it_restores_the_pipe() {
     use crate::{PipeHead, PipeStage, PipeVal};
@@ -2845,7 +2741,6 @@ fn given_a_tree_of_chain_forms_when_decoded_then_it_restores_the_pipe() {
     assert_eq!(pending, Some(crate::PipeTerminal::Count(Arc::new(pipe))));
 }
 
-#[cfg(feature = "pipe")]
 fn decode_with_pipe_table(table: &str) -> Result<IoCache, crate::ArtifactError> {
     let (cache, _, _, flat) = take_stages_snapshot(1);
     let text = cache.to_text();
@@ -2853,7 +2748,6 @@ fn decode_with_pipe_table(table: &str) -> Result<IoCache, crate::ArtifactError> 
     IoCache::from_text(&text.replace(&flat, table))
 }
 
-#[cfg(feature = "pipe")]
 fn assert_invalid_format_naming(decoded: Result<IoCache, crate::ArtifactError>, needle: &str) {
     let err = decoded.expect_err("decoding refuses the table");
     assert!(
@@ -2862,7 +2756,6 @@ fn assert_invalid_format_naming(decoded: Result<IoCache, crate::ArtifactError>, 
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_table_whose_input_is_missing_later_or_itself_when_decoded_then_it_is_refused() {
     for table in [
@@ -2875,7 +2768,6 @@ fn given_a_pipe_table_whose_input_is_missing_later_or_itself_when_decoded_then_i
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_table_whose_root_is_not_a_node_when_decoded_then_it_is_refused() {
     for table in [
@@ -2887,7 +2779,6 @@ fn given_a_pipe_table_whose_root_is_not_a_node_when_decoded_then_it_is_refused()
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_table_extend_node_with_no_stages_when_decoded_then_it_is_refused_as_non_canonical()
 {
@@ -2899,14 +2790,12 @@ fn given_a_pipe_table_extend_node_with_no_stages_when_decoded_then_it_is_refused
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_table_node_with_a_nested_input_when_decoded_then_it_is_refused() {
     let table = "[\"pipes\" [[\"merge\" [[\"from_list\" [1 2 3]]]]] 0]";
     assert_invalid_format_naming(decode_with_pipe_table(table), "must be a node index");
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_merge_of_one_pipe_bound_twice_across_a_restored_snapshot_when_replayed_from_the_journal_then_the_recorded_pipe_matches(
 ) {
@@ -2943,7 +2832,6 @@ fn given_a_merge_of_one_pipe_bound_twice_across_a_restored_snapshot_when_replaye
     assert_eq!(replayed.result, Ok(StepResult::Done(Value::Int(16))));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_equal_inputs_in_separate_arcs_when_encoded_then_snapshot_and_journal_match_one_shared_input(
 ) {
@@ -2965,7 +2853,6 @@ fn given_equal_inputs_in_separate_arcs_when_encoded_then_snapshot_and_journal_ma
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_then_it_decodes_and_drops_without_overflow(
 ) {
@@ -2997,13 +2884,11 @@ fn given_a_table_of_thousands_of_chained_merges_when_decoded_on_a_2_mib_thread_t
         .expect("no stack overflow on a 2 MiB thread");
 }
 
-#[cfg(feature = "pipe")]
 fn reverse_map() -> crate::PipeStage {
     use crate::value::{Callable, Func};
     crate::PipeStage::Map(Func(Callable::Builtin(crate::builtins::Builtin::Reverse)))
 }
 
-#[cfg(feature = "pipe")]
 fn merge_of_take_extensions(prefix: &crate::PipeVal, extensions: i64) -> crate::PipeVal {
     crate::PipeVal::new(crate::PipeHead::Merge(
         (0..extensions)
@@ -3012,7 +2897,6 @@ fn merge_of_take_extensions(prefix: &crate::PipeVal, extensions: i64) -> crate::
     ))
 }
 
-#[cfg(feature = "pipe")]
 fn sized_to(text: &str) -> crate::SourceLimits {
     crate::SourceLimits {
         max_bytes: text.len(),
@@ -3020,7 +2904,6 @@ fn sized_to(text: &str) -> crate::SourceLimits {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn pending_count_pipe(cache: IoCache) -> Arc<crate::PipeVal> {
     let Some(crate::PipeTerminal::Count(pipe)) = cache.snapshot.and_then(|s| s.pending_pipe) else {
         panic!("expected a pending pipe/count");
@@ -3028,7 +2911,6 @@ fn pending_count_pipe(cache: IoCache) -> Arc<crate::PipeVal> {
     pipe
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipes_that_extend_one_long_prefix_by_one_distinct_stage_when_encoded_then_the_text_is_linear_and_decodes_with_the_prefix_shared(
 ) {
@@ -3069,7 +2951,6 @@ fn given_pipes_that_extend_one_long_prefix_by_one_distinct_stage_when_encoded_th
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_two_pipes_that_extend_one_prefix_when_encoded_then_the_prefix_is_its_own_node_and_each_extends_it(
 ) {
@@ -3098,24 +2979,20 @@ fn given_two_pipes_that_extend_one_prefix_when_encoded_then_the_prefix_is_its_ow
     assert_eq!(nodes.as_slice().get(1), Some(&extend));
 }
 
-#[cfg(feature = "pipe")]
 fn takes(base: crate::PipeVal, from: i64, to: i64) -> crate::PipeVal {
     (from..to).fold(base, |p, n| p.append(crate::PipeStage::Take(n)))
 }
 
-#[cfg(feature = "pipe")]
 fn merge_of(inputs: Vec<crate::PipeVal>) -> crate::PipeVal {
     crate::PipeVal::new(crate::PipeHead::Merge(
         inputs.into_iter().map(Arc::new).collect(),
     ))
 }
 
-#[cfg(feature = "pipe")]
 fn zip_of(a: crate::PipeVal, b: crate::PipeVal) -> crate::PipeVal {
     crate::PipeVal::new(crate::PipeHead::Zip(Arc::new(a), Arc::new(b)))
 }
 
-#[cfg(feature = "pipe")]
 fn branching_extensions_sharing_every_prefix() -> crate::PipeVal {
     let prefix = takes(from_list_123(), 0, 30);
     let a = prefix.append(crate::PipeStage::Take(100));
@@ -3135,7 +3012,6 @@ fn branching_extensions_sharing_every_prefix() -> crate::PipeVal {
     ])
 }
 
-#[cfg(feature = "pipe")]
 fn branching_extensions_built_apart_in_reverse() -> crate::PipeVal {
     let prefix = || takes(from_list_123(), 0, 30);
     let zipped = || {
@@ -3157,7 +3033,6 @@ fn branching_extensions_built_apart_in_reverse() -> crate::PipeVal {
     merge_of(vec![a, b, c, d, e, f, g])
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipes_extending_shared_prefixes_when_built_with_different_sharing_or_order_then_the_encoding_is_the_same_and_round_trips(
 ) {
@@ -3178,7 +3053,6 @@ fn given_pipes_extending_shared_prefixes_when_built_with_different_sharing_or_or
     assert_eq!(redecoded_snapshot, shared_snapshot);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_table_whose_extend_base_is_missing_later_itself_or_not_an_index_when_decoded_then_it_is_refused(
 ) {
@@ -3197,7 +3071,6 @@ fn given_a_pipe_table_whose_extend_base_is_missing_later_itself_or_not_an_index_
     assert_invalid_format_naming(decode_with_pipe_table(no_stages), "invalid pipe extend");
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_a_pipe_table_whose_extend_node_passes_the_operator_cap_when_decoded_then_it_is_refused_even_off_the_root(
 ) {
@@ -3224,7 +3097,6 @@ fn given_a_pipe_table_whose_extend_node_passes_the_operator_cap_when_decoded_the
     );
 }
 
-#[cfg(feature = "pipe")]
 fn pipe_stage_spec(stage: &crate::PipeStage) -> (usize, &'static str, usize) {
     use crate::PipeStage;
     match stage {
@@ -3246,7 +3118,6 @@ fn pipe_stage_spec(stage: &crate::PipeStage) -> (usize, &'static str, usize) {
     }
 }
 
-#[cfg(feature = "pipe")]
 fn single_stage_journal_items(pipe: crate::PipeVal) -> Vec<Value> {
     let cmd = crate::PipeTerminal::Count(Arc::new(pipe)).to_journal_command();
     let Value::Tuple(table) = &cmd.args[0] else {
@@ -3267,7 +3138,6 @@ fn single_stage_journal_items(pipe: crate::PipeVal) -> Vec<Value> {
     items.to_vec()
 }
 
-#[cfg(feature = "pipe")]
 fn assert_pipe_stage_codecs(
     stage: &crate::PipeStage,
     expected_tag: &str,
@@ -3305,7 +3175,6 @@ fn assert_pipe_stage_codecs(
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage() {
     use crate::PipeStage;
@@ -3402,7 +3271,6 @@ fn given_every_pipe_stage_when_encoded_then_it_decodes_to_the_same_stage() {
     assert!(seen.iter().all(|&covered| covered));
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_pipe_stage_when_reading_args_then_returns_typed_arguments_in_encoding_order() {
     use crate::value::StageArg;
@@ -3471,14 +3339,12 @@ fn given_pipe_stage_when_reading_args_then_returns_typed_arguments_in_encoding_o
     );
 }
 
-#[cfg(feature = "pipe")]
 enum TestStageArg {
     Func(crate::value::Func),
     Value(Value),
     Int(i64),
 }
 
-#[cfg(feature = "pipe")]
 #[derive(Debug, PartialEq, Eq)]
 enum TestStageDecodeError {
     Missing,
@@ -3486,14 +3352,12 @@ enum TestStageDecodeError {
     Trailing,
 }
 
-#[cfg(feature = "pipe")]
 struct TestStageArgReader {
     args: Vec<TestStageArg>,
     pos: usize,
     finished: bool,
 }
 
-#[cfg(feature = "pipe")]
 impl TestStageArgReader {
     fn new(args: Vec<TestStageArg>) -> Self {
         Self {
@@ -3513,7 +3377,6 @@ impl TestStageArgReader {
     }
 }
 
-#[cfg(feature = "pipe")]
 impl crate::value::StageArgReader for TestStageArgReader {
     type Error = TestStageDecodeError;
 
@@ -3547,7 +3410,6 @@ impl crate::value::StageArgReader for TestStageArgReader {
     }
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_unknown_stage_tag_when_decoding_then_returns_none_without_pulling() {
     let mut reader = TestStageArgReader::new(vec![TestStageArg::Int(1)]);
@@ -3559,7 +3421,6 @@ fn given_unknown_stage_tag_when_decoding_then_returns_none_without_pulling() {
     assert!(!reader.finished);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_missing_stage_argument_when_decoding_then_returns_reader_error() {
     let mut empty = TestStageArgReader::new(vec![]);
@@ -3581,7 +3442,6 @@ fn given_missing_stage_argument_when_decoding_then_returns_reader_error() {
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_mistyped_stage_argument_when_decoding_then_returns_reader_error() {
     let mut wrong_take = TestStageArgReader::new(vec![TestStageArg::Func(reverse_func())]);
@@ -3606,7 +3466,6 @@ fn given_mistyped_stage_argument_when_decoding_then_returns_reader_error() {
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_trailing_stage_argument_when_decoding_then_finish_rejects_it() {
     let mut extra_enum = TestStageArgReader::new(vec![TestStageArg::Int(1)]);
@@ -3624,7 +3483,6 @@ fn given_trailing_stage_argument_when_decoding_then_finish_rejects_it() {
     assert!(extra_take.finished);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_malformed_artifact_pipe_stage_when_decoding_then_it_is_rejected() {
     let base = snapshot_text_pending(
@@ -4066,7 +3924,6 @@ fn given_partial_with_await_in_bound_args_when_cached_and_resumed_then_eager_eva
     assert_eq!(f.step(&args, &journal, &limits).result.unwrap(), expected);
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_partial_in_pipe_map_filter_eval_map_when_inspected_then_callbacks_work() {
     use crate::{Limits, PipeStage, PipeTerminal};
@@ -4472,7 +4329,6 @@ fn update_record_with_io_await_round_trips_io_cache_and_journal() {
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn pipe_records_with_command_type_record_source_accessors_destructuring_and_sink() {
     use crate::{CompiledFn, Limits, PipeHead, PipeStage, PipeTerminal};
@@ -5197,7 +5053,6 @@ fn given_invalid_command_sig_when_declaring_then_emits_diagnostic() {
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_open_record_pipe_source_when_declared_then_accepts_params_and_rejects_ret_and_pipe_field()
 {
@@ -5508,7 +5363,7 @@ fn given_io_commands_and_open_record_with_defdata_variants_when_stepped_then_jou
     );
 }
 
-#[cfg(all(feature = "modules", feature = "pipe"))]
+#[cfg(feature = "modules")]
 #[test]
 fn given_pipe_source_with_command_type_enum_when_compiled_and_stepped_then_variants_flow_through_pipe(
 ) {
@@ -5705,7 +5560,6 @@ fn given_command_type_any_when_passed_function_or_io_handle_then_declare_refuses
     );
 }
 
-#[cfg(feature = "pipe")]
 #[test]
 fn given_command_type_any_when_passed_pipe_handle_then_declare_refuses() {
     let dialect = Dialect::new().command(CommandSig::new(

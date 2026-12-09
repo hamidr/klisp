@@ -1,9 +1,4 @@
-#![cfg(all(
-    feature = "io",
-    feature = "macros",
-    feature = "modules",
-    feature = "include"
-))]
+#![cfg(all(feature = "modules", feature = "include"))]
 
 #[allow(dead_code)]
 #[rustfmt::skip]

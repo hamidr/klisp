@@ -19,7 +19,6 @@ use klisp::{
     declare_with, format_syntax, parse_form, scan_balanced_form, CallError, CompiledFn, Diagnostic,
     Dialect, Limits, SourceLimits, SyntaxKind, Value, DEFAULT_FUEL,
 };
-#[cfg(feature = "io")]
 use klisp::{
     BatchStepResult, BoundaryType, ChainLimits, Command, CommandSig, CommandType, IoCache, Journal,
     StepResult,
@@ -27,7 +26,6 @@ use klisp::{
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, IsTerminal, Write};
 
-#[cfg(all(feature = "macros", feature = "io"))]
 const HELP: &str = "\
 (fn [x] ...)         declare a function (named f unless :name was used)
 (pred [x] ...)       declare a predicate (from standard prelude)
@@ -48,39 +46,6 @@ ARGS...              call the current function, e.g.  95   or   \"ada\" \"\"
 :fuel N              set the fuel per call (now shown after each call)
 :help, :quit";
 
-#[cfg(all(feature = "macros", not(feature = "io")))]
-const HELP: &str = "\
-(fn [x] ...)         declare a function (named f unless :name was used)
-(pred [x] ...)       declare a predicate (from standard prelude)
-(action [x] ...)     declare an IO action (from standard prelude; needs io)
-:def NAME FORM       declare under NAME (a body can call itself by NAME)
-:name NAME           name the next bare declaration
-:artifact NAME       print NAME's serialized bytecode artifact
-:expanded NAME       print NAME's macro-expanded source
-NAME ARGS...         call NAME, e.g.  tier 95   or   bmi 82.5 181.0
-ARGS...              call the current function, e.g.  95   or   \"ada\" \"\"
-:use NAME            make NAME the current function
-:list                show the declared functions
-:source NAME         show NAME's source
-:fuel N              set the fuel per call (now shown after each call)
-:help, :quit";
-
-#[cfg(not(feature = "macros"))]
-const HELP: &str = "\
-(fn [x] ...)         declare a function (named f unless :name was used)
-:def NAME FORM       declare under NAME (a body can call itself by NAME)
-:name NAME           name the next bare declaration
-:artifact NAME       print NAME's serialized bytecode artifact
-:expanded NAME       print NAME's macro-expanded source
-NAME ARGS...         call NAME, e.g.  tier 95   or   bmi 82.5 181.0
-ARGS...              call the current function, e.g.  95   or   \"ada\" \"\"
-:use NAME            make NAME the current function
-:list                show the declared functions
-:source NAME         show NAME's source
-:fuel N              set the fuel per call (now shown after each call)
-:help, :quit";
-
-#[cfg(feature = "io")]
 struct PendingChain {
     fn_name: String,
     args: Vec<Value>,
@@ -96,9 +61,7 @@ struct Repl {
     current: Option<String>,
     next_name: String,
     fuel: u64,
-    #[cfg(feature = "io")]
     pending_chain: Option<PendingChain>,
-    #[cfg(feature = "io")]
     last_journal: Journal,
 }
 
@@ -191,13 +154,10 @@ fn show_error(e: &CallError, name: &str, source: &str) -> String {
         CallError::Fuel => "fuel exhausted".to_string(),
         CallError::Cancelled => "cancelled".to_string(),
         CallError::Memory => "memory budget exceeded".to_string(),
-        #[cfg(feature = "io")]
         CallError::Steps => "IO step limit exceeded".to_string(),
-        #[cfg(feature = "io")]
         CallError::ResultType { index, command } => {
             format!("journal entry {index} for `{command}` has the wrong result type")
         }
-        #[cfg(feature = "io")]
         CallError::Journal { index, reason } => {
             format!("journal mismatch at step {index}: {reason}")
         }
@@ -206,7 +166,6 @@ fn show_error(e: &CallError, name: &str, source: &str) -> String {
     }
 }
 
-#[cfg(feature = "io")]
 fn parse_boundary_type(name: &str) -> Result<BoundaryType, String> {
     match name {
         "int" => Ok(BoundaryType::Int),
@@ -217,7 +176,6 @@ fn parse_boundary_type(name: &str) -> Result<BoundaryType, String> {
     }
 }
 
-#[cfg(feature = "io")]
 fn parse_cmd_type(name: &str) -> Result<CommandType, String> {
     if let Some(base) = name.strip_suffix('?') {
         Ok(CommandType::Option(parse_boundary_type(base)?))
@@ -226,7 +184,6 @@ fn parse_cmd_type(name: &str) -> Result<CommandType, String> {
     }
 }
 
-#[cfg(feature = "io")]
 fn parse_cmd_sig(rest: &str) -> Result<CommandSig, String> {
     let (lhs, rhs) = rest
         .split_once("->")
@@ -250,7 +207,6 @@ fn parse_cmd_sig(rest: &str) -> Result<CommandSig, String> {
     Ok(CommandSig::new(name, params, ret))
 }
 
-#[cfg(feature = "io")]
 fn format_command(index: usize, command: &Command) -> String {
     let mut s = format!("step {index}: ({}", command.name);
     for arg in &command.args {
@@ -261,7 +217,6 @@ fn format_command(index: usize, command: &Command) -> String {
     s
 }
 
-#[cfg(feature = "io")]
 fn parse_reply_value(text: &str) -> Result<Value, String> {
     let trimmed = text.trim();
     if trimmed == "nil" {
@@ -275,14 +230,14 @@ fn parse_reply_value(text: &str) -> Result<Value, String> {
 }
 
 impl Repl {
-    #[cfg(all(test, feature = "io", feature = "macros"))]
+    #[cfg(test)]
     fn pending_command_summary(&self) -> Option<String> {
         self.pending_chain
             .as_ref()
             .map(|p| format_command(p.journal.len(), &p.command))
     }
 
-    #[cfg(all(test, feature = "io", feature = "macros"))]
+    #[cfg(test)]
     fn journal_text(&self) -> String {
         self.pending_chain
             .as_ref()
@@ -327,7 +282,6 @@ impl Repl {
                 return;
             }
         };
-        #[cfg(feature = "io")]
         if f.signature().effects.io {
             self.start_io(name.to_string(), args);
             return;
@@ -344,12 +298,10 @@ impl Repl {
         }
     }
 
-    #[cfg(feature = "io")]
     fn start_io(&mut self, fn_name: String, args: Vec<Value>) {
         self.drive_chain(fn_name, args, Journal::new(), IoCache::new(), 0);
     }
 
-    #[cfg(feature = "io")]
     fn drive_chain(
         &mut self,
         fn_name: String,
@@ -387,7 +339,6 @@ impl Repl {
                     command,
                 });
             }
-            #[cfg(feature = "pipe")]
             Ok(StepResult::Pipe { index, terminal }) => {
                 let command = terminal.to_journal_command();
                 println!(
@@ -421,7 +372,6 @@ impl Repl {
         }
     }
 
-    #[cfg(feature = "io")]
     fn reply_io(&mut self, rest: &str) {
         let Some(mut pending) = self.pending_chain.take() else {
             println!("no pending IO command; call an IO function first");
@@ -461,7 +411,6 @@ impl Repl {
                 Some((name, form)) => self.declare(name, form.trim()),
                 None => println!("usage: :def NAME FORM"),
             },
-            #[cfg(feature = "io")]
             ":cmd" => match parse_cmd_sig(rest) {
                 Ok(sig) => {
                     println!("command {} registered", sig.name);
@@ -470,9 +419,7 @@ impl Repl {
                 }
                 Err(e) => println!("{e}"),
             },
-            #[cfg(feature = "io")]
             ":reply" => self.reply_io(rest),
-            #[cfg(feature = "io")]
             ":journal" => {
                 let text = self
                     .pending_chain
@@ -505,7 +452,6 @@ impl Repl {
                 Some((f, _)) => println!("{}", f.to_artifact_text()),
                 None => println!("no function named {rest}"),
             },
-            #[cfg(feature = "io")]
             ":batch" => match rest.split_once(char::is_whitespace).unwrap_or((rest, "")) {
                 (name, args_str) if !name.is_empty() => {
                     let Some((f, source)) = self.fns.get(name) else {
@@ -527,7 +473,6 @@ impl Repl {
                                 println!("{}", format_command(ic.index, &ic.command));
                             }
                         }
-                        #[cfg(feature = "pipe")]
                         Ok(BatchStepResult::Pipes(pipes)) => {
                             for ip in pipes {
                                 let cmd = ip.terminal.to_journal_command();
@@ -578,10 +523,7 @@ impl Repl {
 
 fn main() {
     let interactive = io::stdin().is_terminal();
-    #[cfg(feature = "macros")]
     let dialect = Dialect::new().with_standard_prelude();
-    #[cfg(not(feature = "macros"))]
-    let dialect = Dialect::new();
     #[cfg(feature = "fs-loader")]
     let dialect = match std::env::current_dir() {
         Ok(dir) => dialect.with_fs_loader(dir),
@@ -593,9 +535,7 @@ fn main() {
         current: None,
         next_name: "f".to_string(),
         fuel: DEFAULT_FUEL,
-        #[cfg(feature = "io")]
         pending_chain: None,
-        #[cfg(feature = "io")]
         last_journal: Journal::new(),
     };
     if interactive {
@@ -624,7 +564,7 @@ fn main() {
     }
 }
 
-#[cfg(all(test, feature = "io", feature = "macros"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
