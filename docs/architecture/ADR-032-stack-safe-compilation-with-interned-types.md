@@ -316,7 +316,7 @@ depend on it.
 - [x] T24 Write nested pipe heads once in pipe_node_table so IO-cache text is linear in pipe nesting (after: T6)
 - [ ] T23 Charge arena bytes to the host Budget on the caller's thread (after: T14)
 - [x] G1 Run the call-graph gate: exit 0 on main with every cycle classified, exit 1 when a fixture adds a recursive function or a new member to a classified cycle (after: T22)
-- [ ] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in release, and that times the published multiplier in debug and ASan, with no abort, and the ADR-031 min_stack ctest runs (after: T20)
+- [x] G2 Run the deep-input suite at 100,000 levels on a thread of exactly KLISP_MIN_STACK_BYTES in release, and that times the published multiplier in debug and ASan, with no abort, and the ADR-031 min_stack ctest runs (after: T20)
 - [ ] G3 Declare the 592-byte alias doubling and a 64 KiB let doubling in under 1 s and 100 MB peak RSS (after: T15)
 - [ ] G4 Check that a declaration over TypeLimits.max_nodes gets a diagnostic, a public signature, module export and artifact signature over it by expansion are refused within 1 s and 100 MB, and the default is at least 10x the largest arena across the suites (after: T15)
 - [ ] G5 Round-trip 100,000-deep journal, artifact, cache and value text; check the KLISP_ABI_VERSION bump and the upgrading entry (after: T6)
