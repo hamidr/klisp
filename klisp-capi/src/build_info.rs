@@ -3,7 +3,7 @@ use crate::guard::value_guard;
 /// The C ABI version this header describes. While klisp is 0.x it equals
 /// klisp's minor version, since any minor release may break the ABI. Compare
 /// it with `klisp_abi_version()` and refuse to run on a mismatch.
-pub const KLISP_ABI_VERSION: u32 = 9;
+pub const KLISP_ABI_VERSION: u32 = 10;
 
 /// The minimum host thread stack size, in bytes, for calling klisp in a
 /// release build.
