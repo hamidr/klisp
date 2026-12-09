@@ -282,7 +282,7 @@ struct SigInst {
     def_idx: Option<usize>,
 }
 
-struct Checker<'a> {
+struct Checker<'a, 'b, 'g> {
     ir: &'a IrArena,
     aliases: &'a TypeAliases,
     infer: Infer,
@@ -306,6 +306,7 @@ struct Checker<'a> {
     lambda_effs: Vec<(EffectSite, EffectRowId)>,
     closed_alias_memo: BTreeMap<StrId, TypeId>,
     current_def: Option<usize>,
+    budget: Option<&'b mut crate::budget::CompileBudgetGuard<'g>>,
 }
 
 struct CondState {
@@ -553,12 +554,14 @@ pub(crate) fn check_lambda(
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
     check_lambda_with_limits(
         ir,
         aliases,
         name,
         root,
         crate::types::TypeLimits::default(),
+        &mut none,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -566,12 +569,14 @@ pub(crate) fn check_lambda(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_lambda_with_limits(
     ir: &IrArena,
     aliases: &TypeAliases,
     name: &str,
     root: LambdaId,
     type_limits: crate::types::TypeLimits,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
@@ -607,6 +612,7 @@ pub(crate) fn check_lambda_with_limits(
         lambda_effs: Vec::new(),
         closed_alias_memo: BTreeMap::new(),
         current_def: None,
+        budget: Some(budget),
     };
     c.check_type_budget(root_pos)?;
     c.self_ty = c.infer.fresh_id();
@@ -655,12 +661,14 @@ pub(crate) fn check_module_defs(
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
     check_module_defs_with_limits(
         ir,
         aliases,
         defs,
         sigs,
         crate::types::TypeLimits::default(),
+        &mut none,
         #[cfg(feature = "io")]
         commands,
         #[cfg(feature = "pipe")]
@@ -669,12 +677,14 @@ pub(crate) fn check_module_defs(
 }
 
 #[cfg(feature = "modules")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_module_defs_with_limits(
     ir: &IrArena,
     aliases: &TypeAliases,
     defs: &[(Arc<str>, LambdaId)],
     sigs: &BTreeMap<Arc<str>, DefSigIr>,
     type_limits: crate::types::TypeLimits,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
     #[cfg(feature = "io")] commands: &[crate::io::CommandSig],
     #[cfg(feature = "pipe")] pipe_sources: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
@@ -710,6 +720,7 @@ pub(crate) fn check_module_defs_with_limits(
         lambda_effs: Vec::new(),
         closed_alias_memo: BTreeMap::new(),
         current_def: None,
+        budget: Some(budget),
     };
     c.check_type_budget(
         defs.first()
@@ -724,13 +735,19 @@ pub(crate) fn check_module_defs_with_limits(
         c.current_def = Some(idx);
         c.check_type_budget(ir.lambda(*lam_id).pos)?;
         if let Some(&defsig) = sigs.get(name) {
-            let built =
-                sig_to_scheme_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo)
-                    .map_err(|d| TypeError {
-                        msg: d.message,
-                        pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
-                        def_idx: Some(idx),
-                    })?;
+            let built = sig_to_scheme_ir(
+                ir,
+                aliases,
+                &mut c.infer,
+                defsig,
+                &mut c.closed_alias_memo,
+                c.budget.as_deref_mut().expect("module budget"),
+            )
+            .map_err(|d| TypeError {
+                msg: d.message,
+                pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
+                def_idx: Some(idx),
+            })?;
             c.check_type_budget(ir.lambda(*lam_id).pos)?;
             if let Some(name_id) = def_name_ids[idx] {
                 c.defs.insert(name_id, built.scheme.clone());
@@ -765,13 +782,19 @@ pub(crate) fn check_module_defs_with_limits(
             let (name, lam_id) = &defs[idx];
             if let Some(built) = sig_builds.get(&idx) {
                 let defsig = sigs[name];
-                let rigid =
-                    sig_to_rigid_ir(ir, aliases, &mut c.infer, defsig, &mut c.closed_alias_memo)
-                        .map_err(|d| TypeError {
-                            msg: d.message,
-                            pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
-                            def_idx: Some(idx),
-                        })?;
+                let rigid = sig_to_rigid_ir(
+                    ir,
+                    aliases,
+                    &mut c.infer,
+                    defsig,
+                    &mut c.closed_alias_memo,
+                    c.budget.as_deref_mut().expect("module budget"),
+                )
+                .map_err(|d| TypeError {
+                    msg: d.message,
+                    pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
+                    def_idx: Some(idx),
+                })?;
                 #[cfg(feature = "io")]
                 if !rigid.rigid_rows.is_empty() {
                     if let Some(name_id) = def_name_ids[idx] {
@@ -862,7 +885,7 @@ pub(crate) fn check_module_defs_with_limits(
     })
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_, '_> {
     fn type_budget_err(&self, pos: Pos) -> TypeError {
         let limit = self
             .infer
@@ -876,17 +899,36 @@ impl Checker<'_> {
         }
     }
 
-    fn check_type_budget(&self, pos: Pos) -> Result<(), TypeError> {
+    fn compile_budget_err(&self, pos: Pos) -> TypeError {
+        TypeError {
+            msg: "declaration exceeds compile memory budget".to_string(),
+            pos,
+            def_idx: self.current_def,
+        }
+    }
+
+    fn check_type_budget(&mut self, pos: Pos) -> Result<(), TypeError> {
         if self.infer.arena.exceeds_max_nodes() {
             return Err(self.type_budget_err(pos));
+        }
+        if let Some(budget) = self.budget.as_deref_mut() {
+            if self.infer.arena.charge_budget(budget).is_err() {
+                return Err(self.compile_budget_err(pos));
+            }
         }
         Ok(())
     }
 
     fn expect(&mut self, expected: TypeId, found: TypeId, pos: Pos) -> Result<(), TypeError> {
-        match self.infer.unify_id(expected, found) {
+        let res = if let Some(budget) = self.budget.as_deref_mut() {
+            self.infer.unify_id_with_budget(expected, found, budget)
+        } else {
+            self.infer.unify_id(expected, found)
+        };
+        match res {
             Ok(()) => self.check_type_budget(pos),
             Err(UnifyError::TypeBudgetExceeded) => Err(self.type_budget_err(pos)),
+            Err(UnifyError::CompileBudgetExceeded) => Err(self.compile_budget_err(pos)),
             Err(UnifyError::MissingField { field, record }) => Err(TypeError {
                 msg: format!("record {record} is missing field `:{field}`"),
                 pos,
@@ -1843,6 +1885,8 @@ impl Checker<'_> {
         let alias_ir = self.aliases.ir();
         let resolved = self.aliases.resolved();
         let (arena, mut alloc) = self.infer.split_arena_var_alloc();
+        let mut none = crate::budget::CompileBudgetGuard::new(None);
+        let budget = self.budget.as_deref_mut().unwrap_or(&mut none);
         resolve_hint_into_arena(
             self.ir,
             alias_ir,
@@ -1851,6 +1895,7 @@ impl Checker<'_> {
             arena,
             &mut self.closed_alias_memo,
             &mut || alloc.fresh_var(),
+            budget,
         )
         .map_err(|d| TypeError {
             msg: d.message,
@@ -1863,6 +1908,8 @@ impl Checker<'_> {
         let alias_ir = self.aliases.ir();
         let resolved = self.aliases.resolved();
         let (arena, mut alloc) = self.infer.split_arena_var_alloc();
+        let mut none = crate::budget::CompileBudgetGuard::new(None);
+        let budget = self.budget.as_deref_mut().unwrap_or(&mut none);
         resolve_enum_into_arena(
             self.ir,
             alias_ir,
@@ -1871,6 +1918,7 @@ impl Checker<'_> {
             arena,
             &mut self.closed_alias_memo,
             &mut || alloc.fresh_var(),
+            budget,
         )
         .map_err(|d| TypeError {
             msg: d.message,
@@ -3068,10 +3116,18 @@ impl Checker<'_> {
                     for (p, &t) in ir_params.iter().zip(&state.params) {
                         if let Some(h) = p.hint {
                             let ht = self.resolve_hint(h)?;
-                            match self.infer.unify_id(t, ht) {
+                            let res = if let Some(budget) = self.budget.as_deref_mut() {
+                                self.infer.unify_id_with_budget(t, ht, budget)
+                            } else {
+                                self.infer.unify_id(t, ht)
+                            };
+                            match res {
                                 Ok(()) => self.check_type_budget(p.pos)?,
                                 Err(UnifyError::TypeBudgetExceeded) => {
                                     return Err(self.type_budget_err(p.pos));
+                                }
+                                Err(UnifyError::CompileBudgetExceeded) => {
+                                    return Err(self.compile_budget_err(p.pos));
                                 }
                                 Err(_) => {
                                     let name = format_hint_ir(self.ir, self.aliases.ir(), h);
@@ -3091,10 +3147,18 @@ impl Checker<'_> {
                     }
                     if let Some(h) = lam.ret_hint {
                         let ht = self.resolve_hint(h)?;
-                        match self.infer.unify_id(ret, ht) {
+                        let res = if let Some(budget) = self.budget.as_deref_mut() {
+                            self.infer.unify_id_with_budget(ret, ht, budget)
+                        } else {
+                            self.infer.unify_id(ret, ht)
+                        };
+                        match res {
                             Ok(()) => self.check_type_budget(body_pos)?,
                             Err(UnifyError::TypeBudgetExceeded) => {
                                 return Err(self.type_budget_err(body_pos));
+                            }
+                            Err(UnifyError::CompileBudgetExceeded) => {
+                                return Err(self.compile_budget_err(body_pos));
                             }
                             Err(_) => {
                                 let name = format_hint_ir(self.ir, self.aliases.ir(), h);
@@ -4536,7 +4600,10 @@ mod tests {
     use super::*;
     use crate::ir::{LambdaNode, ParamNode};
 
-    fn test_checker<'a>(ir: &'a IrArena, aliases: &'a TypeAliases) -> Checker<'a> {
+    fn test_checker<'a>(
+        ir: &'a IrArena,
+        aliases: &'a TypeAliases,
+    ) -> Checker<'a, 'static, 'static> {
         Checker {
             ir,
             aliases,
@@ -4561,6 +4628,7 @@ mod tests {
             lambda_effs: Vec::new(),
             closed_alias_memo: BTreeMap::new(),
             current_def: None,
+            budget: None,
         }
     }
 

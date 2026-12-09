@@ -33,6 +33,8 @@ mod builtin_tests;
 #[cfg(test)]
 mod call_tests;
 #[cfg(test)]
+mod compile_budget_tests;
+#[cfg(test)]
 mod core_tests;
 #[cfg(test)]
 mod effects_tests;
@@ -143,11 +145,14 @@ use std::sync::Arc;
 #[cfg(feature = "include")]
 type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+type CompileBudget = Arc<dyn Budget + Send + Sync>;
+
 /// Host configuration passed to [`declare_with`].
 #[derive(Clone, Default)]
 pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
     pub(crate) type_limits: TypeLimits,
+    pub(crate) compile_budget: Option<CompileBudget>,
     #[cfg(feature = "io")]
     commands: Arc<Vec<CommandSig>>,
     #[cfg(feature = "pipe")]
@@ -170,6 +175,7 @@ impl std::fmt::Debug for Dialect {
         let mut s = f.debug_struct("Dialect");
         s.field("source_limits", &self.source_limits);
         s.field("type_limits", &self.type_limits);
+        s.field("has_compile_budget", &self.compile_budget.is_some());
         #[cfg(feature = "io")]
         s.field("commands", &self.commands);
         #[cfg(feature = "pipe")]
@@ -222,6 +228,27 @@ impl Dialect {
     /// Returns the active type-arena and signature copy-out node budget.
     pub fn type_limits(&self) -> TypeLimits {
         self.type_limits
+    }
+
+    /// Sets a host memory [`Budget`] to charge for compiler arena allocations
+    /// during declarations and module compilation.
+    ///
+    /// [`Budget::charge`] and [`Budget::release`] run synchronously on the
+    /// calling thread, and all charged arena bytes are released before the
+    /// declaration call returns (both on success and on error). When unset,
+    /// compilation incurs no budget-accounting overhead.
+    pub fn with_compile_budget(mut self, budget: Arc<dyn Budget + Send + Sync>) -> Self {
+        self.compile_budget = Some(budget);
+        self
+    }
+
+    /// Returns the active compile-time arena memory [`Budget`], if any.
+    pub fn compile_budget(&self) -> Option<&Arc<dyn Budget + Send + Sync>> {
+        self.compile_budget.as_ref()
+    }
+
+    pub(crate) fn compile_budget_ref(&self) -> Option<&dyn Budget> {
+        self.compile_budget.as_deref().map(|b| b as &dyn Budget)
     }
 
     /// Registers a host IO command with its typed signature.
@@ -457,6 +484,7 @@ fn expand_declaration(
     source: &str,
     reserved: &std::collections::BTreeSet<String>,
     permissive_types: bool,
+    budget: &mut budget::CompileBudgetGuard<'_>,
 ) -> Result<(Syntax, lower::TypeAliases), Diagnostic> {
     #[cfg(feature = "include")]
     {
@@ -465,12 +493,14 @@ fn expand_declaration(
             lower::resolve_type_aliases_permissive_with_limit(
                 &parsed.type_defs,
                 dialect.type_limits.max_nodes,
+                budget,
             )?
         } else {
             lower::resolve_type_aliases_with_limit(
                 &parsed.type_defs,
                 reserved,
                 dialect.type_limits.max_nodes,
+                budget,
             )?
         };
         #[cfg(feature = "macros")]
@@ -551,19 +581,37 @@ fn expand_declaration(
     }
 }
 
-#[allow(unused_variables)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compile_core_with(
     dialect: &Dialect,
     name: &str,
     source: &str,
 ) -> Result<Core, Diagnostic> {
+    let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
+    compile_core_with_budget(dialect, name, source, &mut budget)
+}
+
+#[allow(unused_variables)]
+fn compile_core_with_budget(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    budget: &mut budget::CompileBudgetGuard<'_>,
+) -> Result<Core, Diagnostic> {
     #[cfg(test)]
     lower::bump_reads();
     let reservation = lower::Reservation::new(&dialect.reserved_names, name);
     reservation.check(name, Pos { line: 1, col: 1 })?;
-    let (expanded_node, aliases) =
-        expand_declaration(dialect, name, source, &dialect.reserved_names, false)?;
-    let lowered = lower::lower_form_to_ir(&expanded_node, &aliases, reservation)?;
+    let (expanded_node, aliases) = expand_declaration(
+        dialect,
+        name,
+        source,
+        &dialect.reserved_names,
+        false,
+        budget,
+    )?;
+    let lowered =
+        lower::lower_form_to_ir_with_budget(&expanded_node, &aliases, reservation, budget)?;
     let expanded = syntax::format_syntax_with_capacity(&expanded_node, source.len());
     let inferred = typer::check_lambda_with_limits(
         &lowered.ir,
@@ -571,6 +619,7 @@ pub(crate) fn compile_core_with(
         name,
         lowered.root,
         dialect.type_limits,
+        budget,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]
@@ -609,7 +658,8 @@ pub(crate) fn compile_with(
     name: &str,
     source: &str,
 ) -> Result<Compiled, Diagnostic> {
-    let core = compile_core_with(dialect, name, source)?;
+    let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
+    let core = compile_core_with_budget(dialect, name, source, &mut budget)?;
     let signature = signature::from_inferred(&core.inferred, &core.ir, core.root)?;
     Ok(Compiled {
         program: core.program,
@@ -732,9 +782,11 @@ pub fn free_symbols(
     dialect: &Dialect,
     source: &str,
 ) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
+    let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
     let empty = std::collections::BTreeSet::new();
-    let (expanded_node, aliases) = expand_declaration(dialect, "<source>", source, &empty, true)?;
-    let mut free = lower::collect_free_symbols(&expanded_node, &aliases)?;
+    let (expanded_node, aliases) =
+        expand_declaration(dialect, "<source>", source, &empty, true, &mut budget)?;
+    let mut free = lower::collect_free_symbols_with_budget(&expanded_node, &aliases, &mut budget)?;
     for builtin in builtin_names() {
         free.remove(builtin);
     }

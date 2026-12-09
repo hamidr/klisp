@@ -81,3 +81,56 @@ impl<'a> Limits<'a> {
         self
     }
 }
+
+pub(crate) struct CompileBudgetGuard<'a> {
+    budget: Option<&'a dyn Budget>,
+    charged: usize,
+}
+
+impl<'a> CompileBudgetGuard<'a> {
+    #[inline]
+    pub(crate) fn new(budget: Option<&'a dyn Budget>) -> Self {
+        Self { budget, charged: 0 }
+    }
+
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.budget.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn charge_delta(
+        &mut self,
+        tracked: &mut usize,
+        current_bytes: usize,
+    ) -> Result<(), BudgetExceeded> {
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        if current_bytes > *tracked {
+            let delta = current_bytes - *tracked;
+            self.charge_raw(budget, delta)?;
+            *tracked = current_bytes;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn charge_raw(&mut self, budget: &dyn Budget, delta: usize) -> Result<(), BudgetExceeded> {
+        budget.charge(delta)?;
+        self.charged = self.charged.saturating_add(delta);
+        Ok(())
+    }
+}
+
+impl Drop for CompileBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(budget) = self.budget {
+            if self.charged > 0 {
+                let bytes = self.charged;
+                self.charged = 0;
+                budget.release(bytes);
+            }
+        }
+    }
+}

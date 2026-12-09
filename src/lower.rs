@@ -863,7 +863,14 @@ pub(crate) fn resolve_type_aliases(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
 ) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, reserved, false, crate::types::DEFAULT_MAX_TYPE_NODES)
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
+    resolve_type_aliases_in(
+        defs,
+        reserved,
+        false,
+        crate::types::DEFAULT_MAX_TYPE_NODES,
+        &mut none,
+    )
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -871,16 +878,18 @@ pub(crate) fn resolve_type_aliases_with_limit(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
     max_nodes: usize,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, reserved, false, max_nodes)
+    resolve_type_aliases_in(defs, reserved, false, max_nodes, budget)
 }
 
 #[cfg(feature = "include")]
 pub(crate) fn resolve_type_aliases_permissive_with_limit(
     defs: &[(String, Syntax)],
     max_nodes: usize,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, &BTreeSet::new(), true, max_nodes)
+    resolve_type_aliases_in(defs, &BTreeSet::new(), true, max_nodes, budget)
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -889,6 +898,7 @@ fn resolve_type_aliases_in(
     reserved: &BTreeSet<String>,
     permissive: bool,
     max_nodes: usize,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<TypeAliases> {
     if defs.is_empty() {
         return Ok(TypeAliases::new());
@@ -946,9 +956,13 @@ fn resolve_type_aliases_in(
             return Err(Diagnostic::new(msg, name_pos).with_source(src_name.as_str()));
         }
         ir.type_defs.insert(name_id, entry);
+        ir.charge_budget(budget).map_err(|_| {
+            Diagnostic::new("declaration exceeds compile memory budget", name_pos)
+                .with_source(src_name.as_str())
+        })?;
     }
     let mut type_arena = TypeArena::with_max_nodes(max_nodes);
-    let resolved = resolve_type_defs_on_arena(&ir, &mut type_arena, permissive)?;
+    let resolved = resolve_type_defs_on_arena(&ir, &mut type_arena, permissive, budget)?;
     Ok(TypeAliases {
         ir,
         type_arena,
@@ -1674,6 +1688,7 @@ fn lower_sig_type_iter(
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
     fail_arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<SigTypeId> {
     let mut stack = vec![SigTask::VisitType(root)];
     let mut type_vals: Vec<SigTypeId> = Vec::new();
@@ -1689,6 +1704,7 @@ fn lower_sig_type_iter(
         aliases,
         enum_cache,
         fail_arena,
+        budget,
     )?;
     Ok(type_vals.pop().expect("sig type"))
 }
@@ -1700,6 +1716,7 @@ fn lower_sig_effect_iter(
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
     fail_arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<SigEffectRowId> {
     let mut stack = vec![SigTask::VisitEffect(root)];
     let mut type_vals: Vec<SigTypeId> = Vec::new();
@@ -1715,6 +1732,7 @@ fn lower_sig_effect_iter(
         aliases,
         enum_cache,
         fail_arena,
+        budget,
     )?;
     Ok(eff_vals.pop().expect("sig effect"))
 }
@@ -1730,8 +1748,12 @@ fn run_sig_tasks<'a>(
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
     fail_arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<()> {
     while let Some(task) = stack.pop() {
+        ir.charge_budget(budget).map_err(|_| {
+            Diagnostic::new("declaration exceeds compile memory budget", Pos::default())
+        })?;
         match task {
             SigTask::VisitType(node) => match &node.kind {
                 SyntaxKind::Symbol(name) => {
@@ -1918,6 +1940,7 @@ fn run_sig_tasks<'a>(
                     aliases.resolved(),
                     ty_id,
                     fail_arena,
+                    budget,
                 )?;
                 let current_fails = fail_sets.last_mut().expect("fail set");
                 if current_fails.contains(&resolved_ty) {
@@ -2252,11 +2275,24 @@ fn push_sig_list_tasks<'a>(
 }
 
 #[cfg(feature = "modules")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_defsig_to_ir(
     node: &Syntax,
     ir: &mut IrArena,
     aliases: &TypeAliases,
     reserved: Reservation<'_>,
+) -> Res<DefSigIr> {
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
+    parse_defsig_to_ir_with_budget(node, ir, aliases, reserved, &mut none)
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn parse_defsig_to_ir_with_budget(
+    node: &Syntax,
+    ir: &mut IrArena,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<DefSigIr> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(
@@ -2326,9 +2362,17 @@ pub(crate) fn parse_defsig_to_ir(
             aliases,
             &mut enum_cache,
             &mut fail_arena,
+            budget,
         )?);
     }
-    let ret = lower_sig_type_iter(ret_item.node, ir, aliases, &mut enum_cache, &mut fail_arena)?;
+    let ret = lower_sig_type_iter(
+        ret_item.node,
+        ir,
+        aliases,
+        &mut enum_cache,
+        &mut fail_arena,
+        budget,
+    )?;
     if ir.sig_contains_open_record(ret, |n| aliases.alias_has_open(n)) {
         return Err(Diagnostic::new(
             "defsig return type cannot contain `(open ...)`",
@@ -2358,7 +2402,14 @@ pub(crate) fn parse_defsig_to_ir(
                     bang_item.node.pos,
                 ));
             }
-            lower_sig_effect_iter(eff_item.node, ir, aliases, &mut enum_cache, &mut fail_arena)?
+            lower_sig_effect_iter(
+                eff_item.node,
+                ir,
+                aliases,
+                &mut enum_cache,
+                &mut fail_arena,
+                budget,
+            )?
         }
     };
     let mut type_vars = BTreeSet::new();
@@ -2510,7 +2561,7 @@ enum ExprTask<'a> {
     },
 }
 
-struct Lower<'a> {
+struct Lower<'a, 'b, 'g> {
     ir: IrArena,
     locals: Vec<(StrId, SymbolOrigin)>,
     aliases: &'a TypeAliases,
@@ -2521,14 +2572,16 @@ struct Lower<'a> {
     expr_stack: Vec<ExprId>,
     pat_stack: Vec<PatId>,
     root_lambda: Option<LambdaId>,
+    budget: &'b mut crate::budget::CompileBudgetGuard<'g>,
 }
 
-impl<'a> Lower<'a> {
+impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
     fn new_with_ir(
         ir: IrArena,
         aliases: &'a TypeAliases,
         reserved: Reservation<'a>,
         permissive: bool,
+        budget: &'b mut crate::budget::CompileBudgetGuard<'g>,
     ) -> Self {
         Self {
             ir,
@@ -2541,6 +2594,7 @@ impl<'a> Lower<'a> {
             expr_stack: Vec::with_capacity(8),
             pat_stack: Vec::new(),
             root_lambda: None,
+            budget,
         }
     }
 
@@ -2705,8 +2759,11 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    fn run<'s>(&mut self, mut stack: Vec<ExprTask<'s>>) -> Res<()> {
+    fn run<'s>(&mut self, mut stack: Vec<ExprTask<'s>>, root_pos: Pos) -> Res<()> {
         while let Some(task) = stack.pop() {
+            self.ir.charge_budget(self.budget).map_err(|_| {
+                Diagnostic::new("declaration exceeds compile memory budget", root_pos)
+            })?;
             match task {
                 ExprTask::TruncateLocals(mark) => {
                     self.locals.truncate(mark);
@@ -3854,10 +3911,11 @@ fn lower_form_to_ir_in(
     aliases: &TypeAliases,
     reserved: Reservation<'_>,
     permissive: bool,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<LoweredForm> {
     let mut ir = IrArena::with_small_cap();
     let (root, free_symbols) =
-        lower_form_into_ir_inner(node, aliases, reserved, permissive, &mut ir)?;
+        lower_form_into_ir_inner(node, aliases, reserved, permissive, &mut ir, budget)?;
     Ok(LoweredForm {
         ir,
         root,
@@ -3871,11 +3929,19 @@ fn lower_form_into_ir_inner(
     reserved: Reservation<'_>,
     permissive: bool,
     ir: &mut IrArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<(LambdaId, BTreeSet<String>)> {
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(NO_FN, node.pos));
     };
-    let mut lower = Lower::new_with_ir(std::mem::take(ir), aliases, reserved, permissive);
+    let mut lower = Lower::new_with_ir(std::mem::take(ir), aliases, reserved, permissive, budget);
+    if lower.ir.charge_budget(lower.budget).is_err() {
+        *ir = lower.ir;
+        return Err(Diagnostic::new(
+            "declaration exceeds compile memory budget",
+            node.pos,
+        ));
+    }
     let items = match items_with_mode(children, &mut lower.ir, aliases, permissive) {
         Ok(items) => items,
         Err(e) => {
@@ -3898,9 +3964,16 @@ fn lower_form_into_ir_inner(
                 *ir = lower.ir;
                 return Err(e);
             }
-            if let Err(e) = lower.run(stack) {
+            if let Err(e) = lower.run(stack, node.pos) {
                 *ir = lower.ir;
                 return Err(e);
+            }
+            if lower.ir.charge_budget(lower.budget).is_err() {
+                *ir = lower.ir;
+                return Err(Diagnostic::new(
+                    "declaration exceeds compile memory budget",
+                    node.pos,
+                ));
             }
             *ir = lower.ir;
             Ok((
@@ -3934,26 +4007,61 @@ fn lower_form_into_ir_inner(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lower_form_to_ir(
     node: &Syntax,
     aliases: &TypeAliases,
     reserved: Reservation<'_>,
 ) -> Res<LoweredForm> {
-    lower_form_to_ir_in(node, aliases, reserved, false)
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
+    lower_form_to_ir_in(node, aliases, reserved, false, &mut none)
+}
+
+pub(crate) fn lower_form_to_ir_with_budget(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Res<LoweredForm> {
+    lower_form_to_ir_in(node, aliases, reserved, false, budget)
 }
 
 #[cfg(feature = "modules")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lower_form_into_ir(
     node: &Syntax,
     aliases: &TypeAliases,
     reserved: Reservation<'_>,
     ir: &mut IrArena,
 ) -> Res<LambdaId> {
-    let (root, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir)?;
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
+    let (root, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, &mut none)?;
     Ok(root)
 }
 
+#[cfg(feature = "modules")]
+pub(crate) fn lower_form_into_ir_with_budget(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    reserved: Reservation<'_>,
+    ir: &mut IrArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Res<LambdaId> {
+    let (root, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, budget)?;
+    Ok(root)
+}
+
+#[cfg(test)]
 pub(crate) fn collect_free_symbols(node: &Syntax, aliases: &TypeAliases) -> Res<BTreeSet<String>> {
-    let lowered = lower_form_to_ir_in(node, aliases, Reservation::none(), true)?;
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
+    collect_free_symbols_with_budget(node, aliases, &mut none)
+}
+
+pub(crate) fn collect_free_symbols_with_budget(
+    node: &Syntax,
+    aliases: &TypeAliases,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Res<BTreeSet<String>> {
+    let lowered = lower_form_to_ir_in(node, aliases, Reservation::none(), true, budget)?;
     Ok(lowered.free_symbols)
 }

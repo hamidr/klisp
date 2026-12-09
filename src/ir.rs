@@ -395,12 +395,18 @@ pub(crate) struct IrArena {
     sig_effects: Vec<SigEffectRowNode>,
 
     pub(crate) type_defs: BTreeMap<StrId, TypeDefEntry>,
+    string_bytes: usize,
+    charged_bytes: usize,
 }
 
 impl Default for IrArena {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn ir_vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
 impl IrArena {
@@ -437,7 +443,61 @@ impl IrArena {
             #[cfg(feature = "modules")]
             sig_effects: Vec::new(),
             type_defs: BTreeMap::new(),
+            string_bytes: 0,
+            charged_bytes: 0,
         }
+    }
+
+    pub(crate) fn arena_bytes(&self) -> usize {
+        #[allow(unused_mut)]
+        let mut total = ir_vec_bytes(&self.strings)
+            .saturating_add(self.string_bytes)
+            .saturating_add(ir_vec_bytes(&self.str_buckets))
+            .saturating_add(ir_vec_bytes(&self.exprs))
+            .saturating_add(ir_vec_bytes(&self.expr_pos))
+            .saturating_add(ir_vec_bytes(&self.expr_pool))
+            .saturating_add(ir_vec_bytes(&self.expr_pair_pool))
+            .saturating_add(ir_vec_bytes(&self.pat_expr_pool))
+            .saturating_add(ir_vec_bytes(&self.field_expr_pool))
+            .saturating_add(ir_vec_bytes(&self.lambdas))
+            .saturating_add(ir_vec_bytes(&self.params))
+            .saturating_add(ir_vec_bytes(&self.pats))
+            .saturating_add(ir_vec_bytes(&self.pat_pos))
+            .saturating_add(ir_vec_bytes(&self.pat_pool))
+            .saturating_add(ir_vec_bytes(&self.pat_field_pool))
+            .saturating_add(ir_vec_bytes(&self.hints))
+            .saturating_add(ir_vec_bytes(&self.hint_pos))
+            .saturating_add(ir_vec_bytes(&self.hint_pool))
+            .saturating_add(ir_vec_bytes(&self.hint_field_pool))
+            .saturating_add(ir_vec_bytes(&self.enums))
+            .saturating_add(ir_vec_bytes(&self.enum_variants))
+            .saturating_add(
+                self.type_defs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(StrId, TypeDefEntry)>()),
+            );
+        #[cfg(feature = "modules")]
+        {
+            total = total
+                .saturating_add(ir_vec_bytes(&self.sig_types))
+                .saturating_add(ir_vec_bytes(&self.sig_type_pos))
+                .saturating_add(ir_vec_bytes(&self.sig_type_pool))
+                .saturating_add(ir_vec_bytes(&self.sig_field_pool))
+                .saturating_add(ir_vec_bytes(&self.sig_effects));
+        }
+        total
+    }
+
+    #[inline]
+    pub(crate) fn charge_budget(
+        &mut self,
+        budget: &mut crate::budget::CompileBudgetGuard<'_>,
+    ) -> Result<(), crate::budget::BudgetExceeded> {
+        if budget.is_active() {
+            let bytes = self.arena_bytes();
+            budget.charge_delta(&mut self.charged_bytes, bytes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_small_cap() -> Self {
@@ -464,6 +524,7 @@ impl IrArena {
             let slot = self.str_buckets[idx];
             if slot == EMPTY_BUCKET {
                 let id = u32::try_from(self.strings.len()).expect("string pool overflow");
+                self.string_bytes = self.string_bytes.saturating_add(s.len());
                 self.strings.push(Arc::from(s));
                 self.str_buckets[idx] = id;
                 if (self.strings.len() + 1) * 10 >= self.str_buckets.len() * 7 {
@@ -489,6 +550,7 @@ impl IrArena {
             let slot = self.str_buckets[idx];
             if slot == EMPTY_BUCKET {
                 let id = u32::try_from(self.strings.len()).expect("string pool overflow");
+                self.string_bytes = self.string_bytes.saturating_add(s.len());
                 self.strings.push(s);
                 self.str_buckets[idx] = id;
                 if (self.strings.len() + 1) * 10 >= self.str_buckets.len() * 7 {
@@ -1174,6 +1236,7 @@ impl ResolvedTypes {
         fresh_var: &mut impl FnMut() -> u32,
     ) -> Result<TypeId, Diagnostic> {
         let mut closed_memo: BTreeMap<StrId, TypeId> = BTreeMap::new();
+        let mut none = crate::budget::CompileBudgetGuard::new(None);
         resolve_hint_into_arena(
             hint_ir,
             alias_ir,
@@ -1182,6 +1245,7 @@ impl ResolvedTypes {
             arena,
             &mut closed_memo,
             fresh_var,
+            &mut none,
         )
     }
 }
@@ -1252,6 +1316,7 @@ pub(crate) fn resolve_type_defs_on_arena(
     ir: &IrArena,
     arena: &mut TypeArena,
     permissive: bool,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<ResolvedTypes, Diagnostic> {
     let mut states: BTreeMap<StrId, VisitState> = BTreeMap::new();
     let mut enum_types: BTreeMap<EnumId, TypeId> = BTreeMap::new();
@@ -1282,6 +1347,10 @@ pub(crate) fn resolve_type_defs_on_arena(
                     .with_source(entry_src));
                 }
             }
+            arena.charge_budget(budget).map_err(|_| {
+                Diagnostic::new("declaration exceeds compile memory budget", use_pos)
+                    .with_source(entry_src)
+            })?;
             match frame {
                 DefResolveFrame::EnterAlias {
                     name,
@@ -1670,6 +1739,10 @@ pub(crate) fn resolve_type_defs_on_arena(
                 .with_source(entry_src));
             }
         }
+        arena.charge_budget(budget).map_err(|_| {
+            Diagnostic::new("declaration exceeds compile memory budget", use_pos)
+                .with_source(entry_src)
+        })?;
         vals.clear();
     }
 
@@ -1699,9 +1772,10 @@ enum HintToTypeFrame {
 }
 
 pub(crate) fn check_arena_budget(
-    arena: &TypeArena,
+    arena: &mut TypeArena,
     frames_len: usize,
     pos: Pos,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<(), Diagnostic> {
     if let Some(limit) = arena.max_nodes() {
         if arena.exceeds_max_nodes() || frames_len > limit.saturating_mul(4) {
@@ -1711,9 +1785,13 @@ pub(crate) fn check_arena_budget(
             ));
         }
     }
+    arena
+        .charge_budget(budget)
+        .map_err(|_| Diagnostic::new("declaration exceeds compile memory budget", pos))?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_hint_into_arena(
     hint_ir: &IrArena,
     alias_ir: &IrArena,
@@ -1722,6 +1800,7 @@ pub(crate) fn resolve_hint_into_arena(
     arena: &mut TypeArena,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
     fresh_var: &mut impl FnMut() -> u32,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<TypeId, Diagnostic> {
     let root_pos = hint_ir.hint_pos(root);
     let mut frames = vec![HintToTypeFrame::Enter {
@@ -1731,7 +1810,7 @@ pub(crate) fn resolve_hint_into_arena(
     let mut vals: Vec<TypeId> = Vec::new();
 
     while let Some(frame) = frames.pop() {
-        check_arena_budget(arena, frames.len(), root_pos)?;
+        check_arena_budget(arena, frames.len(), root_pos, budget)?;
         match frame {
             HintToTypeFrame::Enter { src, hint } => {
                 let ir = match src {
@@ -1914,10 +1993,11 @@ pub(crate) fn resolve_hint_into_arena(
             }
         }
     }
-    check_arena_budget(arena, 0, root_pos)?;
+    check_arena_budget(arena, 0, root_pos, budget)?;
     Ok(vals.pop().expect("resolved hint type"))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_enum_into_arena(
     ir: &IrArena,
     alias_ir: &IrArena,
@@ -1926,6 +2006,7 @@ pub(crate) fn resolve_enum_into_arena(
     arena: &mut TypeArena,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
     fresh_var: &mut impl FnMut() -> u32,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<TypeId, Diagnostic> {
     let def = ir.enum_def(enum_id);
     let variants = ir.enum_variants(enum_id);
@@ -1941,6 +2022,7 @@ pub(crate) fn resolve_enum_into_arena(
                 arena,
                 closed_memo,
                 fresh_var,
+                budget,
             )?;
             arena_variants.push((tag_id, p_ty.0));
         } else {
@@ -1952,7 +2034,7 @@ pub(crate) fn resolve_enum_into_arena(
     });
     let enum_name_id = arena.intern_arc_name(ir.str_arc(def.name));
     let ty = arena.intern_enum_sorted(enum_name_id, &arena_variants);
-    check_arena_budget(arena, 0, Pos::default())?;
+    check_arena_budget(arena, 0, Pos::default(), budget)?;
     Ok(ty)
 }
 
@@ -2108,6 +2190,7 @@ pub(crate) fn hint_is_key(
 }
 
 #[cfg(feature = "modules")]
+#[allow(clippy::too_many_arguments)]
 fn intern_enum_into_arena(
     alias_ir: &IrArena,
     resolved: &ResolvedTypes,
@@ -2116,6 +2199,7 @@ fn intern_enum_into_arena(
     arena: &mut TypeArena,
     closed_memo: &mut BTreeMap<StrId, TypeId>,
     dummy_var: &mut u32,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<TypeId, Diagnostic> {
     let variants = alias_ir.enum_variants(enum_id);
     let mut arena_variants = Vec::with_capacity(variants.len());
@@ -2134,6 +2218,7 @@ fn intern_enum_into_arena(
                     *dummy_var += 1;
                     v
                 },
+                budget,
             )?;
             arena_variants.push((tag_id, p_ty.0));
         } else {
@@ -2145,7 +2230,7 @@ fn intern_enum_into_arena(
     });
     let enum_name_id = arena.intern_arc_name(alias_ir.str_arc(alias_name));
     let ty = arena.intern_enum_sorted(enum_name_id, &arena_variants);
-    check_arena_budget(arena, 0, Pos::default())?;
+    check_arena_budget(arena, 0, Pos::default(), budget)?;
     Ok(ty)
 }
 
@@ -2156,6 +2241,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
     resolved: &ResolvedTypes,
     root: SigTypeId,
     arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<TypeId, Diagnostic> {
     enum Frame {
         Enter(SigTypeId),
@@ -2167,7 +2253,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
     let mut dummy_var = 0u32;
 
     while let Some(frame) = frames.pop() {
-        check_arena_budget(arena, frames.len(), Pos::default())?;
+        check_arena_budget(arena, frames.len(), Pos::default(), budget)?;
         match frame {
             Frame::Enter(id) => match sig_ir.sig_type(id) {
                 SigTypeNode::Int => vals.push(TypeId::INT),
@@ -2196,6 +2282,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
                                         dummy_var += 1;
                                         v
                                     },
+                                    budget,
                                 )?;
                                 closed_memo.insert(alias_id, ty);
                                 ty
@@ -2209,6 +2296,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
                                     arena,
                                     &mut closed_memo,
                                     &mut dummy_var,
+                                    budget,
                                 )?;
                                 closed_memo.insert(alias_id, ty);
                                 ty
@@ -2237,6 +2325,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
                             arena,
                             &mut closed_memo,
                             &mut dummy_var,
+                            budget,
                         )?;
                         closed_memo.insert(alias_id, ty);
                         ty
@@ -2306,7 +2395,7 @@ pub(crate) fn resolve_concrete_sig_type_to_arena(
             },
         }
     }
-    check_arena_budget(arena, 0, Pos::default())?;
+    check_arena_budget(arena, 0, Pos::default(), budget)?;
     Ok(vals.pop().expect("resolved sig type"))
 }
 

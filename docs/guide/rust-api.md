@@ -60,6 +60,12 @@ limits. Builder methods:
   expanded tree node count copied out for public signatures, module exports
   and artifact signatures (`DEFAULT_MAX_TYPE_NODES`, default `100_000`;
   query with `Dialect::type_limits()`).
+- `with_compile_budget(Arc<dyn Budget + Send + Sync>)`: charge compiler arena
+  allocations (`IrArena` and `TypeArena`) during `declare_with`,
+  `declare_module`, `declare_with_helpers`, and `free_symbols` to a host
+  `Budget` synchronously on the calling thread, releasing all charged bytes
+  before the call returns (both on success and on error; query with
+  `Dialect::compile_budget()`). Unset by default for zero accounting overhead.
 - `command(CommandSig)` (`io`): register an IO command callable from klisp
   functions, introducing the `io` effect.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.

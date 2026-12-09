@@ -247,6 +247,7 @@ pub(crate) enum UnifyError {
         origin: Option<EffectOrigin>,
     },
     TypeBudgetExceeded,
+    CompileBudgetExceeded,
 }
 
 #[cfg(test)]
@@ -622,12 +623,18 @@ pub(crate) struct TypeArena {
     seen: Vec<u32>,
     seen_gen: u32,
     max_nodes: Option<usize>,
+    name_bytes: usize,
+    charged_bytes: usize,
 }
 
 impl Default for TypeArena {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
 impl TypeArena {
@@ -654,7 +661,35 @@ impl TypeArena {
             seen: Vec::new(),
             seen_gen: 0,
             max_nodes: None,
+            name_bytes: 0,
+            charged_bytes: 0,
         }
+    }
+
+    pub(crate) fn arena_bytes(&self) -> usize {
+        vec_bytes(&self.nodes)
+            .saturating_add(vec_bytes(&self.buckets))
+            .saturating_add(vec_bytes(&self.type_pool))
+            .saturating_add(vec_bytes(&self.field_pool))
+            .saturating_add(vec_bytes(&self.variant_pool))
+            .saturating_add(vec_bytes(&self.names))
+            .saturating_add(self.name_bytes)
+            .saturating_add(vec_bytes(&self.name_buckets))
+            .saturating_add(vec_bytes(&self.effect_rows))
+            .saturating_add(vec_bytes(&self.effect_buckets))
+            .saturating_add(vec_bytes(&self.seen))
+    }
+
+    #[inline]
+    pub(crate) fn charge_budget(
+        &mut self,
+        budget: &mut crate::budget::CompileBudgetGuard<'_>,
+    ) -> Result<(), crate::budget::BudgetExceeded> {
+        if budget.is_active() {
+            let bytes = self.arena_bytes();
+            budget.charge_delta(&mut self.charged_bytes, bytes)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn with_max_nodes(max_nodes: usize) -> Self {
@@ -730,6 +765,7 @@ impl TypeArena {
             let slot = self.name_buckets[idx];
             if slot == EMPTY_BUCKET {
                 let id = u32::try_from(self.names.len()).expect("name table overflow");
+                self.name_bytes = self.name_bytes.saturating_add(s.len());
                 self.names.push(Arc::from(s));
                 self.name_buckets[idx] = id;
                 if (self.names.len() + 1) * 10 >= self.name_buckets.len() * 7 {
@@ -755,6 +791,7 @@ impl TypeArena {
             let slot = self.name_buckets[idx];
             if slot == EMPTY_BUCKET {
                 let id = u32::try_from(self.names.len()).expect("name table overflow");
+                self.name_bytes = self.name_bytes.saturating_add(s.len());
                 self.names.push(s);
                 self.name_buckets[idx] = id;
                 if (self.names.len() + 1) * 10 >= self.name_buckets.len() * 7 {
@@ -4751,9 +4788,22 @@ impl Infer {
     }
 
     pub(crate) fn unify_id(&mut self, a: TypeId, b: TypeId) -> Result<(), UnifyError> {
+        let mut none = crate::budget::CompileBudgetGuard::new(None);
+        self.unify_id_with_budget(a, b, &mut none)
+    }
+
+    pub(crate) fn unify_id_with_budget(
+        &mut self,
+        a: TypeId,
+        b: TypeId,
+        budget: &mut crate::budget::CompileBudgetGuard<'_>,
+    ) -> Result<(), UnifyError> {
         if self.arena.exceeds_max_nodes() {
             return Err(UnifyError::TypeBudgetExceeded);
         }
+        self.arena
+            .charge_budget(budget)
+            .map_err(|_| UnifyError::CompileBudgetExceeded)?;
         let a = self.shallow_id(a);
         let b = self.shallow_id(b);
         if a == b {
@@ -4792,7 +4842,7 @@ impl Infer {
             }
             _ => {}
         }
-        self.run_unify_work(vec![UnifyWork::Pair(a, b)])
+        self.run_unify_work(vec![UnifyWork::Pair(a, b)], budget)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -4807,14 +4857,22 @@ impl Infer {
         }
         let ea = self.arena.intern_effect_row_from_owned(a);
         let eb = self.arena.intern_effect_row_from_owned(b);
-        self.run_unify_work(vec![UnifyWork::EffectRows(ea, eb)])
+        let mut none = crate::budget::CompileBudgetGuard::new(None);
+        self.run_unify_work(vec![UnifyWork::EffectRows(ea, eb)], &mut none)
     }
 
-    fn run_unify_work(&mut self, mut work: Vec<UnifyWork>) -> Result<(), UnifyError> {
+    fn run_unify_work(
+        &mut self,
+        mut work: Vec<UnifyWork>,
+        budget: &mut crate::budget::CompileBudgetGuard<'_>,
+    ) -> Result<(), UnifyError> {
         while let Some(item) = work.pop() {
             if self.arena.exceeds_max_nodes() {
                 return Err(UnifyError::TypeBudgetExceeded);
             }
+            self.arena
+                .charge_budget(budget)
+                .map_err(|_| UnifyError::CompileBudgetExceeded)?;
             match item {
                 UnifyWork::Pair(a, b) => {
                     let a = self.shallow_id(a);

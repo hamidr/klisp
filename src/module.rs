@@ -926,21 +926,24 @@ fn compile_collected(
         raw_forms,
         ..
     } = state;
+    let mut budget = crate::budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
     let reserved = &dialect.reserved_names;
     let type_aliases = lower::resolve_type_aliases_with_limit(
         &type_defs,
         reserved,
         dialect.type_limits.max_nodes,
+        &mut budget,
     )?;
     let mut ir = crate::ir::IrArena::new();
     let mut sig_map = BTreeMap::new();
     let mut sig_sources: BTreeMap<Arc<str>, String> = BTreeMap::new();
     for (src_name, sform) in sig_defs {
-        let sig = lower::parse_defsig_to_ir(
+        let sig = lower::parse_defsig_to_ir_with_budget(
             &sform,
             &mut ir,
             &type_aliases,
             lower::Reservation::new(reserved, &src_name),
+            &mut budget,
         )
         .map_err(|d| d.with_source_if_none(&src_name))?;
         let sig_name = ir.str_arc(sig.name);
@@ -1025,8 +1028,14 @@ fn compile_collected(
             )
             .with_source(raw.source_name.as_str()));
         }
-        let lam_id = lower::lower_form_into_ir(&expanded_body, &type_aliases, reservation, &mut ir)
-            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+        let lam_id = lower::lower_form_into_ir_with_budget(
+            &expanded_body,
+            &type_aliases,
+            reservation,
+            &mut ir,
+            &mut budget,
+        )
+        .map_err(|d| d.with_source_if_none(&raw.source_name))?;
         if let Some(sig) = sig_map.get(&def_name) {
             let lam = ir.lambda(lam_id);
             if sig.params_len != lam.params_len {
@@ -1079,6 +1088,7 @@ fn compile_collected(
         &lowered_defs,
         &sig_map,
         dialect.type_limits,
+        &mut budget,
         #[cfg(feature = "io")]
         &dialect.commands,
         #[cfg(feature = "pipe")]
