@@ -329,30 +329,38 @@ fn bit_or(dst: &mut [u64], src: &[u64]) {
     }
 }
 
+#[inline]
+fn bit_row(buf: &[u64], pc: usize, words: usize) -> Option<&[u64]> {
+    let start = pc.checked_mul(words)?;
+    let end = start.checked_add(words)?;
+    buf.get(start..end)
+}
+
 fn compute_op_live_out(
     op: &Op,
     pc: usize,
-    live_in: &[Vec<u64>],
+    live_in: &[u64],
+    words: usize,
     out: &mut [u64],
     bound: &mut Vec<u16>,
 ) {
     out.fill(0);
     match op {
         Op::Jump(target) => {
-            if let Some(t) = live_in.get(*target as usize) {
+            if let Some(t) = bit_row(live_in, *target as usize, words) {
                 bit_or(out, t);
             }
         }
         Op::JumpIfFalse(target) => {
-            if let Some(next) = live_in.get(pc + 1) {
+            if let Some(next) = bit_row(live_in, pc + 1, words) {
                 bit_or(out, next);
             }
-            if let Some(t) = live_in.get(*target as usize) {
+            if let Some(t) = bit_row(live_in, *target as usize, words) {
                 bit_or(out, t);
             }
         }
         Op::TryMatch { rule, fail_target } => {
-            if let Some(next) = live_in.get(pc + 1) {
+            if let Some(next) = bit_row(live_in, pc + 1, words) {
                 bit_or(out, next);
                 bound.clear();
                 pat_rule_slots(rule, bound);
@@ -360,21 +368,21 @@ fn compute_op_live_out(
                     bit_clear(out, s);
                 }
             }
-            if let Some(t) = live_in.get(*fail_target as usize) {
+            if let Some(t) = bit_row(live_in, *fail_target as usize, words) {
                 bit_or(out, t);
             }
         }
         Op::PushRecover(target) | Op::PushFinally(target) => {
-            if let Some(next) = live_in.get(pc + 1) {
+            if let Some(next) = bit_row(live_in, pc + 1, words) {
                 bit_or(out, next);
             }
-            if let Some(t) = live_in.get(*target as usize) {
+            if let Some(t) = bit_row(live_in, *target as usize, words) {
                 bit_or(out, t);
             }
         }
         Op::Return | Op::NoMatch | Op::Fail | Op::TailCall(_) | Op::TailCallBuiltin(_, _) => {}
         _ => {
-            if let Some(next) = live_in.get(pc + 1) {
+            if let Some(next) = bit_row(live_in, pc + 1, words) {
                 bit_or(out, next);
             }
         }
@@ -408,45 +416,71 @@ fn active_handler_targets(code: &[Op]) -> Option<Vec<Vec<usize>>> {
     Some(per_pc)
 }
 
-fn optimize_last_use_moves(chunk: &mut Chunk) {
+fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
     let n = chunk.code.len();
-    let words = usize::from(chunk.locals_count).div_ceil(64);
-    if n == 0 || words == 0 {
-        return;
-    }
     let handler_targets = active_handler_targets(&chunk.code);
-    let mut live_in = vec![vec![0u64; words]; n];
-    let mut live_out = vec![vec![0u64; words]; n];
-    let mut scratch_out = vec![0u64; words];
-    let mut scratch_in = vec![0u64; words];
+    let mut live_in_buf = [0u64; 64];
+    let mut live_out_buf = [0u64; 64];
+    let mut live_in_vec = Vec::new();
+    let mut live_out_vec = Vec::new();
+    let (live_in, live_out): (&mut [u64], &mut [u64]) = if n <= 64 {
+        (&mut live_in_buf[..n], &mut live_out_buf[..n])
+    } else {
+        live_in_vec.resize(n, 0u64);
+        live_out_vec.resize(n, 0u64);
+        (&mut live_in_vec[..], &mut live_out_vec[..])
+    };
     let mut bound = Vec::new();
 
     loop {
         let mut changed = false;
         for pc in (0..n).rev() {
             let op = &chunk.code[pc];
-            compute_op_live_out(op, pc, &live_in, &mut scratch_out, &mut bound);
+            let mut out = match op {
+                Op::Jump(target) => live_in.get(*target as usize).copied().unwrap_or(0),
+                Op::JumpIfFalse(target) | Op::PushRecover(target) | Op::PushFinally(target) => {
+                    live_in.get(pc + 1).copied().unwrap_or(0)
+                        | live_in.get(*target as usize).copied().unwrap_or(0)
+                }
+                Op::TryMatch { rule, fail_target } => {
+                    let mut next = live_in.get(pc + 1).copied().unwrap_or(0);
+                    if next != 0 {
+                        bound.clear();
+                        pat_rule_slots(rule, &mut bound);
+                        for &s in &bound {
+                            next &= !(1u64 << (s & 63));
+                        }
+                    }
+                    next | live_in.get(*fail_target as usize).copied().unwrap_or(0)
+                }
+                Op::Return
+                | Op::NoMatch
+                | Op::Fail
+                | Op::TailCall(_)
+                | Op::TailCallBuiltin(_, _) => 0,
+                _ => live_in.get(pc + 1).copied().unwrap_or(0),
+            };
             if let Some(ref targets) = handler_targets {
                 for &target in &targets[pc] {
-                    if let Some(t) = live_in.get(target) {
-                        bit_or(&mut scratch_out, t);
+                    if let Some(&t) = live_in.get(target) {
+                        out |= t;
                     }
                 }
             }
-            live_out[pc].copy_from_slice(&scratch_out);
-            scratch_in.copy_from_slice(&scratch_out);
+            live_out[pc] = out;
+            let mut lin = out;
             match op {
-                Op::StoreLocal(s) => bit_clear(&mut scratch_in, *s),
-                Op::LoadLocal(s) | Op::MoveLocal(s) => bit_set(&mut scratch_in, *s),
+                Op::StoreLocal(s) => lin &= !(1u64 << (*s & 63)),
+                Op::LoadLocal(s) | Op::MoveLocal(s) => lin |= 1u64 << (*s & 63),
                 Op::MakeClosure { capture_slots, .. } => {
                     for &s in capture_slots {
-                        bit_set(&mut scratch_in, s);
+                        lin |= 1u64 << (s & 63);
                     }
                 }
                 _ => {}
             }
-            if scratch_in != live_in[pc] {
-                live_in[pc].copy_from_slice(&scratch_in);
+            if lin != live_in[pc] {
+                live_in[pc] = lin;
                 changed = true;
             }
         }
@@ -456,9 +490,10 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
     }
 
     for (pc, op) in chunk.code.iter_mut().enumerate() {
+        let out = live_out[pc];
         match op {
             Op::LoadLocal(s) => {
-                if !bit_contains(&live_out[pc], *s) {
+                if (out & (1u64 << (*s & 63))) == 0 {
                     *op = Op::MoveLocal(*s);
                 }
             }
@@ -470,7 +505,84 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
                 move_captures.resize(capture_slots.len(), false);
                 for (i, &s) in capture_slots.iter().enumerate() {
                     let later_dup = capture_slots[i + 1..].contains(&s);
-                    move_captures[i] = !later_dup && !bit_contains(&live_out[pc], s);
+                    move_captures[i] = !later_dup && (out & (1u64 << (s & 63))) == 0;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn optimize_last_use_moves(chunk: &mut Chunk) {
+    let n = chunk.code.len();
+    let words = usize::from(chunk.locals_count).div_ceil(64);
+    if n == 0 || words == 0 {
+        return;
+    }
+    if words == 1 {
+        optimize_last_use_moves_u64(chunk);
+        return;
+    }
+    let handler_targets = active_handler_targets(&chunk.code);
+    let mut live_in = vec![0u64; n * words];
+    let mut live_out = vec![0u64; n * words];
+    let mut scratch_out = vec![0u64; words];
+    let mut scratch_in = vec![0u64; words];
+    let mut bound = Vec::new();
+
+    loop {
+        let mut changed = false;
+        for pc in (0..n).rev() {
+            let op = &chunk.code[pc];
+            compute_op_live_out(op, pc, &live_in, words, &mut scratch_out, &mut bound);
+            if let Some(ref targets) = handler_targets {
+                for &target in &targets[pc] {
+                    if let Some(t) = bit_row(&live_in, target, words) {
+                        bit_or(&mut scratch_out, t);
+                    }
+                }
+            }
+            let row_start = pc * words;
+            let row_end = row_start + words;
+            live_out[row_start..row_end].copy_from_slice(&scratch_out);
+            scratch_in.copy_from_slice(&scratch_out);
+            match op {
+                Op::StoreLocal(s) => bit_clear(&mut scratch_in, *s),
+                Op::LoadLocal(s) | Op::MoveLocal(s) => bit_set(&mut scratch_in, *s),
+                Op::MakeClosure { capture_slots, .. } => {
+                    for &s in capture_slots {
+                        bit_set(&mut scratch_in, s);
+                    }
+                }
+                _ => {}
+            }
+            if scratch_in.as_slice() != &live_in[row_start..row_end] {
+                live_in[row_start..row_end].copy_from_slice(&scratch_in);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (pc, op) in chunk.code.iter_mut().enumerate() {
+        let out_row = &live_out[pc * words..(pc + 1) * words];
+        match op {
+            Op::LoadLocal(s) => {
+                if !bit_contains(out_row, *s) {
+                    *op = Op::MoveLocal(*s);
+                }
+            }
+            Op::MakeClosure {
+                capture_slots,
+                move_captures,
+                ..
+            } => {
+                move_captures.resize(capture_slots.len(), false);
+                for (i, &s) in capture_slots.iter().enumerate() {
+                    let later_dup = capture_slots[i + 1..].contains(&s);
+                    move_captures[i] = !later_dup && !bit_contains(out_row, s);
                 }
             }
             _ => {}
@@ -708,6 +820,8 @@ struct Compiler<'a> {
     recur_targets: Vec<RecurTarget>,
     loop_binds_stack: Vec<RecurBind>,
     partial_cap_stack: Vec<u16>,
+    const_stack: Vec<ConstTask>,
+    const_vals: Vec<crate::value::Value>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -739,14 +853,16 @@ fn compile_lambda(
         pending_lambdas,
         non_const_gen,
         locals_gen,
-        locals: Vec::new(),
+        locals: Vec::with_capacity(8),
         next_slot: 0,
         max_slot: 0,
-        code: Vec::new(),
-        positions: Vec::new(),
-        recur_targets: Vec::new(),
+        code: Vec::with_capacity(16),
+        positions: Vec::with_capacity(16),
+        recur_targets: Vec::with_capacity(2),
         loop_binds_stack: Vec::new(),
         partial_cap_stack: Vec::new(),
+        const_stack: Vec::new(),
+        const_vals: Vec::new(),
     };
     c.bump_locals_gen();
     for &(cap, origin) in captures {
@@ -845,19 +961,36 @@ impl Compiler<'_> {
     }
 
     fn try_eval_const(&mut self, root: ExprId) -> Option<crate::value::Value> {
-        use crate::value::Value;
         let gen = *self.locals_gen;
         if self.non_const_gen.get(root.0 as usize).copied() == Some(gen) {
             return None;
         }
-        let mut stack = vec![ConstTask::Eval(root)];
-        let mut vals: Vec<Value> = Vec::new();
+        let mut stack = std::mem::take(&mut self.const_stack);
+        let mut vals = std::mem::take(&mut self.const_vals);
+        stack.clear();
+        vals.clear();
+        stack.push(ConstTask::Eval(root));
+        let res = self.eval_const_loop(gen, &mut stack, &mut vals);
+        stack.clear();
+        vals.clear();
+        self.const_stack = stack;
+        self.const_vals = vals;
+        res
+    }
+
+    fn eval_const_loop(
+        &mut self,
+        gen: u32,
+        stack: &mut Vec<ConstTask>,
+        vals: &mut Vec<crate::value::Value>,
+    ) -> Option<crate::value::Value> {
+        use crate::value::Value;
 
         while let Some(task) = stack.pop() {
             match task {
                 ConstTask::Eval(id) => {
                     if self.non_const_gen.get(id.0 as usize).copied() == Some(gen) {
-                        self.mark_non_const(id, &stack);
+                        self.mark_non_const(id, stack);
                         return None;
                     }
                     match self.ir.expr(id) {
@@ -967,11 +1100,11 @@ impl Compiler<'_> {
                         } if !self.partial_arities.contains_key(&id) => {
                             let items = self.ir.expr_slice(args_start, args_len);
                             let Some(&head) = items.first() else {
-                                self.mark_non_const(id, &stack);
+                                self.mark_non_const(id, stack);
                                 return None;
                             };
                             let Some(builtin) = self.resolve_direct_builtin(head) else {
-                                self.mark_non_const(id, &stack);
+                                self.mark_non_const(id, stack);
                                 return None;
                             };
                             let args = &items[1..];
@@ -985,7 +1118,7 @@ impl Compiler<'_> {
                             }
                         }
                         _ => {
-                            self.mark_non_const(id, &stack);
+                            self.mark_non_const(id, stack);
                             return None;
                         }
                     }
@@ -1003,7 +1136,7 @@ impl Compiler<'_> {
                     let mut out = imbl::OrdSet::new();
                     for item in items {
                         let Some(key) = item.key() else {
-                            self.mark_non_const(id, &stack);
+                            self.mark_non_const(id, stack);
                             return None;
                         };
                         out.insert(key);
@@ -1016,7 +1149,7 @@ impl Compiler<'_> {
                     let mut iter = flat.into_iter();
                     while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
                         let Some(key) = k.key() else {
-                            self.mark_non_const(id, &stack);
+                            self.mark_non_const(id, stack);
                             return None;
                         };
                         out.insert(key, v);
@@ -1059,17 +1192,18 @@ impl Compiler<'_> {
                         stack.push(ConstTask::Eval(else_br));
                     }
                     _ => {
-                        self.mark_non_const(id, &stack);
+                        self.mark_non_const(id, stack);
                         return None;
                     }
                 },
                 ConstTask::FinishIfBranch { .. } => {}
                 ConstTask::FinishCall { id, builtin, argc } => {
-                    let args = vals.split_off(vals.len() - argc);
-                    let Some(folded) = fold_const_builtin(builtin, &args) else {
-                        self.mark_non_const(id, &stack);
+                    let start = vals.len() - argc;
+                    let Some(folded) = fold_const_builtin(builtin, &vals[start..]) else {
+                        self.mark_non_const(id, stack);
                         return None;
                     };
+                    vals.truncate(start);
                     vals.push(folded);
                 }
             }
@@ -1142,10 +1276,11 @@ impl Compiler<'_> {
     }
 
     fn emit_expr(&mut self, root: ExprId, root_is_tail: bool) {
-        let mut stack = vec![EmitTask::Expr {
+        let mut stack = Vec::with_capacity(16);
+        stack.push(EmitTask::Expr {
             id: root,
             is_tail: root_is_tail,
-        }];
+        });
         while let Some(task) = stack.pop() {
             match task {
                 EmitTask::Expr { id, is_tail } => {

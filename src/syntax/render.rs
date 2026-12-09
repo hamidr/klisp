@@ -31,68 +31,71 @@ enum DisplayFrame<'a> {
 /// representation produced by [`super::format_syntax`] and `(syntax/text ...)`).
 impl fmt::Display for Syntax {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut walk: Traversal<DisplayFrame<'_>, Infallible> = Traversal::new();
-        display_node(self, f, &mut walk)?;
-        while let Some(event) = walk.next() {
-            let frame = match event {
-                Event::Enter(frame) => frame,
-                Event::Exit(never) => match never {},
-            };
-            match frame {
-                DisplayFrame::Delimited {
-                    mut items,
-                    close,
-                    started,
-                    attach_next,
-                } => {
-                    let Some(item) = items.next() else {
-                        f.write_str(close)?;
-                        continue;
-                    };
-                    if started && !attach_next {
-                        f.write_str(" ")?;
-                    }
-                    let next_attach =
-                        matches!(&item.kind, SyntaxKind::Symbol(s) if s.as_ref() == "^");
-                    walk.enter(DisplayFrame::Delimited {
-                        items,
-                        close,
-                        started: true,
-                        attach_next: next_attach,
-                    });
-                    display_node(item, f, &mut walk)?;
-                }
-                DisplayFrame::Map {
-                    mut entries,
-                    started,
-                } => {
-                    let Some((k, v)) = entries.next() else {
-                        f.write_str("}")?;
-                        continue;
-                    };
-                    if started {
-                        f.write_str(" ")?;
-                    }
-                    walk.enter(DisplayFrame::Map {
-                        entries,
-                        started: true,
-                    });
-                    walk.enter(DisplayFrame::MapValue(v));
-                    display_node(k, f, &mut walk)?;
-                }
-                DisplayFrame::MapValue(v) => {
+        write_syntax(self, f)
+    }
+}
+
+pub(crate) fn write_syntax(node: &Syntax, f: &mut impl fmt::Write) -> fmt::Result {
+    let mut walk: Traversal<DisplayFrame<'_>, Infallible> = Traversal::with_capacity(8);
+    display_node(node, f, &mut walk)?;
+    while let Some(event) = walk.next() {
+        let frame = match event {
+            Event::Enter(frame) => frame,
+            Event::Exit(never) => match never {},
+        };
+        match frame {
+            DisplayFrame::Delimited {
+                mut items,
+                close,
+                started,
+                attach_next,
+            } => {
+                let Some(item) = items.next() else {
+                    f.write_str(close)?;
+                    continue;
+                };
+                if started && !attach_next {
                     f.write_str(" ")?;
-                    display_node(v, f, &mut walk)?;
                 }
+                let next_attach = matches!(&item.kind, SyntaxKind::Symbol(s) if s.as_ref() == "^");
+                walk.enter(DisplayFrame::Delimited {
+                    items,
+                    close,
+                    started: true,
+                    attach_next: next_attach,
+                });
+                display_node(item, f, &mut walk)?;
+            }
+            DisplayFrame::Map {
+                mut entries,
+                started,
+            } => {
+                let Some((k, v)) = entries.next() else {
+                    f.write_str("}")?;
+                    continue;
+                };
+                if started {
+                    f.write_str(" ")?;
+                }
+                walk.enter(DisplayFrame::Map {
+                    entries,
+                    started: true,
+                });
+                walk.enter(DisplayFrame::MapValue(v));
+                display_node(k, f, &mut walk)?;
+            }
+            DisplayFrame::MapValue(v) => {
+                f.write_str(" ")?;
+                display_node(v, f, &mut walk)?;
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 fn display_node<'a>(
     mut node: &'a Syntax,
-    f: &mut fmt::Formatter<'_>,
+    f: &mut impl fmt::Write,
     walk: &mut Traversal<DisplayFrame<'a>, Infallible>,
 ) -> fmt::Result {
     while let SyntaxKind::Quote(inner) = &node.kind {

@@ -218,7 +218,17 @@ impl CommandType {
         }
     }
 
+    #[inline]
     pub(crate) fn contains_boundary_open_record(&self) -> bool {
+        match self {
+            CommandType::Scalar(b) | CommandType::Option(b) => b.contains_open_record(),
+            CommandType::Any => false,
+            _ => self.contains_boundary_open_record_compound(),
+        }
+    }
+
+    #[inline(never)]
+    fn contains_boundary_open_record_compound(&self) -> bool {
         let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
@@ -243,7 +253,17 @@ impl CommandType {
         false
     }
 
+    #[inline]
     pub(crate) fn contains_command_open_record(&self) -> bool {
+        match self {
+            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => false,
+            CommandType::OpenRecord(_) => true,
+            _ => self.contains_command_open_record_compound(),
+        }
+    }
+
+    #[inline(never)]
+    fn contains_command_open_record_compound(&self) -> bool {
         let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
@@ -262,7 +282,17 @@ impl CommandType {
         false
     }
 
+    #[inline]
     pub(crate) fn contains_command_any(&self) -> bool {
+        match self {
+            CommandType::Scalar(_) | CommandType::Option(_) => false,
+            CommandType::Any => true,
+            _ => self.contains_command_any_compound(),
+        }
+    }
+
+    #[inline(never)]
+    fn contains_command_any_compound(&self) -> bool {
         let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
@@ -283,7 +313,30 @@ impl CommandType {
         false
     }
 
+    #[inline]
     pub(crate) fn to_param_type_id(
+        &self,
+        infer: &mut Infer,
+        open_records: &mut Vec<crate::types::TypeId>,
+        any_values: &mut Vec<crate::types::TypeId>,
+    ) -> crate::types::TypeId {
+        match self {
+            CommandType::Scalar(b) => b.to_type_id(&mut infer.arena),
+            CommandType::Option(b) => {
+                let inner = b.to_type_id(&mut infer.arena);
+                infer.arena.intern_option(inner)
+            }
+            CommandType::Any => {
+                let ty = infer.fresh_id();
+                any_values.push(ty);
+                ty
+            }
+            _ => self.to_param_type_id_compound(infer, open_records, any_values),
+        }
+    }
+
+    #[inline(never)]
+    fn to_param_type_id_compound(
         &self,
         infer: &mut Infer,
         open_records: &mut Vec<crate::types::TypeId>,
@@ -381,7 +434,21 @@ impl CommandType {
         built.pop().expect("root param type")
     }
 
+    #[inline]
     pub(crate) fn to_type_id(&self, arena: &mut crate::types::TypeArena) -> crate::types::TypeId {
+        match self {
+            CommandType::Scalar(b) => b.to_type_id(arena),
+            CommandType::Option(b) => {
+                let inner = b.to_type_id(arena);
+                arena.intern_option(inner)
+            }
+            CommandType::Any => crate::types::TypeId::UNIT,
+            _ => self.to_type_id_compound(arena),
+        }
+    }
+
+    #[inline(never)]
+    fn to_type_id_compound(&self, arena: &mut crate::types::TypeArena) -> crate::types::TypeId {
         use crate::types::{NameId, TypeId};
         enum Exit {
             List,
@@ -452,7 +519,20 @@ impl CommandType {
         built.pop().expect("root command type")
     }
 
+    #[inline]
     pub fn matches_value(&self, v: &Value) -> bool {
+        match (self, v) {
+            (CommandType::Scalar(b), val) => b.matches_value(val),
+            (CommandType::Option(_), Value::Option(None)) => true,
+            (CommandType::Option(b), Value::Option(Some(inner))) => b.matches_value(inner),
+            (CommandType::Option(_), _) => false,
+            (CommandType::Any, val) => is_any_command_value(val),
+            _ => self.matches_value_compound(v),
+        }
+    }
+
+    #[inline(never)]
+    fn matches_value_compound(&self, v: &Value) -> bool {
         let mut walk: Traversal<(&CommandType, &Value), Infallible> = Traversal::new();
         walk.enter((self, v));
         while let Some(event) = walk.next() {
@@ -592,7 +672,20 @@ enum CommandCloneExit {
 }
 
 impl Clone for CommandType {
+    #[inline]
     fn clone(&self) -> Self {
+        match self {
+            CommandType::Scalar(b) => CommandType::Scalar(b.clone()),
+            CommandType::Option(b) => CommandType::Option(b.clone()),
+            CommandType::Any => CommandType::Any,
+            _ => self.clone_compound(),
+        }
+    }
+}
+
+impl CommandType {
+    #[inline(never)]
+    fn clone_compound(&self) -> Self {
         let mut walk: Traversal<&CommandType, CommandCloneExit> = Traversal::new();
         let mut built: Vec<CommandType> = Vec::new();
         walk.enter(self);
@@ -657,7 +750,21 @@ impl Clone for CommandType {
 }
 
 impl PartialEq for CommandType {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (CommandType::Scalar(x), CommandType::Scalar(y))
+            | (CommandType::Option(x), CommandType::Option(y)) => x == y,
+            (CommandType::Any, CommandType::Any) => true,
+            (CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any, _) => false,
+            _ => self.eq_compound(other),
+        }
+    }
+}
+
+impl CommandType {
+    #[inline(never)]
+    fn eq_compound(&self, other: &Self) -> bool {
         let mut walk: Traversal<(&CommandType, &CommandType), Infallible> = Traversal::new();
         walk.enter((self, other));
         while let Some(event) = walk.next() {
@@ -707,7 +814,26 @@ impl PartialEq for CommandType {
 
 impl Eq for CommandType {}
 
+#[inline]
 fn is_any_command_value(v: &Value) -> bool {
+    match v {
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::Text(_)
+        | Value::Char(_)
+        | Value::Unit
+        | Value::Option(None)
+        | Value::Set(_) => true,
+        Value::Func(_) => false,
+        #[cfg(feature = "pipe")]
+        Value::Pipe(_) => false,
+        _ => is_any_command_value_compound(v),
+    }
+}
+
+#[inline(never)]
+fn is_any_command_value_compound(v: &Value) -> bool {
     let mut walk: Traversal<&Value, Infallible> = Traversal::new();
     walk.enter(v);
     while let Some(event) = walk.next() {
@@ -1206,7 +1332,7 @@ fn try_resume_cache(
     let prev_len = snap.journal.len();
     let prefix_matches = snap.journal_lineage == Some(journal.lineage())
         || journal.entries()[..prev_len] == snap.journal.entries()[..];
-    if snap.chunks_digest != program.chunks_digest
+    if snap.chunks_digest != program.chunks_digest()
         || snap.args != args
         || journal.len() < prev_len
         || !prefix_matches
@@ -1362,7 +1488,7 @@ fn drive_vm_steps(
                                 snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
                             }
                             cache.snapshot = Some(CachedSnapshot {
-                                chunks_digest: program.chunks_digest,
+                                chunks_digest: program.chunks_digest(),
                                 args: args.to_vec(),
                                 journal: snap_journal,
                                 journal_lineage: Some(journal.lineage()),
@@ -1405,7 +1531,7 @@ fn drive_vm_steps(
                                 snap_journal.extend_from_slice(&journal.entries()[have..cmd_index]);
                             }
                             cache.snapshot = Some(CachedSnapshot {
-                                chunks_digest: program.chunks_digest,
+                                chunks_digest: program.chunks_digest(),
                                 args: args.to_vec(),
                                 journal: snap_journal,
                                 journal_lineage: Some(journal.lineage()),

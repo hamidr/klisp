@@ -101,7 +101,7 @@ klisp::macros::unwind_renames	<hashbrown::raw::RawTableInner>::rehash_in_place::
 klisp::module::collect_single_decl	klisp::module::collect_single_decl	1
 klisp::module::open_include	klisp::module::open_include	1
 klisp::signature::render::display_node	<core::fmt::Formatter>::write_fmt	1
-klisp::syntax::render::display_node	<core::fmt::Formatter>::write_fmt	1
+klisp::syntax::render::display_node::<core::fmt::Formatter>	<core::fmt::Formatter as core::fmt::Write>::write_fmt	1
 klisp::syntax::render::fmt_char::<core::fmt::Formatter>	<core::fmt::Formatter as core::fmt::Write>::write_fmt	1
 klisp::value::render::display_level	<core::fmt::Formatter>::write_fmt	1
 klisp::value::write_char	<core::fmt::Formatter>::write_fmt	1

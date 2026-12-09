@@ -1042,13 +1042,14 @@ impl Forms<'_> {
     fn next_form(&mut self) -> Result<Option<(Syntax, usize)>, Diagnostic> {
         let node = parse(&mut self.reader).map_err(|e| read_error(&e))?;
         if is_eof_node(&node, self.text) {
-            free_nodes([node]);
+            if !node.leading_discards.is_empty() {
+                free_nodes([node]);
+            }
             return Ok(None);
         }
         let end = node.span.1.ptr;
-        let result = from_node(&node, self.quotes);
-        free_nodes([node]);
-        Ok(Some((result?, end)))
+        let result = from_node(node, self.quotes)?;
+        Ok(Some((result, end)))
     }
 }
 
@@ -1193,18 +1194,65 @@ enum Level {
     Discard,
 }
 
+const INLINE_DEPTH: usize = 64;
+
 /// Nesting of open brackets, of quotes and tags still waiting for their form
 /// and of discards still waiting for the form they drop, where each level
 /// counts against `max_nesting`.
 struct FormDepth {
-    levels: Vec<Level>,
+    inline: [Level; INLINE_DEPTH],
+    inline_len: usize,
+    overflow: Vec<Level>,
     max_nesting: usize,
 }
 
 impl FormDepth {
+    fn new(max_nesting: usize) -> Self {
+        Self {
+            inline: [Level::Bracket; INLINE_DEPTH],
+            inline_len: 0,
+            overflow: Vec::new(),
+            max_nesting,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.inline_len + self.overflow.len()
+    }
+
+    #[inline]
+    fn last(&self) -> Option<Level> {
+        if let Some(&l) = self.overflow.last() {
+            Some(l)
+        } else if self.inline_len > 0 {
+            Some(self.inline[self.inline_len - 1])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<Level> {
+        if let Some(l) = self.overflow.pop() {
+            Some(l)
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline[self.inline_len])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn open(&mut self, level: Level, pos: Pos) -> Result<(), Diagnostic> {
-        self.levels.push(level);
-        if self.levels.len() > self.max_nesting {
+        if self.inline_len < INLINE_DEPTH {
+            self.inline[self.inline_len] = level;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(level);
+        }
+        if self.len() > self.max_nesting {
             return Err(Diagnostic::new(
                 format!(
                     "declaration nests forms more than {} levels deep",
@@ -1216,17 +1264,19 @@ impl FormDepth {
         Ok(())
     }
 
+    #[inline]
     fn form_done(&mut self) {
-        while self.levels.last() == Some(&Level::Prefix) {
-            self.levels.pop();
+        while self.last() == Some(Level::Prefix) {
+            self.pop();
         }
-        if self.levels.last() == Some(&Level::Discard) {
-            self.levels.pop();
+        if self.last() == Some(Level::Discard) {
+            self.pop();
         }
     }
 
+    #[inline]
     fn close_bracket(&mut self) {
-        while let Some(level) = self.levels.pop() {
+        while let Some(level) = self.pop() {
             if level == Level::Bracket {
                 break;
             }
@@ -1235,7 +1285,53 @@ impl FormDepth {
     }
 }
 
+fn fast_ascii_check_no_quotes(source: &str, max_nesting: usize) -> Option<()> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        match b {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                if depth > max_nesting {
+                    return None;
+                }
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+            }
+            b'"' => {
+                while i < bytes.len() {
+                    let sb = bytes[i];
+                    i += 1;
+                    if sb == b'\\' {
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    } else if sb == b'"' {
+                        break;
+                    }
+                }
+            }
+            b';' => {
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'\'' | b'#' | b'\\' => return None,
+            0x80..=0xff => return None,
+            _ => {}
+        }
+    }
+    Some(())
+}
+
 fn standalone_quotes(source: &str, max_nesting: usize) -> Result<Vec<(usize, Pos)>, Diagnostic> {
+    if fast_ascii_check_no_quotes(source, max_nesting).is_some() {
+        return Ok(Vec::new());
+    }
     let mut quotes = Vec::new();
     scan_levels(source, max_nesting, |run| quotes.extend_from_slice(run))?;
     Ok(quotes)
@@ -1247,10 +1343,7 @@ fn scan_levels(
     mut on_quotes: impl FnMut(&[(usize, Pos)]),
 ) -> Result<(), Diagnostic> {
     let mut scan = TokenScan::new(source);
-    let mut depth = FormDepth {
-        levels: Vec::new(),
-        max_nesting,
-    };
+    let mut depth = FormDepth::new(max_nesting);
     while let Some((idx, c, pos)) = scan.bump() {
         match c {
             '"' => {
@@ -1298,7 +1391,11 @@ fn scan_levels(
     Ok(())
 }
 
+#[inline]
 fn quote_wrapped(form: Syntax, start: usize, quotes: &[QuotePrefix]) -> Syntax {
+    if quotes.is_empty() {
+        return form;
+    }
     let first = quotes.partition_point(|q| q.target < start);
     let last = quotes.partition_point(|q| q.target <= start);
     quotes[first..last].iter().rev().fold(form, |inner, q| {
@@ -1321,78 +1418,126 @@ enum NodeExit {
     },
 }
 
-fn from_node(root: &Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnostic> {
-    let mut walk: Traversal<&Node<'_>, NodeExit> = Traversal::new();
-    let mut built: Vec<Syntax> = Vec::new();
+fn drain_walk_nodes<'e>(walk: &mut Traversal<Node<'e>, NodeExit>) {
+    let mut rem = Vec::new();
+    while let Some(event) = walk.next() {
+        if let Event::Enter(n) = event {
+            rem.push(n);
+        }
+    }
+    if !rem.is_empty() {
+        free_nodes(rem);
+    }
+}
+
+fn from_node(root: Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnostic> {
+    let mut walk: Traversal<Node<'_>, NodeExit> = Traversal::with_capacity(16);
+    let mut built: Vec<Syntax> = Vec::with_capacity(16);
     walk.enter(root);
     while let Some(event) = walk.next() {
         match event {
-            Event::Enter(node) => {
+            Event::Enter(mut node) => {
                 let pos = pos_of(node.span);
                 let start = node.span.0.ptr;
                 let end = node.span.1.ptr;
-                let leaf = match &node.kind {
+                if !node.leading_discards.is_empty() {
+                    let discards = std::mem::take(&mut node.leading_discards);
+                    free_nodes(discards.into_iter().map(|d| d.0));
+                }
+                let leaf = match &mut node.kind {
                     NodeKind::Int(n) => Some(SyntaxKind::Int(*n)),
                     NodeKind::Double(x) => Some(SyntaxKind::Float(x.0)),
                     NodeKind::Bool(b) => Some(SyntaxKind::Bool(*b)),
                     NodeKind::Char(c) => Some(SyntaxKind::Char(*c)),
-                    NodeKind::Str(s) => Some(SyntaxKind::Str(Arc::from(
-                        unescape_str(s).map_err(|msg| Diagnostic::new(msg, pos))?,
-                    ))),
+                    NodeKind::Str(s) => match unescape_str(s) {
+                        Ok(u) => Some(SyntaxKind::Str(Arc::from(u))),
+                        Err(msg) => {
+                            drain_walk_nodes(&mut walk);
+                            return Err(Diagnostic::new(msg, pos));
+                        }
+                    },
                     NodeKind::Symbol("unit") => Some(SyntaxKind::Unit),
                     NodeKind::Symbol(s) => Some(SyntaxKind::Symbol(Arc::from(*s))),
                     NodeKind::Key(k) => Some(SyntaxKind::Key(Arc::from(*k))),
                     NodeKind::Nil => Some(SyntaxKind::Nil),
-                    NodeKind::List(children, _) if children.is_empty() => {
-                        Some(SyntaxKind::List(Vec::new()))
+                    NodeKind::List(children, trailing) => {
+                        if !trailing.is_empty() {
+                            let t = std::mem::take(trailing);
+                            free_nodes(t.into_iter().map(|d| d.0));
+                        }
+                        if children.is_empty() {
+                            Some(SyntaxKind::List(Vec::new()))
+                        } else {
+                            let items = std::mem::take(children);
+                            walk.exit(NodeExit::Seq {
+                                kind: SeqKind::List,
+                                len: items.len(),
+                                pos,
+                                span: start..end,
+                            });
+                            walk.enter_all(items);
+                            None
+                        }
                     }
-                    NodeKind::Vector(children, _) if children.is_empty() => {
-                        Some(SyntaxKind::Vector(Vec::new()))
+                    NodeKind::Vector(children, trailing) => {
+                        if !trailing.is_empty() {
+                            let t = std::mem::take(trailing);
+                            free_nodes(t.into_iter().map(|d| d.0));
+                        }
+                        if children.is_empty() {
+                            Some(SyntaxKind::Vector(Vec::new()))
+                        } else {
+                            let items = std::mem::take(children);
+                            walk.exit(NodeExit::Seq {
+                                kind: SeqKind::Vector,
+                                len: items.len(),
+                                pos,
+                                span: start..end,
+                            });
+                            walk.enter_all(items);
+                            None
+                        }
                     }
-                    NodeKind::Set(children, _) if children.is_empty() => {
-                        Some(SyntaxKind::Set(Vec::new()))
+                    NodeKind::Set(children, trailing) => {
+                        if !trailing.is_empty() {
+                            let t = std::mem::take(trailing);
+                            free_nodes(t.into_iter().map(|d| d.0));
+                        }
+                        if children.is_empty() {
+                            Some(SyntaxKind::Set(Vec::new()))
+                        } else {
+                            let items = std::mem::take(children);
+                            walk.exit(NodeExit::Seq {
+                                kind: SeqKind::Set,
+                                len: items.len(),
+                                pos,
+                                span: start..end,
+                            });
+                            walk.enter_all(items);
+                            None
+                        }
                     }
-                    NodeKind::Map(entries, _) if entries.is_empty() => {
-                        Some(SyntaxKind::Map(Vec::new()))
+                    NodeKind::Map(entries, trailing) => {
+                        if !trailing.is_empty() {
+                            let t = std::mem::take(trailing);
+                            free_nodes(t.into_iter().map(|d| d.0));
+                        }
+                        if entries.is_empty() {
+                            Some(SyntaxKind::Map(Vec::new()))
+                        } else {
+                            let pairs = std::mem::take(entries);
+                            walk.exit(NodeExit::Map {
+                                pairs: pairs.len(),
+                                pos,
+                                span: start..end,
+                            });
+                            walk.enter_all(pairs.into_iter().flat_map(|(k, v)| [k, v]));
+                            None
+                        }
                     }
-                    NodeKind::List(children, _) => {
-                        walk.exit(NodeExit::Seq {
-                            kind: SeqKind::List,
-                            len: children.len(),
-                            pos,
-                            span: start..end,
-                        });
-                        walk.enter_all(children.iter());
-                        None
-                    }
-                    NodeKind::Vector(children, _) => {
-                        walk.exit(NodeExit::Seq {
-                            kind: SeqKind::Vector,
-                            len: children.len(),
-                            pos,
-                            span: start..end,
-                        });
-                        walk.enter_all(children.iter());
-                        None
-                    }
-                    NodeKind::Set(children, _) => {
-                        walk.exit(NodeExit::Seq {
-                            kind: SeqKind::Set,
-                            len: children.len(),
-                            pos,
-                            span: start..end,
-                        });
-                        walk.enter_all(children.iter());
-                        None
-                    }
-                    NodeKind::Map(entries, _) => {
-                        walk.exit(NodeExit::Map {
-                            pairs: entries.len(),
-                            pos,
-                            span: start..end,
-                        });
-                        walk.enter_all(entries.iter().flat_map(|(k, v)| [k, v]));
-                        None
+                    NodeKind::Tagged(_, _, _) => {
+                        free_nodes([node]);
+                        Some(SyntaxKind::Unsupported)
                     }
                     _ => Some(SyntaxKind::Unsupported),
                 };
@@ -1432,19 +1577,27 @@ fn from_node(root: &Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnost
     Ok(built.pop().expect("root syntax"))
 }
 
+#[inline]
+fn is_ascii_ws_only(s: &str) -> bool {
+    s.bytes()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b','))
+}
+
 /// Parses exactly one klisp s-expression form from `source` under `limits`
 /// without macro expansion or evaluation.
 pub fn parse_form(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnostic> {
     let input = ReaderInput::new(source, limits)?;
     let mut forms = input.forms();
-    let Some((form, _)) = forms.next_form()? else {
+    let Some((form, end)) = forms.next_form()? else {
         return Err(Diagnostic::unplaced("the declaration is empty"));
     };
-    if let Some((next, _)) = forms.next_form()? {
-        return Err(Diagnostic::new(
-            "a declaration is exactly one form; this starts a second one",
-            next.pos,
-        ));
+    if !is_ascii_ws_only(&input.text[end..]) {
+        if let Some((next, _)) = forms.next_form()? {
+            return Err(Diagnostic::new(
+                "a declaration is exactly one form; this starts a second one",
+                next.pos,
+            ));
+        }
     }
     Ok(form)
 }
@@ -1472,8 +1625,8 @@ pub(crate) fn parse_declaration_forms_with(
     let input = ReaderInput::new(source, limits)?;
     let mut forms = input.forms();
     let mut defs = Vec::new();
-    let body = loop {
-        let Some((form, _)) = forms.next_form()? else {
+    let (body, end) = loop {
+        let Some((form, end)) = forms.next_form()? else {
             if defs.is_empty() {
                 return Err(Diagnostic::unplaced("the declaration is empty"));
             }
@@ -1490,14 +1643,16 @@ pub(crate) fn parse_declaration_forms_with(
             }
             defs.push(form);
         } else {
-            break form;
+            break (form, end);
         }
     };
-    if let Some((next, _)) = forms.next_form()? {
-        return Err(Diagnostic::new(
-            "a declaration is exactly one form; this starts a second one",
-            next.pos,
-        ));
+    if !is_ascii_ws_only(&input.text[end..]) {
+        if let Some((next, _)) = forms.next_form()? {
+            return Err(Diagnostic::new(
+                "a declaration is exactly one form; this starts a second one",
+                next.pos,
+            ));
+        }
     }
     Ok((defs, body))
 }
@@ -1505,7 +1660,13 @@ pub(crate) fn parse_declaration_forms_with(
 /// Formats a parsed [`Syntax`] form into its canonical klisp text (the same
 /// representation produced by `(syntax/text ...)`).
 pub fn format_syntax(node: &Syntax) -> String {
-    node.to_string()
+    format_syntax_with_capacity(node, 0)
+}
+
+pub(crate) fn format_syntax_with_capacity(node: &Syntax, cap: usize) -> String {
+    let mut out = String::with_capacity(cap);
+    let _ = render::write_syntax(node, &mut out);
+    out
 }
 
 #[cfg(test)]

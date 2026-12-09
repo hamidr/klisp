@@ -440,6 +440,19 @@ impl IrArena {
         }
     }
 
+    pub(crate) fn with_small_cap() -> Self {
+        Self {
+            strings: Vec::with_capacity(8),
+            str_buckets: vec![EMPTY_BUCKET; 16],
+            exprs: Vec::with_capacity(16),
+            expr_pos: Vec::with_capacity(16),
+            expr_pool: Vec::with_capacity(16),
+            lambdas: Vec::with_capacity(2),
+            params: Vec::with_capacity(4),
+            ..Self::new()
+        }
+    }
+
     pub(crate) fn intern_str(&mut self, s: &str) -> StrId {
         if self.str_buckets.is_empty() {
             self.str_buckets = vec![EMPTY_BUCKET; 16];

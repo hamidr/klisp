@@ -282,7 +282,7 @@ pub(crate) fn expand_reserving<'a>(
     limits: ExpansionLimits,
 ) -> Result<Syntax, Diagnostic> {
     let prelude_macros = &prelude_macros.defs;
-    let mut user_macros = HashMap::new();
+    let mut user_macros: Option<HashMap<Arc<str>, MacroDef>> = None;
     for (source, diag_source, item) in local_defs {
         let mut def = parse_defsyntax(item, false).map_err(|d| {
             if let Some(src) = diag_source {
@@ -293,11 +293,26 @@ pub(crate) fn expand_reserving<'a>(
         })?;
         def.user_source = Some(Arc::from(source));
         def.diag_source = diag_source.map(Arc::from);
-        user_macros.insert(Arc::clone(&def.name), def);
+        user_macros
+            .get_or_insert_with(HashMap::new)
+            .insert(Arc::clone(&def.name), def);
     }
-    if prelude_macros.is_empty() && user_macros.is_empty() {
+    if prelude_macros.is_empty() && user_macros.is_none() {
         return Ok(form);
     }
+    if !needs_expansion(
+        &form,
+        prelude_macros,
+        user_macros.as_ref(),
+        limits.max_nesting,
+    ) {
+        return Ok(form);
+    }
+    #[allow(clippy::manual_unwrap_or_default)]
+    let user_macros = match user_macros {
+        Some(m) => m,
+        None => HashMap::new(),
+    };
     let mut used_names = HashSet::new();
     collect_symbols(&form, &mut used_names);
     let mut state = Expander {
@@ -314,6 +329,121 @@ pub(crate) fn expand_reserving<'a>(
         used_names,
     };
     expand_root(form, &mut state)
+}
+
+fn push_scan_item<'a>(
+    item: (&'a Syntax, usize),
+    inline: &mut [(&'a Syntax, usize); 8],
+    inline_len: &mut usize,
+    overflow: &mut Vec<(&'a Syntax, usize)>,
+) {
+    if *inline_len < 8 {
+        inline[*inline_len] = item;
+        *inline_len += 1;
+    } else {
+        overflow.push(item);
+    }
+}
+
+fn needs_expansion(
+    root: &Syntax,
+    prelude_macros: &HashMap<Arc<str>, MacroDef>,
+    user_macros: Option<&HashMap<Arc<str>, MacroDef>>,
+    max_nesting: usize,
+) -> bool {
+    let mut inline: [(&Syntax, usize); 8] = [(root, 0); 8];
+    let mut inline_len = 1usize;
+    let mut overflow: Vec<(&Syntax, usize)> = Vec::new();
+    while let Some((node, nesting)) = if let Some(top) = overflow.pop() {
+        Some(top)
+    } else if inline_len > 0 {
+        inline_len -= 1;
+        Some(inline[inline_len])
+    } else {
+        None
+    } {
+        match &node.kind {
+            SyntaxKind::Quote(inner) => {
+                if nesting >= max_nesting {
+                    return true;
+                }
+                if let SyntaxKind::List(elems) = &inner.kind {
+                    for elem in elems.iter().rev() {
+                        push_scan_item(
+                            (elem, nesting + 1),
+                            &mut inline,
+                            &mut inline_len,
+                            &mut overflow,
+                        );
+                    }
+                } else {
+                    push_scan_item(
+                        (inner, nesting + 1),
+                        &mut inline,
+                        &mut inline_len,
+                        &mut overflow,
+                    );
+                }
+            }
+            SyntaxKind::List(items) => {
+                if nesting >= max_nesting {
+                    return true;
+                }
+                if let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) {
+                    if matches!(head.as_ref(), "syntax/text" | "syntax/line") {
+                        continue;
+                    }
+                    if prelude_macros.contains_key(head)
+                        || user_macros.is_some_and(|m| m.contains_key(head))
+                    {
+                        return true;
+                    }
+                }
+                for item in items.iter().rev() {
+                    push_scan_item(
+                        (item, nesting + 1),
+                        &mut inline,
+                        &mut inline_len,
+                        &mut overflow,
+                    );
+                }
+            }
+            SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+                if nesting >= max_nesting {
+                    return true;
+                }
+                for item in items.iter().rev() {
+                    push_scan_item(
+                        (item, nesting + 1),
+                        &mut inline,
+                        &mut inline_len,
+                        &mut overflow,
+                    );
+                }
+            }
+            SyntaxKind::Map(entries) => {
+                if nesting >= max_nesting {
+                    return true;
+                }
+                for (k, v) in entries.iter().rev() {
+                    push_scan_item(
+                        (v, nesting + 1),
+                        &mut inline,
+                        &mut inline_len,
+                        &mut overflow,
+                    );
+                    push_scan_item(
+                        (k, nesting + 1),
+                        &mut inline,
+                        &mut inline_len,
+                        &mut overflow,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn is_pat_var(name: &str) -> bool {

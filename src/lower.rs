@@ -2538,7 +2538,7 @@ impl<'a> Lower<'a> {
             reserved,
             permissive,
             free_symbols: permissive.then(BTreeSet::new),
-            expr_stack: Vec::new(),
+            expr_stack: Vec::with_capacity(8),
             pat_stack: Vec::new(),
             root_lambda: None,
         }
@@ -3855,7 +3855,7 @@ fn lower_form_to_ir_in(
     reserved: Reservation<'_>,
     permissive: bool,
 ) -> Res<LoweredForm> {
-    let mut ir = IrArena::new();
+    let mut ir = IrArena::with_small_cap();
     let (root, free_symbols) =
         lower_form_into_ir_inner(node, aliases, reserved, permissive, &mut ir)?;
     Ok(LoweredForm {
@@ -3893,7 +3893,7 @@ fn lower_form_into_ir_inner(
     };
     match head.as_ref() {
         "fn" => {
-            let mut stack = Vec::new();
+            let mut stack = Vec::with_capacity(16);
             if let Err(e) = lower.push_lambda_tasks(node.pos, &items[1..], false, &mut stack) {
                 *ir = lower.ir;
                 return Err(e);

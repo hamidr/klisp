@@ -44,6 +44,13 @@ impl<N, X> Traversal<N, X> {
         }
     }
 
+    /// A traversal with pre-allocated pending capacity.
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Traversal {
+            pending: Vec::with_capacity(cap),
+        }
+    }
+
     /// Schedules `node` to be entered next.
     pub(crate) fn enter(&mut self, node: N) {
         self.pending.push(Event::Enter(node));

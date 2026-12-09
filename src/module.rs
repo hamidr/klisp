@@ -741,9 +741,9 @@ fn collect_source_frames(
     let mut frames = vec![initial];
     while let Some(frame) = frames.last_mut() {
         let Some(form) = frame.forms.next() else {
-            let done = frames.pop().expect("non-empty frame stack");
+            let _done = frames.pop().expect("non-empty frame stack");
             #[cfg(feature = "include")]
-            state.active_set.remove(&done.source_name);
+            state.active_set.remove(&_done.source_name);
             continue;
         };
         let source_name = frame.source_name.as_str();
@@ -1107,8 +1107,6 @@ fn compile_collected(
         #[cfg(feature = "pipe")]
         &dialect.pipe_sources,
     ));
-    #[cfg(feature = "io")]
-    let shared_digest = crate::artifact::chunks_digest(&shared_chunks);
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
@@ -1133,7 +1131,7 @@ fn compile_collected(
                     pipe_sources: dialect.pipe_sources.clone(),
                     chunks: Arc::clone(&shared_chunks),
                     #[cfg(feature = "io")]
-                    chunks_digest: shared_digest,
+                    chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),
                 };
                 public_fns.insert(

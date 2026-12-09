@@ -1430,3 +1430,25 @@ mod stack_safety_tests {
         });
     }
 }
+
+#[test]
+fn given_tight_max_nesting_and_prelude_macro_when_expanding_let_or_fn_without_macro_calls_then_prescan_falls_back_and_accepts(
+) {
+    let dialect = crate::Dialect::new().prelude("(defsyntax dummy ([?x] ?x))");
+    let prelude = dialect.prelude_macros().expect("compile prelude");
+    let limits = ExpansionLimits {
+        max_nesting: 2,
+        ..ExpansionLimits::default()
+    };
+    let reserved = std::collections::BTreeSet::new();
+
+    for src in ["(let [x (a)] x)", "(fn [[x]] 1)"] {
+        let form = crate::parse_form(src, crate::SourceLimits::default()).expect("parse form");
+        let expanded =
+            crate::macros::expand_reserving(prelude, std::iter::empty(), &reserved, form, limits)
+                .unwrap_or_else(|d| {
+                    panic!("expected `{src}` to succeed at max_nesting=2, got: {d:?}")
+                });
+        assert_eq!(crate::format_syntax(&expanded), src);
+    }
+}

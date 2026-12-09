@@ -123,11 +123,25 @@ pub(crate) struct Program {
     pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) chunks: Arc<Vec<Chunk>>,
     #[cfg(feature = "io")]
-    pub(crate) chunks_digest: i64,
+    pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
 }
 
 impl Program {
+    #[cfg(feature = "io")]
+    pub(crate) fn chunks_digest(&self) -> i64 {
+        let cached = self
+            .chunks_digest
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cached >= 0 {
+            return cached;
+        }
+        let d = crate::artifact::chunks_digest(&self.chunks);
+        self.chunks_digest
+            .store(d, std::sync::atomic::Ordering::Relaxed);
+        d
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_single(
         name: Arc<str>,
@@ -157,8 +171,6 @@ impl Program {
             #[cfg(feature = "pipe")]
             &pipe_sources,
         );
-        #[cfg(feature = "io")]
-        let chunks_digest = crate::artifact::chunks_digest(&chunks);
         Program {
             name,
             #[cfg(feature = "io")]
@@ -167,7 +179,7 @@ impl Program {
             pipe_sources,
             chunks: Arc::new(chunks),
             #[cfg(feature = "io")]
-            chunks_digest,
+            chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
         }
     }
@@ -179,8 +191,6 @@ impl Program {
         #[cfg(feature = "io")] commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         #[cfg(feature = "pipe")] pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
     ) -> Self {
-        #[cfg(feature = "io")]
-        let chunks_digest = crate::artifact::chunks_digest(&chunks);
         Program {
             name,
             #[cfg(feature = "io")]
@@ -189,7 +199,7 @@ impl Program {
             pipe_sources: pipe_sources.into(),
             chunks,
             #[cfg(feature = "io")]
-            chunks_digest,
+            chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk,
         }
     }

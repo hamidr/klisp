@@ -564,7 +564,7 @@ pub(crate) fn compile_core_with(
     let (expanded_node, aliases) =
         expand_declaration(dialect, name, source, &dialect.reserved_names, false)?;
     let lowered = lower::lower_form_to_ir(&expanded_node, &aliases, reservation)?;
-    let expanded = syntax::format_syntax(&expanded_node);
+    let expanded = syntax::format_syntax_with_capacity(&expanded_node, source.len());
     let inferred = typer::check_lambda_with_limits(
         &lowered.ir,
         &aliases,

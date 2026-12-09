@@ -364,8 +364,7 @@ fn given_clojure_reader_nodes_nested_100000_deep_when_converted_with_from_node_o
         let tree = (0..DEEP).fold(reader_node(NodeKind::Int(1)), |inner, level| {
             wrap_reader_node(NODE_CONTAINERS[level % NODE_CONTAINERS.len()], inner)
         });
-        let converted = from_node(&tree, &[]);
-        crate::stored_text::free_nodes([tree]);
+        let converted = from_node(tree, &[]);
         let expected = nested(DEEP, leaf_int(1), |level| {
             to_syntax_kind(NODE_CONTAINERS[level % NODE_CONTAINERS.len()])
         });
@@ -383,8 +382,7 @@ fn given_deep_reader_node_with_invalid_escape_at_leaf_when_converted_on_a_256_ki
         let tree = (0..DEEP).fold(bad_leaf, |inner, level| {
             wrap_reader_node(NODE_CONTAINERS[level % NODE_CONTAINERS.len()], inner)
         });
-        let converted = from_node(&tree, &[]);
-        crate::stored_text::free_nodes([tree]);
+        let converted = from_node(tree, &[]);
         converted.is_err()
     });
     assert!(is_err);

@@ -146,6 +146,13 @@ impl Scheme {
             ty,
         }
     }
+
+    #[inline]
+    fn is_mono(&self) -> bool {
+        self.quantified.is_empty()
+            && self.quantified_effects.is_empty()
+            && self.constraints.is_empty()
+    }
 }
 
 struct ClassConstraint {
@@ -177,16 +184,25 @@ enum EffectSite {
     PartialCall(ExprId),
 }
 
+#[derive(Clone, Copy)]
+enum EnvSlot {
+    Empty,
+    Mono(TypeId),
+    Poly(u32),
+}
+
 struct Env {
-    slots: Vec<Option<Scheme>>,
-    trail: Vec<(usize, Option<Scheme>)>,
+    slots: Vec<EnvSlot>,
+    trail: Vec<(usize, EnvSlot)>,
+    polys: Vec<Scheme>,
 }
 
 impl Env {
     fn new(str_count: usize) -> Self {
         Self {
-            slots: vec![None; str_count * 3],
+            slots: vec![EnvSlot::Empty; str_count * 3],
             trail: Vec::new(),
+            polys: Vec::new(),
         }
     }
 
@@ -206,19 +222,41 @@ impl Env {
     }
 
     #[inline]
-    fn bind(&mut self, name: StrId, origin: SymbolOrigin, scheme: Scheme) {
+    fn bind_slot(&mut self, name: StrId, origin: SymbolOrigin, slot: EnvSlot) {
         let idx = Self::slot_idx(name, origin);
         if idx >= self.slots.len() {
-            self.slots.resize(idx + 1, None);
+            self.slots.resize(idx + 1, EnvSlot::Empty);
         }
-        let prev = self.slots[idx].replace(scheme);
+        let prev = std::mem::replace(&mut self.slots[idx], slot);
         self.trail.push((idx, prev));
     }
 
     #[inline]
-    fn get(&self, name: StrId, origin: SymbolOrigin) -> Option<&Scheme> {
+    fn bind_mono(&mut self, name: StrId, origin: SymbolOrigin, ty: TypeId) {
+        self.bind_slot(name, origin, EnvSlot::Mono(ty));
+    }
+
+    #[inline]
+    fn bind(&mut self, name: StrId, origin: SymbolOrigin, scheme: Scheme) {
+        let slot = if scheme.is_mono() {
+            EnvSlot::Mono(scheme.ty)
+        } else {
+            let pid = u32::try_from(self.polys.len()).expect("poly scheme overflow");
+            self.polys.push(scheme);
+            EnvSlot::Poly(pid)
+        };
+        self.bind_slot(name, origin, slot);
+    }
+
+    #[inline]
+    fn get_slot(&self, name: StrId, origin: SymbolOrigin) -> EnvSlot {
         let idx = Self::slot_idx(name, origin);
-        self.slots.get(idx).and_then(|s| s.as_ref())
+        self.slots.get(idx).copied().unwrap_or(EnvSlot::Empty)
+    }
+
+    #[inline]
+    fn contains(&self, name: StrId, origin: SymbolOrigin) -> bool {
+        !matches!(self.get_slot(name, origin), EnvSlot::Empty)
     }
 
     #[inline]
@@ -914,8 +952,16 @@ impl Checker<'_> {
         let mut out = BTreeSet::new();
         let slot_len = self.env.slots.len();
         for i in 0..slot_len {
-            if let Some(scheme) = self.env.slots[i].clone() {
-                self.scheme_free_vars(&scheme, &mut out);
+            match self.env.slots[i] {
+                EnvSlot::Empty => {}
+                EnvSlot::Mono(ty) => {
+                    let rty = self.infer.resolve_id(ty);
+                    self.infer.arena.free_vars_id(rty, &mut out);
+                }
+                EnvSlot::Poly(pid) => {
+                    let scheme = self.env.polys[pid as usize].clone();
+                    self.scheme_free_vars(&scheme, &mut out);
+                }
             }
         }
         let rself = self.infer.resolve_id(self.self_ty);
@@ -1050,8 +1096,16 @@ impl Checker<'_> {
         let mut out = BTreeSet::new();
         let slot_len = self.env.slots.len();
         for i in 0..slot_len {
-            if let Some(scheme) = self.env.slots[i].clone() {
-                self.scheme_free_effect_vars(&scheme, &mut out);
+            match self.env.slots[i] {
+                EnvSlot::Empty => {}
+                EnvSlot::Mono(ty) => {
+                    let rty = self.infer.resolve_id(ty);
+                    self.infer.arena.free_effect_vars_id(rty, &mut out);
+                }
+                EnvSlot::Poly(pid) => {
+                    let scheme = self.env.polys[pid as usize].clone();
+                    self.scheme_free_effect_vars(&scheme, &mut out);
+                }
             }
         }
         let rself = self.infer.resolve_id(self.self_ty);
@@ -1280,6 +1334,9 @@ impl Checker<'_> {
         let mut partials = BTreeSet::new();
         let sites = std::mem::take(&mut self.lambda_effs);
         for (site, eff) in sites {
+            if eff == EffectRowId::PURE {
+                continue;
+            }
             let resolved_id = self.infer.resolve_effect_row_id(eff);
             let row = self.infer.arena.effect_row(resolved_id);
             if row.io || !row.fails.is_empty() {
@@ -1551,9 +1608,32 @@ impl Checker<'_> {
     }
 
     fn settle(&mut self) -> Result<(), TypeError> {
+        let all = std::mem::take(&mut self.constraints);
+        if all.is_empty() {
+            return Ok(());
+        }
+        if !all.iter().any(|c| matches!(c, Constraint::Partial(_))) {
+            #[cfg(feature = "io")]
+            let mut deferred = Vec::new();
+            for c in all {
+                if let Constraint::Class(cl) = c {
+                    #[cfg(feature = "io")]
+                    if matches!(cl.want, Want::BoundaryRecord | Want::AnyCommandValue) {
+                        deferred.push(cl);
+                        continue;
+                    }
+                    self.settle_class(cl)?;
+                }
+            }
+            #[cfg(feature = "io")]
+            for cl in deferred {
+                self.settle_class(cl)?;
+            }
+            return Ok(());
+        }
         let mut partials = Vec::new();
         let mut classes = Vec::new();
-        for c in std::mem::take(&mut self.constraints) {
+        for c in all {
             match c {
                 Constraint::Partial(p) => partials.push(p),
                 Constraint::Class(cl) => classes.push(cl),
@@ -1800,8 +1880,8 @@ impl Checker<'_> {
     }
 
     fn infer_lambda(&mut self, lam_id: LambdaId) -> Result<TypeId, TypeError> {
-        let mut stack = Vec::new();
-        let mut vals = Vec::new();
+        let mut stack = Vec::with_capacity(16);
+        let mut vals = Vec::with_capacity(8);
         self.push_lambda_frame(
             lam_id,
             #[cfg(feature = "modules")]
@@ -1841,14 +1921,14 @@ impl Checker<'_> {
         #[cfg(feature = "modules")]
         let sig_check = if let Some((sig_params, sig_ret, sig_eff)) = sig {
             for (p, st) in ir_params.iter().zip(sig_params) {
-                self.env.bind(p.name, p.origin, Scheme::mono(st));
+                self.env.bind_mono(p.name, p.origin, st);
                 params.push(st);
             }
             Some(LambdaSigCheck { sig_ret, sig_eff })
         } else {
             for p in ir_params {
                 let t = self.infer.fresh_id();
-                self.env.bind(p.name, p.origin, Scheme::mono(t));
+                self.env.bind_mono(p.name, p.origin, t);
                 params.push(t);
             }
             None
@@ -1856,7 +1936,7 @@ impl Checker<'_> {
         #[cfg(not(feature = "modules"))]
         for p in ir_params {
             let t = self.infer.fresh_id();
-            self.env.bind(p.name, p.origin, Scheme::mono(t));
+            self.env.bind_mono(p.name, p.origin, t);
             params.push(t);
         }
         self.recur_targets.push(RecurTarget {
@@ -3063,7 +3143,7 @@ impl Checker<'_> {
                         PatNode::Wild => vals.push(self.infer.fresh_id()),
                         PatNode::Var(name, origin) => {
                             let t = self.infer.fresh_id();
-                            self.env.bind(name, origin, Scheme::mono(t));
+                            self.env.bind_mono(name, origin, t);
                             vals.push(t);
                         }
                         PatNode::Int(_) => vals.push(TypeId::INT),
@@ -3214,8 +3294,13 @@ impl Checker<'_> {
     }
 
     fn var(&mut self, name: StrId, origin: SymbolOrigin, pos: Pos) -> Result<TypeId, TypeError> {
-        if let Some(scheme) = self.env.get(name, origin).cloned() {
-            return Ok(self.instantiate(&scheme, pos));
+        match self.env.get_slot(name, origin) {
+            EnvSlot::Empty => {}
+            EnvSlot::Mono(ty) => return Ok(ty),
+            EnvSlot::Poly(pid) => {
+                let scheme = self.env.polys[pid as usize].clone();
+                return Ok(self.instantiate(&scheme, pos));
+            }
         }
         let name_str = self.ir.str(name);
         if origin != SymbolOrigin::Prelude {
@@ -3872,7 +3957,7 @@ impl Checker<'_> {
     }
 
     fn is_shadowed_for(&self, name: StrId, origin: SymbolOrigin) -> bool {
-        if self.env.get(name, origin).is_some() {
+        if self.env.contains(name, origin) {
             return true;
         }
         if origin == SymbolOrigin::Prelude {

@@ -265,7 +265,23 @@ enum BoundaryCloneExit {
 }
 
 impl Clone for BoundaryType {
+    #[inline]
     fn clone(&self) -> Self {
+        match self {
+            BoundaryType::Int => BoundaryType::Int,
+            BoundaryType::Float => BoundaryType::Float,
+            BoundaryType::Bool => BoundaryType::Bool,
+            BoundaryType::Text => BoundaryType::Text,
+            BoundaryType::Unit => BoundaryType::Unit,
+            BoundaryType::Set(k) => BoundaryType::Set(*k),
+            _ => self.clone_compound(),
+        }
+    }
+}
+
+impl BoundaryType {
+    #[inline(never)]
+    fn clone_compound(&self) -> Self {
         let mut walk: Traversal<&BoundaryType, BoundaryCloneExit> = Traversal::new();
         let mut built: Vec<BoundaryType> = Vec::new();
         walk.enter(self);
@@ -375,7 +391,32 @@ impl Clone for BoundaryType {
 }
 
 impl PartialEq for BoundaryType {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (BoundaryType::Int, BoundaryType::Int)
+            | (BoundaryType::Float, BoundaryType::Float)
+            | (BoundaryType::Bool, BoundaryType::Bool)
+            | (BoundaryType::Text, BoundaryType::Text)
+            | (BoundaryType::Unit, BoundaryType::Unit) => true,
+            (BoundaryType::Set(x), BoundaryType::Set(y)) => x == y,
+            (
+                BoundaryType::Int
+                | BoundaryType::Float
+                | BoundaryType::Bool
+                | BoundaryType::Text
+                | BoundaryType::Unit
+                | BoundaryType::Set(_),
+                _,
+            ) => false,
+            _ => self.eq_compound(other),
+        }
+    }
+}
+
+impl BoundaryType {
+    #[inline(never)]
+    fn eq_compound(&self, other: &Self) -> bool {
         let mut walk: Traversal<(&BoundaryType, &BoundaryType), Infallible> = Traversal::new();
         walk.enter((self, other));
         while let Some(event) = walk.next() {
@@ -463,7 +504,24 @@ fn is_boundary_key(key: &Key) -> bool {
     matches!(key, Key::Int(_) | Key::Bool(_) | Key::Text(_))
 }
 
+#[inline]
 pub(crate) fn is_boundary_value(v: &Value) -> bool {
+    match v {
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::Text(_)
+        | Value::Unit
+        | Value::Option(None) => true,
+        Value::Char(_) | Value::Func(_) => false,
+        #[cfg(feature = "pipe")]
+        Value::Pipe(_) => false,
+        _ => is_boundary_value_compound(v),
+    }
+}
+
+#[inline(never)]
+fn is_boundary_value_compound(v: &Value) -> bool {
     let mut walk: Traversal<&Value, Infallible> = Traversal::new();
     walk.enter(v);
     while let Some(event) = walk.next() {
@@ -651,7 +709,23 @@ impl BoundaryType {
     }
 
     /// Returns `true` if this boundary type is or contains a `(pipe T)` type.
+    #[inline]
     pub fn contains_pipe(&self) -> bool {
+        match self {
+            BoundaryType::Int
+            | BoundaryType::Float
+            | BoundaryType::Bool
+            | BoundaryType::Text
+            | BoundaryType::Unit
+            | BoundaryType::Set(_) => false,
+            #[cfg(feature = "pipe")]
+            BoundaryType::Pipe(_) => true,
+            _ => self.contains_pipe_compound(),
+        }
+    }
+
+    #[inline(never)]
+    fn contains_pipe_compound(&self) -> bool {
         let mut walk: Traversal<&BoundaryType, Infallible> = Traversal::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
@@ -683,7 +757,22 @@ impl BoundaryType {
         false
     }
 
+    #[inline]
     pub(crate) fn contains_open_record(&self) -> bool {
+        match self {
+            BoundaryType::Int
+            | BoundaryType::Float
+            | BoundaryType::Bool
+            | BoundaryType::Text
+            | BoundaryType::Unit
+            | BoundaryType::Set(_) => false,
+            BoundaryType::OpenRecord(_) => true,
+            _ => self.contains_open_record_compound(),
+        }
+    }
+
+    #[inline(never)]
+    fn contains_open_record_compound(&self) -> bool {
         let mut walk: Traversal<&BoundaryType, Infallible> = Traversal::new();
         walk.enter(self);
         while let Some(event) = walk.next() {
@@ -715,7 +804,31 @@ impl BoundaryType {
     }
 
     /// Returns whether runtime value `v` conforms to this boundary type.
+    #[inline]
     pub fn matches_value(&self, v: &Value) -> bool {
+        match (self, v) {
+            (BoundaryType::Int, Value::Int(_))
+            | (BoundaryType::Float, Value::Float(_))
+            | (BoundaryType::Bool, Value::Bool(_))
+            | (BoundaryType::Text, Value::Text(_))
+            | (BoundaryType::Unit, Value::Unit)
+            | (BoundaryType::Option(_), Value::Option(None)) => true,
+            #[cfg(feature = "pipe")]
+            (BoundaryType::Pipe(_), Value::Pipe(_)) => true,
+            (
+                BoundaryType::Int
+                | BoundaryType::Float
+                | BoundaryType::Bool
+                | BoundaryType::Text
+                | BoundaryType::Unit,
+                _,
+            ) => false,
+            _ => self.matches_value_compound(v),
+        }
+    }
+
+    #[inline(never)]
+    fn matches_value_compound(&self, v: &Value) -> bool {
         let mut walk: Traversal<(&BoundaryType, &Value), Infallible> = Traversal::new();
         walk.enter((self, v));
         while let Some(event) = walk.next() {
@@ -801,7 +914,22 @@ impl BoundaryType {
     }
 
     #[cfg(feature = "io")]
+    #[inline]
     pub(crate) fn to_type_id(&self, arena: &mut TypeArena) -> TypeId {
+        match self {
+            BoundaryType::Int => TypeId::INT,
+            BoundaryType::Float => TypeId::FLOAT,
+            BoundaryType::Bool => TypeId::BOOL,
+            BoundaryType::Text => TypeId::TEXT,
+            BoundaryType::Unit => TypeId::UNIT,
+            BoundaryType::Set(k) => arena.intern_set(k.to_type_id()),
+            _ => self.to_type_id_compound(arena),
+        }
+    }
+
+    #[cfg(feature = "io")]
+    #[inline(never)]
+    fn to_type_id_compound(&self, arena: &mut TypeArena) -> TypeId {
         enum Exit {
             Option,
             List,
@@ -919,7 +1047,26 @@ impl BoundaryType {
         built.pop().expect("root type")
     }
 
+    #[inline]
     fn from_type_id(
+        arena: &TypeArena,
+        root: TypeId,
+        pos: Position,
+    ) -> Result<BoundaryType, BoundaryReject> {
+        match arena.node(root) {
+            TypeNode::Int => return Ok(BoundaryType::Int),
+            TypeNode::Float => return Ok(BoundaryType::Float),
+            TypeNode::Bool => return Ok(BoundaryType::Bool),
+            TypeNode::Text => return Ok(BoundaryType::Text),
+            TypeNode::Unit => return Ok(BoundaryType::Unit),
+            TypeNode::Var(_) => return Err(BoundaryReject::Open),
+            _ => {}
+        }
+        Self::from_type_id_compound(arena, root, pos)
+    }
+
+    #[inline(never)]
+    fn from_type_id_compound(
         arena: &TypeArena,
         root: TypeId,
         pos: Position,
@@ -1199,6 +1346,18 @@ fn count_signature_nodes(
     Ok(total)
 }
 
+#[inline]
+fn scalar_boundary_type(node: TypeNode) -> Option<BoundaryType> {
+    match node {
+        TypeNode::Int => Some(BoundaryType::Int),
+        TypeNode::Float => Some(BoundaryType::Float),
+        TypeNode::Bool => Some(BoundaryType::Bool),
+        TypeNode::Text => Some(BoundaryType::Text),
+        TypeNode::Unit => Some(BoundaryType::Unit),
+        _ => None,
+    }
+}
+
 pub(crate) fn from_inferred(
     inferred: &Inferred,
     ir: &IrArena,
@@ -1208,6 +1367,32 @@ pub(crate) fn from_inferred(
         .arena
         .max_nodes()
         .unwrap_or(crate::types::DEFAULT_MAX_TYPE_NODES);
+    let eff_row = inferred.arena.effect_row(inferred.effects);
+    if eff_row.fails.is_empty() && inferred.params.len() < max_nodes {
+        if let Some(ret) = scalar_boundary_type(inferred.arena.node(inferred.ret)) {
+            if inferred
+                .params
+                .iter()
+                .all(|&p| scalar_boundary_type(inferred.arena.node(p)).is_some())
+            {
+                let mut params = Vec::with_capacity(inferred.params.len());
+                for &ty in &inferred.params {
+                    if let Some(bt) = scalar_boundary_type(inferred.arena.node(ty)) {
+                        params.push(bt);
+                    }
+                }
+                return Ok(Signature {
+                    params,
+                    ret,
+                    ret_optional: false,
+                    effects: Effects {
+                        io: eff_row.io,
+                        fails: Vec::new(),
+                    },
+                });
+            }
+        }
+    }
     let mut memo = vec![0usize; inferred.arena.node_count()];
     from_arena_sig_with_memo(
         &inferred.arena,

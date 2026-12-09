@@ -632,16 +632,18 @@ impl Default for TypeArena {
 
 impl TypeArena {
     pub(crate) fn new() -> Self {
+        let mut nodes = Vec::with_capacity(24);
+        nodes.extend_from_slice(&[
+            TypeNode::Int,
+            TypeNode::Float,
+            TypeNode::Bool,
+            TypeNode::Text,
+            TypeNode::Char,
+            TypeNode::Unit,
+        ]);
         TypeArena {
-            nodes: vec![
-                TypeNode::Int,
-                TypeNode::Float,
-                TypeNode::Bool,
-                TypeNode::Text,
-                TypeNode::Char,
-                TypeNode::Unit,
-            ],
-            buckets: vec![EMPTY_BUCKET; 16],
+            nodes,
+            buckets: vec![EMPTY_BUCKET; 32],
             type_pool: Vec::new(),
             field_pool: Vec::new(),
             variant_pool: Vec::new(),
@@ -3289,7 +3291,16 @@ impl Infer {
     pub(crate) fn with_max_nodes(max_nodes: usize) -> Self {
         Self {
             arena: TypeArena::with_max_nodes(max_nodes),
-            ..Self::default()
+            subst: Vec::with_capacity(16),
+            eff_subst: Vec::new(),
+            seen: Vec::new(),
+            seen_gen: 0,
+            #[cfg(feature = "modules")]
+            next_skolem: 0,
+            #[cfg(feature = "modules")]
+            rigid_rows: BTreeSet::new(),
+            #[cfg(feature = "modules")]
+            rigid_effect_rows: BTreeMap::new(),
         }
     }
 
@@ -4187,6 +4198,19 @@ impl Infer {
     }
 
     pub(crate) fn resolve_id(&mut self, root: TypeId) -> TypeId {
+        let root = self.shallow_id(root);
+        match self.arena.node(root) {
+            TypeNode::Int
+            | TypeNode::Float
+            | TypeNode::Bool
+            | TypeNode::Text
+            | TypeNode::Char
+            | TypeNode::Unit
+            | TypeNode::Var(_) => return root,
+            #[cfg(feature = "modules")]
+            TypeNode::Skolem(..) => return root,
+            _ => {}
+        }
         enum Frame {
             Enter(TypeId),
             BuildList(TypeId),
@@ -4640,6 +4664,19 @@ impl Infer {
     }
 
     pub(crate) fn occurs_id(&mut self, var: u32, root: TypeId) -> bool {
+        let root = self.shallow_id(root);
+        match self.arena.node(root) {
+            TypeNode::Int
+            | TypeNode::Float
+            | TypeNode::Bool
+            | TypeNode::Text
+            | TypeNode::Char
+            | TypeNode::Unit => return false,
+            #[cfg(feature = "modules")]
+            TypeNode::Skolem(..) => return false,
+            TypeNode::Var(other) => return other == var,
+            _ => {}
+        }
         let gen = self.next_seen_gen();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -4714,6 +4751,47 @@ impl Infer {
     }
 
     pub(crate) fn unify_id(&mut self, a: TypeId, b: TypeId) -> Result<(), UnifyError> {
+        if self.arena.exceeds_max_nodes() {
+            return Err(UnifyError::TypeBudgetExceeded);
+        }
+        let a = self.shallow_id(a);
+        let b = self.shallow_id(b);
+        if a == b {
+            return Ok(());
+        }
+        match (self.arena.node(a), self.arena.node(b)) {
+            (
+                TypeNode::Var(x),
+                TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit,
+            ) => {
+                self.subst[x as usize] = Some(b);
+                return Ok(());
+            }
+            (
+                TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit,
+                TypeNode::Var(x),
+            ) => {
+                self.subst[x as usize] = Some(a);
+                return Ok(());
+            }
+            (TypeNode::Var(x), TypeNode::Var(y)) => {
+                if x != y {
+                    self.subst[x as usize] = Some(b);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         self.run_unify_work(vec![UnifyWork::Pair(a, b)])
     }
 
