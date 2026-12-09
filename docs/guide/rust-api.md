@@ -23,24 +23,23 @@ application. For full type signatures and rustdoc comments, run
 
 ## Language names
 
-- `builtin_names()`: every builtin function name this build resolves; the
-  `pipe/` names appear only with the `pipe` feature.
+- `builtin_names()`: every builtin function name this build resolves (including
+  `pipe/*` builtins).
 - `special_forms()`: every special form this build reads by name (`fn`,
-  `let`, `if`, `match`, ... and, per feature, `def`, `deftype`, `defdata`,
-  `include`, `defsyntax`).
+  `let`, `if`, `match`, `defsyntax`, ... and, per feature, `def`, `defsig`,
+  `deftype`, `defdata`, `include`).
 - `free_symbols(dialect, source) -> Result<BTreeSet<String>, Diagnostic>`:
   discovers unbound value/function symbols referenced by a single-function
-  declaration under `dialect`. Enforces `source_limits`, `expansion_limits`
-  (`macros`), `forbid_user_macros` (`macros`), and `loader` (`include`) while
-  skipping `reserve_names`. Excludes locals, special forms, `builtin_names()`,
-  registered commands (`io`), pipe sources (`pipe`), in-scope `defdata`
-  constructors (`include`), unevaluated `syntax/text` / `syntax/line` forms,
-  and prelude-origin macro symbols (`macros`), while tolerating unresolved
-  external type hints and variant patterns and keeping self-recursive calls
-  raw.
+  declaration under `dialect`. Enforces `source_limits`, `expansion_limits`,
+  `forbid_user_macros`, and `loader` (`include`) while skipping
+  `reserve_names`. Excludes locals, special forms, `builtin_names()`,
+  registered commands, pipe sources, in-scope `defdata` constructors
+  (`include`), unevaluated `syntax/text` / `syntax/line` forms, and
+  prelude-origin macro symbols, while tolerating unresolved external type hints
+  and variant patterns and keeping self-recursive calls raw.
 
 Prelude macros are not listed there: query them from
-`Dialect::prelude_macro_names()` (`macros`).
+`Dialect::prelude_macro_names()`.
 
 ## Configuring a `Dialect`
 
@@ -115,13 +114,13 @@ limits. Builder methods:
   `defdata` `Value::Variant` values or pipe-stage failures) with
   `Journal::push_failed(command, args, value)`, and `text` failures with
   `Journal::push_error(command, args, message)`.
-- `apply_func` and `step_func` (`pipe`): invoke first-class `Func` callbacks
+- `apply_func` and `step_func`: invoke first-class `Func` callbacks
   captured inside `(pipe T)` blueprints under explicit limits.
 
 ## Thread stack size
 
-All compiler passes, stored-text codecs, and runtime/value walks (outside the
-`pipe` feature) run iteratively on bounded call stacks, enforced by the
+All compiler passes, stored-text codecs, and runtime/value walks (outside
+`pipe` runtime drivers) run iteratively on bounded call stacks, enforced by the
 call-graph gate (ADR-032). In release builds, any input within the configured
 `SourceLimits`, `TypeLimits`, fuel, and call-depth limits completes or returns
 a `Diagnostic` or `CallError` on a host thread stack of **64 KiB**

@@ -58,31 +58,28 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
 ## Crate and Workspace Structure
 
 - **`klisp`** (root crate): standalone MIT library with two runtime dependencies
-  (`clojure-reader` and `imbl`). All optional capabilities (`io`, `pipe`,
-  `macros`, `include`, `fs-loader`, `modules`) are gated by Cargo features so
-  hosts pay only for what they enable (ADR-004).
+  (`clojure-reader` and `imbl`). `io`, `pipe`, and `macros` are always included
+  in core; multi-file capabilities (`modules`, `include`, `fs-loader`) are
+  gated by Cargo features so hosts pay only for what they enable (ADR-004,
+  ADR-034).
 - **`klisp-lazyflow/`**: separate companion crate (excluded from the published
   `klisp` crate) that lowers `(pipe T)` `PipeVal` and `PipeTerminal` blueprints
   onto `lazyflow` `Pipe<Value>` streams on Tokio (ADR-009, ADR-011, ADR-014,
   ADR-030).
 - **`klisp-capi/`**: separate workspace crate exposing a C11 ABI
-  (`include/klisp.h`), header-only C++20 RAII wrapper (`include/klisp.hpp`),
-  and CMake package with `KLISP_ABI_VERSION` and panic guards (ADR-031).
+  (`include/klisp.h`), header-only C++17 RAII wrapper (`include/klisp.hpp`),
+  and CMake package with `KLISP_ABI_VERSION` and panic guards, including `io`,
+  `macros`, and `pipe` blueprints/callbacks with zero Tokio dependency
+  (ADR-031, ADR-033, ADR-034).
 - **`klisp-spec/`**: specification test runner for `.klisp` spec suites
   (ADR-023).
 
 ## Feature Boundaries
 
-- Zero features compile a single pure function (`declare` / `declare_with` ->
-  `CompiledFn::call`).
-- `io` adds `(io T)`, host `CommandSig` registration, `!` / `io/await`
-  delimited continuation snapshots, combinators, `Journal`, `IoCache`, and
-  `step` / `step_cached` / `step_batch` (ADR-001, ADR-005, ADR-008).
-- `pipe` implies `io` and adds pure `(pipe T)` stream blueprints, flat stage
-  chains (`PipeHead` + `Vec<PipeStage>`), stage fusion metadata, and bounded
-  closure invocation (`apply_func` / `step_func`) (ADR-009, ADR-011, ADR-012).
-- `macros` adds `defsyntax` pattern macros, `STANDARD_PRELUDE`
-  (`prelude/standard.klisp`), `ExpansionLimits`, `forbid_user_macros`, and
+- Core (zero features) includes pure functions (`declare` / `declare_with` ->
+  `CompiledFn::call`), `io` host commands / `Journal` / `IoCache` / `step` /
+  `step_cached` / `step_batch`, `(pipe T)` stream blueprints and `apply_func` /
+  `step_func`, and `defsyntax` pattern macros / `STANDARD_PRELUDE` (ADR-034).
   `CompiledFn::expanded()` (ADR-002, ADR-010, ADR-015).
 - `include` and `fs-loader` add `(include "name")` via host callbacks or
   root-confined filesystem loading (ADR-003).
@@ -186,7 +183,7 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | --- | --- |
 | `lib.rs` | Public API (`Dialect`, `CompiledFn`, `declare`, `declare_with`), crate re-exports, `STANDARD_PRELUDE`. |
 | `syntax.rs` | EDN reader wrapper, `SourceLimits`, `scan_balanced_form`, `inspect_form`. |
-| `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits` (`macros` feature). |
+| `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits`. |
 | `module.rs` | Multi-function `declare_module`, `Module`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`). |
 | `ast.rs` | Core `Pos`, `SymbolOrigin`, and shared AST/IR metadata types. |
 | `ir.rs` | Arena-backed core IR (`IrArena`, `ExprId`, `PatId`, `LambdaId`, `TypeHintId`) used by lowering, typing, and bytecode compilation. |
@@ -200,8 +197,8 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`, and compiler arena charging. |
 | `value.rs` | Runtime `Value` (iterative `Drop`/`Eq`/`Display`), `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
 | `traverse.rs` | Shared iterative work-list traversal helpers for bounded-stack walks. |
-| `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `BatchStepResult`, `IoCache`, `ChainLimits` (`io` feature). |
-| `journal.rs` | `Journal`, `JournalEntry`, `JournalError`, text codec (`io` feature). |
+| `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `BatchStepResult`, `IoCache`, `ChainLimits`. |
+| `journal.rs` | `Journal`, `JournalEntry`, `JournalError`, text codec. |
 | `artifact.rs` | Plain-text bytecode artifact encoder/decoder and `artifact_expanded_text`. |
 | `stored_text.rs` | Iterative, linear-time EDN reader for the subset klisp writes (artifacts, journals, IO caches, value text). |
 | `edn_codec.rs` | Shared deterministic EDN text codec used by artifacts, journals, and caches. |

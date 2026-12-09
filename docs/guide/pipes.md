@@ -1,6 +1,6 @@
 # Lazy Streams (`pipe`)
 
-Requires the `pipe` Cargo feature (which implies `io`).
+Included in core `klisp` (and `klisp-capi` / `klisp.hpp` for C/C++ hosts).
 
 klisp represents lazy streams as pure, inspectable `(pipe T)` blueprints
 (annotatable with `^(pipe T)` in `fn` / `defn` parameter and return positions

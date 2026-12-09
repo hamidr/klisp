@@ -23,8 +23,8 @@ boundary types:
   (`BoundaryType::Enum`, formatted by enum name such as `Event`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
   and `(some x)`)
-- Effect rows (`! {io}`, `! {fail E}`) on function signatures (with `io` behind the `io` feature)
-- `(pipe T)` stream blueprints (with the `pipe` feature)
+- Effect rows (`! {io}`, `! {fail E}`) on function signatures
+- `(pipe T)` stream blueprints
 
 ### Internal types
 
@@ -37,7 +37,7 @@ Inside functions and across internal helpers, klisp supports:
 - Immutable maps: `{k v}` (persistent `imbl::OrdMap`, deterministic sorted order)
 - Immutable sets: `#{k ...}` (persistent `imbl::OrdSet`, deterministic sorted order)
 - First-class functions and closures
-- Lazy stream blueprints: `(pipe T)` (with the `pipe` feature)
+- Lazy stream blueprints: `(pipe T)`
 
 ## Core forms
 
@@ -57,9 +57,9 @@ Inside functions and across internal helpers, klisp supports:
   sub-patterns).
 - `fail`, `recover`, `finally`, `?`: typed failure raising, pattern-based
   recovery, cleanup on normal/failure/option exit, and early `option` return.
-- Feature-gated top-level forms: `defsyntax` (`macros`), `def` and `defsig`
-  (`modules`), `deftype` and `defdata` (`modules` and `include`d files), and
-  `include` (`include`).
+- Core top-level forms: `defsyntax`; feature-gated top-level forms: `def` and
+  `defsig` (`modules`), `deftype` and `defdata` (`modules` and `include`d
+  files), and `include` (`include`).
 
 ## Type annotations and `deftype` aliases
 
@@ -78,7 +78,7 @@ Surface syntax after `^` matches `Signature::Display`:
     type (`int`, `bool`, or `text`)
   - `^(set K)` with the same key-type rule
   - `^[T1 T2 ...]` for fixed-arity tuples of length >= 2
-  - `^(pipe T)` (with the `pipe` feature)
+  - `^(pipe T)`
 - **Records**:
   - `^{:k1 T1 :k2 T2}` for non-empty closed records whose field types may be
     any compound type annotation (for example `^{:name text :tags (list text)}`)
@@ -500,11 +500,9 @@ assert_eq!(out.result.unwrap(), Value::Int(63));
 
 ## Effects (`fail`, `recover`, `finally`, `?`)
 
-klisp tracks three fixed effects in inferred effect rows (built into the
-zero-feature core for `fail` and `option`, with `io` added by the `io`
-feature):
+klisp tracks three fixed effects in inferred effect rows:
 
-- **`io`**: performed by calling registered host commands (`io` feature) and
+- **`io`**: performed by calling registered host commands and
   answered only by the host.
 - **`fail E`**: raised by `(fail expr)` for any boundary-typed value `E`
   (`defdata` tagged unions are recommended for structured domain errors, and

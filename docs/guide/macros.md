@@ -1,6 +1,6 @@
 # Macros and Preludes
 
-Requires the `macros` Cargo feature.
+Included in core `klisp`.
 
 klisp provides hygienic pattern macros via `defsyntax` (`?x` pattern variables
 and `...` repetition) rather than arbitrary compile-time `defmacro` code

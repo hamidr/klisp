@@ -1,7 +1,27 @@
 # Upgrading
 
-This guide lists breaking changes across `klisp` and `klisp-lazyflow` releases
-and how to migrate host code.
+This guide lists breaking changes across `klisp`, `klisp-capi`, and
+`klisp-lazyflow` releases and how to migrate host code.
+
+## Upgrading to `0.11.0`
+
+### `klisp`
+
+- **`io`, `macros`, and `pipe` promoted to core (ADR-034)**: remove `"io"`,
+  `"macros"`, and `"pipe"` from your `klisp` dependency's `features = [...]`
+  list in `Cargo.toml`. They are now always compiled with zero extra
+  dependencies. Only `"modules"`, `"include"`, and `"fs-loader"` remain
+  optional features.
+
+### `klisp-capi`
+
+- **ABI version bumped to `11`**: `KLISP_ABI_VERSION` is now `11`.
+- **`io`, `macros`, and `pipe` always enabled (ADR-033, ADR-034)**:
+  `KLISP_FEATURE_IO`, `KLISP_FEATURE_MACROS`, and `KLISP_FEATURE_PIPE` (and
+  their `KLISP_FEATURE_BIT_*` constants) are removed because those APIs are
+  always present in default builds. Remove `#ifdef KLISP_FEATURE_IO`,
+  `KLISP_FEATURE_MACROS`, and `KLISP_FEATURE_PIPE` guards from host C/C++ code
+  and drop `io`/`macros`/`pipe` from `KLISP_FEATURES` in CMake.
 
 ## Upgrading to `0.10.0`
 

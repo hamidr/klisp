@@ -1,6 +1,6 @@
 # Host-Controlled IO
 
-Requires the `io` Cargo feature.
+Included in core `klisp`.
 
 In klisp, scripts never perform ambient IO. Calling a registered host command
 introduces the `io` effect into the function's effect row and suspends the VM
