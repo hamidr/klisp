@@ -3138,4 +3138,99 @@ mod stack_safe_bytecode_tests {
         let v = compile_and_run_single(&ir, root, vec![]);
         assert_eq!(v, Value::Int(7));
     }
+
+    #[test]
+    fn given_partial_wrapper_exceeding_local_slot_limit_when_compiled_then_returns_diagnostic() {
+        let pos = Pos { line: 3, col: 5 };
+        let mut ir = IrArena::new();
+        let partial_head = ir.intern_str("partial");
+        let f_name = ir.intern_str("f");
+        let head = ir.push_expr(ExprNode::Var(partial_head, SymbolOrigin::User), pos);
+        let callee = ir.push_expr(ExprNode::Var(f_name, SymbolOrigin::User), pos);
+        let arg = ir.push_expr(ExprNode::Int(1), pos);
+        let (args_start, args_len) = ir.push_expr_slice(&[head, callee, arg]);
+        let call_id = ir.push_expr(
+            ExprNode::Call {
+                args_start,
+                args_len,
+            },
+            pos,
+        );
+        let root = ir.push_lambda(LambdaNode {
+            params_start: 0,
+            params_len: 0,
+            body: call_id,
+            ret_hint: None,
+            pos,
+        });
+        let mut partial_arities = PartialArities::new();
+        partial_arities.insert(call_id, u16::MAX - 1);
+        let err = compile_functions(
+            &ir,
+            &[(Arc::from("partial_overflow"), root)],
+            &partial_arities,
+            &RecoverPatTypes::new(),
+            &EffectfulLambdas::new(),
+            &EffectfulPartials::new(),
+            #[cfg(feature = "io")]
+            &[],
+            #[cfg(feature = "pipe")]
+            &[],
+        )
+        .expect_err("partial wrapper needing 65,536 local slots must be refused");
+        assert!(
+            err.message.contains("local slots"),
+            "unexpected diagnostic: {}",
+            err.message
+        );
+        assert_eq!(err.pos, Some(pos));
+    }
+
+    #[test]
+    fn given_partial_wrapper_at_exact_local_slot_limit_when_compiled_then_succeeds() {
+        let pos = Pos { line: 1, col: 1 };
+        let mut ir = IrArena::new();
+        let partial_head = ir.intern_str("partial");
+        let f_name = ir.intern_str("f");
+        let head = ir.push_expr(ExprNode::Var(partial_head, SymbolOrigin::User), pos);
+        let callee = ir.push_expr(ExprNode::Var(f_name, SymbolOrigin::User), pos);
+        let arg = ir.push_expr(ExprNode::Int(1), pos);
+        let (args_start, args_len) = ir.push_expr_slice(&[head, callee, arg]);
+        let call_id = ir.push_expr(
+            ExprNode::Call {
+                args_start,
+                args_len,
+            },
+            pos,
+        );
+        let root = ir.push_lambda(LambdaNode {
+            params_start: 0,
+            params_len: 0,
+            body: call_id,
+            ret_hint: None,
+            pos,
+        });
+        let mut partial_arities = PartialArities::new();
+        partial_arities.insert(call_id, u16::MAX - 2);
+        let chunks = compile_functions(
+            &ir,
+            &[(Arc::from("partial_exact_max"), root)],
+            &partial_arities,
+            &RecoverPatTypes::new(),
+            &EffectfulLambdas::new(),
+            &EffectfulPartials::new(),
+            #[cfg(feature = "io")]
+            &[],
+            #[cfg(feature = "pipe")]
+            &[],
+        )
+        .expect("partial wrapper needing 65,535 local slots must succeed");
+        let wrapper = &chunks[1];
+        assert_eq!(wrapper.locals_count, u16::MAX);
+        for op in &wrapper.code {
+            if let Op::LoadLocal(s) = *op {
+                assert!(s < wrapper.locals_count, "slot {s} out of bounds");
+            }
+        }
+    }
 }
