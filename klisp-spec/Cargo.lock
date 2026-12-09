@@ -184,7 +184,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "klisp"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "clojure-reader",
  "imbl",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "klisp-lazyflow"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "klisp",
  "lazyflow",
@@ -201,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "klisp-spec"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "klisp",
  "klisp-lazyflow",

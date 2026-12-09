@@ -54,14 +54,13 @@ assert_eq!(restored.signature(), tier.signature());
 
 ```toml
 [dependencies]
-klisp = "0.10"
+klisp = "0.11"
 ```
+
+`io`, `macros`, and `pipe` are included in core. Optional features:
 
 | Feature     | Adds                                             |
 | ----------- | ------------------------------------------------ |
-| `io`        | `io` effect, host commands, journal, cache      |
-| `pipe`      | lazy stream blueprints (implies `io`)            |
-| `macros`    | hygienic pattern macros                          |
 | `modules`   | multi-function modules                           |
 | `include`   | `include` of other sources                       |
 | `fs-loader` | root-confined file loading (implies `include`)   |
@@ -69,7 +68,7 @@ klisp = "0.10"
 Try it from a clone (use `nix develop` for the pinned toolchain):
 
 ```bash
-cargo run --example repl --features io,macros,modules,fs-loader
+cargo run --example repl --features modules,fs-loader
 cargo run --example host_app --all-features
 ```
 

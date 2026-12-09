@@ -57,7 +57,7 @@ cargo run --example host_app --all-features
 
 ## At a glance
 
-- **Crate version:** 0.10.0
+- **Crate version:** 0.11.0
 - **MSRV:** Rust 1.90
 - **License:** MIT (contains code derived from BLisp 0.4.7)
 - **Type system:** Hindley-Milner inference with row-polymorphic records

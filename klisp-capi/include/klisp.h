@@ -19,7 +19,7 @@
  * klisp's minor version, since any minor release may break the ABI. Compare
  * it with `klisp_abi_version()` and refuse to run on a mismatch.
  */
-#define KLISP_ABI_VERSION 10
+#define KLISP_ABI_VERSION 11
 
 /**
  * The minimum host thread stack size, in bytes, for calling klisp in a
