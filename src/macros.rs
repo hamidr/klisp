@@ -771,7 +771,13 @@ fn tag_syntax_origin(root: &Syntax, origin: SymbolOrigin) -> Syntax {
     }
 }
 
-fn parse_syntax_opt(node: &Syntax) -> Result<Option<(&Syntax, &Arc<str>, &Syntax)>, Diagnostic> {
+struct ParsedOpt<'a> {
+    var_node: &'a Syntax,
+    var: &'a Arc<str>,
+    default: &'a Syntax,
+}
+
+fn parse_syntax_opt(node: &Syntax) -> Result<Option<ParsedOpt<'_>>, Diagnostic> {
     let SyntaxKind::List(items) = &node.kind else {
         return Ok(None);
     };
@@ -799,7 +805,11 @@ fn parse_syntax_opt(node: &Syntax) -> Result<Option<(&Syntax, &Arc<str>, &Syntax
             items[1].pos,
         ));
     }
-    Ok(Some((&items[1], var, &items[2])))
+    Ok(Some(ParsedOpt {
+        var_node: &items[1],
+        var,
+        default: &items[2],
+    }))
 }
 
 fn insert_key_map_entry(pairs: &mut Vec<KeyMapEntry>, key: Arc<str>, val: KeyMapVal) {
@@ -1085,7 +1095,12 @@ fn compile_seq_pattern(
                         *idx += 1;
                         opt_var_check = Some(v_node);
                         None
-                    } else if let Some((var_node, var, default_node)) = parse_syntax_opt(v_node)? {
+                    } else if let Some(ParsedOpt {
+                        var_node,
+                        var,
+                        default: default_node,
+                    }) = parse_syntax_opt(v_node)?
+                    {
                         let SyntaxKind::Key(k) = &k_node.kind else {
                             unreachable!("KeyMap frame only holds SyntaxKind::Key or `&` keys");
                         };
