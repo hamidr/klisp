@@ -138,3 +138,79 @@
         (is (= 0 (some 42)))))
     (let [v 1]
       (is (= 2 (do (+ v 10) (+ v 1)))))))
+
+(defsyntax combine6
+  ([{:a ?a :b ?b :c ?c :d ?d :e ?e :f ?f}]
+   (+ (* ?a 100000)
+      (+ (* ?b 10000)
+         (+ (* ?c 1000)
+            (+ (* ?d 100)
+               (+ (* ?e 10) ?f)))))))
+
+(defn default-step [n] (+ n 10))
+
+(defsyntax opt-cfg
+  ([{:x ?x :step (syntax/opt ?step (default-step 5)) :scale (syntax/opt ?scale 2)}]
+   (* (+ ?x ?step) ?scale)))
+
+(defsyntax with-rest
+  ([{:a ?a & ?rest}] [?a ?rest]))
+
+(defsyntax rest-summary
+  ([{:a ?a & ?rest}] [?a (syntax/text ?rest)]))
+
+(defsyntax opt-and-rest
+  ([{:a ?a :b (syntax/opt ?b 10) & ?rest}] [?a ?b (syntax/text ?rest)]))
+
+(deftest unordered-keyword-map-patterns
+  (testing "6-key literal-keyword map matches arbitrary permutations"
+    (is (= 123456 (combine6 {:a 1 :b 2 :c 3 :d 4 :e 5 :f 6})))
+    (is (= 123456 (combine6 {:f 6 :e 5 :d 4 :c 3 :b 2 :a 1})))
+    (is (= 123456 (combine6 {:d 4 :a 1 :f 6 :b 2 :e 5 :c 3})))
+    (is (= 123456 (combine6 {:c 3 :f 6 :b 2 :e 5 :a 1 :d 4})))
+    (is (= 123456 (combine6 {:e 5 :c 3 :a 1 :f 6 :d 4 :b 2})))
+    (is (= 123456 (combine6 {:b 2 :d 4 :f 6 :a 1 :c 3 :e 5}))))
+  (testing "6-key map rejects missing, extra, and duplicate keys"
+    (refused? "combine6"
+      "(defsyntax combine6 ([{:a ?a :b ?b :c ?c :d ?d :e ?e :f ?f}] ?a)) (def f (fn [] (combine6 {:a 1 :b 2 :c 3 :d 4 :e 5})))")
+    (refused? "combine6"
+      "(defsyntax combine6 ([{:a ?a :b ?b :c ?c :d ?d :e ?e :f ?f}] ?a)) (def f (fn [] (combine6 {:a 1 :b 2 :c 3 :d 4 :e 5 :f 6 :g 7})))")
+    (refused? "combine6"
+      "(defsyntax combine6 ([{:a ?a :b ?b :c ?c :d ?d :e ?e :f ?f}] ?a)) (def f (fn [] (combine6 {:a 1 :a 2 :c 3 :d 4 :e 5 :f 6})))")
+    (refused? "combine6"
+      "(defsyntax combine6 ([{:a ?a :b ?b :c ?c :d ?d :e ?e :f ?f}] ?a)) (def f (fn [] (combine6 {:a 1 :a 2 :b 2 :c 3 :d 4 :e 5 :f 6})))")
+    (refused? "duplicate key"
+      "(defsyntax dup-key ([{:a ?x :a ?y}] (+ ?x ?y))) (def f (fn [] 0))"))
+  (testing "optional keys bind supplied forms or hygienic defaults"
+    (is (= 24 (opt-cfg {:x 2 :step 6 :scale 3})))
+    (is (= 24 (opt-cfg {:scale 3 :x 2 :step 6})))
+    (is (= 34 (opt-cfg {:x 2})))
+    (is (= 16 (opt-cfg {:x 2 :step 6})))
+    (is (= 51 (opt-cfg {:scale 3 :x 2})))
+    (let [default-step (fn [n] 0)
+          + (fn [a b] 0)
+          x 2]
+      (do
+        (is (= 34 (opt-cfg {:x x})))
+        (is (= 0 (default-step 5)))
+        (is (= 6 (opt-cfg {:x x :step (default-step 5) :scale 3})))))
+    (refused? "syntax/opt"
+      "(defsyntax bad-opt ([{:a (syntax/opt ?a)}] ?a)) (def f (fn [] 0))")
+    (refused? "pattern variable"
+      "(defsyntax bad-opt ([{:a (syntax/opt a 1)}] 0)) (def f (fn [] 0))")
+    (refused? "duplicate pattern variable"
+      "(defsyntax bad-opt ([{:a ?x :b (syntax/opt ?x 1)}] ?x)) (def f (fn [] 0))"))
+  (testing "rest pair captures extra entries and rejects malformed patterns"
+    (is (= [1 {:b 2 :c 3}] (with-rest {:c 3 :a 1 :b 2})))
+    (is (= [1 "{:c 3 :b 2}"] (rest-summary {:c 3 :a 1 :b 2})))
+    (is (= [7 "{}"] (rest-summary {:a 7})))
+    (is (= [1 10 "{:c 3}"] (opt-and-rest {:c 3 :a 1})))
+    (is (= [1 20 "{}"] (opt-and-rest {:b 20 :a 1})))
+    (refused? "&"
+      "(defsyntax dup-rest ([{:a ?a & ?r1 & ?r2}] ?a)) (def f (fn [] 0))")
+    (refused? "pattern variable"
+      "(defsyntax bad-rest ([{:a ?a & rest}] ?a)) (def f (fn [] 0))")
+    (refused? "duplicate pattern variable"
+      "(defsyntax dup-rest-var ([{:a ?x & ?x}] ?x)) (def f (fn [] 0))")
+    (refused? "with-rest"
+      "(defsyntax with-rest ([{:a ?a & ?rest}] ?a)) (def f (fn [] (with-rest {:a 1 :b 2 :b 3})))")))

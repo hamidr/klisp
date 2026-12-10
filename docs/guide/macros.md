@@ -164,3 +164,43 @@ assert_eq!(
     Value::tuple(vec![Value::text("(inc1 5)"), Value::Int(5)])
 );
 ```
+
+## Unordered keyword map patterns
+
+When every key in a `defsyntax` map pattern is a literal keyword (plus an
+optional `& ?rest` pair), matching is order-independent:
+
+- **Arbitrary key order:** `{:a ?a :b ?b :c ?c}` matches `{:c 3 :a 1 :b 2}`
+  and binds each pattern variable by keyword rather than position. Map
+  patterns with non-keyword keys (such as `{?k ?v}` or integer keys) remain
+  positional.
+- **Closed by default:** missing keys, unknown extra keys, and duplicate
+  keyword keys in the input map fail to match. Duplicate keys in the pattern
+  itself are rejected at `defsyntax` definition time.
+- **Optional keys with `(syntax/opt ?var default-form)`:** `{:key (syntax/opt
+  ?var default-form)}` binds `?var` to the supplied value when `:key` is
+  present, or to `default-form` when `:key` is absent. Free symbols in
+  `default-form` resolve hygienically at the macro's definition origin rather
+  than the call site.
+- **Rest entries with `& ?rest`:** at most one `& ?rest` pair may appear in a
+  literal-keyword map pattern. Unmatched entries are captured in their original
+  source order as a map (or `{}` when none remain); duplicate keyword keys in
+  the input map are still rejected.
+
+```klisp
+(defn default-step [n] (+ n 10))
+
+(defsyntax job-score
+  ([{:base ?base
+     :step (syntax/opt ?step (default-step 5))
+     & ?extra}]
+   [(+ ?base ?step) (syntax/text ?extra)]))
+
+(deftest unordered-map-pattern-guide
+  (is (= [17 "{}"] (job-score {:base 2})))
+  (is (= [8 "{}"] (job-score {:step 6 :base 2})))
+  (is (= [8 "{:tag \"fast\" :priority 1}"]
+         (job-score {:tag "fast" :base 2 :priority 1 :step 6})))
+  (let [default-step (fn [n] 0)]
+    (is (= [17 "{}"] (job-score {:base 2})))))
+```
