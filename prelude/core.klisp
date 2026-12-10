@@ -55,7 +55,11 @@
   ([[?x ?opt] ?body]
    (match ?opt
      nil nil
-     (some ?x) (some ?body))))
+     (some ?x) (some ?body)))
+  ([[?x ?opt] ?body ?more ...]
+   (match ?opt
+     nil nil
+     (some ?x) (some (let [] ?body ?more ...)))))
 
 (defsyntax do
   ([?e]

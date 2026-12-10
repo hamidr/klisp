@@ -626,7 +626,7 @@ fn given_loop_in_non_tail_position_when_called_then_it_computes_and_returns_to_e
 fn given_malformed_loop_forms_when_lowered_then_refused_with_clear_diagnostics() {
     let err = refused("f", "(fn [] (loop [x 1]))");
     assert!(
-        err.contains("loop takes a binding vector and exactly one body form"),
+        err.contains("loop takes a binding vector and at least one body form"),
         "{err}"
     );
 
@@ -1814,4 +1814,259 @@ fn given_strict_lowering_when_unknown_hint_or_variant_pattern_appears_then_still
             "expected strict lowering to reject `{source}`"
         );
     }
+}
+
+#[test]
+fn given_multi_expression_fn_let_and_loop_under_bare_dialect_when_called_then_evaluates_in_order_and_returns_last(
+) {
+    use crate::{declare_with, Dialect, Limits, DEFAULT_FUEL};
+
+    let dialect = Dialect::new();
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    let f_top = declare_with(&dialect, "f_top", r#"(fn [x] "ignored" (+ x 1) (* x 2))"#).unwrap();
+    assert_eq!(
+        f_top.call(&[Value::Int(7)], &limits).result.unwrap(),
+        Value::Int(14)
+    );
+
+    let f_hint = declare_with(
+        &dialect,
+        "f_hint",
+        r#"(fn ^int [^int x] true (+ x 1) (+ x 10))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        f_hint.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::Int(15)
+    );
+
+    let f_inner = declare_with(
+        &dialect,
+        "f_inner",
+        r#"(fn [x]
+             (let [g (fn [[a b]] "side" (+ a b) (* a b))]
+               "before"
+               (g [x (+ x 1)])))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        f_inner.call(&[Value::Int(3)], &limits).result.unwrap(),
+        Value::Int(12)
+    );
+
+    let f_let = declare_with(
+        &dialect,
+        "f_let",
+        r#"(fn [x]
+             (let [a (+ x 1)]
+               "discard-text"
+               (+ a 100)
+               (let []
+                 false
+                 (* a 3))))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        f_let.call(&[Value::Int(4)], &limits).result.unwrap(),
+        Value::Int(15)
+    );
+
+    let f_loop = declare_with(
+        &dialect,
+        "f_loop",
+        r#"(fn [n]
+             (loop [i 0 acc 0]
+               "step"
+               (+ i acc)
+               (if (>= i n)
+                 acc
+                 (recur (+ i 1) (+ acc i)))))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        f_loop.call(&[Value::Int(5)], &limits).result.unwrap(),
+        Value::Int(10)
+    );
+}
+
+#[test]
+fn given_recur_in_non_final_body_expression_when_compiled_then_refused_as_non_tail() {
+    for (name, source) in [
+        ("fn_non_tail_recur", "(fn [n] (recur (- n 1)) n)"),
+        (
+            "let_non_tail_recur",
+            "(fn [n] (loop [i n] (let [j (- i 1)] (recur j) j)))",
+        ),
+        (
+            "loop_non_tail_recur",
+            "(fn [n] (loop [i n] (if (> i 0) (recur (- i 1)) 0) i))",
+        ),
+    ] {
+        let err = refused(name, source);
+        assert!(
+            err.contains("tail position"),
+            "expected tail-position error for `{source}`, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn given_empty_body_in_fn_let_or_loop_when_lowered_then_refused() {
+    let err_fn = refused("f", "(fn [x])");
+    assert!(
+        err_fn.contains("fn takes a parameter vector and at least one body form"),
+        "{err_fn}"
+    );
+
+    let err_inner_fn = refused("f", "(fn [x] (fn [y]))");
+    assert!(
+        err_inner_fn.contains("fn takes a parameter vector and at least one body form"),
+        "{err_inner_fn}"
+    );
+
+    let err_let = refused("f", "(fn [] (let [x 1]))");
+    assert!(
+        err_let.contains("let takes a binding vector and at least one body form"),
+        "{err_let}"
+    );
+
+    let err_loop = refused("f", "(fn [] (loop [x 1]))");
+    assert!(
+        err_loop.contains("loop takes a binding vector and at least one body form"),
+        "{err_loop}"
+    );
+}
+
+#[test]
+fn given_io_commands_in_multi_expression_fn_let_and_loop_when_stepped_then_commands_run_in_order() {
+    use crate::{
+        declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, Journal,
+        StepResult, DEFAULT_FUEL,
+    };
+
+    let dialect = Dialect::new().command(CommandSig::new(
+        "emit",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+
+    let run_to_done = |name: &str, source: &str, args: &[Value]| -> (Vec<String>, Value) {
+        let f = declare_with(&dialect, name, source).unwrap();
+        let mut journal = Journal::new();
+        let mut seen = Vec::new();
+        loop {
+            let step = f.step(args, &journal, &ChainLimits::unbounded(DEFAULT_FUEL));
+            match step.result.unwrap() {
+                StepResult::Done(v) => return (seen, v),
+                StepResult::Command { command, .. } => {
+                    let Value::Text(tag) = &command.args[0] else {
+                        panic!("expected text arg, got {:?}", command.args);
+                    };
+                    seen.push(tag.to_string());
+                    let next_id = seen.len() as i64;
+                    journal.push(command.name, command.args, Value::Int(next_id));
+                }
+                StepResult::Pipe { .. } => unreachable!(),
+            }
+        }
+    };
+
+    let (seen_fn, val_fn) = run_to_done(
+        "io_fn",
+        r#"(fn [x] (emit "fn-1") (emit "fn-2") (+ x 10))"#,
+        &[Value::Int(5)],
+    );
+    assert_eq!(seen_fn, vec!["fn-1", "fn-2"]);
+    assert_eq!(val_fn, Value::Int(15));
+
+    let (seen_let, val_let) = run_to_done(
+        "io_let",
+        r#"(fn [x] (let [y (+ x 1)] (emit "let-1") (emit "let-2") (* y 2)))"#,
+        &[Value::Int(3)],
+    );
+    assert_eq!(seen_let, vec!["let-1", "let-2"]);
+    assert_eq!(val_let, Value::Int(8));
+
+    let (seen_loop, val_loop) = run_to_done(
+        "io_loop",
+        r#"(fn [n]
+             (loop [i 0]
+               (emit (if (= i 0) "loop-0" "loop-1"))
+               (if (>= i n)
+                 (emit "loop-done")
+                 (recur (+ i 1)))))"#,
+        &[Value::Int(1)],
+    );
+    assert_eq!(seen_loop, vec!["loop-0", "loop-1", "loop-done"]);
+    assert_eq!(val_loop, Value::Int(3));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_defn_with_multi_expression_body_when_compiled_and_called_then_runs_all_expressions() {
+    use crate::{declare_module, Dialect, Limits, DEFAULT_FUEL};
+
+    let dialect = Dialect::new().with_module_prelude();
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let m = declare_module(
+        &dialect,
+        "multi_defn",
+        r#"(defn double_after [x]
+             "ignored"
+             (+ x 1)
+             (* x 2))
+           (defn hinted ^int [^int x]
+             true
+             (+ x 10))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        m.get("double_after")
+            .unwrap()
+            .call(&[Value::Int(6)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(12)
+    );
+    assert_eq!(
+        m.get("hinted")
+            .unwrap()
+            .call(&[Value::Int(6)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(16)
+    );
+    assert!(
+        declare_module(&dialect, "empty_defn", "(defn empty [x])").is_err(),
+        "defn with zero body forms must still be refused"
+    );
+}
+
+#[test]
+fn given_when_let_with_multi_expression_body_when_called_then_runs_all_expressions() {
+    use crate::{declare_with, Dialect, Limits, DEFAULT_FUEL};
+
+    let dialect = Dialect::new().with_core_prelude();
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let f = declare_with(
+        &dialect,
+        "wl",
+        r#"(fn [opt]
+             (when_let [v opt]
+               "ignored"
+               (+ v 1)
+               (* v 3)))"#,
+    )
+    .unwrap();
+    assert_eq!(
+        f.call(&[Value::some(Value::Int(5))], &limits)
+            .result
+            .unwrap(),
+        Value::some(Value::Int(15))
+    );
+    assert_eq!(
+        f.call(&[Value::nil()], &limits).result.unwrap(),
+        Value::nil()
+    );
 }

@@ -562,17 +562,15 @@ fn push_list_hint_tasks<'a>(
             push_record_hint_tasks(entries, rec_node.pos, true, ir, stack)
         }
         "pipe" => {
-            {
-                let [_, inner] = elems else {
-                    return Err(Diagnostic::new(
-                        "`pipe` type hint expects 1 argument: (pipe T)",
-                        pos,
-                    ));
-                };
-                stack.push(HintTask::BuildPipe(pos));
-                stack.push(HintTask::Visit(inner));
-                Ok(())
-            }
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new(
+                    "`pipe` type hint expects 1 argument: (pipe T)",
+                    pos,
+                ));
+            };
+            stack.push(HintTask::BuildPipe(pos));
+            stack.push(HintTask::Visit(inner));
+            Ok(())
         }
         other => Err(Diagnostic::new(
             format!("unknown compound type hint `({other} ...)`"),
@@ -2228,14 +2226,12 @@ fn push_sig_list_tasks<'a>(
             Ok(())
         }
         "pipe" => {
-            {
-                let [_, inner] = elems else {
-                    return Err(Diagnostic::new("`pipe` expects 1 argument: (pipe T)", pos));
-                };
-                stack.push(SigTask::BuildPipe(pos));
-                stack.push(SigTask::VisitType(inner));
-                Ok(())
-            }
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new("`pipe` expects 1 argument: (pipe T)", pos));
+            };
+            stack.push(SigTask::BuildPipe(pos));
+            stack.push(SigTask::VisitType(inner));
+            Ok(())
         }
         other => Err(Diagnostic::new(
             format!("unknown compound type `({other} ...)` in defsig"),
@@ -2502,6 +2498,10 @@ enum ExprTask<'a> {
         pos: Pos,
         count: usize,
     },
+    BuildSeq {
+        pos: Pos,
+        count: usize,
+    },
     BuildLoop {
         pos: Pos,
         count: usize,
@@ -2616,6 +2616,21 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         Ok(())
     }
 
+    fn push_body_tasks<'s>(&self, body_items: &[Item<'s>], stack: &mut Vec<ExprTask<'s>>) {
+        debug_assert!(!body_items.is_empty());
+        if body_items.len() == 1 {
+            stack.push(ExprTask::Visit(body_items[0]));
+            return;
+        }
+        stack.push(ExprTask::BuildSeq {
+            pos: body_items[0].node.pos,
+            count: body_items.len(),
+        });
+        for item in body_items.iter().rev() {
+            stack.push(ExprTask::Visit(*item));
+        }
+    }
+
     fn push_lambda_tasks<'s>(
         &mut self,
         pos: Pos,
@@ -2623,12 +2638,18 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         emit_expr: bool,
         stack: &mut Vec<ExprTask<'s>>,
     ) -> Res<()> {
-        let [params_item, body_item] = rest else {
+        let [params_item, body_items @ ..] = rest else {
             return Err(Diagnostic::new(
-                "fn takes a parameter vector and exactly one body form",
+                "fn takes a parameter vector and at least one body form",
                 pos,
             ));
         };
+        if body_items.is_empty() {
+            return Err(Diagnostic::new(
+                "fn takes a parameter vector and at least one body form",
+                pos,
+            ));
+        }
         let SyntaxKind::Vector(param_nodes) = &params_item.node.kind else {
             return Err(Diagnostic::new(
                 "fn needs a parameter vector like [a b]",
@@ -2709,7 +2730,9 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 }
             }
         }
-        forbid_hint(body_item)?;
+        for body_item in body_items {
+            forbid_hint(body_item)?;
+        }
         let mark = self.locals.len();
         for p in &params {
             self.bind(p.name, p.origin, p.pos)?;
@@ -2725,7 +2748,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             emit_expr,
         });
         stack.push(ExprTask::TruncateLocals(mark));
-        stack.push(ExprTask::Visit(*body_item));
+        self.push_body_tasks(body_items, stack);
         Ok(())
     }
 
@@ -2955,6 +2978,28 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     let p_start = self.pat_stack.len() - count;
                     let pats: Vec<PatId> = self.pat_stack.drain(p_start..).collect();
                     let binds: Vec<(PatId, ExprId)> = pats.into_iter().zip(vals).collect();
+                    let (bs, bl) = self.ir.push_pat_expr_slice(&binds);
+                    self.expr_stack.push(self.ir.push_expr(
+                        ExprNode::Let {
+                            binds_start: bs,
+                            binds_len: bl,
+                            body,
+                        },
+                        pos,
+                    ));
+                }
+                ExprTask::BuildSeq { pos, count } => {
+                    let start = self.expr_stack.len() - count;
+                    let mut exprs: Vec<ExprId> = self.expr_stack.drain(start..).collect();
+                    let body = exprs.pop().expect("seq body");
+                    let binds: Vec<(PatId, ExprId)> = exprs
+                        .into_iter()
+                        .map(|val| {
+                            let vpos = self.ir.expr_pos(val);
+                            let wild = self.ir.push_pat(PatNode::Wild, vpos);
+                            (wild, val)
+                        })
+                        .collect();
                     let (bs, bl) = self.ir.push_pat_expr_slice(&binds);
                     self.expr_stack.push(self.ir.push_expr(
                         ExprNode::Let {
@@ -3550,12 +3595,18 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             match head.as_ref() {
                 "fn" => return self.push_lambda_tasks(pos, rest, true, stack),
                 "let" => {
-                    let [bindings, body] = rest else {
+                    let [bindings, body_items @ ..] = rest else {
                         return Err(Diagnostic::new(
-                            "let takes a binding vector and exactly one body form",
+                            "let takes a binding vector and at least one body form",
                             pos,
                         ));
                     };
+                    if body_items.is_empty() {
+                        return Err(Diagnostic::new(
+                            "let takes a binding vector and at least one body form",
+                            pos,
+                        ));
+                    }
                     let SyntaxKind::Vector(nodes) = &bindings.node.kind else {
                         return Err(Diagnostic::new(
                             "let needs a binding vector like [a 1]",
@@ -3574,7 +3625,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     let mark = self.locals.len();
                     stack.push(ExprTask::BuildLet { pos, count });
                     stack.push(ExprTask::TruncateLocals(mark));
-                    stack.push(ExprTask::Visit(*body));
+                    self.push_body_tasks(body_items, stack);
                     for &[pat_item, val_item] in pairs.as_chunks::<2>().0.iter().rev() {
                         stack.push(ExprTask::BindPairStart {
                             pat_item,
@@ -3585,12 +3636,18 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     return Ok(());
                 }
                 "loop" => {
-                    let [bindings, body] = rest else {
+                    let [bindings, body_items @ ..] = rest else {
                         return Err(Diagnostic::new(
-                            "loop takes a binding vector and exactly one body form",
+                            "loop takes a binding vector and at least one body form",
                             pos,
                         ));
                     };
+                    if body_items.is_empty() {
+                        return Err(Diagnostic::new(
+                            "loop takes a binding vector and at least one body form",
+                            pos,
+                        ));
+                    }
                     forbid_hint(bindings)?;
                     if bindings.quoted {
                         return Err(Diagnostic::new(
@@ -3616,7 +3673,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     let mark = self.locals.len();
                     stack.push(ExprTask::BuildLoop { pos, count });
                     stack.push(ExprTask::TruncateLocals(mark));
-                    stack.push(ExprTask::Visit(*body));
+                    self.push_body_tasks(body_items, stack);
                     for &[pat_item, val_item] in pairs.as_chunks::<2>().0.iter().rev() {
                         stack.push(ExprTask::BindPairStart {
                             pat_item,

@@ -59,7 +59,11 @@
   ([[?x ?opt] ?body]
    (match ?opt
      nil nil
-     (some ?x) (some ?body))))
+     (some ?x) (some ?body)))
+  ([[?x ?opt] ?body ?more ...]
+   (match ?opt
+     nil nil
+     (some ?x) (some (let [] ?body ?more ...)))))
 
 (defsyntax do
   ([?e]
@@ -79,9 +83,9 @@
    (recover (some ?expr) _ nil)))
 
 (defsyntax defn
-  ([?name [?params ...] ?body]
-   (def ?name (fn [?params ...] ?body)))
-  ([?name ?hint [?params ...] ?body]
-   (def ?name (fn ?hint [?params ...] ?body)))
-  ([?name ^ ?hint [?params ...] ?body]
-   (def ?name (fn ^ ?hint [?params ...] ?body))))
+  ([?name [?params ...] ?body ?more ...]
+   (def ?name (fn [?params ...] ?body ?more ...)))
+  ([?name ?hint [?params ...] ?body ?more ...]
+   (def ?name (fn ?hint [?params ...] ?body ?more ...)))
+  ([?name ^ ?hint [?params ...] ?body ?more ...]
+   (def ?name (fn ^ ?hint [?params ...] ?body ?more ...))))
