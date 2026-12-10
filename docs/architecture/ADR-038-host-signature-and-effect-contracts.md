@@ -1,7 +1,7 @@
 ---
 id: ADR-038
 title: Host-supplied signature and effect contracts at declare time
-status: proposed
+status: accepted
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Accept an optional host SignatureContract at declare time to unify parameters, return, and effects directly
