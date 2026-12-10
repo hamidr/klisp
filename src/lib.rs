@@ -28,6 +28,8 @@ mod types;
 mod value;
 
 #[cfg(test)]
+mod as_pat_tests;
+#[cfg(test)]
 mod builtin_tests;
 #[cfg(test)]
 mod call_tests;

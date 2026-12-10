@@ -29,6 +29,7 @@ pub(crate) enum PatRuleNode {
         payload: Option<u32>,
     },
     TypeCheck(BoundaryType, u32),
+    As(u16, u32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -322,8 +323,9 @@ fn fold_const_builtin(op: Builtin, args: &[crate::value::Value]) -> Option<crate
 
 fn pat_rule_slots(rule: &PatRule, out: &mut Vec<u16>) {
     for node in &rule.nodes {
-        if let PatRuleNode::Var(s) = node {
-            out.push(*s);
+        match node {
+            PatRuleNode::Var(s) | PatRuleNode::As(s, _) => out.push(*s),
+            _ => {}
         }
     }
 }
@@ -827,6 +829,7 @@ enum PatCompileTask {
     FinishTuple(usize),
     FinishRecord { fields_start: u32, fields_len: u32 },
     FinishVariant { enum_name: Arc<str>, tag: Arc<str> },
+    FinishAs(u16),
 }
 
 struct Compiler<'a> {
@@ -2390,6 +2393,12 @@ impl Compiler<'_> {
                             }
                         }
                     }
+                    PatNode::As(name, origin, inner) => {
+                        let slot = self.alloc_slot(self.ir.pat_pos(pat_id));
+                        self.push_local(name, origin, slot);
+                        stack.push(PatCompileTask::FinishAs(slot));
+                        stack.push(PatCompileTask::Enter(inner));
+                    }
                 },
                 PatCompileTask::FinishCons => {
                     let tr = results.pop().expect("cons tail");
@@ -2432,6 +2441,12 @@ impl Compiler<'_> {
                         tag,
                         payload: Some(inner),
                     });
+                    results.push(id);
+                }
+                PatCompileTask::FinishAs(slot) => {
+                    let inner = results.pop().expect("as inner");
+                    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                    nodes.push(PatRuleNode::As(slot, inner));
                     results.push(id);
                 }
             }
@@ -2681,6 +2696,10 @@ fn collect_pat_names(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolOrig
                 payload: Some(inner),
                 ..
             } => stack.push(inner),
+            PatNode::As(name, origin, inner) => {
+                out.push((name, origin));
+                stack.push(inner);
+            }
             _ => {}
         }
     }

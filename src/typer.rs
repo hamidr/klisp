@@ -3641,7 +3641,7 @@ impl Checker<'_, '_, '_> {
                             stack.push(PatFrame::Enter(tail));
                             stack.push(PatFrame::Enter(head));
                         }
-                        PatNode::Some(inner) => {
+                        PatNode::Some(inner) | PatNode::As(_, _, inner) => {
                             stack.push(PatFrame::Exit(id));
                             stack.push(PatFrame::Enter(inner));
                         }
@@ -3721,6 +3721,11 @@ impl Checker<'_, '_, '_> {
                     PatNode::Some(_) => {
                         let it = vals.pop().expect("some inner");
                         vals.push(self.infer.arena.intern_option(it));
+                    }
+                    PatNode::As(name, origin, _) => {
+                        let it = vals.pop().expect("as inner");
+                        self.env.bind_mono(name, origin, it);
+                        vals.push(it);
                     }
                     PatNode::Tuple { len, .. } => {
                         let n = len as usize;

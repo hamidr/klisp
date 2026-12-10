@@ -2244,6 +2244,11 @@ fn match_step<'a>(
             walk.enter(MatchTask::Check(*inner, scrut));
             true
         }
+        (PatRuleNode::As(slot, inner), _) => {
+            locals[usize::from(*slot)] = scrut.as_value().clone();
+            walk.enter(MatchTask::Check(*inner, scrut));
+            true
+        }
         _ => false,
     }
 }

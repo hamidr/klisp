@@ -103,7 +103,7 @@ pattern.
 
 ## Tasks
 
-- [ ] T1 Add `PatNode::As` (`src/ir.rs`), `:as` parsing and validation in record/tuple patterns (`src/lower.rs`, including `reserve_names` and duplicate-binder checks), typing and exhaustiveness (`src/typer.rs`, `src/typer/exhaustiveness.rs`), `PatRuleNode::As` bytecode/VM/artifact codecs (`src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`), and unit tests
+- [x] T1 Add `PatNode::As` (`src/ir.rs`), `:as` parsing and validation in record/tuple patterns (`src/lower.rs`, including `reserve_names` and duplicate-binder checks), typing and exhaustiveness (`src/typer.rs`, `src/typer/exhaustiveness.rs`), `PatRuleNode::As` bytecode/VM/artifact codecs (`src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`), and unit tests
 - [ ] T2 Add `klisp-spec` cases verifying record/tuple `:as` across `fn`/`let`/`loop`/`match` and refusals, and update `docs/guide/language.md` (after: T1)
 - [ ] G1 Run `klisp-spec` verifying `{:keys [a b] :as r}`, `{:a x :as r}`, `[a b :as p]`, nested `:as`, and refusals (after: T2)
 - [ ] G2 Run artifact round-trip test verifying `match` with `:as` round-trips through `to_artifact_text` / `from_artifact_text` (after: T2)

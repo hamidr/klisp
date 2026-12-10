@@ -1162,6 +1162,11 @@ enum PatTask<'a> {
         enum_id: EnumId,
         tag: StrId,
     },
+    BuildAs {
+        pos: Pos,
+        name: StrId,
+        origin: SymbolOrigin,
+    },
 }
 
 fn lower_pattern_with<'a>(
@@ -1258,20 +1263,7 @@ fn lower_pattern_with<'a>(
                     SyntaxKind::Unit => vals.push(ir.push_pat(PatNode::Unit, pos)),
                     SyntaxKind::Nil => vals.push(ir.push_pat(PatNode::Nil, pos)),
                     SyntaxKind::Vector(nodes) => {
-                        let children = items_with_mode(nodes, ir, aliases, permissive)?;
-                        if children.len() < 2 {
-                            return Err(Diagnostic::new(
-                                "a tuple pattern needs at least 2 elements",
-                                pos,
-                            ));
-                        }
-                        stack.push(PatTask::BuildTuple {
-                            pos,
-                            len: children.len(),
-                        });
-                        for child in children.into_iter().rev() {
-                            stack.push(PatTask::Visit(child));
-                        }
+                        push_tuple_pattern_tasks(nodes, pos, ir, aliases, permissive, &mut stack)?;
                     }
                     SyntaxKind::List(children) => {
                         push_list_pattern_tasks(
@@ -1339,6 +1331,12 @@ fn lower_pattern_with<'a>(
                     },
                     pos,
                 ));
+            }
+            PatTask::BuildAs { pos, name, origin } => {
+                let inner = vals.pop().expect("as inner pat");
+                let as_pat = ir.push_pat(PatNode::As(name, origin, inner), pos);
+                ir.pat_check_unique_vars(&[as_pat])?;
+                vals.push(as_pat);
             }
         }
     }
@@ -1446,6 +1444,114 @@ fn push_list_pattern_tasks<'a>(
     }
 }
 
+fn parse_as_target(node: &Syntax, ir: &mut IrArena) -> Res<(StrId, SymbolOrigin, Pos)> {
+    let SyntaxKind::Symbol(sym) = &node.kind else {
+        return Err(Diagnostic::new(
+            "`:as` target must be a plain variable name",
+            node.pos,
+        ));
+    };
+    if sym.as_ref() == "_" {
+        return Err(Diagnostic::new(
+            "`:as` target must be a plain variable name, not `_`",
+            node.pos,
+        ));
+    }
+    if sym.contains('/') {
+        return Err(Diagnostic::new(
+            "`:as` target must be a plain variable name",
+            node.pos,
+        ));
+    }
+    let sym_id = ir.intern_arc_str(Arc::clone(sym));
+    Ok((sym_id, node.origin, node.pos))
+}
+
+fn is_as_keyword_item(item: &Item<'_>) -> Res<bool> {
+    if item.quoted || item.hint.is_some() {
+        return Ok(false);
+    }
+    if let SyntaxKind::Key(raw) = &item.node.kind {
+        return Ok(keyword_name(raw, item.node.pos)?.as_ref() == "as");
+    }
+    Ok(false)
+}
+
+fn push_tuple_pattern_tasks<'a>(
+    nodes: &'a [Syntax],
+    pos: Pos,
+    ir: &mut IrArena,
+    aliases: &TypeAliases,
+    permissive: bool,
+    stack: &mut Vec<PatTask<'a>>,
+) -> Res<()> {
+    let mut children = items_with_mode(nodes, ir, aliases, permissive)?;
+    let mut as_positions = Vec::new();
+    for (idx, item) in children.iter().enumerate() {
+        if is_as_keyword_item(item)? {
+            as_positions.push(idx);
+        }
+    }
+    if as_positions.len() > 1 {
+        let dup_pos = children[as_positions[1]].node.pos;
+        return Err(Diagnostic::new("duplicate `:as` in tuple pattern", dup_pos));
+    }
+    let as_bind = if let Some(as_idx) = as_positions.first().copied() {
+        if as_idx + 1 >= children.len() {
+            return Err(Diagnostic::new(
+                "`:as` in tuple pattern requires a variable name",
+                children[as_idx].node.pos,
+            ));
+        }
+        if as_idx + 2 != children.len() {
+            return Err(Diagnostic::new(
+                "`:as` must be at the end of a tuple pattern as `[a b :as whole]`",
+                children[as_idx].node.pos,
+            ));
+        }
+        let target = children[as_idx + 1];
+        forbid_hint(&target)?;
+        if target.quoted {
+            return Err(Diagnostic::new(
+                "`:as` target cannot be quoted",
+                target.node.pos,
+            ));
+        }
+        let bind = parse_as_target(target.node, ir)?;
+        children.truncate(as_idx);
+        if children.len() < 2 {
+            return Err(Diagnostic::new(
+                "a tuple pattern needs at least 2 elements before `:as`",
+                pos,
+            ));
+        }
+        Some(bind)
+    } else {
+        if children.len() < 2 {
+            return Err(Diagnostic::new(
+                "a tuple pattern needs at least 2 elements",
+                pos,
+            ));
+        }
+        None
+    };
+    if let Some((name, origin, as_pos)) = as_bind {
+        stack.push(PatTask::BuildAs {
+            pos: as_pos,
+            name,
+            origin,
+        });
+    }
+    stack.push(PatTask::BuildTuple {
+        pos,
+        len: children.len(),
+    });
+    for child in children.into_iter().rev() {
+        stack.push(PatTask::Visit(child));
+    }
+    Ok(())
+}
+
 fn push_record_pattern_tasks<'a>(
     entries: &'a [(Syntax, Syntax)],
     pos: Pos,
@@ -1460,6 +1566,7 @@ fn push_record_pattern_tasks<'a>(
     let mut seen_keys: BTreeSet<StrId> = BTreeSet::new();
     let mut slots: Vec<RecordPatSlot> = Vec::with_capacity(entries.len());
     let mut pending_nodes: Vec<Item<'a>> = Vec::new();
+    let mut as_bind: Option<(StrId, SymbolOrigin, Pos)> = None;
 
     for (k, v) in entries {
         let SyntaxKind::Key(raw) = &k.kind else {
@@ -1469,6 +1576,13 @@ fn push_record_pattern_tasks<'a>(
             ));
         };
         let key = keyword_name(raw, k.pos)?;
+        if key.as_ref() == "as" {
+            if as_bind.is_some() {
+                return Err(Diagnostic::new("duplicate `:as` in record pattern", k.pos));
+            }
+            as_bind = Some(parse_as_target(v, ir)?);
+            continue;
+        }
         if key.as_ref() == "keys" {
             let SyntaxKind::Vector(nodes) = &v.kind else {
                 return Err(Diagnostic::new(
@@ -1521,6 +1635,19 @@ fn push_record_pattern_tasks<'a>(
             slots.push(RecordPatSlot::Pending(key_id));
             pending_nodes.push(plain_item(v));
         }
+    }
+    if slots.is_empty() {
+        return Err(Diagnostic::new(
+            "a record pattern with `:as` must destructure at least one field",
+            pos,
+        ));
+    }
+    if let Some((name, origin, as_pos)) = as_bind {
+        stack.push(PatTask::BuildAs {
+            pos: as_pos,
+            name,
+            origin,
+        });
     }
     stack.push(PatTask::BuildRecord { pos, slots });
     for item in pending_nodes.into_iter().rev() {
@@ -2610,6 +2737,11 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     payload: Some(inner),
                     ..
                 } => stack.push(inner),
+                PatNode::As(name, origin, inner) => {
+                    let pos = self.ir.pat_pos(id);
+                    self.bind(name, origin, pos)?;
+                    stack.push(inner);
+                }
                 _ => {}
             }
         }

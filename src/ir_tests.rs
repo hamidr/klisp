@@ -341,7 +341,7 @@ fn given_comprehensive_forms_when_lowered_to_ir_then_post_order_invariant_holds(
     for idx in 0..lowered.ir.pat_count() {
         let id = crate::ir::PatId(idx as u32);
         match lowered.ir.pat(id) {
-            PatNode::Some(inner) => assert!(inner.0 < id.0),
+            PatNode::Some(inner) | PatNode::As(_, _, inner) => assert!(inner.0 < id.0),
             PatNode::Cons(a, b) => assert!(a.0 < id.0 && b.0 < id.0),
             PatNode::Tuple { start, len } => {
                 for &p in lowered.ir.pat_slice(start, len) {

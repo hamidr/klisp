@@ -5,6 +5,13 @@ use crate::types::{NameId, TypeArena, TypeId, TypeNode};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+fn unwrap_as(ir: &IrArena, mut p: PatId) -> PatId {
+    while let PatNode::As(_, _, inner) = ir.pat(p) {
+        p = inner;
+    }
+    p
+}
+
 #[derive(Clone, Copy)]
 enum PatView {
     Wild,
@@ -18,7 +25,7 @@ impl PatView {
             PatView::Wild => true,
             PatView::Pat(p) => {
                 matches!(
-                    ir.pat(p),
+                    ir.pat(unwrap_as(ir, p)),
                     PatNode::Wild | PatNode::Var(_, _) | PatNode::Unit
                 )
             }
@@ -69,7 +76,7 @@ pub(super) fn pat_contains_variant_ir(ir: &IrArena, root: PatId) -> bool {
                 stack.push(t);
                 stack.push(h);
             }
-            PatNode::Some(inner) => stack.push(inner),
+            PatNode::Some(inner) | PatNode::As(_, _, inner) => stack.push(inner),
             PatNode::Tuple { start, len } => {
                 for &p in ir.pat_slice(start, len) {
                     stack.push(p);
@@ -90,7 +97,7 @@ fn collect_record_keys(ir: &IrArena, matrix: &[Vec<PatView>], row: &[PatView]) -
     let mut keys = BTreeSet::new();
     let mut add = |pv: PatView| {
         if let PatView::Pat(p) = pv {
-            if let PatNode::Record { start, len } = ir.pat(p) {
+            if let PatNode::Record { start, len } = ir.pat(unwrap_as(ir, p)) {
                 for &(k, _) in ir.pat_field_slice(start, len) {
                     keys.insert(ir.str_arc(k));
                 }
@@ -111,7 +118,7 @@ fn ctor_of(ir: &IrArena, arena: &TypeArena, pv: PatView, record_keys: &[Arc<str>
             tag: arena.name_arc(tag),
             has_payload,
         }),
-        PatView::Pat(p) => match ir.pat(p) {
+        PatView::Pat(p) => match ir.pat(unwrap_as(ir, p)) {
             PatNode::Wild | PatNode::Var(_, _) | PatNode::Unit => None,
             PatNode::Int(n) => Some(Ctor::Int(n)),
             PatNode::Bool(b) => Some(Ctor::Bool(b)),
@@ -127,6 +134,7 @@ fn ctor_of(ir: &IrArena, arena: &TypeArena, pv: PatView, record_keys: &[Arc<str>
                 tag: ir.str_arc(tag),
                 has_payload: payload.is_some(),
             }),
+            PatNode::As(_, _, _) => unreachable!("unwrapped by unwrap_as"),
         },
     }
 }
@@ -234,7 +242,7 @@ fn specialize_row(
             }
             _ => None,
         },
-        PatView::Pat(p) => match (ir.pat(p), ctor) {
+        PatView::Pat(p) => match (ir.pat(unwrap_as(ir, p)), ctor) {
             (PatNode::Int(a), Ctor::Int(b)) if a == *b => Some(tail.to_vec()),
             (PatNode::Bool(a), Ctor::Bool(b)) if a == *b => Some(tail.to_vec()),
             (PatNode::Text(a), Ctor::Text(b)) if ir.str(a) == b.as_ref() => Some(tail.to_vec()),
@@ -506,7 +514,7 @@ pub(super) fn is_exhaustive_on_ir(
 
 pub(super) fn pat_needs_type_check_ir(ir: &IrArena, pat: PatId) -> bool {
     matches!(
-        ir.pat(pat),
+        ir.pat(unwrap_as(ir, pat)),
         PatNode::Var(_, _)
             | PatNode::Nil
             | PatNode::Some(_)
@@ -521,7 +529,7 @@ pub(super) fn pat_binds_vars_ir(ir: &IrArena, root: PatId) -> bool {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
         match ir.pat(id) {
-            PatNode::Var(_, _) => return true,
+            PatNode::Var(_, _) | PatNode::As(_, _, _) => return true,
             PatNode::Some(inner) => stack.push(inner),
             PatNode::Cons(h, t) => {
                 stack.push(t);

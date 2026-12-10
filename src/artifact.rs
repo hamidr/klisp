@@ -800,6 +800,13 @@ fn write_pat_rule(out: &mut String, rule: &PatRule) {
                     stack.push(Task::Lit("]"));
                     stack.push(Task::Node(*inner));
                 }
+                PatRuleNode::As(s, inner) => {
+                    out.push_str("[\"as\" ");
+                    out.push_str(&s.to_string());
+                    out.push(' ');
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Node(*inner));
+                }
             },
         }
     }
@@ -3093,6 +3100,7 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
         FinishRecord(Vec<Arc<str>>),
         FinishVariant { enum_name: Arc<str>, tag: Arc<str> },
         FinishTypeCheck(BoundaryType),
+        FinishAs(u16),
     }
     let mut nodes = Vec::new();
     let mut results: Vec<u32> = Vec::new();
@@ -3291,6 +3299,11 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
                         stack.push(Task::FinishTypeCheck(bt));
                         stack.push(Task::Enter(inner_node));
                     }
+                    ("as", [_, slot_node, inner_node]) => {
+                        let slot = decode_u16(slot_node)?;
+                        stack.push(Task::FinishAs(slot));
+                        stack.push(Task::Enter(inner_node));
+                    }
                     _ => {
                         return Err(ArtifactError::InvalidFormat(format!(
                             "invalid pat rule `{tag}`"
@@ -3338,6 +3351,12 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
                 let inner = results.pop().expect("type_check inner");
                 let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                 nodes.push(PatRuleNode::TypeCheck(bt, inner));
+                results.push(id);
+            }
+            Task::FinishAs(slot) => {
+                let inner = results.pop().expect("as inner");
+                let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+                nodes.push(PatRuleNode::As(slot, inner));
                 results.push(id);
             }
         }
@@ -3623,6 +3642,14 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
                 return Err(ArtifactError::InvalidFormat(
                     "pattern var slot out of bounds".to_string(),
                 ));
+            }
+            PatRuleNode::As(s, inner) => {
+                if *s >= locals_count {
+                    return Err(ArtifactError::InvalidFormat(
+                        "pattern as slot out of bounds".to_string(),
+                    ));
+                }
+                check_child(*inner)?;
             }
             PatRuleNode::Cons(h, t) => {
                 check_child(*h)?;

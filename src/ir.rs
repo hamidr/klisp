@@ -218,6 +218,7 @@ pub(crate) enum PatNode {
         tag: StrId,
         payload: Option<PatId>,
     },
+    As(StrId, SymbolOrigin, PatId),
 }
 
 const _: () = assert!(std::mem::size_of::<PatNode>() <= 24);
@@ -925,6 +926,7 @@ impl IrArena {
                         stack.push(sub);
                     }
                 }
+                PatNode::As(_, _, inner) => stack.push(inner),
                 _ => return false,
             }
         }
@@ -963,6 +965,15 @@ impl IrArena {
                     payload: Some(inner),
                     ..
                 } => stack.push(inner),
+                PatNode::As(name, _, inner) => {
+                    if !seen.insert(name) {
+                        return Err(Diagnostic::new(
+                            format!("duplicate variable `{}` in pattern", self.str(name)),
+                            self.pat_pos(id),
+                        ));
+                    }
+                    stack.push(inner);
+                }
                 _ => {}
             }
         }

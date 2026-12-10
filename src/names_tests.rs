@@ -163,6 +163,7 @@ mod drift {
         ),
         ("&", "the rest entry marker of defsyntax map patterns"),
         ("keys", "the :keys destructuring key"),
+        ("as", "the :as destructuring key"),
         ("else", "the cond fallback keyword"),
         (":else", "the cond fallback keyword"),
         (
