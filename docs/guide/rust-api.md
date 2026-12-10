@@ -228,6 +228,11 @@ assert_eq!(type_err.pos.map(|p| p.line), Some(2));
 - `name() -> &str` and `signature() -> &Signature` (where `Signature::effects`
   is an `Effects { io: bool, fails: Vec<BoundaryType> }` with
   `Effects::is_pure()` and `Signature::effects_text()`)
+- `meta() -> &BTreeMap<String, Value>`: compile-time literal metadata attached
+  by a top-level `(syntax/meta {:k lit ...} (fn ...))` wrapper (empty when
+  absent). Keyword keys are stored without the leading `:`, keyword values are
+  stored as `Value::Text` without `:`, and the wrapper is stripped before
+  bytecode emission with zero runtime overhead.
 - `call(args: &[Value], limits: &Limits) -> CallOutcome`: run a function without
   `io` under fuel, recursion depth, memory, and cooperative cancellation
   (`Budget` / `Unlimited`). An unhandled `fail` value returns
@@ -350,6 +355,47 @@ functions with `from_artifact_text` or `from_artifact_text_with` fails with
 `from_artifact_text_with_dialect_and_limits` to bind every required signature
 against `dialect` (failing with `ArtifactError::InvalidFormat` if any pure host
 function is missing or its signature differs).
+
+Similarly, artifacts omit `:meta` when `CompiledFn::meta()` is empty and
+serialize `:meta {...}` when non-empty. `CompiledFn::from_artifact_text`
+restores `meta()` directly, and `recompile_artifact` preserves `meta()` across
+bytecode versions because `:expanded` retains the top-level `(syntax/meta ...)`
+wrapper.
+
+```rust
+use klisp::{declare, declare_with, recompile_artifact, CompiledFn, Dialect, Value};
+
+let dialect = Dialect::new().prelude(
+    r#"(defsyntax role-fn
+         ([{:role ?r :monotone (syntax/opt ?m false) :fn ?f}]
+          (syntax/meta {:role ?r :monotone ?m} ?f)))"#,
+);
+
+let tagged = declare_with(
+    &dialect,
+    "inc",
+    "(role-fn {:role :agg :fn (fn [x] (+ x 1))})",
+)
+.expect("tagged function compiles");
+assert_eq!(tagged.meta().get("role"), Some(&Value::text("agg")));
+assert_eq!(tagged.meta().get("monotone"), Some(&Value::Bool(false)));
+
+let text = tagged.to_artifact_text();
+assert!(text.contains(":meta "));
+
+let restored = CompiledFn::from_artifact_text(&text).expect("restores :meta");
+assert_eq!(restored.meta(), tagged.meta());
+
+let stale = text.replacen(":version 3", ":version 2", 1);
+let recompiled = recompile_artifact(&Dialect::new(), "inc", &stale)
+    .expect("recompiles with preserved metadata");
+assert_eq!(recompiled.meta(), tagged.meta());
+assert_eq!(recompiled.signature(), tagged.signature());
+
+let plain = declare("id", "(fn [x] (+ x 1))").expect("plain function compiles");
+assert!(plain.meta().is_empty());
+assert!(!plain.to_artifact_text().contains(":meta"));
+```
 
 ```rust
 use klisp::{

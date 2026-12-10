@@ -214,3 +214,54 @@
       "(defsyntax dup-rest-var ([{:a ?x & ?x}] ?x)) (def f (fn [] 0))")
     (refused? "with-rest"
       "(defsyntax with-rest ([{:a ?a & ?rest}] ?a)) (def f (fn [] (with-rest {:a 1 :b 2 :b 3})))")))
+
+(def meta-inc
+  (syntax/meta {:class :distributive
+                :monotone true
+                :weight 2
+                :label "inc"
+                :tags ["a" "b"]
+                :nested {:ok true :mode :fast}}
+    (fn [x] (+ x 1))))
+
+(defsyntax meta-agg
+  ([{:class ?c :monotone (syntax/opt ?m false) :init ?i :step ?s}]
+   (syntax/meta {:class ?c :monotone ?m}
+     (fn [xs] (fold ?s ?i xs)))))
+
+(def meta-sum
+  (meta-agg {:step (fn [x acc] (+ acc x)) :class :distributive :init 0}))
+
+(def meta-count-pos
+  (meta-agg {:monotone true :class :algebraic :init 0 :step (fn [x acc] (if (> x 0) (+ acc 1) acc))}))
+
+(deftest syntax-meta-transparency-and-refusals
+  (testing "top-level syntax/meta has zero effect on signature or runtime evaluation"
+    (signature? "(int) -> int" meta-inc)
+    (is (= 42 (meta-inc 41))))
+  (testing "defsyntax unordered map with syntax/opt emits valid syntax/meta"
+    (signature? "((list int)) -> int" meta-sum)
+    (is (= 6 (meta-sum '(1 2 3))))
+    (signature? "((list int)) -> int" meta-count-pos)
+    (is (= 2 (meta-count-pos '(-1 2 0 5)))))
+  (testing "compile-time refusals for invalid syntax/meta forms"
+    (refused? "compile-time literals"
+      "(def f (syntax/meta {:k (+ 1 2)} (fn [x] x)))")
+    (refused? "compile-time literals"
+      "(def f (syntax/meta {:k x} (fn [x] x)))")
+    (refused? "must be keywords"
+      "(def f (syntax/meta {\"k\" 1} (fn [x] x)))")
+    (refused? "must be keywords"
+      "(def f (syntax/meta {1 2} (fn [x] x)))")
+    (refused? "duplicate `syntax/meta` key"
+      "(def f (syntax/meta {:a 1 :a 2} (fn [x] x)))")
+    (refused? "nested `syntax/meta` is not allowed"
+      "(def f (syntax/meta {:a 1} (syntax/meta {:b 2} (fn [x] x))))")
+    (refused? "only allowed at the top level"
+      "(def f (fn [x] (syntax/meta {:a 1} x)))")
+    (refused? "only allowed at the top level"
+      "(def f (fn [x] (let [y (syntax/meta {:a 1} x)] y)))")
+    (refused? "expects 2 arguments"
+      "(def f (syntax/meta {:a 1}))")
+    (refused? "must be a literal map"
+      "(def f (syntax/meta 42 (fn [x] x)))")))

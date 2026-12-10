@@ -204,3 +204,66 @@ optional `& ?rest` pair), matching is order-independent:
   (let [default-step (fn [n] 0)]
     (is (= [17 "{}"] (job-score {:base 2})))))
 ```
+
+## Compile-time host metadata (`syntax/meta`)
+
+A top-level `(syntax/meta {:key literal ...} fn-form)` wrapper attaches static,
+validated metadata to a compiled function without adding runtime overhead or
+changing its `Signature` or `Effects`:
+
+- **Top-level function position only:** recognized directly around `(fn ...)`
+  in `declare_with`, `declare_with_helpers`, `declare_with_resolver`, and
+  top-level `def` values in `declare_module`. Nested `syntax/meta` or
+  `syntax/meta` inside an expression body is refused at compile time.
+- **Keyword keys, literal values:** every key must be a unique literal keyword
+  (stored in `CompiledFn::meta()` without the leading `:`). Values must be
+  compile-time literals: integers, finite floats, booleans, characters, strings,
+  keywords (stored as `Value::Text` without `:`), `nil`, `unit`, literal lists
+  or vectors, sets, or nested literal records and maps. Variables and function
+  calls in metadata values are refused at compile time.
+- **Composed with unordered map macros:** a host prelude macro can match
+  keyword options with `(syntax/opt ?var default)` and forward them into
+  `(syntax/meta ...)` in one pass, so the host reads validated metadata from
+  `CompiledFn::meta()` without a second parser.
+
+```klisp
+(defsyntax agg
+  ([{:class ?c :monotone (syntax/opt ?m false) :init ?i :step ?s}]
+   (syntax/meta {:class ?c :monotone ?m}
+     (fn [xs] (fold ?s ?i xs)))))
+
+(def sum-all
+  (agg {:step (fn [x acc] (+ acc x)) :class :distributive :init 0}))
+
+(deftest syntax-meta-guide
+  (signature? "((list int)) -> int" sum-all)
+  (is (= 10 (sum-all '(1 2 3 4)))))
+```
+
+```rust
+use klisp::{declare_with, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let dialect = Dialect::new().prelude(
+    r#"(defsyntax agg
+         ([{:class ?c :monotone (syntax/opt ?m false) :init ?i :step ?s}]
+          (syntax/meta {:class ?c :monotone ?m}
+            (fn [xs] (fold ?s ?i xs)))))"#,
+);
+
+let sum_fn = declare_with(
+    &dialect,
+    "sum",
+    "(agg {:step (fn [x acc] (+ acc x)) :class :distributive :init 0})",
+)
+.expect("valid agg with metadata");
+
+assert_eq!(sum_fn.meta().get("class"), Some(&Value::text("distributive")));
+assert_eq!(sum_fn.meta().get("monotone"), Some(&Value::Bool(false)));
+assert_eq!(sum_fn.signature().to_string(), "((list int)) -> int");
+
+let out = sum_fn.call(
+    &[Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)])],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(6));
+```
