@@ -161,6 +161,7 @@ mod drift {
             "syntax/opt",
             "the optional key marker of defsyntax map patterns",
         ),
+        ("&", "the rest entry marker of defsyntax map patterns"),
         ("keys", "the :keys destructuring key"),
         ("else", "the cond fallback keyword"),
         (":else", "the cond fallback keyword"),

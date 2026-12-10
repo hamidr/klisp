@@ -1749,3 +1749,193 @@ fn given_optional_keyword_entry_inside_ellipsis_repeat_when_expanded_then_collec
         ])
     );
 }
+
+#[test]
+fn given_keyword_map_with_rest_when_extra_keys_present_then_captures_unmatched_in_order() {
+    let source = r#"
+(defsyntax pair_order
+  ([{?k1 ?v1 ?k2 ?v2}] [(syntax/text ?k1) ?v1 (syntax/text ?k2) ?v2])
+  ([{?k1 ?v1 ?k2 ?v2 ?k3 ?v3}] [(syntax/text ?k1) ?v1 (syntax/text ?k2) ?v2 (syntax/text ?k3) ?v3])
+  ([{}] "empty"))
+(defsyntax split_a
+  ([{:a ?a & ?rest}] [?a (pair_order ?rest)]))
+(defsyntax only_rest
+  ([{& ?rest}] (pair_order ?rest)))
+(fn []
+  [(split_a {:c 3 :a 1 :b 2})
+   (split_a {:a 10 "x" 20 :z 30 4 40})
+   (split_a {:a 7})
+   (only_rest {:y 2 :x 1})
+   (only_rest {})])
+"#;
+    let f = declared(&Dialect::new(), "rest_capture", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::tuple(vec![
+                Value::Int(1),
+                Value::tuple(vec![
+                    Value::text(":c"),
+                    Value::Int(3),
+                    Value::text(":b"),
+                    Value::Int(2),
+                ]),
+            ]),
+            Value::tuple(vec![
+                Value::Int(10),
+                Value::tuple(vec![
+                    Value::text("\"x\""),
+                    Value::Int(20),
+                    Value::text(":z"),
+                    Value::Int(30),
+                    Value::text("4"),
+                    Value::Int(40),
+                ]),
+            ]),
+            Value::tuple(vec![Value::Int(7), Value::text("empty")]),
+            Value::tuple(vec![
+                Value::text(":y"),
+                Value::Int(2),
+                Value::text(":x"),
+                Value::Int(1),
+            ]),
+            Value::text("empty"),
+        ])
+    );
+}
+
+#[test]
+fn given_keyword_map_with_opt_and_rest_when_matched_then_binds_opt_default_and_rest() {
+    let source = r#"
+(defsyntax map_len
+  ([{}] 0)
+  ([{?k1 ?v1}] 1)
+  ([{?k1 ?v1 ?k2 ?v2}] 2))
+(defsyntax cfg
+  ([{:a ?a :b (syntax/opt ?b 100) & ?rest}] [?a ?b (map_len ?rest)]))
+(fn []
+  [(cfg {:a 1})
+   (cfg {:b 2 :a 1})
+   (cfg {:c 3 :a 1 :d 4})
+   (cfg {:c 3 :b 20 :a 1})])
+"#;
+    let f = declared(&Dialect::new(), "opt_and_rest", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::tuple(vec![Value::Int(1), Value::Int(100), Value::Int(0)]),
+            Value::tuple(vec![Value::Int(1), Value::Int(2), Value::Int(0)]),
+            Value::tuple(vec![Value::Int(1), Value::Int(100), Value::Int(2)]),
+            Value::tuple(vec![Value::Int(1), Value::Int(20), Value::Int(1)]),
+        ])
+    );
+}
+
+#[test]
+fn given_malformed_rest_entry_or_duplicate_var_when_defining_defsyntax_then_rejected_with_diagnostic(
+) {
+    let cases = [
+        (
+            "duplicate_rest",
+            "(defsyntax m ([{:a ?a & ?r1 & ?r2}] ?a)) (fn [] 0)",
+            "&",
+        ),
+        (
+            "only_duplicate_rest",
+            "(defsyntax m ([{& ?r1 & ?r2}] ?r1)) (fn [] 0)",
+            "&",
+        ),
+        (
+            "non_var_sym",
+            "(defsyntax m ([{:a ?a & rest}] ?a)) (fn [] 0)",
+            "pattern variable",
+        ),
+        (
+            "non_var_int",
+            "(defsyntax m ([{:a ?a & 42}] ?a)) (fn [] 0)",
+            "pattern variable",
+        ),
+        (
+            "bare_question_mark",
+            "(defsyntax m ([{:a ?a & ?}] ?a)) (fn [] 0)",
+            "pattern variable",
+        ),
+        (
+            "dup_var_req_rest",
+            "(defsyntax m ([{:a ?x & ?x}] ?x)) (fn [] 0)",
+            "duplicate pattern variable",
+        ),
+        (
+            "dup_var_opt_rest",
+            "(defsyntax m ([{:a (syntax/opt ?x 1) & ?x}] ?x)) (fn [] 0)",
+            "duplicate pattern variable",
+        ),
+    ];
+    for (name, src, expected) in cases {
+        let err = refused(&Dialect::new(), name, src);
+        assert!(
+            err.contains(expected),
+            "case `{name}`: expected diagnostic containing `{expected}`, got:\n{err}"
+        );
+    }
+}
+
+#[test]
+fn given_duplicate_keyword_in_input_map_when_matching_rest_map_pattern_then_match_fails() {
+    let source = r#"
+(defsyntax pick
+  ([{:a ?a & ?rest}] ?a)
+  ([?other] -1))
+(defsyntax pick_all
+  ([{& ?rest}] 1)
+  ([?other] -1))
+(fn []
+  [(pick {:a 1 :b 2})
+   (pick {:a 1 :a 2})
+   (pick {:a 1 :b 2 :b 3})
+   (pick_all {:x 1 :y 2})
+   (pick_all {:x 1 :x 2})])
+"#;
+    let f = declared(&Dialect::new(), "dup_input_rest", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::Int(1),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(1),
+            Value::Int(-1),
+        ])
+    );
+}
+
+#[test]
+fn given_rest_map_pattern_inside_ellipsis_repeat_when_expanded_then_collects_rest_maps() {
+    let source = r#"
+(defsyntax map_len
+  ([{}] 0)
+  ([{?k1 ?v1}] 1)
+  ([{?k1 ?v1 ?k2 ?v2}] 2))
+(defsyntax rest_counts
+  ([{:a ?a & ?rest} ...] [(+ ?a (map_len ?rest)) ...]))
+(defsyntax rest_counts_with_zero
+  ([{:a ?a & ?rest} ...] [0 0 (+ ?a (map_len ?rest)) ...]))
+(fn []
+  [(rest_counts {:a 1} {:b 2 :a 10 :c 3} {:a 100 :d 4})
+   (rest_counts_with_zero)
+   (rest_counts_with_zero {:a 5 :x 1})])
+"#;
+    let f = declared(&Dialect::new(), "rest_repeat", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::tuple(vec![Value::Int(1), Value::Int(12), Value::Int(101)]),
+            Value::tuple(vec![Value::Int(0), Value::Int(0)]),
+            Value::tuple(vec![Value::Int(0), Value::Int(0), Value::Int(6)]),
+        ])
+    );
+}
