@@ -1,7 +1,7 @@
 ---
 id: ADR-039
 title: Effectful artifact metadata extraction and recompilation helper
-status: proposed
+status: accepted
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Expose artifact command and pipe-source metadata plus recompile_artifact for upgrading effectful artifacts
