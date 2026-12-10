@@ -1,7 +1,7 @@
 ---
 id: ADR-039
 title: Effectful artifact metadata extraction and recompilation helper
-status: implementing
+status: implemented
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Expose artifact command and pipe-source metadata plus recompile_artifact for upgrading effectful artifacts
@@ -116,6 +116,6 @@ pure-host-function artifacts.
 
 - [x] T1 Add `ArtifactFallbackInfo`, `artifact_fallback_info` / `artifact_fallback_info_with`, `ArtifactRecompileError`, and `recompile_artifact` / `recompile_artifact_with` in `src/artifact.rs` (re-exported in `src/lib.rs`), validating dialect `commands`/`pipe_sources`/`host_pure_fns` up front, stripping preludes before recompiling `:expanded`, failing closed on `SignatureMismatch`, and keeping `artifact_expanded_text*` as wrappers, with unit tests
 - [x] T2 Document `ArtifactFallbackInfo`, `artifact_fallback_info*`, `ArtifactRecompileError`, and `recompile_artifact*` in `docs/guide/rust-api.md` with runnable doc-tests (after: T1)
-- [ ] G1 Run artifact fallback tests verifying stale-version artifacts using `Dialect::command`, `Dialect::pipe_source`, and `Dialect::pure_fn` fail `from_artifact_text_with` with `UnsupportedVersion`, succeed under `recompile_artifact_with`, and fail cleanly on missing/mismatched capabilities or signature drift (after: T2)
-- [ ] G2 Run existing `artifact_expanded_text` tests verifying backwards compatibility (after: T2)
-- [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles or indirect calls from ADR-039 (after: T2)
+- [x] G1 Run artifact fallback tests verifying stale-version artifacts using `Dialect::command`, `Dialect::pipe_source`, and `Dialect::pure_fn` fail `from_artifact_text_with` with `UnsupportedVersion`, succeed under `recompile_artifact_with`, and fail cleanly on missing/mismatched capabilities or signature drift (after: T2)
+- [x] G2 Run existing `artifact_expanded_text` tests verifying backwards compatibility (after: T2)
+- [x] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles or indirect calls from ADR-039 (after: T2)
