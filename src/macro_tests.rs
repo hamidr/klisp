@@ -1584,3 +1584,168 @@ fn given_non_keyword_map_pattern_when_keys_are_reordered_then_matching_stays_pos
         ])
     );
 }
+
+#[test]
+fn given_optional_keyword_entry_when_present_or_absent_then_binds_input_or_default() {
+    let source = r#"
+(defsyntax cfg
+  ([{:a ?a :b (syntax/opt ?b 10)}] (+ (* ?a 100) ?b))
+  ([?other] -1))
+(defsyntax all_opt
+  ([{:x (syntax/opt ?x 1) :y (syntax/opt ?y 2) :z (syntax/opt ?z 3)}]
+   (+ (* ?x 100) (+ (* ?y 10) ?z)))
+  ([?other] -1))
+(fn []
+  [(cfg {:a 2 :b 5})
+   (cfg {:b 5 :a 2})
+   (cfg {:a 2})
+   (cfg {:b 5})
+   (cfg {:a 2 :c 9})
+   (cfg {:a 2 :b 5 :b 6})
+   (all_opt {})
+   (all_opt {:y 7})
+   (all_opt {:z 9 :x 4})
+   (all_opt {:z 9 :y 8 :x 7})
+   (all_opt {:x 1 :extra 2})])
+"#;
+    let f = declared(&Dialect::new(), "opt_keys", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::Int(205),
+            Value::Int(205),
+            Value::Int(210),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(123),
+            Value::Int(173),
+            Value::Int(429),
+            Value::Int(789),
+            Value::Int(-1),
+        ])
+    );
+}
+
+#[test]
+fn given_optional_default_form_when_caller_shadows_symbols_then_default_resolves_at_def_origin() {
+    let dialect = Dialect::new().prelude(
+        r#"
+(defsyntax prelude_opt
+  ([{:x ?x :step (syntax/opt ?step (fn [n] (+ n 10)))}] (?step ?x)))
+"#,
+    );
+    let f_prelude = declared(
+        &dialect,
+        "prelude_opt_hygiene",
+        "(fn [v] (let [+ (fn [a b] 0) fn 99] (prelude_opt {:x v})))",
+    );
+    assert_eq!(
+        f_prelude
+            .call(&[Value::Int(5)], &Limits::unbounded(10_000))
+            .result
+            .unwrap(),
+        Value::Int(15)
+    );
+
+    #[cfg(feature = "modules")]
+    {
+        let module_src = r#"
+(defn mod_helper [n] (* n 10))
+(defsyntax mod_opt
+  ([{:v (syntax/opt ?v (mod_helper 4))}] ?v))
+(defn run []
+  (let [mod_helper (fn [n] 0)]
+    (mod_opt {})))
+"#;
+        let module = crate::declare_module(&Dialect::new().with_module_prelude(), "m", module_src)
+            .unwrap_or_else(|d| panic!("{}", d.render("m", module_src)));
+        let val = module
+            .get("run")
+            .unwrap()
+            .call(&[], &Limits::unbounded(10_000))
+            .result
+            .unwrap();
+        assert_eq!(val, Value::Int(40));
+    }
+}
+
+#[test]
+fn given_malformed_syntax_opt_or_duplicate_var_when_defining_defsyntax_then_rejected_with_diagnostic(
+) {
+    let cases = [
+        (
+            "zero_args",
+            "(defsyntax m ([{:a (syntax/opt)}] 0)) (fn [] 0)",
+            "syntax/opt",
+        ),
+        (
+            "one_arg",
+            "(defsyntax m ([{:a (syntax/opt ?a)}] ?a)) (fn [] 0)",
+            "syntax/opt",
+        ),
+        (
+            "three_args",
+            "(defsyntax m ([{:a (syntax/opt ?a 1 2)}] ?a)) (fn [] 0)",
+            "syntax/opt",
+        ),
+        (
+            "non_var_sym",
+            "(defsyntax m ([{:a (syntax/opt a 1)}] 0)) (fn [] 0)",
+            "pattern variable",
+        ),
+        (
+            "non_var_int",
+            "(defsyntax m ([{:a (syntax/opt 1 2)}] 0)) (fn [] 0)",
+            "pattern variable",
+        ),
+        (
+            "bare_question_mark",
+            "(defsyntax m ([{:a (syntax/opt ? 1)}] 0)) (fn [] 0)",
+            "pattern variable",
+        ),
+        (
+            "dup_var_req_opt",
+            "(defsyntax m ([{:a ?x :b (syntax/opt ?x 1)}] ?x)) (fn [] 0)",
+            "duplicate pattern variable",
+        ),
+        (
+            "dup_var_opt_opt",
+            "(defsyntax m ([{:a (syntax/opt ?x 1) :b (syntax/opt ?x 2)}] ?x)) (fn [] 0)",
+            "duplicate pattern variable",
+        ),
+    ];
+    for (name, src, expected) in cases {
+        let err = refused(&Dialect::new(), name, src);
+        assert!(
+            err.contains(expected),
+            "case `{name}`: expected diagnostic containing `{expected}`, got:\n{err}"
+        );
+    }
+}
+
+#[test]
+fn given_optional_keyword_entry_inside_ellipsis_repeat_when_expanded_then_collects_vars_and_defaults(
+) {
+    let source = r#"
+(defsyntax sum_opts
+  ([{:a ?a :b (syntax/opt ?b 10)} ...] [(+ ?a ?b) ...]))
+(defsyntax count_opts
+  ([{:a ?a :b (syntax/opt ?b 10)} ...] [0 0 (+ ?a ?b) ...]))
+(fn []
+  [(sum_opts {:a 1} {:b 20 :a 2} {:a 3})
+   (count_opts)
+   (count_opts {:a 5})])
+"#;
+    let f = declared(&Dialect::new(), "opt_repeat", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::tuple(vec![Value::Int(11), Value::Int(22), Value::Int(13)]),
+            Value::tuple(vec![Value::Int(0), Value::Int(0)]),
+            Value::tuple(vec![Value::Int(0), Value::Int(0), Value::Int(15)]),
+        ])
+    );
+}

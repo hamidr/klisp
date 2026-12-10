@@ -94,6 +94,16 @@ struct SeqPattern {
     suffix: Vec<PatId>,
 }
 
+enum KeyMapVal {
+    Required(PatId),
+    Optional { var: Arc<str>, default: Syntax },
+}
+
+struct KeyMapEntry {
+    key: Arc<str>,
+    val: KeyMapVal,
+}
+
 enum PatElem {
     Var(Arc<str>),
     Symbol(Arc<str>),
@@ -110,7 +120,7 @@ enum PatElem {
     Vector(SeqId),
     Set(SeqId),
     Map(Vec<(PatId, PatId)>),
-    KeyMap(Vec<(Arc<str>, PatId)>),
+    KeyMap(Vec<KeyMapEntry>),
 }
 
 #[derive(Clone, Copy)]
@@ -512,9 +522,14 @@ fn parse_defsyntax(form: &Syntax, is_prelude: bool) -> Result<MacroDef, Diagnost
             form.pos,
         ));
     }
+    let def_origin = if is_prelude {
+        SymbolOrigin::Prelude
+    } else {
+        SymbolOrigin::Module
+    };
     let mut rules = Vec::with_capacity(rule_nodes.len());
     for rule_node in rule_nodes {
-        rules.push(parse_rule(name, rule_node)?);
+        rules.push(parse_rule(name, rule_node, def_origin)?);
     }
     Ok(MacroDef {
         name: Arc::clone(name),
@@ -524,7 +539,11 @@ fn parse_defsyntax(form: &Syntax, is_prelude: bool) -> Result<MacroDef, Diagnost
     })
 }
 
-fn parse_rule(macro_name: &str, node: &Syntax) -> Result<Rule, Diagnostic> {
+fn parse_rule(
+    macro_name: &str,
+    node: &Syntax,
+    def_origin: SymbolOrigin,
+) -> Result<Rule, Diagnostic> {
     let SyntaxKind::List(parts) = &node.kind else {
         return Err(Diagnostic::new(
             format!("each rule of macro `{macro_name}` must be a list ([pat ...] template)"),
@@ -545,7 +564,7 @@ fn parse_rule(macro_name: &str, node: &Syntax) -> Result<Rule, Diagnostic> {
     };
     let mut seen = HashSet::new();
     let mut arena = PatArena::new();
-    let pattern = compile_seq_pattern(pat_elems, &mut seen, &mut arena)?;
+    let pattern = compile_seq_pattern(pat_elems, def_origin, &mut seen, &mut arena)?;
     Ok(Rule {
         arena,
         pattern,
@@ -580,8 +599,210 @@ enum CompileFrame<'a> {
     KeyMap {
         entries: &'a [(Syntax, Syntax)],
         idx: usize,
-        pairs: Vec<(Arc<str>, PatId)>,
+        pairs: Vec<KeyMapEntry>,
     },
+}
+
+fn enter_tag_origin<'a>(
+    mut node: &'a Syntax,
+    origin: SymbolOrigin,
+    frames: &mut Vec<CloneFrame<'a>>,
+) -> Option<Syntax> {
+    loop {
+        match &node.kind {
+            SyntaxKind::Symbol(s) => {
+                return Some(Syntax::with_origin(
+                    SyntaxKind::Symbol(Arc::clone(s)),
+                    node.pos,
+                    origin,
+                ));
+            }
+            SyntaxKind::Quote(inner) => {
+                frames.push(CloneFrame::Quote {
+                    pos: node.pos,
+                    origin: node.origin,
+                });
+                node = inner;
+            }
+            SyntaxKind::List(xs) => {
+                frames.push(CloneFrame::Seq {
+                    kind: SeqKind::List,
+                    pos: node.pos,
+                    origin: node.origin,
+                    items: xs,
+                    idx: 0,
+                    out: Vec::with_capacity(xs.len()),
+                });
+                return None;
+            }
+            SyntaxKind::Vector(xs) => {
+                frames.push(CloneFrame::Seq {
+                    kind: SeqKind::Vector,
+                    pos: node.pos,
+                    origin: node.origin,
+                    items: xs,
+                    idx: 0,
+                    out: Vec::with_capacity(xs.len()),
+                });
+                return None;
+            }
+            SyntaxKind::Set(xs) => {
+                frames.push(CloneFrame::Seq {
+                    kind: SeqKind::Set,
+                    pos: node.pos,
+                    origin: node.origin,
+                    items: xs,
+                    idx: 0,
+                    out: Vec::with_capacity(xs.len()),
+                });
+                return None;
+            }
+            SyntaxKind::Map(entries) => {
+                frames.push(CloneFrame::Map {
+                    pos: node.pos,
+                    origin: node.origin,
+                    entries,
+                    idx: 0,
+                    pending_key: None,
+                    out: Vec::with_capacity(entries.len()),
+                });
+                return None;
+            }
+            other => {
+                return Some(Syntax::with_origin(other.clone(), node.pos, node.origin));
+            }
+        }
+    }
+}
+
+fn tag_syntax_origin(root: &Syntax, origin: SymbolOrigin) -> Syntax {
+    let mut frames = Vec::new();
+    let mut pending = enter_tag_origin(root, origin, &mut frames);
+    loop {
+        if let Some(mut syn) = pending.take() {
+            loop {
+                let Some(top) = frames.last_mut() else {
+                    return syn;
+                };
+                match top {
+                    CloneFrame::Quote { pos, origin: o } => {
+                        let (p, o) = (*pos, *o);
+                        frames.pop();
+                        syn = Syntax::with_origin(SyntaxKind::Quote(Box::new(syn)), p, o);
+                    }
+                    CloneFrame::Seq { out, .. } => {
+                        out.push(syn);
+                        break;
+                    }
+                    CloneFrame::Map {
+                        pending_key, out, ..
+                    } => {
+                        if let Some(k) = pending_key.take() {
+                            out.push((k, syn));
+                        } else {
+                            *pending_key = Some(syn);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let next = match frames.last_mut().expect("active tag origin frame") {
+            CloneFrame::Seq { items, idx, .. } => {
+                if *idx < items.len() {
+                    let c = &items[*idx];
+                    *idx += 1;
+                    Some(c)
+                } else {
+                    None
+                }
+            }
+            CloneFrame::Map {
+                entries,
+                idx,
+                pending_key,
+                ..
+            } => {
+                if *idx < entries.len() {
+                    if pending_key.is_some() {
+                        let v = &entries[*idx].1;
+                        *idx += 1;
+                        Some(v)
+                    } else {
+                        Some(&entries[*idx].0)
+                    }
+                } else {
+                    None
+                }
+            }
+            CloneFrame::Quote { .. } => unreachable!("quote resolves via pending"),
+        };
+        if let Some(child) = next {
+            pending = enter_tag_origin(child, origin, &mut frames);
+            continue;
+        }
+        pending = Some(match frames.pop().expect("finished tag origin frame") {
+            CloneFrame::Seq {
+                kind,
+                pos,
+                origin: o,
+                out,
+                ..
+            } => {
+                let sk = match kind {
+                    SeqKind::List => SyntaxKind::List(out),
+                    SeqKind::Vector => SyntaxKind::Vector(out),
+                    SeqKind::Set => SyntaxKind::Set(out),
+                };
+                Syntax::with_origin(sk, pos, o)
+            }
+            CloneFrame::Map {
+                pos,
+                origin: o,
+                out,
+                ..
+            } => Syntax::with_origin(SyntaxKind::Map(out), pos, o),
+            CloneFrame::Quote { .. } => unreachable!("quote resolves via pending"),
+        });
+    }
+}
+
+fn parse_syntax_opt(node: &Syntax) -> Result<Option<(&Syntax, &Arc<str>, &Syntax)>, Diagnostic> {
+    let SyntaxKind::List(items) = &node.kind else {
+        return Ok(None);
+    };
+    let Some(SyntaxKind::Symbol(head)) = items.first().map(|n| &n.kind) else {
+        return Ok(None);
+    };
+    if head.as_ref() != "syntax/opt" {
+        return Ok(None);
+    }
+    if items.len() != 3 {
+        return Err(Diagnostic::new(
+            "syntax/opt expects exactly two arguments: (syntax/opt ?var default)",
+            node.pos,
+        ));
+    }
+    let SyntaxKind::Symbol(var) = &items[1].kind else {
+        return Err(Diagnostic::new(
+            "first argument to syntax/opt must be a pattern variable like ?x",
+            items[1].pos,
+        ));
+    };
+    if !is_pat_var(var) {
+        return Err(Diagnostic::new(
+            "first argument to syntax/opt must be a pattern variable like ?x",
+            items[1].pos,
+        ));
+    }
+    Ok(Some((&items[1], var, &items[2])))
+}
+
+fn insert_key_map_entry(pairs: &mut Vec<KeyMapEntry>, key: Arc<str>, val: KeyMapVal) {
+    let pos = pairs
+        .binary_search_by(|entry| entry.key.as_ref().cmp(key.as_ref()))
+        .unwrap_or_else(|pos| pos);
+    pairs.insert(pos, KeyMapEntry { key, val });
 }
 
 fn check_duplicate_map_keys(entries: &[(Syntax, Syntax)]) -> Result<(), Diagnostic> {
@@ -702,6 +923,7 @@ fn enter_compile_elem<'a>(
 
 fn compile_seq_pattern(
     nodes: &[Syntax],
+    def_origin: SymbolOrigin,
     seen: &mut HashSet<Arc<str>>,
     arena: &mut PatArena,
 ) -> Result<SeqId, Diagnostic> {
@@ -758,10 +980,7 @@ fn compile_seq_pattern(
                         let SyntaxKind::Key(k) = &entries[*idx].0.kind else {
                             unreachable!("KeyMap frame only holds SyntaxKind::Key keys");
                         };
-                        let pos = pairs
-                            .binary_search_by(|(pk, _)| pk.as_ref().cmp(k.as_ref()))
-                            .unwrap_or_else(|pos| pos);
-                        pairs.insert(pos, (Arc::clone(k), pat_id));
+                        insert_key_map_entry(pairs, Arc::clone(k), KeyMapVal::Required(pat_id));
                         *idx += 1;
                         break;
                     }
@@ -769,6 +988,7 @@ fn compile_seq_pattern(
             }
         }
 
+        let mut opt_var_check: Option<&Syntax> = None;
         let next_node = match frames.last_mut().expect("active frame") {
             CompileFrame::Seq {
                 nodes,
@@ -818,10 +1038,43 @@ fn compile_seq_pattern(
                     None
                 }
             }
-            CompileFrame::KeyMap { entries, idx, .. } => entries.get(*idx).map(|(_, v)| v),
+            CompileFrame::KeyMap {
+                entries,
+                idx,
+                pairs,
+            } => {
+                if *idx < entries.len() {
+                    let (k_node, v_node) = &entries[*idx];
+                    if let Some((var_node, var, default_node)) = parse_syntax_opt(v_node)? {
+                        let SyntaxKind::Key(k) = &k_node.kind else {
+                            unreachable!("KeyMap frame only holds SyntaxKind::Key keys");
+                        };
+                        let default = tag_syntax_origin(default_node, def_origin);
+                        insert_key_map_entry(
+                            pairs,
+                            Arc::clone(k),
+                            KeyMapVal::Optional {
+                                var: Arc::clone(var),
+                                default,
+                            },
+                        );
+                        *idx += 1;
+                        opt_var_check = Some(var_node);
+                        None
+                    } else {
+                        Some(v_node)
+                    }
+                } else {
+                    None
+                }
+            }
             CompileFrame::Quote => unreachable!("quote frames resolve via pending"),
         };
 
+        if let Some(var_node) = opt_var_check {
+            enter_compile_elem(var_node, seen, arena, &mut frames)?;
+            continue;
+        }
         if let Some(cur) = next_node {
             pending = enter_compile_elem(cur, seen, arena, &mut frames)?;
             continue;
@@ -880,8 +1133,11 @@ fn collect_pat_vars(arena: &PatArena, root: PatId, out: &mut Vec<Arc<str>>) {
                 }
             }
             PatElem::KeyMap(entries) => {
-                for &(_, v) in entries.iter().rev() {
-                    stack.push(v);
+                for entry in entries.iter().rev() {
+                    match &entry.val {
+                        KeyMapVal::Required(v) => stack.push(*v),
+                        KeyMapVal::Optional { var, .. } => out.push(Arc::clone(var)),
+                    }
                 }
             }
             _ => {}
@@ -902,7 +1158,7 @@ enum MatchFrame<'a> {
         val_next: bool,
     },
     KeyMap {
-        pats: &'a [(Arc<str>, PatId)],
+        pats: &'a [KeyMapEntry],
         nodes: &'a [(Syntax, Syntax)],
         idx: usize,
         matched: Vec<bool>,
@@ -1022,7 +1278,7 @@ fn match_single_elem<'a>(
                 return true;
             }
             (PatElem::KeyMap(pe), SyntaxKind::Map(ne)) => {
-                if pe.len() != ne.len() {
+                if ne.len() > pe.len() {
                     return false;
                 }
                 if !pe.is_empty() {
@@ -1095,6 +1351,17 @@ fn match_seq(
                 matched,
             } => {
                 if *idx >= nodes.len() {
+                    for (entry, &was_matched) in pats.iter().zip(matched.iter()) {
+                        if !was_matched {
+                            match &entry.val {
+                                KeyMapVal::Required(_) => return false,
+                                KeyMapVal::Optional { var, default } => {
+                                    let bid = bindings.alloc(BindingNode::One(default.clone()));
+                                    env.insert(Arc::clone(var), bid);
+                                }
+                            }
+                        }
+                    }
                     frames.pop();
                     continue;
                 }
@@ -1103,16 +1370,24 @@ fn match_seq(
                 let SyntaxKind::Key(k) = &k_node.kind else {
                     return false;
                 };
-                let Ok(pos) = pats.binary_search_by(|(pk, _)| pk.as_ref().cmp(k.as_ref())) else {
+                let Ok(pos) = pats.binary_search_by(|entry| entry.key.as_ref().cmp(k.as_ref()))
+                else {
                     return false;
                 };
                 if matched[pos] {
                     return false;
                 }
                 matched[pos] = true;
-                let pat = pats[pos].1;
-                if !match_single_elem(arena, pat, v_node, env, bindings, &mut frames) {
-                    return false;
+                match &pats[pos].val {
+                    KeyMapVal::Required(pat) => {
+                        if !match_single_elem(arena, *pat, v_node, env, bindings, &mut frames) {
+                            return false;
+                        }
+                    }
+                    KeyMapVal::Optional { var, .. } => {
+                        let bid = bindings.alloc(BindingNode::One(v_node.clone()));
+                        env.insert(Arc::clone(var), bid);
+                    }
                 }
             }
             MatchFrame::Repeat {

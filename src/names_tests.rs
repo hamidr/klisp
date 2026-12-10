@@ -157,6 +157,10 @@ mod drift {
         ("'", "the quote marker of a quoted form"),
         ("^", "the type hint marker"),
         ("...", "the ellipsis of macro patterns"),
+        (
+            "syntax/opt",
+            "the optional key marker of defsyntax map patterns",
+        ),
         ("keys", "the :keys destructuring key"),
         ("else", "the cond fallback keyword"),
         (":else", "the cond fallback keyword"),
