@@ -118,7 +118,7 @@ role-shape checks with first-class type-checker contracts.
 
 ## Tasks
 
-- [ ] T1 Add `SignatureContract`, `ArityConstraint`, `ParamConstraint`, `ReturnConstraint`, and `EffectPolicy` in `src/contract.rs` (re-exported in `src/lib.rs`), attach via `Dialect::with_contract` / `contract()`, wire parameter and return unification (including `OpenRecord` row unification and source-precise error spans) into `src/typer.rs` for `declare_with`, with unit tests in `src/contract_tests.rs`
+- [x] T1 Add `SignatureContract`, `ArityConstraint`, `ParamConstraint`, `ReturnConstraint`, and `EffectPolicy` in `src/contract.rs` (re-exported in `src/lib.rs`), attach via `Dialect::with_contract` / `contract()`, wire parameter and return unification (including `OpenRecord` row unification and source-precise error spans) into `src/typer.rs` for `declare_with`, with unit tests in `src/contract_tests.rs`
 - [ ] T2 Enforce `EffectPolicy` (`io`, `fails`, `pipes`) after effect-row generalization in `src/typer.rs`, wire target-only contract enforcement into `declare_with_helpers` and `declare_with_resolver` (`src/module.rs`, leaving helpers polymorphic and `declare_module` unaffected), and add unit tests in `src/contract_tests.rs` (after: T1)
 - [ ] T3 Document `Dialect::with_contract`, `SignatureContract`, `ParamConstraint`, `ReturnConstraint`, and `EffectPolicy` in `docs/guide/rust-api.md` with runnable doc-tests (after: T2)
 - [ ] G1 Run `contract_tests` verifying `OpenRecord` parameter unification infers extra accessed fields, accepts `{:keys [...]}` destructuring, preserves base fields in `Signature`, and reports type errors at the offending expression (after: T3)

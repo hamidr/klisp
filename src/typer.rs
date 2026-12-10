@@ -118,6 +118,7 @@ enum Want {
     Key(&'static str),
     BoundaryRecord,
     AnyCommandValue,
+    Scalar,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -540,6 +541,46 @@ enum ExprFrame {
     LambdaAfterBody(Box<LambdaState>),
 }
 
+fn check_contract_arity(
+    contract: &crate::contract::SignatureContract,
+    arity: usize,
+    pos: Pos,
+) -> Result<(), TypeError> {
+    if let Some(constraint) = contract.arity() {
+        match constraint {
+            crate::contract::ArityConstraint::Exact(expected) if arity != expected => {
+                return Err(TypeError {
+                    msg: format!(
+                        "contract requires exactly {expected} parameter(s), found {arity}"
+                    ),
+                    pos,
+                    def_idx: None,
+                });
+            }
+            crate::contract::ArityConstraint::AtLeast(min) if arity < min => {
+                return Err(TypeError {
+                    msg: format!("contract requires at least {min} parameter(s), found {arity}"),
+                    pos,
+                    def_idx: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    for &idx in contract.params().keys() {
+        if idx >= arity {
+            return Err(TypeError {
+                msg: format!(
+                    "contract constrains parameter {idx}, but function only has {arity} parameter(s)"
+                ),
+                pos,
+                def_idx: None,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn check_lambda(
     ir: &IrArena,
@@ -561,6 +602,7 @@ pub(crate) fn check_lambda(
         commands,
         pipe_sources,
         pure_fns,
+        None,
     )
 }
 
@@ -575,9 +617,14 @@ pub(crate) fn check_lambda_with_limits(
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    contract: Option<&crate::contract::SignatureContract>,
 ) -> Result<Inferred, TypeError> {
-    let root_pos = ir.lambda(root).pos;
+    let lam = ir.lambda(root);
+    let root_pos = lam.pos;
     validate_command_sigs(commands, pipe_sources, pure_fns, root_pos)?;
+    if let Some(contract) = contract {
+        check_contract_arity(contract, lam.params_len as usize, root_pos)?;
+    }
     let mut c = Checker {
         ir,
         aliases,
@@ -606,9 +653,27 @@ pub(crate) fn check_lambda_with_limits(
     c.check_type_budget(root_pos)?;
     c.self_ty = c.infer.fresh_id();
     c.check_type_budget(root_pos)?;
-    let ty = c.infer_lambda(root)?;
+    let pre_params = if let Some(contract) = contract {
+        Some(c.build_contract_param_types(root, contract)?)
+    } else {
+        None
+    };
+    let ty = c.infer_lambda_with_params(root, pre_params)?;
     let self_ty = c.self_ty;
     c.expect(self_ty, ty, root_pos)?;
+    if let Some(contract) = contract {
+        if let Some(ret_constraint) = contract.ret() {
+            let body_pos = ir.expr_pos(lam.body);
+            let resolved_fn = c.infer.resolve_id(ty);
+            if let TypeNode::Fn {
+                start, args_len, ..
+            } = c.infer.arena.node(resolved_fn)
+            {
+                let ret_ty = c.infer.arena.type_slice(start, args_len + 1)[args_len as usize];
+                c.apply_return_constraint(ret_ty, ret_constraint, body_pos)?;
+            }
+        }
+    }
     c.settle()?;
     c.check_type_budget(root_pos)?;
     let (effectful_lambdas, effectful_partials) = c.resolve_effectful_sites();
@@ -1088,6 +1153,21 @@ impl Checker<'_, '_, '_> {
                     Err(msg) => (false, msg),
                 }
             }
+            (
+                Want::Scalar,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text,
+            ) => (true, String::new()),
+            (Want::Scalar, _) => (
+                false,
+                format!(
+                    "contract requires scalar type (int, float, bool, or text), found {}",
+                    self.infer.arena.render_type_for_diagnostic(t)
+                ),
+            ),
         };
         if !ok {
             return Err(TypeError {
@@ -1837,6 +1917,21 @@ impl Checker<'_, '_, '_> {
                     Err(msg) => (false, msg),
                 }
             }
+            (
+                Want::Scalar,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text,
+            ) => (true, String::new()),
+            (Want::Scalar, _) => (
+                false,
+                format!(
+                    "contract requires scalar type (int, float, bool, or text), found {}",
+                    self.infer.arena.render_type_for_diagnostic(t)
+                ),
+            ),
         };
         if !ok {
             return Err(TypeError {
@@ -1894,11 +1989,111 @@ impl Checker<'_, '_, '_> {
         })
     }
 
+    #[cfg(feature = "modules")]
     fn infer_lambda(&mut self, lam_id: LambdaId) -> Result<TypeId, TypeError> {
+        self.infer_lambda_with_params(lam_id, None)
+    }
+
+    fn build_contract_param_types(
+        &mut self,
+        root: LambdaId,
+        contract: &crate::contract::SignatureContract,
+    ) -> Result<Vec<TypeId>, TypeError> {
+        let lam = self.ir.lambda(root);
+        let ir_params = self.ir.param_slice(lam.params_start, lam.params_len);
+        let mut out = Vec::with_capacity(ir_params.len());
+        for (idx, p) in ir_params.iter().enumerate() {
+            let ty = self.infer.fresh_id();
+            if let Some(constraint) = contract.param(idx).or_else(|| contract.all_params()) {
+                self.apply_param_constraint(ty, constraint, p.pos)?;
+            }
+            out.push(ty);
+        }
+        Ok(out)
+    }
+
+    fn apply_param_constraint(
+        &mut self,
+        param_ty: TypeId,
+        constraint: &crate::contract::ParamConstraint,
+        pos: Pos,
+    ) -> Result<(), TypeError> {
+        match constraint {
+            crate::contract::ParamConstraint::Exact(bt) => {
+                let expected = bt.to_type_id_with_infer(&mut self.infer);
+                self.expect(expected, param_ty, pos)
+            }
+            crate::contract::ParamConstraint::AnyPipe => {
+                let elem = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let pipe_ty = self.infer.arena.intern_pipe(elem, eff);
+                self.expect(pipe_ty, param_ty, pos)
+            }
+            crate::contract::ParamConstraint::Scalar => {
+                self.require(param_ty, pos, Want::Scalar);
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_return_constraint(
+        &mut self,
+        ret_ty: TypeId,
+        constraint: &crate::contract::ReturnConstraint,
+        pos: Pos,
+    ) -> Result<(), TypeError> {
+        match constraint {
+            crate::contract::ReturnConstraint::Exact(bt) => {
+                let expected = bt.to_type_id_with_infer(&mut self.infer);
+                self.expect(expected, ret_ty, pos)
+            }
+            crate::contract::ReturnConstraint::NonOptional(bt) => {
+                let resolved = self.infer.resolve_id(ret_ty);
+                if matches!(self.infer.arena.node(resolved), TypeNode::Option(_)) {
+                    return Err(TypeError {
+                        msg: format!(
+                            "contract requires non-optional return type {bt}, found {}",
+                            self.infer.arena.render_type_for_diagnostic(resolved)
+                        ),
+                        pos,
+                        def_idx: self.current_def,
+                    });
+                }
+                let expected = bt.to_type_id_with_infer(&mut self.infer);
+                self.expect(expected, ret_ty, pos)
+            }
+            crate::contract::ReturnConstraint::PipeRecord(fields) => {
+                let mut req = Vec::with_capacity(fields.len());
+                for (name, bt) in fields {
+                    let name_id = self.infer.arena.intern_name(name.as_str());
+                    let fty = bt.to_type_id_with_infer(&mut self.infer);
+                    req.push((name_id, fty));
+                }
+                let row = self.infer.fresh_var();
+                let elem = self.infer.arena.intern_record_sorted(&req, Some(row));
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let expected = self.infer.arena.intern_pipe(elem, eff);
+                self.expect(expected, ret_ty, pos)
+            }
+            crate::contract::ReturnConstraint::Scalar => {
+                self.require(ret_ty, pos, Want::Scalar);
+                Ok(())
+            }
+        }
+    }
+
+    fn infer_lambda_with_params(
+        &mut self,
+        lam_id: LambdaId,
+        pre_params: Option<Vec<TypeId>>,
+    ) -> Result<TypeId, TypeError> {
         let mut stack = Vec::with_capacity(16);
         let mut vals = Vec::with_capacity(8);
         self.push_lambda_frame(
             lam_id,
+            pre_params,
             #[cfg(feature = "modules")]
             None,
             &mut stack,
@@ -1917,7 +2112,12 @@ impl Checker<'_, '_, '_> {
     ) -> Result<(), TypeError> {
         let mut stack = Vec::new();
         let mut vals = Vec::new();
-        self.push_lambda_frame(lam_id, Some((sig_params, sig_ret, sig_eff)), &mut stack);
+        self.push_lambda_frame(
+            lam_id,
+            None,
+            Some((sig_params, sig_ret, sig_eff)),
+            &mut stack,
+        );
         self.run_expr_machine(&mut stack, &mut vals)?;
         let _ = vals.pop();
         Ok(())
@@ -1926,6 +2126,7 @@ impl Checker<'_, '_, '_> {
     fn push_lambda_frame(
         &mut self,
         lam_id: LambdaId,
+        pre_params: Option<Vec<TypeId>>,
         #[cfg(feature = "modules")] sig: Option<(Vec<TypeId>, TypeId, EffectRowId)>,
         stack: &mut Vec<ExprFrame>,
     ) {
@@ -1940,6 +2141,12 @@ impl Checker<'_, '_, '_> {
                 params.push(st);
             }
             Some(LambdaSigCheck { sig_ret, sig_eff })
+        } else if let Some(bound_params) = pre_params {
+            for (p, t) in ir_params.iter().zip(bound_params) {
+                self.env.bind_mono(p.name, p.origin, t);
+                params.push(t);
+            }
+            None
         } else {
             for p in ir_params {
                 let t = self.infer.fresh_id();
@@ -1949,10 +2156,17 @@ impl Checker<'_, '_, '_> {
             None
         };
         #[cfg(not(feature = "modules"))]
-        for p in ir_params {
-            let t = self.infer.fresh_id();
-            self.env.bind_mono(p.name, p.origin, t);
-            params.push(t);
+        if let Some(bound_params) = pre_params {
+            for (p, t) in ir_params.iter().zip(bound_params) {
+                self.env.bind_mono(p.name, p.origin, t);
+                params.push(t);
+            }
+        } else {
+            for p in ir_params {
+                let t = self.infer.fresh_id();
+                self.env.bind_mono(p.name, p.origin, t);
+                params.push(t);
+            }
         }
         self.recur_targets.push(RecurTarget {
             param_types: params.clone(),
@@ -2513,6 +2727,7 @@ impl Checker<'_, '_, '_> {
                         ExprNode::Lambda(lam_id) => {
                             self.push_lambda_frame(
                                 lam_id,
+                                None,
                                 #[cfg(feature = "modules")]
                                 None,
                                 stack,

@@ -1025,6 +1025,157 @@ impl BoundaryType {
     }
 
     #[inline]
+    pub(crate) fn to_type_id_with_infer(&self, infer: &mut crate::types::Infer) -> TypeId {
+        match self {
+            BoundaryType::Int => TypeId::INT,
+            BoundaryType::Float => TypeId::FLOAT,
+            BoundaryType::Bool => TypeId::BOOL,
+            BoundaryType::Text => TypeId::TEXT,
+            BoundaryType::Unit => TypeId::UNIT,
+            BoundaryType::Set(k) => infer.arena.intern_set(k.to_type_id()),
+            _ => self.to_type_id_with_infer_compound(infer),
+        }
+    }
+
+    #[inline(never)]
+    fn to_type_id_with_infer_compound(&self, infer: &mut crate::types::Infer) -> TypeId {
+        enum Exit {
+            Option,
+            List,
+            Tuple(usize),
+            Map(KeyType),
+            Record(Vec<crate::types::NameId>),
+            OpenRecord(Vec<crate::types::NameId>),
+            Enum {
+                name: crate::types::NameId,
+                tags: Vec<(crate::types::NameId, bool)>,
+            },
+            Pipe,
+        }
+
+        let mut walk: Traversal<&BoundaryType, Exit> = Traversal::new();
+        let mut built: Vec<TypeId> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(cur) => match cur {
+                    BoundaryType::Int => built.push(TypeId::INT),
+                    BoundaryType::Float => built.push(TypeId::FLOAT),
+                    BoundaryType::Bool => built.push(TypeId::BOOL),
+                    BoundaryType::Text => built.push(TypeId::TEXT),
+                    BoundaryType::Unit => built.push(TypeId::UNIT),
+                    BoundaryType::Set(k) => built.push(infer.arena.intern_set(k.to_type_id())),
+                    BoundaryType::Option(inner) => {
+                        walk.exit(Exit::Option);
+                        walk.enter(inner);
+                    }
+                    BoundaryType::List(elem) => {
+                        walk.exit(Exit::List);
+                        walk.enter(elem);
+                    }
+                    BoundaryType::Tuple(items) => {
+                        walk.exit(Exit::Tuple(items.len()));
+                        walk.enter_all(items.iter());
+                    }
+                    BoundaryType::Map(k, v) => {
+                        walk.exit(Exit::Map(*k));
+                        walk.enter(v);
+                    }
+                    BoundaryType::Record(fields) => {
+                        let keys: Vec<crate::types::NameId> = fields
+                            .keys()
+                            .map(|k| infer.arena.intern_name(k.as_str()))
+                            .collect();
+                        walk.exit(Exit::Record(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    BoundaryType::OpenRecord(fields) => {
+                        let keys: Vec<crate::types::NameId> = fields
+                            .keys()
+                            .map(|k| infer.arena.intern_name(k.as_str()))
+                            .collect();
+                        walk.exit(Exit::OpenRecord(keys));
+                        walk.enter_all(fields.values());
+                    }
+                    BoundaryType::Enum { name, variants } => {
+                        let name_id = infer.arena.intern_name(name.as_str());
+                        let tags: Vec<(crate::types::NameId, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| {
+                                (infer.arena.intern_name(tag.as_str()), payload.is_some())
+                            })
+                            .collect();
+                        walk.exit(Exit::Enum {
+                            name: name_id,
+                            tags,
+                        });
+                        walk.enter_all(variants.values().flatten());
+                    }
+                    BoundaryType::Pipe(elem) => {
+                        walk.exit(Exit::Pipe);
+                        walk.enter(elem);
+                    }
+                },
+                Event::Exit(exit) => {
+                    let ty = match exit {
+                        Exit::Option => infer
+                            .arena
+                            .intern_option(built.pop().expect("option inner")),
+                        Exit::List => infer.arena.intern_list(built.pop().expect("list elem")),
+                        Exit::Tuple(len) => {
+                            let start = built.len() - len;
+                            let elems: Vec<TypeId> = built.drain(start..).collect();
+                            infer.arena.intern_tuple(&elems)
+                        }
+                        Exit::Map(k) => {
+                            let v = built.pop().expect("map value");
+                            infer.arena.intern_map(k.to_type_id(), v)
+                        }
+                        Exit::Record(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields: Vec<(crate::types::NameId, TypeId)> =
+                                keys.into_iter().zip(built.drain(start..)).collect();
+                            infer.arena.intern_record_sorted(&fields, None)
+                        }
+                        Exit::OpenRecord(keys) => {
+                            let start = built.len() - keys.len();
+                            let fields: Vec<(crate::types::NameId, TypeId)> =
+                                keys.into_iter().zip(built.drain(start..)).collect();
+                            let row = infer.fresh_var();
+                            infer.arena.intern_record_sorted(&fields, Some(row))
+                        }
+                        Exit::Enum { name, tags } => {
+                            let payloads = tags.iter().filter(|(_, has)| *has).count();
+                            let start = built.len() - payloads;
+                            let mut vals = built.drain(start..);
+                            let mut variants = Vec::with_capacity(tags.len());
+                            for (tag, has_payload) in tags {
+                                let payload = if has_payload {
+                                    vals.next().expect("variant payload").0
+                                } else {
+                                    u32::MAX
+                                };
+                                variants.push((tag, payload));
+                            }
+                            infer.arena.intern_enum_sorted(name, &variants)
+                        }
+                        Exit::Pipe => {
+                            let elem = built.pop().expect("pipe elem");
+                            let ev = infer.fresh_effect_var();
+                            let eff = infer
+                                .arena
+                                .intern_effect_row(crate::types::ArenaEffectRow::open(ev));
+                            infer.arena.intern_pipe(elem, eff)
+                        }
+                    };
+                    built.push(ty);
+                }
+            }
+        }
+        built.pop().expect("root type")
+    }
+
+    #[inline]
     fn from_type_id(
         arena: &TypeArena,
         root: TypeId,

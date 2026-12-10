@@ -5,6 +5,7 @@ mod ast;
 mod budget;
 mod builtins;
 mod bytecode;
+mod contract;
 mod diag;
 mod edn_codec;
 mod eval;
@@ -32,6 +33,8 @@ mod builtin_tests;
 mod call_tests;
 #[cfg(test)]
 mod compile_budget_tests;
+#[cfg(test)]
+mod contract_tests;
 #[cfg(test)]
 mod core_tests;
 #[cfg(test)]
@@ -76,6 +79,10 @@ pub use ast::Pos;
 pub use budget::{
     Budget, BudgetExceeded, Limits, Unlimited, CANCEL_POLL_STEPS, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_PIPE_OPERATORS,
+};
+pub use contract::{
+    ArityConstraint, EffectPolicy, FailPolicy, IoPolicy, ParamConstraint, PipePolicy,
+    ReturnConstraint, SignatureContract,
 };
 pub use diag::Diagnostic;
 pub use edn_codec::ValueTextError;
@@ -158,6 +165,7 @@ pub struct Dialect {
     #[cfg(feature = "include")]
     loader: Option<IncludeLoader>,
     pub(crate) reserved_names: std::collections::BTreeSet<String>,
+    pub(crate) contract: Option<Arc<SignatureContract>>,
 }
 
 impl std::fmt::Debug for Dialect {
@@ -177,6 +185,7 @@ impl std::fmt::Debug for Dialect {
         #[cfg(feature = "include")]
         s.field("has_loader", &self.loader.is_some());
         s.field("reserved_names", &self.reserved_names);
+        s.field("contract", &self.contract);
         s.finish()
     }
 }
@@ -232,6 +241,17 @@ impl Dialect {
     /// Returns the active compile-time arena memory [`Budget`], if any.
     pub fn compile_budget(&self) -> Option<&Arc<dyn Budget + Send + Sync>> {
         self.compile_budget.as_ref()
+    }
+
+    /// Attaches a host [`SignatureContract`] to enforce on declared target functions.
+    pub fn with_contract(mut self, contract: SignatureContract) -> Self {
+        self.contract = Some(Arc::new(contract));
+        self
+    }
+
+    /// Returns the active [`SignatureContract`], if any.
+    pub fn contract(&self) -> Option<&SignatureContract> {
+        self.contract.as_deref()
     }
 
     pub(crate) fn compile_budget_ref(&self) -> Option<&dyn Budget> {
@@ -612,6 +632,7 @@ fn compile_core_with_budget(
         &dialect.commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
+        dialect.contract(),
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
     let program = Program::new_single(
