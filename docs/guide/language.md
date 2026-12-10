@@ -43,10 +43,12 @@ Inside functions and across internal helpers, klisp supports:
 
 - `fn`: anonymous functions with optional parameter and return `^` type
   annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
-  `^(open {:email text})`, `^User`) and tuple/record
-  parameter destructuring.
-- `let`: sequential local bindings with irrefutable pattern destructuring.
-- `loop` and `recur`: O(1)-stack tail-recursive iteration.
+  `^(open {:email text})`, `^User`), tuple/record parameter destructuring, and
+  multi-expression bodies (implicit `do`).
+- `let`: sequential local bindings with irrefutable pattern destructuring and
+  multi-expression bodies (implicit `do`).
+- `loop` and `recur`: O(1)-stack tail-recursive iteration with
+  multi-expression bodies (implicit `do`).
 - `partial`: compile-time leading-argument partial application.
 - `:keyword` accessors: `(:k rec)` reads field `:k`, and bare `:k` is a
   first-class accessor function.
@@ -396,19 +398,20 @@ assert_eq!(out.result.unwrap(), Value::Int(230 + 21));
 `loop` and `recur` are built into the zero-feature core and execute in O(1)
 stack space by compiling to VM `StoreLocal` and `Jump` opcodes:
 
-- **Bindings**: `(loop [pat init ...] body)` evaluates each `init` expression
-  sequentially (like `let`) and binds any irrefutable pattern (`_`, variable
-  names, tuple destructuring `[a b]`, or record destructuring `{:keys [...]}` /
-  `{:k pat}`).
+- **Bindings**: `(loop [pat init ...] body1 body2 ...)` evaluates each `init`
+  expression sequentially (like `let`) and binds any irrefutable pattern (`_`,
+  variable names, tuple destructuring `[a b]`, or record destructuring
+  `{:keys [...]}` / `{:k pat}`).
 - **Targets**: `(recur expr ...)` evaluates its arguments against the current
   bindings, then simultaneously rebinds and jumps to the nearest enclosing
   `loop`, or if none, the nearest enclosing `fn` (enabling anonymous
   self-recursion).
 - **Compile-time checks**: `recur` is rejected outside tail position (valid in
-  the body of `loop` / `fn`, `if` branches, `cond` results, `match` arms, and
-  `let` bodies). The typechecker verifies exact arity, unifies argument types
-  with target bindings, and requires at least one statically reachable
-  non-`recur` exit path.
+  the final body expression of `loop` / `fn`, `if` branches, `cond` results,
+  `match` arms, and final `let` body expressions; rejected in non-final
+  expressions of a multi-expression body). The typechecker verifies exact arity,
+  unifies argument types with target bindings, and requires at least one
+  statically reachable non-`recur` exit path.
 - **Runtime guarantees**: Every iteration charges fuel and polls cancellation
   via `Jump`. Closures created inside a `loop` capture local slots by value, so
   subsequent `recur` rebindings never mutate captured values.
@@ -448,6 +451,45 @@ let out = fact.call(
     &Limits::unbounded(DEFAULT_FUEL),
 );
 assert_eq!(out.result.unwrap(), Value::Int(120));
+```
+
+## Multi-expression bodies (implicit `do`)
+
+`fn` (including return-hinted `(fn ^ret [params] ...)`), `defn`, `let`, `loop`,
+and `when_let` accept one or more body expressions (`e1 e2 ... eN`) without an
+explicit `(do ...)` wrapper:
+
+- **Evaluation order**: expressions run left-to-right, discarding the results
+  of `e1 .. e_{N-1}` (which may have any well-typed value, including `unit` or
+  non-`unit` command results) and returning the value of `eN`.
+- **Empty bodies**: supplying zero body expressions in `fn`, `let`, or `loop`
+  is rejected at compile time.
+- **Tail position and `recur`**: `recur` is valid only in the final expression
+  `eN` and is rejected in non-final expressions `e1 .. e_{N-1}`.
+- **Bare dialect and `do`**: multi-expression `fn`, `let`, and `loop` are built
+  into the zero-feature core and work under bare `Dialect::new()` without
+  `STANDARD_PRELUDE`. Explicit `(do e1 e2 ...)` from `STANDARD_PRELUDE` remains
+  available for single-expression positions such as `if` branches or `match` /
+  `recover` arms.
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let sum_to = declare(
+    "sum_to",
+    r#"(fn [n]
+         (let [start 0]
+           (+ start 1)
+           (loop [i n acc start]
+             (+ i acc)
+             (if (<= i 0)
+               acc
+               (recur (- i 1) (+ acc i))))))"#,
+)
+.expect("valid multi-expression body");
+
+let out = sum_to.call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(10));
 ```
 
 ## Partial application (`partial`)
@@ -543,7 +585,9 @@ callbacks, and `partial`:
   only, not from the outer function.
 - **Prelude ergonomics (`macros` + `STANDARD_PRELUDE`)**:
   - `(do e1 e2 ...)`: sequences expressions left-to-right and returns the last
-    value (expands to nested `let`).
+    value (expands to nested `let`), useful in single-expression positions such
+    as `if` branches or `match` / `recover` arms (`fn`, `defn`, `let`, `loop`,
+    and `when_let` accept multi-expression bodies directly).
   - `(or-fail opt err)`: unwraps `(some v)` to `v` or raises `(fail err)` on
     `nil` (composes cleanly in `->` pipelines).
   - `(try-opt expr)`: evaluates a single-`fail` expression to `(some val)` on

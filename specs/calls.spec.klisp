@@ -4,6 +4,15 @@
     (let [next (partial sum-from step)]
       (+ n (next (- n step))))))
 
+(defn multi-pure ^int [^int x]
+  (+ x 1)
+  (* x 2)
+  (+ x 10))
+
+(defn multi-io [^text u1 ^text u2]
+  (post u1 "first")
+  (post u2 "second"))
+
 (deftest tuple-eval-and-destructuring
   (is (= 10 (fst [10 "hi"])))
   (is (= "hi" (snd [10 "hi"])))
@@ -78,3 +87,51 @@
           add-off (fn [{:keys [x]}] (+ x offset))
           r {:x 10}]
       (is (= 30 (+ (assoc r :x 3) (add-off r)))))))
+
+(deftest implicit-do-multi-expression-bodies
+  (testing "pure multi-expression fn, let, loop, defn, and when_let"
+    (let [f (fn [x] (+ x 1) (* x 2) (+ x 3))
+          g (fn ^int [^int x] (str "ignored" "") (+ x 5))]
+      (is (= 13 (f 10)))
+      (is (= 15 (g 10))))
+    (is (= 42 (let [a 10 b 32] (+ a 1) "ignored" (+ a b))))
+    (is (= 10 (loop [i 4 acc 0]
+                (+ i 1)
+                (if (<= i 0)
+                  acc
+                  (recur (- i 1) (+ acc i))))))
+    (is (= 15 (multi-pure 5)))
+    (is (= (some 12) (when_let [x (some 10)] (+ x 1) (+ x 2))))
+    (is (= nil (when_let [x nil] (+ x 1) (+ x 2)))))
+  (testing "io multi-expression sequencing in fn, let, loop, and defn"
+    (with-commands [(post "u1" "first") 100
+                    (post "u2" "second") 200]
+      (is (= 200 (multi-io "u1" "u2"))))
+    (with-commands [(post "fn1" "a") 1
+                    (post "fn2" "b") 2]
+      (let [run (fn [a b] (post a "a") (post b "b"))]
+        (is (= 2 (run "fn1" "fn2")))))
+    (with-commands [(post "let1" "a") 10
+                    (post "let2" "b") 20]
+      (is (= 20 (let [x "let1" y "let2"] (post x "a") (post y "b")))))
+    (with-commands [(post "loop" "go") 1
+                    (post "loop" "done") 2]
+      (is (= 2 (loop [n 1]
+                 (post "loop" (if (= n 1) "go" "done"))
+                 (if (<= n 0)
+                   2
+                   (recur (- n 1))))))))
+  (testing "recur allowed in final expression and refused in non-final expression"
+    (let [countdown (fn [n acc]
+                      (+ n acc)
+                      (if (<= n 0)
+                        acc
+                        (recur (- n 1) (+ acc n))))]
+      (is (= 6 (countdown 3 0))))
+    (refused? "tail position" "(def f (fn [n] (recur (- n 1)) n))")
+    (refused? "tail position" "(def f (fn [n] (loop [i n] (recur (- i 1)) i)))")
+    (refused? "tail position" "(def f (fn [n] (let [x n] (recur (- x 1)) x)))"))
+  (testing "empty-body refusals for fn, let, and loop"
+    (refused? "fn takes a parameter vector and at least one body form" "(def f (fn [x]))")
+    (refused? "let takes a binding vector and at least one body form" "(def f (fn [x] (let [a x])))")
+    (refused? "loop takes a binding vector and at least one body form" "(def f (fn [x] (loop [i x])))")))

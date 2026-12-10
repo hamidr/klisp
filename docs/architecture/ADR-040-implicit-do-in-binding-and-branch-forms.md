@@ -97,7 +97,7 @@ bodies work natively everywhere without `(do ...)`.
 ## Tasks
 
 - [x] T1 Allow 1+ body expressions (implicit `do` desugared iteratively to wildcard `Let` bindings) in `fn`, `let`, and `loop` in `src/lower.rs`, update `defn` in `prelude/module.klisp` (and `when`/`when-let` where applicable) to forward multi-form bodies, and add unit tests in `src/lower_tests.rs`
-- [ ] T2 Add `klisp-spec` cases verifying multi-expression `fn`, `let`, `loop`, and `defn` (pure, `! {io}`, `recur` tail checks, empty-body refusals) and update `docs/guide/language.md` (after: T1)
+- [x] T2 Add `klisp-spec` cases verifying multi-expression `fn`, `let`, `loop`, and `defn` (pure, `! {io}`, `recur` tail checks, empty-body refusals) and update `docs/guide/language.md` (after: T1)
 - [ ] G1 Run `klisp-spec` verifying multi-expression `fn`, `let`, `loop`, and `defn` sequencing, `recur` tail-only check, and empty-body refusals (after: T2)
 - [ ] G2 Run unit test verifying multi-expression `fn`/`let`/`loop` under bare `Dialect::new()` with no prelude (after: T2)
 - [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-040 (after: T2)
