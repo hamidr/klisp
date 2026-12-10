@@ -1,7 +1,7 @@
 ---
 id: ADR-036
 title: On-demand transitive helper resolution in declare_with_resolver
-status: proposed
+status: accepted
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Add declare_with_resolver for on-demand transitive helper lookup, cycle diagnostics, and per-source size caps
