@@ -2383,6 +2383,61 @@ impl TypeArena {
         false
     }
 
+    pub(crate) fn contains_pipe_id(&mut self, root: TypeId) -> bool {
+        let gen = self.next_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let idx = id.0 as usize;
+            if self.seen[idx] == gen {
+                continue;
+            }
+            self.seen[idx] = gen;
+            match self.node(id) {
+                TypeNode::Pipe(..) => return true,
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.type_slice(start, len));
+                }
+                TypeNode::Record { start, len, .. } => {
+                    for &(_, v) in self.field_slice(start, len) {
+                        stack.push(v);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    stack.extend_from_slice(self.type_slice(start, args_len + 1));
+                    for fe in &self.effect_rows[eff.0 as usize].fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                #[cfg(feature = "modules")]
+                TypeNode::Skolem(..) => {}
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit => {}
+            }
+        }
+        false
+    }
+
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn substitute_id(
         &mut self,

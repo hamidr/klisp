@@ -581,6 +581,154 @@ fn check_contract_arity(
     Ok(())
 }
 
+fn check_contract_io(
+    arena: &TypeArena,
+    effects: EffectRowId,
+    body_pos: Pos,
+    policy: crate::contract::IoPolicy,
+    def_idx: Option<usize>,
+) -> Result<(), TypeError> {
+    let row = arena.effect_row(effects);
+    match policy {
+        crate::contract::IoPolicy::Allow => Ok(()),
+        crate::contract::IoPolicy::Forbid if row.io => {
+            let (msg, pos) = match &row.io_origin {
+                Some(origin) => (
+                    format!("contract forbids `io` effect (via `{}`)", origin.call),
+                    origin.pos,
+                ),
+                None => ("contract forbids `io` effect".to_string(), body_pos),
+            };
+            Err(TypeError { msg, pos, def_idx })
+        }
+        crate::contract::IoPolicy::Require if !row.io => Err(TypeError {
+            msg: "contract requires `io` effect".to_string(),
+            pos: body_pos,
+            def_idx,
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn fail_origin_pos(arena: &TypeArena, effects: EffectRowId, ty: TypeId, fallback: Pos) -> Pos {
+    arena
+        .effect_row(effects)
+        .fails
+        .iter()
+        .find(|fe| arena.cmp_types_id(fe.ty, ty) == std::cmp::Ordering::Equal)
+        .and_then(|fe| fe.origin.as_ref().map(|o| o.pos))
+        .unwrap_or(fallback)
+}
+
+fn check_contract_fails(
+    arena: &TypeArena,
+    effects: EffectRowId,
+    body_pos: Pos,
+    policy: &crate::contract::FailPolicy,
+    def_idx: Option<usize>,
+) -> Result<(), TypeError> {
+    if arena.effect_row(effects).fails.is_empty() {
+        return Ok(());
+    }
+    match policy {
+        crate::contract::FailPolicy::Allow => Ok(()),
+        crate::contract::FailPolicy::Forbid => {
+            let canonical = arena.canonical_fail_types_id(effects);
+            let formatted: Vec<String> = canonical
+                .iter()
+                .map(|&ty| format!("fail {}", arena.render_type_for_diagnostic(ty)))
+                .collect();
+            let pos = canonical.first().map_or(body_pos, |&ty| {
+                fail_origin_pos(arena, effects, ty, body_pos)
+            });
+            Err(TypeError {
+                msg: format!(
+                    "contract forbids unhandled failure effect(s): {}",
+                    formatted.join(", ")
+                ),
+                pos,
+                def_idx,
+            })
+        }
+        crate::contract::FailPolicy::Allowed(allowed) => {
+            for ty in arena.canonical_fail_types_id(effects) {
+                let is_allowed = crate::signature::boundary_type_for_recover_id(arena, ty)
+                    .is_ok_and(|bt| allowed.contains(&bt));
+                if !is_allowed {
+                    let pos = fail_origin_pos(arena, effects, ty, body_pos);
+                    return Err(TypeError {
+                        msg: format!(
+                            "contract does not allow unhandled failure effect `fail {}`",
+                            arena.render_type_for_diagnostic(ty)
+                        ),
+                        pos,
+                        def_idx,
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_contract_pipes(
+    arena: &mut TypeArena,
+    params: &[TypeId],
+    ret: TypeId,
+    ir: &IrArena,
+    root: LambdaId,
+    policy: crate::contract::PipePolicy,
+    def_idx: Option<usize>,
+) -> Result<(), TypeError> {
+    if policy == crate::contract::PipePolicy::Allow {
+        return Ok(());
+    }
+    let lam = ir.lambda(root);
+    let ir_params = ir.param_slice(lam.params_start, lam.params_len);
+    for (&ty, param) in params.iter().zip(ir_params) {
+        if arena.contains_pipe_id(ty) {
+            let param_name = ir.str(param.name);
+            return Err(TypeError {
+                msg: format!(
+                    "contract forbids `pipe` in signature; parameter `{param_name}` has type {}",
+                    arena.render_type_for_diagnostic(ty)
+                ),
+                pos: param.pos,
+                def_idx,
+            });
+        }
+    }
+    if arena.contains_pipe_id(ret) {
+        return Err(TypeError {
+            msg: format!(
+                "contract forbids `pipe` in signature; return type is {}",
+                arena.render_type_for_diagnostic(ret)
+            ),
+            pos: ir.expr_pos(lam.body),
+            def_idx,
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_contract_effects(
+    arena: &mut TypeArena,
+    params: &[TypeId],
+    ret: TypeId,
+    effects: EffectRowId,
+    ir: &IrArena,
+    root: LambdaId,
+    policy: &crate::contract::EffectPolicy,
+    def_idx: Option<usize>,
+) -> Result<(), TypeError> {
+    let body_pos = ir.expr_pos(ir.lambda(root).body);
+    check_contract_io(arena, effects, body_pos, policy.io, def_idx)?;
+    check_contract_fails(arena, effects, body_pos, &policy.fails, def_idx)?;
+    check_contract_pipes(arena, params, ret, ir, root, policy.pipes, def_idx)
+}
+
 #[cfg(test)]
 pub(crate) fn check_lambda(
     ir: &IrArena,
@@ -687,6 +835,18 @@ pub(crate) fn check_lambda_with_limits(
             let slice = c.infer.arena.type_slice(start, args_len + 1);
             let params = slice[..args_len as usize].to_vec();
             let ret = slice[args_len as usize];
+            if let Some(contract) = contract {
+                check_contract_effects(
+                    &mut c.infer.arena,
+                    &params,
+                    ret,
+                    eff,
+                    ir,
+                    root,
+                    contract.effects(),
+                    None,
+                )?;
+            }
             Ok(Inferred {
                 arena: c.infer.arena,
                 params,
@@ -728,6 +888,7 @@ pub(crate) fn check_module_defs(
         commands,
         pipe_sources,
         pure_fns,
+        None,
     )
 }
 
@@ -743,6 +904,7 @@ pub(crate) fn check_module_defs_with_limits(
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    target_contract: Option<(&str, &crate::contract::SignatureContract)>,
 ) -> Result<ModuleInferred, TypeError> {
     validate_command_sigs(
         commands,
@@ -751,6 +913,16 @@ pub(crate) fn check_module_defs_with_limits(
         defs.first()
             .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
     )?;
+    let target_def = target_contract.and_then(|(target_name, contract)| {
+        defs.iter()
+            .position(|(name, _)| name.as_ref() == target_name)
+            .map(|idx| (idx, contract))
+    });
+    if let Some((target_idx, contract)) = target_def {
+        let lam = ir.lambda(defs[target_idx].1);
+        check_contract_arity(contract, lam.params_len as usize, lam.pos)
+            .map_err(|e| e.with_def_if_none(target_idx))?;
+    }
     let sccs = scc_order_ir(ir, defs);
     let mut c = Checker {
         ir,
@@ -859,18 +1031,68 @@ pub(crate) fn check_module_defs_with_limits(
                         rigid_row_maps.push((name_id, row_map));
                     }
                 }
+                let rigid_params = rigid.params.clone();
+                let rigid_ret = rigid.ret;
                 c.infer_lambda_with_sig(*lam_id, rigid.params, rigid.ret, rigid.effects)
                     .map_err(|e| e.with_def_if_none(idx))?;
+                if let Some((target_idx, contract)) = target_def {
+                    if idx == target_idx {
+                        let lam = ir.lambda(*lam_id);
+                        let ir_params = ir.param_slice(lam.params_start, lam.params_len);
+                        for (p_idx, (&param_ty, p)) in
+                            rigid_params.iter().zip(ir_params).enumerate()
+                        {
+                            if let Some(constraint) =
+                                contract.param(p_idx).or_else(|| contract.all_params())
+                            {
+                                c.apply_param_constraint(param_ty, constraint, p.pos)
+                                    .map_err(|e| e.with_def_if_none(idx))?;
+                            }
+                        }
+                        if let Some(ret_constraint) = contract.ret() {
+                            c.apply_return_constraint(
+                                rigid_ret,
+                                ret_constraint,
+                                ir.expr_pos(lam.body),
+                            )
+                            .map_err(|e| e.with_def_if_none(idx))?;
+                        }
+                    }
+                }
             } else {
                 let tv = group_tys
                     .iter()
                     .find_map(|&(i, t)| (i == idx).then_some(t))
                     .expect("unannotated def in group_tys");
+                let pre_params = match target_def {
+                    Some((target_idx, contract)) if idx == target_idx => Some(
+                        c.build_contract_param_types(*lam_id, contract)
+                            .map_err(|e| e.with_def_if_none(idx))?,
+                    ),
+                    _ => None,
+                };
                 let ty = c
-                    .infer_lambda(*lam_id)
+                    .infer_lambda_with_params(*lam_id, pre_params)
                     .map_err(|e| e.with_def_if_none(idx))?;
                 c.expect(tv, ty, ir.lambda(*lam_id).pos)
                     .map_err(|e| e.with_def_if_none(idx))?;
+                if let Some((target_idx, contract)) = target_def {
+                    if idx == target_idx {
+                        if let Some(ret_constraint) = contract.ret() {
+                            let body_pos = ir.expr_pos(ir.lambda(*lam_id).body);
+                            let resolved_fn = c.infer.resolve_id(ty);
+                            if let TypeNode::Fn {
+                                start, args_len, ..
+                            } = c.infer.arena.node(resolved_fn)
+                            {
+                                let ret_ty = c.infer.arena.type_slice(start, args_len + 1)
+                                    [args_len as usize];
+                                c.apply_return_constraint(ret_ty, ret_constraint, body_pos)
+                                    .map_err(|e| e.with_def_if_none(idx))?;
+                            }
+                        }
+                    }
+                }
             }
         }
         c.current_def = None;
@@ -904,6 +1126,20 @@ pub(crate) fn check_module_defs_with_limits(
                 let slice = c.infer.arena.type_slice(start, args_len + 1);
                 let params = slice[..args_len as usize].to_vec();
                 let ret = slice[args_len as usize];
+                if let Some((target_idx, contract)) = target_def {
+                    if idx == target_idx {
+                        check_contract_effects(
+                            &mut c.infer.arena,
+                            &params,
+                            ret,
+                            eff,
+                            ir,
+                            *lam_id,
+                            contract.effects(),
+                            Some(idx),
+                        )?;
+                    }
+                }
                 out.insert(
                     Arc::clone(name),
                     DefInferred {
@@ -1987,11 +2223,6 @@ impl Checker<'_, '_, '_> {
             pos: d.pos.unwrap_or_default(),
             def_idx: None,
         })
-    }
-
-    #[cfg(feature = "modules")]
-    fn infer_lambda(&mut self, lam_id: LambdaId) -> Result<TypeId, TypeError> {
-        self.infer_lambda_with_params(lam_id, None)
     }
 
     fn build_contract_param_types(

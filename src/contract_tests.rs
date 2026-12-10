@@ -1,8 +1,18 @@
+#[cfg(feature = "modules")]
+use crate::{declare_module, declare_with_helpers, declare_with_resolver, ResolverOptions};
 use crate::{
-    declare_with, ArityConstraint, BoundaryType, Dialect, EffectPolicy, FailPolicy, IoPolicy,
-    ParamConstraint, PipePolicy, ReturnConstraint, SignatureContract,
+    declare_with, ArityConstraint, BoundaryType, CommandSig, CommandType, Dialect, EffectPolicy,
+    FailPolicy, IoPolicy, ParamConstraint, PipePolicy, ReturnConstraint, SignatureContract,
 };
 use std::collections::BTreeMap;
+
+fn log_command() -> CommandSig {
+    CommandSig::new(
+        "log!",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::unit(),
+    )
+}
 
 fn trigger_event_open_record() -> BoundaryType {
     BoundaryType::open_record(BTreeMap::from([
@@ -385,4 +395,358 @@ fn param_index_out_of_bounds_reports_arity_error() {
         "expected out-of-bounds param error, got: {}",
         err.message
     );
+}
+
+#[test]
+fn effect_policy_io_forbid_allow_require() {
+    let base = Dialect::new().command(log_command());
+
+    let forbid = base.clone().with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_io(IoPolicy::Forbid)),
+    );
+    assert!(declare_with(&forbid, "pure_fn", "(fn [x] (+ x 1))").is_ok());
+    let err_io = declare_with(&forbid, "impure_fn", "(fn [msg]\n  (log! msg))").unwrap_err();
+    assert!(
+        err_io.message.contains("io"),
+        "expected io forbid error, got: {}",
+        err_io.message
+    );
+    assert_eq!(
+        err_io.pos.map(|p| p.line),
+        Some(2),
+        "io forbid error should point at offending call line 2, got: {:?}",
+        err_io
+    );
+
+    let allow = base.clone().with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_io(IoPolicy::Allow)),
+    );
+    assert!(declare_with(&allow, "pure_ok", "(fn [x] (+ x 1))").is_ok());
+    assert!(declare_with(&allow, "io_ok", "(fn [msg] (log! msg))").is_ok());
+
+    let require = base.with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_io(IoPolicy::Require)),
+    );
+    assert!(declare_with(&require, "io_req_ok", "(fn [msg] (log! msg))").is_ok());
+    let err_pure = declare_with(&require, "pure_rejected", "(fn [x] (+ x 1))").unwrap_err();
+    assert!(
+        err_pure.message.contains("io"),
+        "expected io require error, got: {}",
+        err_pure.message
+    );
+}
+
+#[test]
+fn effect_policy_fails_forbid_allow_and_allowed() {
+    let forbid = Dialect::new().with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_fails(FailPolicy::Forbid)),
+    );
+    assert!(declare_with(&forbid, "pure_ok", "(fn [x] (+ x 1))").is_ok());
+    assert!(declare_with(
+        &forbid,
+        "handled_ok",
+        r#"(fn [x] (recover (if (> x 0) x (fail "neg")) _ 0))"#
+    )
+    .is_ok());
+    let err_fail = declare_with(
+        &forbid,
+        "unhandled_fail",
+        "(fn [x]\n  (if (> x 0) x (fail \"neg\")))",
+    )
+    .unwrap_err();
+    assert!(
+        err_fail.message.contains("fail text"),
+        "expected unhandled fail text error, got: {}",
+        err_fail.message
+    );
+    assert_eq!(
+        err_fail.pos.map(|p| p.line),
+        Some(2),
+        "fail forbid error should point at fail line 2, got: {:?}",
+        err_fail
+    );
+
+    let allow = Dialect::new().with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_fails(FailPolicy::Allow)),
+    );
+    assert!(declare_with(
+        &allow,
+        "allow_fail",
+        r#"(fn [x] (if (> x 0) x (fail "neg")))"#
+    )
+    .is_ok());
+
+    let allowed = Dialect::new().with_contract(SignatureContract::new().with_effects(
+        EffectPolicy::new().with_fails(FailPolicy::Allowed(vec![BoundaryType::Text])),
+    ));
+    assert!(declare_with(
+        &allowed,
+        "allowed_text",
+        r#"(fn [x] (if (> x 0) x (fail "neg")))"#
+    )
+    .is_ok());
+    let err_disallowed = declare_with(
+        &allowed,
+        "disallowed_int",
+        "(fn [x]\n  (if (> x 0) x (fail 42)))",
+    )
+    .unwrap_err();
+    assert!(
+        err_disallowed.message.contains("fail int"),
+        "expected disallowed fail int error, got: {}",
+        err_disallowed.message
+    );
+    assert_eq!(err_disallowed.pos.map(|p| p.line), Some(2));
+}
+
+#[test]
+fn effect_policy_pipes_forbid_and_allow() {
+    let forbid = Dialect::new().with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_pipes(PipePolicy::Forbid)),
+    );
+    assert!(declare_with(
+        &forbid,
+        "internal_pipe_ok",
+        "(fn [xs] (pipe/count (pipe/map (pipe/from_list xs) (fn [x] (+ x 1)))))"
+    )
+    .is_ok());
+    let err_param = declare_with(
+        &forbid,
+        "pipe_param",
+        "(fn [p] (pipe/count (pipe/map p (fn [x] (+ x 1)))))",
+    )
+    .unwrap_err();
+    assert!(
+        err_param.message.contains("pipe"),
+        "expected pipe forbid error on param, got: {}",
+        err_param.message
+    );
+    let err_ret = declare_with(
+        &forbid,
+        "pipe_ret",
+        "(fn [xs] (pipe/map (pipe/from_list xs) (fn [x] (+ x 1))))",
+    )
+    .unwrap_err();
+    assert!(
+        err_ret.message.contains("pipe"),
+        "expected pipe forbid error on return, got: {}",
+        err_ret.message
+    );
+
+    let allow = Dialect::new().with_contract(
+        SignatureContract::new().with_effects(EffectPolicy::new().with_pipes(PipePolicy::Allow)),
+    );
+    assert!(declare_with(
+        &allow,
+        "pipe_allowed",
+        "(fn [p] (pipe/map p (fn [x] (+ x 1))))"
+    )
+    .is_ok());
+}
+
+#[test]
+fn effect_policy_pure_forbids_io_fail_and_pipe() {
+    let dialect = Dialect::new()
+        .command(log_command())
+        .with_contract(SignatureContract::new().with_effects(EffectPolicy::pure()));
+
+    assert!(declare_with(&dialect, "ok", "(fn [x] (+ x 1))").is_ok());
+    assert!(declare_with(&dialect, "bad_io", r#"(fn [msg] (log! msg))"#).is_err());
+    assert!(declare_with(
+        &dialect,
+        "bad_fail",
+        r#"(fn [x] (if (> x 0) x (fail "e")))"#
+    )
+    .is_err());
+    assert!(declare_with(
+        &dialect,
+        "bad_pipe",
+        "(fn [xs] (pipe/map (pipe/from_list xs) (fn [x] (+ x 1))))"
+    )
+    .is_err());
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn declare_with_helpers_enforces_contract_on_target_only() {
+    let dialect = Dialect::new().command(log_command()).with_contract(
+        SignatureContract::new()
+            .with_arity(ArityConstraint::Exact(1))
+            .with_param(0, ParamConstraint::Exact(trigger_event_open_record()))
+            .with_return(ReturnConstraint::NonOptional(BoundaryType::Text))
+            .with_effects(EffectPolicy::pure()),
+    );
+
+    let compiled = declare_with_helpers(
+        &dialect,
+        "on_event",
+        r#"(fn [ev] (fmt_pair (id (:event ev)) (id (:email ev)) ":"))"#,
+        [
+            ("id", "(fn [x] x)"),
+            ("fmt_pair", "(fn [a b sep] (str a sep b))"),
+        ],
+    )
+    .expect("target matches contract while polymorphic helpers have different arity and types");
+
+    assert_eq!(
+        compiled.signature().params,
+        vec![BoundaryType::open_record(BTreeMap::from([
+            ("email".to_string(), BoundaryType::Text),
+            ("entity".to_string(), BoundaryType::Int),
+            ("event".to_string(), BoundaryType::Text),
+        ]))]
+    );
+    assert_eq!(compiled.signature().ret, BoundaryType::Text);
+
+    let err_io = declare_with_helpers(
+        &dialect,
+        "on_event",
+        "(fn [ev]\n  (let [_ (emit_log (:event ev))] (:event ev)))",
+        [("emit_log", "(fn [m] (log! m))")],
+    )
+    .unwrap_err();
+    assert!(
+        err_io.message.contains("io"),
+        "expected io error propagated from helper, got: {}",
+        err_io.message
+    );
+    assert_eq!(err_io.source.as_deref(), Some("on_event"));
+    assert_eq!(err_io.pos.map(|p| p.line), Some(2));
+
+    let err_fail = declare_with_helpers(
+        &dialect,
+        "on_event",
+        "(fn [ev]\n  (must_text (:event ev)))",
+        [("must_text", r#"(fn [s] (if (= s "") (fail "empty") s))"#)],
+    )
+    .unwrap_err();
+    assert!(
+        err_fail.message.contains("fail text"),
+        "expected fail text error propagated from helper, got: {}",
+        err_fail.message
+    );
+    assert_eq!(err_fail.source.as_deref(), Some("on_event"));
+
+    let ok_handled = declare_with_helpers(
+        &dialect,
+        "on_event",
+        r#"(fn [ev] (recover (must_text (:event ev)) _ "fallback"))"#,
+        [("must_text", r#"(fn [s] (if (= s "") (fail "empty") s))"#)],
+    )
+    .expect("recovering helper failure should satisfy pure contract");
+    assert_eq!(ok_handled.signature().ret, BoundaryType::Text);
+
+    let err_arity = declare_with_helpers(
+        &dialect,
+        "on_event",
+        "(fn [ev extra] (str (:event ev) extra))",
+        [("id", "(fn [x] x)")],
+    )
+    .unwrap_err();
+    assert!(
+        err_arity.message.contains("1"),
+        "expected arity error on target, got: {}",
+        err_arity.message
+    );
+    assert_eq!(err_arity.source.as_deref(), Some("on_event"));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn declare_with_resolver_enforces_contract_on_target_only() {
+    let dialect = Dialect::new().command(log_command()).with_contract(
+        SignatureContract::new()
+            .with_arity(ArityConstraint::Exact(1))
+            .with_param(0, ParamConstraint::Exact(trigger_event_open_record()))
+            .with_return(ReturnConstraint::NonOptional(BoundaryType::Int))
+            .with_effects(EffectPolicy::pure()),
+    );
+    let opts = ResolverOptions::new();
+
+    let resolved = declare_with_resolver(
+        &dialect,
+        &opts,
+        "score_event",
+        "(fn [ev] (sum3 (id (:entity ev)) (:weight ev) 1))",
+        |dep| match dep {
+            "id" => Ok(Some("(fn [x] x)".to_string())),
+            "sum3" => Ok(Some("(fn [a b c] (+ a (+ b c)))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .expect("resolved target should pass while polymorphic helpers remain unconstrained");
+    assert_eq!(resolved.compiled.signature().ret, BoundaryType::Int);
+    assert_eq!(
+        resolved.compiled.signature().params,
+        vec![BoundaryType::open_record(BTreeMap::from([
+            ("entity".to_string(), BoundaryType::Int),
+            ("event".to_string(), BoundaryType::Text),
+            ("weight".to_string(), BoundaryType::Int),
+        ]))]
+    );
+
+    let err_ret = declare_with_resolver(
+        &dialect,
+        &opts,
+        "score_event",
+        "(fn [ev] (id (:event ev)))",
+        |dep| match dep {
+            "id" => Ok(Some("(fn [x] x)".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_ret.message.contains("int") || err_ret.message.contains("text"),
+        "expected return type mismatch on target, got: {}",
+        err_ret.message
+    );
+    assert_eq!(err_ret.source.as_deref(), Some("score_event"));
+
+    let err_io = declare_with_resolver(
+        &dialect,
+        &opts,
+        "score_event",
+        "(fn [ev] (let [_ (emit_log (:event ev))] (:entity ev)))",
+        |dep| match dep {
+            "emit_log" => Ok(Some("(fn [m] (log! m))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err_io.message.contains("io"),
+        "expected io forbid error on target, got: {}",
+        err_io.message
+    );
+    assert_eq!(err_io.source.as_deref(), Some("score_event"));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn declare_module_ignores_single_target_contract() {
+    let dialect = Dialect::new().command(log_command()).with_contract(
+        SignatureContract::new()
+            .with_arity(ArityConstraint::Exact(1))
+            .with_param(0, ParamConstraint::Exact(BoundaryType::Int))
+            .with_return(ReturnConstraint::NonOptional(BoundaryType::Bool))
+            .with_effects(EffectPolicy::pure()),
+    );
+
+    let module = declare_module(
+        &dialect,
+        "multi",
+        r#"
+        (def add2 (fn [a b] (+ a b)))
+        (def noisy (fn [m] (log! m)))
+        (def risky (fn [x] (if (> x 0) x (fail "bad"))))
+        (def stream (fn [xs] (pipe/map (pipe/from_list xs) (fn [x] (+ x 1)))))
+        "#,
+    )
+    .expect("declare_module must ignore Dialect::with_contract");
+
+    assert!(module.get("add2").is_some());
+    assert!(module.get("noisy").is_some());
+    assert!(module.get("risky").is_some());
+    assert!(module.get("stream").is_some());
 }

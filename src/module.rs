@@ -1413,6 +1413,7 @@ fn compile_collected(
         }
     }
 
+    let target_contract = required_export.and_then(|name| dialect.contract().map(|c| (name, c)));
     let module_inferred = typer::check_module_defs_with_limits(
         &ir,
         &type_aliases,
@@ -1423,6 +1424,7 @@ fn compile_collected(
         &dialect.commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
+        target_contract,
     )
     .map_err(|e| {
         let src = e
