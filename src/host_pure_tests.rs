@@ -1,7 +1,8 @@
 use crate::{
-    declare_with, free_symbols, BoundaryType, Budget, BudgetExceeded, CallError, ChainLimits,
-    CommandSig, CommandType, Dialect, HostCallContext, HostFuelExhausted, HostPureError,
-    HostPureFn, IoCache, Journal, Limits, StepResult, Unlimited, Value,
+    declare_with, free_symbols, ArtifactError, BoundaryType, Budget, BudgetExceeded, CallError,
+    ChainLimits, CommandSig, CommandType, CompiledFn, Dialect, HostCallContext, HostFuelExhausted,
+    HostPureError, HostPureFn, IoCache, Journal, Limits, SourceLimits, StepResult, Unlimited,
+    Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -942,4 +943,300 @@ fn given_pure_fn_in_pipe_map_when_invoked_via_apply_func_then_executes_synchrono
     assert!(!f.func_has_effects(func));
     let applied = f.apply_func(func, &[Value::Text(Arc::from("world"))], &limits);
     assert_eq!(applied.result, Ok(Value::Int(5)));
+}
+
+#[test]
+fn given_pure_fn_artifact_with_call_tail_call_first_class_partial_when_reloaded_with_dialect_then_executes_identically(
+) {
+    let compile_dialect = Dialect::new()
+        .pure_fn(
+            text_len_sig(),
+            |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+                [Value::Text(s)] => Ok(Value::Int(s.len() as i64)),
+                _ => Err(HostPureError::new("expected text")),
+            },
+        )
+        .pure_fn(
+            add_pair_sig(),
+            |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+                [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a + b)),
+                _ => Err(HostPureError::new("expected two ints")),
+            },
+        );
+
+    let reload_dialect = Dialect::new()
+        .pure_fn(
+            CommandSig::new(
+                "extra/unused",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            ),
+            stub_int_handler,
+        )
+        .pure_fn(
+            add_pair_sig(),
+            |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+                [Value::Int(a), Value::Int(b)] => Ok(Value::Int(a + b)),
+                _ => Err(HostPureError::new("expected two ints")),
+            },
+        )
+        .pure_fn(
+            text_len_sig(),
+            |args: &[Value], _ctx: &mut HostCallContext<'_>| match args {
+                [Value::Text(s)] => Ok(Value::Int(s.len() as i64)),
+                _ => Err(HostPureError::new("expected text")),
+            },
+        );
+
+    let limits = Limits::unbounded(10_000);
+
+    let f_call = declare_with(
+        &compile_dialect,
+        "f_call",
+        "(fn [s] (+ 1 (text/len_host s)))",
+    )
+    .unwrap();
+    let call_text = f_call.to_artifact_text();
+    assert!(call_text.contains(":host_pure_fns"));
+    let f_call_reloaded =
+        CompiledFn::from_artifact_text_with_dialect(&reload_dialect, &call_text).unwrap();
+    assert_eq!(f_call_reloaded.signature(), f_call.signature());
+    assert_eq!(
+        f_call_reloaded
+            .call(&[Value::Text(Arc::from("hello"))], &limits)
+            .result,
+        Ok(Value::Int(6))
+    );
+
+    let f_tail = declare_with(
+        &compile_dialect,
+        "f_tail",
+        "(fn [n acc] (if (<= n 0) (math/add_pair acc 100) (f_tail (- n 1) (+ acc n))))",
+    )
+    .unwrap();
+    let tail_text = f_tail.to_artifact_text();
+    assert!(tail_text.contains("tail_call_host_pure"));
+    let f_tail_reloaded = CompiledFn::from_artifact_text_with_dialect_and_limits(
+        &reload_dialect,
+        &tail_text,
+        SourceLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        f_tail_reloaded
+            .call(&[Value::Int(5), Value::Int(0)], &limits)
+            .result,
+        Ok(Value::Int(115))
+    );
+
+    let f_map = declare_with(
+        &compile_dialect,
+        "f_map",
+        "(fn [xs] (map text/len_host xs))",
+    )
+    .unwrap();
+    let map_text = f_map.to_artifact_text();
+    let f_map_reloaded =
+        CompiledFn::from_artifact_text_with_dialect(&reload_dialect, &map_text).unwrap();
+    let input = Value::list(vec![
+        Value::Text(Arc::from("a")),
+        Value::Text(Arc::from("bbb")),
+    ]);
+    assert_eq!(
+        f_map_reloaded.call(&[input], &limits).result,
+        Ok(Value::list(vec![Value::Int(1), Value::Int(3)]))
+    );
+
+    let f_partial = declare_with(
+        &compile_dialect,
+        "f_partial",
+        "(fn [x] (let [g (partial math/add_pair x)] (g 10)))",
+    )
+    .unwrap();
+    let partial_text = f_partial.to_artifact_text();
+    let f_partial_reloaded =
+        CompiledFn::from_artifact_text_with_dialect(&reload_dialect, &partial_text).unwrap();
+    assert_eq!(
+        f_partial_reloaded.call(&[Value::Int(32)], &limits).result,
+        Ok(Value::Int(42))
+    );
+}
+
+#[test]
+fn given_pure_artifact_without_pure_fns_when_serialized_then_omits_host_pure_fns_and_loads_cleanly()
+{
+    let plain_dialect = Dialect::new();
+    let f = declare_with(&plain_dialect, "inc", "(fn [x] (+ x 1))").unwrap();
+    let text = f.to_artifact_text();
+    assert!(
+        !text.contains(":host_pure_fns"),
+        "artifact without pure_fns must omit :host_pure_fns for v3 compatibility"
+    );
+
+    let limits = Limits::unbounded(10_000);
+    let loaded_plain = CompiledFn::from_artifact_text(&text).unwrap();
+    assert_eq!(
+        loaded_plain.call(&[Value::Int(41)], &limits).result,
+        Ok(Value::Int(42))
+    );
+
+    let dialect_with_pure = Dialect::new().pure_fn(text_len_sig(), stub_int_handler);
+    let loaded_with_dialect =
+        CompiledFn::from_artifact_text_with_dialect(&dialect_with_pure, &text).unwrap();
+    assert_eq!(
+        loaded_with_dialect.call(&[Value::Int(41)], &limits).result,
+        Ok(Value::Int(42))
+    );
+}
+
+#[test]
+fn given_artifact_with_host_pure_fns_when_loaded_without_dialect_then_fails_with_invalid_format() {
+    let dialect = Dialect::new().pure_fn(text_len_sig(), stub_int_handler);
+    let f = declare_with(&dialect, "measure", "(fn [s] (text/len_host s))").unwrap();
+    let text = f.to_artifact_text();
+
+    match CompiledFn::from_artifact_text(&text) {
+        Err(ArtifactError::InvalidFormat(msg)) => {
+            assert!(
+                msg.contains("text/len_host"),
+                "expected missing fn name in error, got: {msg}"
+            );
+        }
+        other => panic!("expected ArtifactError::InvalidFormat, got {other:?}"),
+    }
+
+    match CompiledFn::from_artifact_text_with(&text, SourceLimits::default()) {
+        Err(ArtifactError::InvalidFormat(msg)) => {
+            assert!(
+                msg.contains("text/len_host"),
+                "expected missing fn name in error, got: {msg}"
+            );
+        }
+        other => panic!("expected ArtifactError::InvalidFormat, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_artifact_with_host_pure_fns_when_dialect_missing_fn_then_fails_with_invalid_format() {
+    let compile_dialect = Dialect::new()
+        .pure_fn(text_len_sig(), stub_int_handler)
+        .pure_fn(add_pair_sig(), stub_int_handler);
+    let f = declare_with(
+        &compile_dialect,
+        "both",
+        "(fn [s] (math/add_pair (text/len_host s) 1))",
+    )
+    .unwrap();
+    let text = f.to_artifact_text();
+
+    let partial_dialect = Dialect::new().pure_fn(add_pair_sig(), stub_int_handler);
+    match CompiledFn::from_artifact_text_with_dialect(&partial_dialect, &text) {
+        Err(ArtifactError::InvalidFormat(msg)) => {
+            assert!(
+                msg.contains("text/len_host"),
+                "expected missing fn name in error, got: {msg}"
+            );
+        }
+        other => panic!("expected ArtifactError::InvalidFormat, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_artifact_with_host_pure_fns_when_dialect_sig_mismatches_then_fails_with_invalid_format() {
+    let compile_dialect = Dialect::new().pure_fn(text_len_sig(), stub_int_handler);
+    let f = declare_with(&compile_dialect, "measure", "(fn [s] (text/len_host s))").unwrap();
+    let text = f.to_artifact_text();
+
+    let wrong_param = Dialect::new().pure_fn(
+        CommandSig::new(
+            "text/len_host",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        ),
+        stub_int_handler,
+    );
+    match CompiledFn::from_artifact_text_with_dialect(&wrong_param, &text) {
+        Err(ArtifactError::InvalidFormat(msg)) => {
+            assert!(msg.contains("text/len_host"), "got: {msg}");
+        }
+        other => panic!("expected InvalidFormat on param mismatch, got {other:?}"),
+    }
+
+    let wrong_ret = Dialect::new().pure_fn(
+        CommandSig::new(
+            "text/len_host",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Text),
+        ),
+        stub_int_handler,
+    );
+    match CompiledFn::from_artifact_text_with_dialect(&wrong_ret, &text) {
+        Err(ArtifactError::InvalidFormat(msg)) => {
+            assert!(msg.contains("text/len_host"), "got: {msg}");
+        }
+        other => panic!("expected InvalidFormat on return mismatch, got {other:?}"),
+    }
+
+    let wrong_arity = Dialect::new().pure_fn(
+        CommandSig::new(
+            "text/len_host",
+            vec![
+                CommandType::Scalar(BoundaryType::Text),
+                CommandType::Scalar(BoundaryType::Text),
+            ],
+            CommandType::Scalar(BoundaryType::Int),
+        ),
+        stub_int_handler,
+    );
+    match CompiledFn::from_artifact_text_with_dialect(&wrong_arity, &text) {
+        Err(ArtifactError::InvalidFormat(msg)) => {
+            assert!(msg.contains("text/len_host"), "got: {msg}");
+        }
+        other => panic!("expected InvalidFormat on arity mismatch, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_crafted_artifact_with_oob_call_host_pure_index_or_wrong_argc_then_fails_invalid_format() {
+    let dialect = Dialect::new()
+        .pure_fn(text_len_sig(), stub_int_handler)
+        .pure_fn(add_pair_sig(), stub_int_handler);
+
+    let f_call = declare_with(&dialect, "f_call", "(fn [s] (+ 1 (text/len_host s)))").unwrap();
+    let call_text = f_call.to_artifact_text();
+    assert!(call_text.contains(r#"["call_host_pure" 0 1]"#));
+
+    let oob_call = call_text.replace(r#"["call_host_pure" 0 1]"#, r#"["call_host_pure" 5 1]"#);
+    assert!(matches!(
+        CompiledFn::from_artifact_text_with_dialect(&dialect, &oob_call),
+        Err(ArtifactError::InvalidFormat(_))
+    ));
+
+    let bad_argc_call = call_text.replace(r#"["call_host_pure" 0 1]"#, r#"["call_host_pure" 0 2]"#);
+    assert!(matches!(
+        CompiledFn::from_artifact_text_with_dialect(&dialect, &bad_argc_call),
+        Err(ArtifactError::InvalidFormat(_))
+    ));
+
+    let f_tail = declare_with(&dialect, "f_tail", "(fn [a b] (math/add_pair a b))").unwrap();
+    let tail_text = f_tail.to_artifact_text();
+    assert!(tail_text.contains(r#"["tail_call_host_pure" 1 2]"#));
+
+    let oob_tail = tail_text.replace(
+        r#"["tail_call_host_pure" 1 2]"#,
+        r#"["tail_call_host_pure" 9 2]"#,
+    );
+    assert!(matches!(
+        CompiledFn::from_artifact_text_with_dialect(&dialect, &oob_tail),
+        Err(ArtifactError::InvalidFormat(_))
+    ));
+
+    let bad_argc_tail = tail_text.replace(
+        r#"["tail_call_host_pure" 1 2]"#,
+        r#"["tail_call_host_pure" 1 1]"#,
+    );
+    assert!(matches!(
+        CompiledFn::from_artifact_text_with_dialect(&dialect, &bad_argc_tail),
+        Err(ArtifactError::InvalidFormat(_))
+    ));
 }

@@ -8,6 +8,7 @@ use crate::edn_codec::{
 use crate::edn_codec::{open_value_text, read_edn_level, write_key, write_record_key, EdnDialect};
 use crate::eval::Program;
 use crate::eval::{CallFrame, FinallyPending, HandlerFrame};
+use crate::host_pure::HostPureFn;
 use crate::io::{CachedSnapshot, CommandSig, CommandType, IoCache, Journal};
 use crate::signature::{BoundaryType, Effects, KeyType, Signature};
 use crate::stored_text::{read_stored_form, StoredForm, StoredTextError};
@@ -18,7 +19,7 @@ use crate::value::{Children, Key};
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
 };
-use crate::CompiledFn;
+use crate::{CompiledFn, Dialect};
 use clojure_reader::parse::{Node, NodeKind};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -107,6 +108,16 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
                 out.push(' ');
             }
             write_cmd_sig(&mut out, src);
+        }
+        out.push(']');
+    }
+    if !f.program.host_pure_fns.is_empty() {
+        out.push_str(" :host_pure_fns [");
+        for (i, pf) in f.program.host_pure_fns.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_cmd_sig(&mut out, pf);
         }
         out.push(']');
     }
@@ -1848,6 +1859,14 @@ pub fn artifact_expanded_text_with(
 }
 
 pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledFn, ArtifactError> {
+    fn_from_text_with_dialect(None, text, limits)
+}
+
+pub(crate) fn fn_from_text_with_dialect(
+    dialect: Option<&Dialect>,
+    text: &str,
+    limits: SourceLimits,
+) -> Result<CompiledFn, ArtifactError> {
     let root = parse_single_root(text, limits)?;
     let pairs = root_map(&root)?;
     let ver = decode_int_field(pairs, "version")?;
@@ -1956,6 +1975,9 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         srcs
     };
 
+    let host_pure_fns = decode_host_pure_fns(pairs)?;
+    let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
+
     let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
         .map_err(|_| ArtifactError::InvalidFormat("invalid :entry_chunk".to_string()))?;
     let Some(Node {
@@ -1971,7 +1993,7 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
     for cn in chunk_nodes {
         chunks.push(decode_chunk(cn)?);
     }
-    verify_chunks(&chunks, entry_chunk)?;
+    verify_chunks(&chunks, entry_chunk, &host_pure_fns)?;
 
     let program = Program::from_bytecode(
         Arc::from(name.as_str()),
@@ -1979,7 +2001,8 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         entry_chunk,
         commands,
         pipe_sources,
-    );
+    )
+    .with_host_pure(host_pure_fns, host_pure_handlers);
     let signature = Signature {
         params,
         ret,
@@ -1991,6 +2014,55 @@ pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledF
         signature,
         expanded,
     })
+}
+
+fn decode_host_pure_fns(pairs: &[(Node, Node)]) -> Result<Vec<CommandSig>, ArtifactError> {
+    let Some(field) = find_field(pairs, "host_pure_fns") else {
+        return Ok(Vec::new());
+    };
+    let NodeKind::Vector(pf_nodes, _) = &field.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            ":host_pure_fns must be a vector".to_string(),
+        ));
+    };
+    let mut pfs = Vec::with_capacity(pf_nodes.len());
+    for pn in pf_nodes {
+        pfs.push(decode_cmd_sig(pn, "pure host function")?);
+    }
+    Ok(pfs)
+}
+
+fn bind_host_pure_handlers(
+    host_pure_fns: &[CommandSig],
+    dialect: Option<&Dialect>,
+) -> Result<Vec<Arc<dyn HostPureFn>>, ArtifactError> {
+    if host_pure_fns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(dialect) = dialect else {
+        let names: Vec<&str> = host_pure_fns.iter().map(|s| s.name.as_str()).collect();
+        return Err(ArtifactError::InvalidFormat(format!(
+            "artifact requires pure host function(s) [{}]; load with CompiledFn::from_artifact_text_with_dialect",
+            names.join(", ")
+        )));
+    };
+    let mut handlers = Vec::with_capacity(host_pure_fns.len());
+    for sig in host_pure_fns {
+        let Some(pos) = dialect.pure_fns.iter().position(|d| d.name == sig.name) else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "missing pure host function `{}` in dialect",
+                sig.name
+            )));
+        };
+        if dialect.pure_fns[pos] != *sig {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "pure host function `{}` signature mismatch between artifact and dialect",
+                sig.name
+            )));
+        }
+        handlers.push(Arc::clone(&dialect.pure_fn_handlers[pos]));
+    }
+    Ok(handlers)
 }
 
 fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
@@ -2826,6 +2898,10 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             };
             Ok(Op::TailCallBuiltin(b, decode_u16(n)?))
         }
+        ("call_host_pure", [_, idx, n]) => Ok(Op::CallHostPure(decode_u16(idx)?, decode_u16(n)?)),
+        ("tail_call_host_pure", [_, idx, n]) => {
+            Ok(Op::TailCallHostPure(decode_u16(idx)?, decode_u16(n)?))
+        }
         ("ret", [_]) => Ok(Op::Return),
         _ => Err(ArtifactError::InvalidFormat(format!("invalid op `{tag}`"))),
     }
@@ -3096,7 +3172,11 @@ fn decode_pat_rule(root: &Node) -> Result<PatRule, ArtifactError> {
     })
 }
 
-fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError> {
+fn verify_chunks(
+    chunks: &[Chunk],
+    entry_chunk: u32,
+    host_pure_fns: &[CommandSig],
+) -> Result<(), ArtifactError> {
     let num_chunks = u32::try_from(chunks.len()).unwrap_or(0);
     if entry_chunk >= num_chunks {
         return Err(ArtifactError::InvalidFormat(
@@ -3176,6 +3256,23 @@ fn verify_chunks(chunks: &[Chunk], entry_chunk: u32) -> Result<(), ArtifactError
                     return Err(ArtifactError::InvalidFormat(
                         "set_fields op requires at least one key".to_string(),
                     ));
+                }
+                Op::CallHostPure(idx, argc) | Op::TailCallHostPure(idx, argc) => {
+                    let Some(sig) = host_pure_fns.get(usize::from(*idx)) else {
+                        return Err(ArtifactError::InvalidFormat(format!(
+                            "host pure function index {} out of bounds (table len {})",
+                            idx,
+                            host_pure_fns.len()
+                        )));
+                    };
+                    if usize::from(*argc) != sig.params.len() {
+                        return Err(ArtifactError::InvalidFormat(format!(
+                            "host pure function `{}` arity mismatch: op has {} args, signature expects {}",
+                            sig.name,
+                            argc,
+                            sig.params.len()
+                        )));
+                    }
                 }
                 _ => {}
             }
@@ -4613,7 +4710,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ],
         );
-        assert!(verify_chunks(&[bad_pat], 0).is_err());
+        assert!(verify_chunks(&[bad_pat], 0, &[]).is_err());
     }
 
     #[test]
@@ -4728,7 +4825,7 @@ mod record_artifact_tests {
                 Op::Return,
             ],
         );
-        assert!(verify_chunks(&[empty_names_op], 0).is_err());
+        assert!(verify_chunks(&[empty_names_op], 0, &[]).is_err());
 
         let bad_pat_slot = chunk_with(
             0,
@@ -4757,7 +4854,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ],
         );
-        assert!(verify_chunks(&[bad_pat_slot], 0).is_err());
+        assert!(verify_chunks(&[bad_pat_slot], 0, &[]).is_err());
 
         let empty_names_pat = chunk_with(
             0,
@@ -4779,7 +4876,7 @@ mod record_artifact_tests {
                 Op::NoMatch,
             ],
         );
-        assert!(verify_chunks(&[empty_names_pat], 0).is_err());
+        assert!(verify_chunks(&[empty_names_pat], 0, &[]).is_err());
     }
 
     #[test]

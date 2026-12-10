@@ -901,17 +901,46 @@ impl CompiledFn {
     /// Restores a [`CompiledFn`] from versioned EDN text produced by
     /// [`CompiledFn::to_artifact_text`] without re-running macro expansion or
     /// Hindley-Milner type inference.
+    ///
+    /// Returns [`ArtifactError::InvalidFormat`] if the artifact references pure
+    /// host functions; use [`CompiledFn::from_artifact_text_with_dialect`] to
+    /// bind them.
     pub fn from_artifact_text(text: &str) -> Result<Self, ArtifactError> {
         artifact::fn_from_text(text, SourceLimits::default())
     }
 
     /// Restores a [`CompiledFn`] from versioned EDN text under custom
     /// [`SourceLimits`].
+    ///
+    /// Returns [`ArtifactError::InvalidFormat`] if the artifact references pure
+    /// host functions; use
+    /// [`CompiledFn::from_artifact_text_with_dialect_and_limits`] to bind them.
     pub fn from_artifact_text_with(
         text: &str,
         limits: SourceLimits,
     ) -> Result<Self, ArtifactError> {
         artifact::fn_from_text(text, limits)
+    }
+
+    /// Restores a [`CompiledFn`] from versioned EDN text produced by
+    /// [`CompiledFn::to_artifact_text`] and binds any pure host functions
+    /// recorded in the artifact against `dialect`.
+    pub fn from_artifact_text_with_dialect(
+        dialect: &Dialect,
+        text: &str,
+    ) -> Result<Self, ArtifactError> {
+        artifact::fn_from_text_with_dialect(Some(dialect), text, SourceLimits::default())
+    }
+
+    /// Restores a [`CompiledFn`] from versioned EDN text under custom
+    /// [`SourceLimits`] and binds any pure host functions recorded in the
+    /// artifact against `dialect`.
+    pub fn from_artifact_text_with_dialect_and_limits(
+        dialect: &Dialect,
+        text: &str,
+        limits: SourceLimits,
+    ) -> Result<Self, ArtifactError> {
+        artifact::fn_from_text_with_dialect(Some(dialect), text, limits)
     }
 
     fn check_args(&self, args: &[Value]) -> Result<(), CallError> {

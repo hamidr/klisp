@@ -214,6 +214,16 @@ impl Program {
             entry_chunk,
         }
     }
+
+    pub(crate) fn with_host_pure(
+        mut self,
+        host_pure_fns: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        host_pure_handlers: impl Into<Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>>,
+    ) -> Self {
+        self.host_pure_fns = host_pure_fns.into();
+        self.host_pure_handlers = host_pure_handlers.into();
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
