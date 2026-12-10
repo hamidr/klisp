@@ -135,3 +135,72 @@
     (refused? "fn takes a parameter vector and at least one body form" "(def f (fn [x]))")
     (refused? "let takes a binding vector and at least one body form" "(def f (fn [x] (let [a x])))")
     (refused? "loop takes a binding vector and at least one body form" "(def f (fn [x] (loop [i x])))")))
+
+(deftest as-destructuring-records-and-tuples
+  (testing "record :as with :keys and explicit fields in let and fn"
+    (let [{:keys [a b] :as r} {:a 10 :b 20 :c 30}
+          {:as r2 :a x} {:a 4 :b 5}
+          bump (fn [{:keys [a] :as rec}] (assoc rec :a (+ a 1)))
+          explicit (fn [{:a x :as rec}] (+ x (:b rec)))]
+      (is (= 60 (+ (+ a b) (:c r))))
+      (is (= 9 (+ x (:b r2))))
+      (is (= {:a 11 :b 20 :c 30} (bump r)))
+      (is (= 9 (explicit r2)))))
+  (testing "tuple :as in let and fn"
+    (let [[a b :as p] [10 20]
+          swap-or-keep (fn [[x y :as pair]] (if (< x y) pair [y x]))]
+      (is (= 30 (+ a b)))
+      (is (= [10 20] p))
+      (is (= [1 2] (swap-or-keep [1 2])))
+      (is (= [1 2] (swap-or-keep [2 1])))))
+  (testing "nested :as across records and tuples"
+    (let [[{:keys [x] :as inner} y :as outer] [{:x 3 :z 4} 5]
+          {:point [px py :as pt] :as box} {:point [6 7] :label "ok"}]
+      (is (= 12 (+ (+ x (:z inner)) y)))
+      (is (= [{:x 3 :z 4} 5] outer))
+      (is (= [6 7] pt))
+      (is (= "ok" (:label box)))
+      (is (= 13 (+ px py)))))
+  (testing ":as in loop bindings and recur rebinding"
+    (is (= 13 (loop [{:keys [n acc] :as st} {:n 3 :acc 0 :bias 7}]
+                (if (<= n 0)
+                  (+ acc (:bias st))
+                  (recur (assoc st :n (- n 1) :acc (+ acc n)))))))
+    (is (= [0 6] (loop [[i acc :as pair] [3 0]]
+                   (if (<= i 0)
+                     pair
+                     (recur [(- i 1) (+ acc i)]))))))
+  (testing ":as in match arms with refutable nested patterns"
+    (let [classify-rec (fn [r]
+                         (match r
+                           {:tag "zero" :val 0 :as whole} (:val whole)
+                           {:tag "pos" :val v :as whole} (+ v (:val whole))
+                           {:keys [val] :as whole} (- val (:val whole))))
+          classify-tup (fn [t]
+                         (match t
+                           [0 b :as p] (+ b (snd p))
+                           [a b :as p] (+ (+ a b) (fst p))))]
+      (is (= 0 (classify-rec {:tag "zero" :val 0})))
+      (is (= 10 (classify-rec {:tag "pos" :val 5})))
+      (is (= 0 (classify-rec {:tag "other" :val 9})))
+      (is (= 8 (classify-tup [0 4])))
+      (is (= 9 (classify-tup [2 5])))))
+  (testing "refusals for invalid :as record and tuple patterns"
+    (refused? "duplicate `:as` in record pattern"
+              "(def f (fn [r] (let [{:keys [a] :as x :as y} r] a)))")
+    (refused? "duplicate `:as` in tuple pattern"
+              "(def f (fn [p] (let [[a b :as x :as y] p] a)))")
+    (refused? "duplicate variable `a` in pattern"
+              "(def f (fn [r] (let [{:keys [a] :as a} r] a)))")
+    (refused? "duplicate variable `a` in pattern"
+              "(def f (fn [p] (let [[a b :as a] p] a)))")
+    (refused? "`:as` target must be a plain variable name"
+              "(def f (fn [r] (let [{:keys [a] :as 1} r] a)))")
+    (refused? "`:as` target must be a plain variable name"
+              "(def f (fn [p] (let [[a b :as [c d]] p] a)))")
+    (refused? "`:as` target must be a plain variable name, not `_`"
+              "(def f (fn [r] (let [{:keys [a] :as _} r] a)))")
+    (refused? "`:as` must be at the end of a tuple pattern"
+              "(def f (fn [p] (let [[a :as whole b] p] a)))")
+    (refused? "a record pattern with `:as` must destructure at least one field"
+              "(def f (fn [r] (let [{:as whole} r] whole)))")))

@@ -227,8 +227,14 @@ memory accounting:
   required fields.
 - **Destructuring and pattern matching**: Both Clojure `{:keys [name age]}`
   shorthand and explicit `{:name n :age a}` (including nested patterns) work in
-  `let`, `fn` / `defn` parameters, `loop` bindings, and `match` arms (with
-  refutable nested sub-patterns in `match`).
+  `let`, `fn` / `defn` parameters, `loop` bindings, `match` arms (with
+  refutable nested sub-patterns), and `recover` arms. Append `:as whole` in
+  either a record pattern (`{:keys [name age] :as user}`, `{:name n :as user}`)
+  or a tuple pattern (`[a b :as pair]`) to bind the whole matched value
+  alongside its destructured parts. `:as` accepts any single non-reserved
+  variable name (at most one per pattern, no duplicate binders, and at least
+  one destructured field in a record pattern or two elements in a tuple
+  pattern).
 - **Record type annotations**: Annotate `fn` / `defn` parameters or returns
   with closed record hints (including compound field types, such as
   `^{:age int :name text :tags (list text)}`), or annotate parameters with open
@@ -299,6 +305,33 @@ let event = Value::record(BTreeMap::from([
 ]));
 let out = mailto.call(&[event], &Limits::unbounded(DEFAULT_FUEL));
 assert_eq!(out.result.unwrap(), Value::text("mailto:ada@example.test"));
+```
+
+Use `:as` in record and tuple patterns to destructure fields or elements while
+keeping a binding to the whole value:
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let promote = declare(
+    "promote",
+    r#"(fn [name age]
+         (let [bump (fn [{:keys [age] :as user}] (assoc user :age (+ age 1)))
+               [first _ :as pair] [age (+ age 10)]
+               u (bump {:name name :age first})]
+           (match [u pair]
+             [{:name n :as whole} [_ hi :as p]]
+               (if (= n "ada")
+                 (+ (:age whole) (+ hi (fst p)))
+                 0))))"#,
+)
+.expect("valid :as destructuring function");
+
+let out = promote.call(
+    &[Value::text("ada"), Value::Int(30)],
+    &Limits::unbounded(DEFAULT_FUEL),
+);
+assert_eq!(out.result.unwrap(), Value::Int(31 + 40 + 30));
 ```
 
 ## The `unit` type
@@ -400,8 +433,8 @@ stack space by compiling to VM `StoreLocal` and `Jump` opcodes:
 
 - **Bindings**: `(loop [pat init ...] body1 body2 ...)` evaluates each `init`
   expression sequentially (like `let`) and binds any irrefutable pattern (`_`,
-  variable names, tuple destructuring `[a b]`, or record destructuring
-  `{:keys [...]}` / `{:k pat}`).
+  variable names, tuple destructuring `[a b]` / `[a b :as pair]`, or record
+  destructuring `{:keys [...]}` / `{:k pat}` with optional `:as whole`).
 - **Targets**: `(recur expr ...)` evaluates its arguments against the current
   bindings, then simultaneously rebinds and jumps to the nearest enclosing
   `loop`, or if none, the nearest enclosing `fn` (enabling anonymous
