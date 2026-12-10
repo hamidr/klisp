@@ -1,7 +1,7 @@
 ---
 id: ADR-043
 title: Compile-time host metadata via syntax/meta on CompiledFn
-status: implementing
+status: implemented
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Add (syntax/meta {:k v} expr) to attach validated literal metadata to CompiledFn::meta() and serialize it in artifacts
@@ -100,9 +100,9 @@ unifying DSL macro expansion and host metadata extraction into one pass.
 
 - [x] T1 Add `(syntax/meta {:k lit ...} fn-form)` parsing and iterative literal-value validation in `src/lower.rs` (mapping keyword values to `Value::Text` without leading `:`, supporting `Int`/`Float`/`Bool`/`Text`/`Char`/`Nil`/`Unit`/lists/records/maps of literals, rejecting duplicate keys, non-literal values, wrong arity, and nested/non-top-level placement), wire `meta: BTreeMap<String, Value>` through `CompiledFn::meta()` (`src/lib.rs`, `src/module.rs`), serialize/deserialize optional `:meta {...}` in `src/artifact.rs` (omitted when empty, preserving `ARTIFACT_VERSION = 3` and `recompile_artifact`), register `"syntax/meta"` in `src/lower.rs`/`src/names_tests.rs`, and add unit tests.
 - [x] T2 Add `klisp-spec` / integration tests verifying `defsyntax` + ADR-035 unordered map + `syntax/opt` + `syntax/meta` extraction, refusals, and artifact/recompile round-trip, and document `syntax/meta` and `CompiledFn::meta()` in `docs/guide/macros.md` and `docs/guide/rust-api.md` (with runnable doc-tests).
-- [ ] G1 Verify metadata extraction, literal validation, and refusals pass.
-- [ ] G2 Verify artifact and `recompile_artifact` round-trip preserve `CompiledFn::meta()` and omit `:meta` when empty.
-- [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-043.
+- [x] G1 Verify metadata extraction, literal validation, and refusals pass.
+- [x] G2 Verify artifact and `recompile_artifact` round-trip preserve `CompiledFn::meta()` and omit `:meta` when empty.
+- [x] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-043.
 
 ## Open questions
 

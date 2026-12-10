@@ -2821,7 +2821,11 @@ fn eval_meta_literal(root: &Syntax) -> Res<Value> {
             MetaTask::BuildRecord(keys) => {
                 let start = vals.len() - keys.len();
                 let items = vals.split_off(start);
-                vals.push(Value::record(keys.into_iter().zip(items).collect()));
+                let mut rec = BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(items) {
+                    rec.insert(k, v);
+                }
+                vals.push(Value::record(rec));
             }
             MetaTask::BuildMap(keys) => {
                 let start = vals.len() - keys.len();
