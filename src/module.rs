@@ -14,10 +14,10 @@ use crate::typer;
 use crate::CompiledFn;
 #[cfg(any(feature = "modules", feature = "include"))]
 use crate::Dialect;
+#[cfg(feature = "modules")]
+use std::collections::VecDeque;
 #[cfg(any(feature = "modules", feature = "include"))]
-use std::collections::BTreeMap;
-#[cfg(feature = "include")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "fs-loader")]
 use std::path::{Component, Path};
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -355,6 +355,7 @@ impl Module {
 struct RawForm {
     source_name: String,
     pre_named: Option<Arc<str>>,
+    pre_expanded: bool,
     form: Syntax,
 }
 
@@ -365,6 +366,7 @@ struct CollectState {
     #[cfg(feature = "include")]
     active_set: BTreeSet<String>,
     total_bytes: usize,
+    max_total_bytes: usize,
     macro_defs: Vec<(String, Syntax)>,
     type_defs: Vec<(String, Syntax)>,
     sig_defs: Vec<(String, Syntax)>,
@@ -470,6 +472,7 @@ pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Mod
         #[cfg(feature = "include")]
         active_set,
         total_bytes: 0,
+        max_total_bytes: dialect.source_limits.max_bytes,
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
         sig_defs: Vec::new(),
@@ -529,6 +532,7 @@ where
         #[cfg(feature = "include")]
         active_set: BTreeSet::new(),
         total_bytes: 0,
+        max_total_bytes: dialect.source_limits.max_bytes,
         macro_defs: Vec::new(),
         type_defs: Vec::new(),
         sig_defs: Vec::new(),
@@ -543,6 +547,264 @@ where
         .public_fns
         .remove(name)
         .expect("required target export"))
+}
+
+/// Configuration for on-demand transitive helper resolution in
+/// [`declare_with_resolver`].
+#[cfg(feature = "modules")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolverOptions {
+    allow_cycles: bool,
+    max_total_bytes: usize,
+    max_helpers: usize,
+}
+
+#[cfg(feature = "modules")]
+impl Default for ResolverOptions {
+    fn default() -> Self {
+        Self {
+            allow_cycles: true,
+            max_total_bytes: 16 * crate::DEFAULT_MAX_SOURCE_BYTES,
+            max_helpers: 256,
+        }
+    }
+}
+
+#[cfg(feature = "modules")]
+impl ResolverOptions {
+    /// Creates options with the default closure policy (`allow_cycles = true`,
+    /// `max_total_bytes = 16 * DEFAULT_MAX_SOURCE_BYTES`, `max_helpers = 256`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configures whether mutual recursion cycles between helpers are permitted.
+    pub fn with_allow_cycles(mut self, allow: bool) -> Self {
+        self.allow_cycles = allow;
+        self
+    }
+
+    /// Sets the maximum combined source byte length across the target function,
+    /// resolved helpers, and any included sources.
+    pub fn with_max_total_bytes(mut self, max_total_bytes: usize) -> Self {
+        self.max_total_bytes = max_total_bytes;
+        self
+    }
+
+    /// Sets the maximum number of helpers resolved for a single declaration.
+    pub fn with_max_helpers(mut self, max_helpers: usize) -> Self {
+        self.max_helpers = max_helpers;
+        self
+    }
+
+    /// Returns whether helper dependency cycles are permitted.
+    pub fn allow_cycles(&self) -> bool {
+        self.allow_cycles
+    }
+
+    /// Returns the maximum combined source byte length for the closure.
+    pub fn max_total_bytes(&self) -> usize {
+        self.max_total_bytes
+    }
+
+    /// Returns the maximum number of resolved helpers allowed.
+    pub fn max_helpers(&self) -> usize {
+        self.max_helpers
+    }
+}
+
+/// Result of [`declare_with_resolver`], bundling the compiled target function
+/// with its resolved helper dependency sets.
+///
+/// Both `direct_deps` and `transitive_deps` are sorted deterministically.
+/// `transitive_deps` contains every helper name resolved in the closure,
+/// including all entries of `direct_deps`.
+#[cfg(feature = "modules")]
+#[derive(Debug)]
+pub struct ResolvedFn {
+    /// The compiled target function.
+    pub compiled: CompiledFn,
+    /// Sorted helper names directly referenced by the target function.
+    pub direct_deps: Vec<String>,
+    /// Sorted helper names resolved across the full transitive closure
+    /// (including `direct_deps`).
+    pub transitive_deps: Vec<String>,
+}
+
+#[cfg(feature = "modules")]
+struct ResolveWorkItem {
+    owner: Option<String>,
+    form_idx: usize,
+}
+
+/// Declares and type-checks a single target function `name` against `dialect`,
+/// resolving referenced helper functions on demand through `resolver`.
+///
+/// Each free symbol not bound locally, by a builtin, by a registered command or
+/// pipe source, or by `name` itself is queried in `resolver` at most once.
+/// Returning `Ok(None)` caches the miss (leaving the symbol unbound so type
+/// checking reports `unknown symbol`); returning `Ok(Some(helper_source))` adds
+/// the helper to the compilation unit and continues resolving its free symbols;
+/// returning `Err(msg)` aborts with a [`Diagnostic`] whose [`Diagnostic::source`]
+/// is `None` when referenced by `name` or `Some(helper_name)` when referenced by
+/// a helper.
+///
+/// Individual source units are bounded by `dialect.source_limits().max_bytes`,
+/// while the combined closure is bounded by `options.max_total_bytes()` and
+/// `options.max_helpers()`.
+#[cfg(feature = "modules")]
+pub fn declare_with_resolver<F>(
+    dialect: &Dialect,
+    options: &ResolverOptions,
+    name: &str,
+    source: &str,
+    mut resolver: F,
+) -> Result<ResolvedFn, Diagnostic>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
+    let mut state = CollectState {
+        #[cfg(feature = "include")]
+        included: BTreeSet::new(),
+        #[cfg(feature = "include")]
+        active_set: BTreeSet::new(),
+        total_bytes: 0,
+        max_total_bytes: options.max_total_bytes,
+        macro_defs: Vec::new(),
+        type_defs: Vec::new(),
+        sig_defs: Vec::new(),
+        raw_forms: Vec::new(),
+    };
+    collect_named_single_source(dialect, name, source, &mut state)?;
+    let target_form_idx = state.raw_forms.len() - 1;
+
+    let mut resolved: BTreeSet<String> = BTreeSet::new();
+    let mut misses: BTreeSet<String> = BTreeSet::new();
+    let mut target_free: BTreeSet<String> = BTreeSet::new();
+    let mut worklist: VecDeque<ResolveWorkItem> = VecDeque::new();
+    worklist.push_back(ResolveWorkItem {
+        owner: None,
+        form_idx: target_form_idx,
+    });
+
+    {
+        let mut budget = crate::budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
+        while let Some(item) = worklist.pop_front() {
+            let self_name = item.owner.as_deref().unwrap_or(name);
+            let free = expand_and_collect_free_symbols(
+                dialect,
+                &mut state,
+                item.form_idx,
+                self_name,
+                name,
+                &mut budget,
+            )?;
+            if item.owner.is_none() {
+                target_free = free.clone();
+            }
+            for sym in free {
+                if resolved.contains(&sym) || misses.contains(&sym) {
+                    continue;
+                }
+                match resolver(&sym) {
+                    Ok(None) => {
+                        misses.insert(sym);
+                    }
+                    Err(msg) => {
+                        let mut d = Diagnostic::unplaced(format!(
+                            "failed to resolve helper `{sym}`: {msg}"
+                        ));
+                        if let Some(src) = &item.owner {
+                            d = d.with_source(src.as_str());
+                        }
+                        return Err(d);
+                    }
+                    Ok(Some(helper_source)) => {
+                        if resolved.len() >= options.max_helpers {
+                            return Err(Diagnostic::unplaced(format!(
+                                "resolved helper count exceeds maximum of {}",
+                                options.max_helpers
+                            ))
+                            .with_source(sym.as_str()));
+                        }
+                        collect_named_single_source(dialect, &sym, &helper_source, &mut state)?;
+                        let helper_form_idx = state.raw_forms.len() - 1;
+                        resolved.insert(sym.clone());
+                        worklist.push_back(ResolveWorkItem {
+                            owner: Some(sym),
+                            form_idx: helper_form_idx,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut module = compile_collected(dialect, name, state, Some(name))?;
+    let compiled = module
+        .public_fns
+        .remove(name)
+        .expect("required target export");
+    let direct_deps = target_free
+        .into_iter()
+        .filter(|sym| resolved.contains(sym))
+        .collect();
+    let transitive_deps = resolved.into_iter().collect();
+    Ok(ResolvedFn {
+        compiled,
+        direct_deps,
+        transitive_deps,
+    })
+}
+
+#[cfg(feature = "modules")]
+fn expand_and_collect_free_symbols(
+    dialect: &Dialect,
+    state: &mut CollectState,
+    form_idx: usize,
+    self_name: &str,
+    target_name: &str,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Result<BTreeSet<String>, Diagnostic> {
+    let source_name = state.raw_forms[form_idx].source_name.clone();
+    let raw_form = std::mem::replace(
+        &mut state.raw_forms[form_idx].form,
+        Syntax::new(syntax::SyntaxKind::Nil, crate::ast::Pos::default()),
+    );
+    let expanded = crate::macros::expand_reserving(
+        dialect.prelude_macros()?,
+        state
+            .macro_defs
+            .iter()
+            .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
+        &dialect.reserved_names,
+        raw_form,
+        dialect.expansion_limits,
+    )
+    .map_err(|d| d.with_source_if_none(&source_name))?;
+    state.raw_forms[form_idx].form = expanded;
+    state.raw_forms[form_idx].pre_expanded = true;
+
+    let aliases = lower::resolve_type_aliases_permissive_with_limit(
+        &state.type_defs,
+        dialect.type_limits.max_nodes,
+        budget,
+    )?;
+    let mut free =
+        lower::collect_free_symbols_with_budget(&state.raw_forms[form_idx].form, &aliases, budget)
+            .map_err(|d| d.with_source_if_none(&source_name))?;
+    for builtin in crate::builtin_names() {
+        free.remove(builtin);
+    }
+    for cmd in dialect.commands.iter() {
+        free.remove(cmd.name.as_str());
+    }
+    for src in dialect.pipe_sources.iter() {
+        free.remove(src.name.as_str());
+    }
+    free.remove(target_name);
+    free.remove(self_name);
+    Ok(free)
 }
 
 #[cfg(feature = "modules")]
@@ -570,11 +832,18 @@ fn collect_single_fn_body(
     lower::Reservation::new(&dialect.reserved_names, source_name)
         .check(source_name, crate::ast::Pos { line: 1, col: 1 })
         .map_err(|d| d.with_source_if_none(source_name))?;
+    if source.len() > dialect.source_limits.max_bytes {
+        return Err(Diagnostic::unplaced(format!(
+            "source is larger than {} bytes",
+            dialect.source_limits.max_bytes
+        ))
+        .with_source(source_name));
+    }
     state.total_bytes = state.total_bytes.saturating_add(source.len());
-    if state.total_bytes > dialect.source_limits.max_bytes {
+    if state.total_bytes > state.max_total_bytes {
         return Err(Diagnostic::unplaced(format!(
             "total module source exceeds {} bytes",
-            dialect.source_limits.max_bytes
+            state.max_total_bytes
         ))
         .with_source(source_name));
     }
@@ -666,6 +935,7 @@ fn collect_single_fn_body(
     state.raw_forms.push(RawForm {
         source_name: source_name.to_string(),
         pre_named: Some(Arc::from(source_name)),
+        pre_expanded: false,
         form: body,
     });
     Ok(())
@@ -678,11 +948,18 @@ fn open_source_frame(
     source: &str,
     state: &mut CollectState,
 ) -> Result<SourceFrame, Diagnostic> {
+    if source.len() > dialect.source_limits.max_bytes {
+        return Err(Diagnostic::unplaced(format!(
+            "source is larger than {} bytes",
+            dialect.source_limits.max_bytes
+        ))
+        .with_source(source_name));
+    }
     state.total_bytes = state.total_bytes.saturating_add(source.len());
-    if state.total_bytes > dialect.source_limits.max_bytes {
+    if state.total_bytes > state.max_total_bytes {
         return Err(Diagnostic::unplaced(format!(
             "total module source exceeds {} bytes",
-            dialect.source_limits.max_bytes
+            state.max_total_bytes
         ))
         .with_source(source_name));
     }
@@ -761,6 +1038,7 @@ fn collect_source_frames(
         state.raw_forms.push(RawForm {
             source_name: source_name.to_string(),
             pre_named: None,
+            pre_expanded: false,
             form,
         });
     }
@@ -945,24 +1223,24 @@ fn compile_collected(
     for raw in raw_forms {
         let written_at = raw.form.pos;
         let (def_name, expanded_body, reserve_pos) = if let Some(def_name) = raw.pre_named {
-            let expanded_body = crate::macros::expand_reserving(
-                dialect.prelude_macros()?,
-                local_macros
-                    .iter()
-                    .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
-                &dialect.reserved_names,
-                raw.form,
-                dialect.expansion_limits,
-            )
-            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+            let expanded_body = if raw.pre_expanded {
+                raw.form
+            } else {
+                crate::macros::expand_reserving(
+                    dialect.prelude_macros()?,
+                    local_macros
+                        .iter()
+                        .map(|(s, d)| (s.as_str(), Some(s.as_str()), d)),
+                    &dialect.reserved_names,
+                    raw.form,
+                    dialect.expansion_limits,
+                )
+                .map_err(|d| d.with_source_if_none(&raw.source_name))?
+            };
             (def_name, expanded_body, crate::ast::Pos { line: 1, col: 1 })
         } else {
-            let (def_name, expanded_body) = expand_top_level_def(
-                dialect,
-                &local_macros,
-                raw.form,
-            )
-            .map_err(|d| d.with_source_if_none(&raw.source_name))?;
+            let (def_name, expanded_body) = expand_top_level_def(dialect, &local_macros, raw.form)
+                .map_err(|d| d.with_source_if_none(&raw.source_name))?;
             (def_name, expanded_body, written_at)
         };
         let reservation = lower::Reservation::new(reserved, &raw.source_name);

@@ -1989,3 +1989,379 @@ fn given_deep_include_chain_when_declare_with_helpers_runs_on_256k_stack_then_it
     });
     assert_eq!(res, Value::Int(42));
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_resolver_options_when_constructed_and_configured_then_defaults_and_builders_match() {
+    use crate::{ResolverOptions, DEFAULT_MAX_SOURCE_BYTES};
+
+    let defaults = ResolverOptions::default();
+    assert_eq!(defaults, ResolverOptions::new());
+    assert!(defaults.allow_cycles());
+    assert_eq!(defaults.max_total_bytes(), 16 * DEFAULT_MAX_SOURCE_BYTES);
+    assert_eq!(defaults.max_helpers(), 256);
+
+    let custom = ResolverOptions::new()
+        .with_allow_cycles(false)
+        .with_max_total_bytes(4096)
+        .with_max_helpers(12);
+    assert!(!custom.allow_cycles());
+    assert_eq!(custom.max_total_bytes(), 4096);
+    assert_eq!(custom.max_helpers(), 12);
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_multi_hop_catalog_when_declare_with_resolver_runs_then_it_resolves_on_demand_and_reports_deps(
+) {
+    use crate::{declare_with_resolver, Limits, ResolverOptions, Value, DEFAULT_FUEL};
+    use std::collections::BTreeMap;
+
+    let catalog: BTreeMap<&str, &str> = BTreeMap::from([
+        ("step_b", "(fn [x] (step_c (+ x 1)))"),
+        ("step_c", "(fn [x] (* x 2))"),
+        ("unused", "(fn [x] (+ x \"never_parsed\"))"),
+    ]);
+    let mut queries: Vec<String> = Vec::new();
+    let resolved = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "step_a",
+        "(fn ^int [^int n] (step_b n))",
+        |sym| {
+            queries.push(sym.to_string());
+            Ok(catalog.get(sym).map(|s| (*s).to_string()))
+        },
+    )
+    .expect("multi-hop chain should resolve");
+
+    assert_eq!(resolved.compiled.name(), "step_a");
+    assert_eq!(resolved.compiled.signature().to_string(), "(int) -> int");
+    assert_eq!(resolved.direct_deps, vec!["step_b".to_string()]);
+    assert_eq!(
+        resolved.transitive_deps,
+        vec!["step_b".to_string(), "step_c".to_string()]
+    );
+    assert_eq!(queries, vec!["step_b".to_string(), "step_c".to_string()]);
+
+    let out = resolved
+        .compiled
+        .call(&[Value::Int(20)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out.result.unwrap(), Value::Int(42));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_diamond_graph_when_declare_with_resolver_runs_then_shared_helper_is_queried_once() {
+    use crate::{declare_with_resolver, Limits, ResolverOptions, Value, DEFAULT_FUEL};
+    use std::collections::BTreeMap;
+
+    let catalog: BTreeMap<&str, &str> = BTreeMap::from([
+        ("left", "(fn [x] (+ (leaf x) 1))"),
+        ("right", "(fn [x] (* (leaf x) 2))"),
+        ("leaf", "(fn [x] (+ x 3))"),
+    ]);
+    let mut query_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let resolved = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "top",
+        "(fn ^int [^int n] (+ (right n) (left n)))",
+        |sym| {
+            *query_counts.entry(sym.to_string()).or_insert(0) += 1;
+            Ok(catalog.get(sym).map(|s| (*s).to_string()))
+        },
+    )
+    .expect("diamond graph should resolve");
+
+    assert_eq!(query_counts.get("left"), Some(&1));
+    assert_eq!(query_counts.get("right"), Some(&1));
+    assert_eq!(query_counts.get("leaf"), Some(&1));
+    assert_eq!(
+        resolved.direct_deps,
+        vec!["left".to_string(), "right".to_string()]
+    );
+    assert_eq!(
+        resolved.transitive_deps,
+        vec!["leaf".to_string(), "left".to_string(), "right".to_string()]
+    );
+
+    let out = resolved
+        .compiled
+        .call(&[Value::Int(2)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out.result.unwrap(), Value::Int(16));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_self_recursive_target_and_helper_when_declare_with_resolver_runs_then_self_is_never_queried(
+) {
+    use crate::{declare_with_resolver, Limits, ResolverOptions, Value, DEFAULT_FUEL};
+
+    let mut queries: Vec<String> = Vec::new();
+    let resolved = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "sum_down",
+        "(fn ^int [^int n] (if (<= n 0) 0 (+ (countdown n) (sum_down (- n 1)))))",
+        |sym| {
+            queries.push(sym.to_string());
+            match sym {
+                "countdown" => Ok(Some(
+                    "(fn [k] (if (<= k 1) 1 (+ 1 (countdown (- k 1)))))".to_string(),
+                )),
+                _ => Ok(None),
+            }
+        },
+    )
+    .expect("self-recursive target and helper should resolve");
+
+    assert_eq!(queries, vec!["countdown".to_string()]);
+    assert_eq!(resolved.direct_deps, vec!["countdown".to_string()]);
+    assert_eq!(resolved.transitive_deps, vec!["countdown".to_string()]);
+
+    let out = resolved
+        .compiled
+        .call(&[Value::Int(3)], &Limits::unbounded(DEFAULT_FUEL));
+    assert_eq!(out.result.unwrap(), Value::Int(6));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_missing_symbol_when_declare_with_resolver_runs_then_miss_is_cached_and_unknown_symbol_reported(
+) {
+    use crate::{declare_with_resolver, ResolverOptions};
+    use std::collections::BTreeMap;
+
+    let mut query_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let err = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "entry",
+        "(fn ^int [^int n] (+ (ghost n) (helper n)))",
+        |sym| {
+            *query_counts.entry(sym.to_string()).or_insert(0) += 1;
+            match sym {
+                "helper" => Ok(Some("(fn [x] (ghost x))".to_string())),
+                _ => Ok(None),
+            }
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(query_counts.get("ghost"), Some(&1));
+    assert!(
+        err.message.contains("unknown symbol") && err.message.contains("ghost"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_resolver_error_when_referenced_by_target_or_helper_then_source_attribution_matches() {
+    use crate::{declare_with_resolver, ResolverOptions};
+
+    let err_target = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "entry",
+        "(fn ^int [^int n] (boom n))",
+        |sym| {
+            if sym == "boom" {
+                Err("catalog unavailable".to_string())
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_target.source, None);
+    assert!(
+        err_target.message.contains("catalog unavailable"),
+        "{}",
+        err_target.message
+    );
+
+    let err_helper = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "entry",
+        "(fn ^int [^int n] (mid n))",
+        |sym| match sym {
+            "mid" => Ok(Some("(fn [x] (boom x))".to_string())),
+            "boom" => Err("io timeout".to_string()),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_helper.source.as_deref(), Some("mid"));
+    assert!(
+        err_helper.message.contains("io timeout"),
+        "{}",
+        err_helper.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_per_source_and_closure_limits_when_declare_with_resolver_runs_then_each_limit_is_enforced()
+{
+    use crate::{
+        declare_with_resolver, Limits, ResolverOptions, SourceLimits, Value, DEFAULT_FUEL,
+    };
+
+    let dialect = Dialect::new().with_source_limits(SourceLimits {
+        max_bytes: 40,
+        ..SourceLimits::default()
+    });
+
+    let err_oversized = declare_with_resolver(
+        &dialect,
+        &ResolverOptions::new().with_max_total_bytes(1024),
+        "entry",
+        "(fn ^int [^int n] (big n))",
+        |sym| match sym {
+            "big" => Ok(Some(
+                "(fn [x] (+ x 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))".to_string(),
+            )),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_oversized.source.as_deref(), Some("big"));
+
+    let ok_closure = declare_with_resolver(
+        &dialect,
+        &ResolverOptions::new().with_max_total_bytes(128),
+        "entry",
+        "(fn ^int [^int n] (h1 n))",
+        |sym| match sym {
+            "h1" => Ok(Some("(fn [x] (h2 (+ x 1)))".to_string())),
+            "h2" => Ok(Some("(fn [x] (* x 2))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .expect("closure exceeding single-source max_bytes should succeed under max_total_bytes");
+    assert_eq!(
+        ok_closure
+            .compiled
+            .call(&[Value::Int(10)], &Limits::unbounded(DEFAULT_FUEL))
+            .result
+            .unwrap(),
+        Value::Int(22)
+    );
+
+    let err_total = declare_with_resolver(
+        &dialect,
+        &ResolverOptions::new().with_max_total_bytes(45),
+        "entry",
+        "(fn ^int [^int n] (h1 n))",
+        |sym| match sym {
+            "h1" => Ok(Some("(fn [x] (h2 (+ x 1)))".to_string())),
+            "h2" => Ok(Some("(fn [x] (* x 2))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_total.source.as_deref(), Some("h1"));
+
+    let err_helpers = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::new().with_max_helpers(1),
+        "entry",
+        "(fn ^int [^int n] (h1 n))",
+        |sym| match sym {
+            "h1" => Ok(Some("(fn [x] (h2 (+ x 1)))".to_string())),
+            "h2" => Ok(Some("(fn [x] (* x 2))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_helpers.source.as_deref(), Some("h2"));
+    assert!(
+        err_helpers.message.contains("helper"),
+        "{}",
+        err_helpers.message
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_helper_compile_error_when_declare_with_resolver_runs_then_source_and_line_col_are_reported(
+) {
+    use crate::{declare_with_resolver, Pos, ResolverOptions};
+
+    let err_parse = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "entry",
+        "(fn ^int [^int n] (bad_parse n))",
+        |sym| match sym {
+            "bad_parse" => Ok(Some("\n (fn [x]".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_parse.source.as_deref(), Some("bad_parse"));
+    assert_eq!(err_parse.pos, Some(Pos { line: 2, col: 9 }));
+
+    let err_type = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "entry",
+        "(fn ^int [^int n] (bad_type n))",
+        |sym| match sym {
+            "bad_type" => Ok(Some("\n(fn [y]\n  (+ 1 \"bad\"))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err_type.source.as_deref(), Some("bad_type"));
+    assert_eq!(err_type.pos, Some(Pos { line: 3, col: 8 }));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_compile_budget_when_declare_with_resolver_runs_then_refuses_small_and_releases_all() {
+    use crate::{declare_with_resolver, Budget, BudgetExceeded, ResolverOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CapBudget {
+        limit: usize,
+        current: AtomicUsize,
+    }
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let prev = self.current.fetch_add(bytes, Ordering::Relaxed);
+            if prev.saturating_add(bytes) > self.limit {
+                self.current.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(BudgetExceeded);
+            }
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.current.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    let tight = Arc::new(CapBudget {
+        limit: 64,
+        current: AtomicUsize::new(0),
+    });
+    let dialect = Dialect::new().with_compile_budget(tight.clone());
+    let err = declare_with_resolver(
+        &dialect,
+        &ResolverOptions::default(),
+        "entry",
+        "(fn ^int [^int n] (h n))",
+        |sym| match sym {
+            "h" => Ok(Some("(fn [x] (+ x 1))".to_string())),
+            _ => Ok(None),
+        },
+    )
+    .expect_err("tiny compile budget must be refused");
+    assert!(err.message.contains("budget"), "{}", err.message);
+    assert_eq!(tight.current.load(Ordering::Relaxed), 0);
+}
