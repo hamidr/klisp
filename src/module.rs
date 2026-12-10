@@ -374,6 +374,24 @@ struct CollectState {
 }
 
 #[cfg(feature = "modules")]
+impl CollectState {
+    fn new(max_total_bytes: usize) -> Self {
+        Self {
+            #[cfg(feature = "include")]
+            included: BTreeSet::new(),
+            #[cfg(feature = "include")]
+            active_set: BTreeSet::new(),
+            total_bytes: 0,
+            max_total_bytes,
+            macro_defs: Vec::new(),
+            type_defs: Vec::new(),
+            sig_defs: Vec::new(),
+            raw_forms: Vec::new(),
+        }
+    }
+}
+
+#[cfg(feature = "modules")]
 struct SourceFrame {
     source_name: String,
     forms: std::vec::IntoIter<Syntax>,
@@ -462,22 +480,9 @@ struct SourceFrame {
 /// ```
 #[cfg(feature = "modules")]
 pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Module, Diagnostic> {
+    let mut state = CollectState::new(dialect.source_limits.max_bytes);
     #[cfg(feature = "include")]
-    let mut active_set = BTreeSet::new();
-    #[cfg(feature = "include")]
-    active_set.insert(name.to_string());
-    let mut state = CollectState {
-        #[cfg(feature = "include")]
-        included: BTreeSet::new(),
-        #[cfg(feature = "include")]
-        active_set,
-        total_bytes: 0,
-        max_total_bytes: dialect.source_limits.max_bytes,
-        macro_defs: Vec::new(),
-        type_defs: Vec::new(),
-        sig_defs: Vec::new(),
-        raw_forms: Vec::new(),
-    };
+    state.active_set.insert(name.to_string());
     collect_source(dialect, name, source, &mut state)?;
     compile_collected(dialect, name, state, None)
 }
@@ -526,27 +531,42 @@ pub fn declare_with_helpers<'a, I>(
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
-    let mut state = CollectState {
-        #[cfg(feature = "include")]
-        included: BTreeSet::new(),
-        #[cfg(feature = "include")]
-        active_set: BTreeSet::new(),
-        total_bytes: 0,
-        max_total_bytes: dialect.source_limits.max_bytes,
-        macro_defs: Vec::new(),
-        type_defs: Vec::new(),
-        sig_defs: Vec::new(),
-        raw_forms: Vec::new(),
-    };
+    let (compiled, ()) = compile_single_target(
+        dialect,
+        name,
+        source,
+        dialect.source_limits.max_bytes,
+        |state, _| {
+            for (helper_name, helper_source) in helpers {
+                collect_named_single_source(dialect, helper_name, helper_source, state)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(compiled)
+}
+
+#[cfg(feature = "modules")]
+fn compile_single_target<T, F>(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    max_total_bytes: usize,
+    collect_helpers: F,
+) -> Result<(CompiledFn, T), Diagnostic>
+where
+    F: FnOnce(&mut CollectState, usize) -> Result<T, Diagnostic>,
+{
+    let mut state = CollectState::new(max_total_bytes);
     collect_named_single_source(dialect, name, source, &mut state)?;
-    for (helper_name, helper_source) in helpers {
-        collect_named_single_source(dialect, helper_name, helper_source, &mut state)?;
-    }
+    let target_form_idx = state.raw_forms.len() - 1;
+    let extra = collect_helpers(&mut state, target_form_idx)?;
     let mut module = compile_collected(dialect, name, state, Some(name))?;
-    Ok(module
+    let compiled = module
         .public_fns
         .remove(name)
-        .expect("required target export"))
+        .expect("required target export");
+    Ok((compiled, extra))
 }
 
 /// Configuration for on-demand transitive helper resolution in
@@ -651,36 +671,60 @@ struct ResolveWorkItem {
 ///
 /// Individual source units are bounded by `dialect.source_limits().max_bytes`,
 /// while the combined closure is bounded by `options.max_total_bytes()` and
-/// `options.max_helpers()`.
+/// `options.max_helpers()`. When `options.allow_cycles()` is `false`, any
+/// multi-function dependency cycle (`a -> b -> a`) is rejected with a
+/// `cyclic function dependency: ...` diagnostic while self-recursion remains
+/// allowed.
 #[cfg(feature = "modules")]
 pub fn declare_with_resolver<F>(
     dialect: &Dialect,
     options: &ResolverOptions,
     name: &str,
     source: &str,
-    mut resolver: F,
+    resolver: F,
 ) -> Result<ResolvedFn, Diagnostic>
 where
     F: FnMut(&str) -> Result<Option<String>, String>,
 {
-    let mut state = CollectState {
-        #[cfg(feature = "include")]
-        included: BTreeSet::new(),
-        #[cfg(feature = "include")]
-        active_set: BTreeSet::new(),
-        total_bytes: 0,
-        max_total_bytes: options.max_total_bytes,
-        macro_defs: Vec::new(),
-        type_defs: Vec::new(),
-        sig_defs: Vec::new(),
-        raw_forms: Vec::new(),
-    };
-    collect_named_single_source(dialect, name, source, &mut state)?;
-    let target_form_idx = state.raw_forms.len() - 1;
+    let (compiled, (direct_deps, transitive_deps)) = compile_single_target(
+        dialect,
+        name,
+        source,
+        options.max_total_bytes,
+        |state, target_form_idx| {
+            resolve_helper_closure(dialect, options, name, target_form_idx, state, resolver)
+        },
+    )?;
+    Ok(ResolvedFn {
+        compiled,
+        direct_deps,
+        transitive_deps,
+    })
+}
 
+#[cfg(feature = "modules")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    Visiting,
+    Done,
+}
+
+#[cfg(feature = "modules")]
+fn resolve_helper_closure<F>(
+    dialect: &Dialect,
+    options: &ResolverOptions,
+    name: &str,
+    target_form_idx: usize,
+    state: &mut CollectState,
+    mut resolver: F,
+) -> Result<(Vec<String>, Vec<String>), Diagnostic>
+where
+    F: FnMut(&str) -> Result<Option<String>, String>,
+{
     let mut resolved: BTreeSet<String> = BTreeSet::new();
     let mut misses: BTreeSet<String> = BTreeSet::new();
     let mut target_free: BTreeSet<String> = BTreeSet::new();
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut worklist: VecDeque<ResolveWorkItem> = VecDeque::new();
     worklist.push_back(ResolveWorkItem {
         owner: None,
@@ -693,17 +737,23 @@ where
             let self_name = item.owner.as_deref().unwrap_or(name);
             let free = expand_and_collect_free_symbols(
                 dialect,
-                &mut state,
+                state,
                 item.form_idx,
                 self_name,
-                name,
                 &mut budget,
             )?;
             if item.owner.is_none() {
                 target_free = free.clone();
             }
+            let mut node_deps: Vec<String> = Vec::new();
             for sym in free {
-                if resolved.contains(&sym) || misses.contains(&sym) {
+                if sym == name || resolved.contains(&sym) {
+                    if !options.allow_cycles {
+                        node_deps.push(sym);
+                    }
+                    continue;
+                }
+                if misses.contains(&sym) {
                     continue;
                 }
                 match resolver(&sym) {
@@ -727,9 +777,12 @@ where
                             ))
                             .with_source(sym.as_str()));
                         }
-                        collect_named_single_source(dialect, &sym, &helper_source, &mut state)?;
+                        collect_named_single_source(dialect, &sym, &helper_source, state)?;
                         let helper_form_idx = state.raw_forms.len() - 1;
                         resolved.insert(sym.clone());
+                        if !options.allow_cycles {
+                            node_deps.push(sym.clone());
+                        }
                         worklist.push_back(ResolveWorkItem {
                             owner: Some(sym),
                             form_idx: helper_form_idx,
@@ -737,24 +790,70 @@ where
                     }
                 }
             }
+            if !options.allow_cycles {
+                edges.insert(self_name.to_string(), node_deps);
+            }
         }
     }
 
-    let mut module = compile_collected(dialect, name, state, Some(name))?;
-    let compiled = module
-        .public_fns
-        .remove(name)
-        .expect("required target export");
+    if !options.allow_cycles {
+        if let Some(cycle) = find_dependency_cycle(name, &edges) {
+            let mut d = Diagnostic::unplaced(format!(
+                "cyclic function dependency: {}",
+                cycle.join(" -> ")
+            ));
+            if cycle[0] != name {
+                d = d.with_source(cycle[0].as_str());
+            }
+            return Err(d);
+        }
+    }
+
     let direct_deps = target_free
         .into_iter()
         .filter(|sym| resolved.contains(sym))
         .collect();
     let transitive_deps = resolved.into_iter().collect();
-    Ok(ResolvedFn {
-        compiled,
-        direct_deps,
-        transitive_deps,
-    })
+    Ok((direct_deps, transitive_deps))
+}
+
+#[cfg(feature = "modules")]
+fn find_dependency_cycle(root: &str, deps: &BTreeMap<String, Vec<String>>) -> Option<Vec<String>> {
+    let mut state: BTreeMap<&str, VisitState> = BTreeMap::new();
+    let mut path: Vec<&str> = Vec::new();
+    let mut stack: Vec<(&str, usize)> = Vec::new();
+
+    state.insert(root, VisitState::Visiting);
+    path.push(root);
+    stack.push((root, 0));
+
+    while let Some((node, idx)) = stack.last_mut() {
+        let children = deps.get(*node).map(Vec::as_slice).unwrap_or(&[]);
+        if *idx < children.len() {
+            let next = children[*idx].as_str();
+            *idx += 1;
+            match state.get(next).copied() {
+                None => {
+                    state.insert(next, VisitState::Visiting);
+                    path.push(next);
+                    stack.push((next, 0));
+                }
+                Some(VisitState::Visiting) => {
+                    let start = path.iter().position(|&n| n == next).unwrap_or(0);
+                    let mut cycle: Vec<String> =
+                        path[start..].iter().map(|s| (*s).to_string()).collect();
+                    cycle.push(next.to_string());
+                    return Some(cycle);
+                }
+                Some(VisitState::Done) => {}
+            }
+        } else {
+            let (done_node, _) = stack.pop().expect("non-empty DFS stack");
+            path.pop();
+            state.insert(done_node, VisitState::Done);
+        }
+    }
+    None
 }
 
 #[cfg(feature = "modules")]
@@ -763,7 +862,6 @@ fn expand_and_collect_free_symbols(
     state: &mut CollectState,
     form_idx: usize,
     self_name: &str,
-    target_name: &str,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Result<BTreeSet<String>, Diagnostic> {
     let source_name = state.raw_forms[form_idx].source_name.clone();
@@ -802,7 +900,6 @@ fn expand_and_collect_free_symbols(
     for src in dialect.pipe_sources.iter() {
         free.remove(src.name.as_str());
     }
-    free.remove(target_name);
     free.remove(self_name);
     Ok(free)
 }

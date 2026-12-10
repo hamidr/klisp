@@ -2365,3 +2365,155 @@ fn given_compile_budget_when_declare_with_resolver_runs_then_refuses_small_and_r
     assert!(err.message.contains("budget"), "{}", err.message);
     assert_eq!(tight.current.load(Ordering::Relaxed), 0);
 }
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_mutual_recursion_when_allow_cycles_is_true_then_declare_with_resolver_compiles_and_runs() {
+    use crate::{declare_with_resolver, Limits, ResolverOptions, Value, DEFAULT_FUEL};
+    use std::collections::BTreeMap;
+
+    let catalog: BTreeMap<&str, &str> = BTreeMap::from([
+        ("even", "(fn [n] (if (= n 0) true (odd (- n 1))))"),
+        ("odd", "(fn [n] (if (= n 0) false (even (- n 1))))"),
+    ]);
+    let resolved = declare_with_resolver(
+        &Dialect::new(),
+        &ResolverOptions::default(),
+        "is_even",
+        "(fn ^bool [^int n] (even n))",
+        |sym| Ok(catalog.get(sym).map(|s| (*s).to_string())),
+    )
+    .expect("mutual recursion should succeed under default allow_cycles(true)");
+
+    assert_eq!(resolved.direct_deps, vec!["even".to_string()]);
+    assert_eq!(
+        resolved.transitive_deps,
+        vec!["even".to_string(), "odd".to_string()]
+    );
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    assert_eq!(
+        resolved
+            .compiled
+            .call(&[Value::Int(6)], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        resolved
+            .compiled
+            .call(&[Value::Int(7)], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(false)
+    );
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_cycles_when_allow_cycles_is_false_then_declare_with_resolver_rejects_with_cycle_path() {
+    use crate::{declare_with_resolver, ResolverOptions};
+    use std::collections::BTreeMap;
+
+    let strict = ResolverOptions::new().with_allow_cycles(false);
+
+    let two_node: BTreeMap<&str, &str> = BTreeMap::from([
+        ("a", "(fn [n] (if (<= n 0) 0 (b (- n 1))))"),
+        ("b", "(fn [n] (if (<= n 0) 0 (a (- n 1))))"),
+    ]);
+    let err2 = declare_with_resolver(
+        &Dialect::new(),
+        &strict,
+        "entry",
+        "(fn ^int [^int n] (a n))",
+        |sym| Ok(two_node.get(sym).map(|s| (*s).to_string())),
+    )
+    .unwrap_err();
+    assert_eq!(err2.message, "cyclic function dependency: a -> b -> a");
+    assert_eq!(err2.source.as_deref(), Some("a"));
+
+    let three_node: BTreeMap<&str, &str> = BTreeMap::from([
+        ("a", "(fn [n] (if (<= n 0) 0 (b (- n 1))))"),
+        ("b", "(fn [n] (if (<= n 0) 0 (c (- n 1))))"),
+        ("c", "(fn [n] (if (<= n 0) 0 (a (- n 1))))"),
+    ]);
+    let err3 = declare_with_resolver(
+        &Dialect::new(),
+        &strict,
+        "entry",
+        "(fn ^int [^int n] (a n))",
+        |sym| Ok(three_node.get(sym).map(|s| (*s).to_string())),
+    )
+    .unwrap_err();
+    assert_eq!(err3.message, "cyclic function dependency: a -> b -> c -> a");
+    assert_eq!(err3.source.as_deref(), Some("a"));
+
+    let target_cycle: BTreeMap<&str, &str> = BTreeMap::from([
+        ("a", "(fn [n] (if (<= n 0) 0 (b (- n 1))))"),
+        ("b", "(fn [n] (if (<= n 0) 0 (target (- n 1))))"),
+    ]);
+    let err_target = declare_with_resolver(
+        &Dialect::new(),
+        &strict,
+        "target",
+        "(fn ^int [^int n] (if (<= n 0) 0 (a (- n 1))))",
+        |sym| Ok(target_cycle.get(sym).map(|s| (*s).to_string())),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_target.message,
+        "cyclic function dependency: target -> a -> b -> target"
+    );
+    assert_eq!(err_target.source, None);
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_self_recursion_and_diamond_dag_when_allow_cycles_is_false_then_declare_with_resolver_succeeds(
+) {
+    use crate::{declare_with_resolver, Limits, ResolverOptions, Value, DEFAULT_FUEL};
+    use std::collections::BTreeMap;
+
+    let strict = ResolverOptions::new().with_allow_cycles(false);
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    let self_rec = declare_with_resolver(
+        &Dialect::new(),
+        &strict,
+        "sum_down",
+        "(fn ^int [^int n] (if (<= n 0) 0 (+ (countdown n) (sum_down (- n 1)))))",
+        |sym| match sym {
+            "countdown" => Ok(Some(
+                "(fn [k] (if (<= k 1) 1 (+ 1 (countdown (- k 1)))))".to_string(),
+            )),
+            _ => Ok(None),
+        },
+    )
+    .expect("self-recursion must remain allowed under allow_cycles(false)");
+    assert_eq!(
+        self_rec
+            .compiled
+            .call(&[Value::Int(3)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(6)
+    );
+
+    let diamond: BTreeMap<&str, &str> = BTreeMap::from([
+        ("left", "(fn [x] (+ (leaf x) 1))"),
+        ("right", "(fn [x] (* (leaf x) 2))"),
+        ("leaf", "(fn [x] (+ x 3))"),
+    ]);
+    let dag = declare_with_resolver(
+        &Dialect::new(),
+        &strict,
+        "top",
+        "(fn ^int [^int n] (+ (left n) (right n)))",
+        |sym| Ok(diamond.get(sym).map(|s| (*s).to_string())),
+    )
+    .expect("diamond DAG must not be flagged as a cycle");
+    assert_eq!(
+        dag.compiled.call(&[Value::Int(2)], &limits).result.unwrap(),
+        Value::Int(16)
+    );
+}

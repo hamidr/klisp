@@ -124,7 +124,7 @@ DFS walkers, double-parsing, and `Dialect` limit workarounds.
 ## Tasks
 
 - [x] T1 Add `ResolverOptions` (`with_allow_cycles`, `with_max_total_bytes`, `with_max_helpers`), `ResolvedFn` (`compiled`, `direct_deps`, `transitive_deps`), and `declare_with_resolver` in `src/module.rs` (re-exported in `src/lib.rs` behind `modules`) with iterative worklist resolution under `CompileBudgetGuard`, per-source `max_bytes`, closure caps, self-recursion exclusion, miss caching, and `Diagnostic.source` attribution, with unit tests
-- [ ] T2 Add iterative cycle detection for `allow_cycles(false)` (`cyclic function dependency: a -> b -> a`), verify mutual recursion under `allow_cycles(true)`, share the internal pipeline with `declare_with_helpers`, and add unit tests (after: T1)
+- [x] T2 Add iterative cycle detection for `allow_cycles(false)` (`cyclic function dependency: a -> b -> a`), verify mutual recursion under `allow_cycles(true)`, share the internal pipeline with `declare_with_helpers`, and add unit tests (after: T1)
 - [ ] T3 Document `declare_with_resolver`, `ResolverOptions`, and `ResolvedFn` in `docs/guide/rust-api.md` and `docs/guide/modules.md` with runnable doc-tests (after: T2)
 - [ ] G1 Run `modules` tests verifying multi-hop transitive resolution (`a -> b -> c`), unreferenced catalog entries never queried, and accurate `direct_deps` / `transitive_deps` (after: T3)
 - [ ] G2 Run `modules` tests verifying per-source `max_bytes`, closure `max_total_bytes` / `max_helpers`, cycle rejection under `allow_cycles(false)`, and `Diagnostic.source` + line/col attribution (after: T3)
