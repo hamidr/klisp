@@ -1447,3 +1447,140 @@ fn given_tight_max_nesting_and_prelude_macro_when_expanding_let_or_fn_without_ma
         assert_eq!(crate::format_syntax(&expanded), src);
     }
 }
+
+#[test]
+fn given_literal_keyword_map_pattern_when_keys_are_reordered_then_it_matches_and_binds_values() {
+    let source = r#"
+(defsyntax combine
+  ([{:a ?a :b ?b :c ?c}] (+ (* ?a 100) (+ (* ?b 10) ?c))))
+(fn []
+  [(combine {:a 1 :b 2 :c 3})
+   (combine {:c 3 :a 1 :b 2})
+   (combine {:b 2 :c 3 :a 1})])
+"#;
+    let f = declared(&Dialect::new(), "reordered", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![Value::Int(123), Value::Int(123), Value::Int(123)])
+    );
+}
+
+#[test]
+fn given_duplicate_keys_in_map_pattern_when_defining_defsyntax_then_it_is_rejected_with_diagnostic()
+{
+    let source = r#"
+(defsyntax dup_pat
+  ([{:a ?x :a ?y}] (+ ?x ?y)))
+(fn [] 0)
+"#;
+    let err = refused(&Dialect::new(), "dup_pat", source);
+    assert!(
+        err.contains("duplicate key") && err.contains(":a"),
+        "expected duplicate key diagnostic for :a, got:\n{err}"
+    );
+}
+
+#[test]
+fn given_duplicate_keys_in_input_map_when_matching_keyword_map_pattern_then_match_fails() {
+    let source = r#"
+(defsyntax pick
+  ([{:a ?a :b ?b}] (+ ?a ?b))
+  ([?other] -1))
+(fn []
+  [(pick {:a 1 :a 2})
+   (pick {:a 1 :a 2 :b 3})])
+"#;
+    let f = declared(&Dialect::new(), "dup_input", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(val, Value::tuple(vec![Value::Int(-1), Value::Int(-1)]));
+}
+
+#[test]
+fn given_extra_or_missing_keys_in_input_map_when_matching_keyword_map_pattern_then_match_fails() {
+    let source = r#"
+(defsyntax exact
+  ([{:a ?a :b ?b}] (+ ?a ?b))
+  ([?other] -1))
+(fn []
+  [(exact {:a 1})
+   (exact {:a 1 :b 2 :c 3})
+   (exact {:a 1 :c 2})
+   (exact {"a" 1 :b 2})])
+"#;
+    let f = declared(&Dialect::new(), "extra_missing", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(-1),
+            Value::Int(-1),
+        ])
+    );
+}
+
+#[test]
+fn given_nested_patterns_and_repeats_in_keyword_map_when_keys_are_reordered_then_it_matches() {
+    let nested_src = r#"
+(defsyntax nested
+  ([{:outer {:x ?x :y ?y} :pair [?p ?q]}] (+ (+ ?x (* ?y 10)) (+ (* ?p 100) (* ?q 1000)))))
+(fn []
+  (nested {:pair [3 4] :outer {:y 2 :x 1}}))
+"#;
+    let f_nested = declared(&Dialect::new(), "nested_maps", nested_src);
+    let val_nested = f_nested
+        .call(&[], &Limits::unbounded(10_000))
+        .result
+        .unwrap();
+    assert_eq!(val_nested, Value::Int(4321));
+
+    let repeat_src = r#"
+(defsyntax sum_maps
+  ([{:a ?a :b ?b} ...] [(+ ?a ?b) ...]))
+(fn []
+  (sum_maps {:b 2 :a 1} {:a 10 :b 20}))
+"#;
+    let f_repeat = declared(&Dialect::new(), "repeat_maps", repeat_src);
+    let val_repeat = f_repeat
+        .call(&[], &Limits::unbounded(10_000))
+        .result
+        .unwrap();
+    assert_eq!(
+        val_repeat,
+        Value::tuple(vec![Value::Int(3), Value::Int(30)])
+    );
+}
+
+#[test]
+fn given_non_keyword_map_pattern_when_keys_are_reordered_then_matching_stays_positional() {
+    let source = r#"
+(defsyntax int_keys
+  ([{1 ?a 2 ?b}] (+ (* ?a 10) ?b))
+  ([?other] -1))
+(defsyntax mixed_keys
+  ([{:a ?a 2 ?b}] (+ (* ?a 10) ?b))
+  ([?other] -1))
+(defsyntax var_key
+  ([{?k ?v}] ?v))
+(fn []
+  [(int_keys {1 3 2 4})
+   (int_keys {2 4 1 3})
+   (mixed_keys {:a 3 2 4})
+   (mixed_keys {2 4 :a 3})
+   (var_key {:anything 99})])
+"#;
+    let f = declared(&Dialect::new(), "positional_maps", source);
+    let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
+    assert_eq!(
+        val,
+        Value::tuple(vec![
+            Value::Int(34),
+            Value::Int(-1),
+            Value::Int(34),
+            Value::Int(-1),
+            Value::Int(99),
+        ])
+    );
+}

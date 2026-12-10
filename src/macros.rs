@@ -110,6 +110,7 @@ enum PatElem {
     Vector(SeqId),
     Set(SeqId),
     Map(Vec<(PatId, PatId)>),
+    KeyMap(Vec<(Arc<str>, PatId)>),
 }
 
 #[derive(Clone, Copy)]
@@ -576,6 +577,30 @@ enum CompileFrame<'a> {
         pending_key: Option<PatId>,
         pairs: Vec<(PatId, PatId)>,
     },
+    KeyMap {
+        entries: &'a [(Syntax, Syntax)],
+        idx: usize,
+        pairs: Vec<(Arc<str>, PatId)>,
+    },
+}
+
+fn check_duplicate_map_keys(entries: &[(Syntax, Syntax)]) -> Result<(), Diagnostic> {
+    let mut seen: Vec<&str> = Vec::with_capacity(entries.len());
+    for (k, _) in entries {
+        if let SyntaxKind::Key(name) = &k.kind {
+            match seen.binary_search(&name.as_ref()) {
+                Ok(_) => {
+                    let display = name.strip_prefix(':').unwrap_or(name);
+                    return Err(Diagnostic::new(
+                        format!("duplicate key `:{display}` in defsyntax map pattern"),
+                        k.pos,
+                    ));
+                }
+                Err(pos) => seen.insert(pos, name.as_ref()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn enter_compile_elem<'a>(
@@ -643,12 +668,25 @@ fn enter_compile_elem<'a>(
                 return Ok(None);
             }
             SyntaxKind::Map(entries) => {
-                frames.push(CompileFrame::Map {
-                    entries,
-                    idx: 0,
-                    pending_key: None,
-                    pairs: Vec::with_capacity(entries.len()),
-                });
+                if !entries.is_empty()
+                    && entries
+                        .iter()
+                        .all(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)))
+                {
+                    check_duplicate_map_keys(entries)?;
+                    frames.push(CompileFrame::KeyMap {
+                        entries,
+                        idx: 0,
+                        pairs: Vec::with_capacity(entries.len()),
+                    });
+                } else {
+                    frames.push(CompileFrame::Map {
+                        entries,
+                        idx: 0,
+                        pending_key: None,
+                        pairs: Vec::with_capacity(entries.len()),
+                    });
+                }
                 return Ok(None);
             }
             SyntaxKind::Unsupported => {
@@ -712,6 +750,21 @@ fn compile_seq_pattern(
                         }
                         break;
                     }
+                    CompileFrame::KeyMap {
+                        entries,
+                        idx,
+                        pairs,
+                    } => {
+                        let SyntaxKind::Key(k) = &entries[*idx].0.kind else {
+                            unreachable!("KeyMap frame only holds SyntaxKind::Key keys");
+                        };
+                        let pos = pairs
+                            .binary_search_by(|(pk, _)| pk.as_ref().cmp(k.as_ref()))
+                            .unwrap_or_else(|pos| pos);
+                        pairs.insert(pos, (Arc::clone(k), pat_id));
+                        *idx += 1;
+                        break;
+                    }
                 }
             }
         }
@@ -765,6 +818,7 @@ fn compile_seq_pattern(
                     None
                 }
             }
+            CompileFrame::KeyMap { entries, idx, .. } => entries.get(*idx).map(|(_, v)| v),
             CompileFrame::Quote => unreachable!("quote frames resolve via pending"),
         };
 
@@ -797,6 +851,9 @@ fn compile_seq_pattern(
             CompileFrame::Map { pairs, .. } => {
                 pending = Some(arena.alloc_elem(PatElem::Map(pairs)));
             }
+            CompileFrame::KeyMap { pairs, .. } => {
+                pending = Some(arena.alloc_elem(PatElem::KeyMap(pairs)));
+            }
             CompileFrame::Quote => unreachable!("quote frames resolve via pending"),
         }
     }
@@ -822,6 +879,11 @@ fn collect_pat_vars(arena: &PatArena, root: PatId, out: &mut Vec<Arc<str>>) {
                     stack.push(k);
                 }
             }
+            PatElem::KeyMap(entries) => {
+                for &(_, v) in entries.iter().rev() {
+                    stack.push(v);
+                }
+            }
             _ => {}
         }
     }
@@ -838,6 +900,12 @@ enum MatchFrame<'a> {
         nodes: &'a [(Syntax, Syntax)],
         idx: usize,
         val_next: bool,
+    },
+    KeyMap {
+        pats: &'a [(Arc<str>, PatId)],
+        nodes: &'a [(Syntax, Syntax)],
+        idx: usize,
+        matched: Vec<bool>,
     },
     Repeat {
         rep: PatId,
@@ -953,6 +1021,20 @@ fn match_single_elem<'a>(
                 }
                 return true;
             }
+            (PatElem::KeyMap(pe), SyntaxKind::Map(ne)) => {
+                if pe.len() != ne.len() {
+                    return false;
+                }
+                if !pe.is_empty() {
+                    frames.push(MatchFrame::KeyMap {
+                        pats: pe,
+                        nodes: ne,
+                        idx: 0,
+                        matched: vec![false; pe.len()],
+                    });
+                }
+                return true;
+            }
             _ => return false,
         }
     }
@@ -1003,6 +1085,33 @@ fn match_seq(
                     (pats[*idx].0, &nodes[*idx].0)
                 };
                 if !match_single_elem(arena, pat, node, env, bindings, &mut frames) {
+                    return false;
+                }
+            }
+            MatchFrame::KeyMap {
+                pats,
+                nodes,
+                idx,
+                matched,
+            } => {
+                if *idx >= nodes.len() {
+                    frames.pop();
+                    continue;
+                }
+                let (k_node, v_node) = &nodes[*idx];
+                *idx += 1;
+                let SyntaxKind::Key(k) = &k_node.kind else {
+                    return false;
+                };
+                let Ok(pos) = pats.binary_search_by(|(pk, _)| pk.as_ref().cmp(k.as_ref())) else {
+                    return false;
+                };
+                if matched[pos] {
+                    return false;
+                }
+                matched[pos] = true;
+                let pat = pats[pos].1;
+                if !match_single_elem(arena, pat, v_node, env, bindings, &mut frames) {
                     return false;
                 }
             }

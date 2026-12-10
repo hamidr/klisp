@@ -113,7 +113,7 @@ duplicate macro clauses.
 
 ## Tasks
 
-- [ ] T1 Compile literal-keyword `defsyntax` map patterns into a sorted lookup table, reject duplicate pattern/input keys and extra keys, match regardless of key order on the iterative `MatchFrame` stack (keeping non-keyword maps positional), and add unit tests
+- [x] T1 Compile literal-keyword `defsyntax` map patterns into a sorted lookup table, reject duplicate pattern/input keys and extra keys, match regardless of key order on the iterative `MatchFrame` stack (keeping non-keyword maps positional), and add unit tests
 - [ ] T2 Add optional keyword entries `{:key (syntax/opt ?var default-form)}` with macro-definition-site origin tagging (ADR-026) and `collect_pat_vars` support for `...` repeats, with unit tests (after: T1)
 - [ ] T3 Add optional rest pair `& ?rest` to unordered keyword map patterns capturing unmatched entries as `SyntaxKind::Map` with `collect_pat_vars` support for `...` repeats, with unit tests (after: T2)
 - [ ] T4 Add `klisp-spec` cases for 6-key permutations, missing/extra/duplicate keys, `(syntax/opt ?var default)` hygiene, and `& ?rest`, and document the feature in `docs/guide/macros.md` (after: T3)
