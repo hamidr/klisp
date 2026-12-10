@@ -55,8 +55,9 @@ Inside functions and across internal helpers, klisp supports:
 - `if`, `cond`, `and`, `or`: strict boolean branching and short-circuit logic.
 - `match`: pattern matching over literals, `nil`, `(some p)`, `'()`,
   `(cons h t)`, tuples, structural records, and `defdata` `Enum/Variant`
-  constructors (with type-directed exhaustiveness checking and refutable nested
-  sub-patterns).
+  constructors, with optional `:when` boolean guards, top-level `(or ...)`
+  patterns, type-directed exhaustiveness checking, and refutable nested
+  sub-patterns.
 - `fail`, `recover`, `finally`, `?`: typed failure raising, pattern-based
   recovery, cleanup on normal/failure/option exit, and early `option` return.
 - Core top-level forms: `defsyntax`; feature-gated top-level forms: `def` and
@@ -334,6 +335,127 @@ let out = promote.call(
 assert_eq!(out.result.unwrap(), Value::Int(31 + 40 + 30));
 ```
 
+## Match guards (`:when`) and `or`-patterns
+
+`match` arms support optional boolean guards (`:when`) and top-level
+multi-pattern `or`-arms (`(or pat1 pat2 ...)`), combining structural dispatch
+with predicate checks while keeping static exhaustiveness sound:
+
+- **Guards (`pat :when guard-expr body`)**:
+  - Place `:when guard-expr` between a pattern and its arm body. All variables
+    bound by `pat` are in scope in both `guard-expr` and `body`.
+  - `guard-expr` must have type `bool`; non-`bool` guards are rejected at
+    compile time.
+  - If `pat` matches, `guard-expr` runs. On `true`, `body` runs; on `false`,
+    evaluation falls through to the next arm.
+  - **Exhaustiveness**: a guarded arm never counts as unconditionally covering
+    its pattern, so the `match` still requires unguarded arms that cover the
+    scrutinee type (or an unguarded fallback such as `_`).
+  - **Effects**: `guard-expr` may perform `io` or `fail` effects, which
+    propagate into the enclosing function's effect row.
+- **Top-level `or`-patterns (`(or pat1 pat2 ...)`)**:
+  - Allowed at the top level of a `match` or `recover` arm with at least two
+    sub-patterns. Nested `(or ...)` inside compound patterns (such as tuples,
+    options, or another `or`) and fewer than two alternatives are rejected at
+    compile time.
+  - Every alternative must bind the exact same set of variable names, and each
+    shared variable's type must unify across all alternatives.
+  - An `or`-pattern may be combined with a `:when` guard
+    (`(or pat1 pat2) :when guard body`).
+  - **Exhaustiveness**: an unguarded `(or p1 p2 ...)` arm contributes every
+    alternative `p_i` to coverage in `match` and to `fail` discharge in
+    `recover`.
+
+```klisp
+(defdata Status Ok Cached Miss)
+(defdata Event (Order int) (Refund int) Ping)
+(defdata AuthErr Denied Expired)
+
+(defn check-status [^Status s]
+  (match s
+    (or Status/Ok Status/Cached) "hit"
+    Status/Miss "miss"))
+
+(defn classify-event [^Event ev]
+  (match ev
+    (or (Event/Order n) (Event/Refund n)) :when (> n 100) (+ n 10)
+    (or (Event/Order n) (Event/Refund n)) n
+    Event/Ping 0))
+
+(defn recover-auth [^bool b]
+  (recover (if b (fail AuthErr/Denied) (fail AuthErr/Expired))
+    (or AuthErr/Denied AuthErr/Expired) "handled"))
+
+(deftest match-guards-and-or-patterns-guide
+  (is (= "hit" (check-status Status/Ok)))
+  (is (= "hit" (check-status Status/Cached)))
+  (is (= "miss" (check-status Status/Miss)))
+  (is (= 210 (classify-event (Event/Order 200))))
+  (is (= 50 (classify-event (Event/Refund 50))))
+  (is (= 0 (classify-event Event/Ping)))
+  (signature? "(bool) -> text" recover-auth)
+  (is (= "handled" (recover-auth true)))
+  (is (= "handled" (recover-auth false))))
+```
+
+```rust
+use klisp::{declare_module, Dialect, Limits, Value, DEFAULT_FUEL};
+
+let module = declare_module(
+    &Dialect::new(),
+    "match_guards_or",
+    r#"(defdata Status Ok Cached Miss)
+       (defdata Event (Order int) (Refund int) Ping)
+
+       (def check_status (fn [^Status s]
+         (match s
+           (or Status/Ok Status/Cached) "hit"
+           Status/Miss "miss")))
+
+       (def score_event (fn [^Event e]
+         (match e
+           (or (Event/Order n) (Event/Refund n)) :when (> n 100) (+ n 10)
+           (or (Event/Order n) (Event/Refund n)) n
+           Event/Ping 0)))"#,
+)
+.expect("valid match guard and or-pattern module");
+
+let limits = Limits::unbounded(DEFAULT_FUEL);
+assert_eq!(
+    module
+        .get("check_status")
+        .unwrap()
+        .call(&[Value::variant("Status", "Cached", None)], &limits)
+        .result
+        .unwrap(),
+    Value::text("hit")
+);
+assert_eq!(
+    module
+        .get("score_event")
+        .unwrap()
+        .call(
+            &[Value::variant("Event", "Order", Some(Value::Int(200)))],
+            &limits
+        )
+        .result
+        .unwrap(),
+    Value::Int(210)
+);
+assert_eq!(
+    module
+        .get("score_event")
+        .unwrap()
+        .call(
+            &[Value::variant("Event", "Refund", Some(Value::Int(40)))],
+            &limits
+        )
+        .result
+        .unwrap(),
+    Value::Int(40)
+);
+```
+
 ## The `unit` type
 
 `unit` is a first-class zero-payload type (`Value::Unit`, `BoundaryType::Unit`)
@@ -602,7 +724,8 @@ callbacks, and `partial`:
 ### Core forms and `STANDARD_PRELUDE` macros
 
 - **`(recover expr pat1 body1 pat2 body2 ...)`**: matches the failure value
-  against `(pattern body)` clauses like `match`. Success passes through
+  against `(pattern body)` clauses like `match` (including top-level
+  `(or pat1 pat2 ...)` patterns). Success passes through
   unchanged, unmatched failures propagate, and any `fail E` whose type is
   exhaustively handled leaves the effect row (partial variant matching on a
   `defdata` leaves `fail E` in the row). `recover` never resumes the failing

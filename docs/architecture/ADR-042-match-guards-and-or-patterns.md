@@ -105,7 +105,7 @@ in `match`.
 ## Tasks
 
 - [x] T1 Add `MatchArm` (with optional `guard: Option<ExprId>`) and `PatNode::Or` in `src/ir.rs`, parse `:when` guards in `match` and top-level `(or ...)` patterns in `match`/`recover` in `src/lower.rs` (rejecting nested `(or ...)` and <2 alternatives), type-check guards as `bool` with pattern bindings and effect propagation plus `or`-pattern binding-set and unified-type checks in `src/typer.rs`, exclude guarded arms and expand unguarded `or`-patterns in `src/typer/exhaustiveness.rs`, compile guards (`JumpIfFalse`) and top-level `or`-patterns (shared local slots + jumps) in `src/bytecode.rs` with zero new VM opcodes, update `src/names_tests.rs` if needed, and add unit tests.
-- [ ] T2 Add `klisp-spec` cases covering `:when` guards (variable scoping, fallthrough, non-`bool` refusal, non-covering exhaustiveness, effect propagation) and `(or ...)` patterns (unit variants, payload variants with shared bindings, exhaustiveness, mismatched binding sets/types, nested refusal), and document both in `docs/guide/language.md`.
+- [x] T2 Add `klisp-spec` cases covering `:when` guards (variable scoping, fallthrough, non-`bool` refusal, non-covering exhaustiveness, effect propagation) and `(or ...)` patterns (unit variants, payload variants with shared bindings, exhaustiveness, mismatched binding sets/types, nested refusal), and document both in `docs/guide/language.md`.
 - [ ] G1 Verify `klisp-spec` guard cases pass.
 - [ ] G2 Verify `klisp-spec` or-pattern cases pass.
 - [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-042.

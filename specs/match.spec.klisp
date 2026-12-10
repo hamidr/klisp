@@ -1,0 +1,132 @@
+(defdata Status Ok Cached Miss)
+(defdata Event (Order int) (Refund int) Ping)
+(defdata GuardErr Negative)
+(defdata AuthErr Denied Expired)
+
+(defn guard-fail-check [^int x]
+  (match x
+    n :when (if (< n 0) (fail GuardErr/Negative) (> n 10)) "big"
+    _ "small"))
+
+(defn guard-io-check [^text k]
+  (match k
+    key :when (not (is_nil (lookup key))) "found"
+    _ "missing"))
+
+(defn check-status [^Status s]
+  (match s
+    (or Status/Ok Status/Cached) "hit"
+    Status/Miss "miss"))
+
+(defn check-event [^Event e]
+  (match e
+    (or (Event/Order n) (Event/Refund n)) :when (> n 100) (+ n 1)
+    (or (Event/Order n) (Event/Refund n)) n
+    Event/Ping 0))
+
+(defn fail-auth [^bool b]
+  (if b (fail AuthErr/Denied) (fail AuthErr/Expired)))
+
+(defn recover-auth-or [^bool b]
+  (recover (fail-auth b)
+    (or AuthErr/Denied AuthErr/Expired) "handled"))
+
+(deftest match-when-guards
+  (testing "pattern variable scoping and fallthrough on false"
+    (let [classify (fn [x]
+                     (match x
+                       n :when (> n 10) (+ n 100)
+                       n :when (> n 0) (+ n 10)
+                       _ 0))
+          classify-rec (fn [r]
+                         (match r
+                           {:kind "order" :amount n} :when (> n 1000) "large"
+                           {:kind "order" :amount n} :when (> n 0) "small"
+                           _ "other"))]
+      (is (= 120 (classify 20)))
+      (is (= 15 (classify 5)))
+      (is (= 0 (classify -3)))
+      (is (= "large" (classify-rec {:kind "order" :amount 1500})))
+      (is (= "small" (classify-rec {:kind "order" :amount 50})))
+      (is (= "other" (classify-rec {:kind "order" :amount 0})))
+      (is (= "other" (classify-rec {:kind "refund" :amount 2000})))))
+  (testing "guard captures outer locals"
+    (let [limit 10
+          check (fn [x]
+                  (match x
+                    n :when (> n limit) "over"
+                    _ "under"))]
+      (is (= "over" (check 15)))
+      (is (= "under" (check 5)))))
+  (testing "guard fail effect propagates to enclosing row"
+    (signature? "(int) -> text ! {fail GuardErr}" guard-fail-check)
+    (is (= "big" (guard-fail-check 20)))
+    (is (= "small" (guard-fail-check 3)))
+    (fails? GuardErr/Negative (guard-fail-check -1)))
+  (testing "guard io effect propagates to enclosing row"
+    (signature? "(text) -> text ! {io}" guard-io-check)
+    (with-commands [(lookup "k1") (some "v1")
+                    (lookup "k2") nil]
+      (is (= "found" (guard-io-check "k1")))
+      (is (= "missing" (guard-io-check "k2")))))
+  (testing "guard refusals for non-bool type and non-covering exhaustiveness"
+    (refused? "bool"
+              "(def f (fn [x] (match x n :when (+ n 1) n _ 0)))")
+    (refused? "not exhaustive"
+              "(def f (fn [b] (match b true :when b 1 false :when (not b) 2)))")
+    (refused? "not exhaustive"
+              "(defdata Flag On Off)\n(def f (fn [x] (match x Flag/On :when true 1 Flag/Off 2)))")))
+
+(deftest match-or-patterns
+  (testing "unit enum variants with exhaustiveness coverage"
+    (signature? "(Status) -> text" check-status)
+    (is (= "hit" (check-status Status/Ok)))
+    (is (= "hit" (check-status Status/Cached)))
+    (is (= "miss" (check-status Status/Miss))))
+  (testing "payload variants with shared bound variables and :when guard"
+    (signature? "(Event) -> int" check-event)
+    (is (= 201 (check-event (Event/Order 200))))
+    (is (= 151 (check-event (Event/Refund 150))))
+    (is (= 50 (check-event (Event/Order 50))))
+    (is (= 25 (check-event (Event/Refund 25))))
+    (is (= 0 (check-event Event/Ping))))
+  (testing "tuple or-pattern combined with :when guard"
+    (let [score (fn [p]
+                  (match p
+                    (or [1 x] [2 x]) :when (> x 10) (+ x 100)
+                    (or [1 x] [2 x]) x
+                    _ 0))]
+      (is (= 120 (score [1 20])))
+      (is (= 5 (score [2 5])))
+      (is (= 0 (score [3 50])))))
+  (testing "or-pattern in recover discharges enum fail effect"
+    (signature? "(bool) -> text" recover-auth-or)
+    (is (= "handled" (recover-auth-or true)))
+    (is (= "handled" (recover-auth-or false)))
+    (let [handle-msg (fn [x]
+                       (recover
+                         (if (= x 1) (fail "e1") (if (= x 2) (fail "e2") "ok"))
+                         (or "e1" "e2") "handled"
+                         _ "other"))]
+      (is (= "handled" (handle-msg 1)))
+      (is (= "handled" (handle-msg 2)))
+      (is (= "ok" (handle-msg 3)))))
+  (testing "or-pattern refusals"
+    (refused? "or-pattern"
+              "(def f (fn [p] (match p (or [1 x] [2 y]) x _ 0)))")
+    (refused? "or-pattern"
+              "(defdata Ev (A int) B)\n(def f (fn [e] (match e (or (Ev/A n) Ev/B) 1 _ 0)))")
+    (refused? "expected"
+              "(def f (fn [p] (match p (or [1 x] [x \"b\"]) x _ 0)))")
+    (refused? "expected"
+              "(defdata Val (Num int) (Str text))\n(def f (fn [v] (match v (or (Val/Num x) (Val/Str x)) x)))")
+    (refused? "at least 2"
+              "(def f (fn [x] (match x (or) 1 _ 2)))")
+    (refused? "at least 2"
+              "(def f (fn [x] (match x (or 1) 1 _ 2)))")
+    (refused? "top level"
+              "(def f (fn [x] (match x [(or 1 2) _] 1 _ 2)))")
+    (refused? "top level"
+              "(def f (fn [x] (match x (some (or 1 2)) 1 _ 2)))")
+    (refused? "top level"
+              "(def f (fn [x] (match x (or (or 1 2) 3) 1 _ 2)))")))
