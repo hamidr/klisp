@@ -1,7 +1,7 @@
 ---
 id: ADR-037
 title: Pure deterministic host functions on Dialect
-status: proposed
+status: accepted
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Allow hosts to register typed, pure, deterministic Rust functions on Dialect callable without the io effect
