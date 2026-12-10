@@ -166,6 +166,8 @@ mod drift {
         ("as", "the :as destructuring key"),
         ("else", "the cond fallback keyword"),
         (":else", "the cond fallback keyword"),
+        ("when", "the match guard keyword"),
+        (":when", "the match guard keyword"),
         (
             "defn",
             "a prelude macro (prelude/module.klisp), refused as a raw head",

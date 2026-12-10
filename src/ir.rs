@@ -108,18 +108,9 @@ pub(crate) enum HintNode {
     List(HintId),
     Map(HintId, HintId),
     Set(HintId),
-    Tuple {
-        start: u32,
-        len: u32,
-    },
-    Record {
-        start: u32,
-        len: u32,
-    },
-    OpenRecord {
-        start: u32,
-        len: u32,
-    },
+    Tuple { start: u32, len: u32 },
+    Record { start: u32, len: u32 },
+    OpenRecord { start: u32, len: u32 },
     Pipe(HintId),
 }
 
@@ -219,9 +210,20 @@ pub(crate) enum PatNode {
         payload: Option<PatId>,
     },
     As(StrId, SymbolOrigin, PatId),
+    Or {
+        start: u32,
+        len: u32,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<PatNode>() <= 24);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MatchArm {
+    pub(crate) pat: PatId,
+    pub(crate) guard: Option<ExprId>,
+    pub(crate) body: ExprId,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExprNode {
@@ -366,6 +368,7 @@ pub(crate) struct IrArena {
     expr_pool: Vec<ExprId>,
     expr_pair_pool: Vec<(ExprId, ExprId)>,
     pat_expr_pool: Vec<(PatId, ExprId)>,
+    match_arm_pool: Vec<MatchArm>,
     field_expr_pool: Vec<(StrId, ExprId)>,
     lambdas: Vec<LambdaNode>,
     params: Vec<ParamNode>,
@@ -418,6 +421,7 @@ impl IrArena {
             expr_pool: Vec::new(),
             expr_pair_pool: Vec::new(),
             pat_expr_pool: Vec::new(),
+            match_arm_pool: Vec::new(),
             field_expr_pool: Vec::new(),
             lambdas: Vec::new(),
             params: Vec::new(),
@@ -457,6 +461,7 @@ impl IrArena {
             .saturating_add(ir_vec_bytes(&self.expr_pool))
             .saturating_add(ir_vec_bytes(&self.expr_pair_pool))
             .saturating_add(ir_vec_bytes(&self.pat_expr_pool))
+            .saturating_add(ir_vec_bytes(&self.match_arm_pool))
             .saturating_add(ir_vec_bytes(&self.field_expr_pool))
             .saturating_add(ir_vec_bytes(&self.lambdas))
             .saturating_add(ir_vec_bytes(&self.params))
@@ -672,6 +677,19 @@ impl IrArena {
     pub(crate) fn pat_expr_slice(&self, start: u32, len: u32) -> &[(PatId, ExprId)] {
         let s = start as usize;
         &self.pat_expr_pool[s..s + len as usize]
+    }
+
+    pub(crate) fn push_match_arm_slice(&mut self, items: &[MatchArm]) -> (u32, u32) {
+        let start = u32::try_from(self.match_arm_pool.len()).expect("match arm pool overflow");
+        let len = u32::try_from(items.len()).expect("match arm slice too large");
+        self.match_arm_pool.extend_from_slice(items);
+        (start, len)
+    }
+
+    #[inline]
+    pub(crate) fn match_arm_slice(&self, start: u32, len: u32) -> &[MatchArm] {
+        let s = start as usize;
+        &self.match_arm_pool[s..s + len as usize]
     }
 
     pub(crate) fn push_field_expr_slice(&mut self, items: &[(StrId, ExprId)]) -> (u32, u32) {
@@ -975,6 +993,76 @@ impl IrArena {
                     stack.push(inner);
                 }
                 _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pat_collect_var_set(&self, root: PatId) -> BTreeSet<(StrId, SymbolOrigin)> {
+        let mut vars = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            match self.pat(id) {
+                PatNode::Var(name, origin) => {
+                    vars.insert((name, origin));
+                }
+                PatNode::Cons(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                PatNode::Some(inner) => stack.push(inner),
+                PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
+                    for &p in self.pat_slice(start, len).iter().rev() {
+                        stack.push(p);
+                    }
+                }
+                PatNode::Record { start, len } => {
+                    for &(_, p) in self.pat_field_slice(start, len).iter().rev() {
+                        stack.push(p);
+                    }
+                }
+                PatNode::Variant {
+                    payload: Some(inner),
+                    ..
+                } => stack.push(inner),
+                PatNode::As(name, origin, inner) => {
+                    vars.insert((name, origin));
+                    stack.push(inner);
+                }
+                _ => {}
+            }
+        }
+        vars
+    }
+
+    pub(crate) fn pat_check_or_vars(&self, alts: &[PatId]) -> Result<(), Diagnostic> {
+        let Some((&first, rest)) = alts.split_first() else {
+            return Ok(());
+        };
+        self.pat_check_unique_vars(&[first])?;
+        let first_vars = self.pat_collect_var_set(first);
+        for &alt in rest {
+            self.pat_check_unique_vars(&[alt])?;
+            let alt_vars = self.pat_collect_var_set(alt);
+            if alt_vars != first_vars {
+                if let Some(&(missing, _)) = first_vars.difference(&alt_vars).next() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "or-pattern alternative is missing variable `{}` bound in earlier alternative",
+                            self.str(missing)
+                        ),
+                        self.pat_pos(alt),
+                    ));
+                }
+                if let Some(&(extra, _)) = alt_vars.difference(&first_vars).next() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "or-pattern alternative binds variable `{}` not bound in earlier alternative",
+                            self.str(extra)
+                        ),
+                        self.pat_pos(alt),
+                    ));
+                }
             }
         }
         Ok(())

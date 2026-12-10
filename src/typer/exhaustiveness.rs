@@ -77,7 +77,7 @@ pub(super) fn pat_contains_variant_ir(ir: &IrArena, root: PatId) -> bool {
                 stack.push(h);
             }
             PatNode::Some(inner) | PatNode::As(_, _, inner) => stack.push(inner),
-            PatNode::Tuple { start, len } => {
+            PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                 for &p in ir.pat_slice(start, len) {
                     stack.push(p);
                 }
@@ -135,6 +135,7 @@ fn ctor_of(ir: &IrArena, arena: &TypeArena, pv: PatView, record_keys: &[Arc<str>
                 has_payload: payload.is_some(),
             }),
             PatNode::As(_, _, _) => unreachable!("unwrapped by unwrap_as"),
+            PatNode::Or { .. } => unreachable!("or-patterns are expanded before specialization"),
         },
     }
 }
@@ -403,42 +404,70 @@ pub(super) fn check_match_arms_ir(
     scrutinee_ty: TypeId,
     match_pos: Pos,
 ) -> Result<(), TypeError> {
-    let arms = ir.pat_expr_slice(arms_start, arms_len);
+    let arms = ir.match_arm_slice(arms_start, arms_len);
     let tys = [scrutinee_ty];
     let mut steps = 0usize;
     let mut prev_matrix: Vec<Vec<PatView>> = Vec::with_capacity(arms.len());
-    for &(pat, _) in arms {
+    for arm in arms {
+        let pat = arm.pat;
         let pat_pos = ir.pat_pos(pat);
-        if pat_contains_variant_ir(ir, pat)
-            && !is_useful_ir(
-                ir,
-                arena,
-                &prev_matrix,
-                &[PatView::Pat(pat)],
-                &tys,
-                &mut steps,
-                pat_pos,
-            )?
-        {
-            let msg = match ir.pat(pat) {
-                PatNode::Variant { enum_id, tag, .. } => {
-                    let enum_name = ir.str(ir.enum_def(enum_id).name);
-                    let tag_name = ir.str(tag);
-                    format!(
-                        "unreachable match arm: variant `{enum_name}/{tag_name}` is already covered by previous arms"
-                    )
+        if pat_contains_variant_ir(ir, pat) {
+            let useful = if let PatNode::Or { start, len } = ir.pat(pat) {
+                let mut any = false;
+                for &sub in ir.pat_slice(start, len) {
+                    if is_useful_ir(
+                        ir,
+                        arena,
+                        &prev_matrix,
+                        &[PatView::Pat(sub)],
+                        &tys,
+                        &mut steps,
+                        pat_pos,
+                    )? {
+                        any = true;
+                        break;
+                    }
                 }
-                _ => {
-                    "unreachable match arm: pattern is already covered by previous arms".to_string()
-                }
+                any
+            } else {
+                is_useful_ir(
+                    ir,
+                    arena,
+                    &prev_matrix,
+                    &[PatView::Pat(pat)],
+                    &tys,
+                    &mut steps,
+                    pat_pos,
+                )?
             };
-            return Err(TypeError {
-                msg,
-                pos: pat_pos,
-                def_idx: None,
-            });
+            if !useful {
+                let msg = match ir.pat(pat) {
+                    PatNode::Variant { enum_id, tag, .. } => {
+                        let enum_name = ir.str(ir.enum_def(enum_id).name);
+                        let tag_name = ir.str(tag);
+                        format!(
+                            "unreachable match arm: variant `{enum_name}/{tag_name}` is already covered by previous arms"
+                        )
+                    }
+                    _ => "unreachable match arm: pattern is already covered by previous arms"
+                        .to_string(),
+                };
+                return Err(TypeError {
+                    msg,
+                    pos: pat_pos,
+                    def_idx: None,
+                });
+            }
         }
-        prev_matrix.push(vec![PatView::Pat(pat)]);
+        if arm.guard.is_none() {
+            if let PatNode::Or { start, len } = ir.pat(pat) {
+                for &sub in ir.pat_slice(start, len) {
+                    prev_matrix.push(vec![PatView::Pat(sub)]);
+                }
+            } else {
+                prev_matrix.push(vec![PatView::Pat(pat)]);
+            }
+        }
     }
     if is_useful_ir(
         ir,
@@ -499,7 +528,16 @@ pub(super) fn is_exhaustive_on_ir(
     pos: Pos,
 ) -> Result<bool, TypeError> {
     let tys = [ty];
-    let matrix: Vec<Vec<PatView>> = pats.iter().map(|&p| vec![PatView::Pat(p)]).collect();
+    let mut matrix: Vec<Vec<PatView>> = Vec::with_capacity(pats.len());
+    for &p in pats {
+        if let PatNode::Or { start, len } = ir.pat(p) {
+            for &sub in ir.pat_slice(start, len) {
+                matrix.push(vec![PatView::Pat(sub)]);
+            }
+        } else {
+            matrix.push(vec![PatView::Pat(p)]);
+        }
+    }
     let mut steps = 0usize;
     Ok(!is_useful_ir(
         ir,
@@ -512,7 +550,7 @@ pub(super) fn is_exhaustive_on_ir(
     )?)
 }
 
-pub(super) fn pat_needs_type_check_ir(ir: &IrArena, pat: PatId) -> bool {
+fn single_pat_needs_type_check_ir(ir: &IrArena, pat: PatId) -> bool {
     matches!(
         ir.pat(unwrap_as(ir, pat)),
         PatNode::Var(_, _)
@@ -525,6 +563,16 @@ pub(super) fn pat_needs_type_check_ir(ir: &IrArena, pat: PatId) -> bool {
     )
 }
 
+pub(super) fn pat_needs_type_check_ir(ir: &IrArena, pat: PatId) -> bool {
+    if let PatNode::Or { start, len } = ir.pat(pat) {
+        return ir
+            .pat_slice(start, len)
+            .iter()
+            .any(|&sub| single_pat_needs_type_check_ir(ir, sub));
+    }
+    single_pat_needs_type_check_ir(ir, pat)
+}
+
 pub(super) fn pat_binds_vars_ir(ir: &IrArena, root: PatId) -> bool {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {
@@ -535,7 +583,7 @@ pub(super) fn pat_binds_vars_ir(ir: &IrArena, root: PatId) -> bool {
                 stack.push(t);
                 stack.push(h);
             }
-            PatNode::Tuple { start, len } => {
+            PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                 for &p in ir.pat_slice(start, len) {
                     stack.push(p);
                 }

@@ -724,12 +724,29 @@ enum EmitTask {
         end_jumps: Vec<usize>,
         is_recover: bool,
     },
+    MatchArmAfterGuard {
+        scrut_slot: u16,
+        arms_start: u32,
+        arms_len: u32,
+        idx: u32,
+        fail_idx: usize,
+        guard_pos: Pos,
+        arm_body: ExprId,
+        arm_pos: Pos,
+        mark_locals: usize,
+        mark_slot: u32,
+        is_tail: bool,
+        pos: Pos,
+        end_jumps: Vec<usize>,
+        is_recover: bool,
+    },
     MatchArmAfter {
         scrut_slot: u16,
         arms_start: u32,
         arms_len: u32,
         idx: u32,
         fail_idx: usize,
+        guard_fail_idx: Option<usize>,
         arm_pos: Pos,
         mark_locals: usize,
         mark_slot: u32,
@@ -1577,46 +1594,60 @@ impl Compiler<'_> {
                     is_recover,
                 } => {
                     if idx < arms_len {
-                        let (pat, arm_body) =
-                            self.ir.pat_expr_slice(arms_start, arms_len)[idx as usize];
+                        let (pat, guard, arm_body) = if is_recover {
+                            let (p, b) = self.ir.pat_expr_slice(arms_start, arms_len)[idx as usize];
+                            (p, None, b)
+                        } else {
+                            let arm = self.ir.match_arm_slice(arms_start, arms_len)[idx as usize];
+                            (arm.pat, arm.guard, arm.body)
+                        };
                         let mark_locals = self.locals.len();
                         let mark_slot = self.next_slot;
-                        let pat_pos = self.ir.pat_pos(pat);
-                        self.emit(Op::LoadLocal(scrut_slot), pat_pos);
-                        let mut rule = self.compile_pat_rule(pat);
-                        if is_recover {
-                            if let Some(bt) = self.recover_pat_types.get(&pat) {
-                                let inner = rule.root;
-                                let new_root = rule.push(PatRuleNode::TypeCheck(bt.clone(), inner));
-                                rule.root = new_root;
-                            }
-                        }
-                        let fail_idx = self.emit(
-                            Op::TryMatch {
-                                rule,
-                                fail_target: 0,
-                            },
-                            pat_pos,
-                        );
+                        let fail_idx = self.emit_arm_pat_match(scrut_slot, pat, is_recover);
                         let arm_pos = self.ir.expr_pos(arm_body);
-                        stack.push(EmitTask::MatchArmAfter {
-                            scrut_slot,
-                            arms_start,
-                            arms_len,
-                            idx,
-                            fail_idx,
-                            arm_pos,
-                            mark_locals,
-                            mark_slot,
-                            is_tail,
-                            pos,
-                            end_jumps,
-                            is_recover,
-                        });
-                        stack.push(EmitTask::Expr {
-                            id: arm_body,
-                            is_tail,
-                        });
+                        if let Some(guard_id) = guard {
+                            let guard_pos = self.ir.expr_pos(guard_id);
+                            stack.push(EmitTask::MatchArmAfterGuard {
+                                scrut_slot,
+                                arms_start,
+                                arms_len,
+                                idx,
+                                fail_idx,
+                                guard_pos,
+                                arm_body,
+                                arm_pos,
+                                mark_locals,
+                                mark_slot,
+                                is_tail,
+                                pos,
+                                end_jumps,
+                                is_recover,
+                            });
+                            stack.push(EmitTask::Expr {
+                                id: guard_id,
+                                is_tail: false,
+                            });
+                        } else {
+                            stack.push(EmitTask::MatchArmAfter {
+                                scrut_slot,
+                                arms_start,
+                                arms_len,
+                                idx,
+                                fail_idx,
+                                guard_fail_idx: None,
+                                arm_pos,
+                                mark_locals,
+                                mark_slot,
+                                is_tail,
+                                pos,
+                                end_jumps,
+                                is_recover,
+                            });
+                            stack.push(EmitTask::Expr {
+                                id: arm_body,
+                                is_tail,
+                            });
+                        }
                     } else {
                         if is_recover {
                             self.emit(Op::LoadLocal(scrut_slot), pos);
@@ -1630,12 +1661,50 @@ impl Compiler<'_> {
                         }
                     }
                 }
+                EmitTask::MatchArmAfterGuard {
+                    scrut_slot,
+                    arms_start,
+                    arms_len,
+                    idx,
+                    fail_idx,
+                    guard_pos,
+                    arm_body,
+                    arm_pos,
+                    mark_locals,
+                    mark_slot,
+                    is_tail,
+                    pos,
+                    end_jumps,
+                    is_recover,
+                } => {
+                    let guard_fail_idx = self.emit(Op::JumpIfFalse(0), guard_pos);
+                    stack.push(EmitTask::MatchArmAfter {
+                        scrut_slot,
+                        arms_start,
+                        arms_len,
+                        idx,
+                        fail_idx,
+                        guard_fail_idx: Some(guard_fail_idx),
+                        arm_pos,
+                        mark_locals,
+                        mark_slot,
+                        is_tail,
+                        pos,
+                        end_jumps,
+                        is_recover,
+                    });
+                    stack.push(EmitTask::Expr {
+                        id: arm_body,
+                        is_tail,
+                    });
+                }
                 EmitTask::MatchArmAfter {
                     scrut_slot,
                     arms_start,
                     arms_len,
                     idx,
                     fail_idx,
+                    guard_fail_idx,
                     arm_pos,
                     mark_locals,
                     mark_slot,
@@ -1647,6 +1716,9 @@ impl Compiler<'_> {
                     end_jumps.push(self.emit(Op::Jump(0), arm_pos));
                     let next_arm_pc = self.current_pc();
                     self.patch_jump(fail_idx, next_arm_pc);
+                    if let Some(gf) = guard_fail_idx {
+                        self.patch_jump(gf, next_arm_pc);
+                    }
                     self.truncate_locals(mark_locals);
                     self.next_slot = mark_slot;
                     stack.push(EmitTask::MatchArmNext {
@@ -2263,11 +2335,84 @@ impl Compiler<'_> {
                 RecurBind::Slot(s)
             }
             _ => {
-                let rule = self.compile_pat_rule(pat);
+                let rule = self.compile_pat_rule(pat, None);
                 self.emit_pat_rebind(&rule, pos);
                 RecurBind::Rule(rule)
             }
         }
+    }
+
+    fn emit_arm_pat_match(&mut self, scrut_slot: u16, pat: PatId, is_recover: bool) -> usize {
+        let pat_pos = self.ir.pat_pos(pat);
+        if let PatNode::Or { start, len } = self.ir.pat(pat) {
+            let alts: Vec<PatId> = self.ir.pat_slice(start, len).to_vec();
+            let mut names = Vec::new();
+            if let Some(&first) = alts.first() {
+                collect_pat_names(self.ir, first, &mut names);
+            }
+            let mut shared_slots: BTreeMap<(StrId, SymbolOrigin), u16> = BTreeMap::new();
+            for (name, origin) in names {
+                if let std::collections::btree_map::Entry::Vacant(e) =
+                    shared_slots.entry((name, origin))
+                {
+                    let slot = self.alloc_slot(pat_pos);
+                    self.push_local(name, origin, slot);
+                    e.insert(slot);
+                }
+            }
+            let recover_bt = if is_recover {
+                self.recover_pat_types.get(&pat).cloned()
+            } else {
+                None
+            };
+            let mut success_jumps = Vec::with_capacity(alts.len().saturating_sub(1));
+            let mut last_fail_idx = 0usize;
+            for (alt_i, &alt_pat) in alts.iter().enumerate() {
+                let alt_pos = self.ir.pat_pos(alt_pat);
+                self.emit(Op::LoadLocal(scrut_slot), alt_pos);
+                let mut rule = self.compile_pat_rule(alt_pat, Some(&shared_slots));
+                if let Some(bt) = &recover_bt {
+                    let inner = rule.root;
+                    let new_root = rule.push(PatRuleNode::TypeCheck(bt.clone(), inner));
+                    rule.root = new_root;
+                }
+                let fail_idx = self.emit(
+                    Op::TryMatch {
+                        rule,
+                        fail_target: 0,
+                    },
+                    alt_pos,
+                );
+                if alt_i + 1 < alts.len() {
+                    success_jumps.push(self.emit(Op::Jump(0), alt_pos));
+                    let next_alt_pc = self.current_pc();
+                    self.patch_jump(fail_idx, next_alt_pc);
+                } else {
+                    last_fail_idx = fail_idx;
+                }
+            }
+            let matched_pc = self.current_pc();
+            for j in success_jumps {
+                self.patch_jump(j, matched_pc);
+            }
+            return last_fail_idx;
+        }
+        self.emit(Op::LoadLocal(scrut_slot), pat_pos);
+        let mut rule = self.compile_pat_rule(pat, None);
+        if is_recover {
+            if let Some(bt) = self.recover_pat_types.get(&pat) {
+                let inner = rule.root;
+                let new_root = rule.push(PatRuleNode::TypeCheck(bt.clone(), inner));
+                rule.root = new_root;
+            }
+        }
+        self.emit(
+            Op::TryMatch {
+                rule,
+                fail_target: 0,
+            },
+            pat_pos,
+        )
     }
 
     fn emit_pat_rebind(&mut self, rule: &PatRule, pos: Pos) {
@@ -2286,7 +2431,11 @@ impl Compiler<'_> {
         self.patch_jump(ok_jump, ok_pc);
     }
 
-    fn compile_pat_rule(&mut self, root: PatId) -> PatRule {
+    fn compile_pat_rule(
+        &mut self,
+        root: PatId,
+        shared_slots: Option<&BTreeMap<(StrId, SymbolOrigin), u16>>,
+    ) -> PatRule {
         let mut nodes = Vec::new();
         let mut results: Vec<u32> = Vec::new();
         let mut stack = vec![PatCompileTask::Enter(root)];
@@ -2300,8 +2449,13 @@ impl Compiler<'_> {
                         results.push(id);
                     }
                     PatNode::Var(name, origin) => {
-                        let slot = self.alloc_slot(self.ir.pat_pos(pat_id));
-                        self.push_local(name, origin, slot);
+                        let slot = if let Some(map) = shared_slots {
+                            *map.get(&(name, origin)).expect("shared or-pattern slot")
+                        } else {
+                            let s = self.alloc_slot(self.ir.pat_pos(pat_id));
+                            self.push_local(name, origin, s);
+                            s
+                        };
                         let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
                         nodes.push(PatRuleNode::Var(slot));
                         results.push(id);
@@ -2394,10 +2548,18 @@ impl Compiler<'_> {
                         }
                     }
                     PatNode::As(name, origin, inner) => {
-                        let slot = self.alloc_slot(self.ir.pat_pos(pat_id));
-                        self.push_local(name, origin, slot);
+                        let slot = if let Some(map) = shared_slots {
+                            *map.get(&(name, origin)).expect("shared or-pattern as slot")
+                        } else {
+                            let s = self.alloc_slot(self.ir.pat_pos(pat_id));
+                            self.push_local(name, origin, s);
+                            s
+                        };
                         stack.push(PatCompileTask::FinishAs(slot));
                         stack.push(PatCompileTask::Enter(inner));
+                    }
+                    PatNode::Or { .. } => {
+                        unreachable!("or-patterns are compiled at arm level")
                     }
                 },
                 PatCompileTask::FinishCons => {
@@ -2462,7 +2624,7 @@ impl Compiler<'_> {
 enum CapTask {
     Expr(ExprId),
     BindPat(PatId),
-    EnterArm(PatId, ExprId),
+    EnterArm(PatId, Option<ExprId>, ExprId),
     Unbind(usize),
 }
 
@@ -2494,7 +2656,7 @@ fn collect_lambda_captures(
                     }
                 }
             }
-            CapTask::EnterArm(pat, body) => {
+            CapTask::EnterArm(pat, guard, body) => {
                 let mark = added_stack.len();
                 pvars.clear();
                 collect_pat_names(ir, pat, &mut pvars);
@@ -2505,6 +2667,9 @@ fn collect_lambda_captures(
                 }
                 stack.push(CapTask::Unbind(mark));
                 stack.push(CapTask::Expr(body));
+                if let Some(g) = guard {
+                    stack.push(CapTask::Expr(g));
+                }
             }
             CapTask::Expr(id) => match ir.expr(id) {
                 ExprNode::Var(name, origin) => {
@@ -2566,9 +2731,9 @@ fn collect_lambda_captures(
                     arms_start,
                     arms_len,
                 } => {
-                    let arms = ir.pat_expr_slice(arms_start, arms_len);
-                    for &(pat, body) in arms.iter().rev() {
-                        stack.push(CapTask::EnterArm(pat, body));
+                    let arms = ir.match_arm_slice(arms_start, arms_len);
+                    for arm in arms.iter().rev() {
+                        stack.push(CapTask::EnterArm(arm.pat, arm.guard, arm.body));
                     }
                     stack.push(CapTask::Expr(scrutinee));
                 }
@@ -2579,7 +2744,7 @@ fn collect_lambda_captures(
                 } => {
                     let arms = ir.pat_expr_slice(arms_start, arms_len);
                     for &(pat, arm_body) in arms.iter().rev() {
-                        stack.push(CapTask::EnterArm(pat, arm_body));
+                        stack.push(CapTask::EnterArm(pat, None, arm_body));
                     }
                     stack.push(CapTask::Expr(body));
                 }
@@ -2682,7 +2847,7 @@ fn collect_pat_names(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolOrig
                 stack.push(h);
             }
             PatNode::Some(inner) => stack.push(inner),
-            PatNode::Tuple { start, len } => {
+            PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                 for &p in ir.pat_slice(start, len).iter().rev() {
                     stack.push(p);
                 }
@@ -2759,7 +2924,18 @@ mod variant_bytecode_tests {
             pos(),
         );
         let e_n = ir.push_expr(ExprNode::Var(n_str, SymbolOrigin::User), pos());
-        let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(p_pending, e_zero), (p_num, e_n)]);
+        let (arms_start, arms_len) = ir.push_match_arm_slice(&[
+            crate::ir::MatchArm {
+                pat: p_pending,
+                guard: None,
+                body: e_zero,
+            },
+            crate::ir::MatchArm {
+                pat: p_num,
+                guard: None,
+                body: e_n,
+            },
+        ]);
         let match_expr = ir.push_expr(
             ExprNode::Match {
                 scrutinee: scrut,
@@ -2947,7 +3123,11 @@ mod stack_safe_bytecode_tests {
                 deep_val = Value::tuple(vec![deep_val]);
             }
             let scrut = ir.push_expr(ExprNode::Var(x, SymbolOrigin::User), pos);
-            let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(deep_pat, body)]);
+            let (arms_start, arms_len) = ir.push_match_arm_slice(&[crate::ir::MatchArm {
+                pat: deep_pat,
+                guard: None,
+                body,
+            }]);
             let match_expr = ir.push_expr(
                 ExprNode::Match {
                     scrutinee: scrut,

@@ -71,7 +71,15 @@ impl IrBuilder {
     }
 
     pub fn matches(&mut self, scrutinee: ExprId, arms: Vec<(PatId, ExprId)>) -> ExprId {
-        let (arms_start, arms_len) = self.ir.push_pat_expr_slice(&arms);
+        let match_arms: Vec<crate::ir::MatchArm> = arms
+            .into_iter()
+            .map(|(pat, body)| crate::ir::MatchArm {
+                pat,
+                guard: None,
+                body,
+            })
+            .collect();
+        let (arms_start, arms_len) = self.ir.push_match_arm_slice(&match_arms);
         self.node(ExprNode::Match {
             scrutinee,
             arms_start,

@@ -451,6 +451,13 @@ enum ExprFrame {
         pos: Pos,
         in_tail: bool,
     },
+    MatchAfterGuard {
+        state: Box<MatchState>,
+        env_mark: usize,
+        guard_pos: Pos,
+        body: ExprId,
+        body_pos: Pos,
+    },
     MatchAfterArm {
         state: Box<MatchState>,
         env_mark: usize,
@@ -2511,19 +2518,30 @@ impl Checker<'_, '_, '_> {
             vals.push((ty, state.any_exit));
             return Ok(());
         }
-        let (pat, body) =
-            self.ir.pat_expr_slice(state.arms_start, state.arms_len)[state.idx as usize];
+        let arm = self.ir.match_arm_slice(state.arms_start, state.arms_len)[state.idx as usize];
         let env_mark = self.env.mark();
-        let pt = self.infer_pat(pat)?;
-        self.expect(state.scrutinee_ty, pt, self.ir.pat_pos(pat))?;
+        let pt = self.infer_pat(arm.pat)?;
+        self.expect(state.scrutinee_ty, pt, self.ir.pat_pos(arm.pat))?;
         let in_tail = state.in_tail;
-        let body_pos = self.ir.expr_pos(body);
-        stack.push(ExprFrame::MatchAfterArm {
-            state,
-            env_mark,
-            body_pos,
-        });
-        stack.push(ExprFrame::EnterExpr(body, in_tail));
+        let body_pos = self.ir.expr_pos(arm.body);
+        if let Some(guard) = arm.guard {
+            let guard_pos = self.ir.expr_pos(guard);
+            stack.push(ExprFrame::MatchAfterGuard {
+                state,
+                env_mark,
+                guard_pos,
+                body: arm.body,
+                body_pos,
+            });
+            stack.push(ExprFrame::EnterExpr(guard, false));
+        } else {
+            stack.push(ExprFrame::MatchAfterArm {
+                state,
+                env_mark,
+                body_pos,
+            });
+            stack.push(ExprFrame::EnterExpr(arm.body, in_tail));
+        }
         Ok(())
     }
 
@@ -3104,6 +3122,23 @@ impl Checker<'_, '_, '_> {
                     });
                     self.push_match_step(state, stack, vals)?;
                 }
+                ExprFrame::MatchAfterGuard {
+                    state,
+                    env_mark,
+                    guard_pos,
+                    body,
+                    body_pos,
+                } => {
+                    let (gt, _) = vals.pop().expect("match guard");
+                    self.expect(TypeId::BOOL, gt, guard_pos)?;
+                    let in_tail = state.in_tail;
+                    stack.push(ExprFrame::MatchAfterArm {
+                        state,
+                        env_mark,
+                        body_pos,
+                    });
+                    stack.push(ExprFrame::EnterExpr(body, in_tail));
+                }
                 ExprFrame::MatchAfterArm {
                     mut state,
                     env_mark,
@@ -3605,6 +3640,65 @@ impl Checker<'_, '_, '_> {
     }
 
     fn infer_pat(&mut self, root: PatId) -> Result<TypeId, TypeError> {
+        if let PatNode::Or { start, len } = self.ir.pat(root) {
+            let alts = self.ir.pat_slice(start, len);
+            let Some((&first, rest)) = alts.split_first() else {
+                return Err(TypeError {
+                    msg: "`or` pattern requires at least 2 sub-patterns".to_string(),
+                    pos: self.ir.pat_pos(root),
+                    def_idx: None,
+                });
+            };
+            let mut first_vars: BTreeMap<(StrId, SymbolOrigin), (TypeId, Pos)> = BTreeMap::new();
+            let pat_ty = self.infer_single_pat(first, &mut first_vars)?;
+            for &alt in rest {
+                let mut alt_vars: BTreeMap<(StrId, SymbolOrigin), (TypeId, Pos)> = BTreeMap::new();
+                let alt_ty = self.infer_single_pat(alt, &mut alt_vars)?;
+                self.expect(pat_ty, alt_ty, self.ir.pat_pos(alt))?;
+                for &(name, origin) in first_vars.keys() {
+                    if !alt_vars.contains_key(&(name, origin)) {
+                        return Err(TypeError {
+                            msg: format!(
+                                "or-pattern alternative is missing variable `{}` bound in earlier alternative",
+                                self.ir.str(name)
+                            ),
+                            pos: self.ir.pat_pos(alt),
+                            def_idx: None,
+                        });
+                    }
+                }
+                for (&(name, origin), &(alt_var_ty, alt_var_pos)) in &alt_vars {
+                    let Some(&(first_var_ty, _)) = first_vars.get(&(name, origin)) else {
+                        return Err(TypeError {
+                            msg: format!(
+                                "or-pattern alternative binds variable `{}` not bound in earlier alternative",
+                                self.ir.str(name)
+                            ),
+                            pos: alt_var_pos,
+                            def_idx: None,
+                        });
+                    };
+                    self.expect(first_var_ty, alt_var_ty, alt_var_pos)?;
+                }
+            }
+            for ((name, origin), (ty, _)) in first_vars {
+                self.env.bind_mono(name, origin, ty);
+            }
+            return Ok(pat_ty);
+        }
+        let mut vars = BTreeMap::new();
+        let ty = self.infer_single_pat(root, &mut vars)?;
+        for ((name, origin), (var_ty, _)) in vars {
+            self.env.bind_mono(name, origin, var_ty);
+        }
+        Ok(ty)
+    }
+
+    fn infer_single_pat(
+        &mut self,
+        root: PatId,
+        vars: &mut BTreeMap<(StrId, SymbolOrigin), (TypeId, Pos)>,
+    ) -> Result<TypeId, TypeError> {
         enum PatFrame {
             Enter(PatId),
             Exit(PatId),
@@ -3620,7 +3714,7 @@ impl Checker<'_, '_, '_> {
                         PatNode::Wild => vals.push(self.infer.fresh_id()),
                         PatNode::Var(name, origin) => {
                             let t = self.infer.fresh_id();
-                            self.env.bind_mono(name, origin, t);
+                            vars.insert((name, origin), (t, self.ir.pat_pos(id)));
                             vals.push(t);
                         }
                         PatNode::Int(_) => vals.push(TypeId::INT),
@@ -3708,6 +3802,13 @@ impl Checker<'_, '_, '_> {
                                 }
                             }
                         }
+                        PatNode::Or { .. } => {
+                            return Err(TypeError {
+                                msg: "`or` patterns are only allowed at the top level of a `match` or `recover` arm".to_string(),
+                                pos: self.ir.pat_pos(id),
+                                def_idx: None,
+                            });
+                        }
                     }
                 }
                 PatFrame::Exit(id) => match self.ir.pat(id) {
@@ -3724,7 +3825,7 @@ impl Checker<'_, '_, '_> {
                     }
                     PatNode::As(name, origin, _) => {
                         let it = vals.pop().expect("as inner");
-                        self.env.bind_mono(name, origin, it);
+                        vars.insert((name, origin), (it, self.ir.pat_pos(id)));
                         vals.push(it);
                     }
                     PatNode::Tuple { len, .. } => {

@@ -4,7 +4,7 @@ use crate::diag::Diagnostic;
 use crate::ir::resolve_type_defs_on_arena;
 use crate::ir::{
     hint_is_key, EnumId, ExprId, ExprNode, HintId, HintNode, IrArena, LambdaId, LambdaNode,
-    ParamNode, PatId, PatNode, ResolvedTypes, StrId, TypeDefEntry,
+    MatchArm, ParamNode, PatId, PatNode, ResolvedTypes, StrId, TypeDefEntry,
 };
 #[cfg(feature = "modules")]
 use crate::ir::{
@@ -224,6 +224,11 @@ fn forbid_hint(item: &Item) -> Res<()> {
 
 fn is_else(item: &Item) -> bool {
     matches!(&item.node.kind, SyntaxKind::Key(k) if matches!(k.as_ref(), "else" | ":else"))
+        && !item.quoted
+}
+
+fn is_when(item: &Item) -> bool {
+    matches!(&item.node.kind, SyntaxKind::Key(k) if matches!(k.as_ref(), "when" | ":when"))
         && !item.quoted
 }
 
@@ -1167,6 +1172,10 @@ enum PatTask<'a> {
         name: StrId,
         origin: SymbolOrigin,
     },
+    BuildOr {
+        pos: Pos,
+        len: usize,
+    },
 }
 
 fn lower_pattern_with<'a>(
@@ -1175,13 +1184,16 @@ fn lower_pattern_with<'a>(
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
     permissive: bool,
+    allow_or: bool,
 ) -> Res<PatId> {
     let mut stack: Vec<PatTask<'a>> = vec![PatTask::Visit(root)];
     let mut vals: Vec<PatId> = Vec::new();
+    let mut allow_or_now = allow_or;
 
     while let Some(task) = stack.pop() {
         match task {
             PatTask::Visit(item) => {
+                let can_or = std::mem::take(&mut allow_or_now);
                 forbid_hint(&item)?;
                 let pos = item.node.pos;
                 if item.quoted {
@@ -1267,7 +1279,7 @@ fn lower_pattern_with<'a>(
                     }
                     SyntaxKind::List(children) => {
                         push_list_pattern_tasks(
-                            children, pos, ir, aliases, enum_cache, permissive, &mut stack,
+                            children, pos, ir, aliases, enum_cache, permissive, can_or, &mut stack,
                         )?;
                     }
                     SyntaxKind::Map(entries) => {
@@ -1338,11 +1350,19 @@ fn lower_pattern_with<'a>(
                 ir.pat_check_unique_vars(&[as_pat])?;
                 vals.push(as_pat);
             }
+            PatTask::BuildOr { pos, len } => {
+                let start = vals.len() - len;
+                let alts: Vec<PatId> = vals.drain(start..).collect();
+                ir.pat_check_or_vars(&alts)?;
+                let (ps, pl) = ir.push_pat_slice(&alts);
+                vals.push(ir.push_pat(PatNode::Or { start: ps, len: pl }, pos));
+            }
         }
     }
     Ok(vals.pop().expect("pattern result"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_list_pattern_tasks<'a>(
     children: &'a [Syntax],
     pos: Pos,
@@ -1350,11 +1370,34 @@ fn push_list_pattern_tasks<'a>(
     aliases: &TypeAliases,
     enum_cache: &mut BTreeMap<EnumId, EnumId>,
     permissive: bool,
+    allow_or: bool,
     stack: &mut Vec<PatTask<'a>>,
 ) -> Res<()> {
     let items = items_with_mode(children, ir, aliases, permissive)?;
     if let Some(head) = items.first() {
         if let (SyntaxKind::Symbol(sym), false, None) = (&head.node.kind, head.quoted, &head.hint) {
+            if sym.as_ref() == "or" {
+                if !allow_or {
+                    return Err(Diagnostic::new(
+                        "`or` patterns are only allowed at the top level of a `match` or `recover` arm",
+                        pos,
+                    ));
+                }
+                if items.len() < 3 {
+                    return Err(Diagnostic::new(
+                        "`or` pattern requires at least 2 sub-patterns",
+                        pos,
+                    ));
+                }
+                stack.push(PatTask::BuildOr {
+                    pos,
+                    len: items.len() - 1,
+                });
+                for &sub in items[1..].iter().rev() {
+                    stack.push(PatTask::Visit(sub));
+                }
+                return Ok(());
+            }
             if sym.contains('/') {
                 return match lookup_enum_variant(sym, aliases) {
                     EnumLookup::Found {
@@ -1664,7 +1707,14 @@ pub(crate) fn lower_pattern_to_ir(
     permissive: bool,
 ) -> Res<PatId> {
     let mut enum_cache = BTreeMap::new();
-    lower_pattern_with(plain_item(node), ir, aliases, &mut enum_cache, permissive)
+    lower_pattern_with(
+        plain_item(node),
+        ir,
+        aliases,
+        &mut enum_cache,
+        permissive,
+        false,
+    )
 }
 
 #[cfg(feature = "modules")]
@@ -2570,7 +2620,9 @@ enum ExprTask<'a> {
     },
     ArmStart {
         pat_item: Item<'a>,
+        guard_item: Option<Item<'a>>,
         body_item: Item<'a>,
+        allow_or: bool,
     },
     BuildList {
         pos: Pos,
@@ -2635,7 +2687,7 @@ enum ExprTask<'a> {
     },
     BuildMatch {
         pos: Pos,
-        arms: usize,
+        arm_has_guard: Vec<bool>,
     },
     BuildRecover {
         pos: Pos,
@@ -2742,6 +2794,11 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     self.bind(name, origin, pos)?;
                     stack.push(inner);
                 }
+                PatNode::Or { start, len } => {
+                    if let Some(&first) = self.ir.pat_slice(start, len).first() {
+                        stack.push(first);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2838,6 +2895,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         self.aliases,
                         &mut self.enum_cache,
                         self.permissive,
+                        false,
                     )?;
                     if !self.ir.pat_is_irrefutable(pat) {
                         return Err(Diagnostic::new(
@@ -2907,6 +2965,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         self.aliases,
                         &mut self.enum_cache,
                         self.permissive,
+                        false,
                     )?;
                     if !self.ir.pat_is_irrefutable(pat) {
                         let msg = if is_loop {
@@ -2922,7 +2981,9 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 }
                 ExprTask::ArmStart {
                     pat_item,
+                    guard_item,
                     body_item,
+                    allow_or,
                 } => {
                     let pat = lower_pattern_with(
                         pat_item,
@@ -2930,11 +2991,15 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         self.aliases,
                         &mut self.enum_cache,
                         self.permissive,
+                        allow_or,
                     )?;
                     self.pat_stack.push(pat);
                     let mark = self.locals.len();
                     stack.push(ExprTask::TruncateLocals(mark));
                     stack.push(ExprTask::Visit(body_item));
+                    if let Some(guard) = guard_item {
+                        stack.push(ExprTask::Visit(guard));
+                    }
                     stack.push(ExprTask::BindPat(pat));
                 }
                 ExprTask::Visit(item) => {
@@ -3159,14 +3224,26 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         pos,
                     ));
                 }
-                ExprTask::BuildMatch { pos, arms } => {
-                    let e_start = self.expr_stack.len() - arms;
-                    let bodies: Vec<ExprId> = self.expr_stack.drain(e_start..).collect();
-                    let p_start = self.pat_stack.len() - arms;
+                ExprTask::BuildMatch { pos, arm_has_guard } => {
+                    let expr_count: usize =
+                        arm_has_guard.iter().map(|&g| if g { 2 } else { 1 }).sum();
+                    let e_start = self.expr_stack.len() - expr_count;
+                    let arm_exprs: Vec<ExprId> = self.expr_stack.drain(e_start..).collect();
+                    let p_start = self.pat_stack.len() - arm_has_guard.len();
                     let pats: Vec<PatId> = self.pat_stack.drain(p_start..).collect();
                     let scrutinee = self.expr_stack.pop().expect("match scrutinee");
-                    let pairs: Vec<(PatId, ExprId)> = pats.into_iter().zip(bodies).collect();
-                    let (as_start, as_len) = self.ir.push_pat_expr_slice(&pairs);
+                    let mut expr_iter = arm_exprs.into_iter();
+                    let mut match_arms = Vec::with_capacity(arm_has_guard.len());
+                    for (pat, has_guard) in pats.into_iter().zip(arm_has_guard) {
+                        let guard = if has_guard {
+                            Some(expr_iter.next().expect("match guard"))
+                        } else {
+                            None
+                        };
+                        let body = expr_iter.next().expect("match body");
+                        match_arms.push(MatchArm { pat, guard, body });
+                    }
+                    let (as_start, as_len) = self.ir.push_match_arm_slice(&match_arms);
                     self.expr_stack.push(self.ir.push_expr(
                         ExprNode::Match {
                             scrutinee,
@@ -3873,20 +3950,52 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     let Some((scrutinee, arms)) = rest.split_first() else {
                         return Err(Diagnostic::new("match needs a value to match on", pos));
                     };
-                    if arms.is_empty() || !arms.len().is_multiple_of(2) {
+                    if arms.is_empty() {
                         return Err(Diagnostic::new(
                             "match takes a value, then pattern and result pairs",
                             pos,
                         ));
                     }
-                    stack.push(ExprTask::BuildMatch {
-                        pos,
-                        arms: arms.len() / 2,
-                    });
-                    for &[pat_item, body_item] in arms.as_chunks::<2>().0.iter().rev() {
+                    let mut parsed_arms: Vec<(Item<'s>, Option<Item<'s>>, Item<'s>)> = Vec::new();
+                    let mut i = 0;
+                    while i < arms.len() {
+                        let pat_item = arms[i];
+                        if i + 1 >= arms.len() {
+                            return Err(Diagnostic::new(
+                                "match arm is missing a result expression",
+                                pat_item.node.pos,
+                            ));
+                        }
+                        if is_when(&arms[i + 1]) {
+                            let when_pos = arms[i + 1].node.pos;
+                            if i + 2 >= arms.len() {
+                                return Err(Diagnostic::new(
+                                    "match `:when` guard is missing a condition expression",
+                                    when_pos,
+                                ));
+                            }
+                            if i + 3 >= arms.len() {
+                                return Err(Diagnostic::new(
+                                    "match `:when` arm is missing a result expression",
+                                    when_pos,
+                                ));
+                            }
+                            parsed_arms.push((pat_item, Some(arms[i + 2]), arms[i + 3]));
+                            i += 4;
+                        } else {
+                            parsed_arms.push((pat_item, None, arms[i + 1]));
+                            i += 2;
+                        }
+                    }
+                    let arm_has_guard: Vec<bool> =
+                        parsed_arms.iter().map(|(_, g, _)| g.is_some()).collect();
+                    stack.push(ExprTask::BuildMatch { pos, arm_has_guard });
+                    for (pat_item, guard_item, body_item) in parsed_arms.into_iter().rev() {
                         stack.push(ExprTask::ArmStart {
                             pat_item,
+                            guard_item,
                             body_item,
+                            allow_or: true,
                         });
                     }
                     stack.push(ExprTask::Visit(*scrutinee));
@@ -3920,7 +4029,9 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     for &[pat_item, body_item] in arms.as_chunks::<2>().0.iter().rev() {
                         stack.push(ExprTask::ArmStart {
                             pat_item,
+                            guard_item: None,
                             body_item,
+                            allow_or: true,
                         });
                     }
                     stack.push(ExprTask::Visit(*expr));

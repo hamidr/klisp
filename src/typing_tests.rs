@@ -925,7 +925,11 @@ fn given_deep_forms_in_ir_when_inferred_on_256kib_stack_then_succeeds() {
             }
             for _ in 0..depth {
                 let pat = ir.push_pat(PatNode::Wild, pos);
-                let (arms_start, arms_len) = ir.push_pat_expr_slice(&[(pat, cur)]);
+                let (arms_start, arms_len) = ir.push_match_arm_slice(&[crate::ir::MatchArm {
+                    pat,
+                    guard: None,
+                    body: cur,
+                }]);
                 let scrut = ir.push_expr(ExprNode::Int(0), pos);
                 cur = ir.push_expr(
                     ExprNode::Match {

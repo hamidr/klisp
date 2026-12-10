@@ -53,6 +53,8 @@ mod ir_tests;
 mod lower_tests;
 #[cfg(test)]
 mod macro_tests;
+#[cfg(test)]
+mod match_guard_or_tests;
 #[cfg(all(test, any(feature = "modules", feature = "include")))]
 mod module_tests;
 #[cfg(test)]

@@ -14,14 +14,14 @@ use std::sync::Arc;
 
 pub(super) struct SigSchemeBuild {
     pub(super) scheme: Scheme,
-pub(super) row_vars: Vec<u32>,
+    pub(super) row_vars: Vec<u32>,
 }
 
 pub(super) struct SigRigidBuild {
     pub(super) params: Vec<TypeId>,
     pub(super) ret: TypeId,
     pub(super) effects: EffectRowId,
-pub(super) rigid_rows: Vec<u32>,
+    pub(super) rigid_rows: Vec<u32>,
 }
 
 enum SigMode<'a> {
@@ -634,8 +634,19 @@ fn collect_free_refs_ir(
                     scrutinee,
                     arms_start,
                     arms_len,
+                } => {
+                    for arm in ir.match_arm_slice(arms_start, arms_len).iter().rev() {
+                        stack.push(Task::ExitScope);
+                        stack.push(Task::Expr(arm.body));
+                        if let Some(guard) = arm.guard {
+                            stack.push(Task::Expr(guard));
+                        }
+                        stack.push(Task::BindPat(arm.pat));
+                        stack.push(Task::EnterScope);
+                    }
+                    stack.push(Task::Expr(scrutinee));
                 }
-                | ExprNode::Recover {
+                ExprNode::Recover {
                     body: scrutinee,
                     arms_start,
                     arms_len,
@@ -746,7 +757,7 @@ fn collect_pat_bound_ir(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolO
                 stack.push(a);
             }
             PatNode::Some(inner) => stack.push(inner),
-            PatNode::Tuple { start, len } => {
+            PatNode::Tuple { start, len } | PatNode::Or { start, len } => {
                 for &p in ir.pat_slice(start, len).iter().rev() {
                     stack.push(p);
                 }
@@ -760,6 +771,10 @@ fn collect_pat_bound_ir(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolO
                 payload: Some(inner),
                 ..
             } => stack.push(inner),
+            PatNode::As(name, origin, inner) => {
+                out.push((name, origin));
+                stack.push(inner);
+            }
             _ => {}
         }
     }
