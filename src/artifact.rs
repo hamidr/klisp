@@ -19,7 +19,7 @@ use crate::value::{Children, Key};
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
 };
-use crate::{CompiledFn, Dialect};
+use crate::{CompiledFn, Diagnostic, Dialect};
 use clojure_reader::parse::{Node, NodeKind};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -52,6 +52,85 @@ impl fmt::Display for ArtifactError {
 }
 
 impl std::error::Error for ArtifactError {}
+
+/// Metadata extracted from a serialized [`CompiledFn`] artifact without
+/// decoding bytecode chunks or enforcing the current artifact version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactFallbackInfo {
+    /// Macro-free expanded klisp source recorded in the artifact.
+    pub expanded: String,
+    /// Boundary signature recorded in the artifact.
+    pub signature: Signature,
+    /// Host IO commands declared by the artifact.
+    pub commands: Vec<CommandSig>,
+    /// Host pipe sources declared by the artifact.
+    pub pipe_sources: Vec<CommandSig>,
+    /// Pure host functions declared by the artifact.
+    pub host_pure_fns: Vec<CommandSig>,
+}
+
+/// Error returned by [`recompile_artifact`] and [`recompile_artifact_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ArtifactRecompileError {
+    /// Failed to parse or decode fallback metadata from the artifact text.
+    Artifact(ArtifactError),
+    /// A command, pipe source, or pure host function required by the artifact
+    /// is missing from the target [`Dialect`].
+    MissingCapability { kind: &'static str, name: String },
+    /// A command, pipe source, or pure host function in the target [`Dialect`]
+    /// has a different [`CommandSig`] than recorded in the artifact.
+    CapabilityMismatch {
+        kind: &'static str,
+        name: String,
+        expected: Box<CommandSig>,
+        found: Box<CommandSig>,
+    },
+    /// Recompiling `:expanded` against the target [`Dialect`] failed.
+    Compile(Diagnostic),
+    /// Recompiling `:expanded` produced a different [`Signature`] than stored
+    /// in the artifact.
+    SignatureMismatch {
+        stored: Box<Signature>,
+        recompiled: Box<Signature>,
+    },
+}
+
+impl fmt::Display for ArtifactRecompileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArtifactRecompileError::Artifact(err) => write!(f, "{err}"),
+            ArtifactRecompileError::MissingCapability { kind, name } => {
+                write!(f, "missing {kind} `{name}` in dialect")
+            }
+            ArtifactRecompileError::CapabilityMismatch {
+                kind,
+                name,
+                expected,
+                found,
+            } => write!(
+                f,
+                "{kind} `{name}` signature mismatch: artifact recorded {expected:?}, dialect has {found:?}"
+            ),
+            ArtifactRecompileError::Compile(diag) => {
+                write!(f, "artifact recompilation failed: {}", diag.message)
+            }
+            ArtifactRecompileError::SignatureMismatch { stored, recompiled } => write!(
+                f,
+                "recompiled signature `{recompiled}` does not match stored signature `{stored}`"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactRecompileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ArtifactRecompileError::Artifact(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     let mut out = String::new();
@@ -1858,6 +1937,123 @@ pub fn artifact_expanded_text_with(
     decode_str_field(pairs, "expanded")
 }
 
+/// Extracts the macro-free `:expanded` source, `:signature`, and recorded host
+/// capability tables (`:commands`, `:pipe_sources`, `:host_pure_fns`) from a
+/// serialized [`CompiledFn`] artifact regardless of its `:version` number.
+///
+/// Hosts can call this when [`CompiledFn::from_artifact_text`] or
+/// [`CompiledFn::from_artifact_text_with_dialect`] returns
+/// [`ArtifactError::UnsupportedVersion`] and either pass the artifact to
+/// [`recompile_artifact_with`] or inspect its required capabilities directly.
+///
+/// See [`artifact_expanded_text`] for the plain-text origin-tag caveat when
+/// re-declaring `:expanded`.
+pub fn artifact_fallback_info(text: &str) -> Result<ArtifactFallbackInfo, ArtifactError> {
+    artifact_fallback_info_with(text, SourceLimits::default())
+}
+
+/// Extracts [`ArtifactFallbackInfo`] from a serialized [`CompiledFn`] artifact
+/// under custom [`SourceLimits`], regardless of its `:version` number.
+///
+/// See [`artifact_expanded_text`] for the plain-text origin-tag caveat when
+/// re-declaring `:expanded`.
+pub fn artifact_fallback_info_with(
+    text: &str,
+    limits: SourceLimits,
+) -> Result<ArtifactFallbackInfo, ArtifactError> {
+    let root = parse_single_root(text, limits)?;
+    let pairs = root_map(&root)?;
+    let _ver = decode_int_field(pairs, "version")?;
+    let expanded = decode_str_field(pairs, "expanded")?;
+    let signature = decode_signature(pairs)?;
+    let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
+    let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
+    let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
+    Ok(ArtifactFallbackInfo {
+        expanded,
+        signature,
+        commands,
+        pipe_sources,
+        host_pure_fns,
+    })
+}
+
+/// Recompiles a serialized [`CompiledFn`] artifact against `dialect` using
+/// default [`SourceLimits`].
+///
+/// Extracts [`ArtifactFallbackInfo`] regardless of `:version`, verifies up
+/// front that `dialect` provides every recorded command, pipe source, and pure
+/// host function with an identical [`CommandSig`], compiles `:expanded`
+/// against a prelude-free clone of `dialect` with user macros forbidden, and
+/// fails closed with [`ArtifactRecompileError::SignatureMismatch`] if the
+/// recompiled [`Signature`] differs from the stored `:signature`.
+pub fn recompile_artifact(
+    dialect: &Dialect,
+    name: &str,
+    text: &str,
+) -> Result<CompiledFn, ArtifactRecompileError> {
+    recompile_artifact_with(dialect, name, text, SourceLimits::default())
+}
+
+/// Recompiles a serialized [`CompiledFn`] artifact against `dialect` under
+/// custom [`SourceLimits`].
+///
+/// See [`recompile_artifact`] for the capability validation, prelude
+/// stripping, and fail-closed signature check guarantees.
+pub fn recompile_artifact_with(
+    dialect: &Dialect,
+    name: &str,
+    text: &str,
+    limits: SourceLimits,
+) -> Result<CompiledFn, ArtifactRecompileError> {
+    let info =
+        artifact_fallback_info_with(text, limits).map_err(ArtifactRecompileError::Artifact)?;
+    validate_capabilities("command", &info.commands, dialect.commands())?;
+    validate_capabilities("pipe source", &info.pipe_sources, dialect.pipe_sources())?;
+    validate_capabilities(
+        "pure host function",
+        &info.host_pure_fns,
+        dialect.pure_fns(),
+    )?;
+    let recompile_dialect = dialect
+        .without_preludes()
+        .forbid_user_macros(true)
+        .with_source_limits(limits);
+    let compiled = crate::declare_with(&recompile_dialect, name, &info.expanded)
+        .map_err(ArtifactRecompileError::Compile)?;
+    if compiled.signature() != &info.signature {
+        return Err(ArtifactRecompileError::SignatureMismatch {
+            stored: Box::new(info.signature),
+            recompiled: Box::new(compiled.signature().clone()),
+        });
+    }
+    Ok(compiled)
+}
+
+fn validate_capabilities(
+    kind: &'static str,
+    required: &[CommandSig],
+    provided: &[CommandSig],
+) -> Result<(), ArtifactRecompileError> {
+    for expected in required {
+        let Some(found) = provided.iter().find(|sig| sig.name == expected.name) else {
+            return Err(ArtifactRecompileError::MissingCapability {
+                kind,
+                name: expected.name.clone(),
+            });
+        };
+        if found != expected {
+            return Err(ArtifactRecompileError::CapabilityMismatch {
+                kind,
+                name: expected.name.clone(),
+                expected: Box::new(expected.clone()),
+                found: Box::new(found.clone()),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn fn_from_text(text: &str, limits: SourceLimits) -> Result<CompiledFn, ArtifactError> {
     fn_from_text_with_dialect(None, text, limits)
 }
@@ -1875,6 +2071,45 @@ pub(crate) fn fn_from_text_with_dialect(
     }
     let name = decode_str_field(pairs, "name")?;
     let expanded = decode_str_field(pairs, "expanded")?;
+    let signature = decode_signature(pairs)?;
+    let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
+    let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
+    let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
+    let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
+
+    let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
+        .map_err(|_| ArtifactError::InvalidFormat("invalid :entry_chunk".to_string()))?;
+    let Some(Node {
+        kind: NodeKind::Vector(chunk_nodes, _),
+        ..
+    }) = find_field(pairs, "chunks")
+    else {
+        return Err(ArtifactError::InvalidFormat(
+            "missing vector :chunks".to_string(),
+        ));
+    };
+    let mut chunks = Vec::with_capacity(chunk_nodes.len());
+    for cn in chunk_nodes {
+        chunks.push(decode_chunk(cn)?);
+    }
+    verify_chunks(&chunks, entry_chunk, &host_pure_fns)?;
+
+    let program = Program::from_bytecode(
+        Arc::from(name.as_str()),
+        Arc::new(chunks),
+        entry_chunk,
+        commands,
+        pipe_sources,
+    )
+    .with_host_pure(host_pure_fns, host_pure_handlers);
+    Ok(CompiledFn {
+        program,
+        signature,
+        expanded,
+    })
+}
+
+fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> {
     let Some(Node {
         kind: NodeKind::Map(sig_pairs, _),
         ..
@@ -1946,90 +2181,32 @@ pub(crate) fn fn_from_text_with_dialect(
         }
         None => Effects::default(),
     };
-
-    let commands = {
-        let mut cmds = Vec::new();
-        if let Some(Node {
-            kind: NodeKind::Vector(cmd_nodes, _),
-            ..
-        }) = find_field(pairs, "commands")
-        {
-            for cn in cmd_nodes {
-                cmds.push(decode_cmd_sig(cn, "command")?);
-            }
-        }
-        cmds
-    };
-
-    let pipe_sources = {
-        let mut srcs = Vec::new();
-        if let Some(Node {
-            kind: NodeKind::Vector(src_nodes, _),
-            ..
-        }) = find_field(pairs, "pipe_sources")
-        {
-            for sn in src_nodes {
-                srcs.push(decode_cmd_sig(sn, "pipe source")?);
-            }
-        }
-        srcs
-    };
-
-    let host_pure_fns = decode_host_pure_fns(pairs)?;
-    let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
-
-    let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
-        .map_err(|_| ArtifactError::InvalidFormat("invalid :entry_chunk".to_string()))?;
-    let Some(Node {
-        kind: NodeKind::Vector(chunk_nodes, _),
-        ..
-    }) = find_field(pairs, "chunks")
-    else {
-        return Err(ArtifactError::InvalidFormat(
-            "missing vector :chunks".to_string(),
-        ));
-    };
-    let mut chunks = Vec::with_capacity(chunk_nodes.len());
-    for cn in chunk_nodes {
-        chunks.push(decode_chunk(cn)?);
-    }
-    verify_chunks(&chunks, entry_chunk, &host_pure_fns)?;
-
-    let program = Program::from_bytecode(
-        Arc::from(name.as_str()),
-        Arc::new(chunks),
-        entry_chunk,
-        commands,
-        pipe_sources,
-    )
-    .with_host_pure(host_pure_fns, host_pure_handlers);
-    let signature = Signature {
+    Ok(Signature {
         params,
         ret,
         ret_optional,
         effects,
-    };
-    Ok(CompiledFn {
-        program,
-        signature,
-        expanded,
     })
 }
 
-fn decode_host_pure_fns(pairs: &[(Node, Node)]) -> Result<Vec<CommandSig>, ArtifactError> {
-    let Some(field) = find_field(pairs, "host_pure_fns") else {
+fn decode_cmd_sig_list(
+    pairs: &[(Node, Node)],
+    field_name: &str,
+    kind: &str,
+) -> Result<Vec<CommandSig>, ArtifactError> {
+    let Some(field) = find_field(pairs, field_name) else {
         return Ok(Vec::new());
     };
-    let NodeKind::Vector(pf_nodes, _) = &field.kind else {
-        return Err(ArtifactError::InvalidFormat(
-            ":host_pure_fns must be a vector".to_string(),
-        ));
+    let NodeKind::Vector(nodes, _) = &field.kind else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            ":{field_name} must be a vector"
+        )));
     };
-    let mut pfs = Vec::with_capacity(pf_nodes.len());
-    for pn in pf_nodes {
-        pfs.push(decode_cmd_sig(pn, "pure host function")?);
+    let mut sigs = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        sigs.push(decode_cmd_sig(node, kind)?);
     }
-    Ok(pfs)
+    Ok(sigs)
 }
 
 fn bind_host_pure_handlers(
@@ -5192,5 +5369,319 @@ mod record_artifact_tests {
         };
         assert!(matches!(decoded_pipe.0.head(), PipeHead::Zip(..)));
         assert_eq!(decoded_pipe.0.stage_count(), 1);
+    }
+
+    fn effectful_test_dialect() -> Dialect {
+        let cmd_sig = CommandSig::new(
+            "db/write",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        );
+        let src_sig = CommandSig::new(
+            "events/nums",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        );
+        let pure_sig = CommandSig::new(
+            "math/scale",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        );
+        Dialect::new()
+            .command(cmd_sig)
+            .pipe_source(src_sig)
+            .pure_fn(
+                pure_sig,
+                |args: &[Value], ctx: &mut crate::HostCallContext<'_>| {
+                    ctx.charge_fuel(1)?;
+                    match args {
+                        [Value::Int(n)] => Ok(Value::Int(n * 10)),
+                        _ => Err(crate::HostPureError::new("expected int")),
+                    }
+                },
+            )
+    }
+
+    fn run_effectful_workflow(func: &CompiledFn, input: i64) -> Value {
+        let limits = crate::ChainLimits::unbounded(crate::DEFAULT_FUEL);
+        let args = [Value::Int(input)];
+        let mut journal = Journal::new();
+        loop {
+            match func.step(&args, &journal, &limits).result.expect("step ok") {
+                crate::StepResult::Done(val) => return val,
+                crate::StepResult::Command { command, .. } => {
+                    assert_eq!(command.name, "db/write");
+                    let Value::Int(v) = command.args[0] else {
+                        panic!("expected int arg to db/write");
+                    };
+                    journal.push(command.name, command.args, Value::Int(v + 1));
+                }
+                crate::StepResult::Pipe { terminal, .. } => {
+                    let PipeTerminal::Collect(pipe) = &terminal else {
+                        panic!("expected PipeTerminal::Collect, got {terminal:?}");
+                    };
+                    let PipeHead::Source { name, args: sargs } = pipe.head() else {
+                        panic!("expected PipeHead::Source");
+                    };
+                    assert_eq!(name.as_ref(), "events/nums");
+                    let Value::Int(v) = sargs[0] else {
+                        panic!("expected int arg to events/nums");
+                    };
+                    let jcmd = terminal.to_journal_command();
+                    journal.push(
+                        jcmd.name,
+                        jcmd.args,
+                        Value::list(vec![Value::Int(v), Value::Int(v + 2)]),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn given_stale_version_effectful_artifact_when_recompiled_then_matches_original_execution() {
+        let dialect = effectful_test_dialect();
+        let src =
+            "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
+        let orig = crate::declare_with(&dialect, "workflow", src).expect("declare workflow");
+        let artifact = orig.to_artifact_text();
+        let stale = artifact.replacen("{:version 3 ", "{:version 99 ", 1);
+
+        assert_eq!(
+            CompiledFn::from_artifact_text_with_dialect(&dialect, &stale).unwrap_err(),
+            ArtifactError::UnsupportedVersion(99)
+        );
+
+        let info = artifact_fallback_info_with(&stale, SourceLimits::default())
+            .expect("extract fallback info");
+        assert_eq!(info.expanded, orig.expanded());
+        assert_eq!(&info.signature, orig.signature());
+        assert_eq!(info.commands, dialect.commands());
+        assert_eq!(info.pipe_sources, dialect.pipe_sources());
+        assert_eq!(info.host_pure_fns, dialect.pure_fns());
+        assert_eq!(
+            artifact_fallback_info(&stale).expect("default limits"),
+            info
+        );
+
+        let recompiled =
+            recompile_artifact_with(&dialect, "workflow", &stale, SourceLimits::default())
+                .expect("recompile stale effectful artifact");
+        assert_eq!(recompiled.signature(), orig.signature());
+        assert_eq!(
+            run_effectful_workflow(&recompiled, 4),
+            run_effectful_workflow(&orig, 4)
+        );
+        assert_eq!(
+            run_effectful_workflow(&recompiled, 4),
+            Value::list(vec![Value::Int(41), Value::Int(43)])
+        );
+    }
+
+    #[test]
+    fn given_missing_capability_when_recompiling_artifact_then_fails_with_missing_capability() {
+        let dialect = effectful_test_dialect();
+        let src =
+            "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
+        let stale = crate::declare_with(&dialect, "workflow", src)
+            .expect("declare")
+            .to_artifact_text()
+            .replacen("{:version 3 ", "{:version 99 ", 1);
+
+        let no_cmd = Dialect::new()
+            .pipe_source(dialect.pipe_sources()[0].clone())
+            .pure_fn(
+                dialect.pure_fns()[0].clone(),
+                |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| Ok(args[0].clone()),
+            );
+        assert_eq!(
+            recompile_artifact(&no_cmd, "workflow", &stale).unwrap_err(),
+            ArtifactRecompileError::MissingCapability {
+                kind: "command",
+                name: "db/write".to_string(),
+            }
+        );
+
+        let no_pipe = Dialect::new()
+            .command(dialect.commands()[0].clone())
+            .pure_fn(
+                dialect.pure_fns()[0].clone(),
+                |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| Ok(args[0].clone()),
+            );
+        assert_eq!(
+            recompile_artifact(&no_pipe, "workflow", &stale).unwrap_err(),
+            ArtifactRecompileError::MissingCapability {
+                kind: "pipe source",
+                name: "events/nums".to_string(),
+            }
+        );
+
+        let no_pure = Dialect::new()
+            .command(dialect.commands()[0].clone())
+            .pipe_source(dialect.pipe_sources()[0].clone());
+        assert_eq!(
+            recompile_artifact(&no_pure, "workflow", &stale).unwrap_err(),
+            ArtifactRecompileError::MissingCapability {
+                kind: "pure host function",
+                name: "math/scale".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn given_mismatched_capability_signature_when_recompiling_artifact_then_fails_with_mismatch() {
+        let dialect = effectful_test_dialect();
+        let src =
+            "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
+        let stale = crate::declare_with(&dialect, "workflow", src)
+            .expect("declare")
+            .to_artifact_text()
+            .replacen("{:version 3 ", "{:version 99 ", 1);
+
+        let wrong_cmd = CommandSig::new(
+            "db/write",
+            vec![CommandType::Scalar(BoundaryType::Text)],
+            CommandType::Scalar(BoundaryType::Int),
+        );
+        let d_bad_cmd = Dialect::new()
+            .command(wrong_cmd.clone())
+            .pipe_source(dialect.pipe_sources()[0].clone())
+            .pure_fn(
+                dialect.pure_fns()[0].clone(),
+                |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| Ok(args[0].clone()),
+            );
+        assert_eq!(
+            recompile_artifact(&d_bad_cmd, "workflow", &stale).unwrap_err(),
+            ArtifactRecompileError::CapabilityMismatch {
+                kind: "command",
+                name: "db/write".to_string(),
+                expected: Box::new(dialect.commands()[0].clone()),
+                found: Box::new(wrong_cmd),
+            }
+        );
+
+        let wrong_pipe = CommandSig::new(
+            "events/nums",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Text),
+        );
+        let d_bad_pipe = Dialect::new()
+            .command(dialect.commands()[0].clone())
+            .pipe_source(wrong_pipe.clone())
+            .pure_fn(
+                dialect.pure_fns()[0].clone(),
+                |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| Ok(args[0].clone()),
+            );
+        assert_eq!(
+            recompile_artifact(&d_bad_pipe, "workflow", &stale).unwrap_err(),
+            ArtifactRecompileError::CapabilityMismatch {
+                kind: "pipe source",
+                name: "events/nums".to_string(),
+                expected: Box::new(dialect.pipe_sources()[0].clone()),
+                found: Box::new(wrong_pipe),
+            }
+        );
+
+        let wrong_pure = CommandSig::new(
+            "math/scale",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Text),
+        );
+        let d_bad_pure = Dialect::new()
+            .command(dialect.commands()[0].clone())
+            .pipe_source(dialect.pipe_sources()[0].clone())
+            .pure_fn(
+                wrong_pure.clone(),
+                |_args: &[Value], _ctx: &mut crate::HostCallContext<'_>| Ok(Value::text("x")),
+            );
+        assert_eq!(
+            recompile_artifact(&d_bad_pure, "workflow", &stale).unwrap_err(),
+            ArtifactRecompileError::CapabilityMismatch {
+                kind: "pure host function",
+                name: "math/scale".to_string(),
+                expected: Box::new(dialect.pure_fns()[0].clone()),
+                found: Box::new(wrong_pure),
+            }
+        );
+    }
+
+    #[test]
+    fn given_drifted_stored_signature_when_recompiling_artifact_then_fails_closed() {
+        let orig = crate::declare("inc", "(fn [^int x] (+ x 1))").expect("declare");
+        let drifted = orig
+            .to_artifact_text()
+            .replacen("{:version 3 ", "{:version 99 ", 1)
+            .replacen(":ret \"int\"", ":ret \"text\"", 1);
+
+        let err = recompile_artifact(&Dialect::new(), "inc", &drifted).unwrap_err();
+        match err {
+            ArtifactRecompileError::SignatureMismatch { stored, recompiled } => {
+                assert_eq!(stored.ret, BoundaryType::Text);
+                assert_eq!(recompiled.as_ref(), orig.signature());
+            }
+            other => panic!("expected SignatureMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn given_edited_prelude_when_recompiling_artifact_then_preludes_are_stripped() {
+        let old_dialect = Dialect::new().prelude("(defsyntax bump ([?x] (+ ?x 1)))");
+        let orig = crate::declare_with(&old_dialect, "f", "(fn [^int x] (bump x))")
+            .expect("declare with old prelude");
+        let stale = orig
+            .to_artifact_text()
+            .replacen("{:version 3 ", "{:version 99 ", 1);
+
+        let new_dialect = Dialect::new().prelude("(defsyntax + ([?a ?b] \"broken\"))");
+        let recompiled =
+            recompile_artifact(&new_dialect, "f", &stale).expect("preludes stripped on recompile");
+        let limits = crate::Limits::unbounded(crate::DEFAULT_FUEL);
+        assert_eq!(
+            recompiled.call(&[Value::Int(5)], &limits).result.unwrap(),
+            Value::Int(6)
+        );
+    }
+
+    #[test]
+    fn given_user_macro_in_expanded_when_recompiling_then_refused() {
+        let orig = crate::declare("f", "(fn [^int x] (+ x 1))").expect("declare");
+        let tampered = orig
+            .to_artifact_text()
+            .replacen("{:version 3 ", "{:version 99 ", 1)
+            .replacen("(+ x 1)", "(do (defsyntax m ([?a] ?a)) (m (+ x 1)))", 1);
+        assert!(matches!(
+            recompile_artifact(&Dialect::new(), "f", &tampered).unwrap_err(),
+            ArtifactRecompileError::Compile(_)
+        ));
+    }
+
+    #[test]
+    fn given_invalid_or_oversized_artifact_when_reading_fallback_info_then_returns_artifact_error()
+    {
+        assert_eq!(
+            artifact_fallback_info(r#"{:version 1 :expanded "(fn [] 1)"}"#).unwrap_err(),
+            ArtifactError::InvalidFormat("missing map :signature".to_string())
+        );
+        assert_eq!(
+            artifact_fallback_info(
+                r#"{:version 1 :expanded "(fn [] 1)" :signature {:params [] :ret "int" :ret_optional false} :commands "bad"}"#
+            )
+            .unwrap_err(),
+            ArtifactError::InvalidFormat(":commands must be a vector".to_string())
+        );
+        let tiny = SourceLimits {
+            max_bytes: 8,
+            ..SourceLimits::default()
+        };
+        assert_eq!(
+            recompile_artifact_with(
+                &Dialect::new(),
+                "f",
+                r#"{:version 1 :expanded "(fn [] 1)"}"#,
+                tiny
+            )
+            .unwrap_err(),
+            ArtifactRecompileError::Artifact(ArtifactError::TooLarge)
+        );
     }
 }

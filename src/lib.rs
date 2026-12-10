@@ -74,7 +74,11 @@ mod value_eq_tests;
 #[cfg(test)]
 mod value_text_tests;
 
-pub use artifact::{artifact_expanded_text, artifact_expanded_text_with, ArtifactError};
+pub use artifact::{
+    artifact_expanded_text, artifact_expanded_text_with, artifact_fallback_info,
+    artifact_fallback_info_with, recompile_artifact, recompile_artifact_with, ArtifactError,
+    ArtifactFallbackInfo, ArtifactRecompileError,
+};
 pub use ast::Pos;
 pub use budget::{
     Budget, BudgetExceeded, Limits, Unlimited, CANCEL_POLL_STEPS, DEFAULT_FUEL, DEFAULT_MAX_DEPTH,
@@ -345,6 +349,26 @@ impl Dialect {
     /// Returns the registered macro prelude sources in registration order.
     pub fn preludes(&self) -> &[String] {
         &self.preludes
+    }
+
+    pub(crate) fn without_preludes(&self) -> Self {
+        Self {
+            source_limits: self.source_limits,
+            type_limits: self.type_limits,
+            compile_budget: self.compile_budget.clone(),
+            commands: Arc::clone(&self.commands),
+            pipe_sources: Arc::clone(&self.pipe_sources),
+            pure_fns: Arc::clone(&self.pure_fns),
+            pure_fn_handlers: Arc::clone(&self.pure_fn_handlers),
+            preludes: Vec::new(),
+            compiled_preludes: macros::PreludeCache::default(),
+            expansion_limits: self.expansion_limits,
+            forbid_user_macros: self.forbid_user_macros,
+            #[cfg(feature = "include")]
+            loader: None,
+            reserved_names: self.reserved_names.clone(),
+            contract: self.contract.clone(),
+        }
     }
 
     /// Parses every registered prelude source (respecting [`Dialect::source_limits`])
