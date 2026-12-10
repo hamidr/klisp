@@ -20,6 +20,29 @@ application. For full type signatures and rustdoc comments, run
   recurse, and remain polymorphic; `name` must infer a valid host `Signature`.
   Compile-time `Diagnostic.source` and runtime `CallError::Body { source }`
   both report `name`, the offending `helper_name`, or an `include` target.
+- `declare_with_resolver(dialect, options, name, source, resolver) -> Result<ResolvedFn, Diagnostic>`
+  (`modules` feature): compile a single target function `name` while resolving
+  free-symbol helper dependencies on demand via
+  `resolver: FnMut(&str) -> Result<Option<String>, String>`. Each free symbol
+  (excluding locals, builtins, registered commands/pipe sources, `name` itself,
+  and already-resolved helpers) is queried at most once: `Ok(Some(src))` pulls
+  the helper into the compilation unit, `Ok(None)` caches the miss so type
+  checking reports `unknown symbol`, and `Err(msg)` aborts with a `Diagnostic`
+  whose `Diagnostic.source` is `None` when referenced by `name` or
+  `Some(helper_name)` when referenced by a helper. Individual source units are
+  bounded by `dialect.source_limits().max_bytes`, while the combined closure is
+  configured with `ResolverOptions` (`Default`: `allow_cycles = true`,
+  `max_total_bytes = 16 * DEFAULT_MAX_SOURCE_BYTES`, `max_helpers = 256`;
+  builders `with_allow_cycles(bool)`, `with_max_total_bytes(usize)`,
+  `with_max_helpers(usize)`). With `with_allow_cycles(false)`, multi-function
+  cycles fail with `cyclic function dependency: a -> b -> a` (`Diagnostic.source`
+  set to `None` when the cycle starts at `name` or `Some(first_helper)`
+  otherwise) while self-recursion remains allowed. Returns `ResolvedFn {
+  compiled: CompiledFn, direct_deps: Vec<String>, transitive_deps: Vec<String>
+  }` with deterministically sorted dependency lists (`transitive_deps` includes
+  `direct_deps`). Compile-time diagnostics in any source unit preserve its
+  `Diagnostic.source` (`name`, `helper_name`, or `include` target) and local
+  `(line, col)` position.
 
 ## Language names
 
@@ -61,7 +84,8 @@ limits. Builder methods:
   query with `Dialect::type_limits()`).
 - `with_compile_budget(Arc<dyn Budget + Send + Sync>)`: charge compiler arena
   allocations (`IrArena` and `TypeArena`) during `declare_with`,
-  `declare_module`, `declare_with_helpers`, and `free_symbols` to a host
+  `declare_module`, `declare_with_helpers`, `declare_with_resolver`, and
+  `free_symbols` to a host
   `Budget` synchronously on the calling thread, releasing all charged bytes
   before the call returns (both on success and on error; query with
   `Dialect::compile_budget()`). Unset by default for zero accounting overhead.
@@ -77,8 +101,9 @@ limits. Builder methods:
   `DEFAULT_MAX_EXPANSION_NODES`).
 - `forbid_user_macros(bool)` (`macros`): reject `defsyntax` in user source while
   still allowing host preludes.
-- `reserve_names(names)`: `declare_with`, `declare_module` (`modules`), and
-  `declare_with_helpers` (`modules`) refuse source that defines one of `names`
+- `reserve_names(names)`: `declare_with`, `declare_module` (`modules`),
+  `declare_with_helpers` (`modules`), and `declare_with_resolver` (`modules`)
+  refuse source that defines one of `names`
   (the top-level `name` or `helper_name`, a module `def`, `defsyntax`,
   `deftype`, `defdata` type or `Type/Variant` constructor) or binds one as a local (`let`, `loop`, `fn`
   parameter, `match` or `recover` pattern, in any pattern shape and wherever
@@ -134,8 +159,8 @@ Unoptimized and sanitizer builds need larger frames:
 - **ASan/UBSan builds:** `4x` (`256 KiB`, `KLISP_MIN_STACK_ASAN_MULTIPLIER = 4`;
   measured Release+ASan peak `48 KiB`, Debug+ASan peak `96 KiB`).
 
-Each level of callback re-entry (a loader, cancel, or budget callback that
-re-enters klisp on the same thread) needs another stack slice of that size.
+Each level of callback re-entry (a loader, resolver, cancel, or budget callback
+that re-enters klisp on the same thread) needs another stack slice of that size.
 Raising `SourceLimits::max_nesting` beyond `DEFAULT_MAX_NESTING` deepens source
 parsing in `clojure-reader` and voids this bound.
 
@@ -218,9 +243,10 @@ or query language):
   (`source: Option<String>`, settable with `Diagnostic::with_source`), plus
   offset framing helpers (`with_base_pos`, `render_with_base`) so host parsers
   can map klisp spans back to the outer document. `source` is `Some(...)` for
-  errors in `declare_with_helpers`, `declare_module`, and `include`d files in
-  `declare_with` / `free_symbols`, and `None` for single-source main-body
-  errors.
+  errors in `declare_with_helpers`, `declare_with_resolver` (except resolver
+  errors or cycles originating in the target function itself), `declare_module`,
+  and `include`d files in `declare_with` / `free_symbols`, and `None` for
+  single-source main-body errors.
 
 ## Spec suite for hosts (`klisp-spec`)
 

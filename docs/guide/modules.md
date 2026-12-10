@@ -56,6 +56,57 @@ let out = compiled.call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
 assert_eq!(out.result.unwrap(), Value::Int(10));
 ```
 
+## On-demand transitive helper resolution (`declare_with_resolver`)
+
+When a host catalog holds many functions, `declare_with_resolver` (`modules`
+feature) resolves only the helpers transitively referenced by `name` in a
+single iterative pass without double-parsing:
+
+- The callback `resolver: FnMut(&str) -> Result<Option<String>, String>` is
+  queried at most once per free symbol (skipping locals, builtins, registered
+  commands/pipe sources, `name` itself, and already-resolved helpers).
+  `Ok(Some(src))` pulls that helper into the compilation unit, `Ok(None)`
+  caches the miss (reporting `unknown symbol`), and `Err(msg)` aborts with
+  `Diagnostic.source` set to `None` when referenced by `name` or
+  `Some(helper_name)` when referenced by a helper.
+- Individual sources stay bounded by `SourceLimits::max_bytes`, while closure
+  policies live on `ResolverOptions` (`with_allow_cycles`,
+  `with_max_total_bytes`, `with_max_helpers`; defaults: `allow_cycles = true`,
+  `max_total_bytes = 16 * DEFAULT_MAX_SOURCE_BYTES`, `max_helpers = 256`).
+- Returns `ResolvedFn { compiled, direct_deps, transitive_deps }` with
+  deterministically sorted helper names (`transitive_deps` includes
+  `direct_deps`).
+
+```rust
+use klisp::{declare_with_resolver, Dialect, Limits, ResolverOptions, Value, DEFAULT_FUEL};
+use std::collections::BTreeMap;
+
+let catalog = BTreeMap::from([
+    ("step_a", "(fn [x] (step_b (+ x 1)))"),
+    ("step_b", "(fn [x] (* (id x) 2))"),
+    ("id", "(fn [x] x)"),
+    ("unused", "(fn [x] (+ x 99))"),
+]);
+
+let options = ResolverOptions::default().with_allow_cycles(false);
+let resolved = declare_with_resolver(
+    &Dialect::new(),
+    &options,
+    "entry",
+    "(fn ^int [^int n] (step_a n))",
+    |sym| Ok(catalog.get(sym).map(|src| (*src).to_string())),
+)
+.expect("valid transitive resolution");
+
+assert_eq!(resolved.direct_deps, vec!["step_a"]);
+assert_eq!(resolved.transitive_deps, vec!["id", "step_a", "step_b"]);
+
+let out = resolved
+    .compiled
+    .call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap(), Value::Int(10));
+```
+
 ## Sharing code with `include` and `fs-loader`
 
 - `include`: enables `(include "name")` via a host-supplied loader callback
