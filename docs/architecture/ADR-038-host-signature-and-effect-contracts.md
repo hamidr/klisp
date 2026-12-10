@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Accept an optional host SignatureContract at declare time to unify parameters, return, and effects directly
-depends_on: [ADR-019, ADR-022, ADR-027, ADR-032]
+depends_on: [ADR-019, ADR-022, ADR-027, ADR-029, ADR-032, ADR-036]
 supersedes: []
 superseded_by: []
 ---
@@ -14,7 +14,7 @@ superseded_by: []
 
 ## Context
 
-When a host compiles a single function with `declare_with` (`src/lib.rs:823`),
+When a host compiles a single function with `declare_with` (`src/lib.rs:861`),
 `klisp` infers its `Signature` bottom-up without knowing the host's expected
 parameter shapes, return type, or allowed effects. Hosts that enforce role
 contracts either inject synthetic `defsyntax` type-unification shims or reject
@@ -38,7 +38,7 @@ fragile prelude hacks and loses source-precise type errors.
 Pass condition: `klisp` provides a `SignatureContract` builder (covering
 optional parameter constraints including `OpenRecord` and `Pipe`, optional
 return constraint, and allowed/required `io` and `fail` effect policies)
-usable via `declare_with_contract` (or `Dialect::with_contract`). The typer
+usable via `Dialect::with_contract(SignatureContract)`. The typer
 unifies the function's inferred type and effect row against the contract during
 inference so violations report the exact offending expression's `Pos`, and
 record/open-record parameter constraints infer without synthetic prelude shims.
@@ -59,13 +59,18 @@ role-shape checks with first-class type-checker contracts.
      `Allow`, or allowed failure types), and `pipes` (`Forbid`, `Allow`).
 2. **Typer unification.** Pass `Option<&SignatureContract>` into the typer
    (`src/typer.rs`). Unify parameter constraints with the function's parameter
-   type variables before or alongside checking the body so accessing `(:entity
-   ev)` in a trigger unifies with `int` directly and flags `(+ (:event ev) 1)`
-   at the `+` expression instead of at `(trigger ...)`.
-3. **Composable entry point.** Keep `declare_with` unchanged (no contract) and
-   expose `declare_with_contract(&dialect, &contract, name, source)` (or a
-   `Dialect` / options builder that composes with `declare_with_helpers` and
-   ADR-036's `declare_with_resolver`).
+   type variables before checking the body so accessing `(:entity ev)` in a
+   trigger unifies with `int` directly and flags `(+ (:event ev) 1)` at the
+   `+` expression instead of at `(trigger ...)`. For `OpenRecord` parameter
+   contracts, standard row unification (`Type::Record(base_fields,
+   Some(row_var))`) ensures the final `Signature` always includes the
+   contract's base fields plus any additional fields read by the body.
+3. **Attachment on `Dialect` and target-only scoping.** Add
+   `Dialect::with_contract(SignatureContract)` (and `Dialect::contract() ->
+   Option<&SignatureContract>`). `declare_with`, `declare_with_helpers`, and
+   ADR-036's `declare_with_resolver` automatically enforce the contract on the
+   target function `name` only (never on helpers, which remain polymorphic).
+   `declare_module` ignores single-target contracts (documented explicitly).
 4. **Effect row diagnostics.** Check `EffectPolicy` after effect-row
    generalization and emit structured `Diagnostic`s naming the disallowed
    effect (`io` or unhandled `fail T`).
@@ -79,6 +84,12 @@ role-shape checks with first-class type-checker contracts.
 - Keeping synthetic `defsyntax` unification shims in host preludes: brittle
   when user parameters use destructuring patterns (`{:keys [...]}`), leaks
   synthetic names into error messages, and cannot express `Require` on `! {io}`.
+- Separate `declare_with_contract` / `declare_with_helpers_and_contract` /
+  `declare_with_resolver_and_contract` entry points: triples the compilation
+  API surface when `Dialect` is already cheap to clone (`Arc`-backed) per role.
+- Stripping unread `OpenRecord` contract base fields from the final
+  `Signature`: requires separate accessed-field tracking in `typer.rs` and
+  skips runtime argument validation on unread base fields.
 
 ## Consequences
 
@@ -104,12 +115,3 @@ role-shape checks with first-class type-checker contracts.
   non-compliant ones with actionable `Diagnostic` messages.
 - G3 Full gates: `scripts/gates.sh` passes, including
   `scripts/callgraph-gate.sh`.
-
-## Open questions
-
-- Should `SignatureContract` live on `Dialect` (`Dialect::with_contract`) or
-  as a separate argument to `declare_with_contract` (since a host like `knot`
-  uses one base `Dialect` with 13 different role contracts)?
-- How should open-record parameter contracts interact with a body that never
-  reads one of the required base fields: should the final `Signature` always
-  include the contract's base fields, or only the fields the body read?
