@@ -200,6 +200,18 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
         }
         out.push(']');
     }
+    if !f.meta.is_empty() {
+        out.push_str(" :meta {");
+        for (i, (k, v)) in f.meta.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_str(&mut out, k);
+            out.push(' ');
+            write_const_value(&mut out, v);
+        }
+        out.push('}');
+    }
     out.push_str(" :entry_chunk ");
     out.push_str(&f.program.entry_chunk.to_string());
     out.push_str(" :chunks [");
@@ -2083,6 +2095,7 @@ pub(crate) fn fn_from_text_with_dialect(
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
     let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
     let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
+    let meta = decode_meta_field(pairs)?;
 
     let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
         .map_err(|_| ArtifactError::InvalidFormat("invalid :entry_chunk".to_string()))?;
@@ -2113,7 +2126,44 @@ pub(crate) fn fn_from_text_with_dialect(
         program,
         signature,
         expanded,
+        meta,
     })
+}
+
+fn decode_meta_field(pairs: &[(Node, Node)]) -> Result<BTreeMap<String, Value>, ArtifactError> {
+    let Some(node) = find_field(pairs, "meta") else {
+        return Ok(BTreeMap::new());
+    };
+    let NodeKind::Map(entries, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            ":meta must be a map".to_string(),
+        ));
+    };
+    let mut meta = BTreeMap::new();
+    for (k_node, v_node) in entries {
+        let key = match &k_node.kind {
+            NodeKind::Str(s) => decode_esc(s)?,
+            NodeKind::Key(k) => k.strip_prefix(':').unwrap_or(k).to_string(),
+            _ => {
+                return Err(ArtifactError::InvalidFormat(
+                    ":meta keys must be strings or keywords".to_string(),
+                ));
+            }
+        };
+        if key.is_empty() {
+            return Err(ArtifactError::InvalidFormat(
+                ":meta key cannot be empty".to_string(),
+            ));
+        }
+        if meta.contains_key(&key) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "duplicate :meta key `{key}`"
+            )));
+        }
+        let val = decode_const_value(v_node)?;
+        meta.insert(key, val);
+    }
+    Ok(meta)
 }
 
 fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> {
@@ -4851,6 +4901,7 @@ mod record_artifact_tests {
                 effects: Effects::default(),
             },
             expanded: "(fn [] 0)".to_string(),
+            meta: BTreeMap::new(),
         };
 
         let text = fn_to_text(&compiled);
@@ -4980,6 +5031,7 @@ mod record_artifact_tests {
                 effects: Effects::default(),
             },
             expanded: "(fn [] \"ok\")".to_string(),
+            meta: BTreeMap::new(),
         };
 
         let text = fn_to_text(&compiled);
@@ -5180,6 +5232,7 @@ mod record_artifact_tests {
                 effects: Effects::default(),
             },
             expanded: "(fn [x] x)".to_string(),
+            meta: BTreeMap::new(),
         };
 
         let text = fn_to_text(&func);

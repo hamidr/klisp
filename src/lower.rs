@@ -13,6 +13,7 @@ use crate::ir::{
 };
 use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
 use crate::types::TypeArena;
+use crate::value::{Key, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -120,6 +121,7 @@ pub(crate) struct LoweredForm {
     pub(crate) ir: IrArena,
     pub(crate) root: LambdaId,
     pub(crate) free_symbols: BTreeSet<String>,
+    pub(crate) meta: BTreeMap<String, Value>,
 }
 
 static NO_RESERVED_NAMES: BTreeSet<String> = BTreeSet::new();
@@ -183,6 +185,7 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "partial",
     "syntax/text",
     "syntax/line",
+    "syntax/meta",
     #[cfg(feature = "modules")]
     "def",
     #[cfg(feature = "modules")]
@@ -2609,6 +2612,227 @@ fn syntax_literal_form(children: &[Syntax], pos: Pos, ir: &mut IrArena) -> Res<O
     Ok(Some(ir.push_expr(node, pos)))
 }
 
+enum MetaTask<'a> {
+    Visit(&'a Syntax),
+    BuildList(usize),
+    BuildRecord(Vec<Arc<str>>),
+    BuildMap(Vec<Key>),
+}
+
+fn is_syntax_meta_form(node: &Syntax) -> bool {
+    let SyntaxKind::List(children) = &node.kind else {
+        return false;
+    };
+    matches!(
+        children.first().map(|n| &n.kind),
+        Some(SyntaxKind::Symbol(head)) if head.as_ref() == "syntax/meta"
+    )
+}
+
+fn extract_top_level_meta(node: &Syntax) -> Res<(&Syntax, BTreeMap<String, Value>)> {
+    if !is_syntax_meta_form(node) {
+        return Ok((node, BTreeMap::new()));
+    }
+    let SyntaxKind::List(children) = &node.kind else {
+        unreachable!();
+    };
+    let [_, meta_node, body_node] = children.as_slice() else {
+        return Err(Diagnostic::new(
+            format!(
+                "`syntax/meta` expects 2 arguments (a literal map and a function form), found {}",
+                children.len() - 1
+            ),
+            node.pos,
+        ));
+    };
+    let SyntaxKind::Map(entries) = &meta_node.kind else {
+        return Err(Diagnostic::new(
+            "first argument to `syntax/meta` must be a literal map `{:key value ...}`",
+            meta_node.pos,
+        ));
+    };
+    if is_syntax_meta_form(body_node) {
+        return Err(Diagnostic::new(
+            "nested `syntax/meta` is not allowed",
+            body_node.pos,
+        ));
+    }
+    let meta = parse_meta_map(entries)?;
+    Ok((body_node, meta))
+}
+
+fn parse_meta_map(entries: &[(Syntax, Syntax)]) -> Res<BTreeMap<String, Value>> {
+    let mut meta = BTreeMap::new();
+    for (k, v) in entries {
+        let SyntaxKind::Key(raw) = &k.kind else {
+            return Err(Diagnostic::new(
+                "`syntax/meta` keys must be keywords such as `:class`",
+                k.pos,
+            ));
+        };
+        let key = keyword_name(raw, k.pos)?;
+        if meta.contains_key(key.as_ref()) {
+            return Err(Diagnostic::new(
+                format!("duplicate `syntax/meta` key `:{key}`"),
+                k.pos,
+            ));
+        }
+        let val = eval_meta_literal(v)?;
+        meta.insert(key.to_string(), val);
+    }
+    Ok(meta)
+}
+
+fn eval_meta_scalar_key(node: &Syntax) -> Res<Key> {
+    match &node.kind {
+        SyntaxKind::Int(n) => Ok(Key::Int(*n)),
+        SyntaxKind::Bool(b) => Ok(Key::Bool(*b)),
+        SyntaxKind::Char(c) => Ok(Key::Char(*c)),
+        SyntaxKind::Str(s) => Ok(Key::Text(Arc::clone(s))),
+        SyntaxKind::Key(raw) => Ok(Key::Text(keyword_name(raw, node.pos)?)),
+        _ => Err(Diagnostic::new(
+            "`syntax/meta` map/set keys must be scalar literals",
+            node.pos,
+        )),
+    }
+}
+
+fn push_meta_map_tasks<'a>(
+    entries: &'a [(Syntax, Syntax)],
+    pos: Pos,
+    stack: &mut Vec<MetaTask<'a>>,
+    vals: &mut Vec<Value>,
+) -> Res<()> {
+    if entries.is_empty() {
+        vals.push(Value::map([]));
+        return Ok(());
+    }
+    let any_key = entries
+        .iter()
+        .any(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)));
+    let all_keys = entries
+        .iter()
+        .all(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)));
+    if any_key && !all_keys {
+        return Err(Diagnostic::new(
+            "cannot mix `:keyword` and non-keyword keys in a map/record literal",
+            pos,
+        ));
+    }
+    if all_keys {
+        let mut seen = BTreeSet::new();
+        let mut keys = Vec::with_capacity(entries.len());
+        for (k, _) in entries {
+            let SyntaxKind::Key(raw) = &k.kind else {
+                unreachable!();
+            };
+            let field = keyword_name(raw, k.pos)?;
+            if !seen.insert(Arc::clone(&field)) {
+                return Err(Diagnostic::new(
+                    format!("duplicate record field `:{field}` in `syntax/meta`"),
+                    k.pos,
+                ));
+            }
+            keys.push(field);
+        }
+        stack.push(MetaTask::BuildRecord(keys));
+    } else {
+        let mut seen = BTreeSet::new();
+        let mut keys = Vec::with_capacity(entries.len());
+        for (k, _) in entries {
+            let key = eval_meta_scalar_key(k)?;
+            if !seen.insert(key.clone()) {
+                return Err(Diagnostic::new("duplicate map key in `syntax/meta`", k.pos));
+            }
+            keys.push(key);
+        }
+        stack.push(MetaTask::BuildMap(keys));
+    }
+    for (_, v) in entries.iter().rev() {
+        stack.push(MetaTask::Visit(v));
+    }
+    Ok(())
+}
+
+fn eval_meta_literal(root: &Syntax) -> Res<Value> {
+    let mut stack = vec![MetaTask::Visit(root)];
+    let mut vals: Vec<Value> = Vec::new();
+    while let Some(task) = stack.pop() {
+        match task {
+            MetaTask::Visit(node) => match &node.kind {
+                SyntaxKind::Int(n) => vals.push(Value::Int(*n)),
+                SyntaxKind::Float(x) => {
+                    if x.is_nan() {
+                        return Err(Diagnostic::new(
+                            "NaN is not a valid `syntax/meta` literal",
+                            node.pos,
+                        ));
+                    }
+                    vals.push(Value::Float(*x));
+                }
+                SyntaxKind::Bool(b) => vals.push(Value::Bool(*b)),
+                SyntaxKind::Char(c) => vals.push(Value::Char(*c)),
+                SyntaxKind::Str(s) => vals.push(Value::Text(Arc::clone(s))),
+                SyntaxKind::Key(raw) => vals.push(Value::Text(keyword_name(raw, node.pos)?)),
+                SyntaxKind::Nil => vals.push(Value::nil()),
+                SyntaxKind::Unit => vals.push(Value::Unit),
+                SyntaxKind::Vector(items) => {
+                    stack.push(MetaTask::BuildList(items.len()));
+                    for item in items.iter().rev() {
+                        stack.push(MetaTask::Visit(item));
+                    }
+                }
+                SyntaxKind::Quote(inner) => match &inner.kind {
+                    SyntaxKind::List(items) => {
+                        stack.push(MetaTask::BuildList(items.len()));
+                        for item in items.iter().rev() {
+                            stack.push(MetaTask::Visit(item));
+                        }
+                    }
+                    _ => {
+                        return Err(Diagnostic::new(
+                            "only literal lists may be quoted inside `syntax/meta`",
+                            node.pos,
+                        ));
+                    }
+                },
+                SyntaxKind::Set(items) => {
+                    let mut keys = Vec::with_capacity(items.len());
+                    for item in items {
+                        keys.push(eval_meta_scalar_key(item)?);
+                    }
+                    vals.push(Value::set(keys));
+                }
+                SyntaxKind::Map(entries) => {
+                    push_meta_map_tasks(entries, node.pos, &mut stack, &mut vals)?;
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        "`syntax/meta` values must be compile-time literals",
+                        node.pos,
+                    ));
+                }
+            },
+            MetaTask::BuildList(len) => {
+                let start = vals.len() - len;
+                let items = vals.split_off(start);
+                vals.push(Value::list(items));
+            }
+            MetaTask::BuildRecord(keys) => {
+                let start = vals.len() - keys.len();
+                let items = vals.split_off(start);
+                vals.push(Value::record(keys.into_iter().zip(items).collect()));
+            }
+            MetaTask::BuildMap(keys) => {
+                let start = vals.len() - keys.len();
+                let items = vals.split_off(start);
+                vals.push(Value::map(keys.into_iter().zip(items)));
+            }
+        }
+    }
+    Ok(vals.pop().expect("meta literal value"))
+}
+
 enum ExprTask<'a> {
     Visit(Item<'a>),
     TruncateLocals(usize),
@@ -3803,6 +4027,12 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         {
             match head.as_ref() {
                 "fn" => return self.push_lambda_tasks(pos, rest, true, stack),
+                "syntax/meta" => {
+                    return Err(Diagnostic::new(
+                        "`syntax/meta` is only allowed at the top level of a function declaration",
+                        pos,
+                    ));
+                }
                 "let" => {
                     let [bindings, body_items @ ..] = rest else {
                         return Err(Diagnostic::new(
@@ -4184,12 +4414,13 @@ fn lower_form_to_ir_in(
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<LoweredForm> {
     let mut ir = IrArena::with_small_cap();
-    let (root, free_symbols) =
+    let (root, free_symbols, meta) =
         lower_form_into_ir_inner(node, aliases, reserved, permissive, &mut ir, budget)?;
     Ok(LoweredForm {
         ir,
         root,
         free_symbols,
+        meta,
     })
 }
 
@@ -4200,7 +4431,8 @@ fn lower_form_into_ir_inner(
     permissive: bool,
     ir: &mut IrArena,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Res<(LambdaId, BTreeSet<String>)> {
+) -> Res<(LambdaId, BTreeSet<String>, BTreeMap<String, Value>)> {
+    let (node, meta) = extract_top_level_meta(node)?;
     let SyntaxKind::List(children) = &node.kind else {
         return Err(Diagnostic::new(NO_FN, node.pos));
     };
@@ -4249,6 +4481,7 @@ fn lower_form_into_ir_inner(
             Ok((
                 lower.root_lambda.expect("root lambda"),
                 lower.free_symbols.unwrap_or_default(),
+                meta,
             ))
         }
         "defn" | "defn-" | "def" => {
@@ -4305,7 +4538,7 @@ pub(crate) fn lower_form_into_ir(
     ir: &mut IrArena,
 ) -> Res<LambdaId> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
-    let (root, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, &mut none)?;
+    let (root, _, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, &mut none)?;
     Ok(root)
 }
 
@@ -4316,9 +4549,9 @@ pub(crate) fn lower_form_into_ir_with_budget(
     reserved: Reservation<'_>,
     ir: &mut IrArena,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Res<LambdaId> {
-    let (root, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, budget)?;
-    Ok(root)
+) -> Res<(LambdaId, BTreeMap<String, Value>)> {
+    let (root, _, meta) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, budget)?;
+    Ok((root, meta))
 }
 
 #[cfg(test)]

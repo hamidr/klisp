@@ -64,6 +64,8 @@ mod reserve_tests;
 #[cfg(test)]
 mod stored_text_tests;
 #[cfg(test)]
+mod syntax_meta_tests;
+#[cfg(test)]
 mod testkit;
 #[cfg(test)]
 mod type_arena_tests;
@@ -507,12 +509,14 @@ pub(crate) struct Core {
     pub(crate) root: ir::LambdaId,
     pub(crate) inferred: typer::Inferred,
     pub(crate) expanded: String,
+    pub(crate) meta: std::collections::BTreeMap<String, Value>,
 }
 
 pub(crate) struct Compiled {
     pub(crate) program: Program,
     pub(crate) signature: Signature,
     pub(crate) expanded: String,
+    pub(crate) meta: std::collections::BTreeMap<String, Value>,
 }
 
 #[cfg(test)]
@@ -682,6 +686,7 @@ fn compile_core_with_budget(
         root: lowered.root,
         inferred,
         expanded,
+        meta: lowered.meta,
     })
 }
 
@@ -702,6 +707,7 @@ pub(crate) fn compile_with(
         program: core.program,
         signature,
         expanded: core.expanded,
+        meta: core.meta,
     })
 }
 
@@ -711,6 +717,7 @@ pub struct CompiledFn {
     program: Program,
     signature: Signature,
     expanded: String,
+    meta: std::collections::BTreeMap<String, Value>,
 }
 
 /// Runtime error returned when evaluating a [`CompiledFn`].
@@ -769,7 +776,7 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
 
 /// Every special form this build reads by name instead of calling: the
 /// expression forms (`fn`, `let`, `loop`, `recur`, `if`, `cond`, `match`,
-/// `and`, `or`, `partial`, `syntax/text`, `syntax/line`) and the top-level
+/// `and`, `or`, `partial`, `syntax/text`, `syntax/line`, `syntax/meta`) and the top-level
 /// forms the enabled Cargo features compile in (`def` with `modules`,
 /// `deftype` and `defdata` with `modules` or `include`, `include` with
 /// `include`, `defsyntax` with `macros`).
@@ -913,6 +920,7 @@ pub fn declare_with(dialect: &Dialect, name: &str, source: &str) -> Result<Compi
         program: c.program,
         signature: c.signature,
         expanded: c.expanded,
+        meta: c.meta,
     })
 }
 
@@ -925,6 +933,14 @@ impl CompiledFn {
     /// Returns the inferred boundary type signature of the function.
     pub fn signature(&self) -> &Signature {
         &self.signature
+    }
+
+    /// Returns compile-time metadata attached to this function via
+    /// `(syntax/meta {:key value ...} (fn ...))`.
+    ///
+    /// Returns an empty map when no `syntax/meta` wrapper was present.
+    pub fn meta(&self) -> &std::collections::BTreeMap<String, Value> {
+        &self.meta
     }
 
     /// Returns the definition as macro-free klisp source.

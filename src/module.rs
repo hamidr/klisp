@@ -1320,6 +1320,7 @@ fn compile_collected(
     let mut lowered_defs = Vec::with_capacity(raw_forms.len());
     let mut def_sources = Vec::with_capacity(raw_forms.len());
     let mut expanded_texts = BTreeMap::new();
+    let mut def_metas = BTreeMap::new();
     for raw in raw_forms {
         let written_at = raw.form.pos;
         let (def_name, expanded_body, reserve_pos) = if let Some(def_name) = raw.pre_named {
@@ -1359,7 +1360,7 @@ fn compile_collected(
             )
             .with_source(raw.source_name.as_str()));
         }
-        let lam_id = lower::lower_form_into_ir_with_budget(
+        let (lam_id, meta) = lower::lower_form_into_ir_with_budget(
             &expanded_body,
             &type_aliases,
             reservation,
@@ -1396,6 +1397,7 @@ fn compile_collected(
             }
         }
         expanded_texts.insert(Arc::clone(&def_name), syntax::format_syntax(&expanded_body));
+        def_metas.insert(Arc::clone(&def_name), meta);
         lowered_defs.push((def_name, lam_id));
         def_sources.push(Some(Arc::from(raw.source_name.as_str())));
     }
@@ -1464,6 +1466,7 @@ fn compile_collected(
         ) {
             Ok(sig) => {
                 let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
+                let meta = def_metas.remove(&def_name).unwrap_or_default();
                 let program = Program {
                     name: Arc::clone(&def_name),
                     commands: dialect.commands.clone(),
@@ -1480,6 +1483,7 @@ fn compile_collected(
                         program,
                         signature: sig,
                         expanded,
+                        meta,
                     },
                 );
             }

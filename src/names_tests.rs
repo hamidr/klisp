@@ -83,6 +83,7 @@ fn given_any_build_when_listing_special_forms_then_the_expression_forms_are_list
         "partial",
         "syntax/text",
         "syntax/line",
+        "syntax/meta",
     ] {
         assert!(forms.contains(name), "{name} missing from {forms:?}");
     }
