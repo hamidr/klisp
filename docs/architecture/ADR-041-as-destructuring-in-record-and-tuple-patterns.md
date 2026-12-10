@@ -1,7 +1,7 @@
 ---
 id: ADR-041
 title: Unified :as destructuring in record and tuple patterns
-status: implementing
+status: implemented
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Add :as whole-value binding to record and tuple destructuring patterns across fn, let, loop, and match
@@ -105,6 +105,6 @@ pattern.
 
 - [x] T1 Add `PatNode::As` (`src/ir.rs`), `:as` parsing and validation in record/tuple patterns (`src/lower.rs`, including `reserve_names` and duplicate-binder checks), typing and exhaustiveness (`src/typer.rs`, `src/typer/exhaustiveness.rs`), `PatRuleNode::As` bytecode/VM/artifact codecs (`src/bytecode.rs`, `src/eval.rs`, `src/artifact.rs`), and unit tests
 - [x] T2 Add `klisp-spec` cases verifying record/tuple `:as` across `fn`/`let`/`loop`/`match` and refusals, and update `docs/guide/language.md` (after: T1)
-- [ ] G1 Run `klisp-spec` verifying `{:keys [a b] :as r}`, `{:a x :as r}`, `[a b :as p]`, nested `:as`, and refusals (after: T2)
-- [ ] G2 Run artifact round-trip test verifying `match` with `:as` round-trips through `to_artifact_text` / `from_artifact_text` (after: T2)
-- [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-041 (after: T2)
+- [x] G1 Run `klisp-spec` verifying `{:keys [a b] :as r}`, `{:a x :as r}`, `[a b :as p]`, nested `:as`, and refusals (after: T2)
+- [x] G2 Run artifact round-trip test verifying `match` with `:as` round-trips through `to_artifact_text` / `from_artifact_text` (after: T2)
+- [x] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-041 (after: T2)
