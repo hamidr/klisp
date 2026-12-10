@@ -28,6 +28,8 @@ mod types;
 mod value;
 
 #[cfg(test)]
+mod anon_fn_tests;
+#[cfg(test)]
 mod as_pat_tests;
 #[cfg(test)]
 mod builtin_tests;

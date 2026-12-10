@@ -371,7 +371,7 @@ pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diag
 pub(crate) enum SymbolOrigin {
     #[default]
     User,
-Module,
+    Module,
     Prelude,
 }
 
@@ -1413,6 +1413,76 @@ enum NodeExit {
         pos: Pos,
         span: Range<usize>,
     },
+    AnonFn {
+        pos: Pos,
+        span: Range<usize>,
+    },
+}
+
+const MAX_ANON_FN_ARITY: usize = 16;
+
+fn parse_anon_fn_placeholder(sym: &str, pos: Pos) -> Result<usize, Diagnostic> {
+    if sym == "%" {
+        return Ok(1);
+    }
+    let rest = &sym[1..];
+    let valid_digits = !rest.is_empty()
+        && matches!(rest.as_bytes()[0], b'1'..=b'9')
+        && rest.bytes().all(|b| b.is_ascii_digit());
+    if valid_digits {
+        if let Ok(idx) = rest.parse::<usize>() {
+            if idx <= MAX_ANON_FN_ARITY {
+                return Ok(idx);
+            }
+        }
+    }
+    Err(Diagnostic::new(
+        format!("invalid #fn placeholder `{sym}`: expected `%` or `%1`..`%{MAX_ANON_FN_ARITY}`"),
+        pos,
+    ))
+}
+
+fn rewrite_anon_fn_placeholders(body: &mut Syntax) -> Result<usize, Diagnostic> {
+    let mut max_arity = 0usize;
+    let mut stack: Vec<&mut Syntax> = vec![body];
+    while let Some(node) = stack.pop() {
+        let pos = node.pos;
+        match &mut node.kind {
+            SyntaxKind::Symbol(sym) if sym.starts_with('%') => {
+                let idx = parse_anon_fn_placeholder(sym, pos)?;
+                *sym = Arc::from(format!("__arg{idx}"));
+                max_arity = max_arity.max(idx);
+            }
+            SyntaxKind::Quote(_) => {}
+            SyntaxKind::List(items) | SyntaxKind::Vector(items) | SyntaxKind::Set(items) => {
+                stack.extend(items.iter_mut().rev());
+            }
+            SyntaxKind::Map(entries) => {
+                for (k, v) in entries.iter_mut().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(max_arity)
+}
+
+fn build_anon_fn(mut body: Syntax, pos: Pos) -> Result<SyntaxKind, Diagnostic> {
+    let arity = rewrite_anon_fn_placeholders(&mut body)?;
+    let mut params = Vec::with_capacity(arity);
+    for idx in 1..=arity {
+        params.push(Syntax::new(
+            SyntaxKind::Symbol(Arc::from(format!("__arg{idx}"))),
+            pos,
+        ));
+    }
+    Ok(SyntaxKind::List(vec![
+        Syntax::new(SyntaxKind::Symbol(Arc::from("fn")), pos),
+        Syntax::new(SyntaxKind::Vector(params), pos),
+        body,
+    ]))
 }
 
 fn drain_walk_nodes<'e>(walk: &mut Traversal<Node<'e>, NodeExit>) {
@@ -1430,6 +1500,7 @@ fn drain_walk_nodes<'e>(walk: &mut Traversal<Node<'e>, NodeExit>) {
 fn from_node(root: Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnostic> {
     let mut walk: Traversal<Node<'_>, NodeExit> = Traversal::with_capacity(16);
     let mut built: Vec<Syntax> = Vec::with_capacity(16);
+    let mut anon_fn_depth: usize = 0;
     walk.enter(root);
     while let Some(event) = walk.next() {
         match event {
@@ -1532,6 +1603,24 @@ fn from_node(root: Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnosti
                             None
                         }
                     }
+                    NodeKind::Tagged("fn", _, _) => {
+                        if anon_fn_depth > 0 {
+                            free_nodes([node]);
+                            drain_walk_nodes(&mut walk);
+                            return Err(Diagnostic::new("nested #fn is not allowed", pos));
+                        }
+                        if let NodeKind::Tagged(_, _, inner) =
+                            std::mem::replace(&mut node.kind, NodeKind::Nil)
+                        {
+                            anon_fn_depth += 1;
+                            walk.exit(NodeExit::AnonFn {
+                                pos,
+                                span: start..end,
+                            });
+                            walk.enter(*inner);
+                        }
+                        None
+                    }
                     NodeKind::Tagged(_, _, _) => {
                         free_nodes([node]);
                         Some(SyntaxKind::Unsupported)
@@ -1560,6 +1649,18 @@ fn from_node(root: Node<'_>, quotes: &[QuotePrefix]) -> Result<Syntax, Diagnosti
                     }
                     NodeExit::Map { pairs, pos, span } => {
                         (SyntaxKind::Map(drain_pairs(&mut built, pairs)), pos, span)
+                    }
+                    NodeExit::AnonFn { pos, span } => {
+                        anon_fn_depth -= 1;
+                        let body = built.pop().expect("anon fn body");
+                        let kind = match build_anon_fn(body, pos) {
+                            Ok(kind) => kind,
+                            Err(diag) => {
+                                drain_walk_nodes(&mut walk);
+                                return Err(diag);
+                            }
+                        };
+                        (kind, pos, span)
                     }
                 };
                 let start = span.start;

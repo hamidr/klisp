@@ -94,7 +94,7 @@ short callbacks concise while staying 100% valid EDN.
 
 ## Tasks
 
-- [ ] T1 Implement iterative `#fn` desugaring in `src/syntax.rs` (handling `NodeKind::Tagged("fn", _, inner)` with `NodeExit::AnonFn`, rejecting nested `#fn`, scanning and rewriting `%` / `%1`..`%16` to `__arg1`..`__argN` iteratively while skipping quoted subtrees, rejecting `%0` / `> 16` / `%foo` with clear `Diagnostic`s, emitting `(fn [__arg1 ... __argN] body)`), and add unit tests including `CompiledFn::expanded()` and artifact/recompile round-trip.
+- [x] T1 Implement iterative `#fn` desugaring in `src/syntax.rs` (handling `NodeKind::Tagged("fn", _, inner)` with `NodeExit::AnonFn`, rejecting nested `#fn`, scanning and rewriting `%` / `%1`..`%16` to `__arg1`..`__argN` iteratively while skipping quoted subtrees, rejecting `%0` / `> 16` / `%foo` with clear `Diagnostic`s, emitting `(fn [__arg1 ... __argN] body)`), and add unit tests including `CompiledFn::expanded()` and artifact/recompile round-trip.
 - [ ] T2 Add `klisp-spec` cases verifying `#fn (+ % 1)`, `#fn (+ %1 %2)`, `#fn 42` (0-arity), `#fn` with `map`/`filter`/`fold`/`pipe/map`, `%` + `%1` together, and refusals for nested `#fn`, `%0`, `%17`, and `%foo`, and document `#fn` in `docs/guide/language.md`.
 - [ ] G1 Verify `klisp-spec` shorthand lambda cases and refusals pass.
 - [ ] G2 Verify `CompiledFn::expanded()` emits standard `(fn [...] ...)` and round-trips through artifacts and `recompile_artifact`.
