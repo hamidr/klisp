@@ -24,7 +24,8 @@ application. For full type signatures and rustdoc comments, run
   (`modules` feature): compile a single target function `name` while resolving
   free-symbol helper dependencies on demand via
   `resolver: FnMut(&str) -> Result<Option<String>, String>`. Each free symbol
-  (excluding locals, builtins, registered commands/pipe sources, `name` itself,
+  (excluding locals, builtins, registered commands, pipe sources, pure host
+  functions, `name` itself,
   and already-resolved helpers) is queried at most once: `Ok(Some(src))` pulls
   the helper into the compilation unit, `Ok(None)` caches the miss so type
   checking reports `unknown symbol`, and `Err(msg)` aborts with a `Diagnostic`
@@ -56,7 +57,7 @@ application. For full type signatures and rustdoc comments, run
   declaration under `dialect`. Enforces `source_limits`, `expansion_limits`,
   `forbid_user_macros`, and `loader` (`include`) while skipping
   `reserve_names`. Excludes locals, special forms, `builtin_names()`,
-  registered commands, pipe sources, in-scope `defdata` constructors
+  registered commands, pipe sources, pure host functions, in-scope `defdata` constructors
   (`include`), unevaluated `syntax/text` / `syntax/line` forms, and
   prelude-origin macro symbols, while tolerating unresolved external type hints
   and variant patterns and keeping self-recursive calls raw.
@@ -92,6 +93,28 @@ limits. Builder methods:
 - `command(CommandSig)` (`io`): register an IO command callable from klisp
   functions, introducing the `io` effect.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
+- `pure_fn(CommandSig, F)` / `pure_fn_arc(CommandSig, Arc<dyn HostPureFn>)` /
+  `pure_fns() -> &[CommandSig]`: register a pure, deterministic Rust function
+  callable synchronously from `CompiledFn::call` without introducing the `io`
+  or `fail` effect (`Effects::is_pure()` stays true). `HostPureFn` requires
+  `Send + Sync` (implemented for any
+  `Fn(&[Value], &mut HostCallContext<'_>) -> Result<Value, HostPureError> + Send + Sync`).
+  `CommandSig` rules match `command` (`OpenRecord` and `Any` allowed in
+  parameter positions, rejected in return position; `Pipe` rejected
+  everywhere), and registered names support first-class value position and
+  `partial`. Each call passes a `HostCallContext` with
+  `charge_fuel(u64) -> Result<(), HostFuelExhausted>`, `fuel_remaining()`,
+  `budget() -> &dyn Budget`, and `is_cancelled() -> bool`. Returning
+  `HostPureError` maps to `CallError::Body` (not catchable by `recover`; hosts
+  wanting recoverable errors return `Option` or a `defdata` tagged union),
+  while `HostFuelExhausted` and `BudgetExceeded` convert via `From` into
+  `CallError::Fuel` and `CallError::Memory`. Return values are always validated
+  iteratively against the declared return `CommandType` in both debug and
+  release builds, returning `CallError::Body` on mismatch. **Determinism and
+  stack-safety contract:** registered `HostPureFn` implementations sit on the
+  same trust boundary as `with_loader` and `Budget`; they must be pure and
+  deterministic and must not recurse unboundedly on the caller's 64 KiB thread
+  stack.
 - `prelude(source)` / `with_core_prelude()` / `with_standard_prelude()`
   (`macros`) and `with_module_prelude()` (`modules`): register `defsyntax`
   preludes. `with_standard_prelude()` registers only the slices matching
@@ -159,8 +182,9 @@ Unoptimized and sanitizer builds need larger frames:
 - **ASan/UBSan builds:** `4x` (`256 KiB`, `KLISP_MIN_STACK_ASAN_MULTIPLIER = 4`;
   measured Release+ASan peak `48 KiB`, Debug+ASan peak `96 KiB`).
 
-Each level of callback re-entry (a loader, resolver, cancel, or budget callback
-that re-enters klisp on the same thread) needs another stack slice of that size.
+Each level of callback re-entry (a loader, resolver, cancel, budget, or pure
+host function callback that re-enters klisp on the same thread) needs another
+stack slice of that size.
 Raising `SourceLimits::max_nesting` beyond `DEFAULT_MAX_NESTING` deepens source
 parsing in `clojure-reader` and voids this bound.
 
@@ -211,10 +235,67 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
 - `CompiledFn::to_artifact_text() -> String`
 - `CompiledFn::from_artifact_text(text) -> Result<CompiledFn, ArtifactError>`
 - `CompiledFn::from_artifact_text_with(text, limits) -> Result<CompiledFn, ArtifactError>`
+- `CompiledFn::from_artifact_text_with_dialect(dialect, text) -> Result<CompiledFn, ArtifactError>`
+- `CompiledFn::from_artifact_text_with_dialect_and_limits(dialect, text, limits) -> Result<CompiledFn, ArtifactError>`
 - `artifact_expanded_text(text)` / `artifact_expanded_text_with(text, limits)`:
   extract the embedded macro-free expanded source from an artifact without
   decoding bytecode, allowing hosts to recompile stored artifacts across
   bytecode format upgrades.
+
+Artifacts omit `:host_pure_fns` when empty (preserving backwards compatibility
+with existing v3 artifacts) and serialize the required pure host function
+signatures when non-empty. Loading an artifact that references pure host
+functions with `from_artifact_text` or `from_artifact_text_with` fails with
+`ArtifactError::InvalidFormat`; use `from_artifact_text_with_dialect` or
+`from_artifact_text_with_dialect_and_limits` to bind every required signature
+against `dialect` (failing with `ArtifactError::InvalidFormat` if any pure host
+function is missing or its signature differs).
+
+```rust
+use klisp::{
+    declare_with, ArtifactError, BoundaryType, CommandSig, CommandType, CompiledFn, Dialect,
+    HostCallContext, HostPureError, Limits, Value, DEFAULT_FUEL,
+};
+
+let sig = CommandSig::new(
+    "text/byte_len",
+    vec![CommandType::Scalar(BoundaryType::Text)],
+    CommandType::Scalar(BoundaryType::Int),
+);
+let dialect = Dialect::new().pure_fn(
+    sig,
+    |args: &[Value], ctx: &mut HostCallContext<'_>| {
+        ctx.charge_fuel(1)?;
+        match args {
+            [Value::Text(s)] => Ok(Value::Int(s.len() as i64)),
+            _ => Err(HostPureError::new("expected text")),
+        }
+    },
+);
+
+let compiled = declare_with(&dialect, "measure", "(fn [s] (+ 1 (text/byte_len s)))")
+    .expect("pure host function compiles");
+assert!(compiled.signature().effects.is_pure());
+
+let limits = Limits::unbounded(DEFAULT_FUEL);
+let out = compiled
+    .call(&[Value::text("klisp")], &limits)
+    .result
+    .expect("pure call succeeds");
+assert_eq!(out, Value::Int(6));
+
+let artifact = compiled.to_artifact_text();
+assert!(matches!(
+    CompiledFn::from_artifact_text(&artifact),
+    Err(ArtifactError::InvalidFormat(_))
+));
+let reloaded = CompiledFn::from_artifact_text_with_dialect(&dialect, &artifact)
+    .expect("reloads with matching dialect");
+assert_eq!(
+    reloaded.call(&[Value::text("klisp")], &limits).result,
+    Ok(Value::Int(6))
+);
+```
 
 Artifact, `Journal`, `IoCache` and `Value` text loaders (the `from_text`,
 `from_artifact_text`, `artifact_expanded_text` and `from_edn_text`
