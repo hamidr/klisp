@@ -1,7 +1,7 @@
 ---
 id: ADR-044
 title: Shorthand anonymous lambdas via #fn reader tag
-status: proposed
+status: implementing
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Add #fn (...) shorthand anonymous lambdas with %, %1..%N placeholders via clojure-reader Tagged forms
@@ -45,14 +45,16 @@ short callbacks concise while staying 100% valid EDN.
 ## Decision
 
 1. **EDN tag syntax `#fn <body-form>`.** In `src/syntax.rs:1535`, handle
-   `NodeKind::Tagged("fn", span, inner)` by lowering it (either directly in
-   `syntax.rs` or via a dedicated `SyntaxKind::AnonFn` lowered in `lower.rs`)
-   into an anonymous `(fn [p1 ... pN] body)` form. All other tags remain
-   `SyntaxKind::Unsupported`.
+   `NodeKind::Tagged("fn", span, inner)` directly during iterative syntax
+   conversion, desugaring it into an anonymous `(fn [__arg1 ... __argN] body)`
+   form (keeping `pub enum SyntaxKind` unchanged and letting macros,
+   `CompiledFn::expanded()`, and `recompile_artifact` see a standard `fn` form).
+   All other tags remain `SyntaxKind::Unsupported`.
 2. **Placeholder rules.**
-   - `%` and `%1` both refer to parameter 1; `%2`, `%3`, ..., `%N` refer to
-     parameters 2..N (arities up to a reasonable cap such as 16; `%0` or
-     negative/non-integer `%foo` is rejected with a `Diagnostic`).
+   - `%` and `%1` both refer to parameter 1 (and may be used together in the
+     same `#fn`, matching Clojure); `%2`, `%3`, ..., `%N` refer to parameters
+     2..N (arities up to 16; `%0`, `> 16`, or non-integer `%foo` is rejected
+     with a `Diagnostic`).
    - Parameter count is `max(placeholder indices)` (or `0` when no `%`
      placeholder appears, producing `(fn [] body)`).
    - Nested `#fn` inside `#fn` is rejected with a clear `Diagnostic` (matching
@@ -90,10 +92,17 @@ short callbacks concise while staying 100% valid EDN.
 - G3 Full gates: `cargo test --all-features`, `cargo test --no-default-features`,
   clippy, fmt, and `scripts/callgraph-gate.sh` pass with zero new cycles.
 
+## Tasks
+
+- [ ] T1 Implement iterative `#fn` desugaring in `src/syntax.rs` (handling `NodeKind::Tagged("fn", _, inner)` with `NodeExit::AnonFn`, rejecting nested `#fn`, scanning and rewriting `%` / `%1`..`%16` to `__arg1`..`__argN` iteratively while skipping quoted subtrees, rejecting `%0` / `> 16` / `%foo` with clear `Diagnostic`s, emitting `(fn [__arg1 ... __argN] body)`), and add unit tests including `CompiledFn::expanded()` and artifact/recompile round-trip.
+- [ ] T2 Add `klisp-spec` cases verifying `#fn (+ % 1)`, `#fn (+ %1 %2)`, `#fn 42` (0-arity), `#fn` with `map`/`filter`/`fold`/`pipe/map`, `%` + `%1` together, and refusals for nested `#fn`, `%0`, `%17`, and `%foo`, and document `#fn` in `docs/guide/language.md`.
+- [ ] G1 Verify `klisp-spec` shorthand lambda cases and refusals pass.
+- [ ] G2 Verify `CompiledFn::expanded()` emits standard `(fn [...] ...)` and round-trips through artifacts and `recompile_artifact`.
+- [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-044.
+
 ## Open questions
 
-- Should `#fn` desugar in `src/syntax.rs` (so macros see a normal `(fn ...)`
-  form) or in `src/lower.rs` (so `syntax/text` preserves `#fn (+ % 1)` as
-  written)?
-- Should `%` be forbidden when `%1` is also used in the same `#fn`, or allowed
-  as an alias for `%1` (matching Clojure)?
+None. Both open questions are resolved: `#fn` desugars directly in
+`src/syntax.rs` (keeping `pub enum SyntaxKind` unchanged and letting macros
+and `:expanded` see a standard `fn` form), and `%` is allowed as an alias
+for `%1` even when `%1` also appears in the same `#fn`.
