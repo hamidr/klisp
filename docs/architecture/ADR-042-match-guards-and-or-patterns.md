@@ -1,7 +1,7 @@
 ---
 id: ADR-042
 title: Match guards (:when) and or-patterns in match
-status: proposed
+status: implementing
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Add :when boolean guards and multi-pattern or-arms to match while preserving exhaustiveness checking
@@ -46,15 +46,18 @@ in `match`.
 1. **Guards (`:when expr`).**
    - Surface syntax inside `match`: `pat :when guard body` (between `pat` and
      `body`, `:when` followed by a `bool`-typed guard expression that has all
-     pattern variables bound by `pat` in scope).
+     pattern variables bound by `pat` in scope). Immediately after a pattern in
+     `match`, `:when` is always parsed as the guard marker (analogous to
+     `:else` in `cond`).
    - Semantics: if `pat` matches, evaluate `guard`; if `true`, evaluate `body`;
      if `false`, fall through to the next arm.
    - Exhaustiveness (`src/typer/exhaustiveness.rs`): a guarded arm is treated
      as non-covering (the match still requires an unguarded catch-all or
      covering arms), preserving total soundness.
 2. **Or-patterns (`(or pat1 pat2 ...)`).**
-   - Surface syntax inside `match` (and `recover`): `(or pat1 pat2 ...)` with
-     at least 2 sub-patterns.
+   - Surface syntax at the top level of a `match` or `recover` arm:
+     `(or pat1 pat2 ...)` with at least 2 sub-patterns. Nested `(or ...)`
+     inside compound patterns is rejected with a clear diagnostic and deferred.
    - Static checks: every sub-pattern in an `or`-pattern must bind the exact
      same set of variable names, and each shared variable's type unifies across
      all alternatives.
@@ -63,13 +66,15 @@ in `match`.
      Status/Miss "miss")` is statically exhaustive.
 3. **Bytecode and artifacts.**
    - Guards compile directly using existing `JumpIfFalse` to the next arm's
-     label (zero new VM opcodes required!).
-   - `or`-patterns compile either by emitting one `PatRule::Or(Vec<PatRule>)`
-     or by compiling each alternative to jump to the shared arm body (zero new
-     VM opcodes when compiled as jump targets to a shared body!).
-4. **Effect rows in guards.** Guards participate in the enclosing function's
-   effect row (if a guard performs `io` or `fail`, the effect propagates
-   normally).
+     label (zero new VM opcodes required).
+   - Top-level `or`-patterns pre-allocate one shared local slot per bound
+     variable and compile each alternative `p_i` to `Op::TryMatch` jumping to
+     the next alternative on failure and to the shared guard/body on success
+     (zero new `PatRuleNode` variants, zero new VM opcodes, and
+     `ARTIFACT_VERSION = 3` unchanged).
+4. **Effect rows in guards.** Guards allow `io` and `fail` effects and
+   participate in the enclosing function's effect row (matching `if` and
+   `cond` conditions).
 
 ### Rejected alternatives
 
@@ -97,10 +102,17 @@ in `match`.
 - G3 Full gates: `cargo test --all-features`, `cargo test --no-default-features`,
   clippy, fmt, and `scripts/callgraph-gate.sh` pass with zero new cycles.
 
+## Tasks
+
+- [ ] T1 Add `MatchArm` (with optional `guard: Option<ExprId>`) and `PatNode::Or` in `src/ir.rs`, parse `:when` guards in `match` and top-level `(or ...)` patterns in `match`/`recover` in `src/lower.rs` (rejecting nested `(or ...)` and <2 alternatives), type-check guards as `bool` with pattern bindings and effect propagation plus `or`-pattern binding-set and unified-type checks in `src/typer.rs`, exclude guarded arms and expand unguarded `or`-patterns in `src/typer/exhaustiveness.rs`, compile guards (`JumpIfFalse`) and top-level `or`-patterns (shared local slots + jumps) in `src/bytecode.rs` with zero new VM opcodes, update `src/names_tests.rs` if needed, and add unit tests.
+- [ ] T2 Add `klisp-spec` cases covering `:when` guards (variable scoping, fallthrough, non-`bool` refusal, non-covering exhaustiveness, effect propagation) and `(or ...)` patterns (unit variants, payload variants with shared bindings, exhaustiveness, mismatched binding sets/types, nested refusal), and document both in `docs/guide/language.md`.
+- [ ] G1 Verify `klisp-spec` guard cases pass.
+- [ ] G2 Verify `klisp-spec` or-pattern cases pass.
+- [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles from ADR-042.
+
 ## Open questions
 
-- Should `:when` guards be pure-only or allow `io` / `fail` effects (propagating
-  into the enclosing function's effect row)?
-- Should `(or pat1 pat2)` also be allowed nested inside compound patterns (for
-  example `(Event/State (or Status/Ok Status/Cached))`) or only at top-level
-  arm position in the first pass?
+None. Both open questions are resolved in Decision: `:when` guards allow `io`
+and `fail` effects propagating into the enclosing effect row, and `(or ...)`
+is supported at top-level arm position in `match` and `recover` so VM opcodes
+and `ARTIFACT_VERSION = 3` remain unchanged.
