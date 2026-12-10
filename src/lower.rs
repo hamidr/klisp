@@ -874,7 +874,7 @@ pub(crate) fn resolve_type_aliases_with_limit(
     resolve_type_aliases_in(defs, reserved, false, max_nodes, budget)
 }
 
-#[cfg(feature = "include")]
+#[cfg(any(feature = "modules", feature = "include"))]
 pub(crate) fn resolve_type_aliases_permissive_with_limit(
     defs: &[(String, Syntax)],
     max_nodes: usize,
