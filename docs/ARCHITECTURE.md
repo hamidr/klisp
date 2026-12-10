@@ -158,10 +158,18 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 ## Artifacts and Fallback
 
 - `CompiledFn::to_artifact_text()` emits plain, inspectable text containing
-  the bytecode chunks, signature, and macro-free expanded source (ADR-006).
+  the bytecode chunks, signature, capability tables (`:commands`,
+  `:pipe_sources`, and optional `:host_pure_fns`), and macro-free expanded
+  source (ADR-006, ADR-037).
 - `artifact_expanded_text()` extracts the expanded source without decoding
-  bytecode so hosts can transparently recompile persisted artifacts when the
-  bytecode format version changes (ADR-010).
+  bytecode (ADR-010); `artifact_fallback_info()` / `artifact_fallback_info_with()`
+  additionally decode `:signature`, `:commands`, `:pipe_sources`, and
+  `:host_pure_fns`, and `recompile_artifact()` / `recompile_artifact_with()`
+  validate dialect capabilities, strip preludes, recompile `:expanded`, and
+  fail closed on signature drift (ADR-039).
+- Artifacts referencing pure host functions (`Dialect::pure_fn`) load via
+  `CompiledFn::from_artifact_text_with_dialect()` /
+  `from_artifact_text_with_dialect_and_limits()` (ADR-037).
 
 ## IO Journal and Continuation Snapshots
 
@@ -183,23 +191,25 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | --- | --- |
 | `lib.rs` | Public API (`Dialect`, `CompiledFn`, `declare`, `declare_with`), crate re-exports, `STANDARD_PRELUDE`. |
 | `syntax.rs` | EDN reader wrapper, `SourceLimits`, `scan_balanced_form`, `inspect_form`. |
-| `macros.rs` | Hygienic `defsyntax` matcher/expander and `ExpansionLimits`. |
-| `module.rs` | Multi-function `declare_module`, `Module`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`). |
+| `macros.rs` | Hygienic `defsyntax` matcher/expander (including unordered keyword map patterns, `syntax/opt`, and `& ?rest`) and `ExpansionLimits` (ADR-035). |
+| `module.rs` | Multi-function `declare_module`, `Module`, `declare_with_helpers`, `declare_with_resolver` / `ResolverOptions` / `ResolvedFn`, `(include ...)` loader, `read_confined_file` (`modules` / `include` / `fs-loader`; ADR-036). |
+| `contract.rs` | Compile-time host `SignatureContract`, `ArityConstraint`, `ParamConstraint`, `ReturnConstraint`, and `EffectPolicy` attached via `Dialect::with_contract` (ADR-038). |
+| `host_pure.rs` | Synchronous deterministic host functions (`HostPureFn`, `HostCallContext`, `HostPureError`, `HostFuelExhausted`) registered via `Dialect::pure_fn` (ADR-037). |
 | `ast.rs` | Core `Pos`, `SymbolOrigin`, and shared AST/IR metadata types. |
 | `ir.rs` | Arena-backed core IR (`IrArena`, `ExprId`, `PatId`, `LambdaId`, `TypeHintId`) used by lowering, typing, and bytecode compilation. |
 | `lower.rs` | Iterative EDN-to-IR lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype`/`defdata` resolution). |
 | `types.rs` | Interned `TypeArena`, type variables, row types, `TypeLimits`, and nominal `Type::Enum`. |
-| `typer.rs` | Iterative Hindley-Milner type inference, unification, exhaustiveness/exit-path checks. |
+| `typer.rs` | Iterative Hindley-Milner type inference, unification, `SignatureContract` / `EffectPolicy` checks, exhaustiveness/exit-path checks. |
 | `signature.rs` | `BoundaryType` and `Signature` validation, iterative `Drop`/`Display`, and formatting. |
 | `builtins.rs` | Builtin registry, signatures, and runtime implementations. |
-| `bytecode.rs` | Stack bytecode instruction set (`Op::MakeVariant`, `PatRule::Variant`, etc.) and iterative IR-to-bytecode compiler with `u16::MAX` local-slot enforcement. |
-| `eval.rs` | Stack bytecode VM, call frames, tail calls, and delimited continuation capture. |
+| `bytecode.rs` | Stack bytecode instruction set (`Op::MakeVariant`, `Op::CallHostPure`, `PatRule::Variant`, etc.) and iterative IR-to-bytecode compiler with `u16::MAX` local-slot enforcement. |
+| `eval.rs` | Stack bytecode VM, call frames, tail calls, synchronous `CallHostPure` dispatch, and delimited continuation capture. |
 | `budget.rs` | `Budget`, `Limits`, `Unlimited`, `BudgetExceeded`, and compiler arena charging. |
 | `value.rs` | Runtime `Value` (iterative `Drop`/`Eq`/`Display`), `Key`, `ListVal`, `Func`, `PipeVal`, `PipeStage`, `PipeTerminal`. |
 | `traverse.rs` | Shared iterative work-list traversal helpers for bounded-stack walks. |
 | `io.rs` | `CommandSig`, `CommandType`, `StepResult`, `BatchStepResult`, `IoCache`, `ChainLimits`. |
 | `journal.rs` | `Journal`, `JournalEntry`, `JournalError`, text codec. |
-| `artifact.rs` | Plain-text bytecode artifact encoder/decoder and `artifact_expanded_text`. |
+| `artifact.rs` | Plain-text bytecode artifact encoder/decoder, `artifact_expanded_text`, `artifact_fallback_info*`, and `recompile_artifact*` (ADR-039). |
 | `stored_text.rs` | Iterative, linear-time EDN reader for the subset klisp writes (artifacts, journals, IO caches, value text). |
 | `edn_codec.rs` | Shared deterministic EDN text codec used by artifacts, journals, and caches. |
 | `diag.rs` | `Diagnostic` error formatting, source attribution, and host offset framing. |

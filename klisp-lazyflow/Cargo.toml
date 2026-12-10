@@ -2,7 +2,7 @@
 
 [package]
 name = "klisp-lazyflow"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -10,7 +10,7 @@ description = "Lazyflow Pipe<Value> lowering and execution driver for klisp (pip
 repository = "https://github.com/hamidr/klisp"
 
 [dependencies]
-klisp = { version = "0.11.0", path = "..", features = ["modules"] }
+klisp = { version = "0.12.0", path = "..", features = ["modules"] }
 lazyflow = { git = "https://github.com/hamidr/lazyflow.git", rev = "6b427686cfb9d6adebeab2cc301dfa7782b17fe3", version = "0.15.0" }
 tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 

@@ -3,6 +3,37 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.12.0`
+
+### `klisp`
+
+- **Unordered literal-keyword map patterns in `defsyntax` (ADR-035)**:
+  `defsyntax` map patterns whose keys are all literal keywords (plus an
+  optional `& ?rest` pair) now match input maps in any key order, reject
+  duplicate keys in map patterns at macro-definition time with a `Diagnostic`,
+  and support `{:key (syntax/opt ?var default-form)}` optional keys with
+  definition-site hygiene. Non-keyword map patterns retain positional matching.
+- **Additive host-embedding APIs (ADR-036 through ADR-039)**:
+  - `declare_with_resolver`, `ResolverOptions`, and `ResolvedFn` (`modules`
+    feature) for single-pass on-demand transitive helper resolution with
+    per-source `max_bytes`, closure caps, and optional `allow_cycles(false)`.
+  - `Dialect::pure_fn` / `pure_fn_arc` / `pure_fns`, `HostPureFn`,
+    `HostCallContext`, `HostPureError`, `HostFuelExhausted`, and
+    `CompiledFn::from_artifact_text_with_dialect*` for synchronous pure
+    deterministic host functions. Existing `ARTIFACT_VERSION = 3` pure and `io`
+    artifacts remain compatible (omitting `:host_pure_fns` when empty).
+  - `Dialect::with_contract`, `SignatureContract`, `ArityConstraint`,
+    `ParamConstraint`, `ReturnConstraint`, and `EffectPolicy` for compile-time
+    target-function contract unification and effect enforcement.
+  - `ArtifactFallbackInfo`, `artifact_fallback_info*`,
+    `ArtifactRecompileError`, and `recompile_artifact*` for version-agnostic
+    metadata inspection and fail-closed effectful artifact recompilation.
+
+### `klisp-capi`
+
+- **ABI version bumped to `12`**: `KLISP_ABI_VERSION` is now `12` to match the
+  `0.12.0` release line; no existing C symbols were removed or changed.
+
 ## Upgrading to `0.11.0`
 
 ### `klisp`
