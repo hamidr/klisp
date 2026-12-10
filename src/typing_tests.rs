@@ -486,30 +486,18 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
 
     let no_sigs = std::collections::BTreeMap::new();
     let (bad_ir, bad_defs) = lower_defs(&[("fix1", "(fn [f x] (partial f x))")]);
-    let err = crate::typer::check_module_defs(
-        &bad_ir,
-        &aliases,
-        &bad_defs,
-        &no_sigs,
-        &[],
-        &[],
-    )
-    .expect_err("standalone arity-polymorphic partial helper must be refused");
+    let err =
+        crate::typer::check_module_defs(&bad_ir, &aliases, &bad_defs, &no_sigs, &[], &[], &[])
+            .expect_err("standalone arity-polymorphic partial helper must be refused");
     assert!(err.msg.contains("partial"), "{}", err.msg);
 
     let (good_ir, good_defs) = lower_defs(&[
         ("add3", "(fn [a b c] (+ a (+ b c)))"),
         ("main", "(fn [x] ((partial add3 1 2) x))"),
     ]);
-    let inferred = crate::typer::check_module_defs(
-        &good_ir,
-        &aliases,
-        &good_defs,
-        &no_sigs,
-        &[],
-        &[],
-    )
-    .expect("module partial on def should succeed");
+    let inferred =
+        crate::typer::check_module_defs(&good_ir, &aliases, &good_defs, &no_sigs, &[], &[], &[])
+            .expect("module partial on def should succeed");
     assert_eq!(inferred.partial_arities.len(), 1);
     assert_eq!(
         inferred
@@ -529,6 +517,7 @@ fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalon
         &aliases,
         &shadowed_defs,
         &no_sigs,
+        &[],
         &[],
         &[],
     )
@@ -769,6 +758,7 @@ fn given_5000_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
                 lowered.root,
                 &[],
                 &[],
+                &[],
             )
             .expect("infer let5000");
             assert!(
@@ -801,6 +791,7 @@ fn given_600_distinct_binding_let_chain_when_inferred_on_256kib_stack_then_succe
                 &aliases,
                 "let600",
                 lowered.root,
+                &[],
                 &[],
                 &[],
             )
@@ -840,6 +831,7 @@ fn given_250_level_deftype_alias_chain_when_inferred_on_256kib_stack_then_succee
                 &aliases,
                 "alias250",
                 lowered.root,
+                &[],
                 &[],
                 &[],
             )
@@ -884,6 +876,7 @@ fn given_25_level_alias_doubling_when_inferred_then_under_100ms_and_under_100_ar
         &aliases,
         "doubling25",
         lowered.root,
+        &[],
         &[],
         &[],
     )
@@ -1020,15 +1013,8 @@ fn given_deep_forms_in_ir_when_inferred_on_256kib_stack_then_succeeds() {
                     pos,
                 });
             }
-            let inf = crate::typer::check_lambda(
-                &ir,
-                &aliases,
-                "deep_all",
-                root,
-                &[],
-                &[],
-            )
-            .expect("infer deep forms");
+            let inf = crate::typer::check_lambda(&ir, &aliases, "deep_all", root, &[], &[], &[])
+                .expect("infer deep forms");
             assert_eq!(inf.params.len(), 1);
         })
         .expect("spawn");

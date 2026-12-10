@@ -900,6 +900,9 @@ fn expand_and_collect_free_symbols(
     for src in dialect.pipe_sources.iter() {
         free.remove(src.name.as_str());
     }
+    for pf in dialect.pure_fns.iter() {
+        free.remove(pf.name.as_str());
+    }
     free.remove(self_name);
     Ok(free)
 }
@@ -1419,6 +1422,7 @@ fn compile_collected(
         &mut budget,
         &dialect.commands,
         &dialect.pipe_sources,
+        &dialect.pure_fns,
     )
     .map_err(|e| {
         let src = e

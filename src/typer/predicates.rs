@@ -65,6 +65,7 @@ fn is_equatable_inner(arena: &TypeArena, root: TypeId, allow_open: bool) -> bool
 pub(super) fn validate_command_sigs(
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
     pos: Pos,
 ) -> Result<(), TypeError> {
     for sig in commands {
@@ -80,6 +81,50 @@ pub(super) fn validate_command_sigs(
         if let Err(msg) = sig.validate("pipe source") {
             return Err(TypeError {
                 msg,
+                pos,
+                def_idx: None,
+            });
+        }
+    }
+    let mut seen_pure: BTreeSet<&str> = BTreeSet::new();
+    for sig in pure_fns {
+        if let Err(msg) = sig.validate("pure host function") {
+            return Err(TypeError {
+                msg,
+                pos,
+                def_idx: None,
+            });
+        }
+        if !seen_pure.insert(sig.name.as_str()) {
+            return Err(TypeError {
+                msg: format!("duplicate pure host function `{}`", sig.name),
+                pos,
+                def_idx: None,
+            });
+        }
+        if Builtin::from_name(&sig.name).is_some() {
+            return Err(TypeError {
+                msg: format!("pure host function `{}` conflicts with builtin", sig.name),
+                pos,
+                def_idx: None,
+            });
+        }
+        if commands.iter().any(|c| c.name == sig.name) {
+            return Err(TypeError {
+                msg: format!(
+                    "pure host function `{}` conflicts with registered command",
+                    sig.name
+                ),
+                pos,
+                def_idx: None,
+            });
+        }
+        if pipe_sources.iter().any(|c| c.name == sig.name) {
+            return Err(TypeError {
+                msg: format!(
+                    "pure host function `{}` conflicts with registered pipe source",
+                    sig.name
+                ),
                 pos,
                 def_idx: None,
             });

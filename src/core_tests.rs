@@ -19,14 +19,7 @@ struct TestProg {
 
 fn check_program(p: &TestProg) -> Result<Inferred, TypeError> {
     let aliases = TypeAliases::new();
-    check_lambda(
-        &p.ir,
-        &aliases,
-        &p.name,
-        p.root,
-        &[],
-        &[],
-    )
+    check_lambda(&p.ir, &aliases, &p.name, p.root, &[], &[], &[])
 }
 
 fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {

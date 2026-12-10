@@ -288,6 +288,7 @@ struct Checker<'a, 'b, 'g> {
     self_ty: TypeId,
     commands: &'a [crate::io::CommandSig],
     pipe_sources: &'a [crate::io::CommandSig],
+    pure_fns: &'a [crate::io::CommandSig],
     #[cfg(feature = "modules")]
     defs: BTreeMap<StrId, Scheme>,
     #[cfg(feature = "modules")]
@@ -547,6 +548,7 @@ pub(crate) fn check_lambda(
     root: LambdaId,
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
     check_lambda_with_limits(
@@ -558,6 +560,7 @@ pub(crate) fn check_lambda(
         &mut none,
         commands,
         pipe_sources,
+        pure_fns,
     )
 }
 
@@ -571,13 +574,10 @@ pub(crate) fn check_lambda_with_limits(
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
 ) -> Result<Inferred, TypeError> {
     let root_pos = ir.lambda(root).pos;
-    validate_command_sigs(
-        commands,
-        pipe_sources,
-        root_pos,
-    )?;
+    validate_command_sigs(commands, pipe_sources, pure_fns, root_pos)?;
     let mut c = Checker {
         ir,
         aliases,
@@ -587,6 +587,7 @@ pub(crate) fn check_lambda_with_limits(
         self_ty: TypeId::INT,
         commands,
         pipe_sources,
+        pure_fns,
         #[cfg(feature = "modules")]
         defs: BTreeMap::new(),
         #[cfg(feature = "modules")]
@@ -641,6 +642,7 @@ pub(crate) fn check_lambda_with_limits(
 }
 
 #[cfg(all(test, feature = "modules"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_module_defs(
     ir: &IrArena,
     aliases: &TypeAliases,
@@ -648,6 +650,7 @@ pub(crate) fn check_module_defs(
     sigs: &BTreeMap<Arc<str>, DefSigIr>,
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
     let mut none = crate::budget::CompileBudgetGuard::new(None);
     check_module_defs_with_limits(
@@ -659,6 +662,7 @@ pub(crate) fn check_module_defs(
         &mut none,
         commands,
         pipe_sources,
+        pure_fns,
     )
 }
 
@@ -673,10 +677,12 @@ pub(crate) fn check_module_defs_with_limits(
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
 ) -> Result<ModuleInferred, TypeError> {
     validate_command_sigs(
         commands,
         pipe_sources,
+        pure_fns,
         defs.first()
             .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
     )?;
@@ -690,6 +696,7 @@ pub(crate) fn check_module_defs_with_limits(
         self_ty: TypeId::INT,
         commands,
         pipe_sources,
+        pure_fns,
         defs: BTreeMap::new(),
         sig_insts: Vec::new(),
         constraints: Vec::new(),
@@ -3358,19 +3365,7 @@ impl Checker<'_, '_, '_> {
             return Ok(self.builtin_scheme(b, pos));
         }
         if let Some(cmd) = self.commands.iter().find(|c| c.name == name_str) {
-            let mut open_records = Vec::new();
-            let mut any_values = Vec::new();
-            let params: Vec<TypeId> = cmd
-                .params
-                .iter()
-                .map(|p| p.to_param_type_id(&mut self.infer, &mut open_records, &mut any_values))
-                .collect();
-            for rec_ty in open_records {
-                self.require(rec_ty, pos, Want::BoundaryRecord);
-            }
-            for any_ty in any_values {
-                self.require(any_ty, pos, Want::AnyCommandValue);
-            }
+            let params = self.command_sig_params(cmd, pos);
             let ret = cmd.ret.to_type_id(&mut self.infer.arena);
             let eff = self
                 .infer
@@ -3382,21 +3377,14 @@ impl Checker<'_, '_, '_> {
             return Ok(self.infer.arena.intern_fn(&params, ret, eff));
         }
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name_str) {
-            let mut open_records = Vec::new();
-            let mut any_values = Vec::new();
-            let params: Vec<TypeId> = src
-                .params
-                .iter()
-                .map(|p| p.to_param_type_id(&mut self.infer, &mut open_records, &mut any_values))
-                .collect();
-            for rec_ty in open_records {
-                self.require(rec_ty, pos, Want::BoundaryRecord);
-            }
-            for any_ty in any_values {
-                self.require(any_ty, pos, Want::AnyCommandValue);
-            }
+            let params = self.command_sig_params(src, pos);
             let elem = src.ret.to_type_id(&mut self.infer.arena);
             let ret = self.infer.arena.intern_pipe(elem, EffectRowId::PURE);
+            return Ok(self.infer.arena.intern_fn(&params, ret, EffectRowId::PURE));
+        }
+        if let Some(pf) = self.pure_fns.iter().find(|c| c.name == name_str) {
+            let params = self.command_sig_params(pf, pos);
+            let ret = pf.ret.to_type_id(&mut self.infer.arena);
             return Ok(self.infer.arena.intern_fn(&params, ret, EffectRowId::PURE));
         }
         let msg = match clojure_hint(name_str) {
@@ -3411,6 +3399,23 @@ impl Checker<'_, '_, '_> {
             pos,
             def_idx: None,
         })
+    }
+
+    fn command_sig_params(&mut self, sig: &crate::io::CommandSig, pos: Pos) -> Vec<TypeId> {
+        let mut open_records = Vec::new();
+        let mut any_values = Vec::new();
+        let params: Vec<TypeId> = sig
+            .params
+            .iter()
+            .map(|p| p.to_param_type_id(&mut self.infer, &mut open_records, &mut any_values))
+            .collect();
+        for rec_ty in open_records {
+            self.require(rec_ty, pos, Want::BoundaryRecord);
+        }
+        for any_ty in any_values {
+            self.require(any_ty, pos, Want::AnyCommandValue);
+        }
+        params
     }
 
     fn builtin_scheme(&mut self, b: Builtin, pos: Pos) -> TypeId {
@@ -3912,7 +3917,7 @@ impl Checker<'_, '_, '_> {
         }
     }
 
-fn join_id(&mut self, mut a: TypeId, mut b: TypeId, pos: Pos) -> Result<TypeId, TypeError> {
+    fn join_id(&mut self, mut a: TypeId, mut b: TypeId, pos: Pos) -> Result<TypeId, TypeError> {
         let mut pipe_layers: Vec<(EffectRowId, EffectRowId)> = Vec::new();
         let inner = loop {
             let sa = self.infer.shallow_id(a);
@@ -4536,6 +4541,7 @@ mod tests {
             self_ty: TypeId::INT,
             commands: &[],
             pipe_sources: &[],
+            pure_fns: &[],
             #[cfg(feature = "modules")]
             defs: BTreeMap::new(),
             #[cfg(feature = "modules")]

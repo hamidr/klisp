@@ -217,6 +217,41 @@ impl CommandType {
     }
 
     #[inline]
+    pub(crate) fn contains_pipe(&self) -> bool {
+        match self {
+            CommandType::Scalar(b) | CommandType::Option(b) => b.contains_pipe(),
+            CommandType::Any => false,
+            _ => self.contains_pipe_compound(),
+        }
+    }
+
+    #[inline(never)]
+    fn contains_pipe_compound(&self) -> bool {
+        let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                CommandType::Scalar(b) | CommandType::Option(b) => {
+                    if b.contains_pipe() {
+                        return true;
+                    }
+                }
+                CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Tuple(items) => walk.enter_all(items.iter()),
+                CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                    walk.enter_all(fields.values());
+                }
+                CommandType::Any => {}
+            }
+        }
+        false
+    }
+
+    #[inline]
     pub(crate) fn contains_boundary_open_record(&self) -> bool {
         match self {
             CommandType::Scalar(b) | CommandType::Option(b) => b.contains_open_record(),
@@ -896,12 +931,24 @@ impl CommandSig {
 
     pub(crate) fn validate(&self, kind: &str) -> Result<(), String> {
         for (i, param) in self.params.iter().enumerate() {
+            if param.contains_pipe() {
+                return Err(format!(
+                    "{kind} `{}` parameter {} contains BoundaryType::Pipe; pipes are not allowed in {kind} signatures",
+                    self.name, i
+                ));
+            }
             if param.contains_boundary_open_record() {
                 return Err(format!(
                     "{kind} `{}` parameter {} contains BoundaryType::OpenRecord inside Scalar/Option; use CommandType::OpenRecord instead",
                     self.name, i
                 ));
             }
+        }
+        if self.ret.contains_pipe() {
+            return Err(format!(
+                "{kind} `{}` return type contains BoundaryType::Pipe; pipes are not allowed in {kind} signatures",
+                self.name
+            ));
         }
         if self.ret.contains_boundary_open_record() {
             return Err(format!(

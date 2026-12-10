@@ -10,6 +10,7 @@ mod edn_codec;
 mod eval;
 #[cfg(doctest)]
 mod guide_doctests;
+mod host_pure;
 mod io;
 mod ir;
 mod journal;
@@ -37,6 +38,8 @@ mod core_tests;
 mod effects_tests;
 #[cfg(test)]
 mod free_symbols_tests;
+#[cfg(test)]
+mod host_pure_tests;
 #[cfg(test)]
 mod io_tests;
 #[cfg(test)]
@@ -76,6 +79,7 @@ pub use budget::{
 };
 pub use diag::Diagnostic;
 pub use edn_codec::ValueTextError;
+pub use host_pure::{HostCallContext, HostFuelExhausted, HostPureError, HostPureFn};
 pub use imbl::{OrdMap, OrdSet};
 pub use io::IndexedPipe;
 pub use io::{
@@ -145,6 +149,9 @@ pub struct Dialect {
     pub(crate) compile_budget: Option<CompileBudget>,
     commands: Arc<Vec<CommandSig>>,
     pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
+    pub(crate) pure_fns: Arc<Vec<CommandSig>>,
+    #[allow(dead_code)]
+    pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
     preludes: Vec<String>,
     compiled_preludes: macros::PreludeCache,
     expansion_limits: ExpansionLimits,
@@ -162,6 +169,7 @@ impl std::fmt::Debug for Dialect {
         s.field("has_compile_budget", &self.compile_budget.is_some());
         s.field("commands", &self.commands);
         s.field("pipe_sources", &self.pipe_sources);
+        s.field("pure_fns", &self.pure_fns);
         {
             s.field("preludes", &self.preludes);
             s.field("expansion_limits", &self.expansion_limits);
@@ -259,6 +267,28 @@ impl Dialect {
     /// Returns the registered host stream sources.
     pub fn pipe_sources(&self) -> &[CommandSig] {
         &self.pipe_sources
+    }
+
+    /// Registers a pure, deterministic host function callable without the `io` effect.
+    ///
+    /// Signatures are validated at compile/declare time identically to [`Dialect::command`]:
+    /// [`CommandType::OpenRecord`] (including [`CommandType::any_record`]) and [`CommandType::Any`]
+    /// are allowed in parameter positions and rejected in return position, and
+    /// [`BoundaryType::Pipe`] is rejected everywhere.
+    pub fn pure_fn<F: HostPureFn + 'static>(self, sig: CommandSig, handler: F) -> Self {
+        self.pure_fn_arc(sig, Arc::new(handler))
+    }
+
+    /// Registers a pre-shared [`Arc<dyn HostPureFn>`] callable without the `io` effect.
+    pub fn pure_fn_arc(mut self, sig: CommandSig, handler: Arc<dyn HostPureFn>) -> Self {
+        Arc::make_mut(&mut self.pure_fns).push(sig);
+        Arc::make_mut(&mut self.pure_fn_handlers).push(handler);
+        self
+    }
+
+    /// Returns the registered pure host function signatures.
+    pub fn pure_fns(&self) -> &[CommandSig] {
+        &self.pure_fns
     }
 
     /// Registers a macro prelude source containing `defsyntax` definitions.
@@ -582,6 +612,7 @@ fn compile_core_with_budget(
         budget,
         &dialect.commands,
         &dialect.pipe_sources,
+        &dialect.pure_fns,
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
     let program = Program::new_single(
@@ -748,6 +779,9 @@ pub fn free_symbols(
     }
     for src in dialect.pipe_sources.iter() {
         free.remove(src.name.as_str());
+    }
+    for pf in dialect.pure_fns.iter() {
+        free.remove(pf.name.as_str());
     }
     Ok(free)
 }
