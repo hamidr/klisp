@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Expose artifact command and pipe-source metadata plus recompile_artifact for upgrading effectful artifacts
-depends_on: [ADR-006, ADR-010, ADR-025]
+depends_on: [ADR-006, ADR-010, ADR-025, ADR-037]
 supersedes: []
 superseded_by: []
 ---
@@ -15,11 +15,11 @@ superseded_by: []
 ## Context
 
 `CompiledFn::to_artifact_text` serializes the function's macro-free expanded
-source, its signature, and the `:commands [...]` and `:pipe_sources [...]`
-tables (`src/artifact.rs:94-112`). When a newer `klisp` version bumps the
-bytecode format, `CompiledFn::from_artifact_text_with` returns
-`ArtifactError::UnsupportedVersion`, and hosts fall back to
-`artifact_expanded_text_with` (ADR-010, `src/artifact.rs:1826`) to recompile
+source, its signature, and the `:commands [...]`, `:pipe_sources [...]`, and
+`:host_pure_fns [...]` tables (`src/artifact.rs:94-123`). When a newer `klisp`
+version bumps the bytecode format, `CompiledFn::from_artifact_text_with`
+returns `ArtifactError::UnsupportedVersion`, and hosts fall back to
+`artifact_expanded_text_with` (ADR-010, `src/artifact.rs:1851`) to recompile
 the stored expanded source.
 
 ## Demand
@@ -38,28 +38,38 @@ version upgrades silently break stored effectful workflows.
 
 Pass condition: `klisp` exposes a version-agnostic artifact metadata reader
 (`artifact_fallback_info_with` returning expanded source plus the recorded
-`commands` and `pipe_sources` signatures, and `host_pure_fns` if ADR-037
-lands) and a `recompile_artifact_with(&dialect, name, text, limits)` helper
-that recompiles an older-version artifact using `dialect` (validating that
-the dialect supplies every command/pipe-source required by the artifact and
-that the recompiled signature matches). This satisfies the Demand by making
-version-upgrade fallback work identically for pure and effectful artifacts.
+`signature`, `commands`, `pipe_sources`, and `host_pure_fns` signatures) and a
+`recompile_artifact_with(&dialect, name, text, limits)` helper that recompiles
+an older-version artifact using `dialect` (validating that the dialect supplies
+every command, pipe source, and pure host function required by the artifact and
+checking the recompiled signature). This satisfies the Demand by making
+version-upgrade fallback work identically for pure, effectful, and
+pure-host-function artifacts.
 
 ## Decision
 
 1. **Version-agnostic fallback metadata (`ArtifactFallbackInfo`).** Add
    `artifact_fallback_info(text)` and `artifact_fallback_info_with(text,
    limits) -> Result<ArtifactFallbackInfo, ArtifactError>` reading the
-   artifact's `:expanded` text along with its `:signature`, `:commands`, and
-   `:pipe_sources` tables without decoding bytecode chunks (so it works across
-   bytecode format version bumps, just like `artifact_expanded_text_with`).
+   artifact's `:expanded` text along with its `:signature`, `:commands`,
+   `:pipe_sources`, and `:host_pure_fns` tables without decoding bytecode
+   chunks (so it works across bytecode format version bumps, just like
+   `artifact_expanded_text_with`).
 2. **Recompilation helper.** Add `recompile_artifact_with(dialect, name, text,
-   limits) -> Result<CompiledFn, ArtifactRecompileError>` that:
+   limits) -> Result<CompiledFn, ArtifactRecompileError>` (plus convenience
+   `recompile_artifact(dialect, name, text)`) that:
    - extracts `ArtifactFallbackInfo` under `limits`,
-   - compiles `:expanded` against `dialect` with `forbid_user_macros(true)` and
-     no prelude (since `:expanded` is already macro-free),
-   - verifies the recompiled `Signature` matches the stored `:signature`
-     (returning a structured mismatch error if a host command's type changed).
+   - checks up front that `dialect` provides every recorded command, pipe
+     source, and pure host function with a matching `CommandSig` (returning a
+     structured `ArtifactRecompileError` if any is missing or changed),
+   - compiles `:expanded` against a clone of `dialect` with preludes stripped,
+     `forbid_user_macros(true)`, and `limits` applied (so a prelude edit since
+     declaration cannot alter `:expanded`),
+   - verifies the recompiled `Signature` matches the stored `:signature`,
+     returning `ArtifactRecompileError::SignatureMismatch { stored,
+     recompiled }` on mismatch (fail-closed; hosts that intentionally accept
+     signature changes can compose `artifact_fallback_info_with` and
+     `declare_with` directly).
 3. **Keep `artifact_expanded_text` / `artifact_expanded_text_with`.** Retain
    both existing functions as thin wrappers over `artifact_fallback_info_with`
    for backwards compatibility.
@@ -73,6 +83,10 @@ version-upgrade fallback work identically for pure and effectful artifacts.
   with commands the current host no longer supports or whose types changed.
 - Requiring hosts to persist command signatures in a separate catalog column:
   duplicates data already present in the artifact text (`src/artifact.rs:94`).
+- Returning `Ok(RecompiledArtifact { compiled, signature_changed })` instead of
+  failing closed on signature mismatch: lets callers accidentally execute a
+  function whose signature drifted across an upgrade, whereas permissive hosts
+  can already compose `artifact_fallback_info_with` + `declare_with`.
 
 ## Consequences
 
@@ -97,12 +111,3 @@ version-upgrade fallback work identically for pure and effectful artifacts.
   unchanged.
 - G3 Full gates: `scripts/gates.sh` passes, including
   `scripts/callgraph-gate.sh`.
-
-## Open questions
-
-- Should `recompile_artifact_with` reject an artifact whose recompiled
-  signature differs from the stored `:signature` by default, or return both
-  `(CompiledFn, SignatureChanged)` and let the host decide (matching `knot`'s
-  `Loaded.recompiled` pattern in `knot-lisp/src/function.rs:21-25`)?
-- If `ADR-037` (`Dialect::pure_fn`) is accepted, should `ArtifactFallbackInfo`
-  also include `host_pure_fns` from the start?
