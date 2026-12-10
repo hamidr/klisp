@@ -58,9 +58,11 @@ bodies work natively everywhere without `(do ...)`.
    bodies work uniformly across core and prelude forms. Keep `(do e1 ... eN)`
    in `STANDARD_PRELUDE` for expression positions such as `if` branches or
    `match` arms.
-4. **Warning / type of discarded expressions.** Non-final expressions `e1 ..
-   e_{N-1}` may have any well-typed value (not restricted to `unit`, matching
-   `STANDARD_PRELUDE`'s `do`).
+4. **Type of discarded expressions and `defsyntax` templates.** Non-final
+   expressions `e1 .. e_{N-1}` may have any well-typed value (matching Clojure
+   and `STANDARD_PRELUDE`'s `do`), while `defsyntax` rule bodies stay
+   single-template `([pat...] template)` unchanged because a macro expands to
+   one form.
 
 ### Rejected alternatives
 
@@ -68,6 +70,9 @@ bodies work natively everywhere without `(do ...)`.
   adds extra nesting to every multi-step `fn`, `let`, and `loop`.
 - Adding a new `Expr::Do(Vec<ExprId>)` IR node: duplicates `Let` semantics and
   requires changes across `ir.rs`, `typer.rs`, and `bytecode.rs`.
+- Restricting non-final expressions in implicit `do` to `unit`: rejects
+  side-effecting host commands that return a value (such as `db/insert -> int`
+  or `audit/log -> bool`) unless wrapped in explicit `let [_ ...]`.
 
 ## Consequences
 
@@ -88,10 +93,3 @@ bodies work natively everywhere without `(do ...)`.
   under `Dialect::new()` with no prelude.
 - G3 Full gates: `cargo test --all-features`, `cargo test --no-default-features`,
   clippy, fmt, and `scripts/callgraph-gate.sh` pass with zero new cycles.
-
-## Open questions
-
-- Should non-final expressions in an implicit `do` accept any well-typed value
-  (matching Clojure and `STANDARD_PRELUDE`'s `do`), or require `unit`?
-- Should `defsyntax` rule bodies remain single-template `( [pat...] template )`
-  (unchanged) since macros expand to one form?
