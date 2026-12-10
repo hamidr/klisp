@@ -1,7 +1,7 @@
 ---
 id: ADR-035
 title: Unordered map patterns and optional keys in defsyntax
-status: proposed
+status: accepted
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Match keyword-keyed map patterns in defsyntax regardless of key order and support optional keys with defaults
