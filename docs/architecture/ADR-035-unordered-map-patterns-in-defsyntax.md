@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Match keyword-keyed map patterns in defsyntax regardless of key order and support optional keys with defaults
-depends_on: [ADR-002, ADR-010, ADR-026, ADR-032]
+depends_on: [ADR-002, ADR-010, ADR-018, ADR-026, ADR-032]
 supersedes: []
 superseded_by: []
 ---
@@ -46,25 +46,32 @@ duplicate macro clauses.
 
 ## Decision
 
-1. **Order-independent matching for literal-key maps.** When every key in a
-   `PatElem::Map` pattern is a literal keyword (or literal scalar), compile the
-   pattern into an unordered key-lookup table instead of positional pair
-   matching. At match time, index the input `SyntaxKind::Map` by key, reject
-   duplicate keys in the input map, and match each pattern key against its
-   corresponding input value regardless of source order. Non-literal key
-   patterns (such as `?k ?v`) retain positional matching.
-2. **Optional keys in map patterns.** Support optional keyword entries in
-   `defsyntax` map patterns using `(:opt :key ?var default-form)` (or
-   equivalent literal-key syntax finalized in `/adr-sound`): when `:key` is
+1. **Order-independent matching for literal-keyword maps.** When every key in a
+   `PatElem::Map` pattern is a literal keyword (`SyntaxKind::Key`, plus an
+   optional `& ?rest` pair), compile the pattern into an unordered sorted
+   key-lookup table (avoiding per-match `HashMap` allocation on small DSL maps)
+   instead of positional pair matching. At match time, match each pattern key
+   against its corresponding input value regardless of source order and reject
+   duplicate keys in the input map. Maps with non-keyword keys (such as `?k ?v`
+   or integer keys) retain positional matching.
+2. **Optional keys with `(syntax/opt ?var default-form)`.** Support optional
+   keyword entries as valid key-value pairs `{:key (syntax/opt ?var
+   default-form)}` inside `{...}` (since `clojure-reader` requires
+   even-numbered pairs in `NodeKind::Map`, `src/syntax.rs:1517`, and `syntax/`
+   is already a reserved core prefix at `src/syntax.rs:22-23`). When `:key` is
    present in the input map, `?var` binds to its value; when absent, `?var`
-   binds to `default-form` with definition-site hygiene (ADR-026).
+   binds to `default-form` origin-tagged at macro-definition time (ADR-026)
+   so free symbols in defaults resolve at the macro's definition origin rather
+   than the call site.
 3. **Unknown-key behavior.** Closed map patterns reject extra keys by default
    so typos fail macro matching rather than being silently dropped; an explicit
-   rest marker (such as `& ?rest`) may capture remaining entries as a map if
-   needed.
-4. **Stack safety.** All map-pattern compilation and matching frames stay on
-   the explicit `MatchFrame` stack in `src/macros.rs` without adding recursive
-   call cycles.
+   rest pair (`& ?rest`) may capture remaining entries as a `SyntaxKind::Map`
+   if needed.
+4. **Stack safety and `...` repeats.** All map-pattern compilation and
+   matching frames stay on the explicit `MatchFrame` stack in `src/macros.rs`
+   without adding recursive call cycles, and `collect_pat_vars`
+   (`src/macros.rs:805-828`) collects variables from optional and rest entries
+   so unordered map patterns compose inside `...` repeating sequences.
 
 ### Rejected alternatives
 
@@ -74,6 +81,15 @@ duplicate macro clauses.
 - Generating all key permutations during `defsyntax` compilation: factorial
   blowup (`6! = 720` clauses for a 6-key map) violates `SourceLimits` and
   `ExpansionLimits`.
+- `(?opt ?var default)` for optional keys: reserves a `?`-prefixed name inside
+  `is_pat_var` (`src/macros.rs:589`), colliding with user pattern variables.
+- Omitting optional-key syntax: forces `2^k` duplicated macro clauses and
+  linear clause backtracking for `k` optional keys.
+- Unordered matching for all literal scalar keys (`Int`, `Float`, `Str`, etc.):
+  adds polymorphic key hashing and float-equality edge cases for non-DSL maps.
+- Bundling compile-time host metadata extraction (`syntax/meta` or richer
+  `inspect_form`) into ADR-035: touches `CompiledFn` and artifact serialization
+  and belongs in its own ADR.
 
 ## Consequences
 
@@ -94,14 +110,3 @@ duplicate macro clauses.
   absent.
 - G3 Stack safety and full gates: `scripts/gates.sh` passes, including
   `scripts/callgraph-gate.sh` with zero new unclassified cycles.
-
-## Open questions
-
-- Concrete surface syntax for optional keys in `defsyntax` map patterns:
-  `{:a ?a (:opt :b ?b false)}` vs `{:a ?a :b (?opt ?b false)}` vs a
-  `:defaults` clause.
-- Whether non-keyword literal keys (ints, strings, bools) should also use
-  unordered matching or restrict unordered matching to keywords only.
-- Whether hosts still need a small read-only metadata extraction API on
-  `inspect_form` (for compile-time host metadata like `agg`'s `:class` and
-  `:monotone` that does not appear in the runtime signature).
