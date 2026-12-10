@@ -39,7 +39,12 @@
     (is (= '('(1 2) '(3 4) '(5))
            (pipe/collect (pipe/chunks (pipe/from_list '(1 2 3 4 5)) 2))))
     (is (= '([0 "a"] [1 "b"])
-           (pipe/collect (pipe/enumerate (pipe/from_list '("a" "b"))))))))
+           (pipe/collect (pipe/enumerate (pipe/from_list '("a" "b")))))))
+  (testing "shorthand #fn lambdas in pipe/map"
+    (is (= '(11 21)
+           (pipe/collect
+             (pipe/map (pipe/from_list '({:score 10} {:score 20}))
+                       #fn (+ (:score %) 1)))))))
 
 (deftest pipe-combinators-and-time-operators
   (testing "merge and zip"

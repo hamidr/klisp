@@ -41,10 +41,11 @@ Inside functions and across internal helpers, klisp supports:
 
 ## Core forms
 
-- `fn`: anonymous functions with optional parameter and return `^` type
-  annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
+- `fn` and `#fn`: anonymous functions with optional parameter and return `^`
+  type annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
   `^(open {:email text})`, `^User`), tuple/record parameter destructuring, and
-  multi-expression bodies (implicit `do`).
+  multi-expression bodies (implicit `do`), plus `#fn <expr>` EDN-tag shorthand
+  lambdas with `%` and `%1`..`%16` placeholders.
 - `let`: sequential local bindings with irrefutable pattern destructuring and
   multi-expression bodies (implicit `do`).
 - `loop` and `recur`: O(1)-stack tail-recursive iteration with
@@ -693,6 +694,44 @@ let out = scaled_sum.call(
     &Limits::unbounded(DEFAULT_FUEL),
 );
 assert_eq!(out.result.unwrap(), Value::Int(63));
+```
+
+## Shorthand anonymous lambdas (`#fn`)
+
+`#fn <expr>` is a valid EDN reader tag built into the zero-feature core that
+desugars at parse time into a standard anonymous `(fn [__arg1 ... __argN] <expr>)`
+lambda, keeping full Hindley-Milner type inference, `CompiledFn::expanded()`
+readability, and artifact compatibility with zero runtime overhead:
+
+- **Placeholders and arity**:
+  - `%` and `%1` both refer to parameter 1 (and may appear together in the same
+    `#fn` body).
+  - `%2`, `%3`, ..., `%16` refer to parameters 2 through 16.
+  - Parameter count is the highest placeholder index referenced, or `0` when no
+    placeholder appears (for example `#fn 42` desugars to `(fn [] 42)`).
+- **Quoted subtrees**: placeholders inside a quoted form such as `#fn '(+ % 1)`
+  are left untouched rather than rewritten into parameters.
+- **Compile-time refusals**:
+  - Nested `#fn` inside `#fn` is rejected to prevent ambiguous `%` capture.
+  - Invalid `%`-prefixed placeholders (`%0`, `%01`, `%17` or higher, `%foo`,
+    `%-1`) are rejected with a `Diagnostic`.
+
+```klisp
+(defn bump-scores [recs]
+  (map #fn (+ (:score %) 1) recs))
+
+(defn positive-sum [xs]
+  (fold #fn (+ %1 %2) 0 (filter #fn (> % 0) xs)))
+
+(deftest shorthand-anonymous-lambdas-guide
+  (let [const42 #fn 42
+        inc1 #fn (+ % 1)
+        combine #fn (+ % (+ %1 %2))]
+    (is (= 42 (const42)))
+    (is (= 42 (inc1 41)))
+    (is (= 20 (combine 5 10)))
+    (is (= '(11 21) (bump-scores '({:score 10} {:score 20}))))
+    (is (= 5 (positive-sum '(-2 2 0 3))))))
 ```
 
 ## Effects (`fail`, `recover`, `finally`, `?`)

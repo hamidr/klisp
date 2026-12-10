@@ -204,3 +204,34 @@
               "(def f (fn [p] (let [[a :as whole b] p] a)))")
     (refused? "a record pattern with `:as` must destructure at least one field"
               "(def f (fn [r] (let [{:as whole} r] whole)))")))
+
+(deftest shorthand-anonymous-lambdas
+  (testing "arities 0, 1, 2, and % aliasing %1"
+    (let [const42 #fn 42
+          inc1 #fn (+ % 1)
+          add2 #fn (+ %1 %2)
+          double-first-plus-second #fn (+ % (+ %1 %2))]
+      (is (= 42 (const42)))
+      (is (= 42 (inc1 41)))
+      (is (= 42 (add2 10 32)))
+      (is (= 20 (double-first-plus-second 5 10)))))
+  (testing "higher-order builtins and record accessors"
+    (let [xs '(-1 2 3)
+          recs '({:score 10} {:score 20})]
+      (is (= '(0 3 4) (map #fn (+ % 1) xs)))
+      (is (= '(2 3) (filter #fn (> % 0) xs)))
+      (is (= 4 (fold #fn (+ %1 %2) 0 xs)))
+      (is (= '(11 21) (map #fn (+ (:score %) 1) recs)))))
+  (testing "refusals for nested #fn and invalid placeholders"
+    (refused? "nested #fn is not allowed"
+              "(def f #fn (+ % (#fn (+ % 1) 2)))")
+    (refused? "invalid #fn placeholder `%0`"
+              "(def f #fn (+ %0 1))")
+    (refused? "invalid #fn placeholder `%01`"
+              "(def f #fn (+ %01 1))")
+    (refused? "invalid #fn placeholder `%17`"
+              "(def f #fn (+ %17 1))")
+    (refused? "invalid #fn placeholder `%foo`"
+              "(def f #fn (+ %foo 1))")
+    (refused? "invalid #fn placeholder `%-1`"
+              "(def f #fn (+ %-1 1))")))
