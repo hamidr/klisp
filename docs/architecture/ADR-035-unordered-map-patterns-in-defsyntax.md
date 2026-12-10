@@ -1,7 +1,7 @@
 ---
 id: ADR-035
 title: Unordered map patterns and optional keys in defsyntax
-status: accepted
+status: implementing
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Match keyword-keyed map patterns in defsyntax regardless of key order and support optional keys with defaults
@@ -110,3 +110,13 @@ duplicate macro clauses.
   absent.
 - G3 Stack safety and full gates: `scripts/gates.sh` passes, including
   `scripts/callgraph-gate.sh` with zero new unclassified cycles.
+
+## Tasks
+
+- [ ] T1 Compile literal-keyword `defsyntax` map patterns into a sorted lookup table, reject duplicate pattern/input keys and extra keys, match regardless of key order on the iterative `MatchFrame` stack (keeping non-keyword maps positional), and add unit tests
+- [ ] T2 Add optional keyword entries `{:key (syntax/opt ?var default-form)}` with macro-definition-site origin tagging (ADR-026) and `collect_pat_vars` support for `...` repeats, with unit tests (after: T1)
+- [ ] T3 Add optional rest pair `& ?rest` to unordered keyword map patterns capturing unmatched entries as `SyntaxKind::Map` with `collect_pat_vars` support for `...` repeats, with unit tests (after: T2)
+- [ ] T4 Add `klisp-spec` cases for 6-key permutations, missing/extra/duplicate keys, `(syntax/opt ?var default)` hygiene, and `& ?rest`, and document the feature in `docs/guide/macros.md` (after: T3)
+- [ ] G1 Run `klisp-spec` verifying 6-key literal-keyword map permutations and missing/duplicate/extra key rejection (after: T4)
+- [ ] G2 Run `klisp-spec` verifying optional keys bind supplied forms when present and hygienically resolved defaults when absent (after: T4)
+- [ ] G3 Run `scripts/gates.sh` including `scripts/callgraph-gate.sh` with zero new unclassified cycles (after: T4)
