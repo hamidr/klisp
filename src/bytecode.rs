@@ -111,6 +111,8 @@ pub(crate) enum Op {
     TailCall(u16),
     CallBuiltin(Builtin, u16),
     TailCallBuiltin(Builtin, u16),
+    CallHostPure(u16, u16),
+    TailCallHostPure(u16, u16),
     Return,
 }
 
@@ -147,6 +149,7 @@ pub(crate) fn compile_functions(
     effectful_partials: &EffectfulPartials,
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
 ) -> Result<Vec<Chunk>, Diagnostic> {
     compile_functions_with_sources(
         ir,
@@ -158,6 +161,7 @@ pub(crate) fn compile_functions(
         effectful_partials,
         commands,
         pipe_sources,
+        pure_fns,
     )
 }
 
@@ -172,6 +176,7 @@ pub(crate) fn compile_functions_with_sources(
     effectful_partials: &EffectfulPartials,
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
+    pure_fns: &[crate::io::CommandSig],
 ) -> Result<Vec<Chunk>, Diagnostic> {
     let mut globals = BTreeMap::new();
     for (idx, (name, _)) in defs.iter().enumerate() {
@@ -179,16 +184,35 @@ pub(crate) fn compile_functions_with_sources(
             globals.insert(sid, u32::try_from(idx).unwrap_or(u32::MAX));
         }
     }
-let mut cmd_names = BTreeSet::new();
+    let mut cmd_names = BTreeSet::new();
     for c in commands {
         if let Some(sid) = ir.lookup_str(&c.name) {
             cmd_names.insert(sid);
         }
     }
-let mut pipe_src_names = BTreeSet::new();
+    let mut pipe_src_names = BTreeSet::new();
     for c in pipe_sources {
         if let Some(sid) = ir.lookup_str(&c.name) {
             pipe_src_names.insert(sid);
+        }
+    }
+    if pure_fns.len() > usize::from(u16::MAX) {
+        return Err(Diagnostic::new(
+            "too many pure host functions registered in dialect",
+            Pos::default(),
+        ));
+    }
+    let mut pure_fn_indices = BTreeMap::new();
+    for (idx, pf) in pure_fns.iter().enumerate() {
+        if let Some(sid) = ir.lookup_str(&pf.name) {
+            let fn_idx = u16::try_from(idx).unwrap_or(u16::MAX);
+            let arity = u16::try_from(pf.params.len()).map_err(|_| {
+                Diagnostic::new(
+                    format!("pure host function `{}` has too many parameters", pf.name),
+                    Pos::default(),
+                )
+            })?;
+            pure_fn_indices.insert(sid, (fn_idx, arity));
         }
     }
 
@@ -215,6 +239,7 @@ let mut pipe_src_names = BTreeSet::new();
             effectful_partials,
             &cmd_names,
             &pipe_src_names,
+            &pure_fn_indices,
             &mut chunks,
             &mut pending_lambdas,
             &mut non_const_gen,
@@ -235,6 +260,7 @@ let mut pipe_src_names = BTreeSet::new();
                 effectful_partials,
                 &cmd_names,
                 &pipe_src_names,
+                &pure_fn_indices,
                 &mut chunks,
                 &mut pending_lambdas,
                 &mut non_const_gen,
@@ -379,7 +405,12 @@ fn compute_op_live_out(
                 bit_or(out, t);
             }
         }
-        Op::Return | Op::NoMatch | Op::Fail | Op::TailCall(_) | Op::TailCallBuiltin(_, _) => {}
+        Op::Return
+        | Op::NoMatch
+        | Op::Fail
+        | Op::TailCall(_)
+        | Op::TailCallBuiltin(_, _)
+        | Op::TailCallHostPure(_, _) => {}
         _ => {
             if let Some(next) = bit_row(live_in, pc + 1, words) {
                 bit_or(out, next);
@@ -456,7 +487,8 @@ fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
                 | Op::NoMatch
                 | Op::Fail
                 | Op::TailCall(_)
-                | Op::TailCallBuiltin(_, _) => 0,
+                | Op::TailCallBuiltin(_, _)
+                | Op::TailCallHostPure(_, _) => 0,
                 _ => live_in.get(pc + 1).copied().unwrap_or(0),
             };
             if let Some(ref targets) = handler_targets {
@@ -802,8 +834,9 @@ struct Compiler<'a> {
     globals: &'a BTreeMap<StrId, u32>,
     partial_arities: &'a PartialArities,
     recover_pat_types: &'a RecoverPatTypes,
-cmd_names: &'a BTreeSet<StrId>,
-pipe_src_names: &'a BTreeSet<StrId>,
+    cmd_names: &'a BTreeSet<StrId>,
+    pipe_src_names: &'a BTreeSet<StrId>,
+    pure_fn_indices: &'a BTreeMap<StrId, (u16, u16)>,
     effectful_partials: &'a EffectfulPartials,
     chunks: &'a mut Vec<Chunk>,
     pending_lambdas: &'a mut VecDeque<PendingLambda>,
@@ -832,8 +865,9 @@ fn compile_lambda(
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
     effectful_partials: &EffectfulPartials,
-cmd_names: &BTreeSet<StrId>,
-pipe_src_names: &BTreeSet<StrId>,
+    cmd_names: &BTreeSet<StrId>,
+    pipe_src_names: &BTreeSet<StrId>,
+    pure_fn_indices: &BTreeMap<StrId, (u16, u16)>,
     chunks: &mut Vec<Chunk>,
     pending_lambdas: &mut VecDeque<PendingLambda>,
     non_const_gen: &mut Vec<u32>,
@@ -846,6 +880,7 @@ pipe_src_names: &BTreeSet<StrId>,
         recover_pat_types,
         cmd_names,
         pipe_src_names,
+        pure_fn_indices,
         effectful_partials,
         chunks,
         pending_lambdas,
@@ -954,6 +989,46 @@ impl Compiler<'_> {
             return None;
         }
         Builtin::from_name(self.ir.str(name))
+    }
+
+    fn resolve_direct_pure_fn(&self, id: ExprId) -> Option<u16> {
+        let ExprNode::Var(name, origin) = self.ir.expr(id) else {
+            return None;
+        };
+        if self.lookup_local(name, origin).is_some() {
+            return None;
+        }
+        if origin != SymbolOrigin::Prelude && self.globals.contains_key(&name) {
+            return None;
+        }
+        self.pure_fn_indices.get(&name).map(|&(idx, _)| idx)
+    }
+
+    fn emit_host_pure_thunk(&mut self, fn_idx: u16, arity: u16, pos: Pos) {
+        let mut code = Vec::with_capacity(usize::from(arity) + 2);
+        for slot in 0..arity {
+            code.push(Op::LoadLocal(slot));
+        }
+        code.push(Op::TailCallHostPure(fn_idx, arity));
+        code.push(Op::Return);
+        let positions = vec![pos; code.len()];
+        let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+        self.chunks.push(Chunk {
+            params_count: arity,
+            locals_count: arity,
+            code,
+            positions,
+            source: None,
+            has_effects: false,
+        });
+        self.emit(
+            Op::MakeClosure {
+                chunk_id,
+                capture_slots: Vec::new(),
+                move_captures: Vec::new(),
+            },
+            pos,
+        );
     }
 
     fn mark_non_const(&mut self, id: ExprId, stack: &[ConstTask]) {
@@ -1276,6 +1351,10 @@ impl Compiler<'_> {
             }
             if self.pipe_src_names.contains(&name) {
                 self.emit(Op::LoadPipeSource(self.ir.str_arc(name)), pos);
+                return;
+            }
+            if let Some(&(fn_idx, arity)) = self.pure_fn_indices.get(&name) {
+                self.emit_host_pure_thunk(fn_idx, arity, pos);
                 return;
             }
             self.emit(Op::LoadNil, pos);
@@ -2100,6 +2179,23 @@ impl Compiler<'_> {
                             is_tail: false,
                         });
                     }
+                } else if let Some(fn_idx) = items
+                    .first()
+                    .and_then(|&head| self.resolve_direct_pure_fn(head))
+                {
+                    let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
+                    let op = if is_tail {
+                        Op::TailCallHostPure(fn_idx, argc)
+                    } else {
+                        Op::CallHostPure(fn_idx, argc)
+                    };
+                    stack.push(EmitTask::EmitOp { op, pos });
+                    for &arg in items[1..].iter().rev() {
+                        stack.push(EmitTask::Expr {
+                            id: arg,
+                            is_tail: false,
+                        });
+                    }
                 } else {
                     let argc = u16::try_from(items.len().saturating_sub(1)).unwrap_or(u16::MAX);
                     let op = if is_tail {
@@ -2676,6 +2772,7 @@ mod variant_bytecode_tests {
             &EffectfulPartials::new(),
             &[],
             &[],
+            &[],
         )
         .expect("compile");
         assert!(chunks[0].code.iter().any(|op| matches!(
@@ -2699,13 +2796,8 @@ mod variant_bytecode_tests {
                 )
         )));
 
-        let prog = Program::from_bytecode(
-            Arc::from("f"),
-            Arc::new(chunks),
-            0,
-            Vec::new(),
-            Vec::new(),
-        );
+        let prog =
+            Program::from_bytecode(Arc::from("f"), Arc::new(chunks), 0, Vec::new(), Vec::new());
         let (res, _) = run(&prog, vec![Value::Int(42)], 1000);
         assert_eq!(res.unwrap(), Value::Int(42));
     }
@@ -2738,15 +2830,11 @@ mod stack_safe_bytecode_tests {
             &EffectfulPartials::new(),
             &[],
             &[],
+            &[],
         )
         .expect("compile");
-        let prog = Program::from_bytecode(
-            Arc::from("f"),
-            Arc::new(chunks),
-            0,
-            Vec::new(),
-            Vec::new(),
-        );
+        let prog =
+            Program::from_bytecode(Arc::from("f"), Arc::new(chunks), 0, Vec::new(), Vec::new());
         let (res, _) = run(&prog, args, 10_000_000);
         res.expect("program should succeed")
     }
@@ -2906,6 +2994,7 @@ mod stack_safe_bytecode_tests {
                 &EffectfulPartials::new(),
                 &[],
                 &[],
+                &[],
             )
             .expect("compile");
             assert_eq!(chunks.len(), 501);
@@ -3042,6 +3131,7 @@ mod stack_safe_bytecode_tests {
             &EffectfulPartials::new(),
             &[],
             &[],
+            &[],
         )
         .expect("65,535 simultaneous locals must succeed");
         assert_eq!(chunks[0].locals_count, u16::MAX);
@@ -3106,6 +3196,7 @@ mod stack_safe_bytecode_tests {
             &EffectfulPartials::new(),
             &[],
             &[],
+            &[],
         )
         .expect("sequential scopes must reuse slots");
         assert_eq!(chunks[0].locals_count, 1);
@@ -3146,6 +3237,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
+            &[],
             &[],
             &[],
         )
@@ -3191,6 +3283,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
+            &[],
             &[],
             &[],
         )

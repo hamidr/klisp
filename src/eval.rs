@@ -114,14 +114,30 @@ pub(crate) fn body_error<T>(msg: impl Into<String>, pos: Pos) -> Result<T, Stop>
     Err(Stop::Body(msg.into(), pos, None))
 }
 
-#[derive(Debug)]
 pub(crate) struct Program {
     pub(crate) name: Arc<str>,
     pub(crate) commands: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
+    pub(crate) host_pure_fns: Arc<Vec<crate::io::CommandSig>>,
+    pub(crate) host_pure_handlers: Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>,
     pub(crate) chunks: Arc<Vec<Chunk>>,
     pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
+}
+
+impl std::fmt::Debug for Program {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Program")
+            .field("name", &self.name)
+            .field("commands", &self.commands)
+            .field("pipe_sources", &self.pipe_sources)
+            .field("host_pure_fns", &self.host_pure_fns)
+            .field("host_pure_handlers_len", &self.host_pure_handlers.len())
+            .field("chunks", &self.chunks)
+            .field("chunks_digest", &self.chunks_digest)
+            .field("entry_chunk", &self.entry_chunk)
+            .finish()
+    }
 }
 
 impl Program {
@@ -149,9 +165,13 @@ impl Program {
         effectful_partials: &EffectfulPartials,
         commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        host_pure_fns: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        host_pure_handlers: impl Into<Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>>,
     ) -> Result<Self, crate::Diagnostic> {
         let commands = commands.into();
         let pipe_sources = pipe_sources.into();
+        let host_pure_fns = host_pure_fns.into();
+        let host_pure_handlers = host_pure_handlers.into();
         let defs = [(Arc::clone(&name), root)];
         let chunks = compile_functions(
             ir,
@@ -162,11 +182,14 @@ impl Program {
             effectful_partials,
             &commands,
             &pipe_sources,
+            &host_pure_fns,
         )?;
         Ok(Program {
             name,
             commands,
             pipe_sources,
+            host_pure_fns,
+            host_pure_handlers,
             chunks: Arc::new(chunks),
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
@@ -184,6 +207,8 @@ impl Program {
             name,
             commands: commands.into(),
             pipe_sources: pipe_sources.into(),
+            host_pure_fns: Arc::new(Vec::new()),
+            host_pure_handlers: Arc::new(Vec::new()),
             chunks,
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk,
@@ -272,10 +297,7 @@ impl CallFrame {
 
 #[derive(Clone, Debug)]
 pub(crate) enum PendingIo {
-    Command {
-        name: Arc<str>,
-        args: Vec<Value>,
-    },
+    Command { name: Arc<str>, args: Vec<Value> },
     Pipe(crate::value::PipeTerminal),
 }
 
@@ -558,6 +580,63 @@ impl<'p, 'l> Machine<'p, 'l> {
 
     pub(crate) fn alloc_values(&mut self, count: usize) -> Result<(), Stop> {
         self.alloc(count.saturating_mul(std::mem::size_of::<Value>()))
+    }
+
+    fn call_host_pure(&mut self, idx: usize, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let Some(sig) = self.program.host_pure_fns.get(idx) else {
+            return body_error("unbound host pure function index", pos);
+        };
+        let Some(handler) = self.program.host_pure_handlers.get(idx) else {
+            return body_error(
+                format!("host pure function `{}` has no bound handler", sig.name),
+                pos,
+            );
+        };
+        let remaining_before = self.limits.fuel.saturating_sub(self.used);
+        let mut remaining = remaining_before;
+        let (res, fuel_exhausted) = {
+            let mut ctx = crate::host_pure::HostCallContext::new(
+                &mut remaining,
+                self.limits.budget,
+                self.limits.cancel,
+            );
+            let res = handler.call(args, &mut ctx);
+            (res, ctx.fuel_exhausted())
+        };
+        let host_spent = remaining_before.saturating_sub(remaining);
+        self.used = self.used.saturating_add(host_spent).min(self.limits.fuel);
+        if fuel_exhausted {
+            return Err(Stop::Fuel);
+        }
+        if (self.limits.cancel)() {
+            return Err(Stop::Cancelled);
+        }
+        let val = match res {
+            Ok(v) => v,
+            Err(err) => match err.kind() {
+                crate::host_pure::HostPureErrorKind::Fuel => return Err(Stop::Fuel),
+                crate::host_pure::HostPureErrorKind::Memory => return Err(Stop::Memory),
+                crate::host_pure::HostPureErrorKind::Body => {
+                    return body_error(err.message(), pos);
+                }
+            },
+        };
+        if !sig.ret.matches_value(&val) {
+            return body_error(
+                format!(
+                    "host pure function `{}` returned value of unexpected type `{}` (expected {})",
+                    sig.name,
+                    val.type_name(),
+                    sig.ret
+                ),
+                pos,
+            );
+        }
+        let bytes = val.heap_bytes();
+        if bytes > 0 {
+            self.alloc(bytes)?;
+        }
+        Ok(val)
     }
 
     fn alloc_record(&mut self, fields_len: usize, key_bytes: usize) -> Result<(), Stop> {
@@ -1281,13 +1360,7 @@ impl<'p, 'l> Machine<'p, 'l> {
     ) -> Result<Value, Stop> {
         let chunks = self.program.chunks.as_slice();
         while !frames.is_empty() {
-            if let Some(res) = self.step_one_frame(
-                chunks,
-                frames,
-                stack,
-                base_depth,
-                false,
-            )? {
+            if let Some(res) = self.step_one_frame(chunks, frames, stack, base_depth, false)? {
                 match res {
                     VmStep::Done(v) => return Ok(v),
                     VmStep::Suspend { .. } => {
@@ -1838,6 +1911,29 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             return Ok(None);
                         }
+                        Op::CallHostPure(idx, argc) | Op::TailCallHostPure(idx, argc) => {
+                            let is_tail = matches!(op, Op::TailCallHostPure(_, _));
+                            let idx = usize::from(*idx);
+                            let count = usize::from(*argc);
+                            let split = stack.len() - count;
+                            let res = self.call_host_pure(idx, &stack[split..], pos)?;
+                            if is_tail {
+                                stack.truncate(split);
+                                self.recycle_top_frame(frames);
+                                self.depth = base_depth + frames.len();
+                                if frames.is_empty() {
+                                    return Ok(Some(VmStep::Done(res)));
+                                }
+                                stack.push(res);
+                                return Ok(None);
+                            }
+                            if count > 0 {
+                                stack[split] = res;
+                                stack.truncate(split + 1);
+                            } else {
+                                stack.push(res);
+                            }
+                        }
                         Op::Call(argc) | Op::TailCall(argc) => {
                             let is_tail = matches!(op, Op::TailCall(_));
                             let count = usize::from(*argc);
@@ -1928,14 +2024,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 }
                             }
                             if let Some(res) = self.push_call(
-                                callee,
-                                args,
-                                pos,
-                                frames,
-                                stack,
-                                base_depth,
-                                is_tail,
-                                can_await,
+                                callee, args, pos, frames, stack, base_depth, is_tail, can_await,
                             )? {
                                 return Ok(Some(VmStep::Done(res)));
                             }

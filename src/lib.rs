@@ -150,7 +150,6 @@ pub struct Dialect {
     commands: Arc<Vec<CommandSig>>,
     pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
     pub(crate) pure_fns: Arc<Vec<CommandSig>>,
-    #[allow(dead_code)]
     pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
     preludes: Vec<String>,
     compiled_preludes: macros::PreludeCache,
@@ -625,6 +624,8 @@ fn compile_core_with_budget(
         &inferred.effectful_partials,
         dialect.commands.clone(),
         dialect.pipe_sources.clone(),
+        dialect.pure_fns.clone(),
+        dialect.pure_fn_handlers.clone(),
     )?;
     Ok(Core {
         program,

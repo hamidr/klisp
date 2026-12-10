@@ -1444,6 +1444,7 @@ fn compile_collected(
         &module_inferred.effectful_partials,
         &dialect.commands,
         &dialect.pipe_sources,
+        &dialect.pure_fns,
     )?);
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
@@ -1465,6 +1466,8 @@ fn compile_collected(
                     name: Arc::clone(&def_name),
                     commands: dialect.commands.clone(),
                     pipe_sources: dialect.pipe_sources.clone(),
+                    host_pure_fns: dialect.pure_fns.clone(),
+                    host_pure_handlers: dialect.pure_fn_handlers.clone(),
                     chunks: Arc::clone(&shared_chunks),
                     chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),

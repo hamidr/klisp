@@ -589,6 +589,20 @@ fn write_op(out: &mut String, op: &Op) {
             out.push_str(&n.to_string());
             out.push(']');
         }
+        Op::CallHostPure(idx, n) => {
+            out.push_str("[\"call_host_pure\" ");
+            out.push_str(&idx.to_string());
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
+        Op::TailCallHostPure(idx, n) => {
+            out.push_str("[\"tail_call_host_pure\" ");
+            out.push_str(&idx.to_string());
+            out.push(' ');
+            out.push_str(&n.to_string());
+            out.push(']');
+        }
         Op::Return => out.push_str("[\"ret\"]"),
     }
 }
@@ -3208,7 +3222,9 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::MakeTuple(n)
             | Op::MakeSet(n)
             | Op::CallBuiltin(_, n)
-            | Op::TailCallBuiltin(_, n) => {
+            | Op::TailCallBuiltin(_, n)
+            | Op::CallHostPure(_, n)
+            | Op::TailCallHostPure(_, n) => {
                 let count = usize::from(*n);
                 if height < count {
                     return Err(ArtifactError::InvalidFormat(

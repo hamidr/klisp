@@ -15,6 +15,13 @@ impl fmt::Display for HostFuelExhausted {
 
 impl std::error::Error for HostFuelExhausted {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HostPureErrorKind {
+    Body,
+    Fuel,
+    Memory,
+}
+
 /// Runtime error returned by a [`HostPureFn`] implementation.
 ///
 /// Maps to [`crate::CallError::Body`] during evaluation (not catchable by
@@ -23,6 +30,7 @@ impl std::error::Error for HostFuelExhausted {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostPureError {
     message: String,
+    kind: HostPureErrorKind,
 }
 
 impl HostPureError {
@@ -30,12 +38,17 @@ impl HostPureError {
     pub fn new(message: impl Into<String>) -> Self {
         HostPureError {
             message: message.into(),
+            kind: HostPureErrorKind::Body,
         }
     }
 
     /// Returns the error message.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    pub(crate) fn kind(&self) -> HostPureErrorKind {
+        self.kind
     }
 }
 
@@ -49,7 +62,10 @@ impl std::error::Error for HostPureError {}
 
 impl From<String> for HostPureError {
     fn from(message: String) -> Self {
-        HostPureError { message }
+        HostPureError {
+            message,
+            kind: HostPureErrorKind::Body,
+        }
     }
 }
 
@@ -57,19 +73,26 @@ impl From<&str> for HostPureError {
     fn from(message: &str) -> Self {
         HostPureError {
             message: message.to_string(),
+            kind: HostPureErrorKind::Body,
         }
     }
 }
 
 impl From<HostFuelExhausted> for HostPureError {
     fn from(err: HostFuelExhausted) -> Self {
-        HostPureError::new(err.to_string())
+        HostPureError {
+            message: err.to_string(),
+            kind: HostPureErrorKind::Fuel,
+        }
     }
 }
 
 impl From<BudgetExceeded> for HostPureError {
     fn from(_: BudgetExceeded) -> Self {
-        HostPureError::new("host pure function exceeded memory budget")
+        HostPureError {
+            message: "host pure function exceeded memory budget".to_string(),
+            kind: HostPureErrorKind::Memory,
+        }
     }
 }
 
@@ -83,7 +106,6 @@ pub struct HostCallContext<'a> {
 }
 
 impl<'a> HostCallContext<'a> {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         fuel_remaining: &'a mut u64,
         budget: &'a dyn Budget,
@@ -123,7 +145,6 @@ impl<'a> HostCallContext<'a> {
         (self.cancel)()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn fuel_exhausted(&self) -> bool {
         self.fuel_exhausted
     }

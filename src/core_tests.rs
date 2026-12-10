@@ -33,6 +33,8 @@ fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {
         &EffectfulPartials::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
+        Vec::new(),
     )
     .expect("compile");
     TestProg {
