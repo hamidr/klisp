@@ -1,7 +1,7 @@
 ---
 id: ADR-037
 title: Pure deterministic host functions on Dialect
-status: accepted
+status: implementing
 date: 2026-12-10
 status_date: 2026-12-10
 summary: Allow hosts to register typed, pure, deterministic Rust functions on Dialect callable without the io effect
@@ -134,3 +134,13 @@ primitives without forking `klisp` or introducing `io`.
   signature differs.
 - G3 Full gates: `scripts/gates.sh` passes, including
   `scripts/callgraph-gate.sh` with the single classified indirect call site.
+
+## Tasks
+
+- [ ] T1 Add `HostPureFn`, `HostCallContext`, `HostPureError`, and `Dialect::pure_fn` / `pure_fns` (`Send + Sync`), wire pure host functions into `free_symbols`, `declare_with_resolver`, `lower.rs`, and `typer.rs` (pure effect row, first-class value and `partial` support, compile-time type/arity checks), with unit tests
+- [ ] T2 Add `Op::CallHostPure` / `Op::TailCallHostPure` in `src/bytecode.rs` and synchronous VM dispatch in `src/eval.rs` with fuel/budget/cancel via `HostCallContext`, `HostPureError -> CallError::Body`, and always-on iterative return `Value` type validation, with unit tests (after: T1)
+- [ ] T3 Serialize optional `:host_pure_fns` (omitted when empty for v3 compatibility) and `CallHostPure` opcodes in `src/artifact.rs`, add `CompiledFn::from_artifact_text_with_dialect` / `from_artifact_text_with_dialect_and_limits` with signature binding checks, refuse unbound artifacts in `from_artifact_text` with `ArtifactError::InvalidFormat`, and add round-trip/mismatch tests (after: T2)
+- [ ] T4 Document `Dialect::pure_fn`, `HostPureFn`, `HostCallContext`, `HostPureError`, `from_artifact_text_with_dialect`, and the determinism/stack-safety contract in `docs/guide/rust-api.md` with runnable doc-tests (after: T3)
+- [ ] G1 Run tests verifying registered `Dialect::pure_fn` compiles pure, executes in `CompiledFn::call`, respects fuel/memory/cancel limits, validates return types, and rejects type-mismatched calls at compile time (after: T4)
+- [ ] G2 Run tests verifying artifact serialization and reload succeeds with matching `Dialect` and fails with `ArtifactError::InvalidFormat` on missing or mismatched pure host functions (after: T4)
+- [ ] G3 Run full tests (`--all-features` and `--no-default-features`), doc-tests, clippy (`-D warnings` both matrices), rustfmt on touched files, and `scripts/callgraph-gate.sh` confirming zero new cycles and only the expected dispatch site in `eval.rs` (after: T4)
