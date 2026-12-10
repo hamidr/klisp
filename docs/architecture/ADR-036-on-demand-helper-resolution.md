@@ -49,27 +49,37 @@ DFS walkers, double-parsing, and `Dialect` limit workarounds.
 ## Decision
 
 1. **New entry point (`modules` feature).** Add
-   `declare_with_resolver<F>(dialect, name, source, resolver) ->
-   Result<ResolvedFn, Diagnostic>` where `resolver: FnMut(&str) ->
-   Result<Option<String>, String>` looks up a free symbol in the host catalog.
-   Returning `Ok(None)` leaves the symbol unbound (producing the normal
-   `unknown symbol` diagnostic); returning `Ok(Some(src))` pulls that helper
-   into the compilation unit; returning `Err(msg)` aborts with a `Diagnostic`
-   attributed to the referencing source.
+   `declare_with_resolver<F>(dialect, options, name, source, resolver) ->
+   Result<ResolvedFn, Diagnostic>` where `options: &ResolverOptions` and
+   `F: FnMut(&str) -> Result<Option<String>, String>` (monomorphized, avoiding
+   new indirect-call sites in `scripts/callgraph-gate.sh`) looks up a free
+   symbol in the host catalog. Returning `Ok(None)` caches the miss and leaves
+   the symbol unbound (producing the normal `unknown symbol` diagnostic);
+   returning `Ok(Some(src))` pulls that helper into the compilation unit;
+   returning `Err(msg)` aborts with a `Diagnostic` attributed to the
+   referencing source (`None` when referenced by `name`, `Some(helper)` when
+   referenced by a helper). Self references to `name` or an already-resolved
+   helper are never queried in `resolver`.
 2. **Return value.** `ResolvedFn` bundles `compiled: CompiledFn`,
    `direct_deps: Vec<String>`, and `transitive_deps: Vec<String>` so catalog
    hosts can persist dependency edges (for drop/invalidation checks) without
    running a separate `free_symbols` pass.
-3. **Single-pass iterative closure and cycle reporting.** Discover free
-   symbols iteratively on a worklist, resolving each helper at most once and
-   preserving exact `Diagnostic.source` and `pos` on errors. Keep mutual
-   recursion support consistent with `declare_with_helpers`, or reject cycles
-   when the host opts into `acyclic_helpers(true)` (see Open questions).
-4. **Per-source vs total byte limits.** Enforce `SourceLimits::max_bytes` per
-   individual source unit and add a dedicated closure limit (for example
-   `max_total_source_bytes` and `max_helpers` on `SourceLimits` or a
-   `ResolverLimits` struct) so hosts never inflate single-source `max_bytes`
-   to fit a multi-helper build.
+3. **Single-pass iterative closure, compile budget, and cycle reporting.**
+   Discover free symbols iteratively on a worklist under the dialect's
+   `CompileBudgetGuard` (`dialect.compile_budget_ref()`), resolving each symbol
+   at most once and preserving exact `Diagnostic.source` and `pos` on errors.
+   Mutual recursion between helpers is allowed by default (matching
+   `declare_with_helpers` and `declare_module`), and hosts can opt into strict
+   acyclicity via `allow_cycles(false)` to reject helper cycles with a
+   `Diagnostic` naming the cycle (`a -> b -> a`).
+4. **Per-source vs total byte limits (`ResolverOptions`).** Enforce
+   `SourceLimits::max_bytes` per individual source unit and configure closure
+   policies on a dedicated `ResolverOptions` builder (`Default`:
+   `allow_cycles = true`, `max_total_bytes`, `max_helpers`, with builder
+   methods `with_allow_cycles`, `with_max_total_bytes`, `with_max_helpers`).
+   `SourceLimits` stays unchanged and backwards-compatible for struct-literal
+   callers, and hosts never inflate single-source `max_bytes` to fit a
+   multi-helper build.
 5. **Keep `declare_with_helpers`.** Retain `declare_with_helpers` as a thin
    wrapper over the same internal pipeline so existing callers stay green.
 
@@ -79,6 +89,14 @@ DFS walkers, double-parsing, and `Dialect` limit workarounds.
   load and parse every unrelated function in the catalog on every declaration.
 - Keeping resolution in host code: duplicates iterative DFS, cycle formatting,
   and double-parsing in every catalog host.
+- Rejecting helper cycles by default: diverges from `declare_with_helpers`
+  (ADR-029) and `declare_module` (ADR-003) defaults.
+- Always allowing mutual recursion with no cycle-rejection option: forces
+  catalog hosts like `knot` to keep a separate host-side cycle pass instead of
+  deleting `helpers.rs`.
+- Adding `max_total_bytes` / `max_helpers` / `allow_cycles` directly to
+  `SourceLimits`: breaks existing struct-literal callers (`SourceLimits { ...
+  }`) and mixes resolver-only knobs into single-expression `SourceLimits`.
 
 ## Consequences
 
@@ -102,14 +120,3 @@ DFS walkers, double-parsing, and `Dialect` limit workarounds.
   line/column.
 - G3 Full gates: `scripts/gates.sh` passes, including
   `scripts/callgraph-gate.sh` (iterative worklist, no new cycles).
-
-## Open questions
-
-- Mutual recursion vs strict acyclicity: `declare_with_helpers` currently
-  allows mutually recursive helpers, whereas `knot` rejects cycles between
-  catalog functions (`knot-lisp/src/helpers.rs:51-55`). Should
-  `declare_with_resolver` allow mutual recursion by default with an
-  `allow_cycles: bool` option, or reject cycles by default?
-- Should `SourceLimits` gain `max_total_bytes` / `max_helpers` (additive
-  struct fields would break struct-literal callers unless defaulted or placed
-  on a separate `ResolverLimits` type)?
