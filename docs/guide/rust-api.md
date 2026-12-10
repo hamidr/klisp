@@ -141,6 +141,85 @@ limits. Builder methods:
   `(include "name")` forms (including shared `(deftype ...)` and `(defdata ...)`
   type libraries in both `declare_module` and single-function `declare_with`
   declarations).
+- `with_contract(SignatureContract)` / `contract() -> Option<&SignatureContract>`:
+  attach a host signature and effect contract enforced at declare time across
+  `declare_with`, `declare_with_helpers`, and `declare_with_resolver` on the
+  target function `name` only (helpers remain polymorphic; `declare_module`
+  ignores single-target contracts). Build a `SignatureContract::new()` with any
+  combination of:
+  - `with_arity(ArityConstraint)`: `Exact(usize)` or `AtLeast(usize)`.
+  - `with_param(index, ParamConstraint)` / `with_all_params(ParamConstraint)`:
+    `Exact(BoundaryType)`, `AnyPipe`, or `Scalar` (per-index constraints
+    override `with_all_params`). Using `BoundaryType::OpenRecord` unifies as an
+    open structural record row, so `{:keys [...]}` destructuring and extra field
+    reads infer additional fields while preserving the contract's base fields in
+    the final `Signature`.
+  - `with_return(ReturnConstraint)`: `Exact(BoundaryType)`,
+    `NonOptional(BoundaryType)`, `PipeRecord(BTreeMap<String, BoundaryType>)`,
+    or `Scalar`.
+  - `with_effects(EffectPolicy)`: defaults to `EffectPolicy::new()` (allowing
+    all effects; `EffectPolicy::pure()` forbids all three) with builders
+    `with_io(IoPolicy::{Forbid, Allow, Require})`,
+    `with_fails(FailPolicy::{Forbid, Allow, Allowed(Vec<BoundaryType>)})`, and
+    `with_pipes(PipePolicy::{Forbid, Allow})`.
+  Parameter and return constraints unify during type inference so mismatches
+  report source-precise `Diagnostic` positions at the offending expression;
+  effect policies check after effect-row generalization.
+
+```rust
+use klisp::{
+    declare_with, ArityConstraint, BoundaryType, CommandSig, CommandType, Dialect, EffectPolicy,
+    FailPolicy, IoPolicy, ParamConstraint, PipePolicy, ReturnConstraint, SignatureContract,
+};
+use std::collections::BTreeMap;
+
+let event_base = BoundaryType::open_record(BTreeMap::from([
+    ("entity".to_string(), BoundaryType::Int),
+    ("event".to_string(), BoundaryType::Text),
+]));
+let contract = SignatureContract::new()
+    .with_arity(ArityConstraint::Exact(1))
+    .with_param(0, ParamConstraint::Exact(event_base))
+    .with_return(ReturnConstraint::Exact(BoundaryType::Unit))
+    .with_effects(
+        EffectPolicy::new()
+            .with_io(IoPolicy::Require)
+            .with_fails(FailPolicy::Forbid)
+            .with_pipes(PipePolicy::Forbid),
+    );
+
+let dialect = Dialect::new()
+    .command(CommandSig::new(
+        "log!",
+        vec![CommandType::Scalar(BoundaryType::Text)],
+        CommandType::unit(),
+    ))
+    .with_contract(contract);
+assert!(dialect.contract().is_some());
+
+let compiled = declare_with(
+    &dialect,
+    "on_signup",
+    r#"(fn [{:keys [event email]}] (log! (str event ":" email)))"#,
+)
+.expect("trigger satisfies contract");
+assert_eq!(
+    compiled.signature().params,
+    vec![BoundaryType::open_record(BTreeMap::from([
+        ("email".to_string(), BoundaryType::Text),
+        ("entity".to_string(), BoundaryType::Int),
+        ("event".to_string(), BoundaryType::Text),
+    ]))]
+);
+assert!(compiled.signature().effects.io);
+
+let pure_err = declare_with(&dialect, "noop", "(fn [ev] unit)").unwrap_err();
+assert!(pure_err.message.contains("io"));
+
+let type_err = declare_with(&dialect, "bad_event", "(fn [ev]\n  (log! (+ (:event ev) 1)))")
+    .unwrap_err();
+assert_eq!(type_err.pos.map(|p| p.line), Some(2));
+```
 
 ## Running compiled functions
 
