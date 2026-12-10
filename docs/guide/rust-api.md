@@ -320,6 +320,27 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   extract the embedded macro-free expanded source from an artifact without
   decoding bytecode, allowing hosts to recompile stored artifacts across
   bytecode format upgrades.
+- `artifact_fallback_info(text) -> Result<ArtifactFallbackInfo, ArtifactError>`
+  / `artifact_fallback_info_with(text, limits) -> Result<ArtifactFallbackInfo, ArtifactError>`:
+  extract `ArtifactFallbackInfo { expanded, signature, commands, pipe_sources,
+  host_pure_fns }` without decoding bytecode chunks or enforcing the current
+  artifact `:version`, so hosts can inspect a stale-version artifact's required
+  capabilities before recompiling.
+- `recompile_artifact(dialect, name, text) -> Result<CompiledFn, ArtifactRecompileError>`
+  / `recompile_artifact_with(dialect, name, text, limits) -> Result<CompiledFn, ArtifactRecompileError>`:
+  recompile a stored artifact across bytecode versions by extracting
+  `ArtifactFallbackInfo`, validating up front that `dialect` supplies every
+  recorded entry in `commands`, `pipe_sources`, and `host_pure_fns` with an
+  identical `CommandSig`, compiling `:expanded` against a clone of `dialect`
+  with preludes stripped and `forbid_user_macros(true)` applied (so prelude
+  edits since declaration cannot alter `:expanded`), and failing closed if the
+  recompiled `Signature` differs from the stored `:signature`.
+- `ArtifactRecompileError` (`#[non_exhaustive]`): `Artifact(ArtifactError)`,
+  `MissingCapability { kind, name }`,
+  `CapabilityMismatch { kind, name, expected, found }`, `Compile(Diagnostic)`,
+  and `SignatureMismatch { stored, recompiled }`. Hosts that intentionally
+  accept signature changes can compose `artifact_fallback_info_with` and
+  `declare_with` directly.
 
 Artifacts omit `:host_pure_fns` when empty (preserving backwards compatibility
 with existing v3 artifacts) and serialize the required pure host function
@@ -376,9 +397,51 @@ assert_eq!(
 );
 ```
 
+When a bytecode format upgrade causes `CompiledFn::from_artifact_text` to
+return `ArtifactError::UnsupportedVersion`, inspect the artifact's recorded
+capabilities with `artifact_fallback_info` and recompile it against the current
+host `Dialect` with `recompile_artifact`:
+
+```rust
+use klisp::{
+    artifact_fallback_info, declare_with, recompile_artifact, ArtifactError,
+    ArtifactRecompileError, BoundaryType, CommandSig, CommandType, CompiledFn, Dialect,
+};
+
+let dialect = Dialect::new().command(CommandSig::new(
+    "log!",
+    vec![CommandType::Scalar(BoundaryType::Text)],
+    CommandType::unit(),
+));
+
+let compiled = declare_with(&dialect, "notify", r#"(fn [msg] (log! msg))"#)
+    .expect("effectful function compiles");
+let stale = compiled.to_artifact_text().replacen(":version 3", ":version 2", 1);
+
+assert_eq!(
+    CompiledFn::from_artifact_text(&stale).unwrap_err(),
+    ArtifactError::UnsupportedVersion(2)
+);
+
+let info = artifact_fallback_info(&stale).expect("fallback metadata parses across versions");
+assert!(info.signature.effects.io);
+assert_eq!(info.commands.len(), 1);
+assert_eq!(info.commands[0].name, "log!");
+
+let recompiled = recompile_artifact(&dialect, "notify", &stale)
+    .expect("recompiles against matching dialect");
+assert_eq!(recompiled.signature(), compiled.signature());
+
+let missing = recompile_artifact(&Dialect::new(), "notify", &stale).unwrap_err();
+assert!(matches!(
+    missing,
+    ArtifactRecompileError::MissingCapability { kind: "command", ref name } if name == "log!"
+));
+```
+
 Artifact, `Journal`, `IoCache` and `Value` text loaders (the `from_text`,
-`from_artifact_text`, `artifact_expanded_text` and `from_edn_text`
-families) read the EDN subset klisp writes with klisp's own reader, on a
+`from_artifact_text`, `artifact_expanded_text`, `artifact_fallback_info` and
+`from_edn_text` families) read the EDN subset klisp writes with klisp's own reader, on a
 bounded stack and in linear time. They apply `SourceLimits::max_bytes`, and
 values in stored text are read at any depth: walk the values you get back
 iteratively, since a value may nest deeper than a recursive walker in your
