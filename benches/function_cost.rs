@@ -43,7 +43,7 @@ const TWENTY_LINES: &str = r#"(fn [score age name]
                     :else         0)
         total (+ base bonus)
         label (str band "-" name)
-        grade (get-or {90 "A" 80 "B" 70 "C" 60 "D"}
+        grade (get-or (hmap 90 "A" 80 "B" 70 "C" 60 "D")
                       (* 10 (/ score 10))
                       "F")
         flag  (contains #{"gold" "silver"} band)]

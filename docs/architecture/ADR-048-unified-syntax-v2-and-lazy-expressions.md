@@ -1,7 +1,7 @@
 ---
 id: ADR-048
 title: Unified surface syntax v2 and transparent pure lazy expressions
-status: implementing
+status: implemented
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Unify lists, tuples, hmap, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness
@@ -254,7 +254,7 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - [x] T5 Add pure-only `'expr` lowering/typing, `Value::Lazy` with iterative `src/traverse.rs` and `ValueFolder::other`, and iterative VM continuation forcing (strict ops, nested `=`/`!=`, `Key` conversion, host/pipe deep-forcing, `CallError::Body` cycle detection, abnormal-exit rollback) with unit and deep-stack tests (after: T4)
 - [x] T6 Add per-snapshot thunk-ID sharing serialization for `Value::Lazy` in `IoCache` (`src/edn_codec.rs`, `src/io.rs`) with round-trip and aliased fuel-parity tests (after: T5)
 - [x] T7 Complete `klisp-spec`, `klisp-capi`, `klisp-lazyflow`, and `docs/guide/*.md` / `docs/ARCHITECTURE.md` coverage and doc-tests for v2 syntax and `'expr` laziness, and record `ADR-017`/`ADR-044` supersession links (after: T6)
-- [ ] G1 Verify `cargo test` and `klisp-spec` pass with v2 syntax, collections, unified `^`/`defsig`, `kebab-case`, and legacy-form refusals (`'(1 2)`, `{"a" 1}`, `partial`, `#fn`, `if_let`, `pipe/delay_by`) (after: T7)
-- [ ] G2 Verify transparent pure `'expr` semantics (unused, memoized, nested `=`, map/set keys, purity refusal, cycles, abnormal-exit rollback, host/pipe deep-forcing) (after: T7)
-- [ ] G3 Run `scripts/gates.sh` including `scripts/callgraph-gate.sh` (zero unclassified cycles), 64 KiB deep-stack tests, `IoCache` thunk round-trip tests, and `klisp-capi` ABI tests (after: T7)
-- [ ] G4 Verify `ARTIFACT_VERSION == 4` rejects v3 artifacts and `cargo bench --bench function_cost` shows `<= 5%` median eager-path regression (after: T7)
+- [x] G1 Verify `cargo test` and `klisp-spec` pass with v2 syntax, collections, unified `^`/`defsig`, `kebab-case`, and legacy-form refusals (`'(1 2)`, `{"a" 1}`, `partial`, `#fn`, `if_let`, `pipe/delay_by`) (after: T7)
+- [x] G2 Verify transparent pure `'expr` semantics (unused, memoized, nested `=`, map/set keys, purity refusal, cycles, abnormal-exit rollback, host/pipe deep-forcing) (after: T7)
+- [x] G3 Run `scripts/gates.sh` including `scripts/callgraph-gate.sh` (zero unclassified cycles), 64 KiB deep-stack tests, `IoCache` thunk round-trip tests, and `klisp-capi` ABI tests (after: T7)
+- [x] G4 Verify `ARTIFACT_VERSION == 4` rejects v3 artifacts and `cargo bench --bench function_cost` shows `<= 5%` median eager-path regression (after: T7)
