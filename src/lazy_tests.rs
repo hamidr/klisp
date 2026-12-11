@@ -585,3 +585,204 @@ fn given_map_over_host_command_with_lazy_elements_when_stepped_then_command_args
         other => panic!("expected Command, got {other:?}"),
     }
 }
+
+fn ping_dialect() -> Dialect {
+    Dialect::new().command(CommandSig::new(
+        "ping",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ))
+}
+
+fn step_through_round_trip(
+    f: &CompiledFn,
+    args: &[Value],
+    reply: Value,
+    fuel_budget: u64,
+) -> (Value, u64, u64) {
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let out1 = f.step_cached(
+        args,
+        &journal,
+        &mut cache,
+        &ChainLimits::new(Limits::unbounded(fuel_budget)),
+    );
+    let cmd = match out1.result.unwrap() {
+        StepResult::Command { command, .. } => command,
+        other => panic!("expected Command, got {other:?}"),
+    };
+    let snap_text = cache.to_text();
+    let mut restored = IoCache::from_text(&snap_text).expect("IoCache round-trip must succeed");
+    journal.push(cmd.name, cmd.args, reply);
+    let out2 = f.step_cached(
+        args,
+        &journal,
+        &mut restored,
+        &ChainLimits::new(Limits::unbounded(fuel_budget)),
+    );
+    match out2.result.unwrap() {
+        StepResult::Done(val) => (val, out1.fuel_used, out2.fuel_used),
+        other => panic!("expected Done, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_unevaluated_lazy_across_io_when_cache_round_tripped_then_resumes_correctly() {
+    let dialect = ping_dialect();
+    let f = declare_with(
+        &dialect,
+        "lazy_io_uneval",
+        "(fn [n] (let [x '(+ n 10) r (ping 1)] (+ r x)))",
+    )
+    .unwrap();
+    let (val, _, _) = step_through_round_trip(&f, &[Value::Int(5)], Value::Int(100), 100_000);
+    assert_eq!(val, Value::Int(115));
+}
+
+#[test]
+fn given_evaluated_lazy_across_io_when_cache_round_tripped_then_does_not_reevaluate() {
+    let dialect = ping_dialect();
+    let f = declare_with(
+        &dialect,
+        "lazy_io_eval",
+        "(fn [n]
+           (let [x '(loop [i n acc 0] (if (= i 0) acc (recur (- i 1) (+ acc i))))
+                 a (+ x 0)
+                 r (ping 1)]
+             (+ a (+ r x))))",
+    )
+    .unwrap();
+    let (val, fuel1, fuel2) =
+        step_through_round_trip(&f, &[Value::Int(200)], Value::Int(7), 500_000);
+    assert_eq!(val, Value::Int(20100 + 7 + 20100));
+    assert!(
+        fuel2 < fuel1 / 4,
+        "expected already-evaluated thunk not to re-evaluate after IoCache round-trip: fuel1={fuel1}, fuel2={fuel2}"
+    );
+}
+
+#[test]
+fn given_aliased_lazy_across_io_when_cache_round_tripped_then_evaluates_once_with_fuel_parity() {
+    let dialect = ping_dialect();
+    let f = declare_with(
+        &dialect,
+        "lazy_io_alias",
+        "(fn [n]
+           (let [x '(loop [i n acc 0] (if (= i 0) acc (recur (- i 1) (+ acc i))))
+                 y x
+                 pair [x y]
+                 r (ping 1)]
+             (match pair
+               [a b] (+ r (+ a (+ b (+ x y))))
+               _ 0)))",
+    )
+    .unwrap();
+
+    let args = [Value::Int(200)];
+    let reply = Value::Int(3);
+
+    let (cached_val, fuel1, fuel2) = step_through_round_trip(&f, &args, reply.clone(), 500_000);
+    assert_eq!(cached_val, Value::Int(3 + 4 * 20100));
+
+    let mut journal = Journal::new();
+    let step1 = f.step(
+        &args,
+        &journal,
+        &ChainLimits::new(Limits::unbounded(500_000)),
+    );
+    let cmd = match step1.result.unwrap() {
+        StepResult::Command { command, .. } => command,
+        other => panic!("expected Command, got {other:?}"),
+    };
+    journal.push(cmd.name, cmd.args, reply);
+    let step2 = f.step(
+        &args,
+        &journal,
+        &ChainLimits::new(Limits::unbounded(500_000)),
+    );
+    let replay_val = match step2.result.unwrap() {
+        StepResult::Done(v) => v,
+        other => panic!("expected Done, got {other:?}"),
+    };
+    assert_eq!(replay_val, cached_val);
+    assert_eq!(
+        fuel1 + fuel2,
+        step2.fuel_used,
+        "aliased thunk across IoCache round-trip must match uninterrupted step fuel parity: fuel1={fuel1}, fuel2={fuel2}, replay={}",
+        step2.fuel_used
+    );
+}
+
+#[test]
+fn given_nested_lazy_in_containers_and_closures_across_io_when_cache_round_tripped_then_resumes_correctly(
+) {
+    let dialect = ping_dialect();
+    let source = "
+      (fn [n]
+        (let [base '(+ n 1)
+              nested '['(+ base 2)]
+              rec {:k '(+ base 3)}
+              tup (tuple '(+ base 4) 'base)
+              mp (hmap \"v\" '(+ base 5))
+              opt (some '(+ base 6))
+              clo (fn [] '(+ base 7))
+              r (ping 1)]
+          (let [v1 (match nested [x] x _ 0)
+                v2 (:k rec)
+                v3 (+ (fst tup) (snd tup))
+                v4 (get-or mp \"v\" 0)
+                v5 (match opt (some x) x nil 0)
+                v6 (clo)]
+            (+ r (+ v1 (+ v2 (+ v3 (+ v4 (+ v5 v6)))))))))
+    ";
+    let f = declare_with(&dialect, "lazy_io_nested", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("lazy_io_nested", source)));
+    let (val, _, _) = step_through_round_trip(&f, &[Value::Int(10)], Value::Int(100), 200_000);
+    assert_eq!(val, Value::Int(204));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_nested_lazy_in_variant_across_io_when_cache_round_tripped_then_resumes_correctly() {
+    let dialect = ping_dialect();
+    let source = "
+      (defdata Box (Wrap int))
+      (def run (fn [n]
+        (let [base '(+ n 1)
+              var (Box/Wrap '(+ base 6))
+              r (ping 1)]
+          (match var (Box/Wrap x) (+ r x)))))
+    ";
+    let module = crate::declare_module(&dialect, "lazy_io_variant", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("lazy_io_variant", source)));
+    let f = module.get("run").expect("run exported");
+    let (val, _, _) = step_through_round_trip(f, &[Value::Int(10)], Value::Int(100), 200_000);
+    assert_eq!(val, Value::Int(117));
+}
+
+#[test]
+fn given_invalid_lazy_thunk_id_in_io_cache_when_decoded_then_returns_invalid_format() {
+    let dialect = ping_dialect();
+    let f = declare_with(
+        &dialect,
+        "lazy_io_bad_id",
+        "(fn [n] (let [x '(+ n 1) r (ping 1)] (+ r x)))",
+    )
+    .unwrap();
+    let mut cache = IoCache::new();
+    let _ = f.step_cached(
+        &[Value::Int(1)],
+        &Journal::new(),
+        &mut cache,
+        &ChainLimits::new(Limits::unbounded(10_000)),
+    );
+    let snap = cache.to_text();
+    let corrupted = snap.replacen("(lazy 0)", "(lazy 99)", 1);
+    assert_ne!(snap, corrupted, "expected snapshot to contain (lazy 0)");
+    let err = IoCache::from_text(&corrupted).unwrap_err();
+    assert!(
+        matches!(err, crate::ArtifactError::InvalidFormat(_)),
+        "expected InvalidFormat, got {err:?}"
+    );
+}
