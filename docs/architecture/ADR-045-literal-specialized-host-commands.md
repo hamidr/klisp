@@ -153,7 +153,7 @@ host-side AST rewriting.
 
 ## Tasks
 
-- [ ] T1 Add `LiteralArg`, `SpecializedCall`, `CommandSpecializer`, and `Dialect::specialized_command` (plus `is_reserved_name` and `free_symbols` integration)
+- [x] T1 Add `LiteralArg`, `SpecializedCall`, `CommandSpecializer`, and `Dialect::specialized_command` (plus `is_reserved_name` and `free_symbols` integration)
 - [ ] T2 Integrate specialized command call-site resolution, validation, and bytecode emission in `typer.rs`, `bytecode.rs`, `lib.rs`, and `module.rs` with unit tests (after: T1)
 - [ ] T3 Add optional `:specialized_commands` artifact serialization, `ArtifactFallbackInfo` field, and capability validation in `from_artifact_text_with_dialect` and `recompile_artifact_with` with unit tests (after: T2)
 - [ ] T4 Update `docs/guide/rust-api.md` for `Dialect::specialized_command` and artifact capability validation (after: T3)

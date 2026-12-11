@@ -920,6 +920,46 @@ pub struct CommandSig {
     pub ret: CommandType,
 }
 
+/// Compile-time literal argument inspected by a specialized command resolver.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum LiteralArg {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(String),
+    /// Argument expression is not a compile-time literal.
+    Dynamic,
+}
+
+/// Per-call-site resolution context passed to a [`CommandSpecializer`].
+#[derive(Clone, Debug)]
+pub struct SpecializedCall<'a> {
+    pub command_name: &'a str,
+    pub literal_args: &'a [LiteralArg],
+    pub pos: Pos,
+}
+
+/// Host callback resolving a [`CommandSig`] per call site from compile-time
+/// literal arguments during typechecking.
+pub type CommandSpecializer =
+    dyn Fn(&SpecializedCall<'_>) -> Result<CommandSig, String> + Send + Sync;
+
+#[derive(Clone)]
+pub(crate) struct SpecializedCommand {
+    pub(crate) name: String,
+    #[allow(dead_code)]
+    pub(crate) resolver: Arc<CommandSpecializer>,
+}
+
+impl std::fmt::Debug for SpecializedCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpecializedCommand")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl CommandSig {
     pub fn new(name: impl Into<String>, params: Vec<CommandType>, ret: CommandType) -> Self {
         CommandSig {

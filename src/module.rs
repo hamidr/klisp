@@ -908,6 +908,9 @@ fn expand_and_collect_free_symbols(
     for pf in dialect.pure_fns.iter() {
         free.remove(pf.name.as_str());
     }
+    for cmd in dialect.specialized_commands.iter() {
+        free.remove(cmd.name.as_str());
+    }
     free.remove(self_name);
     Ok(free)
 }

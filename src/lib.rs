@@ -64,6 +64,8 @@ mod names_tests;
 #[cfg(test)]
 mod reserve_tests;
 #[cfg(test)]
+mod specialized_command_tests;
+#[cfg(test)]
 mod stored_text_tests;
 #[cfg(test)]
 mod syntax_meta_tests;
@@ -102,8 +104,9 @@ pub use host_pure::{HostCallContext, HostFuelExhausted, HostPureError, HostPureF
 pub use imbl::{OrdMap, OrdSet};
 pub use io::IndexedPipe;
 pub use io::{
-    BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandType,
-    IndexedCommand, IoCache, Journal, JournalEntry, StepOutcome, StepResult, DEFAULT_MAX_STEPS,
+    BatchStepOutcome, BatchStepResult, ChainLimits, Command, CommandSig, CommandSpecializer,
+    CommandType, IndexedCommand, IoCache, Journal, JournalEntry, LiteralArg, SpecializedCall,
+    StepOutcome, StepResult, DEFAULT_MAX_STEPS,
 };
 pub use journal::JournalError;
 pub use macros::{ExpansionLimits, DEFAULT_MAX_EXPANSION_DEPTH, DEFAULT_MAX_EXPANSION_NODES};
@@ -179,6 +182,7 @@ pub struct Dialect {
     pub(crate) type_limits: TypeLimits,
     pub(crate) compile_budget: Option<CompileBudget>,
     commands: Arc<Vec<CommandSig>>,
+    pub(crate) specialized_commands: Arc<Vec<io::SpecializedCommand>>,
     pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
     pub(crate) pure_fns: Arc<Vec<CommandSig>>,
     pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
@@ -200,6 +204,7 @@ impl std::fmt::Debug for Dialect {
         s.field("type_limits", &self.type_limits);
         s.field("has_compile_budget", &self.compile_budget.is_some());
         s.field("commands", &self.commands);
+        s.field("specialized_commands", &self.specialized_commands);
         s.field("pipe_sources", &self.pipe_sources);
         s.field("pure_fns", &self.pure_fns);
         {
@@ -336,6 +341,24 @@ impl Dialect {
         &self.commands
     }
 
+    /// Registers a host IO command whose signature is resolved per call site
+    /// from its compile-time literal arguments during typechecking.
+    pub fn specialized_command<F>(mut self, name: impl Into<String>, resolver: F) -> Self
+    where
+        F: Fn(&SpecializedCall<'_>) -> Result<CommandSig, String> + Send + Sync + 'static,
+    {
+        Arc::make_mut(&mut self.specialized_commands).push(io::SpecializedCommand {
+            name: name.into(),
+            resolver: Arc::new(resolver),
+        });
+        self
+    }
+
+    /// Returns the names of registered literal-specialized host IO commands.
+    pub fn specialized_command_names(&self) -> impl Iterator<Item = &str> {
+        self.specialized_commands.iter().map(|c| c.name.as_str())
+    }
+
     /// Registers a host stream source with its parameter types and stream element type.
     ///
     /// Signatures are validated at compile/declare time: [`CommandType::OpenRecord`]
@@ -421,6 +444,7 @@ impl Dialect {
             type_limits: self.type_limits,
             compile_budget: self.compile_budget.clone(),
             commands: Arc::clone(&self.commands),
+            specialized_commands: Arc::clone(&self.specialized_commands),
             pipe_sources: Arc::clone(&self.pipe_sources),
             pure_fns: Arc::clone(&self.pure_fns),
             pure_fn_handlers: Arc::clone(&self.pure_fn_handlers),
@@ -498,6 +522,7 @@ impl Dialect {
             || special_forms().any(|n| n == name)
             || prelude_macros.contains(name)
             || self.commands.iter().any(|c| c.name == name)
+            || self.specialized_commands.iter().any(|c| c.name == name)
             || self.pipe_sources.iter().any(|c| c.name == name)
             || self.pure_fns.iter().any(|c| c.name == name)
             || self.reserved_names.contains(name))
@@ -943,6 +968,9 @@ pub fn free_symbols(
         free.remove(builtin);
     }
     for cmd in dialect.commands.iter() {
+        free.remove(cmd.name.as_str());
+    }
+    for cmd in dialect.specialized_commands.iter() {
         free.remove(cmd.name.as_str());
     }
     for src in dialect.pipe_sources.iter() {
