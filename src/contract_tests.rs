@@ -750,3 +750,41 @@ fn declare_module_ignores_single_target_contract() {
     assert!(module.get("risky").is_some());
     assert!(module.get("stream").is_some());
 }
+
+#[test]
+fn given_optional_scalar_return_constraint_when_declaring_then_scalars_and_optional_scalars_pass_and_others_fail(
+) {
+    let dialect = Dialect::new()
+        .with_contract(SignatureContract::new().with_return(ReturnConstraint::OptionalScalar));
+
+    assert!(declare_with(&dialect, "ret_int", "(fn [x] (+ x 1))").is_ok());
+    assert!(declare_with(&dialect, "ret_text", r#"(fn [x] (str x "!"))"#).is_ok());
+    assert!(declare_with(&dialect, "ret_bool", "(fn [x] (> x 0))").is_ok());
+    assert!(declare_with(&dialect, "ret_float", "(fn [x] (+ x 1.0))").is_ok());
+    assert!(declare_with(&dialect, "ret_opt_int", "(fn [x] (some (+ x 1)))").is_ok());
+    assert!(declare_with(
+        &dialect,
+        "ret_opt_text",
+        r#"(fn [x] (if (> x 0) (some "ok") nil))"#
+    )
+    .is_ok());
+    assert!(declare_with(&dialect, "ret_opt_bool", "(fn [x] (some (> x 0)))").is_ok());
+    assert!(declare_with(&dialect, "ret_opt_float", "(fn [x] (some (+ x 1.0)))").is_ok());
+
+    for (name, src) in [
+        ("ret_list", "(fn [] '(1 2))"),
+        ("ret_opt_list", "(fn [] (some '(1 2)))"),
+        ("ret_opt_opt", "(fn [x] (some (some (+ x 1))))"),
+        ("ret_unit", "(fn [] unit)"),
+        ("ret_opt_unit", "(fn [] (some unit))"),
+    ] {
+        let err = declare_with(&dialect, name, src).expect_err(&format!(
+            "{name} must fail ReturnConstraint::OptionalScalar"
+        ));
+        assert_eq!(
+            err.kind(),
+            crate::DiagnosticKind::Contract,
+            "{name} should report DiagnosticKind::Contract, got: {err:?}"
+        );
+    }
+}

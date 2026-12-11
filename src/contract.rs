@@ -37,6 +37,10 @@ pub enum ReturnConstraint {
     PipeRecord(BTreeMap<String, BoundaryType>),
     /// Require the return type to be a scalar type (`int`, `float`, `bool`, or `text`).
     Scalar,
+    /// Require the return type to be a scalar (`int`, `float`, `bool`, `text`)
+    /// or an optional scalar (`(option int)`, `(option float)`, `(option bool)`,
+    /// or `(option text)`).
+    OptionalScalar,
 }
 
 /// Policy for the `io` effect on a declared function.

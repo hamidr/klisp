@@ -127,6 +127,7 @@ enum Want {
     BoundaryRecord,
     AnyCommandValue,
     Scalar,
+    OptionalScalar,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1452,13 +1453,48 @@ impl Checker<'_, '_, '_> {
                     self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
+            (
+                Want::OptionalScalar,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text,
+            ) => (true, String::new()),
+            (Want::OptionalScalar, TypeNode::Option(inner)) => {
+                if matches!(
+                    self.infer.arena.node(inner),
+                    TypeNode::Var(_)
+                        | TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                ) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!(
+                            "contract requires scalar or optional scalar type, found {}",
+                            self.infer.arena.render_type_for_diagnostic(t)
+                        ),
+                    )
+                }
+            }
+            (Want::OptionalScalar, _) => (
+                false,
+                format!(
+                    "contract requires scalar or optional scalar type, found {}",
+                    self.infer.arena.render_type_for_diagnostic(t)
+                ),
+            ),
         };
         if !ok {
             return Err(TypeError {
                 msg,
                 pos,
                 def_idx: None,
-                kind: if matches!(want, Want::Scalar) {
+                kind: if matches!(want, Want::Scalar | Want::OptionalScalar) {
                     crate::diag::DiagnosticKind::Contract
                 } else {
                     crate::diag::DiagnosticKind::Type
@@ -2233,13 +2269,48 @@ impl Checker<'_, '_, '_> {
                     self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
+            (
+                Want::OptionalScalar,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text,
+            ) => (true, String::new()),
+            (Want::OptionalScalar, TypeNode::Option(inner)) => {
+                if matches!(
+                    self.infer.arena.node(inner),
+                    TypeNode::Var(_)
+                        | TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                ) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!(
+                            "contract requires scalar or optional scalar type, found {}",
+                            self.infer.arena.render_type_for_diagnostic(t)
+                        ),
+                    )
+                }
+            }
+            (Want::OptionalScalar, _) => (
+                false,
+                format!(
+                    "contract requires scalar or optional scalar type, found {}",
+                    self.infer.arena.render_type_for_diagnostic(t)
+                ),
+            ),
         };
         if !ok {
             return Err(TypeError {
                 msg,
                 pos: c.pos,
                 def_idx: c.def_idx,
-                kind: if matches!(c.want, Want::Scalar) {
+                kind: if matches!(c.want, Want::Scalar | Want::OptionalScalar) {
                     crate::diag::DiagnosticKind::Contract
                 } else {
                     crate::diag::DiagnosticKind::Type
@@ -2384,6 +2455,10 @@ impl Checker<'_, '_, '_> {
             }
             crate::contract::ReturnConstraint::Scalar => {
                 self.require(ret_ty, pos, Want::Scalar);
+                Ok(())
+            }
+            crate::contract::ReturnConstraint::OptionalScalar => {
+                self.require(ret_ty, pos, Want::OptionalScalar);
                 Ok(())
             }
         };
