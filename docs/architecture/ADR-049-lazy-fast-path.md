@@ -1,7 +1,7 @@
 ---
 id: ADR-049
 title: Lazy fast path with a static per-program lazy flag and cheaper checks
-status: proposed
+status: accepted
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Skip every lazy check in programs with no MakeLazy op, then cheapen builtin-call checks for programs that use 'expr
