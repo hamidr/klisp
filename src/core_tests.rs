@@ -35,6 +35,7 @@ fn program(name: &str, ir: IrArena, root: LambdaId) -> TestProg {
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        Vec::new(),
     )
     .expect("compile");
     TestProg {

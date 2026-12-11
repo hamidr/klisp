@@ -1453,6 +1453,7 @@ fn compile_collected(
         dialect.type_limits,
         &mut budget,
         &dialect.commands,
+        &dialect.specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
         target_contract,
@@ -1468,6 +1469,7 @@ fn compile_collected(
             .with_source(src)
     })?;
     let inferred_map = module_inferred.defs;
+    let used_specialized_commands = Arc::new(module_inferred.used_specialized_commands);
 
     let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
         &ir,
@@ -1478,6 +1480,7 @@ fn compile_collected(
         &module_inferred.effectful_lambdas,
         &module_inferred.effectful_partials,
         &dialect.commands,
+        &used_specialized_commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
     )?);
@@ -1501,6 +1504,7 @@ fn compile_collected(
                 let program = Program {
                     name: Arc::clone(&def_name),
                     commands: dialect.commands.clone(),
+                    specialized_commands: Arc::clone(&used_specialized_commands),
                     pipe_sources: dialect.pipe_sources.clone(),
                     host_pure_fns: dialect.pure_fns.clone(),
                     host_pure_handlers: dialect.pure_fn_handlers.clone(),

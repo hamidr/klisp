@@ -117,6 +117,7 @@ pub(crate) fn body_error<T>(msg: impl Into<String>, pos: Pos) -> Result<T, Stop>
 pub(crate) struct Program {
     pub(crate) name: Arc<str>,
     pub(crate) commands: Arc<Vec<crate::io::CommandSig>>,
+    pub(crate) specialized_commands: Arc<Vec<String>>,
     pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_fns: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_handlers: Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>,
@@ -130,6 +131,7 @@ impl std::fmt::Debug for Program {
         f.debug_struct("Program")
             .field("name", &self.name)
             .field("commands", &self.commands)
+            .field("specialized_commands", &self.specialized_commands)
             .field("pipe_sources", &self.pipe_sources)
             .field("host_pure_fns", &self.host_pure_fns)
             .field("host_pure_handlers_len", &self.host_pure_handlers.len())
@@ -164,11 +166,13 @@ impl Program {
         effectful_lambdas: &EffectfulLambdas,
         effectful_partials: &EffectfulPartials,
         commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
+        specialized_commands: impl Into<Arc<Vec<String>>>,
         pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         host_pure_fns: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         host_pure_handlers: impl Into<Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>>,
     ) -> Result<Self, crate::Diagnostic> {
         let commands = commands.into();
+        let specialized_commands = specialized_commands.into();
         let pipe_sources = pipe_sources.into();
         let host_pure_fns = host_pure_fns.into();
         let host_pure_handlers = host_pure_handlers.into();
@@ -181,12 +185,14 @@ impl Program {
             effectful_lambdas,
             effectful_partials,
             &commands,
+            &specialized_commands,
             &pipe_sources,
             &host_pure_fns,
         )?;
         Ok(Program {
             name,
             commands,
+            specialized_commands,
             pipe_sources,
             host_pure_fns,
             host_pure_handlers,
@@ -206,6 +212,7 @@ impl Program {
         Program {
             name,
             commands: commands.into(),
+            specialized_commands: Arc::new(Vec::new()),
             pipe_sources: pipe_sources.into(),
             host_pure_fns: Arc::new(Vec::new()),
             host_pure_handlers: Arc::new(Vec::new()),

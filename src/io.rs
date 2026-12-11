@@ -948,7 +948,6 @@ pub type CommandSpecializer =
 #[derive(Clone)]
 pub(crate) struct SpecializedCommand {
     pub(crate) name: String,
-    #[allow(dead_code)]
     pub(crate) resolver: Arc<CommandSpecializer>,
 }
 
@@ -1655,12 +1654,18 @@ fn replay_entry(
             reason: format!("command `{name}` arguments diverged from journal"),
         });
     }
-    let Some(sig) = program.commands.iter().find(|c| c.name == name.as_ref()) else {
+    let sig = program.commands.iter().find(|c| c.name == name.as_ref());
+    let is_specialized = sig.is_none()
+        && program
+            .specialized_commands
+            .iter()
+            .any(|s| s == name.as_ref());
+    if sig.is_none() && !is_specialized {
         return Err(CallError::Journal {
             index,
             reason: format!("command `{name}` is not registered"),
         });
-    };
+    }
     if let Some(fail_val) = &entry.failed {
         m.alloc(fail_val.heap_bytes()).map_err(map_stop)?;
         return Ok(Err(fail_val.clone()));
@@ -1669,11 +1674,13 @@ fn replay_entry(
         m.alloc(err_msg.len()).map_err(map_stop)?;
         return Ok(Err(Value::Text(Arc::from(err_msg.as_str()))));
     }
-    if !sig.ret.matches_value(&entry.result) {
-        return Err(CallError::ResultType {
-            index,
-            command: entry.command.clone(),
-        });
+    if let Some(sig) = sig {
+        if !sig.ret.matches_value(&entry.result) {
+            return Err(CallError::ResultType {
+                index,
+                command: entry.command.clone(),
+            });
+        }
     }
     m.alloc(entry.result.heap_bytes()).map_err(map_stop)?;
     Ok(Ok(entry.result.clone()))

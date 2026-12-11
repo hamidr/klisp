@@ -149,6 +149,7 @@ pub(crate) fn compile_functions(
     effectful_lambdas: &EffectfulLambdas,
     effectful_partials: &EffectfulPartials,
     commands: &[crate::io::CommandSig],
+    specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
 ) -> Result<Vec<Chunk>, Diagnostic> {
@@ -161,6 +162,7 @@ pub(crate) fn compile_functions(
         effectful_lambdas,
         effectful_partials,
         commands,
+        specialized_commands,
         pipe_sources,
         pure_fns,
     )
@@ -176,6 +178,7 @@ pub(crate) fn compile_functions_with_sources(
     effectful_lambdas: &EffectfulLambdas,
     effectful_partials: &EffectfulPartials,
     commands: &[crate::io::CommandSig],
+    specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
 ) -> Result<Vec<Chunk>, Diagnostic> {
@@ -188,6 +191,11 @@ pub(crate) fn compile_functions_with_sources(
     let mut cmd_names = BTreeSet::new();
     for c in commands {
         if let Some(sid) = ir.lookup_str(&c.name) {
+            cmd_names.insert(sid);
+        }
+    }
+    for name in specialized_commands {
+        if let Some(sid) = ir.lookup_str(name) {
             cmd_names.insert(sid);
         }
     }
@@ -2968,6 +2976,7 @@ mod variant_bytecode_tests {
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("compile");
         assert!(chunks[0].code.iter().any(|op| matches!(
@@ -3023,6 +3032,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
+            &[],
             &[],
             &[],
             &[],
@@ -3194,6 +3204,7 @@ mod stack_safe_bytecode_tests {
                 &[],
                 &[],
                 &[],
+                &[],
             )
             .expect("compile");
             assert_eq!(chunks.len(), 501);
@@ -3331,6 +3342,7 @@ mod stack_safe_bytecode_tests {
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("65,535 simultaneous locals must succeed");
         assert_eq!(chunks[0].locals_count, u16::MAX);
@@ -3396,6 +3408,7 @@ mod stack_safe_bytecode_tests {
             &[],
             &[],
             &[],
+            &[],
         )
         .expect("sequential scopes must reuse slots");
         assert_eq!(chunks[0].locals_count, 1);
@@ -3436,6 +3449,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
+            &[],
             &[],
             &[],
             &[],
@@ -3482,6 +3496,7 @@ mod stack_safe_bytecode_tests {
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
             &EffectfulPartials::new(),
+            &[],
             &[],
             &[],
             &[],

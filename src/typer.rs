@@ -78,6 +78,7 @@ pub(crate) struct Inferred {
     pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
     pub(crate) effectful_partials: BTreeSet<ExprId>,
+    pub(crate) used_specialized_commands: Vec<String>,
 }
 
 #[cfg(test)]
@@ -107,6 +108,7 @@ pub(crate) struct ModuleInferred {
     pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
     pub(crate) effectful_partials: BTreeSet<ExprId>,
+    pub(crate) used_specialized_commands: Vec<String>,
 }
 
 #[cfg(all(test, feature = "modules"))]
@@ -297,6 +299,8 @@ struct Checker<'a, 'b, 'g> {
     self_name: &'a str,
     self_ty: TypeId,
     commands: &'a [crate::io::CommandSig],
+    specialized_commands: &'a [crate::io::SpecializedCommand],
+    used_specialized_commands: BTreeSet<String>,
     pipe_sources: &'a [crate::io::CommandSig],
     pure_fns: &'a [crate::io::CommandSig],
     #[cfg(feature = "modules")]
@@ -388,6 +392,12 @@ struct LambdaState {
 
 enum CallFinishKind {
     Normal {
+        args_start: u32,
+        args_len: u32,
+        pos: Pos,
+    },
+    Specialized {
+        fn_ty: TypeId,
         args_start: u32,
         args_len: u32,
         pos: Pos,
@@ -788,6 +798,7 @@ pub(crate) fn check_lambda(
         crate::types::TypeLimits::default(),
         &mut none,
         commands,
+        &[],
         pipe_sources,
         pure_fns,
         None,
@@ -803,6 +814,7 @@ pub(crate) fn check_lambda_with_limits(
     type_limits: crate::types::TypeLimits,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
     commands: &[crate::io::CommandSig],
+    specialized_commands: &[crate::io::SpecializedCommand],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
     contract: Option<&crate::contract::SignatureContract>,
@@ -821,6 +833,8 @@ pub(crate) fn check_lambda_with_limits(
         self_name: name,
         self_ty: TypeId::INT,
         commands,
+        specialized_commands,
+        used_specialized_commands: BTreeSet::new(),
         pipe_sources,
         pure_fns,
         #[cfg(feature = "modules")]
@@ -896,6 +910,7 @@ pub(crate) fn check_lambda_with_limits(
                 recover_pat_types: c.recover_pat_types,
                 effectful_lambdas,
                 effectful_partials,
+                used_specialized_commands: c.used_specialized_commands.into_iter().collect(),
             })
         }
         _ => Err(TypeError {
@@ -927,6 +942,7 @@ pub(crate) fn check_module_defs(
         crate::types::TypeLimits::default(),
         &mut none,
         commands,
+        &[],
         pipe_sources,
         pure_fns,
         None,
@@ -943,6 +959,7 @@ pub(crate) fn check_module_defs_with_limits(
     type_limits: crate::types::TypeLimits,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
     commands: &[crate::io::CommandSig],
+    specialized_commands: &[crate::io::SpecializedCommand],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
     target_contract: Option<(&str, &crate::contract::SignatureContract)>,
@@ -973,6 +990,8 @@ pub(crate) fn check_module_defs_with_limits(
         self_name: "",
         self_ty: TypeId::INT,
         commands,
+        specialized_commands,
+        used_specialized_commands: BTreeSet::new(),
         pipe_sources,
         pure_fns,
         defs: BTreeMap::new(),
@@ -1209,6 +1228,7 @@ pub(crate) fn check_module_defs_with_limits(
         recover_pat_types: c.recover_pat_types,
         effectful_lambdas,
         effectful_partials,
+        used_specialized_commands: c.used_specialized_commands.into_iter().collect(),
     })
 }
 
@@ -4093,6 +4113,16 @@ impl Checker<'_, '_, '_> {
                 })));
             return Ok(self.infer.arena.intern_fn(&params, ret, eff));
         }
+        if self.specialized_commands.iter().any(|c| c.name == name_str) {
+            return Err(TypeError {
+                msg: format!(
+                    "specialized command `{name_str}` must be called directly as `({name_str} arg1 ...)`"
+                ),
+                pos,
+                def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
+            });
+        }
         if let Some(src) = self.pipe_sources.iter().find(|c| c.name == name_str) {
             let params = self.command_sig_params(src, pos);
             let elem = src.ret.to_type_id(&mut self.infer.arena);
@@ -4704,6 +4734,29 @@ impl Checker<'_, '_, '_> {
         Builtin::from_name(self.ir.str(name))
     }
 
+    fn direct_specialized_command(&self, head: ExprId) -> Option<usize> {
+        let ExprNode::Var(name, origin) = self.ir.expr(head) else {
+            return None;
+        };
+        if self.is_shadowed_for(name, origin) {
+            return None;
+        }
+        let name_str = self.ir.str(name);
+        self.specialized_commands
+            .iter()
+            .position(|c| c.name == name_str)
+    }
+
+    fn literal_arg_of(&self, expr: ExprId) -> crate::io::LiteralArg {
+        match self.ir.expr(expr) {
+            ExprNode::Int(v) => crate::io::LiteralArg::Int(v),
+            ExprNode::Float(bits) => crate::io::LiteralArg::Float(f64::from_bits(bits)),
+            ExprNode::Bool(v) => crate::io::LiteralArg::Bool(v),
+            ExprNode::Text(sid) => crate::io::LiteralArg::Text(self.ir.str(sid).to_string()),
+            _ => crate::io::LiteralArg::Dynamic,
+        }
+    }
+
     fn enter_call(
         &mut self,
         call_id: ExprId,
@@ -4726,6 +4779,44 @@ impl Checker<'_, '_, '_> {
             }
             stack.push(ExprFrame::CallFinish(CallFinishKind::Partial {
                 call_id,
+                args_start,
+                args_len,
+                pos,
+            }));
+            for &a in tail.iter().rev() {
+                stack.push(ExprFrame::EnterExpr(a, false));
+            }
+            return Ok(());
+        }
+        if let Some(spec_idx) = self.direct_specialized_command(head) {
+            let spec = &self.specialized_commands[spec_idx];
+            let literal_args: Vec<crate::io::LiteralArg> =
+                tail.iter().map(|&a| self.literal_arg_of(a)).collect();
+            let call = crate::io::SpecializedCall {
+                command_name: &spec.name,
+                literal_args: &literal_args,
+                pos,
+            };
+            let sig = (spec.resolver)(&call).map_err(|msg| TypeError {
+                msg,
+                pos,
+                def_idx: None,
+                kind: crate::diag::DiagnosticKind::Host,
+            })?;
+            validate_command_sigs(std::slice::from_ref(&sig), &[], &[], pos)?;
+            self.used_specialized_commands.insert(spec.name.clone());
+            let params = self.command_sig_params(&sig, pos);
+            let ret = sig.ret.to_type_id(&mut self.infer.arena);
+            let eff = self
+                .infer
+                .arena
+                .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
+                    call: Arc::from(spec.name.as_str()),
+                    pos,
+                })));
+            let fn_ty = self.infer.arena.intern_fn(&params, ret, eff);
+            stack.push(ExprFrame::CallFinish(CallFinishKind::Specialized {
+                fn_ty,
                 args_start,
                 args_len,
                 pos,
@@ -4964,6 +5055,18 @@ impl Checker<'_, '_, '_> {
                 let args = &self.ir.expr_slice(args_start, args_len)[1..];
                 self.finish_pipe_call(builtin, args, &arg_tys, pos)
             }
+            CallFinishKind::Specialized {
+                fn_ty,
+                args_start,
+                args_len,
+                pos,
+            } => {
+                let n = args_len as usize - 1;
+                let start = vals.len() - n;
+                let arg_types: Vec<TypeId> = vals.drain(start..).map(|(t, _)| t).collect();
+                let items = self.ir.expr_slice(args_start, args_len);
+                self.finish_callee_call(fn_ty, items, &arg_types, pos)
+            }
             CallFinishKind::Normal {
                 args_start,
                 args_len,
@@ -4975,58 +5078,62 @@ impl Checker<'_, '_, '_> {
                 let items = self.ir.expr_slice(args_start, args_len);
                 let callee = self.infer.shallow_id(all_vals[0].0);
                 let arg_types: Vec<TypeId> = all_vals[1..].iter().map(|&(t, _)| t).collect();
-                match self.infer.arena.node(callee) {
-                    TypeNode::Fn {
-                        start,
-                        args_len: fn_arity,
-                        eff,
-                    } => {
-                        if fn_arity as usize != arg_types.len() {
-                            return Err(TypeError {
-                                msg: format!(
-                                    "expected {} arguments, found {}",
-                                    fn_arity,
-                                    arg_types.len()
-                                ),
+                self.finish_callee_call(callee, items, &arg_types, pos)
+            }
+        }
+    }
+
+    fn finish_callee_call(
+        &mut self,
+        callee: TypeId,
+        items: &[ExprId],
+        arg_types: &[TypeId],
+        pos: Pos,
+    ) -> Result<TypeId, TypeError> {
+        match self.infer.arena.node(callee) {
+            TypeNode::Fn {
+                start,
+                args_len: fn_arity,
+                eff,
+            } => {
+                if fn_arity as usize != arg_types.len() {
+                    return Err(TypeError {
+                        msg: format!("expected {} arguments, found {}", fn_arity, arg_types.len()),
+                        pos,
+                        def_idx: None,
+                        kind: crate::diag::DiagnosticKind::Type,
+                    });
+                }
+                let slice = self.infer.arena.type_slice(start, fn_arity + 1);
+                let params = slice[..fn_arity as usize].to_vec();
+                let ret = slice[fn_arity as usize];
+                for ((&param, &found), &arg_id) in params.iter().zip(arg_types).zip(&items[1..]) {
+                    self.expect(param, found, self.ir.expr_pos(arg_id))?;
+                }
+                if eff != EffectRowId::PURE {
+                    let resolved_eff = self.infer.resolve_effect_row_id(eff);
+                    if !self.infer.arena.effect_row(resolved_eff).is_pure() {
+                        let eff_with_origin = match self.ir.expr(items[0]) {
+                            ExprNode::Var(name, _) => self.infer.effect_row_with_origin(
+                                resolved_eff,
+                                self.ir.str_arc(name),
                                 pos,
-                                def_idx: None,
-                                kind: crate::diag::DiagnosticKind::Type,
-                            });
-                        }
-                        let slice = self.infer.arena.type_slice(start, fn_arity + 1);
-                        let params = slice[..fn_arity as usize].to_vec();
-                        let ret = slice[fn_arity as usize];
-                        for ((&param, &found), &arg_id) in
-                            params.iter().zip(&arg_types).zip(&items[1..])
-                        {
-                            self.expect(param, found, self.ir.expr_pos(arg_id))?;
-                        }
-                        if eff != EffectRowId::PURE {
-                            let resolved_eff = self.infer.resolve_effect_row_id(eff);
-                            if !self.infer.arena.effect_row(resolved_eff).is_pure() {
-                                let eff_with_origin = match self.ir.expr(items[0]) {
-                                    ExprNode::Var(name, _) => self.infer.effect_row_with_origin(
-                                        resolved_eff,
-                                        self.ir.str_arc(name),
-                                        pos,
-                                    ),
-                                    _ => resolved_eff,
-                                };
-                                self.add_effect(eff_with_origin, pos)?;
-                            }
-                        }
-                        Ok(ret)
-                    }
-                    _ => {
-                        let ret = self.infer.fresh_id();
-                        let ev = self.infer.fresh_effect_var();
-                        let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
-                        let want = self.infer.arena.intern_fn(&arg_types, ret, eff);
-                        self.expect(callee, want, pos)?;
-                        self.add_effect(eff, pos)?;
-                        Ok(ret)
+                            ),
+                            _ => resolved_eff,
+                        };
+                        self.add_effect(eff_with_origin, pos)?;
                     }
                 }
+                Ok(ret)
+            }
+            _ => {
+                let ret = self.infer.fresh_id();
+                let ev = self.infer.fresh_effect_var();
+                let eff = self.infer.arena.intern_effect_row(ArenaEffectRow::open(ev));
+                let want = self.infer.arena.intern_fn(arg_types, ret, eff);
+                self.expect(callee, want, pos)?;
+                self.add_effect(eff, pos)?;
+                Ok(ret)
             }
         }
     }
@@ -5269,6 +5376,8 @@ mod tests {
             self_name: "",
             self_ty: TypeId::INT,
             commands: &[],
+            specialized_commands: &[],
+            used_specialized_commands: BTreeSet::new(),
             pipe_sources: &[],
             pure_fns: &[],
             #[cfg(feature = "modules")]
