@@ -2034,10 +2034,26 @@ pub fn recompile_artifact_with(
         &info.host_pure_fns,
         dialect.pure_fns(),
     )?;
-    let recompile_dialect = dialect
+    let mut recompile_dialect = dialect
         .without_preludes()
         .forbid_user_macros(true)
         .with_source_limits(limits);
+    if recompile_dialect.contract().is_none() && recompile_dialect.meta_contract.is_none() {
+        let mut floor = crate::SignatureContract::new();
+        let mut has_open_record = false;
+        for (idx, param) in info.signature.params.iter().enumerate() {
+            if let BoundaryType::OpenRecord(fields) = param {
+                floor = floor.with_param(
+                    idx,
+                    crate::ParamConstraint::Exact(BoundaryType::OpenRecord(fields.clone())),
+                );
+                has_open_record = true;
+            }
+        }
+        if has_open_record {
+            recompile_dialect = recompile_dialect.with_contract(floor);
+        }
+    }
     let compiled = crate::declare_with(&recompile_dialect, name, &info.expanded)
         .map_err(ArtifactRecompileError::Compile)?;
     if compiled.signature() != &info.signature {
@@ -5701,6 +5717,47 @@ mod record_artifact_tests {
             }
             other => panic!("expected SignatureMismatch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn given_open_record_artifact_when_recompiling_without_contract_then_base_fields_unify_and_drift_fails_closed(
+    ) {
+        let mut base_fields = BTreeMap::new();
+        base_fields.insert("event".to_string(), BoundaryType::Text);
+        base_fields.insert("id".to_string(), BoundaryType::Int);
+        let contract = crate::SignatureContract::new().with_param(
+            0,
+            crate::ParamConstraint::Exact(BoundaryType::OpenRecord(base_fields)),
+        );
+        let orig_dialect = Dialect::new().with_contract(contract);
+        let orig = crate::declare_with(&orig_dialect, "trigger", "(fn [row] (+ (:id row) 1))")
+            .expect("declare open-record trigger");
+        let stale = orig
+            .to_artifact_text()
+            .replacen("{:version 3 ", "{:version 99 ", 1);
+
+        let recompiled = recompile_artifact(&Dialect::new(), "trigger", &stale)
+            .expect("recompile_artifact must unify stored OpenRecord base fields automatically");
+        assert_eq!(recompiled.signature(), orig.signature());
+
+        let mut arg_fields = BTreeMap::new();
+        arg_fields.insert(Arc::from("event"), Value::text("insert"));
+        arg_fields.insert(Arc::from("id"), Value::Int(41));
+        let limits = crate::Limits::unbounded(crate::DEFAULT_FUEL);
+        assert_eq!(
+            recompiled
+                .call(&[Value::record(arg_fields)], &limits)
+                .result
+                .unwrap(),
+            Value::Int(42)
+        );
+
+        let drifted = stale.replacen(":ret \"int\"", ":ret \"text\"", 1);
+        let err = recompile_artifact(&Dialect::new(), "trigger", &drifted).unwrap_err();
+        assert!(
+            matches!(err, ArtifactRecompileError::SignatureMismatch { .. }),
+            "drifted signature must still fail closed, got {err:?}"
+        );
     }
 
     #[test]
