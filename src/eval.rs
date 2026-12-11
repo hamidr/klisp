@@ -4,7 +4,7 @@ use crate::builtins::Builtin;
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule, PatRuleNode};
 use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{Event, Traversal};
-use crate::typer::{EffectfulLambdas, EffectfulPartials, PartialArities, RecoverPatTypes};
+use crate::typer::{EffectfulLambdas, RecoverPatTypes};
 use crate::value::{Callable, Func, Key, Value};
 use imbl::{OrdMap, OrdSet};
 use std::cell::RefCell;
@@ -161,10 +161,8 @@ impl Program {
         name: Arc<str>,
         ir: &IrArena,
         root: LambdaId,
-        partial_arities: &PartialArities,
         recover_pat_types: &RecoverPatTypes,
         effectful_lambdas: &EffectfulLambdas,
-        effectful_partials: &EffectfulPartials,
         commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         specialized_commands: impl Into<Arc<Vec<String>>>,
         pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
@@ -180,10 +178,8 @@ impl Program {
         let chunks = compile_functions(
             ir,
             &defs,
-            partial_arities,
             recover_pat_types,
             effectful_lambdas,
-            effectful_partials,
             &commands,
             &specialized_commands,
             &pipe_sources,

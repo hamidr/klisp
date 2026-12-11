@@ -146,7 +146,7 @@ fn given_100k_deep_sig_type_when_lowered_to_ir_on_256kib_stack_then_succeeds_and
         let mut ir = IrArena::new();
         let sig = crate::lower::parse_defsig_to_ir(&form, &mut ir, &aliases, Reservation::none())
             .expect("parse 100k defsig");
-        assert!(ir.sig_type_count() >= depth + 2);
+        assert!(ir.hint_count() >= depth + 2);
         assert_eq!(ir.str(sig.name), "deep");
         drop(ir);
         drop(form);

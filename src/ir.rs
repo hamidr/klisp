@@ -87,11 +87,6 @@ pub(crate) struct LambdaId(pub(crate) u32);
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct EnumId(pub(crate) u32);
 
-#[cfg(feature = "modules")]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SigTypeId(pub(crate) u32);
-
-#[cfg(feature = "modules")]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SigEffectRowId(pub(crate) u32);
 
@@ -103,41 +98,12 @@ pub(crate) enum HintNode {
     Bool,
     Char,
     Unit,
+    Var(StrId),
     Alias(StrId),
     Option(HintId),
     List(HintId),
     Map(HintId, HintId),
     Set(HintId),
-    Tuple { start: u32, len: u32 },
-    Record { start: u32, len: u32 },
-    OpenRecord { start: u32, len: u32 },
-    Pipe(HintId),
-}
-
-const _: () = assert!(std::mem::size_of::<HintNode>() <= 16);
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EnumDef {
-    pub(crate) name: StrId,
-    pub(crate) variants_start: u32,
-    pub(crate) variants_len: u32,
-}
-
-#[cfg(feature = "modules")]
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SigTypeNode {
-    Int,
-    Float,
-    Text,
-    Bool,
-    Char,
-    Unit,
-    Var(StrId),
-    Alias(StrId),
-    Option(SigTypeId),
-    List(SigTypeId),
-    Map(SigTypeId, SigTypeId),
-    Set(SigTypeId),
     Tuple {
         start: u32,
         len: u32,
@@ -150,20 +116,24 @@ pub(crate) enum SigTypeNode {
         start: u32,
         len: u32,
     },
-    Enum(EnumId),
-    Pipe(SigTypeId),
+    Pipe(HintId),
     Fn {
         args_start: u32,
         args_len: u32,
-        ret: SigTypeId,
+        ret: HintId,
         eff: SigEffectRowId,
     },
 }
 
-#[cfg(feature = "modules")]
-const _: () = assert!(std::mem::size_of::<SigTypeNode>() <= 24);
+const _: () = assert!(std::mem::size_of::<HintNode>() <= 24);
 
-#[cfg(feature = "modules")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EnumDef {
+    pub(crate) name: StrId,
+    pub(crate) variants_start: u32,
+    pub(crate) variants_len: u32,
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SigEffectRowNode {
     pub(crate) io: bool,
@@ -178,7 +148,7 @@ pub(crate) struct DefSigIr {
     pub(crate) name: StrId,
     pub(crate) params_start: u32,
     pub(crate) params_len: u32,
-    pub(crate) ret: SigTypeId,
+    pub(crate) ret: HintId,
     pub(crate) effects: SigEffectRowId,
     pub(crate) pos: Pos,
 }
@@ -382,19 +352,9 @@ pub(crate) struct IrArena {
     hint_pos: Vec<Pos>,
     hint_pool: Vec<HintId>,
     hint_field_pool: Vec<(StrId, HintId)>,
+    sig_effects: Vec<SigEffectRowNode>,
     enums: Vec<EnumDef>,
     enum_variants: Vec<(StrId, Option<HintId>, Pos)>,
-
-    #[cfg(feature = "modules")]
-    sig_types: Vec<SigTypeNode>,
-    #[cfg(feature = "modules")]
-    sig_type_pos: Vec<Pos>,
-    #[cfg(feature = "modules")]
-    sig_type_pool: Vec<SigTypeId>,
-    #[cfg(feature = "modules")]
-    sig_field_pool: Vec<(StrId, SigTypeId)>,
-    #[cfg(feature = "modules")]
-    sig_effects: Vec<SigEffectRowNode>,
 
     pub(crate) type_defs: BTreeMap<StrId, TypeDefEntry>,
     string_bytes: usize,
@@ -433,18 +393,9 @@ impl IrArena {
             hint_pos: Vec::new(),
             hint_pool: Vec::new(),
             hint_field_pool: Vec::new(),
+            sig_effects: Vec::new(),
             enums: Vec::new(),
             enum_variants: Vec::new(),
-            #[cfg(feature = "modules")]
-            sig_types: Vec::new(),
-            #[cfg(feature = "modules")]
-            sig_type_pos: Vec::new(),
-            #[cfg(feature = "modules")]
-            sig_type_pool: Vec::new(),
-            #[cfg(feature = "modules")]
-            sig_field_pool: Vec::new(),
-            #[cfg(feature = "modules")]
-            sig_effects: Vec::new(),
             type_defs: BTreeMap::new(),
             string_bytes: 0,
             charged_bytes: 0,
@@ -452,8 +403,7 @@ impl IrArena {
     }
 
     pub(crate) fn arena_bytes(&self) -> usize {
-        #[allow(unused_mut)]
-        let mut total = ir_vec_bytes(&self.strings)
+        ir_vec_bytes(&self.strings)
             .saturating_add(self.string_bytes)
             .saturating_add(ir_vec_bytes(&self.str_buckets))
             .saturating_add(ir_vec_bytes(&self.exprs))
@@ -473,23 +423,14 @@ impl IrArena {
             .saturating_add(ir_vec_bytes(&self.hint_pos))
             .saturating_add(ir_vec_bytes(&self.hint_pool))
             .saturating_add(ir_vec_bytes(&self.hint_field_pool))
+            .saturating_add(ir_vec_bytes(&self.sig_effects))
             .saturating_add(ir_vec_bytes(&self.enums))
             .saturating_add(ir_vec_bytes(&self.enum_variants))
             .saturating_add(
                 self.type_defs
                     .len()
                     .saturating_mul(std::mem::size_of::<(StrId, TypeDefEntry)>()),
-            );
-        #[cfg(feature = "modules")]
-        {
-            total = total
-                .saturating_add(ir_vec_bytes(&self.sig_types))
-                .saturating_add(ir_vec_bytes(&self.sig_type_pos))
-                .saturating_add(ir_vec_bytes(&self.sig_type_pool))
-                .saturating_add(ir_vec_bytes(&self.sig_field_pool))
-                .saturating_add(ir_vec_bytes(&self.sig_effects));
-        }
-        total
+            )
     }
 
     #[inline]
@@ -857,65 +798,12 @@ impl IrArena {
         &self.enum_variants[s..s + def.variants_len as usize]
     }
 
-    #[cfg(feature = "modules")]
-    pub(crate) fn push_sig_type(&mut self, node: SigTypeNode, pos: Pos) -> SigTypeId {
-        let id = u32::try_from(self.sig_types.len()).expect("sig type arena overflow");
-        self.sig_types.push(node);
-        self.sig_type_pos.push(pos);
-        SigTypeId(id)
-    }
-
-    #[cfg(feature = "modules")]
-    #[inline]
-    pub(crate) fn sig_type(&self, id: SigTypeId) -> SigTypeNode {
-        self.sig_types[id.0 as usize]
-    }
-
-    #[cfg(feature = "modules")]
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
-    pub(crate) fn sig_type_count(&self) -> usize {
-        self.sig_types.len()
-    }
-
-    #[cfg(feature = "modules")]
-    pub(crate) fn push_sig_type_slice(&mut self, items: &[SigTypeId]) -> (u32, u32) {
-        let start = u32::try_from(self.sig_type_pool.len()).expect("sig type pool overflow");
-        let len = u32::try_from(items.len()).expect("sig type slice too large");
-        self.sig_type_pool.extend_from_slice(items);
-        (start, len)
-    }
-
-    #[cfg(feature = "modules")]
-    #[inline]
-    pub(crate) fn sig_type_slice(&self, start: u32, len: u32) -> &[SigTypeId] {
-        let s = start as usize;
-        &self.sig_type_pool[s..s + len as usize]
-    }
-
-    #[cfg(feature = "modules")]
-    pub(crate) fn push_sig_field_slice(&mut self, items: &[(StrId, SigTypeId)]) -> (u32, u32) {
-        let start = u32::try_from(self.sig_field_pool.len()).expect("sig field pool overflow");
-        let len = u32::try_from(items.len()).expect("sig field slice too large");
-        self.sig_field_pool.extend_from_slice(items);
-        (start, len)
-    }
-
-    #[cfg(feature = "modules")]
-    #[inline]
-    pub(crate) fn sig_field_slice(&self, start: u32, len: u32) -> &[(StrId, SigTypeId)] {
-        let s = start as usize;
-        &self.sig_field_pool[s..s + len as usize]
-    }
-
-    #[cfg(feature = "modules")]
     pub(crate) fn push_sig_effect(&mut self, node: SigEffectRowNode) -> SigEffectRowId {
         let id = u32::try_from(self.sig_effects.len()).expect("sig effect pool overflow");
         self.sig_effects.push(node);
         SigEffectRowId(id)
     }
 
-    #[cfg(feature = "modules")]
     #[inline]
     pub(crate) fn sig_effect(&self, id: SigEffectRowId) -> SigEffectRowNode {
         self.sig_effects[id.0 as usize]
@@ -1096,113 +984,60 @@ impl IrArena {
                     }
                 }
                 HintNode::Pipe(h) => stack.push(h),
-                HintNode::Int
-                | HintNode::Float
-                | HintNode::Text
-                | HintNode::Bool
-                | HintNode::Char
-                | HintNode::Unit => {}
-            }
-        }
-        false
-    }
-
-    #[cfg(feature = "modules")]
-    pub(crate) fn sig_contains_open_record(
-        &self,
-        root: SigTypeId,
-        alias_has_open: impl Fn(&str) -> bool,
-    ) -> bool {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            match self.sig_type(id) {
-                SigTypeNode::OpenRecord { .. } => return true,
-                SigTypeNode::Alias(name) => {
-                    if alias_has_open(self.str(name)) {
-                        return true;
-                    }
-                }
-                SigTypeNode::Option(h) | SigTypeNode::List(h) | SigTypeNode::Set(h) => {
-                    stack.push(h)
-                }
-                SigTypeNode::Map(k, v) => {
-                    stack.push(v);
-                    stack.push(k);
-                }
-                SigTypeNode::Tuple { start, len } => {
-                    stack.extend_from_slice(self.sig_type_slice(start, len));
-                }
-                SigTypeNode::Record { start, len } => {
-                    for &(_, v) in self.sig_field_slice(start, len) {
-                        stack.push(v);
-                    }
-                }
-                SigTypeNode::Pipe(h) => stack.push(h),
-                SigTypeNode::Fn {
+                HintNode::Fn {
                     args_start,
                     args_len,
                     ret,
                     ..
                 } => {
                     stack.push(ret);
-                    stack.extend_from_slice(self.sig_type_slice(args_start, args_len));
+                    stack.extend_from_slice(self.hint_slice(args_start, args_len));
                 }
-                SigTypeNode::Int
-                | SigTypeNode::Float
-                | SigTypeNode::Text
-                | SigTypeNode::Bool
-                | SigTypeNode::Char
-                | SigTypeNode::Unit
-                | SigTypeNode::Var(_)
-                | SigTypeNode::Enum(_) => {}
+                HintNode::Int
+                | HintNode::Float
+                | HintNode::Text
+                | HintNode::Bool
+                | HintNode::Char
+                | HintNode::Unit
+                | HintNode::Var(_) => {}
             }
         }
         false
     }
 
-    #[cfg(feature = "modules")]
-    pub(crate) fn sig_is_concrete_boundary(
+    pub(crate) fn hint_is_concrete_boundary(
         &self,
-        root: SigTypeId,
+        root: HintId,
         alias_is_concrete: impl Fn(&str) -> bool,
-        enum_is_concrete: impl Fn(&str) -> bool,
     ) -> bool {
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            match self.sig_type(id) {
-                SigTypeNode::Int
-                | SigTypeNode::Float
-                | SigTypeNode::Text
-                | SigTypeNode::Bool
-                | SigTypeNode::Unit => {}
-                SigTypeNode::Char
-                | SigTypeNode::Var(_)
-                | SigTypeNode::OpenRecord { .. }
-                | SigTypeNode::Fn { .. } => return false,
-                SigTypeNode::Pipe(_) => return false,
-                SigTypeNode::Alias(name) => {
+            match self.hint(id) {
+                HintNode::Int
+                | HintNode::Float
+                | HintNode::Text
+                | HintNode::Bool
+                | HintNode::Unit => {}
+                HintNode::Char
+                | HintNode::Var(_)
+                | HintNode::OpenRecord { .. }
+                | HintNode::Fn { .. }
+                | HintNode::Pipe(_) => return false,
+                HintNode::Alias(name) => {
                     if !alias_is_concrete(self.str(name)) {
                         return false;
                     }
                 }
-                SigTypeNode::Enum(enum_id) => {
-                    let name = self.str(self.enum_def(enum_id).name);
-                    if !enum_is_concrete(name) {
-                        return false;
-                    }
-                }
-                SigTypeNode::Option(h) | SigTypeNode::List(h) | SigTypeNode::Set(h) => {
-                    stack.push(h)
-                }
-                SigTypeNode::Map(k, v) => {
+                HintNode::Option(h) | HintNode::List(h) | HintNode::Set(h) => stack.push(h),
+                HintNode::Map(k, v) => {
                     stack.push(v);
                     stack.push(k);
                 }
-                SigTypeNode::Tuple { start, len } => {
-                    stack.extend_from_slice(self.sig_type_slice(start, len));
+                HintNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.hint_slice(start, len));
                 }
-                SigTypeNode::Record { start, len } => {
-                    for &(_, v) in self.sig_field_slice(start, len) {
+                HintNode::Record { start, len } => {
+                    for &(_, v) in self.hint_field_slice(start, len) {
                         stack.push(v);
                     }
                 }
@@ -1211,36 +1046,33 @@ impl IrArena {
         true
     }
 
-    #[cfg(feature = "modules")]
-    pub(crate) fn sig_collect_vars(
+    pub(crate) fn hint_collect_vars(
         &self,
-        roots: &[SigTypeId],
+        roots: &[HintId],
         type_vars: &mut BTreeSet<StrId>,
         eff_vars: &mut BTreeSet<StrId>,
     ) {
-        let mut stack: Vec<SigTypeId> = roots.to_vec();
+        let mut stack: Vec<HintId> = roots.to_vec();
         while let Some(id) = stack.pop() {
-            match self.sig_type(id) {
-                SigTypeNode::Var(name) => {
+            match self.hint(id) {
+                HintNode::Var(name) => {
                     type_vars.insert(name);
                 }
-                SigTypeNode::Option(h) | SigTypeNode::List(h) | SigTypeNode::Set(h) => {
-                    stack.push(h)
-                }
-                SigTypeNode::Map(k, v) => {
+                HintNode::Option(h) | HintNode::List(h) | HintNode::Set(h) => stack.push(h),
+                HintNode::Map(k, v) => {
                     stack.push(v);
                     stack.push(k);
                 }
-                SigTypeNode::Tuple { start, len } => {
-                    stack.extend_from_slice(self.sig_type_slice(start, len));
+                HintNode::Tuple { start, len } => {
+                    stack.extend_from_slice(self.hint_slice(start, len));
                 }
-                SigTypeNode::Record { start, len } | SigTypeNode::OpenRecord { start, len } => {
-                    for &(_, v) in self.sig_field_slice(start, len) {
+                HintNode::Record { start, len } | HintNode::OpenRecord { start, len } => {
+                    for &(_, v) in self.hint_field_slice(start, len) {
                         stack.push(v);
                     }
                 }
-                SigTypeNode::Pipe(h) => stack.push(h),
-                SigTypeNode::Fn {
+                HintNode::Pipe(h) => stack.push(h),
+                HintNode::Fn {
                     args_start,
                     args_len,
                     ret,
@@ -1250,16 +1082,15 @@ impl IrArena {
                         eff_vars.insert(tail);
                     }
                     stack.push(ret);
-                    stack.extend_from_slice(self.sig_type_slice(args_start, args_len));
+                    stack.extend_from_slice(self.hint_slice(args_start, args_len));
                 }
-                SigTypeNode::Int
-                | SigTypeNode::Float
-                | SigTypeNode::Text
-                | SigTypeNode::Bool
-                | SigTypeNode::Char
-                | SigTypeNode::Unit
-                | SigTypeNode::Alias(_)
-                | SigTypeNode::Enum(_) => {}
+                HintNode::Int
+                | HintNode::Float
+                | HintNode::Text
+                | HintNode::Bool
+                | HintNode::Char
+                | HintNode::Unit
+                | HintNode::Alias(_) => {}
             }
         }
     }
@@ -1308,7 +1139,6 @@ impl ResolvedTypes {
         }
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn alias_is_concrete_boundary(&self, name: StrId) -> bool {
         self.aliases
             .get(&name)
@@ -1601,6 +1431,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                     HintNode::Bool => vals.push(HintEval::scalar(TypeId::BOOL, true, true)),
                     HintNode::Char => vals.push(HintEval::scalar(TypeId::CHAR, false, false)),
                     HintNode::Unit => vals.push(HintEval::scalar(TypeId::UNIT, true, false)),
+                    HintNode::Var(_) => vals.push(HintEval::scalar(TypeId::UNIT, false, false)),
                     HintNode::Alias(alias_name) => {
                         frames.push(DefResolveFrame::EnterAlias {
                             name: alias_name,
@@ -1653,6 +1484,38 @@ pub(crate) fn resolve_type_defs_on_arena(
                         for &(_, v) in ir.hint_field_slice(start, len).iter().rev() {
                             frames.push(DefResolveFrame::EnterHint {
                                 hint: v,
+                                owner: owner.clone(),
+                            });
+                        }
+                    }
+                    HintNode::Fn {
+                        args_start,
+                        args_len,
+                        ret,
+                        eff,
+                    } => {
+                        frames.push(DefResolveFrame::ExitHint {
+                            hint,
+                            owner: owner.clone(),
+                        });
+                        let eff_node = ir.sig_effect(eff);
+                        for &ft in ir
+                            .hint_slice(eff_node.fails_start, eff_node.fails_len)
+                            .iter()
+                            .rev()
+                        {
+                            frames.push(DefResolveFrame::EnterHint {
+                                hint: ft,
+                                owner: owner.clone(),
+                            });
+                        }
+                        frames.push(DefResolveFrame::EnterHint {
+                            hint: ret,
+                            owner: owner.clone(),
+                        });
+                        for &a in ir.hint_slice(args_start, args_len).iter().rev() {
+                            frames.push(DefResolveFrame::EnterHint {
+                                hint: a,
                                 owner: owner.clone(),
                             });
                         }
@@ -1818,6 +1681,70 @@ pub(crate) fn resolve_type_defs_on_arena(
                             is_key_type: false,
                         });
                     }
+                    HintNode::Fn {
+                        args_len, ret, eff, ..
+                    } => {
+                        let eff_node = ir.sig_effect(eff);
+                        let fn_fail_len = eff_node.fails_len as usize;
+                        let fail_start = vals.len() - fn_fail_len;
+                        let fail_evals: Vec<HintEval> = vals.drain(fail_start..).collect();
+                        let ret_eval = vals.pop().expect("fn ret eval");
+                        let arg_start = vals.len() - args_len as usize;
+                        let arg_evals: Vec<HintEval> = vals.drain(arg_start..).collect();
+                        if !permissive && ret_eval.has_open {
+                            return Err(Diagnostic::new(
+                                "function return type cannot contain `(open ...)`",
+                                ir.hint_pos(ret),
+                            )
+                            .with_source_if_none(&owner));
+                        }
+                        let mut fail_tys = Vec::with_capacity(fail_evals.len());
+                        for (fe, &fid) in fail_evals
+                            .iter()
+                            .zip(ir.hint_slice(eff_node.fails_start, eff_node.fails_len))
+                        {
+                            if !permissive && !fe.is_concrete_boundary {
+                                return Err(Diagnostic::new(
+                                    "`(fail T)` in effect row requires a concrete boundary type",
+                                    ir.hint_pos(fid),
+                                )
+                                .with_source_if_none(&owner));
+                            }
+                            if !permissive && fail_tys.contains(&fe.ty) {
+                                return Err(Diagnostic::new(
+                                    "duplicate `fail` effect in effect row",
+                                    ir.hint_pos(fid),
+                                )
+                                .with_source_if_none(&owner));
+                            }
+                            fail_tys.push(fe.ty);
+                        }
+                        let has_open = ret_eval.has_open || arg_evals.iter().any(|e| e.has_open);
+                        let ty = if has_open {
+                            TypeId::UNIT
+                        } else {
+                            let row = crate::types::ArenaEffectRow {
+                                io: eff_node.io,
+                                io_origin: None,
+                                fails: fail_tys
+                                    .into_iter()
+                                    .map(|ty| crate::types::ArenaFailEffect { ty, origin: None })
+                                    .collect(),
+                                tail: None,
+                                tail_origin: None,
+                            };
+                            let eff_id = arena.intern_effect_row(row);
+                            let arg_tys: Vec<TypeId> = arg_evals.iter().map(|e| e.ty).collect();
+                            arena.intern_fn(&arg_tys, ret_eval.ty, eff_id)
+                        };
+                        vals.push(HintEval {
+                            ty,
+                            has_open,
+                            first_forbidden: Some("(fn ...)"),
+                            is_concrete_boundary: false,
+                            is_key_type: false,
+                        });
+                    }
                     _ => unreachable!(),
                 },
             }
@@ -1919,6 +1846,9 @@ pub(crate) fn resolve_hint_into_arena(
                     HintNode::Bool => vals.push(TypeId::BOOL),
                     HintNode::Char => vals.push(TypeId::CHAR),
                     HintNode::Unit => vals.push(TypeId::UNIT),
+                    HintNode::Var(_) => {
+                        unreachable!("resolve_hint_into_arena expects concrete hint")
+                    }
                     HintNode::Alias(name_id) => {
                         let name_str = ir.str(name_id);
                         let Some(alias_name_id) = alias_ir.lookup_str(name_str) else {
@@ -1992,6 +1922,26 @@ pub(crate) fn resolve_hint_into_arena(
                         frames.push(HintToTypeFrame::Exit { src, hint });
                         for &(_, v) in ir.hint_field_slice(start, len).iter().rev() {
                             frames.push(HintToTypeFrame::Enter { src, hint: v });
+                        }
+                    }
+                    HintNode::Fn {
+                        args_start,
+                        args_len,
+                        ret,
+                        eff,
+                    } => {
+                        frames.push(HintToTypeFrame::Exit { src, hint });
+                        let eff_node = ir.sig_effect(eff);
+                        for &ft in ir
+                            .hint_slice(eff_node.fails_start, eff_node.fails_len)
+                            .iter()
+                            .rev()
+                        {
+                            frames.push(HintToTypeFrame::Enter { src, hint: ft });
+                        }
+                        frames.push(HintToTypeFrame::Enter { src, hint: ret });
+                        for &a in ir.hint_slice(args_start, args_len).iter().rev() {
+                            frames.push(HintToTypeFrame::Enter { src, hint: a });
                         }
                     }
                 }
@@ -2081,6 +2031,26 @@ pub(crate) fn resolve_hint_into_arena(
                         let inner = vals.pop().expect("pipe inner");
                         vals.push(arena.intern_pipe(inner, crate::types::EffectRowId::PURE));
                     }
+                    HintNode::Fn { args_len, eff, .. } => {
+                        let eff_node = ir.sig_effect(eff);
+                        let fail_start = vals.len() - eff_node.fails_len as usize;
+                        let fail_tys: Vec<TypeId> = vals.drain(fail_start..).collect();
+                        let ret = vals.pop().expect("fn ret");
+                        let arg_start = vals.len() - args_len as usize;
+                        let args: Vec<TypeId> = vals.drain(arg_start..).collect();
+                        let row = crate::types::ArenaEffectRow {
+                            io: eff_node.io,
+                            io_origin: None,
+                            fails: fail_tys
+                                .into_iter()
+                                .map(|ty| crate::types::ArenaFailEffect { ty, origin: None })
+                                .collect(),
+                            tail: None,
+                            tail_origin: None,
+                        };
+                        let eff_id = arena.intern_effect_row(row);
+                        vals.push(arena.intern_fn(&args, ret, eff_id));
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -2135,6 +2105,7 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
     enum Task {
         Hint(HintSource, HintId),
         Lit(&'static str),
+        Sym(HintSource, StrId),
         FieldKey(HintSource, StrId),
     }
     let max_chars = crate::types::DIAGNOSTIC_TYPE_MAX_CHARS;
@@ -2147,6 +2118,13 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
         }
         match task {
             Task::Lit(s) => out.push_str(s),
+            Task::Sym(src, s) => {
+                let ir = match src {
+                    HintSource::Local => hint_ir,
+                    HintSource::Alias => alias_ir,
+                };
+                out.push_str(ir.str(s));
+            }
             Task::FieldKey(src, k) => {
                 let ir = match src {
                     HintSource::Local => hint_ir,
@@ -2168,6 +2146,7 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                     HintNode::Bool => out.push_str("bool"),
                     HintNode::Char => out.push_str("char"),
                     HintNode::Unit => out.push_str("unit"),
+                    HintNode::Var(name_id) => out.push_str(ir.str(name_id)),
                     HintNode::Alias(name_id) => {
                         let name_str = ir.str(name_id);
                         if let Some(alias_name_id) = alias_ir.lookup_str(name_str) {
@@ -2243,27 +2222,65 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                             }
                         }
                     }
+                    HintNode::Fn {
+                        args_start,
+                        args_len,
+                        ret,
+                        eff,
+                    } => {
+                        out.push_str("(fn [");
+                        tasks.push(Task::Lit(")"));
+                        let eff_node = ir.sig_effect(eff);
+                        let has_eff =
+                            eff_node.io || eff_node.fails_len > 0 || eff_node.tail.is_some();
+                        if has_eff {
+                            if !eff_node.io && eff_node.fails_len == 0 {
+                                if let Some(tail) = eff_node.tail {
+                                    tasks.push(Task::Sym(src, tail));
+                                    tasks.push(Task::Lit(" ! "));
+                                }
+                            } else {
+                                tasks.push(Task::Lit("}"));
+                                let mut need_sep = false;
+                                if let Some(tail) = eff_node.tail {
+                                    tasks.push(Task::Sym(src, tail));
+                                    tasks.push(Task::Lit("| "));
+                                    need_sep = true;
+                                }
+                                let fails = ir.hint_slice(eff_node.fails_start, eff_node.fails_len);
+                                for (i, &ft) in fails.iter().enumerate().rev() {
+                                    if need_sep || i + 1 < fails.len() {
+                                        tasks.push(Task::Lit(" "));
+                                    }
+                                    tasks.push(Task::Lit(")"));
+                                    tasks.push(Task::Hint(src, ft));
+                                    tasks.push(Task::Lit("(fail "));
+                                    need_sep = true;
+                                }
+                                if eff_node.io {
+                                    if need_sep {
+                                        tasks.push(Task::Lit(" "));
+                                    }
+                                    tasks.push(Task::Lit("io"));
+                                }
+                                tasks.push(Task::Lit(" ! #{"));
+                            }
+                        }
+                        tasks.push(Task::Hint(src, ret));
+                        tasks.push(Task::Lit("] "));
+                        let args = ir.hint_slice(args_start, args_len);
+                        for (i, &a) in args.iter().enumerate().rev() {
+                            tasks.push(Task::Hint(src, a));
+                            if i > 0 {
+                                tasks.push(Task::Lit(" "));
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     out
-}
-
-#[cfg(feature = "modules")]
-pub(crate) fn sig_type_is_key(
-    ir: &IrArena,
-    sig_id: SigTypeId,
-    alias_ir: &IrArena,
-    resolved: &ResolvedTypes,
-) -> bool {
-    match ir.sig_type(sig_id) {
-        SigTypeNode::Int | SigTypeNode::Bool | SigTypeNode::Text => true,
-        SigTypeNode::Alias(name) => alias_ir
-            .lookup_str(ir.str(name))
-            .is_some_and(|aid| resolved.alias_is_key_type(aid)),
-        _ => false,
-    }
 }
 
 pub(crate) fn hint_is_key(
@@ -2279,216 +2296,6 @@ pub(crate) fn hint_is_key(
             .is_some_and(|aid| resolved.alias_is_key_type(aid)),
         _ => false,
     }
-}
-
-#[cfg(feature = "modules")]
-#[allow(clippy::too_many_arguments)]
-fn intern_enum_into_arena(
-    alias_ir: &IrArena,
-    resolved: &ResolvedTypes,
-    enum_id: EnumId,
-    alias_name: StrId,
-    arena: &mut TypeArena,
-    closed_memo: &mut BTreeMap<StrId, TypeId>,
-    dummy_var: &mut u32,
-    budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Result<TypeId, Diagnostic> {
-    let variants = alias_ir.enum_variants(enum_id);
-    let mut arena_variants = Vec::with_capacity(variants.len());
-    for &(tag, payload, _) in variants {
-        let tag_id = arena.intern_arc_name(alias_ir.str_arc(tag));
-        if let Some(p_hint) = payload {
-            let p_ty = resolve_hint_into_arena(
-                alias_ir,
-                alias_ir,
-                resolved,
-                p_hint,
-                arena,
-                closed_memo,
-                &mut || {
-                    let v = *dummy_var;
-                    *dummy_var += 1;
-                    v
-                },
-                budget,
-            )?;
-            arena_variants.push((tag_id, p_ty.0));
-        } else {
-            arena_variants.push((tag_id, NO_PAYLOAD));
-        }
-    }
-    heapsort_by(&mut arena_variants, |a, b| {
-        arena.name(a.0).cmp(arena.name(b.0))
-    });
-    let enum_name_id = arena.intern_arc_name(alias_ir.str_arc(alias_name));
-    let ty = arena.intern_enum_sorted(enum_name_id, &arena_variants);
-    check_arena_budget(arena, 0, Pos::default(), budget)?;
-    Ok(ty)
-}
-
-#[cfg(feature = "modules")]
-pub(crate) fn resolve_concrete_sig_type_to_arena(
-    sig_ir: &IrArena,
-    alias_ir: &IrArena,
-    resolved: &ResolvedTypes,
-    root: SigTypeId,
-    arena: &mut TypeArena,
-    budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Result<TypeId, Diagnostic> {
-    enum Frame {
-        Enter(SigTypeId),
-        Exit(SigTypeId),
-    }
-    let mut closed_memo: BTreeMap<StrId, TypeId> = BTreeMap::new();
-    let mut frames = vec![Frame::Enter(root)];
-    let mut vals: Vec<TypeId> = Vec::new();
-    let mut dummy_var = 0u32;
-
-    while let Some(frame) = frames.pop() {
-        check_arena_budget(arena, frames.len(), Pos::default(), budget)?;
-        match frame {
-            Frame::Enter(id) => match sig_ir.sig_type(id) {
-                SigTypeNode::Int => vals.push(TypeId::INT),
-                SigTypeNode::Float => vals.push(TypeId::FLOAT),
-                SigTypeNode::Text => vals.push(TypeId::TEXT),
-                SigTypeNode::Bool => vals.push(TypeId::BOOL),
-                SigTypeNode::Char => vals.push(TypeId::CHAR),
-                SigTypeNode::Unit => vals.push(TypeId::UNIT),
-                SigTypeNode::Alias(name) => {
-                    let s = sig_ir.str(name);
-                    let alias_id = alias_ir.lookup_str(s).expect("known alias");
-                    let ty = if let Some(&cached) = closed_memo.get(&alias_id) {
-                        cached
-                    } else {
-                        match alias_ir.type_defs.get(&alias_id).expect("alias def") {
-                            TypeDefEntry::Alias { rhs, .. } => {
-                                let ty = resolve_hint_into_arena(
-                                    alias_ir,
-                                    alias_ir,
-                                    resolved,
-                                    *rhs,
-                                    arena,
-                                    &mut closed_memo,
-                                    &mut || {
-                                        let v = dummy_var;
-                                        dummy_var += 1;
-                                        v
-                                    },
-                                    budget,
-                                )?;
-                                closed_memo.insert(alias_id, ty);
-                                ty
-                            }
-                            TypeDefEntry::Enum { enum_id, .. } => {
-                                let ty = intern_enum_into_arena(
-                                    alias_ir,
-                                    resolved,
-                                    *enum_id,
-                                    alias_id,
-                                    arena,
-                                    &mut closed_memo,
-                                    &mut dummy_var,
-                                    budget,
-                                )?;
-                                closed_memo.insert(alias_id, ty);
-                                ty
-                            }
-                        }
-                    };
-                    vals.push(ty);
-                }
-                SigTypeNode::Enum(enum_id) => {
-                    let name = sig_ir.str(sig_ir.enum_def(enum_id).name);
-                    let alias_id = alias_ir.lookup_str(name).expect("known enum");
-                    let ty = if let Some(&cached) = closed_memo.get(&alias_id) {
-                        cached
-                    } else {
-                        let TypeDefEntry::Enum {
-                            enum_id: a_enum_id, ..
-                        } = alias_ir.type_defs.get(&alias_id).expect("enum def")
-                        else {
-                            unreachable!()
-                        };
-                        let ty = intern_enum_into_arena(
-                            alias_ir,
-                            resolved,
-                            *a_enum_id,
-                            alias_id,
-                            arena,
-                            &mut closed_memo,
-                            &mut dummy_var,
-                            budget,
-                        )?;
-                        closed_memo.insert(alias_id, ty);
-                        ty
-                    };
-                    vals.push(ty);
-                }
-                SigTypeNode::Option(inner) | SigTypeNode::List(inner) | SigTypeNode::Set(inner) => {
-                    frames.push(Frame::Exit(id));
-                    frames.push(Frame::Enter(inner));
-                }
-                SigTypeNode::Map(k, v) => {
-                    frames.push(Frame::Exit(id));
-                    frames.push(Frame::Enter(v));
-                    frames.push(Frame::Enter(k));
-                }
-                SigTypeNode::Tuple { start, len } => {
-                    frames.push(Frame::Exit(id));
-                    for &e in sig_ir.sig_type_slice(start, len).iter().rev() {
-                        frames.push(Frame::Enter(e));
-                    }
-                }
-                SigTypeNode::Record { start, len } => {
-                    frames.push(Frame::Exit(id));
-                    for &(_, v) in sig_ir.sig_field_slice(start, len).iter().rev() {
-                        frames.push(Frame::Enter(v));
-                    }
-                }
-                _ => unreachable!("only concrete boundary sig types reach here"),
-            },
-            Frame::Exit(id) => match sig_ir.sig_type(id) {
-                SigTypeNode::Option(_) => {
-                    let inner = vals.pop().expect("opt");
-                    vals.push(arena.intern_option(inner));
-                }
-                SigTypeNode::List(_) => {
-                    let inner = vals.pop().expect("list");
-                    vals.push(arena.intern_list(inner));
-                }
-                SigTypeNode::Set(_) => {
-                    let k = vals.pop().expect("set");
-                    vals.push(arena.intern_set(k));
-                }
-                SigTypeNode::Map(_, _) => {
-                    let v = vals.pop().expect("map v");
-                    let k = vals.pop().expect("map k");
-                    vals.push(arena.intern_map(k, v));
-                }
-                SigTypeNode::Tuple { len, .. } => {
-                    let n = len as usize;
-                    let start = vals.len() - n;
-                    let elems: Vec<TypeId> = vals.drain(start..).collect();
-                    vals.push(arena.intern_tuple(&elems));
-                }
-                SigTypeNode::Record { start, len } => {
-                    let n = len as usize;
-                    let drain_start = vals.len() - n;
-                    let field_tys: Vec<TypeId> = vals.drain(drain_start..).collect();
-                    let field_defs = sig_ir.sig_field_slice(start, len);
-                    let mut fields = Vec::with_capacity(n);
-                    for (&(k, _), ty) in field_defs.iter().zip(field_tys) {
-                        let name_id = arena.intern_arc_name(sig_ir.str_arc(k));
-                        fields.push((name_id, ty));
-                    }
-                    vals.push(arena.intern_record(&fields, None));
-                }
-                _ => unreachable!(),
-            },
-        }
-    }
-    check_arena_budget(arena, 0, Pos::default(), budget)?;
-    Ok(vals.pop().expect("resolved sig type"))
 }
 
 #[allow(dead_code)]

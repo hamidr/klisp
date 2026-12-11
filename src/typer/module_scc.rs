@@ -1,22 +1,30 @@
+#[cfg(feature = "modules")]
 use super::Scheme;
 use crate::ast::Pos;
 use crate::diag::Diagnostic;
 use crate::ir::{
-    check_arena_budget, resolve_enum_into_arena, resolve_hint_into_arena, DefSigIr, ExprId,
-    ExprNode, IrArena, LambdaId, PatId, PatNode, SigEffectRowId, SigTypeId, SigTypeNode, StrId,
-    TypeDefEntry,
+    check_arena_budget, resolve_enum_into_arena, resolve_hint_into_arena, HintId, HintNode,
+    IrArena, SigEffectRowId, StrId, TypeDefEntry,
 };
+#[cfg(feature = "modules")]
+use crate::ir::{DefSigIr, ExprId, ExprNode, LambdaId, PatId, PatNode};
 use crate::lower::TypeAliases;
+#[cfg(feature = "modules")]
 use crate::syntax::SymbolOrigin;
 use crate::types::{ArenaEffectRow, ArenaFailEffect, EffectRowId, Infer, TypeId};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "modules")]
+use std::collections::BTreeSet;
+#[cfg(feature = "modules")]
 use std::sync::Arc;
 
+#[cfg(feature = "modules")]
 pub(super) struct SigSchemeBuild {
     pub(super) scheme: Scheme,
     pub(super) row_vars: Vec<u32>,
 }
 
+#[cfg(feature = "modules")]
 pub(super) struct SigRigidBuild {
     pub(super) params: Vec<TypeId>,
     pub(super) ret: TypeId,
@@ -25,6 +33,7 @@ pub(super) struct SigRigidBuild {
 }
 
 enum SigMode<'a> {
+    #[cfg(feature = "modules")]
     Scheme {
         var_map: &'a mut BTreeMap<StrId, u32>,
         quantified: &'a mut BTreeSet<u32>,
@@ -32,9 +41,14 @@ enum SigMode<'a> {
         eff_var_map: &'a mut BTreeMap<StrId, u32>,
         quantified_effects: &'a mut BTreeSet<u32>,
     },
+    #[cfg(feature = "modules")]
     Rigid {
         skolems: &'a mut BTreeMap<StrId, (u32, TypeId)>,
         rigid_rows: &'a mut Vec<u32>,
+        rigid_effs: &'a mut BTreeMap<StrId, u32>,
+    },
+    InlineFn {
+        skolems: &'a mut BTreeMap<StrId, (u32, TypeId)>,
         rigid_effs: &'a mut BTreeMap<StrId, u32>,
     },
 }
@@ -42,6 +56,7 @@ enum SigMode<'a> {
 impl SigMode<'_> {
     fn alloc_row_var_with(&mut self, alloc: &mut crate::types::VarAlloc<'_>) -> u32 {
         match self {
+            #[cfg(feature = "modules")]
             SigMode::Scheme {
                 quantified,
                 row_vars,
@@ -52,11 +67,13 @@ impl SigMode<'_> {
                 row_vars.push(r);
                 r
             }
+            #[cfg(feature = "modules")]
             SigMode::Rigid { rigid_rows, .. } => {
                 let r = alloc.fresh_rigid_row();
                 rigid_rows.push(r);
                 r
             }
+            SigMode::InlineFn { .. } => alloc.fresh_var(),
         }
     }
 
@@ -67,6 +84,7 @@ impl SigMode<'_> {
 
     fn resolve_var(&mut self, ir: &IrArena, infer: &mut Infer, name: StrId) -> TypeId {
         match self {
+            #[cfg(feature = "modules")]
             SigMode::Scheme {
                 var_map,
                 quantified,
@@ -79,7 +97,14 @@ impl SigMode<'_> {
                 });
                 infer.arena.intern_var(id)
             }
+            #[cfg(feature = "modules")]
             SigMode::Rigid { skolems, .. } => {
+                skolems
+                    .entry(name)
+                    .or_insert_with(|| infer.fresh_skolem_id(ir.str_arc(name)))
+                    .1
+            }
+            SigMode::InlineFn { skolems, .. } => {
                 skolems
                     .entry(name)
                     .or_insert_with(|| infer.fresh_skolem_id(ir.str_arc(name)))
@@ -90,6 +115,7 @@ impl SigMode<'_> {
 
     fn resolve_eff_var(&mut self, ir: &IrArena, infer: &mut Infer, name: StrId) -> u32 {
         match self {
+            #[cfg(feature = "modules")]
             SigMode::Scheme {
                 eff_var_map,
                 quantified_effects,
@@ -99,7 +125,11 @@ impl SigMode<'_> {
                 quantified_effects.insert(v);
                 v
             }),
+            #[cfg(feature = "modules")]
             SigMode::Rigid { rigid_effs, .. } => *rigid_effs
+                .entry(name)
+                .or_insert_with(|| infer.fresh_rigid_effect_var(ir.str_arc(name))),
+            SigMode::InlineFn { rigid_effs, .. } => *rigid_effs
                 .entry(name)
                 .or_insert_with(|| infer.fresh_rigid_effect_var(ir.str_arc(name))),
         }
@@ -107,8 +137,8 @@ impl SigMode<'_> {
 }
 
 enum SigTask {
-    EnterType(SigTypeId),
-    ExitType(SigTypeId),
+    EnterType(HintId),
+    ExitType(HintId),
     EnterEffect(SigEffectRowId),
     ExitEffect(SigEffectRowId),
 }
@@ -132,18 +162,18 @@ fn eval_sig_tasks(
     while let Some(task) = tasks.pop() {
         check_arena_budget(&mut infer.arena, tasks.len(), pos, budget)?;
         match task {
-            SigTask::EnterType(id) => match ir.sig_type(id) {
-                SigTypeNode::Int => ty_vals.push(TypeId::INT),
-                SigTypeNode::Float => ty_vals.push(TypeId::FLOAT),
-                SigTypeNode::Text => ty_vals.push(TypeId::TEXT),
-                SigTypeNode::Bool => ty_vals.push(TypeId::BOOL),
-                SigTypeNode::Char => ty_vals.push(TypeId::CHAR),
-                SigTypeNode::Unit => ty_vals.push(TypeId::UNIT),
-                SigTypeNode::Var(name) => {
+            SigTask::EnterType(id) => match ir.hint(id) {
+                HintNode::Int => ty_vals.push(TypeId::INT),
+                HintNode::Float => ty_vals.push(TypeId::FLOAT),
+                HintNode::Text => ty_vals.push(TypeId::TEXT),
+                HintNode::Bool => ty_vals.push(TypeId::BOOL),
+                HintNode::Char => ty_vals.push(TypeId::CHAR),
+                HintNode::Unit => ty_vals.push(TypeId::UNIT),
+                HintNode::Var(name) => {
                     let ty = mode.resolve_var(ir, infer, name);
                     ty_vals.push(ty);
                 }
-                SigTypeNode::Alias(name) => {
+                HintNode::Alias(name) => {
                     let name_str = ir.str(name);
                     let alias_id = alias_ir.lookup_str(name_str).expect("known alias");
                     let is_open = resolved.alias_has_open(alias_id);
@@ -176,46 +206,32 @@ fn eval_sig_tasks(
                     };
                     ty_vals.push(ty);
                 }
-                SigTypeNode::Enum(enum_id) => {
-                    let (arena, mut alloc) = infer.split_arena_var_alloc();
-                    let ty = resolve_enum_into_arena(
-                        ir,
-                        alias_ir,
-                        resolved,
-                        enum_id,
-                        arena,
-                        closed_memo,
-                        &mut || mode.alloc_row_var_with(&mut alloc),
-                        budget,
-                    )?;
-                    ty_vals.push(ty);
-                }
-                SigTypeNode::Option(inner) | SigTypeNode::List(inner) | SigTypeNode::Set(inner) => {
+                HintNode::Option(inner) | HintNode::List(inner) | HintNode::Set(inner) => {
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(inner));
                 }
-                SigTypeNode::Pipe(inner) => {
+                HintNode::Pipe(inner) => {
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(inner));
                 }
-                SigTypeNode::Map(k, v) => {
+                HintNode::Map(k, v) => {
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterType(v));
                     tasks.push(SigTask::EnterType(k));
                 }
-                SigTypeNode::Tuple { start, len } => {
+                HintNode::Tuple { start, len } => {
                     tasks.push(SigTask::ExitType(id));
-                    for &e in ir.sig_type_slice(start, len).iter().rev() {
+                    for &e in ir.hint_slice(start, len).iter().rev() {
                         tasks.push(SigTask::EnterType(e));
                     }
                 }
-                SigTypeNode::Record { start, len } | SigTypeNode::OpenRecord { start, len } => {
+                HintNode::Record { start, len } | HintNode::OpenRecord { start, len } => {
                     tasks.push(SigTask::ExitType(id));
-                    for &(_, v) in ir.sig_field_slice(start, len).iter().rev() {
+                    for &(_, v) in ir.hint_field_slice(start, len).iter().rev() {
                         tasks.push(SigTask::EnterType(v));
                     }
                 }
-                SigTypeNode::Fn {
+                HintNode::Fn {
                     args_start,
                     args_len,
                     ret,
@@ -224,44 +240,44 @@ fn eval_sig_tasks(
                     tasks.push(SigTask::ExitType(id));
                     tasks.push(SigTask::EnterEffect(eff));
                     tasks.push(SigTask::EnterType(ret));
-                    for &a in ir.sig_type_slice(args_start, args_len).iter().rev() {
+                    for &a in ir.hint_slice(args_start, args_len).iter().rev() {
                         tasks.push(SigTask::EnterType(a));
                     }
                 }
             },
-            SigTask::ExitType(id) => match ir.sig_type(id) {
-                SigTypeNode::Option(_) => {
+            SigTask::ExitType(id) => match ir.hint(id) {
+                HintNode::Option(_) => {
                     let inner = ty_vals.pop().expect("sig opt");
                     ty_vals.push(infer.arena.intern_option(inner));
                 }
-                SigTypeNode::List(_) => {
+                HintNode::List(_) => {
                     let inner = ty_vals.pop().expect("sig list");
                     ty_vals.push(infer.arena.intern_list(inner));
                 }
-                SigTypeNode::Set(_) => {
+                HintNode::Set(_) => {
                     let k = ty_vals.pop().expect("sig set");
                     ty_vals.push(infer.arena.intern_set(k));
                 }
-                SigTypeNode::Pipe(_) => {
+                HintNode::Pipe(_) => {
                     let inner = ty_vals.pop().expect("sig pipe");
                     ty_vals.push(infer.arena.intern_pipe(inner, EffectRowId::PURE));
                 }
-                SigTypeNode::Map(_, _) => {
+                HintNode::Map(_, _) => {
                     let v = ty_vals.pop().expect("sig map v");
                     let k = ty_vals.pop().expect("sig map k");
                     ty_vals.push(infer.arena.intern_map(k, v));
                 }
-                SigTypeNode::Tuple { len, .. } => {
+                HintNode::Tuple { len, .. } => {
                     let n = len as usize;
                     let start = ty_vals.len() - n;
                     let elems: Vec<TypeId> = ty_vals.drain(start..).collect();
                     ty_vals.push(infer.arena.intern_tuple(&elems));
                 }
-                SigTypeNode::Record { start, len } => {
+                HintNode::Record { start, len } => {
                     let n = len as usize;
                     let ds = ty_vals.len() - n;
                     let vals: Vec<TypeId> = ty_vals.drain(ds..).collect();
-                    let fdefs = ir.sig_field_slice(start, len);
+                    let fdefs = ir.hint_field_slice(start, len);
                     let mut fields = Vec::with_capacity(n);
                     for (&(k, _), v) in fdefs.iter().zip(vals) {
                         let name_id = infer.arena.intern_arc_name(ir.str_arc(k));
@@ -269,11 +285,11 @@ fn eval_sig_tasks(
                     }
                     ty_vals.push(infer.arena.intern_record(&fields, None));
                 }
-                SigTypeNode::OpenRecord { start, len } => {
+                HintNode::OpenRecord { start, len } => {
                     let n = len as usize;
                     let ds = ty_vals.len() - n;
                     let vals: Vec<TypeId> = ty_vals.drain(ds..).collect();
-                    let fdefs = ir.sig_field_slice(start, len);
+                    let fdefs = ir.hint_field_slice(start, len);
                     let mut fields = Vec::with_capacity(n);
                     for (&(k, _), v) in fdefs.iter().zip(vals) {
                         let name_id = infer.arena.intern_arc_name(ir.str_arc(k));
@@ -282,7 +298,7 @@ fn eval_sig_tasks(
                     let row = mode.alloc_row_var(infer);
                     ty_vals.push(infer.arena.intern_record(&fields, Some(row)));
                 }
-                SigTypeNode::Fn { args_len, .. } => {
+                HintNode::Fn { args_len, .. } => {
                     let eff = eff_vals.pop().expect("sig fn eff");
                     let ret = ty_vals.pop().expect("sig fn ret");
                     let n = args_len as usize;
@@ -295,11 +311,7 @@ fn eval_sig_tasks(
             SigTask::EnterEffect(eid) => {
                 let eff = ir.sig_effect(eid);
                 tasks.push(SigTask::ExitEffect(eid));
-                for &ft in ir
-                    .sig_type_slice(eff.fails_start, eff.fails_len)
-                    .iter()
-                    .rev()
-                {
+                for &ft in ir.hint_slice(eff.fails_start, eff.fails_len).iter().rev() {
                     tasks.push(SigTask::EnterType(ft));
                 }
             }
@@ -362,6 +374,35 @@ fn resolve_alias_entry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_inline_hint_ir(
+    ir: &IrArena,
+    aliases: &TypeAliases,
+    infer: &mut Infer,
+    hint: HintId,
+    closed_memo: &mut BTreeMap<StrId, TypeId>,
+    skolems: &mut BTreeMap<StrId, (u32, TypeId)>,
+    rigid_effs: &mut BTreeMap<StrId, u32>,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Result<TypeId, Diagnostic> {
+    let mut mode = SigMode::InlineFn {
+        skolems,
+        rigid_effs,
+    };
+    let (mut ty_vals, _) = eval_sig_tasks(
+        ir,
+        aliases,
+        infer,
+        closed_memo,
+        &mut mode,
+        vec![SigTask::EnterType(hint)],
+        ir.hint_pos(hint),
+        budget,
+    )?;
+    Ok(ty_vals.pop().expect("inline hint type"))
+}
+
+#[cfg(feature = "modules")]
 pub(super) fn sig_to_scheme_ir(
     ir: &IrArena,
     aliases: &TypeAliases,
@@ -385,11 +426,7 @@ pub(super) fn sig_to_scheme_ir(
     let mut tasks = Vec::with_capacity(sig.params_len as usize + 2);
     tasks.push(SigTask::EnterEffect(sig.effects));
     tasks.push(SigTask::EnterType(sig.ret));
-    for &p in ir
-        .sig_type_slice(sig.params_start, sig.params_len)
-        .iter()
-        .rev()
-    {
+    for &p in ir.hint_slice(sig.params_start, sig.params_len).iter().rev() {
         tasks.push(SigTask::EnterType(p));
     }
     let (mut ty_vals, mut eff_vals) = eval_sig_tasks(
@@ -417,6 +454,7 @@ pub(super) fn sig_to_scheme_ir(
     })
 }
 
+#[cfg(feature = "modules")]
 pub(super) fn sig_to_rigid_ir(
     ir: &IrArena,
     aliases: &TypeAliases,
@@ -436,11 +474,7 @@ pub(super) fn sig_to_rigid_ir(
     let mut tasks = Vec::with_capacity(sig.params_len as usize + 2);
     tasks.push(SigTask::EnterEffect(sig.effects));
     tasks.push(SigTask::EnterType(sig.ret));
-    for &p in ir
-        .sig_type_slice(sig.params_start, sig.params_len)
-        .iter()
-        .rev()
-    {
+    for &p in ir.hint_slice(sig.params_start, sig.params_len).iter().rev() {
         tasks.push(SigTask::EnterType(p));
     }
     let (mut ty_vals, mut eff_vals) = eval_sig_tasks(
@@ -463,6 +497,7 @@ pub(super) fn sig_to_rigid_ir(
     })
 }
 
+#[cfg(feature = "modules")]
 pub(super) fn scc_order_ir(ir: &IrArena, defs: &[(Arc<str>, LambdaId)]) -> Vec<Vec<usize>> {
     let mut name_to_idx: BTreeMap<StrId, usize> = BTreeMap::new();
     for (i, (name, _)) in defs.iter().enumerate() {
@@ -539,6 +574,7 @@ pub(super) fn scc_order_ir(ir: &IrArena, defs: &[(Arc<str>, LambdaId)]) -> Vec<V
     sccs
 }
 
+#[cfg(feature = "modules")]
 fn collect_free_refs_ir(
     ir: &IrArena,
     root: ExprId,
@@ -747,6 +783,7 @@ fn collect_free_refs_ir(
     }
 }
 
+#[cfg(feature = "modules")]
 fn collect_pat_bound_ir(ir: &IrArena, root: PatId, out: &mut Vec<(StrId, SymbolOrigin)>) {
     let mut stack = vec![root];
     while let Some(id) = stack.pop() {

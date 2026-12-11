@@ -213,7 +213,6 @@ impl EffectRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Type {
     Var(u32),
-    #[cfg(feature = "modules")]
     Skolem(u32, Arc<str>),
     Int,
     Float,
@@ -308,7 +307,6 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
             }
             OwnedFmtTask::Type(ty) => match ty {
                 Type::Var(_) => bufs.last_mut().expect("buf").push('_'),
-                #[cfg(feature = "modules")]
                 Type::Skolem(_, name) => bufs.last_mut().expect("buf").push_str(name),
                 Type::Int => bufs.last_mut().expect("buf").push_str("int"),
                 Type::Float => bufs.last_mut().expect("buf").push_str("float"),
@@ -478,7 +476,6 @@ pub(crate) enum TypeNode {
     Char,
     Unit,
     Var(u32),
-    #[cfg(feature = "modules")]
     Skolem(u32, NameId),
     List(TypeId),
     Set(TypeId),
@@ -892,7 +889,6 @@ impl TypeArena {
             TypeNode::Char => 4,
             TypeNode::Unit => 5,
             TypeNode::Var(v) => fx_mix(10, u64::from(v)),
-            #[cfg(feature = "modules")]
             TypeNode::Skolem(id, name) => fx_mix(fx_mix(11, u64::from(id)), u64::from(name.0)),
             TypeNode::List(e) => fx_mix(12, u64::from(e.0)),
             TypeNode::Set(e) => fx_mix(13, u64::from(e.0)),
@@ -981,7 +977,6 @@ impl TypeArena {
         self.intern_fixed(TypeNode::Var(id))
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn intern_skolem(&mut self, id: u32, name: NameId) -> TypeId {
         self.intern_fixed(TypeNode::Skolem(id, name))
     }
@@ -1331,7 +1326,6 @@ impl TypeArena {
                 TypeNode::Char => 4,
                 TypeNode::Unit => 5,
                 TypeNode::Var(_) => 6,
-                #[cfg(feature = "modules")]
                 TypeNode::Skolem(_, _) => 7,
                 TypeNode::List(_) => 8,
                 TypeNode::Set(_) => 9,
@@ -1376,7 +1370,6 @@ impl TypeArena {
                         return o;
                     }
                 }
-                #[cfg(feature = "modules")]
                 (TypeNode::Skolem(id1, n1), TypeNode::Skolem(id2, n2)) => {
                     let o = id1.cmp(&id2).then_with(|| self.name(n1).cmp(self.name(n2)));
                     if o != Ordering::Equal {
@@ -1578,7 +1571,6 @@ impl TypeArena {
                     Type::Char => results.push(TypeId::CHAR),
                     Type::Unit => results.push(TypeId::UNIT),
                     Type::Var(v) => results.push(self.intern_var(*v)),
-                    #[cfg(feature = "modules")]
                     Type::Skolem(id, name) => {
                         let nid = self.intern_arc_name(Arc::clone(name));
                         results.push(self.intern_skolem(*id, nid));
@@ -1790,7 +1782,6 @@ impl TypeArena {
                     TypeNode::Char => results.push(Type::Char),
                     TypeNode::Unit => results.push(Type::Unit),
                     TypeNode::Var(v) => results.push(Type::Var(v)),
-                    #[cfg(feature = "modules")]
                     TypeNode::Skolem(id, name) => {
                         results.push(Type::Skolem(id, self.name_arc(name)));
                     }
@@ -2044,7 +2035,6 @@ impl TypeArena {
                         bufs.last_mut().expect("buf").push('_');
                         total_len += 1;
                     }
-                    #[cfg(feature = "modules")]
                     TypeNode::Skolem(_, name) => {
                         let s = self.name(name);
                         bufs.last_mut().expect("buf").push_str(s);
@@ -2242,7 +2232,6 @@ impl TypeArena {
                         stack.push(fe.ty);
                     }
                 }
-                #[cfg(feature = "modules")]
                 TypeNode::Skolem(..) => {}
                 TypeNode::Int
                 | TypeNode::Float
@@ -2309,7 +2298,6 @@ impl TypeArena {
                         out.insert(t);
                     }
                 }
-                #[cfg(feature = "modules")]
                 TypeNode::Skolem(..) => {}
                 TypeNode::Var(_)
                 | TypeNode::Int
@@ -2424,7 +2412,6 @@ impl TypeArena {
                         stack.push(fe.ty);
                     }
                 }
-                #[cfg(feature = "modules")]
                 TypeNode::Skolem(..) => {}
                 TypeNode::Var(_)
                 | TypeNode::Int
@@ -2499,7 +2486,6 @@ impl TypeArena {
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Unit => results.push(id),
-                        #[cfg(feature = "modules")]
                         TypeNode::Skolem(..) => results.push(id),
                         TypeNode::Var(v) => {
                             let mapped = var_map.get(&v).copied().unwrap_or(v);
@@ -2775,7 +2761,6 @@ impl TypeArena {
                             }
                             results.push(1);
                         }
-                        #[cfg(feature = "modules")]
                         TypeNode::Skolem(..) => {
                             memo[id.0 as usize] = 1;
                             if 1 > limit {
@@ -3006,7 +2991,6 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
                     }
                 }
             }
-            #[cfg(feature = "modules")]
             Type::Skolem(..) => {}
             Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => {}
         }
@@ -3061,7 +3045,6 @@ pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
                     }
                 }
             }
-            #[cfg(feature = "modules")]
             Type::Skolem(..) => {}
             Type::Var(_)
             | Type::Int
@@ -3109,7 +3092,6 @@ pub(crate) fn substitute_vars_and_effects(
         match frame {
             Frame::Enter(cur) => match cur {
                 Type::Var(id) => results.push(Type::Var(*map.get(id).unwrap_or(id))),
-                #[cfg(feature = "modules")]
                 Type::Skolem(id, name) => results.push(Type::Skolem(*id, Arc::clone(name))),
                 Type::Int => results.push(Type::Int),
                 Type::Float => results.push(Type::Float),
@@ -3278,11 +3260,9 @@ pub(crate) struct Infer {
     eff_subst: Vec<Option<EffectRowId>>,
     seen: Vec<u32>,
     seen_gen: u32,
-    #[cfg(feature = "modules")]
     next_skolem: u32,
     #[cfg(feature = "modules")]
     rigid_rows: BTreeSet<u32>,
-    #[cfg(feature = "modules")]
     rigid_effect_rows: BTreeMap<u32, Arc<str>>,
 }
 
@@ -3358,11 +3338,9 @@ impl Infer {
             eff_subst: Vec::new(),
             seen: Vec::new(),
             seen_gen: 0,
-            #[cfg(feature = "modules")]
             next_skolem: 0,
             #[cfg(feature = "modules")]
             rigid_rows: BTreeSet::new(),
-            #[cfg(feature = "modules")]
             rigid_effect_rows: BTreeMap::new(),
         }
     }
@@ -3398,7 +3376,6 @@ impl Infer {
         self.arena.intern_var(v)
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn fresh_skolem_id(&mut self, name: Arc<str>) -> (u32, TypeId) {
         let id = self.next_skolem;
         self.next_skolem = self.next_skolem.saturating_add(1);
@@ -3406,7 +3383,6 @@ impl Infer {
         (id, self.arena.intern_skolem(id, name_id))
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn fresh_rigid_effect_var(&mut self, name: Arc<str>) -> u32 {
         let id = self.fresh_effect_var();
         self.rigid_effect_rows.insert(id, name);
@@ -3439,15 +3415,7 @@ impl Infer {
     }
 
     pub(crate) fn is_rigid_effect_row(&self, id: u32) -> bool {
-        #[cfg(feature = "modules")]
-        {
-            self.rigid_effect_rows.contains_key(&id)
-        }
-        #[cfg(not(feature = "modules"))]
-        {
-            let _ = id;
-            false
-        }
+        self.rigid_effect_rows.contains_key(&id)
     }
 
     #[cfg(feature = "modules")]
@@ -3462,17 +3430,9 @@ impl Infer {
     }
 
     fn rigid_effect_row_name(&self, id: u32) -> String {
-        #[cfg(feature = "modules")]
-        {
-            self.rigid_effect_rows
-                .get(&id)
-                .map_or_else(|| "effect row".to_string(), |n| n.to_string())
-        }
-        #[cfg(not(feature = "modules"))]
-        {
-            let _ = id;
-            "effect row".to_string()
-        }
+        self.rigid_effect_rows
+            .get(&id)
+            .map_or_else(|| "effect row".to_string(), |n| n.to_string())
     }
 
     pub(crate) fn shallow_id(&self, mut id: TypeId) -> TypeId {
@@ -3914,6 +3874,361 @@ impl Infer {
         false
     }
 
+    pub(crate) fn contains_any_rigid_id(
+        &mut self,
+        root: TypeId,
+        skolems: &BTreeSet<u32>,
+        rigid_effs: &BTreeSet<u32>,
+    ) -> Option<String> {
+        let gen = self.next_seen_gen();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let cur = self.shallow_id(id);
+            let idx = cur.0 as usize;
+            if idx < self.seen.len() {
+                if self.seen[idx] == gen {
+                    continue;
+                }
+                self.seen[idx] = gen;
+            }
+            match self.arena.node(cur) {
+                TypeNode::Skolem(sid, name) => {
+                    if skolems.contains(&sid) {
+                        return Some(self.arena.name(name).to_string());
+                    }
+                }
+                TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => {
+                    stack.push(e);
+                }
+                TypeNode::Pipe(e, eff) => {
+                    let raw = self.collect_raw_effect_row_id(eff);
+                    if let Some(tail) = raw.tail {
+                        if rigid_effs.contains(&tail) {
+                            return Some(self.rigid_effect_row_name(tail));
+                        }
+                    }
+                    for fe in raw.fails {
+                        stack.push(fe.ty);
+                    }
+                    stack.push(e);
+                }
+                TypeNode::Map(k, v) => {
+                    stack.push(k);
+                    stack.push(v);
+                }
+                TypeNode::Tuple { start, len } => {
+                    for &e in self.arena.type_slice(start, len) {
+                        stack.push(e);
+                    }
+                }
+                TypeNode::Record { .. } => {
+                    let (flat_fields, _) = self.flatten_record_id(cur);
+                    for (_, v) in flat_fields {
+                        stack.push(v);
+                    }
+                }
+                TypeNode::Enum { start, len, .. } => {
+                    for &(_, p) in self.arena.variant_slice(start, len) {
+                        if p != NO_TYPE {
+                            stack.push(TypeId(p));
+                        }
+                    }
+                }
+                TypeNode::Fn {
+                    start,
+                    args_len,
+                    eff,
+                } => {
+                    for &t in self.arena.type_slice(start, args_len + 1) {
+                        stack.push(t);
+                    }
+                    let raw = self.collect_raw_effect_row_id(eff);
+                    if let Some(tail) = raw.tail {
+                        if rigid_effs.contains(&tail) {
+                            return Some(self.rigid_effect_row_name(tail));
+                        }
+                    }
+                    for fe in raw.fails {
+                        stack.push(fe.ty);
+                    }
+                }
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Bool
+                | TypeNode::Text
+                | TypeNode::Char
+                | TypeNode::Unit => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn thaw_skolems_id(
+        &mut self,
+        root: TypeId,
+        skolem_map: &BTreeMap<u32, TypeId>,
+        eff_map: &BTreeMap<u32, u32>,
+    ) -> TypeId {
+        if skolem_map.is_empty() && eff_map.is_empty() {
+            return self.resolve_id(root);
+        }
+        enum Work {
+            EnterType(TypeId),
+            ExitOption,
+            ExitList,
+            ExitSet,
+            ExitMap,
+            ExitTuple(usize),
+            ExitRecord {
+                names: Vec<NameId>,
+                tail: Option<u32>,
+            },
+            ExitEnum {
+                name: NameId,
+                tags: Vec<(NameId, bool)>,
+            },
+            ExitPipe,
+            ExitFn(usize),
+            EnterEff(EffectRowId),
+            ExitEff {
+                io: bool,
+                io_origin: Option<EffectOrigin>,
+                fail_origins: Vec<Option<EffectOrigin>>,
+                tail: Option<u32>,
+                tail_origin: Option<EffectOrigin>,
+            },
+        }
+        let mut stack = vec![Work::EnterType(root)];
+        let mut ty_vals: Vec<TypeId> = Vec::new();
+        let mut eff_vals: Vec<EffectRowId> = Vec::new();
+        while let Some(w) = stack.pop() {
+            match w {
+                Work::EnterType(id) => {
+                    let cur = self.shallow_id(id);
+                    match self.arena.node(cur) {
+                        TypeNode::Skolem(sid, _) => {
+                            ty_vals.push(skolem_map.get(&sid).copied().unwrap_or(cur));
+                        }
+                        TypeNode::Var(_)
+                        | TypeNode::Int
+                        | TypeNode::Float
+                        | TypeNode::Bool
+                        | TypeNode::Text
+                        | TypeNode::Char
+                        | TypeNode::Unit => ty_vals.push(cur),
+                        TypeNode::Option(e) => {
+                            stack.push(Work::ExitOption);
+                            stack.push(Work::EnterType(e));
+                        }
+                        TypeNode::List(e) => {
+                            stack.push(Work::ExitList);
+                            stack.push(Work::EnterType(e));
+                        }
+                        TypeNode::Set(e) => {
+                            stack.push(Work::ExitSet);
+                            stack.push(Work::EnterType(e));
+                        }
+                        TypeNode::Map(k, v) => {
+                            stack.push(Work::ExitMap);
+                            stack.push(Work::EnterType(v));
+                            stack.push(Work::EnterType(k));
+                        }
+                        TypeNode::Tuple { start, len } => {
+                            let elems: Vec<TypeId> = self.arena.type_slice(start, len).to_vec();
+                            stack.push(Work::ExitTuple(elems.len()));
+                            for e in elems.into_iter().rev() {
+                                stack.push(Work::EnterType(e));
+                            }
+                        }
+                        TypeNode::Record { .. } => {
+                            let (flat, tail) = self.flatten_record_id(cur);
+                            let mut names = Vec::with_capacity(flat.len());
+                            let mut vals = Vec::with_capacity(flat.len());
+                            for (n, v) in flat {
+                                names.push(n);
+                                vals.push(v);
+                            }
+                            stack.push(Work::ExitRecord { names, tail });
+                            for v in vals.into_iter().rev() {
+                                stack.push(Work::EnterType(v));
+                            }
+                        }
+                        TypeNode::Enum { name, start, len } => {
+                            let variants: Vec<(NameId, u32)> =
+                                self.arena.variant_slice(start, len).to_vec();
+                            let mut tags = Vec::with_capacity(variants.len());
+                            let mut payloads = Vec::new();
+                            for (tag, p) in variants {
+                                if p == NO_TYPE {
+                                    tags.push((tag, false));
+                                } else {
+                                    tags.push((tag, true));
+                                    payloads.push(TypeId(p));
+                                }
+                            }
+                            stack.push(Work::ExitEnum { name, tags });
+                            for p in payloads.into_iter().rev() {
+                                stack.push(Work::EnterType(p));
+                            }
+                        }
+                        TypeNode::Pipe(e, eff) => {
+                            stack.push(Work::ExitPipe);
+                            stack.push(Work::EnterEff(eff));
+                            stack.push(Work::EnterType(e));
+                        }
+                        TypeNode::Fn {
+                            start,
+                            args_len,
+                            eff,
+                        } => {
+                            let slice: Vec<TypeId> =
+                                self.arena.type_slice(start, args_len + 1).to_vec();
+                            let n = args_len as usize;
+                            stack.push(Work::ExitFn(n));
+                            stack.push(Work::EnterEff(eff));
+                            for t in slice.into_iter().rev() {
+                                stack.push(Work::EnterType(t));
+                            }
+                        }
+                    }
+                }
+                Work::ExitOption => {
+                    let e = ty_vals.pop().expect("thaw opt");
+                    ty_vals.push(self.arena.intern_option(e));
+                }
+                Work::ExitList => {
+                    let e = ty_vals.pop().expect("thaw list");
+                    ty_vals.push(self.arena.intern_list(e));
+                }
+                Work::ExitSet => {
+                    let e = ty_vals.pop().expect("thaw set");
+                    ty_vals.push(self.arena.intern_set(e));
+                }
+                Work::ExitMap => {
+                    let v = ty_vals.pop().expect("thaw map v");
+                    let k = ty_vals.pop().expect("thaw map k");
+                    ty_vals.push(self.arena.intern_map(k, v));
+                }
+                Work::ExitTuple(n) => {
+                    let start = ty_vals.len() - n;
+                    let elems: Vec<TypeId> = ty_vals.drain(start..).collect();
+                    ty_vals.push(self.arena.intern_tuple(&elems));
+                }
+                Work::ExitRecord { names, tail } => {
+                    let start = ty_vals.len() - names.len();
+                    let vals: Vec<TypeId> = ty_vals.drain(start..).collect();
+                    let fields: Vec<(NameId, TypeId)> = names.into_iter().zip(vals).collect();
+                    ty_vals.push(self.arena.intern_record(&fields, tail));
+                }
+                Work::ExitEnum { name, tags } => {
+                    let payload_count = tags.iter().filter(|(_, has)| *has).count();
+                    let start = ty_vals.len() - payload_count;
+                    let mut payloads = ty_vals.drain(start..);
+                    let mut variants = Vec::with_capacity(tags.len());
+                    for (tag, has) in tags {
+                        let p = if has {
+                            payloads.next().expect("thaw enum payload").0
+                        } else {
+                            NO_TYPE
+                        };
+                        variants.push((tag, p));
+                    }
+                    drop(payloads);
+                    ty_vals.push(self.arena.intern_enum_sorted(name, &variants));
+                }
+                Work::ExitPipe => {
+                    let eff = eff_vals.pop().expect("thaw pipe eff");
+                    let e = ty_vals.pop().expect("thaw pipe elem");
+                    ty_vals.push(self.arena.intern_pipe(e, eff));
+                }
+                Work::ExitFn(n) => {
+                    let eff = eff_vals.pop().expect("thaw fn eff");
+                    let ret = ty_vals.pop().expect("thaw fn ret");
+                    let start = ty_vals.len() - n;
+                    let args: Vec<TypeId> = ty_vals.drain(start..).collect();
+                    ty_vals.push(self.arena.intern_fn(&args, ret, eff));
+                }
+                Work::EnterEff(eid) => {
+                    let raw = self.collect_raw_effect_row_id(eid);
+                    let tail = raw.tail.map(|t| eff_map.get(&t).copied().unwrap_or(t));
+                    let mut fail_origins = Vec::with_capacity(raw.fails.len());
+                    let mut fail_tys = Vec::with_capacity(raw.fails.len());
+                    for fe in raw.fails {
+                        fail_origins.push(fe.origin);
+                        fail_tys.push(fe.ty);
+                    }
+                    stack.push(Work::ExitEff {
+                        io: raw.io,
+                        io_origin: raw.io_origin,
+                        fail_origins,
+                        tail,
+                        tail_origin: raw.tail_origin,
+                    });
+                    for ft in fail_tys.into_iter().rev() {
+                        stack.push(Work::EnterType(ft));
+                    }
+                }
+                Work::ExitEff {
+                    io,
+                    io_origin,
+                    fail_origins,
+                    tail,
+                    tail_origin,
+                } => {
+                    let start = ty_vals.len() - fail_origins.len();
+                    let ftys: Vec<TypeId> = ty_vals.drain(start..).collect();
+                    let fails: Vec<ArenaFailEffect> = ftys
+                        .into_iter()
+                        .zip(fail_origins)
+                        .map(|(ty, origin)| ArenaFailEffect { ty, origin })
+                        .collect();
+                    let row = ArenaEffectRow {
+                        io,
+                        io_origin,
+                        fails,
+                        tail,
+                        tail_origin,
+                    };
+                    eff_vals.push(self.arena.intern_effect_row(row));
+                }
+            }
+        }
+        ty_vals.pop().expect("thaw result")
+    }
+
+    pub(crate) fn thaw_effect_row_id(
+        &mut self,
+        eid: EffectRowId,
+        skolem_map: &BTreeMap<u32, TypeId>,
+        eff_map: &BTreeMap<u32, u32>,
+    ) -> EffectRowId {
+        if eid == EffectRowId::PURE {
+            return EffectRowId::PURE;
+        }
+        if skolem_map.is_empty() && eff_map.is_empty() {
+            return self.resolve_effect_row_id(eid);
+        }
+        let raw = self.collect_raw_effect_row_id(eid);
+        let tail = raw.tail.map(|t| eff_map.get(&t).copied().unwrap_or(t));
+        let fails: Vec<ArenaFailEffect> = raw
+            .fails
+            .into_iter()
+            .map(|fe| ArenaFailEffect {
+                ty: self.thaw_skolems_id(fe.ty, skolem_map, eff_map),
+                origin: fe.origin,
+            })
+            .collect();
+        let row = ArenaEffectRow {
+            io: raw.io,
+            io_origin: raw.io_origin,
+            fails,
+            tail,
+            tail_origin: raw.tail_origin,
+        };
+        self.arena.intern_effect_row(row)
+    }
+
     #[cfg(test)]
     pub(crate) fn resolve(&self, t: &Type) -> Type {
         self.resolve_src(ResolveSrc::Owned(t))
@@ -3956,7 +4271,6 @@ impl Infer {
                             results.push(Type::Var(*id));
                         }
                     }
-                    #[cfg(feature = "modules")]
                     Type::Skolem(id, name) => results.push(Type::Skolem(*id, Arc::clone(name))),
                     Type::Int => results.push(Type::Int),
                     Type::Float => results.push(Type::Float),
@@ -4073,7 +4387,6 @@ impl Infer {
                         TypeNode::Char => results.push(Type::Char),
                         TypeNode::Unit => results.push(Type::Unit),
                         TypeNode::Var(v) => results.push(Type::Var(v)),
-                        #[cfg(feature = "modules")]
                         TypeNode::Skolem(id, name) => {
                             results.push(Type::Skolem(id, self.arena.name_arc(name)));
                         }
@@ -4263,7 +4576,6 @@ impl Infer {
             | TypeNode::Char
             | TypeNode::Unit
             | TypeNode::Var(_) => return root,
-            #[cfg(feature = "modules")]
             TypeNode::Skolem(..) => return root,
             _ => {}
         }
@@ -4319,7 +4631,6 @@ impl Infer {
                         | TypeNode::Char
                         | TypeNode::Unit
                         | TypeNode::Var(_) => results.push(cur),
-                        #[cfg(feature = "modules")]
                         TypeNode::Skolem(..) => results.push(cur),
                         TypeNode::List(e) => {
                             stack.push(Frame::BuildList(cur));
@@ -4725,7 +5036,6 @@ impl Infer {
             | TypeNode::Text
             | TypeNode::Char
             | TypeNode::Unit => return false,
-            #[cfg(feature = "modules")]
             TypeNode::Skolem(..) => return false,
             TypeNode::Var(other) => return other == var,
             _ => {}
@@ -4897,7 +5207,6 @@ impl Infer {
                     }
                     match (self.arena.node(a), self.arena.node(b)) {
                         (TypeNode::Var(x), TypeNode::Var(y)) if x == y => {}
-                        #[cfg(feature = "modules")]
                         (TypeNode::Skolem(x, _), TypeNode::Skolem(y, _)) if x == y => {}
                         (TypeNode::Var(x), _) => {
                             if self.occurs_id(x, b) {

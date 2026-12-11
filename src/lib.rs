@@ -808,10 +808,8 @@ fn compile_core_with_budget(
         Arc::from(name),
         &lowered.ir,
         lowered.root,
-        &inferred.partial_arities,
         &inferred.recover_pat_types,
         &inferred.effectful_lambdas,
-        &inferred.effectful_partials,
         dialect.commands.clone(),
         inferred.used_specialized_commands.clone(),
         dialect.pipe_sources.clone(),
@@ -914,7 +912,7 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
 
 /// Every special form this build reads by name instead of calling: the
 /// expression forms (`fn`, `let`, `loop`, `recur`, `if`, `cond`, `match`,
-/// `and`, `or`, `partial`, `syntax/text`, `syntax/line`, `syntax/meta`) and the top-level
+/// `and`, `or`, `syntax/text`, `syntax/line`, `syntax/meta`) and the top-level
 /// forms the enabled Cargo features compile in (`def` with `modules`,
 /// `deftype` and `defdata` with `modules` or `include`, `include` with
 /// `include`, `defsyntax` with `macros`).

@@ -416,113 +416,11 @@ fn pipe_type_rules_allow_io_and_fail_in_every_stage_callback() {
             "(fn [x]
                (let [add_fetched (fn [base id] (+ base (get_balance id)))
                      p (pipe/map (pipe/once (+ x 1))
-                                 (partial add_fetched (get_balance x)))]
+                                 (fn [v] (add_fetched (get_balance x) v)))]
                  (pipe/fold p 0 +)))"
         ),
         "(int) -> int ! {io}"
     );
-}
-
-#[test]
-fn given_nested_deferred_partials_when_checked_then_side_table_records_expr_ptrs_and_remaining_arities(
-) {
-    let core = crate::compile_core(
-        "nested",
-        "(fn [f a b xs] (map (partial (partial f a) b) xs))",
-    )
-    .expect("nested deferred partial should type-check");
-
-    let root_body = core.ir.lambda(core.root).body;
-    let crate::ir::ExprNode::Call {
-        args_start: map_start,
-        args_len: map_len,
-    } = core.ir.expr(root_body)
-    else {
-        panic!("expected map call");
-    };
-    let map_items = core.ir.expr_slice(map_start, map_len);
-    let outer_id = map_items[1];
-    let crate::ir::ExprNode::Call {
-        args_start: outer_start,
-        args_len: outer_len,
-    } = core.ir.expr(outer_id)
-    else {
-        panic!("expected outer partial call");
-    };
-    let inner_id = core.ir.expr_slice(outer_start, outer_len)[1];
-
-    assert_ne!(outer_id, inner_id);
-    assert_eq!(core.inferred.partial_arities.len(), 2);
-    assert_eq!(core.inferred.partial_arities.get(&outer_id), Some(&1));
-    assert_eq!(core.inferred.partial_arities.get(&inner_id), Some(&2));
-}
-
-#[cfg(feature = "modules")]
-#[test]
-fn given_module_defs_with_partial_when_checked_then_valid_resolves_and_standalone_polymorphic_is_refused(
-) {
-    use std::sync::Arc;
-
-    let aliases = crate::lower::TypeAliases::new();
-    let lower_defs = |pairs: &[(&str, &str)]| {
-        let mut ir = crate::ir::IrArena::new();
-        let mut defs = Vec::with_capacity(pairs.len());
-        for &(name, src) in pairs {
-            let form = crate::syntax::parse_prelude_forms_with(src, crate::SourceLimits::default())
-                .expect("parse")
-                .pop()
-                .expect("form");
-            let lam = crate::lower::lower_form_into_ir(
-                &form,
-                &aliases,
-                crate::lower::Reservation::none(),
-                &mut ir,
-            )
-            .expect("lower");
-            defs.push((Arc::<str>::from(name), lam));
-        }
-        (ir, defs)
-    };
-
-    let no_sigs = std::collections::BTreeMap::new();
-    let (bad_ir, bad_defs) = lower_defs(&[("fix1", "(fn [f x] (partial f x))")]);
-    let err =
-        crate::typer::check_module_defs(&bad_ir, &aliases, &bad_defs, &no_sigs, &[], &[], &[])
-            .expect_err("standalone arity-polymorphic partial helper must be refused");
-    assert!(err.msg.contains("partial"), "{}", err.msg);
-
-    let (good_ir, good_defs) = lower_defs(&[
-        ("add3", "(fn [a b c] (+ a (+ b c)))"),
-        ("main", "(fn [x] ((partial add3 1 2) x))"),
-    ]);
-    let inferred =
-        crate::typer::check_module_defs(&good_ir, &aliases, &good_defs, &no_sigs, &[], &[], &[])
-            .expect("module partial on def should succeed");
-    assert_eq!(inferred.partial_arities.len(), 1);
-    assert_eq!(
-        inferred
-            .partial_arities
-            .values()
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![1]
-    );
-
-    let (shadow_ir, shadowed_defs) = lower_defs(&[
-        ("partial", "(fn [x] (+ x 1))"),
-        ("main", "(fn [x] (partial x))"),
-    ]);
-    let shadowed = crate::typer::check_module_defs(
-        &shadow_ir,
-        &aliases,
-        &shadowed_defs,
-        &no_sigs,
-        &[],
-        &[],
-        &[],
-    )
-    .expect("module def named partial should shadow core partial");
-    assert!(shadowed.partial_arities.is_empty());
 }
 
 #[test]
@@ -1023,4 +921,159 @@ fn given_deep_forms_in_ir_when_inferred_on_256kib_stack_then_succeeds() {
         })
         .expect("spawn");
     handle.join().expect("thread should not overflow");
+}
+
+#[test]
+fn given_partial_call_when_declared_then_refused_with_diagnostic() {
+    let err = crate::declare("use_partial", "(fn [x] ((partial + 1) x))")
+        .expect_err("partial must be rejected after ADR-048 T2");
+    assert!(
+        !err.message.is_empty(),
+        "expected diagnostic message for partial refusal"
+    );
+}
+
+#[test]
+fn given_hash_fn_shorthand_when_declared_then_refused_with_diagnostic() {
+    let err = crate::declare("use_hash_fn", "#fn (+ % 1)")
+        .expect_err("#fn must be rejected after ADR-048 T2");
+    assert!(
+        !err.message.is_empty(),
+        "expected diagnostic message for #fn refusal"
+    );
+}
+
+#[test]
+fn given_inline_fn_type_hint_when_declared_then_checks_higher_order_fn() {
+    let lim = crate::Limits::unbounded(10_000);
+    crate::compile_core("apply_int", "(fn ^int [^(fn [int] int) f ^int x] (f x))")
+        .expect("inline ^(fn [int] int) must typecheck");
+    let use_apply = crate::declare(
+        "use_apply",
+        "(fn [x] (let [apply (fn ^int [^(fn [int] int) f ^int n] (f n))] (apply (fn [v] (+ v 1)) x)))",
+    )
+    .expect("inline ^(fn [int] int) in let must compile");
+    assert_eq!(
+        use_apply.call(&[crate::Value::Int(41)], &lim).result,
+        Ok(crate::Value::Int(42))
+    );
+
+    crate::compile_core("apply_poly", "(fn ^a [^(fn [a] a) f ^a x] (f x))")
+        .expect("inline ^(fn [a] a) must typecheck");
+    assert_eq!(
+        crate::declare(
+            "use_apply_poly",
+            "(fn [] (let [ap (fn ^a [^(fn [a] a) f ^a x] (f x))] [(ap (fn [n] (+ n 1)) 41) (ap (fn [s] s) \"ok\")]))",
+        )
+        .expect("polymorphic inline fn hint must be reusable at int and text")
+        .call(&[], &lim)
+        .result,
+        Ok(crate::Value::tuple(vec![
+            crate::Value::Int(42),
+            crate::Value::text("ok"),
+        ]))
+    );
+
+    let bad_ret = crate::compile_core("bad_fn_hint", "(fn ^int [^(fn [int] text) f ^int x] (f x))");
+    assert!(
+        bad_ret.is_err(),
+        "inline ^(fn [int] text) returning into ^int must be rejected"
+    );
+}
+
+#[test]
+fn given_inline_fn_effect_row_hints_when_declared_then_enforces_io_fail_and_row_var() {
+    let with_io = crate::compile_core(
+        "with_io",
+        "(fn ^int [^(fn [int] int ! #{io}) f ^int x] (f x))",
+    )
+    .expect("inline ^(fn [int] int ! #{io}) must typecheck");
+    assert!(
+        with_io
+            .inferred
+            .arena
+            .effect_row(with_io.inferred.effects)
+            .io,
+        "calling ^(fn [int] int ! #{{io}}) must propagate io effect"
+    );
+
+    let with_fail = crate::compile_core(
+        "with_fail",
+        "(fn ^int [^(fn [int] int ! #{(fail text)}) f ^int x] (f x))",
+    )
+    .expect("inline ^(fn [int] int ! #{(fail text)}) must typecheck");
+    assert!(
+        !with_fail
+            .inferred
+            .arena
+            .effect_row(with_fail.inferred.effects)
+            .fails
+            .is_empty(),
+        "calling ^(fn [int] int ! #{{(fail text)}}) must propagate fail effect"
+    );
+
+    let with_row_var = crate::compile_core(
+        "with_row_var",
+        "(fn ^int [^(fn [int] int ! e) f ^int x] (f x))",
+    )
+    .expect("inline ^(fn [int] int ! e) must typecheck");
+    assert!(
+        with_row_var
+            .inferred
+            .arena
+            .effect_row(with_row_var.inferred.effects)
+            .tail
+            .is_some(),
+        "calling ^(fn [int] int ! e) must propagate effect row variable"
+    );
+
+    let pure_cb_called_with_fail = crate::declare(
+        "pure_cb_bad",
+        "(fn [] (let [run (fn ^int [^(fn [int] int) f ^int x] (f x))] (run (fn [n] (fail \"boom\")) 1)))",
+    );
+    assert!(
+        pure_cb_called_with_fail.is_err(),
+        "passing effectful fn to pure ^(fn [int] int) parameter must be rejected"
+    );
+}
+
+#[test]
+fn given_inline_rigid_type_var_on_fn_when_polymorphic_then_succeeds_and_rejects_int_unification() {
+    let lim = crate::Limits::unbounded(10_000);
+    crate::compile_core("first_poly", "(fn ^a [^a x ^a y] x)")
+        .expect("(fn ^a [^a x ^a y] x) must typecheck");
+
+    let let_poly = crate::declare(
+        "let_first_poly",
+        "(fn [] (let [first (fn ^a [^a x ^a y] x)] [(first 1 2) (first \"a\" \"b\")]))",
+    )
+    .expect("let-bound fn with rigid ^a must generalize for multiple call sites");
+    assert_eq!(
+        let_poly.call(&[], &lim).result,
+        Ok(crate::Value::tuple(vec![
+            crate::Value::Int(1),
+            crate::Value::text("a"),
+        ]))
+    );
+
+    let bad_add = crate::compile_core("bad_rigid_add", "(fn ^a [^a x ^a y] (+ x y))");
+    assert!(
+        bad_add.is_err(),
+        "rigid ^a in (fn ^a [^a x ^a y] (+ x y)) must not unify with int"
+    );
+
+    let bad_mismatch = crate::compile_core("bad_rigid_mismatch", "(fn ^a [^a x ^b y] y)");
+    assert!(
+        bad_mismatch.is_err(),
+        "rigid ^b must not unify with rigid ^a return hint"
+    );
+
+    let bad_escape = crate::compile_core(
+        "bad_rigid_escape",
+        "(fn [outer] (let [bad (fn ^a [^a x] (if true x outer))] (bad 1)))",
+    );
+    assert!(
+        bad_escape.is_err(),
+        "rigid ^a must not escape into outer fn parameter"
+    );
 }

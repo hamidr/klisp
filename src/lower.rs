@@ -2,14 +2,12 @@ use crate::ast::Pos;
 use crate::diag::Diagnostic;
 #[cfg(any(feature = "modules", feature = "include"))]
 use crate::ir::resolve_type_defs_on_arena;
-use crate::ir::{
-    hint_is_key, EnumId, ExprId, ExprNode, HintId, HintNode, IrArena, LambdaId, LambdaNode,
-    MatchArm, ParamNode, PatId, PatNode, ResolvedTypes, StrId, TypeDefEntry,
-};
 #[cfg(feature = "modules")]
+use crate::ir::DefSigIr;
 use crate::ir::{
-    resolve_concrete_sig_type_to_arena, sig_type_is_key, DefSigIr, SigEffectRowId,
-    SigEffectRowNode, SigTypeId, SigTypeNode,
+    hint_is_key, resolve_hint_into_arena, EnumId, ExprId, ExprNode, HintId, HintNode, IrArena,
+    LambdaId, LambdaNode, MatchArm, ParamNode, PatId, PatNode, ResolvedTypes, SigEffectRowId,
+    SigEffectRowNode, StrId, TypeDefEntry,
 };
 use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
 use crate::types::TypeArena;
@@ -88,7 +86,6 @@ impl TypeAliases {
             .is_some_and(|id| self.resolved.alias_has_open(id))
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn alias_is_concrete_boundary(&self, name: &str) -> bool {
         self.ir
             .lookup_str(name)
@@ -184,7 +181,6 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "?",
     "and",
     "or",
-    "partial",
     "syntax/text",
     "syntax/line",
     "syntax/meta",
@@ -263,9 +259,15 @@ enum HintMode<'a> {
 }
 
 enum HintTask<'a> {
-    Visit(&'a Syntax),
+    VisitType(&'a Syntax),
+    VisitEffect(&'a Syntax),
     CheckMapKey(Pos),
     CheckSetKey(Pos),
+    CheckFnRet(Pos),
+    CheckFailItem {
+        item_pos: Pos,
+        ty_pos: Pos,
+    },
     BuildOption(Pos),
     BuildList(Pos),
     BuildSet(Pos),
@@ -279,7 +281,63 @@ enum HintTask<'a> {
         open: bool,
         keys: Vec<StrId>,
     },
+    BuildFn {
+        pos: Pos,
+        args_len: usize,
+        has_eff: bool,
+    },
+    BuildEffectRow {
+        io: bool,
+        fails_len: usize,
+        tail: Option<StrId>,
+    },
     BuildPipe(Pos),
+}
+
+fn parse_effect_var(name: &Arc<str>, pos: Pos, mode: HintMode<'_>) -> Res<Arc<str>> {
+    if name.as_ref() == "io" {
+        return Err(Diagnostic::new(
+            "`io` is an effect name, not a row variable; write `! #{io}`",
+            pos,
+        ));
+    }
+    let is_alias = match mode {
+        HintMode::Resolved { aliases, .. } => aliases.contains_name(name.as_ref()),
+        #[cfg(any(feature = "modules", feature = "include"))]
+        HintMode::Unresolved => false,
+    };
+    if matches!(
+        name.as_ref(),
+        "int"
+            | "float"
+            | "text"
+            | "bool"
+            | "char"
+            | "unit"
+            | "_"
+            | "option"
+            | "list"
+            | "map"
+            | "set"
+            | "pipe"
+            | "open"
+            | "fn"
+            | "fail"
+            | "|"
+    ) || is_alias
+    {
+        return Err(Diagnostic::new(
+            format!("`{name}` cannot be used as an effect row variable"),
+            pos,
+        ));
+    }
+    if !name.contains('/') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+        return Ok(Arc::clone(name));
+    }
+    Err(Diagnostic::new(
+        format!("effect row variable `{name}` must be a lowercase symbol"),
+        pos,
+    ))
 }
 
 fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>) -> Res<HintId> {
@@ -290,6 +348,27 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
         "bool" => return Ok(ir.push_hint(HintNode::Bool, pos)),
         "char" => return Ok(ir.push_hint(HintNode::Char, pos)),
         "unit" => return Ok(ir.push_hint(HintNode::Unit, pos)),
+        "_" => {
+            if matches!(
+                mode,
+                HintMode::Resolved {
+                    permissive: true,
+                    ..
+                }
+            ) {
+                return Ok(ir.push_hint(HintNode::Unit, pos));
+            }
+            return Err(Diagnostic::new(
+                "`_` is not allowed in type expression",
+                pos,
+            ));
+        }
+        "option" | "list" | "map" | "set" | "pipe" | "open" | "fn" => {
+            return Err(Diagnostic::new(
+                format!("`{name}` is a type constructor and requires arguments"),
+                pos,
+            ));
+        }
         _ => {}
     }
     match mode {
@@ -300,15 +379,15 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
             if aliases.contains_name(name) {
                 let s = ir.intern_str(name);
                 Ok(ir.push_hint(HintNode::Alias(s), pos))
+            } else if !name.contains('/')
+                && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            {
+                let s = ir.intern_str(name);
+                Ok(ir.push_hint(HintNode::Var(s), pos))
             } else if permissive {
                 Ok(ir.push_hint(HintNode::Unit, pos))
             } else {
-                Err(Diagnostic::new(
-                    format!(
-                        "unknown type hint `^{name}`; use ^int, ^float, ^text, ^bool, ^char or ^unit"
-                    ),
-                    pos,
-                ))
+                Err(Diagnostic::new(format!("unknown type `{name}`"), pos))
             }
         }
         #[cfg(any(feature = "modules", feature = "include"))]
@@ -320,12 +399,80 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
 }
 
 fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> Res<HintId> {
-    let mut stack: Vec<HintTask<'_>> = vec![HintTask::Visit(root)];
+    let mut fail_arena = TypeArena::new();
+    let mut none = crate::budget::CompileBudgetGuard::new(None);
+    lower_hint_with_budget(root, ir, mode, &mut fail_arena, &mut none)
+}
+
+fn lower_hint_with_budget(
+    root: &Syntax,
+    ir: &mut IrArena,
+    mode: HintMode<'_>,
+    fail_arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Res<HintId> {
+    let mut stack: Vec<HintTask<'_>> = vec![HintTask::VisitType(root)];
     let mut vals: Vec<HintId> = Vec::new();
+    let mut eff_vals: Vec<SigEffectRowId> = Vec::new();
+    let mut fail_sets: Vec<Vec<crate::types::TypeId>> = Vec::new();
+    run_hint_tasks(
+        &mut stack,
+        &mut vals,
+        &mut eff_vals,
+        &mut fail_sets,
+        ir,
+        mode,
+        fail_arena,
+        budget,
+    )?;
+    Ok(vals.pop().expect("hint result"))
+}
+
+#[cfg(feature = "modules")]
+fn lower_effect_row_with_budget(
+    root: &Syntax,
+    ir: &mut IrArena,
+    mode: HintMode<'_>,
+    fail_arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Res<SigEffectRowId> {
+    let mut stack: Vec<HintTask<'_>> = vec![HintTask::VisitEffect(root)];
+    let mut vals: Vec<HintId> = Vec::new();
+    let mut eff_vals: Vec<SigEffectRowId> = Vec::new();
+    let mut fail_sets: Vec<Vec<crate::types::TypeId>> = Vec::new();
+    run_hint_tasks(
+        &mut stack,
+        &mut vals,
+        &mut eff_vals,
+        &mut fail_sets,
+        ir,
+        mode,
+        fail_arena,
+        budget,
+    )?;
+    Ok(eff_vals.pop().expect("effect row result"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_hint_tasks<'a>(
+    stack: &mut Vec<HintTask<'a>>,
+    vals: &mut Vec<HintId>,
+    eff_vals: &mut Vec<SigEffectRowId>,
+    fail_sets: &mut Vec<Vec<crate::types::TypeId>>,
+    ir: &mut IrArena,
+    mode: HintMode<'_>,
+    fail_arena: &mut TypeArena,
+    budget: &mut crate::budget::CompileBudgetGuard<'_>,
+) -> Res<()> {
+    let mut closed_memo: BTreeMap<StrId, crate::types::TypeId> = BTreeMap::new();
+    let mut dummy_var = 0u32;
 
     while let Some(task) = stack.pop() {
+        ir.charge_budget(budget).map_err(|_| {
+            Diagnostic::new("declaration exceeds compile memory budget", Pos::default())
+        })?;
         match task {
-            HintTask::Visit(node) => match &node.kind {
+            HintTask::VisitType(node) => match &node.kind {
                 SyntaxKind::Symbol(name) => {
                     vals.push(lower_symbol_hint(name, node.pos, ir, mode)?);
                 }
@@ -333,12 +480,12 @@ fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> 
                     vals.push(ir.push_hint(HintNode::Unit, node.pos));
                 }
                 SyntaxKind::Map(entries) => {
-                    push_record_hint_tasks(entries, node.pos, false, ir, &mut stack)?;
+                    push_record_hint_tasks(entries, node.pos, false, ir, stack)?;
                 }
                 SyntaxKind::Vector(elems) => {
                     if elems.len() < 2 {
                         return Err(Diagnostic::new(
-                            "tuple type hint must have at least 2 elements",
+                            "tuple type must have at least 2 elements",
                             node.pos,
                         ));
                     }
@@ -347,15 +494,108 @@ fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> 
                         len: elems.len(),
                     });
                     for elem in elems.iter().rev() {
-                        stack.push(HintTask::Visit(elem));
+                        stack.push(HintTask::VisitType(elem));
                     }
                 }
                 SyntaxKind::List(elems) => {
-                    push_list_hint_tasks(elems, node.pos, ir, &mut stack)?;
+                    push_list_hint_tasks(elems, node.pos, ir, stack)?;
                 }
                 _ => {
                     return Err(Diagnostic::new(
-                        "invalid type hint; expected int, float, text, bool, unit, a container, tuple, or record type",
+                        "invalid type expression; expected a scalar, type variable, container, tuple, record, or `(fn [A...] R)`",
+                        node.pos,
+                    ));
+                }
+            },
+            HintTask::VisitEffect(node) => match &node.kind {
+                SyntaxKind::Symbol(name) => {
+                    let tail = parse_effect_var(name, node.pos, mode)?;
+                    let tail_id = ir.intern_arc_str(tail);
+                    let eff_id = ir.push_sig_effect(SigEffectRowNode {
+                        io: false,
+                        fails_start: 0,
+                        fails_len: 0,
+                        tail: Some(tail_id),
+                    });
+                    eff_vals.push(eff_id);
+                }
+                SyntaxKind::Set(elems) => {
+                    let mut io = false;
+                    let mut tail: Option<StrId> = None;
+                    let mut fail_nodes: Vec<(Pos, &'a Syntax)> = Vec::new();
+                    let mut i = 0;
+                    while i < elems.len() {
+                        let elem = &elems[i];
+                        if matches!(&elem.kind, SyntaxKind::Symbol(s) if s.as_ref() == "|") {
+                            if i + 2 != elems.len() {
+                                return Err(Diagnostic::new(
+                                    "`|` in effect row must be followed by a single row variable",
+                                    elem.pos,
+                                ));
+                            }
+                            let var_node = &elems[i + 1];
+                            let SyntaxKind::Symbol(var_name) = &var_node.kind else {
+                                return Err(Diagnostic::new(
+                                    "`|` in effect row must be followed by a lowercase row variable symbol",
+                                    var_node.pos,
+                                ));
+                            };
+                            let t = parse_effect_var(var_name, var_node.pos, mode)?;
+                            tail = Some(ir.intern_arc_str(t));
+                            break;
+                        }
+                        match &elem.kind {
+                            SyntaxKind::Symbol(s) if s.as_ref() == "io" => {
+                                if io {
+                                    return Err(Diagnostic::new(
+                                        "duplicate `io` effect in effect row",
+                                        elem.pos,
+                                    ));
+                                }
+                                io = true;
+                            }
+                            SyntaxKind::List(list_elems) => {
+                                let [head, ty_node] = list_elems.as_slice() else {
+                                    return Err(Diagnostic::new(
+                                        "effect item must be `io` or `(fail T)`",
+                                        elem.pos,
+                                    ));
+                                };
+                                if !matches!(&head.kind, SyntaxKind::Symbol(s) if s.as_ref() == "fail")
+                                {
+                                    return Err(Diagnostic::new(
+                                        "effect item must be `io` or `(fail T)`",
+                                        head.pos,
+                                    ));
+                                }
+                                fail_nodes.push((elem.pos, ty_node));
+                            }
+                            _ => {
+                                return Err(Diagnostic::new(
+                                    "expected `io`, `(fail T)`, or `| e` in effect row",
+                                    elem.pos,
+                                ));
+                            }
+                        }
+                        i += 1;
+                    }
+                    fail_sets.push(Vec::new());
+                    stack.push(HintTask::BuildEffectRow {
+                        io,
+                        fails_len: fail_nodes.len(),
+                        tail,
+                    });
+                    for (item_pos, ty_node) in fail_nodes.into_iter().rev() {
+                        stack.push(HintTask::CheckFailItem {
+                            item_pos,
+                            ty_pos: ty_node.pos,
+                        });
+                        stack.push(HintTask::VisitType(ty_node));
+                    }
+                }
+                _ => {
+                    return Err(Diagnostic::new(
+                        "effect row must be a set literal `#{...}` or a lowercase row variable",
                         node.pos,
                     ));
                 }
@@ -369,7 +609,7 @@ fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> 
                     } => {
                         if !permissive && !hint_is_key(ir, k_id, aliases.ir(), aliases.resolved()) {
                             return Err(Diagnostic::new(
-                                "map key type hint must be int, bool, or text",
+                                "map key type must be int, bool, or text",
                                 k_pos,
                             ));
                         }
@@ -387,13 +627,74 @@ fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> 
                     } => {
                         if !permissive && !hint_is_key(ir, k_id, aliases.ir(), aliases.resolved()) {
                             return Err(Diagnostic::new(
-                                "set element type hint must be int, bool, or text",
+                                "set element type must be int, bool, or text",
                                 k_pos,
                             ));
                         }
                     }
                     #[cfg(any(feature = "modules", feature = "include"))]
                     HintMode::Unresolved => {}
+                }
+            }
+            HintTask::CheckFnRet(ret_pos) => {
+                let ret = *vals.last().expect("fn ret hint");
+                match mode {
+                    HintMode::Resolved {
+                        aliases,
+                        permissive,
+                    } => {
+                        if !permissive
+                            && ir.hint_contains_open_record(ret, |n| aliases.alias_has_open(n))
+                        {
+                            return Err(Diagnostic::new(
+                                "function return type cannot contain `(open ...)`",
+                                ret_pos,
+                            ));
+                        }
+                    }
+                    #[cfg(any(feature = "modules", feature = "include"))]
+                    HintMode::Unresolved => {}
+                }
+            }
+            HintTask::CheckFailItem { item_pos, ty_pos } => {
+                let ty_id = *vals.last().expect("fail hint type");
+                match mode {
+                    HintMode::Resolved {
+                        aliases,
+                        permissive,
+                    } if !permissive => {
+                        if !ir.hint_is_concrete_boundary(ty_id, |n| {
+                            aliases.alias_is_concrete_boundary(n)
+                        }) {
+                            return Err(Diagnostic::new(
+                                "`(fail T)` in effect row requires a concrete boundary type",
+                                ty_pos,
+                            ));
+                        }
+                        let resolved_ty = resolve_hint_into_arena(
+                            ir,
+                            aliases.ir(),
+                            aliases.resolved(),
+                            ty_id,
+                            fail_arena,
+                            &mut closed_memo,
+                            &mut || {
+                                let v = dummy_var;
+                                dummy_var += 1;
+                                v
+                            },
+                            budget,
+                        )?;
+                        let current_fails = fail_sets.last_mut().expect("fail set");
+                        if current_fails.contains(&resolved_ty) {
+                            return Err(Diagnostic::new(
+                                "duplicate `fail` effect in effect row",
+                                item_pos,
+                            ));
+                        }
+                        current_fails.push(resolved_ty);
+                    }
+                    _ => {}
                 }
             }
             HintTask::BuildOption(pos) => {
@@ -445,13 +746,59 @@ fn lower_hint_with_mode(root: &Syntax, ir: &mut IrArena, mode: HintMode<'_>) -> 
                 };
                 vals.push(ir.push_hint(node, pos));
             }
+            HintTask::BuildFn {
+                pos,
+                args_len,
+                has_eff,
+            } => {
+                let eff = if has_eff {
+                    eff_vals.pop().expect("fn hint eff")
+                } else {
+                    ir.push_sig_effect(SigEffectRowNode {
+                        io: false,
+                        fails_start: 0,
+                        fails_len: 0,
+                        tail: None,
+                    })
+                };
+                let ret = vals.pop().expect("fn hint ret");
+                let start = vals.len() - args_len;
+                let args: Vec<HintId> = vals.drain(start..).collect();
+                let (as_start, as_len) = ir.push_hint_slice(&args);
+                vals.push(ir.push_hint(
+                    HintNode::Fn {
+                        args_start: as_start,
+                        args_len: as_len,
+                        ret,
+                        eff,
+                    },
+                    pos,
+                ));
+            }
+            HintTask::BuildEffectRow {
+                io,
+                fails_len,
+                tail,
+            } => {
+                fail_sets.pop();
+                let start = vals.len() - fails_len;
+                let fails: Vec<HintId> = vals.drain(start..).collect();
+                let (fs, fl) = ir.push_hint_slice(&fails);
+                let eff_id = ir.push_sig_effect(SigEffectRowNode {
+                    io,
+                    fails_start: fs,
+                    fails_len: fl,
+                    tail,
+                });
+                eff_vals.push(eff_id);
+            }
             HintTask::BuildPipe(pos) => {
                 let inner = vals.pop().expect("pipe inner");
                 vals.push(ir.push_hint(HintNode::Pipe(inner), pos));
             }
         }
     }
-    Ok(vals.pop().expect("hint result"))
+    Ok(())
 }
 
 fn push_record_hint_tasks<'a>(
@@ -462,14 +809,14 @@ fn push_record_hint_tasks<'a>(
     stack: &mut Vec<HintTask<'a>>,
 ) -> Res<()> {
     if entries.is_empty() {
-        return Err(Diagnostic::new("record type hint cannot be empty", pos));
+        return Err(Diagnostic::new("record type cannot be empty", pos));
     }
     let mut seen: BTreeSet<StrId> = BTreeSet::new();
     let mut keys = Vec::with_capacity(entries.len());
     for (k, _) in entries {
         let SyntaxKind::Key(raw) = &k.kind else {
             return Err(Diagnostic::new(
-                "record type hint keys must be `:keyword` labels",
+                "record type keys must be `:keyword` labels",
                 k.pos,
             ));
         };
@@ -477,10 +824,7 @@ fn push_record_hint_tasks<'a>(
         let field_id = ir.intern_arc_str(field);
         if !seen.insert(field_id) {
             return Err(Diagnostic::new(
-                format!(
-                    "duplicate field `:{}` in record type hint",
-                    ir.str(field_id)
-                ),
+                format!("duplicate field `:{}` in record type", ir.str(field_id)),
                 k.pos,
             ));
         }
@@ -488,7 +832,7 @@ fn push_record_hint_tasks<'a>(
     }
     stack.push(HintTask::BuildRecord { pos, open, keys });
     for (_, v) in entries.iter().rev() {
-        stack.push(HintTask::Visit(v));
+        stack.push(HintTask::VisitType(v));
     }
     Ok(())
 }
@@ -500,11 +844,11 @@ fn push_list_hint_tasks<'a>(
     stack: &mut Vec<HintTask<'a>>,
 ) -> Res<()> {
     let Some(first) = elems.first() else {
-        return Err(Diagnostic::new("type hint cannot be an empty list", pos));
+        return Err(Diagnostic::new("type cannot be an empty list", pos));
     };
     let SyntaxKind::Symbol(head) = &first.kind else {
         return Err(Diagnostic::new(
-            "compound type hint must start with a type constructor",
+            "compound type must start with a type constructor",
             first.pos,
         ));
     };
@@ -512,78 +856,112 @@ fn push_list_hint_tasks<'a>(
         "option" => {
             let [_, inner] = elems else {
                 return Err(Diagnostic::new(
-                    "`option` type hint expects 1 argument: (option T)",
+                    "`option` expects 1 argument: (option T)",
                     pos,
                 ));
             };
             stack.push(HintTask::BuildOption(pos));
-            stack.push(HintTask::Visit(inner));
+            stack.push(HintTask::VisitType(inner));
             Ok(())
         }
         "list" => {
             let [_, inner] = elems else {
-                return Err(Diagnostic::new(
-                    "`list` type hint expects 1 argument: (list T)",
-                    pos,
-                ));
+                return Err(Diagnostic::new("`list` expects 1 argument: (list T)", pos));
             };
             stack.push(HintTask::BuildList(pos));
-            stack.push(HintTask::Visit(inner));
+            stack.push(HintTask::VisitType(inner));
             Ok(())
         }
         "map" => {
             let [_, k_node, v_node] = elems else {
-                return Err(Diagnostic::new(
-                    "`map` type hint expects 2 arguments: (map K V)",
-                    pos,
-                ));
+                return Err(Diagnostic::new("`map` expects 2 arguments: (map K V)", pos));
             };
             stack.push(HintTask::BuildMap(pos));
-            stack.push(HintTask::Visit(v_node));
+            stack.push(HintTask::VisitType(v_node));
             stack.push(HintTask::CheckMapKey(k_node.pos));
-            stack.push(HintTask::Visit(k_node));
+            stack.push(HintTask::VisitType(k_node));
             Ok(())
         }
         "set" => {
             let [_, k_node] = elems else {
-                return Err(Diagnostic::new(
-                    "`set` type hint expects 1 argument: (set K)",
-                    pos,
-                ));
+                return Err(Diagnostic::new("`set` expects 1 argument: (set K)", pos));
             };
             stack.push(HintTask::BuildSet(pos));
             stack.push(HintTask::CheckSetKey(k_node.pos));
-            stack.push(HintTask::Visit(k_node));
+            stack.push(HintTask::VisitType(k_node));
             Ok(())
         }
         "open" => {
             let [_, rec_node] = elems else {
                 return Err(Diagnostic::new(
-                    "`open` type hint expects 1 record map argument: (open {:field type})",
+                    "`open` expects 1 record map argument: (open {:field type})",
                     pos,
                 ));
             };
             let SyntaxKind::Map(entries) = &rec_node.kind else {
                 return Err(Diagnostic::new(
-                    "`open` type hint expects a record map like (open {:field type})",
+                    "`open` expects a record map like (open {:field type})",
                     rec_node.pos,
                 ));
             };
             push_record_hint_tasks(entries, rec_node.pos, true, ir, stack)
         }
-        "pipe" => {
-            let [_, inner] = elems else {
+        "fn" => {
+            let (params_node, ret_node, eff_clause) = match elems {
+                [_, params_node, ret_node] => (params_node, ret_node, None),
+                [_, params_node, ret_node, bang_node, eff_node] => {
+                    (params_node, ret_node, Some((bang_node, eff_node)))
+                }
+                _ => {
+                    let msg = if elems.get(3).is_some_and(
+                        |n| matches!(&n.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!"),
+                    ) {
+                        "`fn` type effect clause expects `! #{...}` or `! e`"
+                    } else {
+                        "`fn` type expects `(fn [A...] R)` or `(fn [A...] R ! E)`"
+                    };
+                    return Err(Diagnostic::new(msg, pos));
+                }
+            };
+            let SyntaxKind::Vector(param_nodes) = &params_node.kind else {
                 return Err(Diagnostic::new(
-                    "`pipe` type hint expects 1 argument: (pipe T)",
-                    pos,
+                    "`fn` parameter types must be a vector `[A...]`",
+                    params_node.pos,
                 ));
             };
+            if let Some((bang_node, _)) = eff_clause {
+                if !matches!(&bang_node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!") {
+                    return Err(Diagnostic::new(
+                        "`fn` type effect clause must start with `!`",
+                        bang_node.pos,
+                    ));
+                }
+            }
+            stack.push(HintTask::BuildFn {
+                pos,
+                args_len: param_nodes.len(),
+                has_eff: eff_clause.is_some(),
+            });
+            if let Some((_, eff_node)) = eff_clause {
+                stack.push(HintTask::VisitEffect(eff_node));
+            }
+            stack.push(HintTask::CheckFnRet(ret_node.pos));
+            stack.push(HintTask::VisitType(ret_node));
+            for pnode in param_nodes.iter().rev() {
+                stack.push(HintTask::VisitType(pnode));
+            }
+            Ok(())
+        }
+        "pipe" => {
+            let [_, inner] = elems else {
+                return Err(Diagnostic::new("`pipe` expects 1 argument: (pipe T)", pos));
+            };
             stack.push(HintTask::BuildPipe(pos));
-            stack.push(HintTask::Visit(inner));
+            stack.push(HintTask::VisitType(inner));
             Ok(())
         }
         other => Err(Diagnostic::new(
-            format!("unknown compound type hint `({other} ...)`"),
+            format!("unknown compound type `({other} ...)`"),
             first.pos,
         )),
     }
@@ -1034,6 +1412,10 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                     HintNode::Bool => vals.push(dst.push_hint(HintNode::Bool, pos)),
                     HintNode::Char => vals.push(dst.push_hint(HintNode::Char, pos)),
                     HintNode::Unit => vals.push(dst.push_hint(HintNode::Unit, pos)),
+                    HintNode::Var(s) => {
+                        let d = dst.intern_arc_str(src.str_arc(s));
+                        vals.push(dst.push_hint(HintNode::Var(d), pos));
+                    }
                     HintNode::Alias(s) => {
                         let d = dst.intern_arc_str(src.str_arc(s));
                         vals.push(dst.push_hint(HintNode::Alias(d), pos));
@@ -1061,6 +1443,26 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                         stack.push(Frame::Exit(id));
                         for &(_, v) in src.hint_field_slice(start, len).iter().rev() {
                             stack.push(Frame::Enter(v));
+                        }
+                    }
+                    HintNode::Fn {
+                        args_start,
+                        args_len,
+                        ret,
+                        eff,
+                    } => {
+                        stack.push(Frame::Exit(id));
+                        let eff_node = src.sig_effect(eff);
+                        for &ft in src
+                            .hint_slice(eff_node.fails_start, eff_node.fails_len)
+                            .iter()
+                            .rev()
+                        {
+                            stack.push(Frame::Enter(ft));
+                        }
+                        stack.push(Frame::Enter(ret));
+                        for &a in src.hint_slice(args_start, args_len).iter().rev() {
+                            stack.push(Frame::Enter(a));
                         }
                     }
                 }
@@ -1119,6 +1521,32 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                     HintNode::Pipe(_) => {
                         let inner = vals.pop().expect("pipe");
                         vals.push(dst.push_hint(HintNode::Pipe(inner), pos));
+                    }
+                    HintNode::Fn { args_len, eff, .. } => {
+                        let eff_node = src.sig_effect(eff);
+                        let fail_start = vals.len() - eff_node.fails_len as usize;
+                        let fails: Vec<HintId> = vals.drain(fail_start..).collect();
+                        let (fs, fl) = dst.push_hint_slice(&fails);
+                        let tail = eff_node.tail.map(|t| dst.intern_arc_str(src.str_arc(t)));
+                        let new_eff = dst.push_sig_effect(SigEffectRowNode {
+                            io: eff_node.io,
+                            fails_start: fs,
+                            fails_len: fl,
+                            tail,
+                        });
+                        let ret = vals.pop().expect("fn ret");
+                        let arg_start = vals.len() - args_len as usize;
+                        let args: Vec<HintId> = vals.drain(arg_start..).collect();
+                        let (as_start, as_len) = dst.push_hint_slice(&args);
+                        vals.push(dst.push_hint(
+                            HintNode::Fn {
+                                args_start: as_start,
+                                args_len: as_len,
+                                ret,
+                                eff: new_eff,
+                            },
+                            pos,
+                        ));
                     }
                     _ => unreachable!(),
                 }
@@ -1771,658 +2199,6 @@ pub(crate) fn parse_def_header(node: &Syntax) -> Res<(Arc<str>, Syntax)> {
 }
 
 #[cfg(feature = "modules")]
-fn parse_sig_effect_var(name: &Arc<str>, pos: Pos, aliases: &TypeAliases) -> Res<Arc<str>> {
-    if name.as_ref() == "io" {
-        return Err(Diagnostic::new(
-            "`io` is an effect name, not a row variable; write `! #{io}`",
-            pos,
-        ));
-    }
-    if matches!(
-        name.as_ref(),
-        "int"
-            | "float"
-            | "text"
-            | "bool"
-            | "char"
-            | "unit"
-            | "_"
-            | "option"
-            | "list"
-            | "map"
-            | "set"
-            | "pipe"
-            | "open"
-            | "fn"
-            | "fail"
-            | "|"
-    ) || aliases.contains_name(name.as_ref())
-    {
-        return Err(Diagnostic::new(
-            format!("`{name}` cannot be used as an effect row variable"),
-            pos,
-        ));
-    }
-    if !name.contains('/') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-        return Ok(Arc::clone(name));
-    }
-    Err(Diagnostic::new(
-        format!("effect row variable `{name}` must be a lowercase symbol"),
-        pos,
-    ))
-}
-
-#[cfg(feature = "modules")]
-enum SigTask<'a> {
-    VisitType(&'a Syntax),
-    VisitEffect(&'a Syntax),
-    CheckMapKey(Pos),
-    CheckSetKey(Pos),
-    CheckFnRet(Pos),
-    CheckFailItem {
-        item_pos: Pos,
-        ty_pos: Pos,
-    },
-    BuildOption(Pos),
-    BuildList(Pos),
-    BuildSet(Pos),
-    BuildMap(Pos),
-    BuildTuple {
-        pos: Pos,
-        len: usize,
-    },
-    BuildRecord {
-        pos: Pos,
-        open: bool,
-        keys: Vec<StrId>,
-    },
-    BuildFn {
-        pos: Pos,
-        args_len: usize,
-        has_eff: bool,
-    },
-    BuildEffectRow {
-        io: bool,
-        fails_len: usize,
-        tail: Option<StrId>,
-    },
-    BuildPipe(Pos),
-}
-
-#[cfg(feature = "modules")]
-fn lower_sig_type_iter(
-    root: &Syntax,
-    ir: &mut IrArena,
-    aliases: &TypeAliases,
-    enum_cache: &mut BTreeMap<EnumId, EnumId>,
-    fail_arena: &mut TypeArena,
-    budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Res<SigTypeId> {
-    let mut stack = vec![SigTask::VisitType(root)];
-    let mut type_vals: Vec<SigTypeId> = Vec::new();
-    let mut eff_vals: Vec<SigEffectRowId> = Vec::new();
-    let mut fail_sets: Vec<Vec<crate::types::TypeId>> = Vec::new();
-
-    run_sig_tasks(
-        &mut stack,
-        &mut type_vals,
-        &mut eff_vals,
-        &mut fail_sets,
-        ir,
-        aliases,
-        enum_cache,
-        fail_arena,
-        budget,
-    )?;
-    Ok(type_vals.pop().expect("sig type"))
-}
-
-#[cfg(feature = "modules")]
-fn lower_sig_effect_iter(
-    root: &Syntax,
-    ir: &mut IrArena,
-    aliases: &TypeAliases,
-    enum_cache: &mut BTreeMap<EnumId, EnumId>,
-    fail_arena: &mut TypeArena,
-    budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Res<SigEffectRowId> {
-    let mut stack = vec![SigTask::VisitEffect(root)];
-    let mut type_vals: Vec<SigTypeId> = Vec::new();
-    let mut eff_vals: Vec<SigEffectRowId> = Vec::new();
-    let mut fail_sets: Vec<Vec<crate::types::TypeId>> = Vec::new();
-
-    run_sig_tasks(
-        &mut stack,
-        &mut type_vals,
-        &mut eff_vals,
-        &mut fail_sets,
-        ir,
-        aliases,
-        enum_cache,
-        fail_arena,
-        budget,
-    )?;
-    Ok(eff_vals.pop().expect("sig effect"))
-}
-
-#[cfg(feature = "modules")]
-#[allow(clippy::too_many_arguments)]
-fn run_sig_tasks<'a>(
-    stack: &mut Vec<SigTask<'a>>,
-    type_vals: &mut Vec<SigTypeId>,
-    eff_vals: &mut Vec<SigEffectRowId>,
-    fail_sets: &mut Vec<Vec<crate::types::TypeId>>,
-    ir: &mut IrArena,
-    aliases: &TypeAliases,
-    enum_cache: &mut BTreeMap<EnumId, EnumId>,
-    fail_arena: &mut TypeArena,
-    budget: &mut crate::budget::CompileBudgetGuard<'_>,
-) -> Res<()> {
-    while let Some(task) = stack.pop() {
-        ir.charge_budget(budget).map_err(|_| {
-            Diagnostic::new("declaration exceeds compile memory budget", Pos::default())
-        })?;
-        match task {
-            SigTask::VisitType(node) => match &node.kind {
-                SyntaxKind::Symbol(name) => {
-                    let id = parse_sig_symbol_ir(name, node.pos, ir, aliases, enum_cache)?;
-                    type_vals.push(id);
-                }
-                SyntaxKind::Unit => {
-                    type_vals.push(ir.push_sig_type(SigTypeNode::Unit, node.pos));
-                }
-                SyntaxKind::Map(entries) => {
-                    push_sig_record_tasks(entries, node.pos, false, ir, stack)?;
-                }
-                SyntaxKind::Vector(elems) => {
-                    if elems.len() < 2 {
-                        return Err(Diagnostic::new(
-                            "tuple type in defsig must have at least 2 elements",
-                            node.pos,
-                        ));
-                    }
-                    stack.push(SigTask::BuildTuple {
-                        pos: node.pos,
-                        len: elems.len(),
-                    });
-                    for elem in elems.iter().rev() {
-                        stack.push(SigTask::VisitType(elem));
-                    }
-                }
-                SyntaxKind::List(elems) => {
-                    push_sig_list_tasks(elems, node.pos, ir, stack)?;
-                }
-                _ => {
-                    return Err(Diagnostic::new(
-                        "invalid type in defsig; expected a scalar, type variable, container, tuple, record, or `(fn [A...] R)`",
-                        node.pos,
-                    ));
-                }
-            },
-            SigTask::VisitEffect(node) => match &node.kind {
-                SyntaxKind::Symbol(name) => {
-                    let tail = parse_sig_effect_var(name, node.pos, aliases)?;
-                    let tail_id = ir.intern_arc_str(tail);
-                    let eff_id = ir.push_sig_effect(SigEffectRowNode {
-                        io: false,
-                        fails_start: 0,
-                        fails_len: 0,
-                        tail: Some(tail_id),
-                    });
-                    eff_vals.push(eff_id);
-                }
-                SyntaxKind::Set(elems) => {
-                    let mut io = false;
-                    let mut tail: Option<StrId> = None;
-                    let mut fail_nodes: Vec<(Pos, &'a Syntax)> = Vec::new();
-                    let mut i = 0;
-                    while i < elems.len() {
-                        let elem = &elems[i];
-                        if matches!(&elem.kind, SyntaxKind::Symbol(s) if s.as_ref() == "|") {
-                            if i + 2 != elems.len() {
-                                return Err(Diagnostic::new(
-                                    "`|` in defsig effect row must be followed by a single row variable",
-                                    elem.pos,
-                                ));
-                            }
-                            let var_node = &elems[i + 1];
-                            let SyntaxKind::Symbol(var_name) = &var_node.kind else {
-                                return Err(Diagnostic::new(
-                                    "`|` in defsig effect row must be followed by a lowercase row variable symbol",
-                                    var_node.pos,
-                                ));
-                            };
-                            let t = parse_sig_effect_var(var_name, var_node.pos, aliases)?;
-                            tail = Some(ir.intern_arc_str(t));
-                            break;
-                        }
-                        match &elem.kind {
-                            SyntaxKind::Symbol(s) if s.as_ref() == "io" => {
-                                if io {
-                                    return Err(Diagnostic::new(
-                                        "duplicate `io` effect in defsig effect row",
-                                        elem.pos,
-                                    ));
-                                }
-                                io = true;
-                            }
-                            SyntaxKind::List(list_elems) => {
-                                let [head, ty_node] = list_elems.as_slice() else {
-                                    return Err(Diagnostic::new(
-                                        "effect item in defsig must be `io` or `(fail T)`",
-                                        elem.pos,
-                                    ));
-                                };
-                                if !matches!(&head.kind, SyntaxKind::Symbol(s) if s.as_ref() == "fail")
-                                {
-                                    return Err(Diagnostic::new(
-                                        "effect item in defsig must be `io` or `(fail T)`",
-                                        head.pos,
-                                    ));
-                                }
-                                fail_nodes.push((elem.pos, ty_node));
-                            }
-                            _ => {
-                                return Err(Diagnostic::new(
-                                    "expected `io`, `(fail T)`, or `| e` in defsig effect row",
-                                    elem.pos,
-                                ));
-                            }
-                        }
-                        i += 1;
-                    }
-                    fail_sets.push(Vec::new());
-                    stack.push(SigTask::BuildEffectRow {
-                        io,
-                        fails_len: fail_nodes.len(),
-                        tail,
-                    });
-                    for (item_pos, ty_node) in fail_nodes.into_iter().rev() {
-                        stack.push(SigTask::CheckFailItem {
-                            item_pos,
-                            ty_pos: ty_node.pos,
-                        });
-                        stack.push(SigTask::VisitType(ty_node));
-                    }
-                }
-                _ => {
-                    return Err(Diagnostic::new(
-                        "defsig effect row must be a set literal `#{...}` or a lowercase row variable",
-                        node.pos,
-                    ));
-                }
-            },
-            SigTask::CheckMapKey(k_pos) => {
-                let k = *type_vals.last().expect("sig map key");
-                if !sig_type_is_key(ir, k, aliases.ir(), aliases.resolved()) {
-                    return Err(Diagnostic::new(
-                        "map key type in defsig must be int, bool, or text",
-                        k_pos,
-                    ));
-                }
-            }
-            SigTask::CheckSetKey(k_pos) => {
-                let k = *type_vals.last().expect("sig set key");
-                if !sig_type_is_key(ir, k, aliases.ir(), aliases.resolved()) {
-                    return Err(Diagnostic::new(
-                        "set element type in defsig must be int, bool, or text",
-                        k_pos,
-                    ));
-                }
-            }
-            SigTask::CheckFnRet(ret_pos) => {
-                let ret = *type_vals.last().expect("sig fn ret");
-                if ir.sig_contains_open_record(ret, |n| aliases.alias_has_open(n)) {
-                    return Err(Diagnostic::new(
-                        "function return type in defsig cannot contain `(open ...)`",
-                        ret_pos,
-                    ));
-                }
-            }
-            SigTask::CheckFailItem { item_pos, ty_pos } => {
-                let ty_id = *type_vals.last().expect("fail sig type");
-                if !ir.sig_is_concrete_boundary(
-                    ty_id,
-                    |n| aliases.alias_is_concrete_boundary(n),
-                    |n| aliases.alias_is_concrete_boundary(n),
-                ) {
-                    return Err(Diagnostic::new(
-                        "`(fail T)` in defsig effect row requires a concrete boundary type",
-                        ty_pos,
-                    ));
-                }
-                let resolved_ty = resolve_concrete_sig_type_to_arena(
-                    ir,
-                    aliases.ir(),
-                    aliases.resolved(),
-                    ty_id,
-                    fail_arena,
-                    budget,
-                )?;
-                let current_fails = fail_sets.last_mut().expect("fail set");
-                if current_fails.contains(&resolved_ty) {
-                    return Err(Diagnostic::new(
-                        "duplicate `fail` effect in defsig effect row",
-                        item_pos,
-                    ));
-                }
-                current_fails.push(resolved_ty);
-            }
-            SigTask::BuildOption(pos) => {
-                let inner = type_vals.pop().expect("sig option");
-                type_vals.push(ir.push_sig_type(SigTypeNode::Option(inner), pos));
-            }
-            SigTask::BuildList(pos) => {
-                let inner = type_vals.pop().expect("sig list");
-                type_vals.push(ir.push_sig_type(SigTypeNode::List(inner), pos));
-            }
-            SigTask::BuildSet(pos) => {
-                let k = type_vals.pop().expect("sig set");
-                type_vals.push(ir.push_sig_type(SigTypeNode::Set(k), pos));
-            }
-            SigTask::BuildMap(pos) => {
-                let v = type_vals.pop().expect("sig map v");
-                let k = type_vals.pop().expect("sig map k");
-                type_vals.push(ir.push_sig_type(SigTypeNode::Map(k, v), pos));
-            }
-            SigTask::BuildTuple { pos, len } => {
-                let start = type_vals.len() - len;
-                let elems: Vec<SigTypeId> = type_vals.drain(start..).collect();
-                let (ps, pl) = ir.push_sig_type_slice(&elems);
-                type_vals.push(ir.push_sig_type(SigTypeNode::Tuple { start: ps, len: pl }, pos));
-            }
-            SigTask::BuildRecord { pos, open, keys } => {
-                let n = keys.len();
-                let start = type_vals.len() - n;
-                let fvals: Vec<SigTypeId> = type_vals.drain(start..).collect();
-                let mut pairs: Vec<(StrId, SigTypeId)> = keys.into_iter().zip(fvals).collect();
-                crate::ir::heapsort_by(&mut pairs, |a, b| ir.str(a.0).cmp(ir.str(b.0)));
-                let (ps, pl) = ir.push_sig_field_slice(&pairs);
-                let node = if open {
-                    SigTypeNode::OpenRecord { start: ps, len: pl }
-                } else {
-                    SigTypeNode::Record { start: ps, len: pl }
-                };
-                type_vals.push(ir.push_sig_type(node, pos));
-            }
-            SigTask::BuildFn {
-                pos,
-                args_len,
-                has_eff,
-            } => {
-                let eff = if has_eff {
-                    eff_vals.pop().expect("fn sig eff")
-                } else {
-                    ir.push_sig_effect(SigEffectRowNode {
-                        io: false,
-                        fails_start: 0,
-                        fails_len: 0,
-                        tail: None,
-                    })
-                };
-                let ret = type_vals.pop().expect("fn sig ret");
-                let start = type_vals.len() - args_len;
-                let args: Vec<SigTypeId> = type_vals.drain(start..).collect();
-                let (as_start, as_len) = ir.push_sig_type_slice(&args);
-                type_vals.push(ir.push_sig_type(
-                    SigTypeNode::Fn {
-                        args_start: as_start,
-                        args_len: as_len,
-                        ret,
-                        eff,
-                    },
-                    pos,
-                ));
-            }
-            SigTask::BuildEffectRow {
-                io,
-                fails_len,
-                tail,
-            } => {
-                fail_sets.pop();
-                let start = type_vals.len() - fails_len;
-                let fails: Vec<SigTypeId> = type_vals.drain(start..).collect();
-                let (fs, fl) = ir.push_sig_type_slice(&fails);
-                let eff_id = ir.push_sig_effect(SigEffectRowNode {
-                    io,
-                    fails_start: fs,
-                    fails_len: fl,
-                    tail,
-                });
-                eff_vals.push(eff_id);
-            }
-            SigTask::BuildPipe(pos) => {
-                let inner = type_vals.pop().expect("sig pipe");
-                type_vals.push(ir.push_sig_type(SigTypeNode::Pipe(inner), pos));
-            }
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "modules")]
-fn parse_sig_symbol_ir(
-    name: &Arc<str>,
-    pos: Pos,
-    ir: &mut IrArena,
-    aliases: &TypeAliases,
-    enum_cache: &mut BTreeMap<EnumId, EnumId>,
-) -> Res<SigTypeId> {
-    match name.as_ref() {
-        "int" => return Ok(ir.push_sig_type(SigTypeNode::Int, pos)),
-        "float" => return Ok(ir.push_sig_type(SigTypeNode::Float, pos)),
-        "text" => return Ok(ir.push_sig_type(SigTypeNode::Text, pos)),
-        "bool" => return Ok(ir.push_sig_type(SigTypeNode::Bool, pos)),
-        "char" => return Ok(ir.push_sig_type(SigTypeNode::Char, pos)),
-        "unit" => return Ok(ir.push_sig_type(SigTypeNode::Unit, pos)),
-        "_" => return Err(Diagnostic::new("`_` is not allowed in defsig", pos)),
-        "option" | "list" | "map" | "set" | "pipe" | "open" | "fn" => {
-            return Err(Diagnostic::new(
-                format!("`{name}` is a type constructor and requires arguments"),
-                pos,
-            ));
-        }
-        _ => {}
-    }
-    if let Some(alias_id) = aliases.ir().lookup_str(name.as_ref()) {
-        if let Some(entry) = aliases.ir().type_defs.get(&alias_id) {
-            return match entry {
-                TypeDefEntry::Enum { enum_id, .. } => {
-                    let dst_enum = copy_enum_to_ir(aliases.ir(), *enum_id, ir, enum_cache);
-                    Ok(ir.push_sig_type(SigTypeNode::Enum(dst_enum), pos))
-                }
-                TypeDefEntry::Alias { .. } => {
-                    let s = ir.intern_arc_str(Arc::clone(name));
-                    Ok(ir.push_sig_type(SigTypeNode::Alias(s), pos))
-                }
-            };
-        }
-    }
-    if !name.contains('/') && name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-        let s = ir.intern_arc_str(Arc::clone(name));
-        return Ok(ir.push_sig_type(SigTypeNode::Var(s), pos));
-    }
-    Err(Diagnostic::new(
-        format!("unknown type `{name}` in defsig"),
-        pos,
-    ))
-}
-
-#[cfg(feature = "modules")]
-fn push_sig_record_tasks<'a>(
-    entries: &'a [(Syntax, Syntax)],
-    pos: Pos,
-    open: bool,
-    ir: &mut IrArena,
-    stack: &mut Vec<SigTask<'a>>,
-) -> Res<()> {
-    if entries.is_empty() {
-        return Err(Diagnostic::new(
-            "record type in defsig cannot be empty",
-            pos,
-        ));
-    }
-    let mut seen: BTreeSet<StrId> = BTreeSet::new();
-    let mut keys = Vec::with_capacity(entries.len());
-    for (k, _) in entries {
-        let SyntaxKind::Key(raw) = &k.kind else {
-            return Err(Diagnostic::new(
-                "record type keys in defsig must be `:keyword` labels",
-                k.pos,
-            ));
-        };
-        let field = keyword_name(raw, k.pos)?;
-        let field_id = ir.intern_arc_str(field);
-        if !seen.insert(field_id) {
-            return Err(Diagnostic::new(
-                format!("duplicate field `:{}` in record type", ir.str(field_id)),
-                k.pos,
-            ));
-        }
-        keys.push(field_id);
-    }
-    stack.push(SigTask::BuildRecord { pos, open, keys });
-    for (_, v) in entries.iter().rev() {
-        stack.push(SigTask::VisitType(v));
-    }
-    Ok(())
-}
-
-#[cfg(feature = "modules")]
-fn push_sig_list_tasks<'a>(
-    elems: &'a [Syntax],
-    pos: Pos,
-    ir: &mut IrArena,
-    stack: &mut Vec<SigTask<'a>>,
-) -> Res<()> {
-    let Some(first) = elems.first() else {
-        return Err(Diagnostic::new(
-            "type in defsig cannot be an empty list",
-            pos,
-        ));
-    };
-    let SyntaxKind::Symbol(head) = &first.kind else {
-        return Err(Diagnostic::new(
-            "compound type in defsig must start with a type constructor",
-            first.pos,
-        ));
-    };
-    match head.as_ref() {
-        "option" => {
-            let [_, inner] = elems else {
-                return Err(Diagnostic::new(
-                    "`option` expects 1 argument: (option T)",
-                    pos,
-                ));
-            };
-            stack.push(SigTask::BuildOption(pos));
-            stack.push(SigTask::VisitType(inner));
-            Ok(())
-        }
-        "list" => {
-            let [_, inner] = elems else {
-                return Err(Diagnostic::new("`list` expects 1 argument: (list T)", pos));
-            };
-            stack.push(SigTask::BuildList(pos));
-            stack.push(SigTask::VisitType(inner));
-            Ok(())
-        }
-        "map" => {
-            let [_, k_node, v_node] = elems else {
-                return Err(Diagnostic::new("`map` expects 2 arguments: (map K V)", pos));
-            };
-            stack.push(SigTask::BuildMap(pos));
-            stack.push(SigTask::VisitType(v_node));
-            stack.push(SigTask::CheckMapKey(k_node.pos));
-            stack.push(SigTask::VisitType(k_node));
-            Ok(())
-        }
-        "set" => {
-            let [_, k_node] = elems else {
-                return Err(Diagnostic::new("`set` expects 1 argument: (set K)", pos));
-            };
-            stack.push(SigTask::BuildSet(pos));
-            stack.push(SigTask::CheckSetKey(k_node.pos));
-            stack.push(SigTask::VisitType(k_node));
-            Ok(())
-        }
-        "open" => {
-            let [_, rec_node] = elems else {
-                return Err(Diagnostic::new(
-                    "`open` expects 1 record map argument: (open {:field type})",
-                    pos,
-                ));
-            };
-            let SyntaxKind::Map(entries) = &rec_node.kind else {
-                return Err(Diagnostic::new(
-                    "`open` expects a record map like (open {:field type})",
-                    rec_node.pos,
-                ));
-            };
-            push_sig_record_tasks(entries, rec_node.pos, true, ir, stack)
-        }
-        "fn" => {
-            let (params_node, ret_node, eff_clause) = match elems {
-                [_, params_node, ret_node] => (params_node, ret_node, None),
-                [_, params_node, ret_node, bang_node, eff_node] => {
-                    (params_node, ret_node, Some((bang_node, eff_node)))
-                }
-                _ => {
-                    let msg = if elems.get(3).is_some_and(
-                        |n| matches!(&n.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!"),
-                    ) {
-                        "`fn` type effect clause in defsig expects `! #{...}` or `! e`"
-                    } else {
-                        "`fn` type in defsig expects `(fn [A...] R)` or `(fn [A...] R ! E)`"
-                    };
-                    return Err(Diagnostic::new(msg, pos));
-                }
-            };
-            let SyntaxKind::Vector(param_nodes) = &params_node.kind else {
-                return Err(Diagnostic::new(
-                    "`fn` parameter types in defsig must be a vector `[A...]`",
-                    params_node.pos,
-                ));
-            };
-            if let Some((bang_node, _)) = eff_clause {
-                if !matches!(&bang_node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "!") {
-                    return Err(Diagnostic::new(
-                        "`fn` type effect clause in defsig must start with `!`",
-                        bang_node.pos,
-                    ));
-                }
-            }
-            stack.push(SigTask::BuildFn {
-                pos,
-                args_len: param_nodes.len(),
-                has_eff: eff_clause.is_some(),
-            });
-            if let Some((_, eff_node)) = eff_clause {
-                stack.push(SigTask::VisitEffect(eff_node));
-            }
-            stack.push(SigTask::CheckFnRet(ret_node.pos));
-            stack.push(SigTask::VisitType(ret_node));
-            for pnode in param_nodes.iter().rev() {
-                stack.push(SigTask::VisitType(pnode));
-            }
-            Ok(())
-        }
-        "pipe" => {
-            let [_, inner] = elems else {
-                return Err(Diagnostic::new("`pipe` expects 1 argument: (pipe T)", pos));
-            };
-            stack.push(SigTask::BuildPipe(pos));
-            stack.push(SigTask::VisitType(inner));
-            Ok(())
-        }
-        other => Err(Diagnostic::new(
-            format!("unknown compound type `({other} ...)` in defsig"),
-            first.pos,
-        )),
-    }
-}
-
-#[cfg(feature = "modules")]
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_defsig_to_ir(
     node: &Syntax,
@@ -2500,28 +2276,23 @@ pub(crate) fn parse_defsig_to_ir_with_budget(
             arrow_item.node.pos,
         ));
     }
-    let mut enum_cache = BTreeMap::new();
+    let sig_mode = HintMode::Resolved {
+        aliases,
+        permissive: false,
+    };
     let mut fail_arena = TypeArena::new();
     let mut params = Vec::with_capacity(param_nodes.len());
     for pnode in param_nodes {
-        params.push(lower_sig_type_iter(
+        params.push(lower_hint_with_budget(
             pnode,
             ir,
-            aliases,
-            &mut enum_cache,
+            sig_mode,
             &mut fail_arena,
             budget,
         )?);
     }
-    let ret = lower_sig_type_iter(
-        ret_item.node,
-        ir,
-        aliases,
-        &mut enum_cache,
-        &mut fail_arena,
-        budget,
-    )?;
-    if ir.sig_contains_open_record(ret, |n| aliases.alias_has_open(n)) {
+    let ret = lower_hint_with_budget(ret_item.node, ir, sig_mode, &mut fail_arena, budget)?;
+    if ir.hint_contains_open_record(ret, |n| aliases.alias_has_open(n)) {
         return Err(Diagnostic::new(
             "defsig return type cannot contain `(open ...)`",
             ret_item.node.pos,
@@ -2550,21 +2321,14 @@ pub(crate) fn parse_defsig_to_ir_with_budget(
                     bang_item.node.pos,
                 ));
             }
-            lower_sig_effect_iter(
-                eff_item.node,
-                ir,
-                aliases,
-                &mut enum_cache,
-                &mut fail_arena,
-                budget,
-            )?
+            lower_effect_row_with_budget(eff_item.node, ir, sig_mode, &mut fail_arena, budget)?
         }
     };
     let mut type_vars = BTreeSet::new();
     let mut eff_vars = BTreeSet::new();
     let mut roots = params.clone();
     roots.push(ret);
-    ir.sig_collect_vars(&roots, &mut type_vars, &mut eff_vars);
+    ir.hint_collect_vars(&roots, &mut type_vars, &mut eff_vars);
     if let Some(tail) = ir.sig_effect(effects).tail {
         eff_vars.insert(tail);
     }
@@ -2577,7 +2341,7 @@ pub(crate) fn parse_defsig_to_ir_with_budget(
             node.pos,
         ));
     }
-    let (params_start, params_len) = ir.push_sig_type_slice(&params);
+    let (params_start, params_len) = ir.push_hint_slice(&params);
     let name_id = ir.intern_arc_str(Arc::clone(name));
     Ok(DefSigIr {
         name: name_id,
@@ -3152,6 +2916,27 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         }
         for body_item in body_items {
             forbid_hint(body_item)?;
+        }
+        if !self.permissive {
+            let mut roots: Vec<HintId> = params.iter().filter_map(|p| p.hint).collect();
+            if let Some((h, _)) = params_item.hint {
+                roots.push(h);
+            }
+            if !roots.is_empty() {
+                let mut type_vars = BTreeSet::new();
+                let mut eff_vars = BTreeSet::new();
+                self.ir
+                    .hint_collect_vars(&roots, &mut type_vars, &mut eff_vars);
+                if let Some(&dup) = type_vars.intersection(&eff_vars).next() {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "`{}` cannot be used as both a type variable and an effect row variable in the same fn",
+                            self.ir.str(dup)
+                        ),
+                        pos,
+                    ));
+                }
+            }
         }
         let mark = self.locals.len();
         for p in &params {
@@ -3769,10 +3554,8 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                             return Ok(());
                         }
                     }
-                    if name.as_ref() != "partial" {
-                        if let Some(free) = &mut self.free_symbols {
-                            free.insert(name.to_string());
-                        }
+                    if let Some(free) = &mut self.free_symbols {
+                        free.insert(name.to_string());
                     }
                 }
                 let sid = self.ir.intern_arc_str(Arc::clone(name));
@@ -4533,19 +4316,6 @@ pub(crate) fn lower_form_to_ir_with_budget(
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<LoweredForm> {
     lower_form_to_ir_in(node, aliases, reserved, false, budget)
-}
-
-#[cfg(feature = "modules")]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn lower_form_into_ir(
-    node: &Syntax,
-    aliases: &TypeAliases,
-    reserved: Reservation<'_>,
-    ir: &mut IrArena,
-) -> Res<LambdaId> {
-    let mut none = crate::budget::CompileBudgetGuard::new(None);
-    let (root, _, _) = lower_form_into_ir_inner(node, aliases, reserved, false, ir, &mut none)?;
-    Ok(root)
 }
 
 #[cfg(feature = "modules")]

@@ -21,7 +21,7 @@ fn given_bindings_across_forms_when_querying_free_symbols_then_locals_excluded_a
                       (cons h t) (helper_g h t)
                       {:keys [m1]} (helper_h m1)
                       _ (helper_i))]
-              (recover (partial helper_j m)
+              (recover (helper_j m)
                 err_val (helper_k err_val)))))))"#;
     let found = free_symbols(&Dialect::new(), source).expect("valid function");
     assert_eq!(

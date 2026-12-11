@@ -80,7 +80,6 @@ fn given_any_build_when_listing_special_forms_then_the_expression_forms_are_list
         "match",
         "and",
         "or",
-        "partial",
         "syntax/text",
         "syntax/line",
         "syntax/meta",
@@ -261,7 +260,7 @@ mod drift {
             .chain(NOT_FORMS.iter().map(|(name, _)| *name))
             .collect();
         let heads = heads_read_by_name();
-        for expected in ["if", "match", "partial", "defsyntax", "include", "def"] {
+        for expected in ["if", "match", "defsyntax", "include", "def"] {
             assert!(heads.contains(expected), "the scan missed `{expected}`");
         }
         let unlisted: Vec<&str> = heads

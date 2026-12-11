@@ -41,16 +41,14 @@ Inside functions and across internal helpers, klisp supports:
 
 ## Core forms
 
-- `fn` and `#fn`: anonymous functions with optional parameter and return `^`
+- `fn`: anonymous functions with optional parameter and return `^`
   type annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
-  `^(open {:email text})`, `^User`), tuple/record parameter destructuring, and
-  multi-expression bodies (implicit `do`), plus `#fn <expr>` EDN-tag shorthand
-  lambdas with `%` and `%1`..`%16` placeholders.
+  `^(open {:email text})`, `^(fn [int] int)`, `^a`, `^User`), tuple/record
+  parameter destructuring, and multi-expression bodies (implicit `do`).
 - `let`: sequential local bindings with irrefutable pattern destructuring and
   multi-expression bodies (implicit `do`).
 - `loop` and `recur`: O(1)-stack tail-recursive iteration with
   multi-expression bodies (implicit `do`).
-- `partial`: compile-time leading-argument partial application.
 - `:keyword` accessors: `(:k rec)` reads field `:k`, and bare `:k` is a
   first-class accessor function.
 - `if`, `cond`, `and`, `or`: strict boolean branching and short-circuit logic.
@@ -93,9 +91,13 @@ Surface syntax after `^` matches `Signature::Display`:
 - **Named types and aliases**: any `deftype` alias or `defdata` enum name in
   scope works at top level (`^User`, `^Event`) and nested inside compound
   annotations (`^(option User)`, `^(list Event)`).
-- Higher-order function type annotations (`^(fn [...] ...)`) and polymorphic
-  type variables are not supported in inline `^` hints; use top-level
-  `(defsig name [P...] -> R)` in modules instead (see
+- **Function types and effect rows**: `^` shares the same type grammar as
+  `defsig`, allowing inline function types (`^(fn [int] int)`, `^(fn [a] a)`)
+  and effect rows (`^(fn [int] int ! #{io})`, `^(fn [int] int ! #{(fail text)})`,
+  `^(fn [int] int ! e)`).
+- **Rigid `fn`-scoped type variables**: lowercase symbols (such as `^a` in
+  `(fn ^a [^a x ^a y] x)`) are scoped to the enclosing `fn` and rigid inside
+  its body, matching top-level `defsig` 1-to-1 (see
   [Modules and Includes](modules.md#top-level-function-signatures-defsig)).
 
 ### Structural `(deftype Name TypeExpr)` aliases
@@ -144,7 +146,7 @@ single-function `declare_with` scripts):
     `Event/Pending`).
   - Payload variants construct values via application
     (`(Event/Signup {:email "ada@example.test"})`) and are also first-class
-    functions of type `(PayloadType) -> Enum`, usable with `map`, `partial`, and
+    functions of type `(PayloadType) -> Enum`, usable with `map`, closures, and
     other higher-order functions (for example `(map UserId/UserId '(1 2 3))`).
 - **Type-directed exhaustive `match`**:
   - Matching on a `defdata` enum checks that every variant is covered (and
@@ -648,92 +650,6 @@ let out = sum_to.call(&[Value::Int(4)], &Limits::unbounded(DEFAULT_FUEL));
 assert_eq!(out.result.unwrap(), Value::Int(10));
 ```
 
-## Partial application (`partial`)
-
-`(partial f arg1 ...)` is built into the zero-feature core and desugars at
-compile time into a standard closure with tail-call dispatch, preserving full
-`Budget`, `IoCache`, and artifact compatibility:
-
-- **Leading-argument binding**: Fixes the first `k` arguments of an `n`-argument
-  function `f` and returns a closure expecting the remaining `n - k` arguments
-  (binding middle or trailing arguments uses `(fn [...] ...)`). Both `f` and
-  `arg1 ...` are evaluated eagerly left-to-right once when the partial closure
-  is created.
-- **Strict arity rules (`1 <= k < n`)**: Supplying zero arguments `(partial f)`,
-  all `n` arguments `(partial f a1 ... an)`, more than `n` arguments, targeting
-  a 0-arg or 1-arg function, or referencing bare `partial` outside call head
-  position is a compile-time error. Variadic builtins use their canonical fixed
-  signatures (`assoc` 3 args, `dissoc` 2 args, `merge` 2 args; 1-arg `str` is
-  rejected).
-- **Deferred arity inference**: When `f` is an unconstrained parameter (such as
-  `(fn [f x xs] (map (partial f x) xs))`), type inference resolves its arity
-  from the surrounding context, including nested partials, and reports a
-  compile-time error if neither side fixes the arity.
-- **Local shadowing**: `partial` can be shadowed by parameters, `let` bindings,
-  or module `def`s (for example `(fn [partial] (partial 1))` calls the
-  parameter).
-- **Feature integration**: Works across `io` (including commands in
-  bound arguments and `IoCache` resume), `pipe` callbacks, `modules`, and
-  `macros`; `CompiledFn::expanded()` preserves `(partial ...)` directly as a
-  core form.
-
-```rust
-use klisp::{declare, Limits, Value, DEFAULT_FUEL};
-
-let scaled_sum = declare(
-    "scaled_sum",
-    r#"(fn [factor offset]
-         (let [apply_each (fn [f a xs] (map (partial f a) xs))
-               add_offset (partial + offset)]
-           (fold + 0 (map add_offset (apply_each * factor '(1 2 3))))))"#,
-)
-.expect("valid partial function");
-
-let out = scaled_sum.call(
-    &[Value::Int(10), Value::Int(1)],
-    &Limits::unbounded(DEFAULT_FUEL),
-);
-assert_eq!(out.result.unwrap(), Value::Int(63));
-```
-
-## Shorthand anonymous lambdas (`#fn`)
-
-`#fn <expr>` is a valid EDN reader tag built into the zero-feature core that
-desugars at parse time into a standard anonymous `(fn [__arg1 ... __argN] <expr>)`
-lambda, keeping full Hindley-Milner type inference, `CompiledFn::expanded()`
-readability, and artifact compatibility with zero runtime overhead:
-
-- **Placeholders and arity**:
-  - `%` and `%1` both refer to parameter 1 (and may appear together in the same
-    `#fn` body).
-  - `%2`, `%3`, ..., `%16` refer to parameters 2 through 16.
-  - Parameter count is the highest placeholder index referenced, or `0` when no
-    placeholder appears (for example `#fn 42` desugars to `(fn [] 42)`).
-- **Quoted subtrees**: placeholders inside a quoted form such as `#fn '(+ % 1)`
-  are left untouched rather than rewritten into parameters.
-- **Compile-time refusals**:
-  - Nested `#fn` inside `#fn` is rejected to prevent ambiguous `%` capture.
-  - Invalid `%`-prefixed placeholders (`%0`, `%01`, `%17` or higher, `%foo`,
-    `%-1`) are rejected with a `Diagnostic`.
-
-```klisp
-(defn bump-scores [recs]
-  (map #fn (+ (:score %) 1) recs))
-
-(defn positive-sum [xs]
-  (fold #fn (+ %1 %2) 0 (filter #fn (> % 0) xs)))
-
-(deftest shorthand-anonymous-lambdas-guide
-  (let [const42 #fn 42
-        inc1 #fn (+ % 1)
-        combine #fn (+ % (+ %1 %2))]
-    (is (= 42 (const42)))
-    (is (= 42 (inc1 41)))
-    (is (= 20 (combine 5 10)))
-    (is (= '(11 21) (bump-scores '({:score 10} {:score 20}))))
-    (is (= 5 (positive-sum '(-2 2 0 3))))))
-```
-
 ## Effects (`fail`, `recover`, `finally`, `?`)
 
 klisp tracks three fixed effects in inferred effect rows:
@@ -752,8 +668,8 @@ klisp tracks three fixed effects in inferred effect rows:
 ### Inferred effect rows
 
 Effect rows are inferred without annotations for `def`, anonymous `fn`, and
-`declare`, and are row-polymorphic through higher-order functions, pipe stage
-callbacks, and `partial`:
+`declare`, and are row-polymorphic through higher-order functions and pipe stage
+callbacks:
 
 - Pure functions display with no effect clause: `(int) -> int`.
 - Concrete effects display as `! {io, fail ErrA, fail ErrB}`, with distinct

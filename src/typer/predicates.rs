@@ -53,7 +53,6 @@ fn is_equatable_inner(arena: &TypeArena, root: TypeId, allow_open: bool) -> bool
                     }
                 }
             }
-            #[cfg(feature = "modules")]
             TypeNode::Skolem(..) => return false,
             TypeNode::Fn { .. } => return false,
             TypeNode::Pipe(..) => return false,
@@ -277,7 +276,6 @@ fn check_boundary_value_type_id(
                             None
                         }
                     }
-                    #[cfg(feature = "modules")]
                     TypeNode::Skolem(_, name) => Some(format!(
                         "type variable `{}` in open-record command argument is not boundary-serializable",
                         arena.name(name)
@@ -418,7 +416,6 @@ pub(super) fn check_any_command_value_type_id(
                             None
                         }
                     }
-                    #[cfg(feature = "modules")]
                     TypeNode::Skolem(_, name) => Some(format!(
                         "type variable `{}` is not allowed in `any` command arguments",
                         arena.name(name)

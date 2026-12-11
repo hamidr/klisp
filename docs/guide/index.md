@@ -9,7 +9,7 @@ bytecode, and executed under explicit fuel, depth, and memory budgets.
 - [Language Reference](language.md): types, core forms, compound `^` type
   annotations, `(deftype ...)` aliases, `(defdata ...)` nominal tagged unions
   and exhaustive `match`, structural records, maps and sets, `loop` / `recur`,
-  `partial`, and departures from Clojure.
+  `fn`, `^` type annotations, and departures from Clojure.
 - [Host-Controlled IO](io.md): the `io` effect, host commands, `fail` /
   `recover` / `finally`, `Journal`, `IoCache`, and resumable execution.
 - [Lazy Streams (pipe)](pipes.md): pure `(pipe T)` stream blueprints and the

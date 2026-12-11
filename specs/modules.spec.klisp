@@ -48,7 +48,7 @@
   (is (= true (is-odd 5)))
   (is (= 42 (forty-two)))
   (is (= {:xs '(1 2 3)} (quoted-map-val)))
-  (let [add5 (partial + 5)]
+  (let [add5 (fn [x] (+ 5 x))]
     (is (= 9 (add5 4))))
   (refused? "unknown module form" "(+ 1 2)"))
 

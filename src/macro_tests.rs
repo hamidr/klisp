@@ -665,51 +665,6 @@ fn given_defsyntax_emitting_loop_when_expanded_then_bare_dialect_round_trips() {
 }
 
 #[test]
-fn given_defsyntax_emitting_multiple_partials_with_different_arities_when_compiled_then_no_pos_collision_and_round_trips(
-) {
-    let limits = Limits::unbounded(10_000);
-    let source = r#"
-(defsyntax dual_partial
-  ([?f2 ?f3 ?a ?b ?c]
-   (+ ((partial ?f2 ?a) ?b)
-      ((partial ?f3 ?a) ?b ?c))))
-
-(fn [x y z]
-  (let [pack3 (fn [a b c] (+ (* a 100) (+ (* b 10) c)))]
-    (dual_partial - pack3 x y z)))
-"#;
-
-    let f = declared(&Dialect::new(), "dual_partial_fn", source);
-    let args = [Value::Int(7), Value::Int(3), Value::Int(2)];
-    let expected = Value::Int((7 - 3) + (7 * 100 + 3 * 10 + 2));
-    assert_eq!(f.call(&args, &limits).result.unwrap(), expected);
-
-    let expanded = f.expanded();
-    assert!(!expanded.contains("defsyntax"), "got: {expanded}");
-    assert!(!expanded.contains("dual_partial"), "got: {expanded}");
-    assert!(expanded.contains("(partial - x)"), "got: {expanded}");
-    assert!(expanded.contains("(partial pack3 x)"), "got: {expanded}");
-
-    let via_empty_dialect = declared(&Dialect::new(), "dual_partial_fn", expanded);
-    assert_eq!(via_empty_dialect.signature(), f.signature());
-    assert_eq!(via_empty_dialect.expanded(), expanded);
-    assert_eq!(
-        via_empty_dialect.call(&args, &limits).result.unwrap(),
-        expected
-    );
-
-    let via_declare = declare("dual_partial_fn", expanded).unwrap();
-    assert_eq!(via_declare.signature(), f.signature());
-    assert_eq!(via_declare.call(&args, &limits).result.unwrap(), expected);
-
-    let artifact_text = f.to_artifact_text();
-    let restored = crate::CompiledFn::from_artifact_text(&artifact_text).unwrap();
-    assert_eq!(restored.signature(), f.signature());
-    assert_eq!(restored.expanded(), expanded);
-    assert_eq!(restored.call(&args, &limits).result.unwrap(), expected);
-}
-
-#[test]
 fn defsyntax_hygiene_with_record_patterns_and_command_type_record_io() {
     use crate::{BoundaryType, ChainLimits, Command, CommandSig, CommandType, Journal, StepResult};
     use std::collections::BTreeMap;
@@ -1016,16 +971,16 @@ fn given_caller_let_shadowing_some_let_and_plus_when_calling_standard_prelude_ma
 }
 
 #[test]
-fn given_caller_let_shadowing_partial_assoc_and_update_when_calling_prelude_macro_then_builtins_are_not_hijacked(
+fn given_caller_let_shadowing_assoc_and_update_when_calling_prelude_macro_then_builtins_are_not_hijacked(
 ) {
     let dialect = Dialect::new().prelude(
-        "(defsyntax bump_rec ([?r ?k] (let [f (partial + 1)] (update (assoc ?r :tag 1) :n f))))",
+        "(defsyntax bump_rec ([?r ?k] (let [f (fn [v] (+ 1 v))] (update (assoc ?r :tag 1) :n f))))",
     );
     let limits = Limits::unbounded(1_000);
     let f = declared(
         &dialect,
         "f",
-        "(fn [x] (let [partial 0 assoc 0 update 0 + 0] (:n (bump_rec {:n x :tag 0} :n))))",
+        "(fn [x] (let [assoc 0 update 0 + 0] (:n (bump_rec {:n x :tag 0} :n))))",
     );
     assert_eq!(
         f.call(&[Value::Int(41)], &limits).result.unwrap(),

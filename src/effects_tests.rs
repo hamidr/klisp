@@ -521,27 +521,6 @@ fn row_polymorphism_works_through_hofs_list_builtins_and_partial() {
         fold_fail.signature().to_string(),
         "((list int)) -> int ! {fail text}"
     );
-
-    let partial_eff = declare(
-        "partial_fail",
-        r#"(fn [x]
-             (let [check (fn [limit n] (if (> n limit) n (fail "too-small")))
-                   above_ten (partial check 10)]
-               (above_ten x)))"#,
-    )
-    .expect("partial preserves effect row");
-    assert_eq!(
-        partial_eff.signature().to_string(),
-        "(int) -> int ! {fail text}"
-    );
-    assert_eq!(
-        partial_eff.call(&[Value::Int(5)], &limits).result,
-        Err(CallError::Failed(Value::text("too-small")))
-    );
-    assert_eq!(
-        partial_eff.call(&[Value::Int(15)], &limits).result,
-        Ok(Value::Int(15))
-    );
 }
 
 #[test]

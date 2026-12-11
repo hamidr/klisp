@@ -156,11 +156,8 @@ fn given_cond_without_else_when_compiled_then_it_is_refused() {
 
 #[test]
 fn given_an_unknown_hint_when_compiled_then_the_known_ones_are_listed() {
-    let text = refused("f", "(fn [^bogus x] x)");
-    assert!(
-        text.contains("^int, ^float, ^text, ^bool, ^char or ^unit"),
-        "{text}"
-    );
+    let text = refused("f", "(fn [^Bogus x] x)");
+    assert!(text.contains("unknown type `Bogus`"), "{text}");
 }
 
 #[test]
@@ -1679,7 +1676,7 @@ fn given_permissive_lowering_when_locals_bound_across_forms_then_excluded_and_fr
                       (cons h t) (helper_g h t)
                       {:keys [m1]} (helper_h m1)
                       _ (helper_i))]
-              (recover (partial helper_j m)
+              (recover (helper_j m)
                 err_val (helper_k err_val)))))))"#;
     let found = free_syms(source, &crate::lower::TypeAliases::new());
     let expected: std::collections::BTreeSet<String> = [

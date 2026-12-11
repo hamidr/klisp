@@ -3,7 +3,7 @@ use crate::builtins::Builtin;
 use crate::ir::{EnumId, ExprId, ExprNode, IrArena, LambdaId, PatId, PatNode, StrId};
 use crate::signature::BoundaryType;
 use crate::syntax::SymbolOrigin;
-use crate::typer::{EffectfulLambdas, EffectfulPartials, PartialArities, RecoverPatTypes};
+use crate::typer::{EffectfulLambdas, RecoverPatTypes};
 use crate::Diagnostic;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -144,10 +144,8 @@ impl Chunk {
 pub(crate) fn compile_functions(
     ir: &IrArena,
     defs: &[(Arc<str>, LambdaId)],
-    partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
-    effectful_partials: &EffectfulPartials,
     commands: &[crate::io::CommandSig],
     specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
@@ -157,10 +155,8 @@ pub(crate) fn compile_functions(
         ir,
         defs,
         &[],
-        partial_arities,
         recover_pat_types,
         effectful_lambdas,
-        effectful_partials,
         commands,
         specialized_commands,
         pipe_sources,
@@ -173,10 +169,8 @@ pub(crate) fn compile_functions_with_sources(
     ir: &IrArena,
     defs: &[(Arc<str>, LambdaId)],
     sources: &[Option<Arc<str>>],
-    partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
-    effectful_partials: &EffectfulPartials,
     commands: &[crate::io::CommandSig],
     specialized_commands: &[String],
     pipe_sources: &[crate::io::CommandSig],
@@ -242,10 +236,8 @@ pub(crate) fn compile_functions_with_sources(
             lam_id,
             &[],
             &globals,
-            partial_arities,
             recover_pat_types,
             effectful_lambdas,
-            effectful_partials,
             &cmd_names,
             &pipe_src_names,
             &pure_fn_indices,
@@ -263,10 +255,8 @@ pub(crate) fn compile_functions_with_sources(
                 pending.lam_id,
                 &pending.captures,
                 &globals,
-                partial_arities,
                 recover_pat_types,
                 effectful_lambdas,
-                effectful_partials,
                 &cmd_names,
                 &pipe_src_names,
                 &pure_fn_indices,
@@ -775,16 +765,6 @@ enum EmitTask {
         cleanup: ExprId,
         pos: Pos,
     },
-    StorePartialCap {
-        pos: Pos,
-    },
-    FinishPartial {
-        mark_slot: u32,
-        cap_len: usize,
-        remaining: u16,
-        has_effects: bool,
-        pos: Pos,
-    },
 }
 
 enum ConstTask {
@@ -860,12 +840,10 @@ enum PatCompileTask {
 struct Compiler<'a> {
     ir: &'a IrArena,
     globals: &'a BTreeMap<StrId, u32>,
-    partial_arities: &'a PartialArities,
     recover_pat_types: &'a RecoverPatTypes,
     cmd_names: &'a BTreeSet<StrId>,
     pipe_src_names: &'a BTreeSet<StrId>,
     pure_fn_indices: &'a BTreeMap<StrId, (u16, u16)>,
-    effectful_partials: &'a EffectfulPartials,
     chunks: &'a mut Vec<Chunk>,
     pending_lambdas: &'a mut VecDeque<PendingLambda>,
     non_const_gen: &'a mut Vec<u32>,
@@ -878,7 +856,6 @@ struct Compiler<'a> {
     positions: Vec<Pos>,
     recur_targets: Vec<RecurTarget>,
     loop_binds_stack: Vec<RecurBind>,
-    partial_cap_stack: Vec<u16>,
     const_stack: Vec<ConstTask>,
     const_vals: Vec<crate::value::Value>,
 }
@@ -889,10 +866,8 @@ fn compile_lambda(
     lam_id: LambdaId,
     captures: &[(StrId, SymbolOrigin)],
     globals: &BTreeMap<StrId, u32>,
-    partial_arities: &PartialArities,
     recover_pat_types: &RecoverPatTypes,
     effectful_lambdas: &EffectfulLambdas,
-    effectful_partials: &EffectfulPartials,
     cmd_names: &BTreeSet<StrId>,
     pipe_src_names: &BTreeSet<StrId>,
     pure_fn_indices: &BTreeMap<StrId, (u16, u16)>,
@@ -904,12 +879,10 @@ fn compile_lambda(
     let mut c = Compiler {
         ir,
         globals,
-        partial_arities,
         recover_pat_types,
         cmd_names,
         pipe_src_names,
         pure_fn_indices,
-        effectful_partials,
         chunks,
         pending_lambdas,
         non_const_gen,
@@ -922,7 +895,6 @@ fn compile_lambda(
         positions: Vec::with_capacity(16),
         recur_targets: Vec::with_capacity(2),
         loop_binds_stack: Vec::new(),
-        partial_cap_stack: Vec::new(),
         const_stack: Vec::new(),
         const_vals: Vec::new(),
     };
@@ -1209,7 +1181,7 @@ impl Compiler<'_> {
                         ExprNode::Call {
                             args_start,
                             args_len,
-                        } if !self.partial_arities.contains_key(&id) => {
+                        } => {
                             let items = self.ir.expr_slice(args_start, args_len);
                             let Some(&head) = items.first() else {
                                 self.mark_non_const(id, stack);
@@ -1783,57 +1755,6 @@ impl Compiler<'_> {
                         is_tail: false,
                     });
                 }
-                EmitTask::StorePartialCap { pos } => {
-                    let slot = self.alloc_slot(pos);
-                    self.emit(Op::StoreLocal(slot), pos);
-                    self.partial_cap_stack.push(slot);
-                }
-                EmitTask::FinishPartial {
-                    mark_slot,
-                    cap_len,
-                    remaining,
-                    has_effects,
-                    pos,
-                } => {
-                    let split = self.partial_cap_stack.len() - cap_len;
-                    let capture_slots = self.partial_cap_stack.split_off(split);
-                    let bound_count_usize = cap_len.saturating_sub(1);
-                    let locals_count_usize = bound_count_usize + usize::from(remaining) + 1;
-                    if locals_count_usize > usize::from(u16::MAX) {
-                        self.slot_overflow.get_or_insert(pos);
-                        self.next_slot = mark_slot;
-                        continue;
-                    }
-                    let bound_count = bound_count_usize as u16;
-                    let total_args = bound_count + remaining;
-                    let locals_count = locals_count_usize as u16;
-                    let mut code = Vec::with_capacity(usize::from(locals_count) + 2);
-                    for slot in 0..locals_count {
-                        code.push(Op::LoadLocal(slot));
-                    }
-                    code.push(Op::TailCall(total_args));
-                    code.push(Op::Return);
-                    let positions = vec![pos; code.len()];
-                    let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
-                    self.chunks.push(Chunk {
-                        params_count: remaining,
-                        locals_count,
-                        code,
-                        positions,
-                        source: None,
-                        has_effects,
-                    });
-                    let move_captures = vec![false; capture_slots.len()];
-                    self.emit(
-                        Op::MakeClosure {
-                            chunk_id,
-                            capture_slots,
-                            move_captures,
-                        },
-                        pos,
-                    );
-                    self.next_slot = mark_slot;
-                }
             }
         }
     }
@@ -2223,27 +2144,7 @@ impl Compiler<'_> {
                 args_len,
             } => {
                 let items = self.ir.expr_slice(args_start, args_len);
-                if let Some(&remaining) = self.partial_arities.get(&id) {
-                    let mark_slot = self.next_slot;
-                    let cap_len = items.len().saturating_sub(1);
-                    let has_effects = self.effectful_partials.contains(&id);
-                    stack.push(EmitTask::FinishPartial {
-                        mark_slot,
-                        cap_len,
-                        remaining,
-                        has_effects,
-                        pos,
-                    });
-                    for &item in items[1..].iter().rev() {
-                        stack.push(EmitTask::StorePartialCap {
-                            pos: self.ir.expr_pos(item),
-                        });
-                        stack.push(EmitTask::Expr {
-                            id: item,
-                            is_tail: false,
-                        });
-                    }
-                } else if let Some(val) = self.try_eval_const(id) {
+                if let Some(val) = self.try_eval_const(id) {
                     self.emit_const_value(val, pos);
                 } else if let Some(b) = items
                     .first()
@@ -2969,10 +2870,8 @@ mod variant_bytecode_tests {
         let chunks = compile_functions(
             &ir,
             &[(Arc::from("f"), root)],
-            &PartialArities::new(),
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
-            &EffectfulPartials::new(),
             &[],
             &[],
             &[],
@@ -3028,10 +2927,8 @@ mod stack_safe_bytecode_tests {
         let chunks = compile_functions(
             ir,
             &[(Arc::from("f"), root)],
-            &PartialArities::new(),
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
-            &EffectfulPartials::new(),
             &[],
             &[],
             &[],
@@ -3197,10 +3094,8 @@ mod stack_safe_bytecode_tests {
             let chunks = compile_functions(
                 &ir,
                 &[(Arc::from("nested_fn"), root)],
-                &PartialArities::new(),
                 &RecoverPatTypes::new(),
                 &EffectfulLambdas::new(),
-                &EffectfulPartials::new(),
                 &[],
                 &[],
                 &[],
@@ -3335,10 +3230,8 @@ mod stack_safe_bytecode_tests {
         let chunks = compile_functions(
             &ir,
             &[(Arc::from("exact_max_locals"), root)],
-            &PartialArities::new(),
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
-            &EffectfulPartials::new(),
             &[],
             &[],
             &[],
@@ -3401,10 +3294,8 @@ mod stack_safe_bytecode_tests {
         let chunks = compile_functions(
             &ir,
             &[(Arc::from("reused_slots"), root)],
-            &PartialArities::new(),
             &RecoverPatTypes::new(),
             &EffectfulLambdas::new(),
-            &EffectfulPartials::new(),
             &[],
             &[],
             &[],
@@ -3414,100 +3305,5 @@ mod stack_safe_bytecode_tests {
         assert_eq!(chunks[0].locals_count, 1);
         let v = compile_and_run_single(&ir, root, vec![]);
         assert_eq!(v, Value::Int(7));
-    }
-
-    #[test]
-    fn given_partial_wrapper_exceeding_local_slot_limit_when_compiled_then_returns_diagnostic() {
-        let pos = Pos { line: 3, col: 5 };
-        let mut ir = IrArena::new();
-        let partial_head = ir.intern_str("partial");
-        let f_name = ir.intern_str("f");
-        let head = ir.push_expr(ExprNode::Var(partial_head, SymbolOrigin::User), pos);
-        let callee = ir.push_expr(ExprNode::Var(f_name, SymbolOrigin::User), pos);
-        let arg = ir.push_expr(ExprNode::Int(1), pos);
-        let (args_start, args_len) = ir.push_expr_slice(&[head, callee, arg]);
-        let call_id = ir.push_expr(
-            ExprNode::Call {
-                args_start,
-                args_len,
-            },
-            pos,
-        );
-        let root = ir.push_lambda(LambdaNode {
-            params_start: 0,
-            params_len: 0,
-            body: call_id,
-            ret_hint: None,
-            pos,
-        });
-        let mut partial_arities = PartialArities::new();
-        partial_arities.insert(call_id, u16::MAX - 1);
-        let err = compile_functions(
-            &ir,
-            &[(Arc::from("partial_overflow"), root)],
-            &partial_arities,
-            &RecoverPatTypes::new(),
-            &EffectfulLambdas::new(),
-            &EffectfulPartials::new(),
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .expect_err("partial wrapper needing 65,536 local slots must be refused");
-        assert!(
-            err.message.contains("local slots"),
-            "unexpected diagnostic: {}",
-            err.message
-        );
-        assert_eq!(err.pos, Some(pos));
-    }
-
-    #[test]
-    fn given_partial_wrapper_at_exact_local_slot_limit_when_compiled_then_succeeds() {
-        let pos = Pos { line: 1, col: 1 };
-        let mut ir = IrArena::new();
-        let partial_head = ir.intern_str("partial");
-        let f_name = ir.intern_str("f");
-        let head = ir.push_expr(ExprNode::Var(partial_head, SymbolOrigin::User), pos);
-        let callee = ir.push_expr(ExprNode::Var(f_name, SymbolOrigin::User), pos);
-        let arg = ir.push_expr(ExprNode::Int(1), pos);
-        let (args_start, args_len) = ir.push_expr_slice(&[head, callee, arg]);
-        let call_id = ir.push_expr(
-            ExprNode::Call {
-                args_start,
-                args_len,
-            },
-            pos,
-        );
-        let root = ir.push_lambda(LambdaNode {
-            params_start: 0,
-            params_len: 0,
-            body: call_id,
-            ret_hint: None,
-            pos,
-        });
-        let mut partial_arities = PartialArities::new();
-        partial_arities.insert(call_id, u16::MAX - 2);
-        let chunks = compile_functions(
-            &ir,
-            &[(Arc::from("partial_exact_max"), root)],
-            &partial_arities,
-            &RecoverPatTypes::new(),
-            &EffectfulLambdas::new(),
-            &EffectfulPartials::new(),
-            &[],
-            &[],
-            &[],
-            &[],
-        )
-        .expect("partial wrapper needing 65,535 local slots must succeed");
-        let wrapper = &chunks[1];
-        assert_eq!(wrapper.locals_count, u16::MAX);
-        for op in &wrapper.code {
-            if let Op::LoadLocal(s) = *op {
-                assert!(s < wrapper.locals_count, "slot {s} out of bounds");
-            }
-        }
     }
 }

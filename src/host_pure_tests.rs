@@ -247,15 +247,6 @@ fn given_pure_fn_in_first_class_and_partial_positions_when_declared_then_type_ch
         "((list text)) -> (list int)"
     );
     assert!(mapped.signature().effects.is_pure());
-
-    let partially = declare_with(
-        &dialect,
-        "add_ten",
-        "(fn [x] (let [f (partial math/add_pair x)] (f 10)))",
-    )
-    .expect("partial on pure_fn must compile");
-    assert_eq!(partially.signature().to_string(), "(int) -> int");
-    assert!(partially.signature().effects.is_pure());
 }
 
 #[test]
@@ -642,17 +633,6 @@ fn given_pure_fn_in_first_class_map_and_partial_when_called_then_executes() {
             Value::Int(3),
             Value::Int(2)
         ]))
-    );
-
-    let f_partial = declare_with(
-        &dialect,
-        "add_ten",
-        "(fn [x] (let [f (partial math/add_pair x)] (f 10)))",
-    )
-    .unwrap();
-    assert_eq!(
-        f_partial.call(&[Value::Int(32)], &limits).result,
-        Ok(Value::Int(42))
     );
 
     let f_val = declare_with(
@@ -1045,20 +1025,6 @@ fn given_pure_fn_artifact_with_call_tail_call_first_class_partial_when_reloaded_
     assert_eq!(
         f_map_reloaded.call(&[input], &limits).result,
         Ok(Value::list(vec![Value::Int(1), Value::Int(3)]))
-    );
-
-    let f_partial = declare_with(
-        &compile_dialect,
-        "f_partial",
-        "(fn [x] (let [g (partial math/add_pair x)] (g 10)))",
-    )
-    .unwrap();
-    let partial_text = f_partial.to_artifact_text();
-    let f_partial_reloaded =
-        CompiledFn::from_artifact_text_with_dialect(&reload_dialect, &partial_text).unwrap();
-    assert_eq!(
-        f_partial_reloaded.call(&[Value::Int(32)], &limits).result,
-        Ok(Value::Int(42))
     );
 }
 

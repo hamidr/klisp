@@ -112,7 +112,7 @@ limits. Builder methods:
   `CommandSig` rules match `command` (`OpenRecord` and `Any` allowed in
   parameter positions, rejected in return position; `Pipe` rejected
   everywhere), and registered names support first-class value position and
-  `partial`. Each call passes a `HostCallContext` with
+  first-class closures. Each call passes a `HostCallContext` with
   `charge_fuel(u64) -> Result<(), HostFuelExhausted>`, `fuel_remaining()`,
   `budget() -> &dyn Budget`, and `is_cancelled() -> bool`. Returning
   `HostPureError` maps to `CallError::Body` (not catchable by `recover`; hosts

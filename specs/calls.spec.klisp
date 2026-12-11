@@ -1,7 +1,7 @@
 (defn sum-from ^int [^int step ^int n]
   (if (<= n 0)
     0
-    (let [next (partial sum-from step)]
+    (let [next (fn [m] (sum-from step m))]
       (+ n (next (- n step))))))
 
 (defn multi-pure ^int [^int x]
@@ -27,46 +27,12 @@
       (is (= true (eq-check 1)))
       (is (= false (eq-check 2))))))
 
-(deftest partial-application-eval
-  (testing "builtin leading arguments"
-    (let [from10 (partial - 10)
-          xs (map (partial + 1) '(1 2 3))]
-      (is (= 16 (+ (from10 3) (fold + 0 xs))))))
-  (testing "closures, nested partials, and deferred arity"
-    (let [combine (fn [a b c d] (+ (* a 1000) (+ (* b 100) (+ (* c 10) d))))
-          p2 (partial combine 1 2)
-          p-nested (partial (partial combine 1) 2)
-          apply-deferred (fn [g a b xs] (map (partial (partial g a) b) xs))
-          three (fn [a b c] (+ (* a 100) (+ (* b 10) c)))]
-      (is (= 2715 (+ (+ (p2 3 4) (p-nested 3 4))
-                     (fold + 0 (apply-deferred three 1 2 '(3 4))))))))
-  (testing "self-recursive partial"
+(deftest closures-and-legacy-shorthand-refusals
+  (testing "self-recursive closure"
     (is (= 12 (sum-from 2 6))))
-  (testing "variadic map builtins with partial"
-    (let [base {"a" 1 "b" 2}
-          put (partial assoc base)
-          put-c (partial assoc base "c")
-          drop-from (partial dissoc base)
-          merge-into (partial merge base)
-          m1 (put "c" 7)
-          m2 (put-c 7)
-          m3 (drop-from "a")
-          m4 (merge-into {"b" 7})]
-      (is (= 31 (+ (+ (get-or m1 "c" 0) (get-or m2 "c" 0))
-                   (+ (get-or m3 "a" 10) (get-or m4 "b" 0)))))))
-  (testing "captures outer locals"
-    (let [combine (fn [a b c] (+ a (+ b c)))
-          factory (fn [mid] (partial combine 100 mid))
-          p (factory 20)]
-      (is (= 123 (p 3)))))
-  (testing "shadowed partial invokes local binding"
-    (let [call-param (fn [partial] (partial 5))
-          local-let (let [partial (fn [a] (+ a 10))] (partial 5))]
-      (is (= 25 (+ (call-param (fn [n] (* n 2))) local-let)))))
-  (testing "bound argument evaluates eagerly"
-    (let [eager (fn [d] (let [p (partial + (/ 1 d))] 42))]
-      (is (= 42 (eager 1))))
-    (runtime-error? "division by zero" (let [p (partial + (/ 1 0))] 42))))
+  (testing "partial and #fn are rejected"
+    (refused? "partial" "(def f (fn [x] ((partial + 1) x)))")
+    (refused? "this literal is not supported" "(def f (fn [xs] (map #fn (+ % 1) xs)))")))
 
 (deftest record-captures-and-shadowing
   (testing "lambdas capturing locals in record ops"
@@ -204,34 +170,3 @@
               "(def f (fn [p] (let [[a :as whole b] p] a)))")
     (refused? "a record pattern with `:as` must destructure at least one field"
               "(def f (fn [r] (let [{:as whole} r] whole)))")))
-
-(deftest shorthand-anonymous-lambdas
-  (testing "arities 0, 1, 2, and % aliasing %1"
-    (let [const42 #fn 42
-          inc1 #fn (+ % 1)
-          add2 #fn (+ %1 %2)
-          double-first-plus-second #fn (+ % (+ %1 %2))]
-      (is (= 42 (const42)))
-      (is (= 42 (inc1 41)))
-      (is (= 42 (add2 10 32)))
-      (is (= 20 (double-first-plus-second 5 10)))))
-  (testing "higher-order builtins and record accessors"
-    (let [xs '(-1 2 3)
-          recs '({:score 10} {:score 20})]
-      (is (= '(0 3 4) (map #fn (+ % 1) xs)))
-      (is (= '(2 3) (filter #fn (> % 0) xs)))
-      (is (= 4 (fold #fn (+ %1 %2) 0 xs)))
-      (is (= '(11 21) (map #fn (+ (:score %) 1) recs)))))
-  (testing "refusals for nested #fn and invalid placeholders"
-    (refused? "nested #fn is not allowed"
-              "(def f #fn (+ % (#fn (+ % 1) 2)))")
-    (refused? "invalid #fn placeholder `%0`"
-              "(def f #fn (+ %0 1))")
-    (refused? "invalid #fn placeholder `%01`"
-              "(def f #fn (+ %01 1))")
-    (refused? "invalid #fn placeholder `%17`"
-              "(def f #fn (+ %17 1))")
-    (refused? "invalid #fn placeholder `%foo`"
-              "(def f #fn (+ %foo 1))")
-    (refused? "invalid #fn placeholder `%-1`"
-              "(def f #fn (+ %-1 1))")))

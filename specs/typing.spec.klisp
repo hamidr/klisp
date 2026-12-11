@@ -34,7 +34,7 @@
 (defn pair-fn [^int a ^text b] [a b])
 (defn swap-pair [p] [(snd p) (fst p)])
 (defn evens [xs] (filter (fn [x] (= 0 (% x 2))) xs))
-(defn add-ten [x] ((partial + 10) x))
+(defn add-ten [x] (+ 10 x))
 
 (defn sum-loop [n]
   (loop [i 0 acc 0]
@@ -109,17 +109,19 @@
   (refused? "recur" "(def f (fn [n] (loop [i 0] (if (= i n) 0 (recur 1 2)))))")
   (refused? "exit" "(def f (fn [n] (loop [i n] (recur (+ i 1)))))"))
 
-(deftest partial-typing-and-behavior
+(deftest unified-inline-type-annotations-and-legacy-refusals
   (is (= 15 (add-ten 5)))
   (is (= '(2 4) (evens '(1 2 3 4))))
-  (let [p (partial + 1)
-        f (fn [g] (g 2))]
-    (is (= 3 (f p))))
-  (let [partial (fn [x] (+ x 1))]
-    (is (= 2 (partial 1))))
-  (refused? "partial" "(def f (fn [] (partial str \"a\")))")
-  (refused? "partial" "(def f (fn [] partial))")
-  (refused? "partial" "(def f (fn [] (partial 1 2)))"))
+  (let [apply-int (fn ^int [^(fn [int] int) f ^int x] (f x))]
+    (is (= 42 (apply-int (fn [n] (+ n 1)) 41))))
+  (let [first-of (fn ^a [^a x ^a y] x)]
+    (is (= [1 "a"] [(first-of 1 2) (first-of "a" "b")])))
+  (let [apply-poly (fn ^a [^(fn [a] a) f ^a x] (f x))]
+    (is (= [42 "ok"] [(apply-poly (fn [n] (+ n 1)) 41) (apply-poly (fn [s] s) "ok")])))
+  (refused? "expected int or float, found a" "(def f (fn ^a [^a x ^a y] (+ x y)))")
+  (refused? "hinted ^a" "(def f (fn ^a [^a x ^b y] y))")
+  (refused? "partial" "(def f (fn [x] ((partial + 1) x)))")
+  (refused? "this literal is not supported" "(def f (fn [xs] (map #fn (+ % 1) xs)))"))
 
 (deftest records-and-polymorphism
   (is (= "a@b.test" (email-of {:email "a@b.test" :id 1})))

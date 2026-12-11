@@ -7,7 +7,7 @@
 2. Policy check for (amount=200, vip=true): approved=true, net_total=170
 3. Frontier command batch for `enrich_order`:
    - step 0: (fetch_profile "usr-42")
-4. Suspended `process_checkout` at `charge_card` (artifact=3669B, cache=243B)
+4. Suspended `process_checkout` at `charge_card` (artifact=3669B, cache=244B)
 5. Resumed from serialized outbox (payment succeeded) -> paid:9001
 6. Resumed from serialized outbox (payment failed, caught by recover) -> queued_retry:card_declined
 7. Rejected bad source of `broken_engine`: unknown symbol `missing_rate` (line 3, column 15)

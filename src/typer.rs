@@ -3,8 +3,8 @@ use crate::builtins::Builtin;
 #[cfg(feature = "modules")]
 use crate::ir::DefSigIr;
 use crate::ir::{
-    format_hint_ir, resolve_enum_into_arena, resolve_hint_into_arena, ExprId, ExprNode, HintId,
-    IrArena, LambdaId, PatId, PatNode, StrId,
+    format_hint_ir, resolve_enum_into_arena, ExprId, ExprNode, HintId, IrArena, LambdaId, PatId,
+    PatNode, StrId,
 };
 use crate::lower::TypeAliases;
 use crate::syntax::SymbolOrigin;
@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 mod exhaustiveness;
-#[cfg(feature = "modules")]
 mod module_scc;
 mod predicates;
 
@@ -24,6 +23,7 @@ use exhaustiveness::{
     check_match_arms_ir, is_exhaustive_on_ir, pat_binds_vars_ir, pat_needs_type_check_ir,
     type_matches_fail_shape_id,
 };
+use module_scc::resolve_inline_hint_ir;
 #[cfg(feature = "modules")]
 use module_scc::{scc_order_ir, sig_to_rigid_ir, sig_to_scheme_ir, SigSchemeBuild};
 use predicates::{
@@ -31,10 +31,8 @@ use predicates::{
 };
 use predicates::{clojure_hint, is_equatable_id, is_equatable_open_id};
 
-pub(crate) type PartialArities = BTreeMap<ExprId, u16>;
 pub(crate) type RecoverPatTypes = BTreeMap<PatId, crate::signature::BoundaryType>;
 pub(crate) type EffectfulLambdas = BTreeSet<LambdaId>;
-pub(crate) type EffectfulPartials = BTreeSet<ExprId>;
 
 #[derive(Debug)]
 pub(crate) struct TypeError {
@@ -54,6 +52,7 @@ impl TypeError {
         self
     }
 
+    #[cfg(feature = "modules")]
     fn with_def_opt(mut self, idx: Option<usize>) -> Self {
         if self.def_idx.is_none() {
             self.def_idx = idx;
@@ -74,10 +73,8 @@ pub(crate) struct Inferred {
     pub(crate) params: Vec<TypeId>,
     pub(crate) ret: TypeId,
     pub(crate) effects: EffectRowId,
-    pub(crate) partial_arities: BTreeMap<ExprId, u16>,
     pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
-    pub(crate) effectful_partials: BTreeSet<ExprId>,
     pub(crate) used_specialized_commands: Vec<String>,
 }
 
@@ -104,10 +101,8 @@ pub(crate) struct DefInferred {
 pub(crate) struct ModuleInferred {
     pub(crate) arena: TypeArena,
     pub(crate) defs: BTreeMap<Arc<str>, DefInferred>,
-    pub(crate) partial_arities: BTreeMap<ExprId, u16>,
     pub(crate) recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
     pub(crate) effectful_lambdas: BTreeSet<LambdaId>,
-    pub(crate) effectful_partials: BTreeSet<ExprId>,
     pub(crate) used_specialized_commands: Vec<String>,
 }
 
@@ -169,28 +164,6 @@ struct ClassConstraint {
     pos: Pos,
     want: Want,
     def_idx: Option<usize>,
-}
-
-struct PartialConstraint {
-    call_id: ExprId,
-    target_ty: TypeId,
-    target_pos: Pos,
-    bound_tys: Vec<TypeId>,
-    bound_pos: Vec<Pos>,
-    result_ty: TypeId,
-    pos: Pos,
-    def_idx: Option<usize>,
-}
-
-enum Constraint {
-    Class(ClassConstraint),
-    Partial(PartialConstraint),
-}
-
-#[derive(Clone, Copy)]
-enum EffectSite {
-    Lambda(LambdaId),
-    PartialCall(ExprId),
 }
 
 #[derive(Clone, Copy)]
@@ -307,13 +280,12 @@ struct Checker<'a, 'b, 'g> {
     defs: BTreeMap<StrId, Scheme>,
     #[cfg(feature = "modules")]
     sig_insts: Vec<SigInst>,
-    constraints: Vec<Constraint>,
+    constraints: Vec<ClassConstraint>,
     recur_targets: Vec<RecurTarget>,
-    partial_arities: BTreeMap<ExprId, u16>,
     cur_eff: EffectRowId,
     fn_try_used: Option<bool>,
     recover_pat_types: BTreeMap<PatId, crate::signature::BoundaryType>,
-    lambda_effs: Vec<(EffectSite, EffectRowId)>,
+    lambda_effs: Vec<(LambdaId, EffectRowId)>,
     closed_alias_memo: BTreeMap<StrId, TypeId>,
     current_def: Option<usize>,
     budget: Option<&'b mut crate::budget::CompileBudgetGuard<'g>>,
@@ -398,12 +370,6 @@ enum CallFinishKind {
     },
     Specialized {
         fn_ty: TypeId,
-        args_start: u32,
-        args_len: u32,
-        pos: Pos,
-    },
-    Partial {
-        call_id: ExprId,
         args_start: u32,
         args_len: u32,
         pos: Pos,
@@ -843,7 +809,6 @@ pub(crate) fn check_lambda_with_limits(
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
-        partial_arities: BTreeMap::new(),
         cur_eff: EffectRowId::PURE,
         fn_try_used: None,
         recover_pat_types: BTreeMap::new(),
@@ -878,7 +843,7 @@ pub(crate) fn check_lambda_with_limits(
     }
     c.settle()?;
     c.check_type_budget(root_pos)?;
-    let (effectful_lambdas, effectful_partials) = c.resolve_effectful_sites();
+    let effectful_lambdas = c.resolve_effectful_sites();
     let resolved = c.infer.resolve_id(ty);
     match c.infer.arena.node(resolved) {
         TypeNode::Fn {
@@ -906,10 +871,8 @@ pub(crate) fn check_lambda_with_limits(
                 params,
                 ret,
                 effects: eff,
-                partial_arities: c.partial_arities,
                 recover_pat_types: c.recover_pat_types,
                 effectful_lambdas,
-                effectful_partials,
                 used_specialized_commands: c.used_specialized_commands.into_iter().collect(),
             })
         }
@@ -920,33 +883,6 @@ pub(crate) fn check_lambda_with_limits(
             kind: crate::diag::DiagnosticKind::Type,
         }),
     }
-}
-
-#[cfg(all(test, feature = "modules"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_module_defs(
-    ir: &IrArena,
-    aliases: &TypeAliases,
-    defs: &[(Arc<str>, LambdaId)],
-    sigs: &BTreeMap<Arc<str>, DefSigIr>,
-    commands: &[crate::io::CommandSig],
-    pipe_sources: &[crate::io::CommandSig],
-    pure_fns: &[crate::io::CommandSig],
-) -> Result<ModuleInferred, TypeError> {
-    let mut none = crate::budget::CompileBudgetGuard::new(None);
-    check_module_defs_with_limits(
-        ir,
-        aliases,
-        defs,
-        sigs,
-        crate::types::TypeLimits::default(),
-        &mut none,
-        commands,
-        &[],
-        pipe_sources,
-        pure_fns,
-        None,
-    )
 }
 
 #[cfg(feature = "modules")]
@@ -998,7 +934,6 @@ pub(crate) fn check_module_defs_with_limits(
         sig_insts: Vec::new(),
         constraints: Vec::new(),
         recur_targets: Vec::new(),
-        partial_arities: BTreeMap::new(),
         cur_eff: EffectRowId::PURE,
         fn_try_used: None,
         recover_pat_types: BTreeMap::new(),
@@ -1167,7 +1102,7 @@ pub(crate) fn check_module_defs_with_limits(
             &mut final_schemes,
         )?;
     }
-    let (effectful_lambdas, effectful_partials) = c.resolve_effectful_sites();
+    let effectful_lambdas = c.resolve_effectful_sites();
     let mut out = BTreeMap::new();
     for (idx, (name, lam_id)) in defs.iter().enumerate() {
         let lam_pos = ir.lambda(*lam_id).pos;
@@ -1224,10 +1159,8 @@ pub(crate) fn check_module_defs_with_limits(
     Ok(ModuleInferred {
         arena: c.infer.arena,
         defs: out,
-        partial_arities: c.partial_arities,
         recover_pat_types: c.recover_pat_types,
         effectful_lambdas,
-        effectful_partials,
         used_specialized_commands: c.used_specialized_commands.into_iter().collect(),
     })
 }
@@ -1319,12 +1252,12 @@ impl Checker<'_, '_, '_> {
     }
 
     fn require(&mut self, ty: TypeId, pos: Pos, want: Want) {
-        self.constraints.push(Constraint::Class(ClassConstraint {
+        self.constraints.push(ClassConstraint {
             ty,
             pos,
             want,
             def_idx: self.current_def,
-        }));
+        });
     }
 
     fn scheme_free_vars(&mut self, scheme: &Scheme, out: &mut BTreeSet<u32>) {
@@ -1375,18 +1308,6 @@ impl Checker<'_, '_, '_> {
             for scheme in &def_schemes {
                 self.scheme_free_vars(scheme, &mut out);
             }
-        }
-        let mut partial_tys = Vec::new();
-        for c in &self.constraints {
-            if let Constraint::Partial(p) = c {
-                partial_tys.push(p.target_ty);
-                partial_tys.extend_from_slice(&p.bound_tys);
-                partial_tys.push(p.result_ty);
-            }
-        }
-        for t in partial_tys {
-            let rt = self.infer.resolve_id(t);
-            self.infer.arena.free_vars_id(rt, &mut out);
         }
         out
     }
@@ -1573,18 +1494,6 @@ impl Checker<'_, '_, '_> {
                 self.scheme_free_effect_vars(scheme, &mut out);
             }
         }
-        let mut partial_tys = Vec::new();
-        for c in &self.constraints {
-            if let Constraint::Partial(p) = c {
-                partial_tys.push(p.target_ty);
-                partial_tys.extend_from_slice(&p.bound_tys);
-                partial_tys.push(p.result_ty);
-            }
-        }
-        for t in partial_tys {
-            let rt = self.infer.resolve_id(t);
-            self.infer.arena.free_effect_vars_id(rt, &mut out);
-        }
         if self.cur_eff != EffectRowId::PURE {
             let cur = self.infer.resolve_effect_row_id(self.cur_eff);
             if let Some(t) = self.infer.arena.effect_row(cur).tail {
@@ -1730,16 +1639,11 @@ impl Checker<'_, '_, '_> {
 
         let tail = self.constraints.split_off(c_mark);
         let mut pending = Vec::new();
-        for c in tail {
-            match c {
-                Constraint::Partial(p) => self.constraints.push(Constraint::Partial(p)),
-                Constraint::Class(cl) => {
-                    let rt = self.infer.resolve_id(cl.ty);
-                    let mut c_vars = BTreeSet::new();
-                    self.infer.arena.free_vars_id(rt, &mut c_vars);
-                    pending.push((cl, rt, c_vars));
-                }
-            }
+        for cl in tail {
+            let rt = self.infer.resolve_id(cl.ty);
+            let mut c_vars = BTreeSet::new();
+            self.infer.arena.free_vars_id(rt, &mut c_vars);
+            pending.push((cl, rt, c_vars));
         }
         let mut allowed_open: BTreeSet<u32> = quantified.union(&env_vars).copied().collect();
         let mut captured = Vec::new();
@@ -1769,7 +1673,7 @@ impl Checker<'_, '_, '_> {
             }
         }
         for (cl, _, _) in pending {
-            self.constraints.push(Constraint::Class(cl));
+            self.constraints.push(cl);
         }
         Ok(Scheme {
             quantified,
@@ -1779,28 +1683,20 @@ impl Checker<'_, '_, '_> {
         })
     }
 
-    fn resolve_effectful_sites(&mut self) -> (BTreeSet<LambdaId>, BTreeSet<ExprId>) {
+    fn resolve_effectful_sites(&mut self) -> BTreeSet<LambdaId> {
         let mut lambdas = BTreeSet::new();
-        let mut partials = BTreeSet::new();
         let sites = std::mem::take(&mut self.lambda_effs);
-        for (site, eff) in sites {
+        for (id, eff) in sites {
             if eff == EffectRowId::PURE {
                 continue;
             }
             let resolved_id = self.infer.resolve_effect_row_id(eff);
             let row = self.infer.arena.effect_row(resolved_id);
             if row.io || !row.fails.is_empty() {
-                match site {
-                    EffectSite::Lambda(id) => {
-                        lambdas.insert(id);
-                    }
-                    EffectSite::PartialCall(id) => {
-                        partials.insert(id);
-                    }
-                }
+                lambdas.insert(id);
             }
         }
-        (lambdas, partials)
+        lambdas
     }
 
     #[cfg(feature = "modules")]
@@ -1813,16 +1709,7 @@ impl Checker<'_, '_, '_> {
         c_mark: usize,
         final_schemes: &mut [Option<Scheme>],
     ) -> Result<(), TypeError> {
-        let tail = self.constraints.split_off(c_mark);
-        let mut partials = Vec::new();
-        let mut classes = Vec::new();
-        for c in tail {
-            match c {
-                Constraint::Partial(p) => partials.push(p),
-                Constraint::Class(cl) => classes.push(cl),
-            }
-        }
-        self.settle_partials(partials)?;
+        let classes = self.constraints.split_off(c_mark);
 
         let mut scc_vars = BTreeSet::new();
         let mut resolved_tys = Vec::with_capacity(group_tys.len());
@@ -2061,33 +1948,7 @@ impl Checker<'_, '_, '_> {
         if all.is_empty() {
             return Ok(());
         }
-        if !all.iter().any(|c| matches!(c, Constraint::Partial(_))) {
-            let mut deferred = Vec::new();
-            for c in all {
-                if let Constraint::Class(cl) = c {
-                    if matches!(cl.want, Want::BoundaryRecord | Want::AnyCommandValue) {
-                        deferred.push(cl);
-                        continue;
-                    }
-                    self.settle_class(cl)?;
-                }
-            }
-            for cl in deferred {
-                self.settle_class(cl)?;
-            }
-            return Ok(());
-        }
-        let mut partials = Vec::new();
-        let mut classes = Vec::new();
-        for c in all {
-            match c {
-                Constraint::Partial(p) => partials.push(p),
-                Constraint::Class(cl) => classes.push(cl),
-            }
-        }
-        self.settle_partials(partials)?;
-        self.settle_classes(classes)?;
-        Ok(())
+        self.settle_classes(all)
     }
 
     fn settle_classes(&mut self, classes: Vec<ClassConstraint>) -> Result<(), TypeError> {
@@ -2101,117 +1962,6 @@ impl Checker<'_, '_, '_> {
         }
         for c in deferred {
             self.settle_class(c)?;
-        }
-        Ok(())
-    }
-
-    fn settle_partials(&mut self, mut pending: Vec<PartialConstraint>) -> Result<(), TypeError> {
-        while !pending.is_empty() {
-            let mut next = Vec::new();
-            let mut progress = false;
-            for pc in pending {
-                let target = self.infer.shallow_id(pc.target_ty);
-                let result = self.infer.shallow_id(pc.result_ty);
-                match (self.infer.arena.node(target), self.infer.arena.node(result)) {
-                    (
-                        TypeNode::Fn {
-                            start,
-                            args_len,
-                            eff,
-                        },
-                        _,
-                    ) => {
-                        let slice = self.infer.arena.type_slice(start, args_len + 1);
-                        let params = slice[..args_len as usize].to_vec();
-                        let ret = slice[args_len as usize];
-                        let inferred_res = self
-                            .apply_partial_target(
-                                pc.call_id,
-                                &params,
-                                ret,
-                                eff,
-                                &pc.bound_tys,
-                                &pc.bound_pos,
-                                pc.pos,
-                            )
-                            .map_err(|e| e.with_def_opt(pc.def_idx))?;
-                        self.expect(pc.result_ty, inferred_res, pc.pos)
-                            .map_err(|e| e.with_def_opt(pc.def_idx))?;
-                        progress = true;
-                    }
-                    (
-                        TypeNode::Var(_),
-                        TypeNode::Fn {
-                            start,
-                            args_len,
-                            eff,
-                        },
-                    ) => {
-                        if args_len == 0 {
-                            return Err(TypeError {
-                                msg: "`partial` result must take at least 1 argument; use `(fn [] ...)` for a 0-argument function".to_string(),
-                                pos: pc.pos,
-                                def_idx: pc.def_idx,
-                                kind: crate::diag::DiagnosticKind::Type,
-                            });
-                        }
-                        let remaining = u16::try_from(args_len).map_err(|_| TypeError {
-                            msg: "`partial` remaining arity exceeds maximum".to_string(),
-                            pos: pc.pos,
-                            def_idx: pc.def_idx,
-                            kind: crate::diag::DiagnosticKind::Type,
-                        })?;
-                        let slice = self.infer.arena.type_slice(start, args_len + 1);
-                        let rem_params = &slice[..args_len as usize];
-                        let ret = slice[args_len as usize];
-                        let mut full_params =
-                            Vec::with_capacity(pc.bound_tys.len() + rem_params.len());
-                        full_params.extend_from_slice(&pc.bound_tys);
-                        full_params.extend_from_slice(rem_params);
-                        let target_fn = self.infer.arena.intern_fn(&full_params, ret, eff);
-                        self.expect(pc.target_ty, target_fn, pc.pos)
-                            .map_err(|e| e.with_def_opt(pc.def_idx))?;
-                        self.partial_arities.insert(pc.call_id, remaining);
-                        progress = true;
-                    }
-                    (TypeNode::Var(_), TypeNode::Var(_)) => {
-                        next.push(pc);
-                    }
-                    (TypeNode::Var(_), _) => {
-                        let resolved = self.infer.resolve_id(result);
-                        return Err(TypeError {
-                            msg: format!(
-                                "`partial` returns a function, found {}",
-                                self.infer.arena.render_type_for_diagnostic(resolved)
-                            ),
-                            pos: pc.pos,
-                            def_idx: pc.def_idx,
-                            kind: crate::diag::DiagnosticKind::Type,
-                        });
-                    }
-                    (_, _) => {
-                        let resolved = self.infer.resolve_id(target);
-                        return Err(TypeError {
-                            msg: format!(
-                                "`partial` expects a function, found {}",
-                                self.infer.arena.render_type_for_diagnostic(resolved)
-                            ),
-                            pos: pc.target_pos,
-                            def_idx: pc.def_idx,
-                            kind: crate::diag::DiagnosticKind::Type,
-                        });
-                    }
-                }
-            }
-            if !progress {
-                return Err(TypeError {
-                    msg: "`partial` target arity cannot be inferred; add a type annotation or call site that fixes its arity".to_string(),
-                    pos: next[0].pos,
-                    def_idx: next[0].def_idx,
-                    kind: crate::diag::DiagnosticKind::Type,
-                });
-            }
-            pending = next;
         }
         Ok(())
     }
@@ -2340,20 +2090,22 @@ impl Checker<'_, '_, '_> {
         Ok(())
     }
 
-    fn resolve_hint(&mut self, hint: HintId) -> Result<TypeId, TypeError> {
-        let alias_ir = self.aliases.ir();
-        let resolved = self.aliases.resolved();
-        let (arena, mut alloc) = self.infer.split_arena_var_alloc();
+    fn resolve_hint(
+        &mut self,
+        hint: HintId,
+        skolems: &mut BTreeMap<StrId, (u32, TypeId)>,
+        rigid_effs: &mut BTreeMap<StrId, u32>,
+    ) -> Result<TypeId, TypeError> {
         let mut none = crate::budget::CompileBudgetGuard::new(None);
         let budget = self.budget.as_deref_mut().unwrap_or(&mut none);
-        resolve_hint_into_arena(
+        resolve_inline_hint_ir(
             self.ir,
-            alias_ir,
-            resolved,
+            self.aliases,
+            &mut self.infer,
             hint,
-            arena,
             &mut self.closed_alias_memo,
-            &mut || alloc.fresh_var(),
+            skolems,
+            rigid_effs,
             budget,
         )
         .map_err(|d| TypeError {
@@ -2362,6 +2114,48 @@ impl Checker<'_, '_, '_> {
             def_idx: None,
             kind: crate::diag::DiagnosticKind::Type,
         })
+    }
+
+    fn check_inline_rigid_escape(
+        &mut self,
+        skolems: &BTreeMap<StrId, (u32, TypeId)>,
+        rigid_effs: &BTreeMap<StrId, u32>,
+        pos: Pos,
+    ) -> Result<(), TypeError> {
+        let skolem_ids: BTreeSet<u32> = skolems.values().map(|&(id, _)| id).collect();
+        let eff_ids: BTreeSet<u32> = rigid_effs.values().copied().collect();
+        let slot_len = self.env.slots.len();
+        for i in 0..slot_len {
+            let ty = match self.env.slots[i] {
+                EnvSlot::Empty => continue,
+                EnvSlot::Mono(t) => t,
+                EnvSlot::Poly(pid) => self.env.polys[pid as usize].ty,
+            };
+            if let Some(escaped) = self.infer.contains_any_rigid_id(ty, &skolem_ids, &eff_ids) {
+                return Err(TypeError {
+                    msg: format!("rigid type variable `{escaped}` escaped its `fn` scope"),
+                    pos,
+                    def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
+                });
+            }
+        }
+        let target_tys: Vec<TypeId> = self
+            .recur_targets
+            .iter()
+            .flat_map(|t| t.param_types.iter().copied())
+            .collect();
+        for ty in target_tys {
+            if let Some(escaped) = self.infer.contains_any_rigid_id(ty, &skolem_ids, &eff_ids) {
+                return Err(TypeError {
+                    msg: format!("rigid type variable `{escaped}` escaped its `fn` scope"),
+                    pos,
+                    def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn resolve_enum(&mut self, enum_id: crate::ir::EnumId) -> Result<TypeId, TypeError> {
@@ -2971,7 +2765,7 @@ impl Checker<'_, '_, '_> {
                             args_start,
                             args_len,
                         } => {
-                            self.enter_call(id, args_start, args_len, pos, stack)?;
+                            self.enter_call(args_start, args_len, pos, stack)?;
                         }
                         ExprNode::List {
                             elems_start,
@@ -3729,16 +3523,17 @@ impl Checker<'_, '_, '_> {
                         self.expect(sig_check.sig_ret, ret, body_pos)?;
                         if body_eff != EffectRowId::PURE {
                             self.expect_effects(sig_check.sig_eff, body_eff, body_pos)?;
-                            self.lambda_effs
-                                .push((EffectSite::Lambda(state.lam_id), body_eff));
+                            self.lambda_effs.push((state.lam_id, body_eff));
                         }
                         vals.push((TypeId::UNIT, true));
                         continue;
                     }
+                    let mut fn_skolems: BTreeMap<StrId, (u32, TypeId)> = BTreeMap::new();
+                    let mut fn_rigid_effs: BTreeMap<StrId, u32> = BTreeMap::new();
                     let ir_params = self.ir.param_slice(lam.params_start, lam.params_len);
                     for (p, &t) in ir_params.iter().zip(&state.params) {
                         if let Some(h) = p.hint {
-                            let ht = self.resolve_hint(h)?;
+                            let ht = self.resolve_hint(h, &mut fn_skolems, &mut fn_rigid_effs)?;
                             let res = if let Some(budget) = self.budget.as_deref_mut() {
                                 self.infer.unify_id_with_budget(t, ht, budget)
                             } else {
@@ -3770,7 +3565,7 @@ impl Checker<'_, '_, '_> {
                         }
                     }
                     if let Some(h) = lam.ret_hint {
-                        let ht = self.resolve_hint(h)?;
+                        let ht = self.resolve_hint(h, &mut fn_skolems, &mut fn_rigid_effs)?;
                         let res = if let Some(budget) = self.budget.as_deref_mut() {
                             self.infer.unify_id_with_budget(ret, ht, budget)
                         } else {
@@ -3799,16 +3594,50 @@ impl Checker<'_, '_, '_> {
                             }
                         }
                     }
-                    let resolved_eff = if body_eff == EffectRowId::PURE {
-                        EffectRowId::PURE
-                    } else {
-                        let r = self.infer.resolve_effect_row_id(body_eff);
-                        if !self.infer.arena.effect_row(r).is_pure() {
-                            self.lambda_effs.push((EffectSite::Lambda(state.lam_id), r));
+                    let (final_params, final_ret, resolved_eff) = if !fn_skolems.is_empty()
+                        || !fn_rigid_effs.is_empty()
+                    {
+                        self.check_inline_rigid_escape(&fn_skolems, &fn_rigid_effs, lam.pos)?;
+                        let mut skolem_thaw: BTreeMap<u32, TypeId> = BTreeMap::new();
+                        for &(sid, _) in fn_skolems.values() {
+                            skolem_thaw.insert(sid, self.infer.fresh_id());
                         }
-                        r
+                        let mut eff_thaw: BTreeMap<u32, u32> = BTreeMap::new();
+                        for &eid in fn_rigid_effs.values() {
+                            eff_thaw.insert(eid, self.infer.fresh_effect_var());
+                        }
+                        let thawed_params: Vec<TypeId> = state
+                            .params
+                            .iter()
+                            .map(|&t| self.infer.thaw_skolems_id(t, &skolem_thaw, &eff_thaw))
+                            .collect();
+                        let thawed_ret = self.infer.thaw_skolems_id(ret, &skolem_thaw, &eff_thaw);
+                        let thawed_eff =
+                            self.infer
+                                .thaw_effect_row_id(body_eff, &skolem_thaw, &eff_thaw);
+                        if self.recur_targets.is_empty() {
+                            self.self_ty =
+                                self.infer
+                                    .thaw_skolems_id(self.self_ty, &skolem_thaw, &eff_thaw);
+                        }
+                        (thawed_params, thawed_ret, thawed_eff)
+                    } else {
+                        let r = if body_eff == EffectRowId::PURE {
+                            EffectRowId::PURE
+                        } else {
+                            self.infer.resolve_effect_row_id(body_eff)
+                        };
+                        (state.params, ret, r)
                     };
-                    let fn_ty = self.infer.arena.intern_fn(&state.params, ret, resolved_eff);
+                    if resolved_eff != EffectRowId::PURE
+                        && !self.infer.arena.effect_row(resolved_eff).is_pure()
+                    {
+                        self.lambda_effs.push((state.lam_id, resolved_eff));
+                    }
+                    let fn_ty = self
+                        .infer
+                        .arena
+                        .intern_fn(&final_params, final_ret, resolved_eff);
                     vals.push((fn_ty, true));
                 }
             }
@@ -4089,14 +3918,6 @@ impl Checker<'_, '_, '_> {
                     return Ok(ty);
                 }
             }
-        }
-        if name_str == "partial" {
-            return Err(TypeError {
-                msg: "`partial` can only be called directly as `(partial f arg1 ...)`".to_string(),
-                pos,
-                def_idx: None,
-                kind: crate::diag::DiagnosticKind::Type,
-            });
         }
         if let Some(b) = Builtin::from_name(name_str) {
             return Ok(self.builtin_scheme(b, pos));
@@ -4716,14 +4537,6 @@ impl Checker<'_, '_, '_> {
         self_def || module_def
     }
 
-    fn is_unshadowed_partial(&self, head: ExprId) -> bool {
-        matches!(
-            self.ir.expr(head),
-            ExprNode::Var(name, origin)
-                if self.ir.str(name) == "partial" && !self.is_shadowed_for(name, origin)
-        )
-    }
-
     fn direct_builtin(&self, head: ExprId) -> Option<Builtin> {
         let ExprNode::Var(name, origin) = self.ir.expr(head) else {
             return None;
@@ -4759,7 +4572,6 @@ impl Checker<'_, '_, '_> {
 
     fn enter_call(
         &mut self,
-        call_id: ExprId,
         args_start: u32,
         args_len: u32,
         pos: Pos,
@@ -4768,26 +4580,6 @@ impl Checker<'_, '_, '_> {
         let items = self.ir.expr_slice(args_start, args_len);
         let head = items[0];
         let tail = &items[1..];
-        if self.is_unshadowed_partial(head) {
-            if tail.len() < 2 {
-                return Err(TypeError {
-                    msg: "`partial` expects a function and at least one bound argument".to_string(),
-                    pos,
-                    def_idx: None,
-                    kind: crate::diag::DiagnosticKind::Type,
-                });
-            }
-            stack.push(ExprFrame::CallFinish(CallFinishKind::Partial {
-                call_id,
-                args_start,
-                args_len,
-                pos,
-            }));
-            for &a in tail.iter().rev() {
-                stack.push(ExprFrame::EnterExpr(a, false));
-            }
-            return Ok(());
-        }
         if let Some(spec_idx) = self.direct_specialized_command(head) {
             let spec = &self.specialized_commands[spec_idx];
             let literal_args: Vec<crate::io::LiteralArg> =
@@ -4964,62 +4756,6 @@ impl Checker<'_, '_, '_> {
         vals: &mut Vec<(TypeId, bool)>,
     ) -> Result<TypeId, TypeError> {
         match kind {
-            CallFinishKind::Partial {
-                call_id,
-                args_start,
-                args_len,
-                pos,
-            } => {
-                let n = args_len as usize - 1;
-                let start = vals.len() - n;
-                let arg_vals: Vec<(TypeId, bool)> = vals.drain(start..).collect();
-                let args = &self.ir.expr_slice(args_start, args_len)[1..];
-                let target_ty = arg_vals[0].0;
-                let bound_tys: Vec<TypeId> = arg_vals[1..].iter().map(|&(t, _)| t).collect();
-                let bound_pos: Vec<Pos> = args[1..].iter().map(|&a| self.ir.expr_pos(a)).collect();
-                let shallow_target = self.infer.shallow_id(target_ty);
-                match self.infer.arena.node(shallow_target) {
-                    TypeNode::Fn {
-                        start,
-                        args_len,
-                        eff,
-                    } => {
-                        let slice = self.infer.arena.type_slice(start, args_len + 1);
-                        let params = slice[..args_len as usize].to_vec();
-                        let ret = slice[args_len as usize];
-                        self.apply_partial_target(
-                            call_id, &params, ret, eff, &bound_tys, &bound_pos, pos,
-                        )
-                    }
-                    TypeNode::Var(_) => {
-                        let result_ty = self.infer.fresh_id();
-                        self.constraints
-                            .push(Constraint::Partial(PartialConstraint {
-                                call_id,
-                                target_ty,
-                                target_pos: self.ir.expr_pos(args[0]),
-                                bound_tys,
-                                bound_pos,
-                                result_ty,
-                                pos,
-                                def_idx: self.current_def,
-                            }));
-                        Ok(result_ty)
-                    }
-                    _ => {
-                        let resolved = self.infer.resolve_id(shallow_target);
-                        Err(TypeError {
-                            msg: format!(
-                                "`partial` expects a function, found {}",
-                                self.infer.arena.render_type_for_diagnostic(resolved)
-                            ),
-                            pos: self.ir.expr_pos(args[0]),
-                            def_idx: None,
-                            kind: crate::diag::DiagnosticKind::Type,
-                        })
-                    }
-                }
-            }
             CallFinishKind::Str {
                 args_start,
                 args_len,
@@ -5136,56 +4872,6 @@ impl Checker<'_, '_, '_> {
                 Ok(ret)
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn apply_partial_target(
-        &mut self,
-        call_id: ExprId,
-        params: &[TypeId],
-        ret: TypeId,
-        eff: EffectRowId,
-        bound_tys: &[TypeId],
-        bound_pos: &[Pos],
-        pos: Pos,
-    ) -> Result<TypeId, TypeError> {
-        let n = params.len();
-        let k = bound_tys.len();
-        if n < 2 {
-            return Err(TypeError {
-                msg: format!(
-                    "`partial` requires a function of at least 2 arguments, found {n}-argument function"
-                ),
-                pos,
-                def_idx: None,
-                kind: crate::diag::DiagnosticKind::Type,
-            });
-        }
-        if k >= n {
-            return Err(TypeError {
-                msg: format!(
-                    "`partial` bound {k} arguments for a {n}-argument function; must leave at least 1 argument"
-                ),
-                pos,
-                def_idx: None,
-                kind: crate::diag::DiagnosticKind::Type,
-            });
-        }
-        for ((&param, &found), &arg_pos) in params[..k].iter().zip(bound_tys).zip(bound_pos) {
-            self.expect(param, found, arg_pos)?;
-        }
-        let remaining = u16::try_from(n - k).map_err(|_| TypeError {
-            msg: "`partial` remaining arity exceeds maximum".to_string(),
-            pos,
-            def_idx: None,
-            kind: crate::diag::DiagnosticKind::Type,
-        })?;
-        self.partial_arities.insert(call_id, remaining);
-        if eff != EffectRowId::PURE {
-            self.lambda_effs
-                .push((EffectSite::PartialCall(call_id), eff));
-        }
-        Ok(self.infer.arena.intern_fn(&params[k..], ret, eff))
     }
 
     fn union_effects(
@@ -5386,7 +5072,6 @@ mod tests {
             sig_insts: Vec::new(),
             constraints: Vec::new(),
             recur_targets: Vec::new(),
-            partial_arities: BTreeMap::new(),
             cur_eff: EffectRowId::PURE,
             fn_try_used: None,
             recover_pat_types: BTreeMap::new(),
