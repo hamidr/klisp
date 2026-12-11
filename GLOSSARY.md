@@ -42,3 +42,18 @@ _Avoid_: mock, fake
 The pipe or IO action a combinator transforms; the value a chain carries from
 one step to the next. Plain lists have no subject.
 _Avoid_: target, receiver, input
+
+**Lazy expression**:
+A pure expression written as `'expr` whose value is computed at most once, the first
+time something needs it, and is indistinguishable from computing it eagerly.
+_Avoid_: thunk, promise, delay
+
+**Force**:
+To compute a lazy expression's value because something needs it; a host never
+receives an unforced lazy expression.
+_Avoid_: evaluate, realize, unwrap
+
+**Eager script**:
+A script that contains no lazy expression anywhere; it must run as fast as if lazy
+expressions did not exist in the language.
+_Avoid_: strict script, non-lazy script
