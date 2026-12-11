@@ -1,7 +1,7 @@
 ---
 id: ADR-045
 title: Compile-time literal-specialized host command signatures
-status: implementing
+status: implemented
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Allow Dialect host commands to resolve per-call-site CommandSig from compile-time literal arguments
@@ -157,7 +157,7 @@ host-side AST rewriting.
 - [x] T2 Integrate specialized command call-site resolution, validation, and bytecode emission in `typer.rs`, `bytecode.rs`, `lib.rs`, and `module.rs` with unit tests (after: T1)
 - [x] T3 Add optional `:specialized_commands` artifact serialization, `ArtifactFallbackInfo` field, and capability validation in `from_artifact_text_with_dialect` and `recompile_artifact_with` with unit tests (after: T2)
 - [x] T4 Update `docs/guide/rust-api.md` for `Dialect::specialized_command` and artifact capability validation (after: T3)
-- [ ] G1 Verify multi-site specialization, `LiteralArg::Dynamic`, `DiagnosticKind::Host`, and direct-call-only tests pass (after: T2)
-- [ ] G2 Verify `CommandSig` validation, runtime `Command` dispatch, `is_reserved_name`, and `free_symbols` tests pass (after: T2)
-- [ ] G3 Verify artifact round-trip and `recompile_artifact_with` capability tests pass (after: T3)
-- [ ] G4 Verify full test suites (`--all-features`, `--no-default-features`, `klisp-lazyflow`, `klisp-capi`), clippy, and fmt pass (after: T4)
+- [x] G1 Verify multi-site specialization, `LiteralArg::Dynamic`, `DiagnosticKind::Host`, and direct-call-only tests pass (after: T2)
+- [x] G2 Verify `CommandSig` validation, runtime `Command` dispatch, `is_reserved_name`, and `free_symbols` tests pass (after: T2)
+- [x] G3 Verify artifact round-trip and `recompile_artifact_with` capability tests pass (after: T3)
+- [x] G4 Verify full test suites (`--all-features`, `--no-default-features`, `klisp-lazyflow`, `klisp-capi`), clippy, and fmt pass (after: T4)
