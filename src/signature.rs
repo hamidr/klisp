@@ -504,7 +504,7 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
         | Value::Text(_)
         | Value::Unit
         | Value::Option(None) => true,
-        Value::Char(_) | Value::Func(_) => false,
+        Value::Char(_) | Value::Func(_) | Value::Lazy(_) => false,
         Value::Pipe(_) => false,
         _ => is_boundary_value_compound(v),
     }
@@ -558,7 +558,7 @@ fn is_boundary_value_compound(v: &Value) -> bool {
                     walk.enter(payload);
                 }
             }
-            Value::Char(_) | Value::Func(_) => return false,
+            Value::Char(_) | Value::Func(_) | Value::Lazy(_) => return false,
             Value::Pipe(_) => return false,
         }
     }

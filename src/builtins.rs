@@ -246,6 +246,77 @@ fn equal(a: &Value, b: &Value) -> bool {
     }
 }
 
+#[inline]
+fn is_simple_eq_scalar(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Char(_)
+            | Value::Text(_)
+            | Value::Unit
+            | Value::Option(None)
+    )
+}
+
+pub(crate) fn first_lazy_strict_arg(b: Builtin, args: &[Value]) -> Option<usize> {
+    match b {
+        Builtin::Some | Builtin::PipeEmpty | Builtin::PipeOnce | Builtin::Eq | Builtin::Ne => None,
+        Builtin::Cons => args
+            .get(1)
+            .filter(|v| matches!(v, Value::Lazy(_)))
+            .map(|_| 1),
+        Builtin::GetOr => [0usize, 1]
+            .into_iter()
+            .find(|&i| args.get(i).is_some_and(|v| matches!(v, Value::Lazy(_)))),
+        Builtin::Assoc => {
+            if args.first().is_some_and(|v| matches!(v, Value::Lazy(_))) {
+                return Some(0);
+            }
+            (1..args.len())
+                .step_by(2)
+                .find(|&i| matches!(args[i], Value::Lazy(_)))
+        }
+        Builtin::Update => [0usize, 1]
+            .into_iter()
+            .find(|&i| args.get(i).is_some_and(|v| matches!(v, Value::Lazy(_)))),
+        Builtin::UpdateOr => [0usize, 1]
+            .into_iter()
+            .find(|&i| args.get(i).is_some_and(|v| matches!(v, Value::Lazy(_)))),
+        Builtin::Map | Builtin::Filter => {
+            if args.get(1).is_some_and(|v| matches!(v, Value::Lazy(_))) {
+                return Some(1);
+            }
+            if let Some(Value::List(l)) = args.get(1) {
+                if !l.is_empty() && args.first().is_some_and(|v| matches!(v, Value::Lazy(_))) {
+                    return Some(0);
+                }
+            }
+            None
+        }
+        Builtin::Fold => {
+            if args.get(2).is_some_and(|v| matches!(v, Value::Lazy(_))) {
+                return Some(2);
+            }
+            if let Some(Value::List(l)) = args.get(2) {
+                if !l.is_empty() && args.first().is_some_and(|v| matches!(v, Value::Lazy(_))) {
+                    return Some(0);
+                }
+            }
+            None
+        }
+        Builtin::PipeIterate | Builtin::PipeUnfold => args
+            .get(1)
+            .filter(|v| matches!(v, Value::Lazy(_)))
+            .map(|_| 1),
+        Builtin::PipeScan | Builtin::PipeFold => [0usize, 2]
+            .into_iter()
+            .find(|&i| args.get(i).is_some_and(|v| matches!(v, Value::Lazy(_)))),
+        _ => args.iter().position(|v| matches!(v, Value::Lazy(_))),
+    }
+}
+
 impl Machine<'_, '_> {
     #[inline]
     pub(crate) fn try_builtin_slice(
@@ -256,11 +327,20 @@ impl Machine<'_, '_> {
     ) -> Option<Result<Value, Stop>> {
         let res = match b {
             Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div | Builtin::Rem => {
-                arithmetic(b, args, pos)
+                match args {
+                    [Value::Int(_), Value::Int(_)] | [Value::Float(_), Value::Float(_)] => {
+                        arithmetic(b, args, pos)
+                    }
+                    _ if args.iter().any(|v| matches!(v, Value::Lazy(_))) => return None,
+                    _ => arithmetic(b, args, pos),
+                }
             }
             Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge => {
                 let ord = args[0].compare(&args[1]);
                 let Some(ord) = ord else {
+                    if matches!(args[0], Value::Lazy(_)) || matches!(args[1], Value::Lazy(_)) {
+                        return None;
+                    }
                     return Some(body_error("values are not comparable", pos));
                 };
                 Ok(Value::Bool(match b {
@@ -270,10 +350,23 @@ impl Machine<'_, '_> {
                     _ => ord.is_ge(),
                 }))
             }
-            Builtin::Eq => Ok(Value::Bool(equal(&args[0], &args[1]))),
-            Builtin::Ne => Ok(Value::Bool(!equal(&args[0], &args[1]))),
+            Builtin::Eq => {
+                if is_simple_eq_scalar(&args[0]) && is_simple_eq_scalar(&args[1]) {
+                    Ok(Value::Bool(equal(&args[0], &args[1])))
+                } else {
+                    return None;
+                }
+            }
+            Builtin::Ne => {
+                if is_simple_eq_scalar(&args[0]) && is_simple_eq_scalar(&args[1]) {
+                    Ok(Value::Bool(!equal(&args[0], &args[1])))
+                } else {
+                    return None;
+                }
+            }
             Builtin::Not => match args {
                 [Value::Bool(x)] => Ok(Value::Bool(!x)),
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not a bool", pos),
             },
             Builtin::Car => match args {
@@ -284,18 +377,27 @@ impl Machine<'_, '_> {
                     },
                     None => Ok(Value::nil()),
                 },
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not a list", pos),
             },
-            Builtin::IsNil => Ok(Value::Bool(matches!(args[0], Value::Option(None)))),
+            Builtin::IsNil => {
+                if matches!(args[0], Value::Lazy(_)) {
+                    return None;
+                }
+                Ok(Value::Bool(matches!(args[0], Value::Option(None))))
+            }
             Builtin::ToFloat => match args {
                 [Value::Int(n)] => Ok(Value::Float(*n as f64)),
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not an int", pos),
             },
             Builtin::GetOr => match args {
                 [Value::Map(m), key, default] => match key.key() {
                     Some(key) => Ok(m.get(&key).cloned().unwrap_or_else(|| default.clone())),
+                    None if matches!(key, Value::Lazy(_)) => return None,
                     None => body_error("map key is not a scalar", pos),
                 },
+                [Value::Lazy(_), _, _] => return None,
                 _ => body_error("arguments are not a map, a key and a default", pos),
             },
             Builtin::Get => match args {
@@ -307,41 +409,61 @@ impl Machine<'_, '_> {
                         },
                         None => Ok(Value::nil()),
                     },
+                    None if matches!(key, Value::Lazy(_)) => return None,
                     None => body_error("map key is not a scalar", pos),
                 },
+                [Value::Lazy(_), _] => return None,
                 _ => body_error("arguments are not a map and a key", pos),
             },
             Builtin::HasKey => match args {
                 [Value::Map(m), key] => match key.key() {
                     Some(key) => Ok(Value::Bool(m.contains_key(&key))),
+                    None if matches!(key, Value::Lazy(_)) => return None,
                     None => body_error("map key is not a scalar", pos),
                 },
+                [Value::Lazy(_), _] => return None,
                 _ => body_error("arguments are not a map and a key", pos),
             },
             Builtin::MapLen => match args {
                 [Value::Map(m)] => Ok(Value::Int(m.len() as i64)),
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not a map", pos),
             },
             Builtin::Contains => match args {
                 [Value::Set(s), member] => match member.key() {
                     Some(key) => Ok(Value::Bool(s.contains(&key))),
+                    None if matches!(member, Value::Lazy(_)) => return None,
                     None => body_error("set member is not a scalar", pos),
                 },
+                [Value::Lazy(_), _] => return None,
                 _ => body_error("arguments are not a set and a member", pos),
             },
             Builtin::SetLen => match args {
                 [Value::Set(s)] => Ok(Value::Int(s.len() as i64)),
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not a set", pos),
             },
             Builtin::Fst => match args {
                 [Value::Tuple(items)] if items.len() == 2 => Ok(items[0].clone()),
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not a 2-tuple", pos),
             },
             Builtin::Snd => match args {
                 [Value::Tuple(items)] if items.len() == 2 => Ok(items[1].clone()),
+                [Value::Lazy(_)] => return None,
                 _ => body_error("argument is not a 2-tuple", pos),
             },
-            Builtin::Str => self.str_of(args, pos),
+            Builtin::Str => {
+                if args.iter().any(|v| matches!(v, Value::Lazy(_))) {
+                    return None;
+                }
+                if let [Value::List(l)] = args {
+                    if l.as_slice().iter().any(|v| matches!(v, Value::Lazy(_))) {
+                        return None;
+                    }
+                }
+                self.str_of(args, pos)
+            }
             _ => return None,
         };
         Some(res)
@@ -906,13 +1028,37 @@ impl Machine<'_, '_> {
         self.alloc_values(l.len().saturating_mul(2))?;
         let mut out = OrdMap::new();
         for item in l.as_slice() {
-            let Value::Tuple(pair) = item else {
+            let owned_entry;
+            let entry_ref = match item {
+                Value::Lazy(lazy) => {
+                    let guard = lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*guard {
+                        crate::value::LazyState::Evaluated(v) => {
+                            owned_entry = v.clone();
+                            &owned_entry
+                        }
+                        _ => return body_error("list element is not a 2-tuple", pos),
+                    }
+                }
+                other => other,
+            };
+            let Value::Tuple(pair) = entry_ref else {
                 return body_error("list element is not a 2-tuple", pos);
             };
             if pair.len() != 2 {
                 return body_error("list element is not a 2-tuple", pos);
             }
-            let Some(key) = pair[0].key() else {
+            let key_opt = match &pair[0] {
+                Value::Lazy(lazy) => {
+                    let guard = lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+                    match &*guard {
+                        crate::value::LazyState::Evaluated(v) => v.key(),
+                        _ => None,
+                    }
+                }
+                other => other.key(),
+            };
+            let Some(key) = key_opt else {
                 return body_error("map key is not a scalar", pos);
             };
             out.insert(key, pair[1].clone());

@@ -1954,7 +1954,6 @@ impl TypeArena {
         self.render_type_with_limit(root, DIAGNOSTIC_TYPE_MAX_CHARS)
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn render_effect_row_for_diagnostic(&self, id: EffectRowId) -> String {
         self.render_tasks(ArenaFmtTask::Effect(id), Some(DIAGNOSTIC_TYPE_MAX_CHARS))
     }
@@ -5631,7 +5630,6 @@ impl Infer {
         }
     }
 
-    #[cfg(feature = "modules")]
     pub(crate) fn check_effect_subset_id(
         &mut self,
         found_id: EffectRowId,

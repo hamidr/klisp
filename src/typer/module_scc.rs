@@ -777,6 +777,9 @@ fn collect_free_refs_ir(
                     stack.push(Task::ExitScope);
                     stack.push(Task::Expr(lam.body));
                 }
+                ExprNode::Lazy(inner) => {
+                    stack.push(Task::Expr(inner));
+                }
                 _ => {}
             },
         }

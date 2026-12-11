@@ -1190,11 +1190,7 @@ impl<'s> TokenScan<'s> {
                 run.push((idx, pos));
             }
         }
-        if self.peek().is_none_or(is_token_boundary) {
-            return run;
-        }
-        self.skip_while(|c| !is_token_boundary(c));
-        Vec::new()
+        run
     }
 }
 

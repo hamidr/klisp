@@ -517,6 +517,7 @@ impl fmt::Display for OldDisplay<'_> {
             },
             Value::Func(func) => write!(f, "{func:?}"),
             Value::Pipe(_) => f.write_str("#<pipe>"),
+            Value::Lazy(_) => f.write_str("#<lazy>"),
         }
     }
 }
@@ -549,6 +550,7 @@ impl fmt::Debug for Old<'_> {
             Value::Variant(v) => f.debug_tuple("Variant").field(&OldVariant(v)).finish(),
             Value::Func(func) => f.debug_tuple("Func").field(func).finish(),
             Value::Pipe(p) => f.debug_tuple("Pipe").field(p).finish(),
+            Value::Lazy(_) => f.write_str("Lazy"),
         }
     }
 }
@@ -699,6 +701,7 @@ fn old_write_value(out: &mut String, v: &Value) {
         }
         Value::Func(_) => out.push_str("nil"),
         Value::Pipe(_) => out.push_str("nil"),
+        Value::Lazy(_) => out.push_str("nil"),
     }
 }
 

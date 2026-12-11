@@ -557,13 +557,21 @@ fn write_op(out: &mut String, op: &Op) {
             chunk_id,
             capture_slots,
             move_captures,
+        }
+        | Op::MakeLazy {
+            chunk_id,
+            capture_slots,
+            move_captures,
         } => {
+            let is_lazy = matches!(op, Op::MakeLazy { .. });
             let has_moves = move_captures.iter().any(|&m| m);
-            if has_moves {
-                out.push_str("[\"closure_move\" ");
-            } else {
-                out.push_str("[\"closure\" ");
-            }
+            let tag = match (is_lazy, has_moves) {
+                (false, false) => "[\"closure\" ",
+                (false, true) => "[\"closure_move\" ",
+                (true, false) => "[\"lazy\" ",
+                (true, true) => "[\"lazy_move\" ",
+            };
+            out.push_str(tag);
             out.push_str(&chunk_id.to_string());
             out.push_str(" [");
             for (i, s) in capture_slots.iter().enumerate() {
@@ -1119,6 +1127,12 @@ fn write_call_frame(out: &mut String, frame: &CallFrame) {
             out.push(' ');
             out.push_str(&pos.col.to_string());
             out.push_str("]]");
+        }
+        CallFrame::ForceThunk { .. }
+        | CallFrame::EqLoop { .. }
+        | CallFrame::DeepForce { .. }
+        | CallFrame::PendingInlineCall { .. } => {
+            unreachable!("pure lazy continuation frame cannot suspend on IO")
         }
     }
 }
@@ -3020,7 +3034,7 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
             }],
         ) => Ok(Op::LoadPipeSource(Arc::from(decode_esc(s)?))),
         (
-            "closure",
+            "closure" | "lazy",
             [_, cid, Node {
                 kind: NodeKind::Vector(slots, _),
                 ..
@@ -3032,14 +3046,22 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 capture_slots.push(decode_u16(s)?);
             }
             let move_captures = vec![false; capture_slots.len()];
-            Ok(Op::MakeClosure {
-                chunk_id,
-                capture_slots,
-                move_captures,
-            })
+            if *tag == "lazy" {
+                Ok(Op::MakeLazy {
+                    chunk_id,
+                    capture_slots,
+                    move_captures,
+                })
+            } else {
+                Ok(Op::MakeClosure {
+                    chunk_id,
+                    capture_slots,
+                    move_captures,
+                })
+            }
         }
         (
-            "closure_move",
+            "closure_move" | "lazy_move",
             [_, cid, Node {
                 kind: NodeKind::Vector(slots, _),
                 ..
@@ -3069,11 +3091,19 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                     }
                 }
             }
-            Ok(Op::MakeClosure {
-                chunk_id,
-                capture_slots,
-                move_captures,
-            })
+            if *tag == "lazy_move" {
+                Ok(Op::MakeLazy {
+                    chunk_id,
+                    capture_slots,
+                    move_captures,
+                })
+            } else {
+                Ok(Op::MakeClosure {
+                    chunk_id,
+                    capture_slots,
+                    move_captures,
+                })
+            }
         }
         ("list", [_, n]) => Ok(Op::MakeList(decode_u16(n)?)),
         ("tuple", [_, n]) => Ok(Op::MakeTuple(decode_u16(n)?)),
@@ -3526,11 +3556,24 @@ fn verify_chunks(
                     chunk_id,
                     capture_slots,
                     move_captures,
+                }
+                | Op::MakeLazy {
+                    chunk_id,
+                    capture_slots,
+                    move_captures,
                 } => {
                     if *chunk_id >= num_chunks {
                         return Err(ArtifactError::InvalidFormat(
                             "closure chunk id out of bounds".to_string(),
                         ));
+                    }
+                    if matches!(op, Op::MakeLazy { .. }) {
+                        let target = &chunks[*chunk_id as usize];
+                        if target.params_count != 0 || target.has_effects {
+                            return Err(ArtifactError::InvalidFormat(
+                                "lazy thunk chunk must be zero-arg and pure".to_string(),
+                            ));
+                        }
                     }
                     if capture_slots.len() != move_captures.len() {
                         return Err(ArtifactError::InvalidFormat(
@@ -3613,7 +3656,8 @@ fn verify_chunk_stack(chunk: &Chunk) -> Result<(), ArtifactError> {
             | Op::MoveLocal(_)
             | Op::LoadGlobal(_)
             | Op::LoadBuiltin(_)
-            | Op::MakeClosure { .. } => {
+            | Op::MakeClosure { .. }
+            | Op::MakeLazy { .. } => {
                 height += 1;
             }
             Op::LoadCommand(_) => {

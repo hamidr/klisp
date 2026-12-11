@@ -115,6 +115,7 @@ fn display_level<'a>(
         Value::Option(None) => return f.write_str("nil"),
         Value::Func(func) => return write!(f, "{func:?}"),
         Value::Pipe(_) => return f.write_str("#<pipe>"),
+        Value::Lazy(_) => return f.write_str("#<lazy>"),
         Value::Variant(variant) if variant.payload.is_none() => {
             return write!(f, "{}/{}", variant.enum_name, variant.tag);
         }
@@ -392,6 +393,7 @@ fn value_shape(value: &Value) -> Shape<'_> {
         Value::Variant(variant) => tuple("Variant", Node::Variant(variant)),
         Value::Func(func) => leaf("Func", Leaf::Func(func)),
         Value::Pipe(pipe) => leaf("Pipe", Leaf::Pipe(pipe)),
+        Value::Lazy(_) => unit("Lazy"),
     }
 }
 

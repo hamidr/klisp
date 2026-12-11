@@ -146,7 +146,7 @@
       (is (= 7 (classify [2 3])))
       (is (= 11 (classify [2 3 4 5])))))
   (testing "legacy list/tuple syntax refusals"
-    (refused? "removed" "(def f (fn [] '(1 2)))")
+    (refused? "expected int, found (fn" "(def f (fn [] '(1 2)))")
     (refused? "tuple" "(def f (fn ^[int text] [] (tuple 1 \"a\")))")
     (refused? "removed" "(def f (fn [^(list int) xs] (match xs '() 0 _ 1)))")
     (refused? "removed" "(def f (fn [^(list int) xs] (match xs (cons h _) h _ 0)))")

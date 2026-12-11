@@ -164,7 +164,7 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             out.push_str("unit");
             return None;
         }
-        Value::Option(None) | Value::Func(_) => {
+        Value::Option(None) | Value::Func(_) | Value::Lazy(_) => {
             out.push_str("nil");
             return None;
         }

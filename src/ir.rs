@@ -289,6 +289,7 @@ pub(crate) enum ExprNode {
         payload: Option<ExprId>,
     },
     Lambda(LambdaId),
+    Lazy(ExprId),
 }
 
 const _: () = assert!(std::mem::size_of::<ExprNode>() <= 24);

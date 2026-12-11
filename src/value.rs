@@ -1138,6 +1138,41 @@ pub struct VariantVal {
     pub payload: Option<Value>,
 }
 
+#[derive(Debug)]
+pub(crate) enum LazyState {
+    Unevaluated(Func),
+    Evaluating(Func),
+    Evaluated(Value),
+}
+
+/// Shared memoized thunk cell backing [`Value::Lazy`].
+#[derive(Clone)]
+pub struct LazyVal(pub(crate) Arc<std::sync::Mutex<LazyState>>);
+
+impl LazyVal {
+    pub(crate) fn new(thunk: Func) -> Self {
+        LazyVal(Arc::new(std::sync::Mutex::new(LazyState::Unevaluated(
+            thunk,
+        ))))
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for LazyVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LazyVal")
+    }
+}
+
+impl PartialEq for LazyVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
 /// A runtime value passed into, computed by, or returned from a klisp function.
 ///
 /// `Value` implements `Drop` so that dropping a value nested arbitrarily deep
@@ -1186,6 +1221,8 @@ pub enum Value {
     Variant(Arc<VariantVal>),
     Func(Func),
     Pipe(Pipe),
+    /// Deferred pure memoized expression (`'expr`), transparently forced on strict use.
+    Lazy(LazyVal),
 }
 
 impl Value {
@@ -1345,6 +1382,7 @@ impl Value {
             Value::Variant(_) => "variant",
             Value::Func(_) => "function",
             Value::Pipe(_) => "pipe",
+            Value::Lazy(_) => "lazy",
         }
     }
 
@@ -1441,6 +1479,7 @@ impl Value {
                 | Value::Unit
                 | Value::Option(None)
                 | Value::Func(_)
+                | Value::Lazy(_)
         )
     }
 
@@ -1571,6 +1610,7 @@ impl Value {
             Value::Map(map) => !map.is_empty(),
             Value::Option(Some(inner)) => Arc::strong_count(inner) == 1,
             Value::Pipe(pipe) => Arc::strong_count(&pipe.0) == 1,
+            Value::Lazy(lazy) => Arc::strong_count(&lazy.0) == 1,
             _ => false,
         }
     }
@@ -1604,6 +1644,19 @@ impl Value {
                 .filter(|payload| !payload.holds_no_values())
                 .map(Orphans::Value),
             Value::Pipe(pipe) => Arc::get_mut(&mut pipe.0).and_then(PipeVal::take_parts),
+            Value::Lazy(lazy) => Arc::get_mut(&mut lazy.0).and_then(|mutex| {
+                let state = mutex.get_mut().unwrap_or_else(|e| e.into_inner());
+                match std::mem::replace(state, LazyState::Evaluated(Value::Unit)) {
+                    LazyState::Unevaluated(Func(Callable::Closure { mut captures, .. }))
+                    | LazyState::Evaluating(Func(Callable::Closure { mut captures, .. })) => {
+                        unique_items(&mut captures)
+                    }
+                    LazyState::Evaluated(val) if !val.holds_no_values() => {
+                        Some(Orphans::Value(val))
+                    }
+                    _ => None,
+                }
+            }),
             _ => None,
         }
     }
@@ -1813,7 +1866,9 @@ impl Value {
                         }
                     },
                     Value::Pipe(pipe) => outputs.push(folder.pipe(pipe)?),
-                    Value::Char(_) | Value::Func(_) => outputs.push(folder.other(val)?),
+                    Value::Char(_) | Value::Func(_) | Value::Lazy(_) => {
+                        outputs.push(folder.other(val)?)
+                    }
                 },
                 Event::Exit(exit) => {
                     let out = match exit {

@@ -81,6 +81,11 @@ pub(crate) enum Op {
         capture_slots: Vec<u16>,
         move_captures: Vec<bool>,
     },
+    MakeLazy {
+        chunk_id: u32,
+        capture_slots: Vec<u16>,
+        move_captures: Vec<bool>,
+    },
     MakeList(u16),
     MakeTuple(u16),
     MakeSet(u16),
@@ -231,9 +236,9 @@ pub(crate) fn compile_functions_with_sources(
             Some(s) => d.with_source(s),
             None => d,
         };
-        let mut chunk = compile_lambda(
+        let mut chunk = compile_chunk(
             ir,
-            lam_id,
+            PendingBody::Lambda(lam_id),
             &[],
             &globals,
             recover_pat_types,
@@ -250,9 +255,9 @@ pub(crate) fn compile_functions_with_sources(
         chunk.source = source.clone();
         chunks[idx] = chunk;
         while let Some(pending) = pending_lambdas.pop_front() {
-            let compiled = compile_lambda(
+            let compiled = compile_chunk(
                 ir,
-                pending.lam_id,
+                pending.body,
                 &pending.captures,
                 &globals,
                 recover_pat_types,
@@ -503,7 +508,7 @@ fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
             match op {
                 Op::StoreLocal(s) => lin &= !(1u64 << (*s & 63)),
                 Op::LoadLocal(s) | Op::MoveLocal(s) => lin |= 1u64 << (*s & 63),
-                Op::MakeClosure { capture_slots, .. } => {
+                Op::MakeClosure { capture_slots, .. } | Op::MakeLazy { capture_slots, .. } => {
                     for &s in capture_slots {
                         lin |= 1u64 << (s & 63);
                     }
@@ -529,6 +534,11 @@ fn optimize_last_use_moves_u64(chunk: &mut Chunk) {
                 }
             }
             Op::MakeClosure {
+                capture_slots,
+                move_captures,
+                ..
+            }
+            | Op::MakeLazy {
                 capture_slots,
                 move_captures,
                 ..
@@ -580,7 +590,7 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
             match op {
                 Op::StoreLocal(s) => bit_clear(&mut scratch_in, *s),
                 Op::LoadLocal(s) | Op::MoveLocal(s) => bit_set(&mut scratch_in, *s),
-                Op::MakeClosure { capture_slots, .. } => {
+                Op::MakeClosure { capture_slots, .. } | Op::MakeLazy { capture_slots, .. } => {
                     for &s in capture_slots {
                         bit_set(&mut scratch_in, s);
                     }
@@ -609,6 +619,11 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
                 capture_slots,
                 move_captures,
                 ..
+            }
+            | Op::MakeLazy {
+                capture_slots,
+                move_captures,
+                ..
             } => {
                 move_captures.resize(capture_slots.len(), false);
                 for (i, &s) in capture_slots.iter().enumerate() {
@@ -621,9 +636,14 @@ fn optimize_last_use_moves(chunk: &mut Chunk) {
     }
 }
 
+enum PendingBody {
+    Lambda(LambdaId),
+    Thunk { body: ExprId, pos: Pos },
+}
+
 struct PendingLambda {
     chunk_id: u32,
-    lam_id: LambdaId,
+    body: PendingBody,
     captures: Vec<(StrId, SymbolOrigin)>,
 }
 
@@ -861,9 +881,9 @@ struct Compiler<'a> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_lambda(
+fn compile_chunk(
     ir: &IrArena,
-    lam_id: LambdaId,
+    body: PendingBody,
     captures: &[(StrId, SymbolOrigin)],
     globals: &BTreeMap<StrId, u32>,
     recover_pat_types: &RecoverPatTypes,
@@ -899,33 +919,52 @@ fn compile_lambda(
         const_vals: Vec::new(),
     };
     c.bump_locals_gen();
-    let lambda = ir.lambda(lam_id);
-    for &(cap, origin) in captures {
-        let slot = c.alloc_slot(lambda.pos);
-        c.push_local(cap, origin, slot);
-    }
-    let params = ir.param_slice(lambda.params_start, lambda.params_len);
-    let mut param_binds = Vec::with_capacity(params.len());
-    for p in params {
-        let slot = c.alloc_slot(p.pos);
-        c.push_local(p.name, p.origin, slot);
-        param_binds.push(RecurBind::Slot(slot));
-    }
-    c.recur_targets.push(RecurTarget {
-        target_ip: 0,
-        binds: param_binds,
-    });
-    let params_count = u16::try_from(params.len()).unwrap_or(u16::MAX);
-    c.emit_expr(lambda.body, true);
-    c.recur_targets.pop();
+    let (params_count, body_expr, has_effects) = match body {
+        PendingBody::Lambda(lam_id) => {
+            let lambda = ir.lambda(lam_id);
+            for &(cap, origin) in captures {
+                let slot = c.alloc_slot(lambda.pos);
+                c.push_local(cap, origin, slot);
+            }
+            let params = ir.param_slice(lambda.params_start, lambda.params_len);
+            let mut param_binds = Vec::with_capacity(params.len());
+            for p in params {
+                let slot = c.alloc_slot(p.pos);
+                c.push_local(p.name, p.origin, slot);
+                param_binds.push(RecurBind::Slot(slot));
+            }
+            c.recur_targets.push(RecurTarget {
+                target_ip: 0,
+                binds: param_binds,
+            });
+            let params_count = u16::try_from(params.len()).unwrap_or(u16::MAX);
+            c.emit_expr(lambda.body, true);
+            c.recur_targets.pop();
+            (
+                params_count,
+                lambda.body,
+                effectful_lambdas.contains(&lam_id),
+            )
+        }
+        PendingBody::Thunk {
+            body: thunk_body,
+            pos,
+        } => {
+            for &(cap, origin) in captures {
+                let slot = c.alloc_slot(pos);
+                c.push_local(cap, origin, slot);
+            }
+            c.emit_expr(thunk_body, true);
+            (0, thunk_body, false)
+        }
+    };
     if let Some(pos) = c.slot_overflow {
         return Err(Diagnostic::new(
             format!("function exceeds maximum local slots ({})", u16::MAX),
             pos,
         ));
     }
-    c.emit(Op::Return, ir.expr_pos(lambda.body));
-    let has_effects = effectful_lambdas.contains(&lam_id);
+    c.emit(Op::Return, ir.expr_pos(body_expr));
     Ok(Chunk {
         params_count,
         locals_count: u16::try_from(c.max_slot).unwrap_or(u16::MAX),
@@ -2214,11 +2253,37 @@ impl Compiler<'_> {
                 self.chunks.push(Chunk::empty());
                 self.pending_lambdas.push_back(PendingLambda {
                     chunk_id,
-                    lam_id,
+                    body: PendingBody::Lambda(lam_id),
                     captures: capture_names,
                 });
                 self.emit(
                     Op::MakeClosure {
+                        chunk_id,
+                        move_captures: vec![false; capture_slots.len()],
+                        capture_slots,
+                    },
+                    pos,
+                );
+            }
+            ExprNode::Lazy(body) => {
+                let mut free = Vec::new();
+                let mut bound = BTreeSet::new();
+                collect_lambda_captures(self.ir, body, &mut bound, &self.locals, &mut free);
+                let mut capture_names = Vec::with_capacity(free.len());
+                let mut capture_slots = Vec::with_capacity(free.len());
+                for (name, origin, slot) in free {
+                    capture_names.push((name, origin));
+                    capture_slots.push(slot);
+                }
+                let chunk_id = u32::try_from(self.chunks.len()).unwrap_or(u32::MAX);
+                self.chunks.push(Chunk::empty());
+                self.pending_lambdas.push_back(PendingLambda {
+                    chunk_id,
+                    body: PendingBody::Thunk { body, pos },
+                    captures: capture_names,
+                });
+                self.emit(
+                    Op::MakeLazy {
                         chunk_id,
                         move_captures: vec![false; capture_slots.len()],
                         capture_slots,
@@ -2739,6 +2804,9 @@ fn collect_lambda_captures(
                     }
                     stack.push(CapTask::Unbind(mark));
                     stack.push(CapTask::Expr(def.body));
+                }
+                ExprNode::Lazy(body) => {
+                    stack.push(CapTask::Expr(body));
                 }
                 _ => {}
             },

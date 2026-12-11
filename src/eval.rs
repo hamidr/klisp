@@ -1,11 +1,13 @@
 use crate::ast::Pos;
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
-use crate::builtins::Builtin;
+use crate::builtins::{first_lazy_strict_arg, Builtin};
 use crate::bytecode::{compile_functions, Chunk, Op, PatRule, PatRuleNode};
 use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{Event, Traversal};
 use crate::typer::{EffectfulLambdas, RecoverPatTypes};
-use crate::value::{Callable, Func, Key, Value};
+use crate::value::{
+    Callable, Func, Key, LazyState, LazyVal, ListVal, Pipe, PipeHead, PipeStage, PipeVal, Value,
+};
 use imbl::{OrdMap, OrdSet};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -260,6 +262,98 @@ pub(crate) enum HandlerFrame {
     },
 }
 
+#[derive(Debug)]
+pub(crate) struct ActiveThunk {
+    pub(crate) lazy: LazyVal,
+    pub(crate) active: bool,
+}
+
+impl ActiveThunk {
+    pub(crate) fn new(lazy: LazyVal) -> Self {
+        Self { lazy, active: true }
+    }
+
+    pub(crate) fn finish(&mut self, value: Value) {
+        self.active = false;
+        let mut guard = self.lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = LazyState::Evaluated(value);
+    }
+
+    pub(crate) fn rollback(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut guard = self.lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*guard, LazyState::Evaluating(_)) {
+                if let LazyState::Evaluating(func) =
+                    std::mem::replace(&mut *guard, LazyState::Evaluated(Value::Unit))
+                {
+                    *guard = LazyState::Unevaluated(func);
+                }
+            }
+        }
+    }
+}
+
+impl Clone for ActiveThunk {
+    fn clone(&self) -> Self {
+        Self {
+            lazy: self.lazy.clone(),
+            active: false,
+        }
+    }
+}
+
+impl PartialEq for ActiveThunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.lazy == other.lazy && self.active == other.active
+    }
+}
+
+impl Drop for ActiveThunk {
+    fn drop(&mut self) {
+        self.rollback();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForceTarget {
+    Push,
+    ReplaceSlot(usize),
+    Discard,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum EqPending {
+    None,
+    Left(Value),
+    Right(Value),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PipeRebuild {
+    FromList(usize),
+    Once,
+    Iterate(Func),
+    Unfold(Func),
+    Source { name: Arc<str>, argc: usize },
+    Merge(usize),
+    Zip,
+    StageScan(Func),
+    StagePassthrough(PipeStage),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DeepTask {
+    Visit(Value),
+    BuildList(usize),
+    BuildTuple(usize),
+    BuildMap(Vec<Key>),
+    BuildRecord(Vec<Arc<str>>),
+    BuildOptionSome,
+    BuildVariant { enum_name: Arc<str>, tag: Arc<str> },
+    BuildPipe { steps: Vec<PipeRebuild> },
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum CallFrame {
     Bytecode {
@@ -302,6 +396,30 @@ pub(crate) enum CallFrame {
         pending: Option<(Value, Value)>,
         pos: Pos,
     },
+    ForceThunk {
+        thunk: ActiveThunk,
+        target: ForceTarget,
+        pos: Pos,
+    },
+    EqLoop {
+        negate: bool,
+        top_level: bool,
+        pairs: Vec<(Value, Value)>,
+        pending: EqPending,
+        pos: Pos,
+    },
+    DeepForce {
+        tasks: Vec<DeepTask>,
+        outputs: Vec<Value>,
+        target: ForceTarget,
+        pos: Pos,
+        waiting_force: bool,
+    },
+    PendingInlineCall {
+        callee: Value,
+        args_start: usize,
+        pos: Pos,
+    },
 }
 
 impl CallFrame {
@@ -310,10 +428,108 @@ impl CallFrame {
             CallFrame::Bytecode { locals, .. } => locals.len(),
             CallFrame::MapLoop { items, .. } => items.len(),
             CallFrame::FilterLoop { out, .. } => out.len(),
-            CallFrame::FoldLoop { .. } => 0,
-            CallFrame::UpdateMap { .. } | CallFrame::UpdateRecord { .. } => 0,
+            CallFrame::FoldLoop { .. }
+            | CallFrame::UpdateMap { .. }
+            | CallFrame::UpdateRecord { .. }
+            | CallFrame::ForceThunk { .. }
+            | CallFrame::EqLoop { .. }
+            | CallFrame::DeepForce { .. }
+            | CallFrame::PendingInlineCall { .. } => 0,
         }
     }
+}
+
+#[inline]
+pub(crate) fn contains_lazy(val: &Value) -> bool {
+    match val {
+        Value::Int(_)
+        | Value::Float(_)
+        | Value::Bool(_)
+        | Value::Text(_)
+        | Value::Char(_)
+        | Value::Unit
+        | Value::Set(_)
+        | Value::Option(None)
+        | Value::Func(_) => false,
+        Value::Lazy(_) => true,
+        _ => contains_lazy_compound(val),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn contains_lazy_compound(val: &Value) -> bool {
+    let mut walk: Traversal<&Value, Infallible> = Traversal::new();
+    let mut pipes: Vec<&PipeVal> = Vec::new();
+    walk.enter(val);
+    loop {
+        if let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(v) => v,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                Value::Lazy(_) => return true,
+                Value::List(l) => walk.enter_all(l.as_slice().iter()),
+                Value::Tuple(t) => walk.enter_all(t.iter()),
+                Value::Map(m) => walk.enter_all(m.values()),
+                Value::Record(r) => walk.enter_all(r.values()),
+                Value::Option(Some(inner)) => walk.enter(inner),
+                Value::Variant(v) => {
+                    if let Some(p) = &v.payload {
+                        walk.enter(p);
+                    }
+                }
+                Value::Pipe(p) => pipes.push(&p.0),
+                _ => {}
+            }
+            continue;
+        }
+        let Some(pipe) = pipes.pop() else {
+            return false;
+        };
+        match pipe.head() {
+            PipeHead::FromList(l) => walk.enter_all(l.as_slice().iter()),
+            PipeHead::Once(v)
+            | PipeHead::Iterate { init: v, .. }
+            | PipeHead::Unfold { seed: v, .. } => walk.enter(v),
+            PipeHead::Source { args, .. } => walk.enter_all(args.iter()),
+            PipeHead::Merge(ps) => {
+                for p in ps {
+                    pipes.push(p);
+                }
+            }
+            PipeHead::Zip(a, b) => {
+                pipes.push(a);
+                pipes.push(b);
+            }
+            PipeHead::Empty => {}
+        }
+        for stage in pipe.stages() {
+            if let PipeStage::Scan { init, .. } = stage {
+                walk.enter(init);
+            }
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn unwrap_or_start_lazy(lazy: &LazyVal, pos: Pos) -> Result<Result<Value, Func>, Stop> {
+    let mut guard = lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+    match &*guard {
+        LazyState::Evaluated(v) => Ok(Ok(v.clone())),
+        LazyState::Evaluating(_) => body_error("cyclic lazy evaluation", pos),
+        LazyState::Unevaluated(func) => {
+            let f = func.clone();
+            *guard = LazyState::Evaluating(f.clone());
+            Ok(Err(f))
+        }
+    }
+}
+
+fn pipe_contains_lazy(pipe: &PipeVal) -> bool {
+    contains_lazy_compound(&Value::Pipe(Pipe(Arc::new(pipe.clone()))))
 }
 
 #[derive(Clone, Debug)]
@@ -1173,6 +1389,27 @@ impl<'p, 'l> Machine<'p, 'l> {
                     self.depth = base_depth + frames.len();
                     Ok(None)
                 }
+                Builtin::Eq | Builtin::Ne => {
+                    if args.len() != 2 {
+                        return body_error("expected 2 arguments", pos);
+                    }
+                    let mut iter = args.into_iter();
+                    let (Some(a), Some(b_val)) = (iter.next(), iter.next()) else {
+                        unreachable!();
+                    };
+                    if is_tail {
+                        self.drop_top_frame(frames);
+                    }
+                    frames.push(CallFrame::EqLoop {
+                        negate: b == Builtin::Ne,
+                        top_level: true,
+                        pairs: vec![(a, b_val)],
+                        pending: EqPending::None,
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    Ok(None)
+                }
                 _ => {
                     if is_tail {
                         self.drop_top_frame(frames);
@@ -1267,23 +1504,14 @@ impl<'p, 'l> Machine<'p, 'l> {
                     stack.push(res?);
                     return Ok(None);
                 }
-                let args = args.into_iter().collect();
-                if can_await {
-                    return self
-                        .invoke_builtin_in_vm(b, args, pos, frames, stack, base_depth, false);
-                }
-                if let Some(res) = self.push_call(
-                    Value::Func(Func(Callable::Builtin(b))),
-                    args,
+                let args_start = stack.len();
+                stack.extend(args);
+                frames.push(CallFrame::PendingInlineCall {
+                    callee: Value::Func(Func(Callable::Builtin(b))),
+                    args_start,
                     pos,
-                    frames,
-                    stack,
-                    base_depth,
-                    false,
-                    can_await,
-                )? {
-                    return Ok(Some(VmStep::Done(res)));
-                }
+                });
+                self.depth = base_depth + frames.len();
                 Ok(None)
             }
             Value::Func(Func(Callable::Closure {
@@ -1305,6 +1533,17 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
             Value::Func(Func(Callable::Command(ref name))) if can_await => {
                 let name = Arc::clone(name);
+                if args.iter().any(contains_lazy) {
+                    let args_start = stack.len();
+                    stack.extend(args);
+                    frames.push(CallFrame::PendingInlineCall {
+                        callee: Value::Func(Func(Callable::Command(name))),
+                        args_start,
+                        pos,
+                    });
+                    self.depth = base_depth + frames.len();
+                    return Ok(None);
+                }
                 self.alloc_values(N + 1)?;
                 Ok(Some(VmStep::Suspend {
                     pending: PendingIo::Command {
@@ -1381,13 +1620,49 @@ impl<'p, 'l> Machine<'p, 'l> {
     ) -> Result<Value, Stop> {
         let chunks = self.program.chunks.as_slice();
         while !frames.is_empty() {
-            if let Some(res) = self.step_one_frame(chunks, frames, stack, base_depth, false)? {
-                match res {
-                    VmStep::Done(v) => return Ok(v),
-                    VmStep::Suspend { .. } => {
-                        unreachable!("pure exec_frames cannot suspend on IO")
+            match self.step_one_frame(chunks, frames, stack, base_depth, false) {
+                Ok(Some(VmStep::Done(v))) => {
+                    if contains_lazy(&v) {
+                        self.start_deep_force(
+                            v,
+                            ForceTarget::Push,
+                            Pos::default(),
+                            frames,
+                            base_depth,
+                        );
+                        continue;
                     }
+                    return Ok(v);
                 }
+                Ok(Some(VmStep::Suspend { .. })) => {
+                    unreachable!("pure exec_frames cannot suspend on IO")
+                }
+                Ok(None) => {}
+                Err(Stop::Failed(v)) if contains_lazy(&v) => {
+                    frames.clear();
+                    stack.clear();
+                    self.start_deep_force(v, ForceTarget::Push, Pos::default(), frames, base_depth);
+                    let forced = self.exec_frames_inner(chunks, frames, stack, base_depth)?;
+                    return Err(Stop::Failed(forced));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        body_error("empty call frame stack", Pos::default())
+    }
+
+    fn exec_frames_inner(
+        &mut self,
+        chunks: &[Chunk],
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<Value, Stop> {
+        while !frames.is_empty() {
+            if let Some(VmStep::Done(v)) =
+                self.step_one_frame(chunks, frames, stack, base_depth, false)?
+            {
+                return Ok(v);
             }
         }
         body_error("empty call frame stack", Pos::default())
@@ -1401,11 +1676,925 @@ impl<'p, 'l> Machine<'p, 'l> {
     ) -> Result<VmStep, Stop> {
         let chunks = self.program.chunks.as_slice();
         while !frames.is_empty() {
-            if let Some(step) = self.step_one_frame(chunks, frames, stack, base_depth, true)? {
-                return Ok(step);
+            match self.step_one_frame(chunks, frames, stack, base_depth, true) {
+                Ok(Some(VmStep::Done(v))) => {
+                    if contains_lazy(&v) {
+                        self.start_deep_force(
+                            v,
+                            ForceTarget::Push,
+                            Pos::default(),
+                            frames,
+                            base_depth,
+                        );
+                        continue;
+                    }
+                    return Ok(VmStep::Done(v));
+                }
+                Ok(Some(step)) => return Ok(step),
+                Ok(None) => {}
+                Err(Stop::Failed(v)) if contains_lazy(&v) => {
+                    frames.clear();
+                    stack.clear();
+                    self.start_deep_force(v, ForceTarget::Push, Pos::default(), frames, base_depth);
+                    let forced = self.exec_frames_inner(chunks, frames, stack, base_depth)?;
+                    return Err(Stop::Failed(forced));
+                }
+                Err(e) => return Err(e),
             }
         }
         body_error("empty call frame stack", Pos::default())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn start_force(
+        &mut self,
+        lazy: LazyVal,
+        target: ForceTarget,
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        stack: &[Value],
+        base_depth: usize,
+    ) -> Result<Option<Value>, Stop> {
+        match unwrap_or_start_lazy(&lazy, pos)? {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(Func(Callable::Closure { chunk_id, captures })) => {
+                if base_depth + frames.len() >= self.limits.max_depth {
+                    let mut rollback = ActiveThunk::new(lazy);
+                    rollback.rollback();
+                    return body_error("recursion too deep", pos);
+                }
+                let thunk = ActiveThunk::new(lazy);
+                let locals = std::mem::take(&mut self.spare_locals);
+                let mut new_frame =
+                    self.make_frame_reusing(chunk_id, &captures, std::iter::empty(), pos, locals)?;
+                if let CallFrame::Bytecode { stack_base, .. } = &mut new_frame {
+                    *stack_base = stack.len();
+                }
+                frames.push(CallFrame::ForceThunk { thunk, target, pos });
+                frames.push(new_frame);
+                self.depth = base_depth + frames.len();
+                Ok(None)
+            }
+            Err(_) => {
+                let mut rollback = ActiveThunk::new(lazy);
+                rollback.rollback();
+                body_error("lazy thunk is not a closure", pos)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn start_deep_force(
+        &mut self,
+        val: Value,
+        target: ForceTarget,
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        base_depth: usize,
+    ) {
+        frames.push(CallFrame::DeepForce {
+            tasks: vec![DeepTask::Visit(val)],
+            outputs: Vec::new(),
+            target,
+            pos,
+            waiting_force: false,
+        });
+        self.depth = base_depth + frames.len();
+    }
+
+    fn deliver_target(
+        &mut self,
+        val: Value,
+        target: ForceTarget,
+        frames: &mut [CallFrame],
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Option<VmStep> {
+        self.depth = base_depth + frames.len();
+        match target {
+            ForceTarget::Push => {
+                if frames.is_empty() {
+                    Some(VmStep::Done(val))
+                } else {
+                    stack.push(val);
+                    None
+                }
+            }
+            ForceTarget::ReplaceSlot(idx) => {
+                stack[idx] = val;
+                None
+            }
+            ForceTarget::Discard => None,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_force_thunk(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<Option<VmStep>, Stop> {
+        let mut val = stack.pop().expect("thunk result on stack");
+        let pos = match frames.last() {
+            Some(CallFrame::ForceThunk { pos, .. }) => *pos,
+            _ => unreachable!("ForceThunk at top of frames"),
+        };
+        while let Value::Lazy(ref inner) = val {
+            let inner = inner.clone();
+            match self.start_force(inner, ForceTarget::Push, pos, frames, stack, base_depth)? {
+                Some(resolved) => val = resolved,
+                None => return Ok(None),
+            }
+        }
+        let Some(CallFrame::ForceThunk {
+            mut thunk, target, ..
+        }) = frames.pop()
+        else {
+            unreachable!("ForceThunk at top of frames");
+        };
+        thunk.finish(val.clone());
+        Ok(self.deliver_target(val, target, frames, stack, base_depth))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_eq_loop(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<Option<VmStep>, Stop> {
+        let pos = match frames.last_mut() {
+            Some(CallFrame::EqLoop {
+                pairs,
+                pending,
+                pos,
+                ..
+            }) => {
+                match std::mem::replace(pending, EqPending::None) {
+                    EqPending::None => {}
+                    EqPending::Left(right) => {
+                        let left = stack.pop().expect("forced left eq operand");
+                        pairs.push((left, right));
+                    }
+                    EqPending::Right(left) => {
+                        let right = stack.pop().expect("forced right eq operand");
+                        pairs.push((left, right));
+                    }
+                }
+                *pos
+            }
+            _ => unreachable!("EqLoop at top of frames"),
+        };
+
+        let mut equal = true;
+        loop {
+            let next_pair = match frames.last_mut() {
+                Some(CallFrame::EqLoop { pairs, .. }) => pairs.pop(),
+                _ => unreachable!("EqLoop at top of frames"),
+            };
+            let Some((mut a, mut b)) = next_pair else {
+                break;
+            };
+            self.spend(1)?;
+            if let Value::Lazy(ref lazy) = a {
+                let lazy = lazy.clone();
+                match self.start_force(lazy, ForceTarget::Push, pos, frames, stack, base_depth)? {
+                    Some(resolved) => a = resolved,
+                    None => {
+                        let len = frames.len();
+                        if let Some(CallFrame::EqLoop { pending, .. }) = frames.get_mut(len - 3) {
+                            *pending = EqPending::Left(b);
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            if let Value::Lazy(ref lazy) = b {
+                let lazy = lazy.clone();
+                match self.start_force(lazy, ForceTarget::Push, pos, frames, stack, base_depth)? {
+                    Some(resolved) => b = resolved,
+                    None => {
+                        let len = frames.len();
+                        if let Some(CallFrame::EqLoop { pending, .. }) = frames.get_mut(len - 3) {
+                            *pending = EqPending::Right(a);
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+            let Some(CallFrame::EqLoop {
+                top_level, pairs, ..
+            }) = frames.last_mut()
+            else {
+                unreachable!("EqLoop at top of frames");
+            };
+            if *top_level {
+                *top_level = false;
+                match (&a, &b) {
+                    (Value::Option(Some(x)), other) if !matches!(other, Value::Option(_)) => {
+                        pairs.push((Value::clone(x), b));
+                        continue;
+                    }
+                    (other, Value::Option(Some(y))) if !matches!(other, Value::Option(_)) => {
+                        pairs.push((a, Value::clone(y)));
+                        continue;
+                    }
+                    (Value::Option(None), other) if !matches!(other, Value::Option(_)) => {
+                        equal = false;
+                        break;
+                    }
+                    (other, Value::Option(None)) if !matches!(other, Value::Option(_)) => {
+                        equal = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match (&a, &b) {
+                (Value::Int(x), Value::Int(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::Float(x), Value::Float(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::Bool(x), Value::Bool(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::Char(x), Value::Char(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::Text(x), Value::Text(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => {}
+                (Value::Set(x), Value::Set(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::List(x), Value::List(y)) => {
+                    if x.len() != y.len() {
+                        equal = false;
+                        break;
+                    }
+                    for (ex, ey) in x.as_slice().iter().zip(y.as_slice().iter()).rev() {
+                        pairs.push((ex.clone(), ey.clone()));
+                    }
+                }
+                (Value::Tuple(x), Value::Tuple(y)) => {
+                    if x.len() != y.len() {
+                        equal = false;
+                        break;
+                    }
+                    for (ex, ey) in x.iter().zip(y.iter()).rev() {
+                        pairs.push((ex.clone(), ey.clone()));
+                    }
+                }
+                (Value::Map(x), Value::Map(y)) => {
+                    if x.ptr_eq(y) {
+                        continue;
+                    }
+                    if x.len() != y.len() {
+                        equal = false;
+                        break;
+                    }
+                    let mut matched = true;
+                    let mut staged = Vec::with_capacity(x.len());
+                    for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
+                        if kx != ky {
+                            matched = false;
+                            break;
+                        }
+                        staged.push((vx.clone(), vy.clone()));
+                    }
+                    if !matched {
+                        equal = false;
+                        break;
+                    }
+                    for pair in staged.into_iter().rev() {
+                        pairs.push(pair);
+                    }
+                }
+                (Value::Record(x), Value::Record(y)) => {
+                    if x.len() != y.len() {
+                        equal = false;
+                        break;
+                    }
+                    let mut matched = true;
+                    let mut staged = Vec::with_capacity(x.len());
+                    for ((kx, vx), (ky, vy)) in x.iter().zip(y.iter()) {
+                        if kx != ky {
+                            matched = false;
+                            break;
+                        }
+                        staged.push((vx.clone(), vy.clone()));
+                    }
+                    if !matched {
+                        equal = false;
+                        break;
+                    }
+                    for pair in staged.into_iter().rev() {
+                        pairs.push(pair);
+                    }
+                }
+                (Value::Option(Some(x)), Value::Option(Some(y))) => {
+                    pairs.push((Value::clone(x), Value::clone(y)));
+                }
+                (Value::Variant(x), Value::Variant(y)) => {
+                    if x.enum_name != y.enum_name || x.tag != y.tag {
+                        equal = false;
+                        break;
+                    }
+                    match (&x.payload, &y.payload) {
+                        (None, None) => {}
+                        (Some(px), Some(py)) => pairs.push((px.clone(), py.clone())),
+                        _ => {
+                            equal = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    equal = false;
+                    break;
+                }
+            }
+        }
+
+        let Some(CallFrame::EqLoop { negate, .. }) = frames.pop() else {
+            unreachable!("EqLoop at top of frames");
+        };
+        let res = Value::Bool(if negate { !equal } else { equal });
+        Ok(self.deliver_target(res, ForceTarget::Push, frames, stack, base_depth))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_deep_force(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+    ) -> Result<Option<VmStep>, Stop> {
+        let pos = match frames.last_mut() {
+            Some(CallFrame::DeepForce {
+                tasks,
+                waiting_force,
+                pos,
+                ..
+            }) => {
+                if *waiting_force {
+                    *waiting_force = false;
+                    let forced = stack.pop().expect("forced value for DeepForce");
+                    tasks.push(DeepTask::Visit(forced));
+                }
+                *pos
+            }
+            _ => unreachable!("DeepForce at top of frames"),
+        };
+
+        loop {
+            let next_task = match frames.last_mut() {
+                Some(CallFrame::DeepForce { tasks, .. }) => tasks.pop(),
+                _ => unreachable!("DeepForce at top of frames"),
+            };
+            let Some(task) = next_task else {
+                break;
+            };
+            self.spend(1)?;
+            match task {
+                DeepTask::Visit(val) => match &val {
+                    Value::Lazy(lazy) => {
+                        let lazy = lazy.clone();
+                        match self.start_force(
+                            lazy,
+                            ForceTarget::Push,
+                            pos,
+                            frames,
+                            stack,
+                            base_depth,
+                        )? {
+                            Some(resolved) => {
+                                if let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut()
+                                {
+                                    tasks.push(DeepTask::Visit(resolved));
+                                }
+                            }
+                            None => {
+                                let len = frames.len();
+                                if let Some(CallFrame::DeepForce { waiting_force, .. }) =
+                                    frames.get_mut(len - 3)
+                                {
+                                    *waiting_force = true;
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    Value::List(l) if l.as_slice().iter().any(contains_lazy) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        tasks.push(DeepTask::BuildList(l.len()));
+                        for item in l.as_slice().iter().rev() {
+                            tasks.push(DeepTask::Visit(item.clone()));
+                        }
+                    }
+                    Value::Tuple(t) if t.iter().any(contains_lazy) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        tasks.push(DeepTask::BuildTuple(t.len()));
+                        for item in t.iter().rev() {
+                            tasks.push(DeepTask::Visit(item.clone()));
+                        }
+                    }
+                    Value::Map(m) if m.values().any(contains_lazy) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        let mut keys = Vec::with_capacity(m.len());
+                        let mut vals = Vec::with_capacity(m.len());
+                        for (k, v) in m.iter() {
+                            keys.push(k.clone());
+                            vals.push(v.clone());
+                        }
+                        tasks.push(DeepTask::BuildMap(keys));
+                        for v in vals.into_iter().rev() {
+                            tasks.push(DeepTask::Visit(v));
+                        }
+                    }
+                    Value::Record(r) if r.values().any(contains_lazy) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        let mut names = Vec::with_capacity(r.len());
+                        let mut vals = Vec::with_capacity(r.len());
+                        for (k, v) in r.iter() {
+                            names.push(Arc::clone(k));
+                            vals.push(v.clone());
+                        }
+                        tasks.push(DeepTask::BuildRecord(names));
+                        for v in vals.into_iter().rev() {
+                            tasks.push(DeepTask::Visit(v));
+                        }
+                    }
+                    Value::Option(Some(inner)) if contains_lazy(inner) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        tasks.push(DeepTask::BuildOptionSome);
+                        tasks.push(DeepTask::Visit(Value::clone(inner)));
+                    }
+                    Value::Variant(v) if v.payload.as_ref().is_some_and(contains_lazy) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        tasks.push(DeepTask::BuildVariant {
+                            enum_name: Arc::clone(&v.enum_name),
+                            tag: Arc::clone(&v.tag),
+                        });
+                        if let Some(p) = &v.payload {
+                            tasks.push(DeepTask::Visit(p.clone()));
+                        }
+                    }
+                    Value::Pipe(p) if pipe_contains_lazy(&p.0) => {
+                        let Some(CallFrame::DeepForce { tasks, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        let mut steps = Vec::new();
+                        let mut to_visit = Vec::new();
+                        match p.0.head() {
+                            PipeHead::FromList(l) => {
+                                steps.push(PipeRebuild::FromList(l.len()));
+                                for item in l.as_slice() {
+                                    to_visit.push(item.clone());
+                                }
+                            }
+                            PipeHead::Once(v) => {
+                                steps.push(PipeRebuild::Once);
+                                to_visit.push(v.clone());
+                            }
+                            PipeHead::Iterate { init, step } => {
+                                steps.push(PipeRebuild::Iterate(step.clone()));
+                                to_visit.push(init.clone());
+                            }
+                            PipeHead::Unfold { seed, step } => {
+                                steps.push(PipeRebuild::Unfold(step.clone()));
+                                to_visit.push(seed.clone());
+                            }
+                            PipeHead::Source { name, args } => {
+                                steps.push(PipeRebuild::Source {
+                                    name: Arc::clone(name),
+                                    argc: args.len(),
+                                });
+                                for a in args {
+                                    to_visit.push(a.clone());
+                                }
+                            }
+                            PipeHead::Merge(ps) => {
+                                steps.push(PipeRebuild::Merge(ps.len()));
+                                for sub in ps {
+                                    to_visit.push(Value::Pipe(Pipe(Arc::clone(sub))));
+                                }
+                            }
+                            PipeHead::Zip(a, b) => {
+                                steps.push(PipeRebuild::Zip);
+                                to_visit.push(Value::Pipe(Pipe(Arc::clone(a))));
+                                to_visit.push(Value::Pipe(Pipe(Arc::clone(b))));
+                            }
+                            PipeHead::Empty => {}
+                        }
+                        for stage in p.0.stages() {
+                            match stage {
+                                PipeStage::Scan { init, step } => {
+                                    steps.push(PipeRebuild::StageScan(step.clone()));
+                                    to_visit.push(init.clone());
+                                }
+                                other => steps.push(PipeRebuild::StagePassthrough(other.clone())),
+                            }
+                        }
+                        tasks.push(DeepTask::BuildPipe { steps });
+                        for v in to_visit.into_iter().rev() {
+                            tasks.push(DeepTask::Visit(v));
+                        }
+                    }
+                    _ => {
+                        let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                            unreachable!();
+                        };
+                        outputs.push(val);
+                    }
+                },
+                DeepTask::BuildList(n) => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let items = outputs.split_off(outputs.len() - n);
+                    outputs.push(Value::list(items));
+                }
+                DeepTask::BuildTuple(n) => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let items = outputs.split_off(outputs.len() - n);
+                    outputs.push(Value::tuple(items));
+                }
+                DeepTask::BuildMap(keys) => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let vals = outputs.split_off(outputs.len() - keys.len());
+                    outputs.push(Value::map(keys.into_iter().zip(vals)));
+                }
+                DeepTask::BuildRecord(names) => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let vals = outputs.split_off(outputs.len() - names.len());
+                    let mut fields = BTreeMap::new();
+                    for (name, val) in names.into_iter().zip(vals) {
+                        fields.insert(name, val);
+                    }
+                    outputs.push(Value::record(fields));
+                }
+                DeepTask::BuildOptionSome => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let v = outputs.pop().expect("DeepForce option child");
+                    outputs.push(Value::some(v));
+                }
+                DeepTask::BuildVariant { enum_name, tag } => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let p = outputs.pop().expect("DeepForce variant payload");
+                    outputs.push(Value::variant(enum_name, tag, Some(p)));
+                }
+                DeepTask::BuildPipe { steps } => {
+                    let Some(CallFrame::DeepForce { outputs, .. }) = frames.last_mut() else {
+                        unreachable!();
+                    };
+                    let mut needed = 0usize;
+                    for s in &steps {
+                        needed += match s {
+                            PipeRebuild::FromList(n)
+                            | PipeRebuild::Source { argc: n, .. }
+                            | PipeRebuild::Merge(n) => *n,
+                            PipeRebuild::Once
+                            | PipeRebuild::Iterate(_)
+                            | PipeRebuild::Unfold(_)
+                            | PipeRebuild::StageScan(_) => 1,
+                            PipeRebuild::Zip => 2,
+                            PipeRebuild::StagePassthrough(_) => 0,
+                        };
+                    }
+                    let mut vals = outputs.split_off(outputs.len() - needed).into_iter();
+                    let mut steps_iter = steps.into_iter();
+                    let head = match steps_iter.next() {
+                        Some(PipeRebuild::FromList(n)) => {
+                            PipeHead::FromList(ListVal::new(vals.by_ref().take(n).collect()))
+                        }
+                        Some(PipeRebuild::Once) => PipeHead::Once(vals.next().expect("once val")),
+                        Some(PipeRebuild::Iterate(step)) => PipeHead::Iterate {
+                            init: vals.next().expect("iterate init"),
+                            step,
+                        },
+                        Some(PipeRebuild::Unfold(step)) => PipeHead::Unfold {
+                            seed: vals.next().expect("unfold seed"),
+                            step,
+                        },
+                        Some(PipeRebuild::Source { name, argc }) => PipeHead::Source {
+                            name,
+                            args: vals.by_ref().take(argc).collect(),
+                        },
+                        Some(PipeRebuild::Merge(n)) => {
+                            let mut ps = Vec::with_capacity(n);
+                            for v in vals.by_ref().take(n) {
+                                let Value::Pipe(ref p) = v else {
+                                    unreachable!("merged pipe");
+                                };
+                                ps.push(Arc::clone(&p.0));
+                            }
+                            PipeHead::Merge(ps)
+                        }
+                        Some(PipeRebuild::Zip) => {
+                            let va = vals.next().expect("zip a");
+                            let Value::Pipe(ref a) = va else {
+                                unreachable!("zip a");
+                            };
+                            let vb = vals.next().expect("zip b");
+                            let Value::Pipe(ref b) = vb else {
+                                unreachable!("zip b");
+                            };
+                            PipeHead::Zip(Arc::clone(&a.0), Arc::clone(&b.0))
+                        }
+                        Some(PipeRebuild::StageScan(step)) => {
+                            let mut pipe_val = PipeVal::new(PipeHead::Empty);
+                            pipe_val = pipe_val.append(PipeStage::Scan {
+                                init: vals.next().expect("scan init"),
+                                step,
+                            });
+                            for s in steps_iter {
+                                pipe_val = match s {
+                                    PipeRebuild::StageScan(st) => {
+                                        pipe_val.append(PipeStage::Scan {
+                                            init: vals.next().expect("scan init"),
+                                            step: st,
+                                        })
+                                    }
+                                    PipeRebuild::StagePassthrough(st) => pipe_val.append(st),
+                                    _ => unreachable!(),
+                                };
+                            }
+                            outputs.push(Value::Pipe(Pipe(Arc::new(pipe_val))));
+                            continue;
+                        }
+                        Some(PipeRebuild::StagePassthrough(st)) => {
+                            let mut pipe_val = PipeVal::new(PipeHead::Empty).append(st);
+                            for s in steps_iter {
+                                pipe_val = match s {
+                                    PipeRebuild::StageScan(st) => {
+                                        pipe_val.append(PipeStage::Scan {
+                                            init: vals.next().expect("scan init"),
+                                            step: st,
+                                        })
+                                    }
+                                    PipeRebuild::StagePassthrough(st) => pipe_val.append(st),
+                                    _ => unreachable!(),
+                                };
+                            }
+                            outputs.push(Value::Pipe(Pipe(Arc::new(pipe_val))));
+                            continue;
+                        }
+                        None => PipeHead::Empty,
+                    };
+                    let mut pipe_val = PipeVal::new(head);
+                    for s in steps_iter {
+                        pipe_val = match s {
+                            PipeRebuild::StageScan(step) => pipe_val.append(PipeStage::Scan {
+                                init: vals.next().expect("scan init"),
+                                step,
+                            }),
+                            PipeRebuild::StagePassthrough(st) => pipe_val.append(st),
+                            _ => unreachable!(),
+                        };
+                    }
+                    outputs.push(Value::Pipe(Pipe(Arc::new(pipe_val))));
+                }
+            }
+        }
+
+        let Some(CallFrame::DeepForce {
+            mut outputs,
+            target,
+            ..
+        }) = frames.pop()
+        else {
+            unreachable!("DeepForce at top of frames");
+        };
+        let res = outputs.pop().expect("DeepForce root output");
+        Ok(self.deliver_target(res, target, frames, stack, base_depth))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_pending_inline_call(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut Vec<Value>,
+        base_depth: usize,
+        can_await: bool,
+    ) -> Result<Option<VmStep>, Stop> {
+        let (callee, args_start, pos) = match frames.last() {
+            Some(CallFrame::PendingInlineCall {
+                callee,
+                args_start,
+                pos,
+            }) => (callee.clone(), *args_start, *pos),
+            _ => unreachable!("PendingInlineCall at top of frames"),
+        };
+        match callee {
+            Value::Func(Func(Callable::Builtin(b))) => {
+                if self
+                    .force_builtin_args_on_stack(b, args_start, pos, frames, stack, base_depth)?
+                {
+                    return Ok(None);
+                }
+                frames.pop();
+                self.depth = base_depth + frames.len();
+                if let Some(res) = self.try_builtin_slice(b, &stack[args_start..], pos) {
+                    let res = res?;
+                    stack.truncate(args_start);
+                    if frames.is_empty() {
+                        return Ok(Some(VmStep::Done(res)));
+                    }
+                    stack.push(res);
+                    return Ok(None);
+                }
+                let args = stack.split_off(args_start);
+                if can_await {
+                    return self
+                        .invoke_builtin_in_vm(b, args, pos, frames, stack, base_depth, false);
+                }
+                if let Some(res) = self.push_call(
+                    Value::Func(Func(Callable::Builtin(b))),
+                    args,
+                    pos,
+                    frames,
+                    stack,
+                    base_depth,
+                    false,
+                    can_await,
+                )? {
+                    return Ok(Some(VmStep::Done(res)));
+                }
+                Ok(None)
+            }
+            Value::Func(Func(Callable::Command(ref name))) => {
+                if let Some(i) = (args_start..stack.len()).find(|&i| contains_lazy(&stack[i])) {
+                    let val = stack[i].clone();
+                    self.start_deep_force(
+                        val,
+                        ForceTarget::ReplaceSlot(i),
+                        pos,
+                        frames,
+                        base_depth,
+                    );
+                    return Ok(None);
+                }
+                let name = Arc::clone(name);
+                frames.pop();
+                self.depth = base_depth + frames.len();
+                let args = stack.split_off(args_start);
+                self.alloc_values(args.len() + 1)?;
+                Ok(Some(VmStep::Suspend {
+                    pending: PendingIo::Command { name, args },
+                    frames: std::mem::take(frames),
+                    stack: std::mem::take(stack),
+                    pos,
+                }))
+            }
+            _ => unreachable!("PendingInlineCall only holds Builtin or Command"),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn force_builtin_args_on_stack(
+        &mut self,
+        b: Builtin,
+        split: usize,
+        pos: Pos,
+        frames: &mut Vec<CallFrame>,
+        stack: &mut [Value],
+        base_depth: usize,
+    ) -> Result<bool, Stop> {
+        if b.is_pipe_terminal() {
+            if let Some(i) = (split..stack.len()).find(|&i| contains_lazy(&stack[i])) {
+                let val = stack[i].clone();
+                self.start_deep_force(val, ForceTarget::ReplaceSlot(i), pos, frames, base_depth);
+                return Ok(true);
+            }
+        }
+        while let Some(offset) = first_lazy_strict_arg(b, &stack[split..]) {
+            let idx = split + offset;
+            let Value::Lazy(ref lazy) = stack[idx] else {
+                unreachable!();
+            };
+            let lazy = lazy.clone();
+            match self.start_force(
+                lazy,
+                ForceTarget::ReplaceSlot(idx),
+                pos,
+                frames,
+                stack,
+                base_depth,
+            )? {
+                Some(resolved) => stack[idx] = resolved,
+                None => return Ok(true),
+            }
+        }
+        match b {
+            Builtin::Str | Builtin::SetFromList | Builtin::PipeMerge => {
+                if let Some(Value::List(l)) = stack.get(split) {
+                    if l.as_slice().iter().any(|v| matches!(v, Value::Lazy(_))) {
+                        let val = stack[split].clone();
+                        self.start_deep_force(
+                            val,
+                            ForceTarget::ReplaceSlot(split),
+                            pos,
+                            frames,
+                            base_depth,
+                        );
+                        return Ok(true);
+                    }
+                }
+            }
+            Builtin::FromEntries => {
+                if let Some(Value::List(ref l)) = stack.get(split).cloned() {
+                    for item in l.as_slice() {
+                        let entry = match item {
+                            Value::Lazy(lazy) => {
+                                match self.start_force(
+                                    lazy.clone(),
+                                    ForceTarget::Discard,
+                                    pos,
+                                    frames,
+                                    stack,
+                                    base_depth,
+                                )? {
+                                    Some(resolved) => resolved,
+                                    None => return Ok(true),
+                                }
+                            }
+                            other => other.clone(),
+                        };
+                        if let Value::Tuple(ref pair) = entry {
+                            if let Some(Value::Lazy(k_lazy)) = pair.first() {
+                                if self
+                                    .start_force(
+                                        k_lazy.clone(),
+                                        ForceTarget::Discard,
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )?
+                                    .is_none()
+                                {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(false)
     }
 
     fn step_one_frame(
@@ -1417,6 +2606,12 @@ impl<'p, 'l> Machine<'p, 'l> {
         can_await: bool,
     ) -> Result<Option<VmStep>, Stop> {
         match frames.last_mut().expect("non-empty frames") {
+            CallFrame::ForceThunk { .. } => self.step_force_thunk(frames, stack, base_depth),
+            CallFrame::EqLoop { .. } => self.step_eq_loop(frames, stack, base_depth),
+            CallFrame::DeepForce { .. } => self.step_deep_force(frames, stack, base_depth),
+            CallFrame::PendingInlineCall { .. } => {
+                self.step_pending_inline_call(frames, stack, base_depth, can_await)
+            }
             CallFrame::MapLoop {
                 func,
                 items,
@@ -1457,7 +2652,30 @@ impl<'p, 'l> Machine<'p, 'l> {
                 if let Some(prev_item) = pending.take() {
                     let pred_val = stack.pop().expect("filter callback result on stack");
                     let call_pos = *pos;
-                    match pred_val {
+                    let mut resolved = pred_val;
+                    if let Value::Lazy(ref lazy) = resolved {
+                        let lazy = lazy.clone();
+                        match self.start_force(
+                            lazy,
+                            ForceTarget::Push,
+                            call_pos,
+                            frames,
+                            stack,
+                            base_depth,
+                        )? {
+                            Some(v) => resolved = v,
+                            None => {
+                                let len = frames.len();
+                                if let Some(CallFrame::FilterLoop { pending, .. }) =
+                                    frames.get_mut(len - 3)
+                                {
+                                    *pending = Some(prev_item);
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    match resolved {
                         Value::Bool(true) => {
                             self.alloc_values(1)?;
                             if let Some(CallFrame::FilterLoop { out, .. }) = frames.last_mut() {
@@ -1538,8 +2756,30 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Ok(None)
             }
             CallFrame::UpdateMap { pending, pos, .. } => {
-                if let Some((callee, arg)) = pending.take() {
+                if let Some((mut callee, arg)) = pending.take() {
                     let call_pos = *pos;
+                    if let Value::Lazy(ref lazy) = callee {
+                        let lazy = lazy.clone();
+                        match self.start_force(
+                            lazy.clone(),
+                            ForceTarget::Discard,
+                            call_pos,
+                            frames,
+                            stack,
+                            base_depth,
+                        )? {
+                            Some(v) => callee = v,
+                            None => {
+                                let len = frames.len();
+                                if let Some(CallFrame::UpdateMap { pending, .. }) =
+                                    frames.get_mut(len - 3)
+                                {
+                                    *pending = Some((Value::Lazy(lazy), arg));
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
                     self.spend(1)?;
                     return self.push_call_inline(
                         callee,
@@ -1564,8 +2804,30 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Ok(None)
             }
             CallFrame::UpdateRecord { pending, pos, .. } => {
-                if let Some((callee, arg)) = pending.take() {
+                if let Some((mut callee, arg)) = pending.take() {
                     let call_pos = *pos;
+                    if let Value::Lazy(ref lazy) = callee {
+                        let lazy = lazy.clone();
+                        match self.start_force(
+                            lazy.clone(),
+                            ForceTarget::Discard,
+                            call_pos,
+                            frames,
+                            stack,
+                            base_depth,
+                        )? {
+                            Some(v) => callee = v,
+                            None => {
+                                let len = frames.len();
+                                if let Some(CallFrame::UpdateRecord { pending, .. }) =
+                                    frames.get_mut(len - 3)
+                                {
+                                    *pending = Some((Value::Lazy(lazy), arg));
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
                     self.spend(1)?;
                     return self.push_call_inline(
                         callee,
@@ -1664,6 +2926,26 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 captures: Arc::new(caps),
                             })));
                         }
+                        Op::MakeLazy {
+                            chunk_id: cid,
+                            capture_slots,
+                            move_captures,
+                        } => {
+                            self.alloc_values(capture_slots.len().saturating_add(1))?;
+                            let mut caps = Vec::with_capacity(capture_slots.len());
+                            for (idx, &s) in capture_slots.iter().enumerate() {
+                                let val = if move_captures.get(idx).copied().unwrap_or(false) {
+                                    std::mem::replace(&mut locals[usize::from(s)], Value::nil())
+                                } else {
+                                    locals[usize::from(s)].clone()
+                                };
+                                caps.push(val);
+                            }
+                            stack.push(Value::Lazy(LazyVal::new(Func(Callable::Closure {
+                                chunk_id: *cid,
+                                captures: Arc::new(caps),
+                            }))));
+                        }
                         Op::MakeList(n) => {
                             let count = usize::from(*n);
                             self.alloc_values(count)?;
@@ -1680,8 +2962,28 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::MakeSet(n) => {
                             let count = usize::from(*n);
-                            self.alloc_values(count)?;
                             let split = stack.len() - count;
+                            for i in split..stack.len() {
+                                if let Value::Lazy(lazy) = &stack[i] {
+                                    let lazy = lazy.clone();
+                                    *frame_pc -= 1;
+                                    match self.start_force(
+                                        lazy,
+                                        ForceTarget::ReplaceSlot(i),
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )? {
+                                        Some(v) => {
+                                            stack[i] = v;
+                                            return Ok(None);
+                                        }
+                                        None => return Ok(None),
+                                    }
+                                }
+                            }
+                            self.alloc_values(count)?;
                             let mut set = OrdSet::new();
                             for item in stack.drain(split..) {
                                 let Some(key) = item.key() else {
@@ -1693,8 +2995,28 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::MakeMap(n) => {
                             let count = usize::from(*n);
-                            self.alloc_values(count * 2)?;
                             let split = stack.len() - count * 2;
+                            for i in (split..stack.len()).step_by(2) {
+                                if let Value::Lazy(lazy) = &stack[i] {
+                                    let lazy = lazy.clone();
+                                    *frame_pc -= 1;
+                                    match self.start_force(
+                                        lazy,
+                                        ForceTarget::ReplaceSlot(i),
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )? {
+                                        Some(v) => {
+                                            stack[i] = v;
+                                            return Ok(None);
+                                        }
+                                        None => return Ok(None),
+                                    }
+                                }
+                            }
+                            self.alloc_values(count * 2)?;
                             let mut map = OrdMap::new();
                             {
                                 let mut it = stack.drain(split..);
@@ -1738,6 +3060,24 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::GetField(field) => {
                             let rec_val = stack.pop().expect("record on stack");
                             let Value::Record(rec) = &rec_val else {
+                                if let Value::Lazy(ref lazy) = rec_val {
+                                    let lazy = lazy.clone();
+                                    *frame_pc -= 1;
+                                    match self.start_force(
+                                        lazy,
+                                        ForceTarget::Push,
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )? {
+                                        Some(v) => {
+                                            stack.push(v);
+                                            return Ok(None);
+                                        }
+                                        None => return Ok(None),
+                                    }
+                                }
                                 return body_error("value is not a record", pos);
                             };
                             let Some(val) = rec.get(field) else {
@@ -1749,6 +3089,24 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let count = keys.len();
                             let split = stack.len() - count;
                             let rec_idx = split - 1;
+                            if let Value::Lazy(lazy) = &stack[rec_idx] {
+                                let lazy = lazy.clone();
+                                *frame_pc -= 1;
+                                match self.start_force(
+                                    lazy,
+                                    ForceTarget::ReplaceSlot(rec_idx),
+                                    pos,
+                                    frames,
+                                    stack,
+                                    base_depth,
+                                )? {
+                                    Some(v) => {
+                                        stack[rec_idx] = v;
+                                        return Ok(None);
+                                    }
+                                    None => return Ok(None),
+                                }
+                            }
                             let rec_val =
                                 std::mem::replace(&mut stack[rec_idx], Value::Bool(false));
                             let Some(mut rec) = rec_val.into_record() else {
@@ -1775,6 +3133,25 @@ impl<'p, 'l> Machine<'p, 'l> {
                             stack[rec_idx] = Value::Record(rec);
                         }
                         Op::UpdateField(field) => {
+                            let rec_idx = stack.len() - 2;
+                            if let Value::Lazy(lazy) = &stack[rec_idx] {
+                                let lazy = lazy.clone();
+                                *frame_pc -= 1;
+                                match self.start_force(
+                                    lazy,
+                                    ForceTarget::ReplaceSlot(rec_idx),
+                                    pos,
+                                    frames,
+                                    stack,
+                                    base_depth,
+                                )? {
+                                    Some(v) => {
+                                        stack[rec_idx] = v;
+                                        return Ok(None);
+                                    }
+                                    None => return Ok(None),
+                                }
+                            }
                             let callee = stack.pop().expect("update function on stack");
                             let rec_val = stack.pop().expect("record on stack");
                             let Some(rec) = rec_val.into_record() else {
@@ -1795,6 +3172,24 @@ impl<'p, 'l> Machine<'p, 'l> {
                         Op::JumpIfFalse(target) => {
                             let cond = stack.pop().expect("condition on stack");
                             let Value::Bool(b) = cond else {
+                                if let Value::Lazy(ref lazy) = cond {
+                                    let lazy = lazy.clone();
+                                    *frame_pc -= 1;
+                                    match self.start_force(
+                                        lazy,
+                                        ForceTarget::Push,
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )? {
+                                        Some(v) => {
+                                            stack.push(v);
+                                            return Ok(None);
+                                        }
+                                        None => return Ok(None),
+                                    }
+                                }
                                 return body_error("condition is not a bool", pos);
                             };
                             if !b {
@@ -1806,8 +3201,24 @@ impl<'p, 'l> Machine<'p, 'l> {
                         }
                         Op::TryMatch { rule, fail_target } => {
                             let scrut = stack.pop().expect("scrutinee on stack");
-                            if !match_rule(rule, &scrut, locals) {
-                                *frame_pc = *fail_target as usize;
+                            match match_rule_lazy(rule, &scrut, locals, pos)? {
+                                MatchOutcome::Matched => {}
+                                MatchOutcome::Failed => {
+                                    *frame_pc = *fail_target as usize;
+                                }
+                                MatchOutcome::NeedForce(lazy) => {
+                                    stack.push(scrut);
+                                    *frame_pc -= 1;
+                                    let _ = self.start_force(
+                                        lazy,
+                                        ForceTarget::Discard,
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )?;
+                                    return Ok(None);
+                                }
                             }
                         }
                         Op::NoMatch => {
@@ -1882,6 +3293,24 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 Value::Option(None) => {
                                     return self.unwind_try_nil(frames, stack, base_depth);
                                 }
+                                Value::Lazy(lazy) => {
+                                    let lazy = lazy.clone();
+                                    *frame_pc -= 1;
+                                    match self.start_force(
+                                        lazy,
+                                        ForceTarget::Push,
+                                        pos,
+                                        frames,
+                                        stack,
+                                        base_depth,
+                                    )? {
+                                        Some(v) => {
+                                            stack.push(v);
+                                            return Ok(None);
+                                        }
+                                        None => return Ok(None),
+                                    }
+                                }
                                 _ => {
                                     return body_error("? expects an option value", pos);
                                 }
@@ -1912,6 +3341,37 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 }
                                 continue;
                             }
+                            let caller_idx = frames.len() - 1;
+                            if self.force_builtin_args_on_stack(
+                                b, split, pos, frames, stack, base_depth,
+                            )? {
+                                if let Some(CallFrame::Bytecode { pc: caller_pc, .. }) =
+                                    frames.get_mut(caller_idx)
+                                {
+                                    *caller_pc -= 1;
+                                }
+                                return Ok(None);
+                            }
+                            if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
+                                let res = res?;
+                                if is_tail {
+                                    stack.truncate(split);
+                                    self.recycle_top_frame(frames);
+                                    self.depth = base_depth + frames.len();
+                                    if frames.is_empty() {
+                                        return Ok(Some(VmStep::Done(res)));
+                                    }
+                                    stack.push(res);
+                                    return Ok(None);
+                                }
+                                if count > 0 {
+                                    stack[split] = res;
+                                    stack.truncate(split + 1);
+                                } else {
+                                    stack.push(res);
+                                }
+                                return Ok(None);
+                            }
                             let args = stack.split_off(split);
                             if can_await {
                                 return self.invoke_builtin_in_vm(
@@ -1937,6 +3397,20 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let idx = usize::from(*idx);
                             let count = usize::from(*argc);
                             let split = stack.len() - count;
+                            if let Some(i) =
+                                (split..stack.len()).find(|&i| contains_lazy(&stack[i]))
+                            {
+                                *frame_pc -= 1;
+                                let val = stack[i].clone();
+                                self.start_deep_force(
+                                    val,
+                                    ForceTarget::ReplaceSlot(i),
+                                    pos,
+                                    frames,
+                                    base_depth,
+                                );
+                                return Ok(None);
+                            }
                             let res = self.call_host_pure(idx, &stack[split..], pos)?;
                             if is_tail {
                                 stack.truncate(split);
@@ -1959,6 +3433,24 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let is_tail = matches!(op, Op::TailCall(_));
                             let count = usize::from(*argc);
                             let split = stack.len() - count;
+                            if let Value::Lazy(lazy) = &stack[split - 1] {
+                                let lazy = lazy.clone();
+                                *frame_pc -= 1;
+                                match self.start_force(
+                                    lazy,
+                                    ForceTarget::ReplaceSlot(split - 1),
+                                    pos,
+                                    frames,
+                                    stack,
+                                    base_depth,
+                                )? {
+                                    Some(v) => {
+                                        stack[split - 1] = v;
+                                        return Ok(None);
+                                    }
+                                    None => return Ok(None),
+                                }
+                            }
                             if let Value::Func(Func(Callable::Builtin(b))) = &stack[split - 1] {
                                 let b = *b;
                                 if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
@@ -1975,6 +3467,52 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     }
                                     stack.push(res);
                                     continue;
+                                }
+                                let caller_idx = frames.len() - 1;
+                                if self.force_builtin_args_on_stack(
+                                    b, split, pos, frames, stack, base_depth,
+                                )? {
+                                    if let Some(CallFrame::Bytecode { pc: caller_pc, .. }) =
+                                        frames.get_mut(caller_idx)
+                                    {
+                                        *caller_pc -= 1;
+                                    }
+                                    return Ok(None);
+                                }
+                                if let Some(res) = self.try_builtin_slice(b, &stack[split..], pos) {
+                                    let res = res?;
+                                    stack.truncate(split - 1);
+                                    if is_tail {
+                                        self.drop_top_frame(frames);
+                                        self.depth = base_depth + frames.len();
+                                        if frames.is_empty() {
+                                            return Ok(Some(VmStep::Done(res)));
+                                        }
+                                        stack.push(res);
+                                        return Ok(None);
+                                    }
+                                    stack.push(res);
+                                    return Ok(None);
+                                }
+                            } else if can_await
+                                && matches!(
+                                    &stack[split - 1],
+                                    Value::Func(Func(Callable::Command(_)))
+                                )
+                            {
+                                if let Some(i) =
+                                    (split..stack.len()).find(|&i| contains_lazy(&stack[i]))
+                                {
+                                    *frame_pc -= 1;
+                                    let val = stack[i].clone();
+                                    self.start_deep_force(
+                                        val,
+                                        ForceTarget::ReplaceSlot(i),
+                                        pos,
+                                        frames,
+                                        base_depth,
+                                    );
+                                    return Ok(None);
                                 }
                             }
                             if let Value::Func(Func(Callable::Closure {
@@ -2133,25 +3671,64 @@ fn schedule_record_fields<'a>(
     true
 }
 
+enum MatchOutcome {
+    Matched,
+    Failed,
+    NeedForce(LazyVal),
+}
+
 fn match_step<'a>(
     rule: &PatRule,
     node_idx: u32,
     scrut: MatchValue<'a>,
     locals: &mut [Value],
     walk: &mut Traversal<MatchTask<'a>, Infallible>,
-) -> bool {
+    pos: Pos,
+) -> Result<MatchOutcome, Stop> {
     match (&rule.nodes[node_idx as usize], scrut.as_value()) {
-        (PatRuleNode::Wild, _) => true,
+        (PatRuleNode::Wild, _) => Ok(MatchOutcome::Matched),
         (PatRuleNode::Var(slot), _) => {
             locals[usize::from(*slot)] = scrut.into_value();
-            true
+            Ok(MatchOutcome::Matched)
         }
-        (PatRuleNode::Int(a), Value::Int(b)) => a == b,
-        (PatRuleNode::Bool(a), Value::Bool(b)) => a == b,
-        (PatRuleNode::Char(a), Value::Char(b)) => a == b,
-        (PatRuleNode::Text(a), Value::Text(b)) => a == b,
-        (PatRuleNode::Unit, Value::Unit) => true,
-        (PatRuleNode::Nil, Value::Option(None)) => true,
+        (PatRuleNode::As(slot, inner), _) => {
+            locals[usize::from(*slot)] = scrut.as_value().clone();
+            walk.enter(MatchTask::Check(*inner, scrut));
+            Ok(MatchOutcome::Matched)
+        }
+        (_, Value::Lazy(lazy)) => {
+            let guard = lazy.0.lock().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                LazyState::Evaluated(v) => {
+                    walk.enter(MatchTask::Check(node_idx, MatchValue::Owned(v.clone())));
+                    Ok(MatchOutcome::Matched)
+                }
+                LazyState::Evaluating(_) => body_error("cyclic lazy evaluation", pos),
+                LazyState::Unevaluated(_) => Ok(MatchOutcome::NeedForce(lazy.clone())),
+            }
+        }
+        (PatRuleNode::Int(a), Value::Int(b)) => Ok(if a == b {
+            MatchOutcome::Matched
+        } else {
+            MatchOutcome::Failed
+        }),
+        (PatRuleNode::Bool(a), Value::Bool(b)) => Ok(if a == b {
+            MatchOutcome::Matched
+        } else {
+            MatchOutcome::Failed
+        }),
+        (PatRuleNode::Char(a), Value::Char(b)) => Ok(if a == b {
+            MatchOutcome::Matched
+        } else {
+            MatchOutcome::Failed
+        }),
+        (PatRuleNode::Text(a), Value::Text(b)) => Ok(if a == b {
+            MatchOutcome::Matched
+        } else {
+            MatchOutcome::Failed
+        }),
+        (PatRuleNode::Unit, Value::Unit) => Ok(MatchOutcome::Matched),
+        (PatRuleNode::Nil, Value::Option(None)) => Ok(MatchOutcome::Matched),
         (PatRuleNode::Some(inner), Value::Option(Some(_))) => {
             let next = match &scrut {
                 MatchValue::Borrowed(Value::Option(Some(x))) => MatchValue::Borrowed(x),
@@ -2159,14 +3736,18 @@ fn match_step<'a>(
                 _ => unreachable!(),
             };
             walk.enter(MatchTask::Check(*inner, next));
-            true
+            Ok(MatchOutcome::Matched)
         }
-        (PatRuleNode::Some(_), Value::Option(None)) => false,
+        (PatRuleNode::Some(_), Value::Option(None)) => Ok(MatchOutcome::Failed),
         (PatRuleNode::Some(inner), _) => {
             walk.enter(MatchTask::Check(*inner, scrut));
-            true
+            Ok(MatchOutcome::Matched)
         }
-        (PatRuleNode::EmptyList, Value::List(l)) => l.is_empty(),
+        (PatRuleNode::EmptyList, Value::List(l)) => Ok(if l.is_empty() {
+            MatchOutcome::Matched
+        } else {
+            MatchOutcome::Failed
+        }),
         (PatRuleNode::Cons(head, tail), Value::List(_)) => match &scrut {
             MatchValue::Borrowed(Value::List(l)) => match l.head() {
                 Some(first) => {
@@ -2175,9 +3756,9 @@ fn match_step<'a>(
                         MatchValue::Owned(Value::List(l.tail())),
                     ));
                     walk.enter(MatchTask::Check(*head, MatchValue::Borrowed(first)));
-                    true
+                    Ok(MatchOutcome::Matched)
                 }
-                None => false,
+                None => Ok(MatchOutcome::Failed),
             },
             MatchValue::Owned(Value::List(l)) => match l.head() {
                 Some(first) => {
@@ -2185,15 +3766,15 @@ fn match_step<'a>(
                     let tail_owned = Value::List(l.tail());
                     walk.enter(MatchTask::Check(*tail, MatchValue::Owned(tail_owned)));
                     walk.enter(MatchTask::Check(*head, MatchValue::Owned(first_owned)));
-                    true
+                    Ok(MatchOutcome::Matched)
                 }
-                None => false,
+                None => Ok(MatchOutcome::Failed),
             },
             _ => unreachable!(),
         },
         (PatRuleNode::Tuple(rules), Value::Tuple(items)) => {
             if rules.len() != items.len() {
-                return false;
+                return Ok(MatchOutcome::Failed);
             }
             match &scrut {
                 MatchValue::Borrowed(Value::Tuple(items)) => {
@@ -2214,10 +3795,14 @@ fn match_step<'a>(
                 }
                 _ => unreachable!(),
             }
-            true
+            Ok(MatchOutcome::Matched)
         }
         (PatRuleNode::Record(fields), Value::Record(_)) => {
-            schedule_record_fields(fields, scrut, walk)
+            Ok(if schedule_record_fields(fields, scrut, walk) {
+                MatchOutcome::Matched
+            } else {
+                MatchOutcome::Failed
+            })
         }
         (
             PatRuleNode::Variant {
@@ -2228,10 +3813,10 @@ fn match_step<'a>(
             Value::Variant(variant),
         ) => {
             if pat_enum != &variant.enum_name || pat_tag != &variant.tag {
-                return false;
+                return Ok(MatchOutcome::Failed);
             }
             match (pat_payload, &variant.payload) {
-                (None, None) => true,
+                (None, None) => Ok(MatchOutcome::Matched),
                 (Some(inner), Some(_)) => {
                     let next = match &scrut {
                         MatchValue::Borrowed(Value::Variant(v)) => {
@@ -2243,31 +3828,39 @@ fn match_step<'a>(
                         _ => unreachable!(),
                     };
                     walk.enter(MatchTask::Check(*inner, next));
-                    true
+                    Ok(MatchOutcome::Matched)
                 }
-                _ => false,
+                _ => Ok(MatchOutcome::Failed),
             }
         }
         (PatRuleNode::TypeCheck(bt, inner), val) => {
             if !bt.matches_value(val) {
-                return false;
+                return Ok(MatchOutcome::Failed);
             }
             walk.enter(MatchTask::Check(*inner, scrut));
-            true
+            Ok(MatchOutcome::Matched)
         }
-        (PatRuleNode::As(slot, inner), _) => {
-            locals[usize::from(*slot)] = scrut.as_value().clone();
-            walk.enter(MatchTask::Check(*inner, scrut));
-            true
-        }
-        _ => false,
+        _ => Ok(MatchOutcome::Failed),
     }
 }
 
-fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
+fn match_rule_lazy(
+    rule: &PatRule,
+    v: &Value,
+    locals: &mut [Value],
+    pos: Pos,
+) -> Result<MatchOutcome, Stop> {
     let mut walk: Traversal<MatchTask<'_>, Infallible> = Traversal::new();
-    if !match_step(rule, rule.root, MatchValue::Borrowed(v), locals, &mut walk) {
-        return false;
+    match match_step(
+        rule,
+        rule.root,
+        MatchValue::Borrowed(v),
+        locals,
+        &mut walk,
+        pos,
+    )? {
+        MatchOutcome::Matched => {}
+        other => return Ok(other),
     }
     while let Some(event) = walk.next() {
         let task = match event {
@@ -2275,15 +3868,24 @@ fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
             Event::Exit(never) => match never {},
         };
         match task {
-            MatchTask::Fail => return false,
+            MatchTask::Fail => return Ok(MatchOutcome::Failed),
             MatchTask::Check(r, scrut) => {
-                if !match_step(rule, r, scrut, locals, &mut walk) {
-                    return false;
+                match match_step(rule, r, scrut, locals, &mut walk, pos)? {
+                    MatchOutcome::Matched => {}
+                    other => return Ok(other),
                 }
             }
         }
     }
-    true
+    Ok(MatchOutcome::Matched)
+}
+
+#[cfg(test)]
+fn match_rule(rule: &PatRule, v: &Value, locals: &mut [Value]) -> bool {
+    matches!(
+        match_rule_lazy(rule, v, locals, Pos::default()),
+        Ok(MatchOutcome::Matched)
+    )
 }
 
 fn key_bytes(k: &Key) -> usize {

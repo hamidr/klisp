@@ -855,8 +855,7 @@ fn is_any_command_value(v: &Value) -> bool {
         | Value::Unit
         | Value::Option(None)
         | Value::Set(_) => true,
-        Value::Func(_) => false,
-        Value::Pipe(_) => false,
+        Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => false,
         _ => is_any_command_value_compound(v),
     }
 }
@@ -899,8 +898,7 @@ fn is_any_command_value_compound(v: &Value) -> bool {
                     walk.enter(payload);
                 }
             }
-            Value::Func(_) => return false,
-            Value::Pipe(_) => return false,
+            Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => return false,
         }
     }
     true
@@ -1782,6 +1780,7 @@ fn encode_journal_value(v: &Value) -> Value {
         ),
         Value::Func(f) => encode_journal_func(f),
         Value::Pipe(p) => encode_journal_pipe(&p.0),
+        Value::Lazy(_) => Value::text("#<lazy>"),
     }
 }
 
@@ -1911,7 +1910,7 @@ fn is_pure_data_value(v: &Value) -> bool {
                 && !variant.tag.is_empty()
                 && variant.payload.as_ref().is_none_or(is_pure_data_value)
         }
-        Value::Func(_) | Value::Pipe(_) => false,
+        Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => false,
     }
 }
 

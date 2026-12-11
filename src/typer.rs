@@ -531,6 +531,12 @@ enum ExprFrame {
         payload_pos: Pos,
     },
     LambdaAfterBody(Box<LambdaState>),
+    LazyAfterBody {
+        prev_eff: EffectRowId,
+        prev_try: Option<bool>,
+        prev_recur: Vec<RecurTarget>,
+        pos: Pos,
+    },
 }
 
 fn check_contract_arity(
@@ -1525,7 +1531,6 @@ impl Checker<'_, '_, '_> {
         }
     }
 
-    #[cfg(feature = "modules")]
     fn expect_effects(
         &mut self,
         allowed: EffectRowId,
@@ -2945,6 +2950,18 @@ impl Checker<'_, '_, '_> {
                                 stack,
                             );
                         }
+                        ExprNode::Lazy(inner) => {
+                            let prev_eff = std::mem::replace(&mut self.cur_eff, EffectRowId::PURE);
+                            let prev_try = self.fn_try_used.take();
+                            let prev_recur = std::mem::take(&mut self.recur_targets);
+                            stack.push(ExprFrame::LazyAfterBody {
+                                prev_eff,
+                                prev_try,
+                                prev_recur,
+                                pos,
+                            });
+                            stack.push(ExprFrame::EnterExpr(inner, false));
+                        }
                     }
                 }
                 ExprFrame::IfAfterCond {
@@ -3639,6 +3656,21 @@ impl Checker<'_, '_, '_> {
                         .arena
                         .intern_fn(&final_params, final_ret, resolved_eff);
                     vals.push((fn_ty, true));
+                }
+                ExprFrame::LazyAfterBody {
+                    prev_eff,
+                    prev_try,
+                    prev_recur,
+                    pos,
+                } => {
+                    let body_eff = std::mem::replace(&mut self.cur_eff, prev_eff);
+                    self.fn_try_used = prev_try;
+                    self.recur_targets = prev_recur;
+                    let (ty, _) = vals.pop().expect("lazy body");
+                    if body_eff != EffectRowId::PURE {
+                        self.expect_effects(EffectRowId::PURE, body_eff, pos)?;
+                    }
+                    vals.push((ty, true));
                 }
             }
         }

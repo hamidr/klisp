@@ -2726,6 +2726,7 @@ enum ExprTask<'a> {
     BuildFail(Pos),
     BuildFinally(Pos),
     BuildTry(Pos),
+    BuildLazy(Pos),
     BuildGetField {
         pos: Pos,
         field: StrId,
@@ -3215,6 +3216,11 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                     self.expr_stack
                         .push(self.ir.push_expr(ExprNode::Try(arg), pos));
                 }
+                ExprTask::BuildLazy(pos) => {
+                    let inner = self.expr_stack.pop().expect("lazy expr");
+                    self.expr_stack
+                        .push(self.ir.push_expr(ExprNode::Lazy(inner), pos));
+                }
                 ExprTask::BuildGetField { pos, field } => {
                     let target = self.expr_stack.pop().expect("get field target");
                     self.expr_stack
@@ -3484,10 +3490,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         forbid_hint(&item)?;
         let pos = item.node.pos;
         if item.quoted {
-            return Err(Diagnostic::new(
-                "quoted list literals `'(...)` were removed; use `[...]` for lists",
-                pos,
-            ));
+            stack.push(ExprTask::BuildLazy(pos));
+            stack.push(ExprTask::Visit(Item {
+                node: item.node,
+                hint: None,
+                quoted: false,
+            }));
+            return Ok(());
         }
         match &item.node.kind {
             SyntaxKind::Int(n) => {
@@ -3657,11 +3666,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             SyntaxKind::List(children) => {
                 self.visit_list_form(children, pos, stack)?;
             }
-            SyntaxKind::Quote(_) => {
-                return Err(Diagnostic::new(
-                    "quoted list literals `'(...)` were removed; use `[...]` for lists",
-                    pos,
-                ));
+            SyntaxKind::Quote(inner) => {
+                stack.push(ExprTask::BuildLazy(pos));
+                stack.push(ExprTask::Visit(Item {
+                    node: inner,
+                    hint: None,
+                    quoted: false,
+                }));
             }
             SyntaxKind::Unsupported => {
                 return Err(Diagnostic::new("this literal is not supported", pos));
