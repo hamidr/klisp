@@ -3,6 +3,58 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.14.0`
+
+### `klisp`
+
+- **Breaking struct-literal fields on `Diagnostic` and `ArtifactFallbackInfo`**:
+  - `Diagnostic` now carries `pub kind: DiagnosticKind` (plus `Diagnostic::kind()`
+    and `Diagnostic::with_kind(...)`), covering `Syntax`, `Macro`, `ReservedName`,
+    `Type`, `Contract`, `Resolver`, `Limit`, and `Host` (`#[non_exhaustive]`,
+    ADR-047). Update any direct `Diagnostic { message, pos, source }` struct
+    literals to include `kind`.
+  - `ArtifactFallbackInfo` now carries `pub specialized_commands: Vec<String>`
+    (ADR-045).
+- **Compile-time literal-specialized host IO commands (ADR-045)**:
+  `Dialect::specialized_command(name, resolver)` resolves a `CommandSig` per
+  call site from compile-time `LiteralArg` values (`Int`, `Float`, `Bool`,
+  `Text`, `Dynamic`) via `SpecializedCall`, emitting `DiagnosticKind::Host` on
+  resolver errors, keeping runtime `Command` dispatch unchanged, and storing
+  optional `:specialized_commands` in `ARTIFACT_VERSION = 3` artifacts (omitted
+  when empty; validated by `from_artifact_text_with_dialect` and
+  `recompile_artifact_with`).
+- **Contract and fallback recompilation improvements (ADR-046)**:
+  - `ReturnConstraint::OptionalScalar` accepts scalar types (`int`, `float`,
+    `bool`, `text`) and `(option T)` for those four scalar types.
+  - `Dialect::with_meta_contract(resolver)` selects a `SignatureContract` after
+    macro expansion from `syntax/meta` (`Ok(Some(c))` overrides static
+    `with_contract`, `Ok(None)` falls back, `Err(msg)` emits
+    `DiagnosticKind::Contract`).
+  - `recompile_artifact_with` automatically synthesizes `OpenRecord` parameter
+    floors from stored `:signature` when no explicit contract or meta-contract
+    is attached on the dialect, while keeping strict signature equality
+    fail-closed.
+- **Stack-safe iterative `Value` folding (ADR-047)**:
+  `Value::try_fold_ref(&self, folder: &mut impl ValueFolder)` folds arbitrarily
+  deep `Value` trees bottom-up on a heap stack without growing the call stack.
+- **`Dialect::precompile_preludes` and `Dialect::is_reserved_name`**:
+  Warm and validate a base dialect's shared prelude cache before cloning, and
+  check whether a candidate name collides with any builtin, special form,
+  prelude macro, registered command/source/pure function/specialized command,
+  or `reserve_names` entry in one call.
+
+### `klisp-lazyflow`
+
+- **`Send`-safe `drive_pipe_io` driver**:
+  Added `drive_pipe_io`, `DriveOptions`, and `PipeErrorPolicy::{JournalError,
+  FailFast}` for driving pipe-IO `CompiledFn`s inside `Send` futures (such as
+  `tokio::spawn`) with fail-fast structured `PipeError` propagation.
+
+### `klisp-capi`
+
+- **ABI version bumped to `14`**: `KLISP_ABI_VERSION` is now `14` to match the
+  `0.14.0` release line; no existing C symbols were removed or changed.
+
 ## Upgrading to `0.13.0`
 
 ### `klisp`

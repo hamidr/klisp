@@ -103,6 +103,11 @@ blueprints onto `lazyflow` 0.15 `Pipe<Value>` streams on Tokio:
 - **`compile_pipe` / `compile_pipe_with_state`**: lowers a `PipeVal` into a
   `Pipe<Value>` stream with optional `StreamBudgetState` accounting across
   nested streams.
+- **`drive_pipe_io`**: `Send`-safe async driver for `tokio::spawn` and `Send`
+  futures that derives per-step `Limits` / `ChainLimits` locally from
+  `PipeLimits` and `DriveOptions` (never holding non-`Send` references across
+  `.await`), with configurable `PipeErrorPolicy::{JournalError, FailFast}` for
+  propagating structured `PipeError` values directly.
 
 ### Live shared memory budgets
 

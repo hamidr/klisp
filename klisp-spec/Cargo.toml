@@ -2,7 +2,7 @@
 
 [package]
 name = "klisp-spec"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -13,9 +13,9 @@ repository = "https://github.com/hamidr/klisp"
 pipe = ["dep:klisp-lazyflow", "dep:tokio"]
 
 [dependencies]
-klisp = { version = "0.13.0", path = "..", features = ["modules", "include", "fs-loader"] }
+klisp = { version = "0.14.0", path = "..", features = ["modules", "include", "fs-loader"] }
 libtest-mimic = "0.8.2"
-klisp-lazyflow = { version = "0.13.0", path = "../klisp-lazyflow", optional = true }
+klisp-lazyflow = { version = "0.14.0", path = "../klisp-lazyflow", optional = true }
 tokio = { version = "1.44", features = ["rt"], optional = true }
 
 [[test]]
