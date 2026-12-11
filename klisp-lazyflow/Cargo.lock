@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "klisp"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "clojure-reader",
  "imbl",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "klisp-lazyflow"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "klisp",
  "lazyflow",

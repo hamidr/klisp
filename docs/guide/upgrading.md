@@ -3,6 +3,55 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.15.0`
+
+### `klisp`
+
+- **Unified surface syntax v2 and `ARTIFACT_VERSION = 4` (ADR-048)**:
+  - **Lists and tuples**: homogeneous lists are now written `[1 2 3]` and `[]`
+    (patterns: `[]`, `[p1 ... pn]`, `[p1 ... pn & rest]` with optional `:as w`);
+    fixed-arity tuples (arity >= 2) are written `(tuple a b ...)` in
+    expressions and patterns (with optional `:as w`) and `^(tuple T1 T2 ...)`
+    in type annotations. Legacy `'(1 2)`, `'()` / `(cons h t)` patterns, and
+    `^[T1 T2]` type annotations are rejected with a `Diagnostic`.
+  - **Records and maps**: `{:k v}` and bare `{}` are structural records
+    exclusively, accepted uniformly across expressions, `BoundaryType::Record`,
+    `BoundaryType::OpenRecord`, and `CommandType::any_record()`. Maps are
+    constructed with `(hmap k1 v1 ...)` and `(hmap)`. Legacy `{"a" 1}` map
+    literals are rejected with a `Diagnostic`.
+  - **Transparent pure lazy expressions (`'expr`)**: `'` in expression position
+    constructs a pure, memoized, transparently auto-forced lazy thunk of static
+    type `T` (`Value::Lazy`), deep-forced at host and `pipe`-stage boundaries,
+    with iterative VM forcing, cycle detection (`CallError::Body`), abnormal-exit
+    rollback, and per-snapshot thunk-ID sharing (`:thunks`) in `IoCache`.
+  - **Unified `^` / `defsig` types and removed shorthands**: inline `^`
+    annotations now share `defsig`'s type grammar (function types, effect rows,
+    and rigid `fn`-scoped lowercase type variables). `partial` (ADR-017) and
+    `#fn` (ADR-044) are removed in favor of `(fn [...] ...)`.
+  - **Uniform `kebab-case` naming**: all 16 `snake_case` builtins (`is-nil`,
+    `to-float`, `get-or`, `update-or`, `from-entries`, `has-key`, `map-len`,
+    `set/to-list`, `set/from-list`, `pipe/from-list`, `pipe/filter-map`,
+    `pipe/flat-map`, `pipe/take-while`, `pipe/chunks-timeout`, `pipe/delay-by`,
+    `pipe/for-each`), matching `PipeStage` EDN wire tags, and prelude macros
+    (`if-let`, `when-let`) now use `kebab-case`.
+  - **Stored artifacts**: `ARTIFACT_VERSION` moved from `3` to `4`; v3
+    artifacts fail to load with `ArtifactError::UnsupportedVersion(3)` and must
+    be recompiled from updated v2 source.
+- **Call-graph cleanliness**: eliminated remaining recursive cycles in
+  `src/io.rs` and `src/artifact.rs` (`0` unclassified cycles in
+  `scripts/callgraph-gate.sh`).
+
+### `klisp-capi`
+
+- **ABI version bumped to `15`**: `KLISP_ABI_VERSION` is now `15` to match
+  `0.15.0`. Record and open-record type/value builders now accept 0-field `{}`
+  records, and lazy returns are deep-forced before crossing the C ABI boundary.
+
+### `klisp-lazyflow`
+
+- **Pipe boundary deep-forcing**: lazy values emitted by pipe sources or stages
+  are deep-forced at the pipe boundary before entering `klisp-lazyflow`.
+
 ## Upgrading to `0.14.0`
 
 ### `klisp`
