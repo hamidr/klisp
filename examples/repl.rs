@@ -137,6 +137,7 @@ fn show_error(e: &CallError, name: &str, source: &str) -> String {
             message: format!("body error: {reason}"),
             pos: Some(*pos),
             source: err_source.clone(),
+            kind: klisp::DiagnosticKind::Type,
         }
         .render(name, source),
         CallError::Arity { expected, found } => {

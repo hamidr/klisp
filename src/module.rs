@@ -189,7 +189,8 @@ fn open_single_decl_frame(
             Diagnostic::unplaced(format!(
                 "declaration is larger than {} bytes",
                 dialect.source_limits.max_bytes
-            )),
+            ))
+            .with_kind(crate::diag::DiagnosticKind::Limit),
             source_name,
             is_root,
         ));
@@ -277,7 +278,8 @@ fn collect_single_decl(
             {
                 if dialect.forbid_user_macros {
                     return Err(tag_if_included(
-                        Diagnostic::new("defsyntax is not allowed in declarations", form.pos),
+                        Diagnostic::new("defsyntax is not allowed in declarations", form.pos)
+                            .with_kind(crate::diag::DiagnosticKind::Macro),
                         source_name,
                         is_root,
                     ));
@@ -763,7 +765,8 @@ where
                     Err(msg) => {
                         let mut d = Diagnostic::unplaced(format!(
                             "failed to resolve helper `{sym}`: {msg}"
-                        ));
+                        ))
+                        .with_kind(crate::diag::DiagnosticKind::Resolver);
                         if let Some(src) = &item.owner {
                             d = d.with_source(src.as_str());
                         }
@@ -775,6 +778,7 @@ where
                                 "resolved helper count exceeds maximum of {}",
                                 options.max_helpers
                             ))
+                            .with_kind(crate::diag::DiagnosticKind::Limit)
                             .with_source(sym.as_str()));
                         }
                         collect_named_single_source(dialect, &sym, &helper_source, state)?;
@@ -801,7 +805,8 @@ where
             let mut d = Diagnostic::unplaced(format!(
                 "cyclic function dependency: {}",
                 cycle.join(" -> ")
-            ));
+            ))
+            .with_kind(crate::diag::DiagnosticKind::Resolver);
             if cycle[0] != name {
                 d = d.with_source(cycle[0].as_str());
             }
@@ -974,6 +979,7 @@ fn collect_single_fn_body(
                         "defsyntax is not allowed in declarations",
                         form.pos,
                     )
+                    .with_kind(crate::diag::DiagnosticKind::Macro)
                     .with_source(source_name));
                 }
                 if body_form.is_some() {
@@ -1004,6 +1010,7 @@ fn collect_single_fn_body(
             if let Some(pos) = form.contains_defsyntax() {
                 return Err(
                     Diagnostic::new("defsyntax is not allowed in declarations", pos)
+                        .with_kind(crate::diag::DiagnosticKind::Macro)
                         .with_source(source_name),
                 );
             }
@@ -1113,6 +1120,7 @@ fn collect_source_frames(
                         "defsyntax is not allowed in declarations",
                         form.pos,
                     )
+                    .with_kind(crate::diag::DiagnosticKind::Macro)
                     .with_source(source_name));
                 }
                 state.macro_defs.push((source_name.to_string(), form));
@@ -1131,6 +1139,7 @@ fn collect_source_frames(
             if let Some(pos) = form.contains_defsyntax() {
                 return Err(
                     Diagnostic::new("defsyntax is not allowed in declarations", pos)
+                        .with_kind(crate::diag::DiagnosticKind::Macro)
                         .with_source(source_name),
                 );
             }
@@ -1434,7 +1443,9 @@ fn compile_collected(
             .and_then(|idx| def_sources.get(idx))
             .and_then(|s| s.as_deref())
             .unwrap_or(module_name);
-        Diagnostic::new(e.msg, e.pos).with_source(src)
+        Diagnostic::new(e.msg, e.pos)
+            .with_kind(e.kind)
+            .with_source(src)
     })?;
     let inferred_map = module_inferred.defs;
 

@@ -154,7 +154,8 @@ impl<'a> Reservation<'a> {
                     self.source, pos.line
                 ),
                 pos,
-            ));
+            )
+            .with_kind(crate::diag::DiagnosticKind::ReservedName));
         }
         if let Some(prefix) = crate::syntax::reserved_core_prefix(name) {
             return Err(Diagnostic::new(
@@ -162,7 +163,8 @@ impl<'a> Reservation<'a> {
                     "`{name}` uses the reserved `{prefix}` prefix and cannot be defined or bound"
                 ),
                 pos,
-            ));
+            )
+            .with_kind(crate::diag::DiagnosticKind::ReservedName));
         }
         Ok(())
     }

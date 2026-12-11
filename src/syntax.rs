@@ -114,7 +114,8 @@ impl<'a> CharCursor<'a> {
             return Err(Diagnostic::unplaced(format!(
                 "declaration is larger than {} bytes",
                 self.max_bytes
-            )));
+            ))
+            .with_kind(crate::diag::DiagnosticKind::Limit));
         }
         if ch == '\n' {
             self.line = self.line.saturating_add(1);
@@ -132,9 +133,21 @@ impl<'a> CharCursor<'a> {
 /// Leading whitespace, commas, and `;` line comments are skipped. String
 /// escapes (`\"`, `\\`), character literals (`\(`, `\)`, `\.`, `\space`), quote
 /// prefixes (`'`), and metadata prefixes (`^type`, `^(list int)`) are respected.
+fn map_syntax_err(d: Diagnostic) -> Diagnostic {
+    if d.kind == crate::diag::DiagnosticKind::Type {
+        d.with_kind(crate::diag::DiagnosticKind::Syntax)
+    } else {
+        d
+    }
+}
+
 /// Unclosed openers, unmatched/mismatched closers, and unterminated string
 /// literals return a [`Diagnostic`] with their 1-based [`Pos`].
 pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Diagnostic> {
+    scan_balanced_form_inner(input, limits).map_err(map_syntax_err)
+}
+
+fn scan_balanced_form_inner(input: &str, limits: SourceLimits) -> Result<usize, Diagnostic> {
     let mut cursor = CharCursor::new(input, limits.max_bytes);
     let mut stack: Vec<(char, Pos)> = Vec::new();
     let mut pending_top_forms: usize = 1;
@@ -232,7 +245,8 @@ pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Di
                         limits.max_nesting
                     ),
                     pos,
-                ));
+                )
+                .with_kind(crate::diag::DiagnosticKind::Limit));
             }
             continue;
         }
@@ -246,7 +260,8 @@ pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Di
                         limits.max_nesting
                     ),
                     pos,
-                ));
+                )
+                .with_kind(crate::diag::DiagnosticKind::Limit));
             }
             continue;
         }
@@ -320,6 +335,10 @@ pub fn scan_balanced_form(input: &str, limits: SourceLimits) -> Result<usize, Di
 /// declaration's leading head symbol, its position, and whether any top-level
 /// or nested list is headed by `defsyntax`.
 pub fn inspect_form(source: &str, limits: SourceLimits) -> Result<FormInfo, Diagnostic> {
+    inspect_form_inner(source, limits).map_err(map_syntax_err)
+}
+
+fn inspect_form_inner(source: &str, limits: SourceLimits) -> Result<FormInfo, Diagnostic> {
     let input = ReaderInput::new(source, limits)?;
     let mut forms = input.forms();
     let mut defs = Vec::new();
@@ -967,9 +986,10 @@ fn read_error(e: &ReadError) -> Diagnostic {
 
 fn check_source_size(source: &str, max_bytes: usize) -> Result<(), Diagnostic> {
     if source.len() > max_bytes {
-        return Err(Diagnostic::unplaced(format!(
-            "declaration is larger than {max_bytes} bytes"
-        )));
+        return Err(
+            Diagnostic::unplaced(format!("declaration is larger than {max_bytes} bytes"))
+                .with_kind(crate::diag::DiagnosticKind::Limit),
+        );
     }
     Ok(())
 }
@@ -1256,7 +1276,8 @@ impl FormDepth {
                     self.max_nesting
                 ),
                 pos,
-            ));
+            )
+            .with_kind(crate::diag::DiagnosticKind::Limit));
         }
         Ok(())
     }
@@ -1684,6 +1705,10 @@ fn is_ascii_ws_only(s: &str) -> bool {
 /// Parses exactly one klisp s-expression form from `source` under `limits`
 /// without macro expansion or evaluation.
 pub fn parse_form(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnostic> {
+    parse_form_inner(source, limits).map_err(map_syntax_err)
+}
+
+fn parse_form_inner(source: &str, limits: SourceLimits) -> Result<Syntax, Diagnostic> {
     let input = ReaderInput::new(source, limits)?;
     let mut forms = input.forms();
     let Some((form, end)) = forms.next_form()? else {
@@ -1704,6 +1729,13 @@ pub(crate) fn parse_prelude_forms_with(
     source: &str,
     limits: SourceLimits,
 ) -> Result<Vec<Syntax>, Diagnostic> {
+    parse_prelude_forms_with_inner(source, limits).map_err(map_syntax_err)
+}
+
+fn parse_prelude_forms_with_inner(
+    source: &str,
+    limits: SourceLimits,
+) -> Result<Vec<Syntax>, Diagnostic> {
     let input = ReaderInput::new(source, limits)?;
     let mut forms = input.forms();
     let mut out = Vec::new();
@@ -1715,6 +1747,15 @@ pub(crate) fn parse_prelude_forms_with(
 
 #[cfg(not(feature = "include"))]
 pub(crate) fn parse_declaration_forms_with(
+    source: &str,
+    limits: SourceLimits,
+    forbid_user_macros: bool,
+) -> Result<(Vec<Syntax>, Syntax), Diagnostic> {
+    parse_declaration_forms_with_inner(source, limits, forbid_user_macros).map_err(map_syntax_err)
+}
+
+#[cfg(not(feature = "include"))]
+fn parse_declaration_forms_with_inner(
     source: &str,
     limits: SourceLimits,
     forbid_user_macros: bool,
@@ -1733,10 +1774,10 @@ pub(crate) fn parse_declaration_forms_with(
         };
         if form.is_defsyntax() {
             if forbid_user_macros {
-                return Err(Diagnostic::new(
-                    "defsyntax is not allowed in declarations",
-                    form.pos,
-                ));
+                return Err(
+                    Diagnostic::new("defsyntax is not allowed in declarations", form.pos)
+                        .with_kind(crate::diag::DiagnosticKind::Macro),
+                );
             }
             defs.push(form);
         } else {

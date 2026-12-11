@@ -74,6 +74,7 @@ pub(super) fn validate_command_sigs(
                 msg,
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
     }
@@ -83,6 +84,7 @@ pub(super) fn validate_command_sigs(
                 msg,
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
     }
@@ -93,6 +95,7 @@ pub(super) fn validate_command_sigs(
                 msg,
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         if !seen_pure.insert(sig.name.as_str()) {
@@ -100,6 +103,7 @@ pub(super) fn validate_command_sigs(
                 msg: format!("duplicate pure host function `{}`", sig.name),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         if Builtin::from_name(&sig.name).is_some() {
@@ -107,6 +111,7 @@ pub(super) fn validate_command_sigs(
                 msg: format!("pure host function `{}` conflicts with builtin", sig.name),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         if commands.iter().any(|c| c.name == sig.name) {
@@ -117,6 +122,7 @@ pub(super) fn validate_command_sigs(
                 ),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         if pipe_sources.iter().any(|c| c.name == sig.name) {
@@ -127,6 +133,7 @@ pub(super) fn validate_command_sigs(
                 ),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
     }

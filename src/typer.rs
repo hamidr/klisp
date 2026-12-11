@@ -42,6 +42,7 @@ pub(crate) struct TypeError {
     pub(crate) pos: Pos,
     #[cfg_attr(not(feature = "modules"), allow(dead_code))]
     pub(crate) def_idx: Option<usize>,
+    pub(crate) kind: crate::diag::DiagnosticKind,
 }
 
 impl TypeError {
@@ -56,6 +57,13 @@ impl TypeError {
     fn with_def_opt(mut self, idx: Option<usize>) -> Self {
         if self.def_idx.is_none() {
             self.def_idx = idx;
+        }
+        self
+    }
+
+    fn into_contract(mut self) -> Self {
+        if self.kind == crate::diag::DiagnosticKind::Type {
+            self.kind = crate::diag::DiagnosticKind::Contract;
         }
         self
     }
@@ -553,6 +561,14 @@ fn check_contract_arity(
     arity: usize,
     pos: Pos,
 ) -> Result<(), TypeError> {
+    check_contract_arity_inner(contract, arity, pos).map_err(TypeError::into_contract)
+}
+
+fn check_contract_arity_inner(
+    contract: &crate::contract::SignatureContract,
+    arity: usize,
+    pos: Pos,
+) -> Result<(), TypeError> {
     if let Some(constraint) = contract.arity() {
         match constraint {
             crate::contract::ArityConstraint::Exact(expected) if arity != expected => {
@@ -562,6 +578,7 @@ fn check_contract_arity(
                     ),
                     pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
             crate::contract::ArityConstraint::AtLeast(min) if arity < min => {
@@ -569,6 +586,7 @@ fn check_contract_arity(
                     msg: format!("contract requires at least {min} parameter(s), found {arity}"),
                     pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
             _ => {}
@@ -582,6 +600,7 @@ fn check_contract_arity(
                 ),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
     }
@@ -606,12 +625,18 @@ fn check_contract_io(
                 ),
                 None => ("contract forbids `io` effect".to_string(), body_pos),
             };
-            Err(TypeError { msg, pos, def_idx })
+            Err(TypeError {
+                msg,
+                pos,
+                def_idx,
+                kind: crate::diag::DiagnosticKind::Type,
+            })
         }
         crate::contract::IoPolicy::Require if !row.io => Err(TypeError {
             msg: "contract requires `io` effect".to_string(),
             pos: body_pos,
             def_idx,
+            kind: crate::diag::DiagnosticKind::Type,
         }),
         _ => Ok(()),
     }
@@ -655,6 +680,7 @@ fn check_contract_fails(
                 ),
                 pos,
                 def_idx,
+                kind: crate::diag::DiagnosticKind::Type,
             })
         }
         crate::contract::FailPolicy::Allowed(allowed) => {
@@ -670,6 +696,7 @@ fn check_contract_fails(
                         ),
                         pos,
                         def_idx,
+                        kind: crate::diag::DiagnosticKind::Type,
                     });
                 }
             }
@@ -703,6 +730,7 @@ fn check_contract_pipes(
                 ),
                 pos: param.pos,
                 def_idx,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
     }
@@ -714,6 +742,7 @@ fn check_contract_pipes(
             ),
             pos: ir.expr_pos(lam.body),
             def_idx,
+            kind: crate::diag::DiagnosticKind::Type,
         });
     }
     Ok(())
@@ -731,9 +760,12 @@ fn check_contract_effects(
     def_idx: Option<usize>,
 ) -> Result<(), TypeError> {
     let body_pos = ir.expr_pos(ir.lambda(root).body);
-    check_contract_io(arena, effects, body_pos, policy.io, def_idx)?;
-    check_contract_fails(arena, effects, body_pos, &policy.fails, def_idx)?;
+    check_contract_io(arena, effects, body_pos, policy.io, def_idx)
+        .map_err(TypeError::into_contract)?;
+    check_contract_fails(arena, effects, body_pos, &policy.fails, def_idx)
+        .map_err(TypeError::into_contract)?;
     check_contract_pipes(arena, params, ret, ir, root, policy.pipes, def_idx)
+        .map_err(TypeError::into_contract)
 }
 
 #[cfg(test)]
@@ -869,6 +901,7 @@ pub(crate) fn check_lambda_with_limits(
             msg: "declaration is not a function".to_string(),
             pos: root_pos,
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         }),
     }
 }
@@ -979,6 +1012,7 @@ pub(crate) fn check_module_defs_with_limits(
                 msg: d.message,
                 pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
                 def_idx: Some(idx),
+                kind: crate::diag::DiagnosticKind::Type,
             })?;
             c.check_type_budget(ir.lambda(*lam_id).pos)?;
             if let Some(name_id) = def_name_ids[idx] {
@@ -1024,6 +1058,7 @@ pub(crate) fn check_module_defs_with_limits(
                     msg: d.message,
                     pos: d.pos.unwrap_or_else(|| ir.lambda(*lam_id).pos),
                     def_idx: Some(idx),
+                    kind: crate::diag::DiagnosticKind::Type,
                 })?;
                 if !rigid.rigid_rows.is_empty() {
                     if let Some(name_id) = def_name_ids[idx] {
@@ -1161,6 +1196,7 @@ pub(crate) fn check_module_defs_with_limits(
                     msg: "declaration is not a function".to_string(),
                     pos: lam_pos,
                     def_idx: Some(idx),
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
         }
@@ -1186,6 +1222,7 @@ impl Checker<'_, '_, '_> {
             msg: format!("declaration exceeds maximum type nodes ({limit})"),
             pos,
             def_idx: self.current_def,
+            kind: crate::diag::DiagnosticKind::Limit,
         }
     }
 
@@ -1194,6 +1231,7 @@ impl Checker<'_, '_, '_> {
             msg: "declaration exceeds compile memory budget".to_string(),
             pos,
             def_idx: self.current_def,
+            kind: crate::diag::DiagnosticKind::Limit,
         }
     }
 
@@ -1223,6 +1261,7 @@ impl Checker<'_, '_, '_> {
                 msg: format!("record {record} is missing field `:{field}`"),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             }),
             Err(UnifyError::CyclicRow) => {
                 let re = self.infer.resolve_id(expected);
@@ -1235,6 +1274,7 @@ impl Checker<'_, '_, '_> {
                     ),
                     pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 })
             }
             Err(UnifyError::EffectMismatch { effect, origin }) => {
@@ -1251,6 +1291,7 @@ impl Checker<'_, '_, '_> {
                     ),
                     pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 })
             }
         }
@@ -1417,6 +1458,11 @@ impl Checker<'_, '_, '_> {
                 msg,
                 pos,
                 def_idx: None,
+                kind: if matches!(want, Want::Scalar) {
+                    crate::diag::DiagnosticKind::Contract
+                } else {
+                    crate::diag::DiagnosticKind::Type
+                },
             });
         }
         Ok(())
@@ -1510,6 +1556,7 @@ impl Checker<'_, '_, '_> {
             msg,
             pos: err_pos,
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         }
     }
 
@@ -1537,6 +1584,7 @@ impl Checker<'_, '_, '_> {
                     ),
                     pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 })
             }
         }
@@ -1564,6 +1612,7 @@ impl Checker<'_, '_, '_> {
                 msg: "effect mismatch".to_string(),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             }),
         }
     }
@@ -1847,6 +1896,7 @@ impl Checker<'_, '_, '_> {
                     ),
                     pos: self.ir.lambda(*lam_id).pos,
                     def_idx: Some(idx),
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
             let mut q = BTreeSet::new();
@@ -1909,6 +1959,7 @@ impl Checker<'_, '_, '_> {
                 msg: "rigid type variable escaped into exported signature".to_string(),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         {
@@ -1926,6 +1977,7 @@ impl Checker<'_, '_, '_> {
                                 msg,
                                 pos,
                                 def_idx: None,
+                                kind: crate::diag::DiagnosticKind::Type,
                             });
                         }
                     }
@@ -1937,6 +1989,7 @@ impl Checker<'_, '_, '_> {
                                 msg,
                                 pos,
                                 def_idx: None,
+                                kind: crate::diag::DiagnosticKind::Type,
                             });
                         }
                     }
@@ -2043,12 +2096,14 @@ impl Checker<'_, '_, '_> {
                                 msg: "`partial` result must take at least 1 argument; use `(fn [] ...)` for a 0-argument function".to_string(),
                                 pos: pc.pos,
                                 def_idx: pc.def_idx,
+                                kind: crate::diag::DiagnosticKind::Type,
                             });
                         }
                         let remaining = u16::try_from(args_len).map_err(|_| TypeError {
                             msg: "`partial` remaining arity exceeds maximum".to_string(),
                             pos: pc.pos,
                             def_idx: pc.def_idx,
+                            kind: crate::diag::DiagnosticKind::Type,
                         })?;
                         let slice = self.infer.arena.type_slice(start, args_len + 1);
                         let rem_params = &slice[..args_len as usize];
@@ -2075,6 +2130,7 @@ impl Checker<'_, '_, '_> {
                             ),
                             pos: pc.pos,
                             def_idx: pc.def_idx,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     }
                     (_, _) => {
@@ -2086,6 +2142,7 @@ impl Checker<'_, '_, '_> {
                             ),
                             pos: pc.target_pos,
                             def_idx: pc.def_idx,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     }
                 }
@@ -2095,6 +2152,7 @@ impl Checker<'_, '_, '_> {
                     msg: "`partial` target arity cannot be inferred; add a type annotation or call site that fixes its arity".to_string(),
                     pos: next[0].pos,
                     def_idx: next[0].def_idx,
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
             pending = next;
@@ -2181,6 +2239,11 @@ impl Checker<'_, '_, '_> {
                 msg,
                 pos: c.pos,
                 def_idx: c.def_idx,
+                kind: if matches!(c.want, Want::Scalar) {
+                    crate::diag::DiagnosticKind::Contract
+                } else {
+                    crate::diag::DiagnosticKind::Type
+                },
             });
         }
         Ok(())
@@ -2206,6 +2269,7 @@ impl Checker<'_, '_, '_> {
             msg: d.message,
             pos: d.pos.unwrap_or_default(),
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         })
     }
 
@@ -2229,6 +2293,7 @@ impl Checker<'_, '_, '_> {
             msg: d.message,
             pos: d.pos.unwrap_or_default(),
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         })
     }
 
@@ -2256,7 +2321,7 @@ impl Checker<'_, '_, '_> {
         constraint: &crate::contract::ParamConstraint,
         pos: Pos,
     ) -> Result<(), TypeError> {
-        match constraint {
+        let res = match constraint {
             crate::contract::ParamConstraint::Exact(bt) => {
                 let expected = bt.to_type_id_with_infer(&mut self.infer);
                 self.expect(expected, param_ty, pos)
@@ -2272,7 +2337,8 @@ impl Checker<'_, '_, '_> {
                 self.require(param_ty, pos, Want::Scalar);
                 Ok(())
             }
-        }
+        };
+        res.map_err(TypeError::into_contract)
     }
 
     fn apply_return_constraint(
@@ -2281,7 +2347,7 @@ impl Checker<'_, '_, '_> {
         constraint: &crate::contract::ReturnConstraint,
         pos: Pos,
     ) -> Result<(), TypeError> {
-        match constraint {
+        let res = match constraint {
             crate::contract::ReturnConstraint::Exact(bt) => {
                 let expected = bt.to_type_id_with_infer(&mut self.infer);
                 self.expect(expected, ret_ty, pos)
@@ -2296,6 +2362,7 @@ impl Checker<'_, '_, '_> {
                         ),
                         pos,
                         def_idx: self.current_def,
+                        kind: crate::diag::DiagnosticKind::Contract,
                     });
                 }
                 let expected = bt.to_type_id_with_infer(&mut self.infer);
@@ -2319,7 +2386,8 @@ impl Checker<'_, '_, '_> {
                 self.require(ret_ty, pos, Want::Scalar);
                 Ok(())
             }
-        }
+        };
+        res.map_err(TypeError::into_contract)
     }
 
     fn infer_lambda_with_params(
@@ -2721,6 +2789,7 @@ impl Checker<'_, '_, '_> {
                                     msg: "`recur` is only valid in tail position".to_string(),
                                     pos,
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                             }
                             let Some(target) = self.recur_targets.last_mut() else {
@@ -2728,6 +2797,7 @@ impl Checker<'_, '_, '_> {
                                     msg: "`recur` has no enclosing `loop` or `fn`".to_string(),
                                     pos,
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                             };
                             target.used = true;
@@ -2747,6 +2817,7 @@ impl Checker<'_, '_, '_> {
                                     ),
                                     pos,
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                             }
                             stack.push(ExprFrame::RecurFinish {
@@ -2953,6 +3024,7 @@ impl Checker<'_, '_, '_> {
                                         ),
                                         pos,
                                         def_idx: None,
+                                        kind: crate::diag::DiagnosticKind::Type,
                                     });
                                 }
                                 (Some(None), Some(expr)) => {
@@ -2962,6 +3034,7 @@ impl Checker<'_, '_, '_> {
                                         ),
                                         pos: self.ir.expr_pos(expr),
                                         def_idx: None,
+                                        kind: crate::diag::DiagnosticKind::Type,
                                     });
                                 }
                                 (None, _) => {
@@ -2969,6 +3042,7 @@ impl Checker<'_, '_, '_> {
                                         msg: format!("unknown variant `{enum_name}/{tag_str}`"),
                                         pos,
                                         def_idx: None,
+                                        kind: crate::diag::DiagnosticKind::Type,
                                     });
                                 }
                             }
@@ -3085,6 +3159,7 @@ impl Checker<'_, '_, '_> {
                             msg: "loop has no exit path: every branch ends in `recur`".to_string(),
                             pos,
                             def_idx: None,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     }
                     vals.push((ty, true));
@@ -3186,6 +3261,7 @@ impl Checker<'_, '_, '_> {
                             msg: "`?` can only be used inside a `fn`".to_string(),
                             pos,
                             def_idx: None,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     };
                     *flag = true;
@@ -3249,6 +3325,7 @@ impl Checker<'_, '_, '_> {
                                     msg: "effect mismatch".to_string(),
                                     pos: body_pos,
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                             }
                         };
@@ -3294,6 +3371,7 @@ impl Checker<'_, '_, '_> {
                                 msg: "ambiguous failure variable pattern in `recover`: multiple failure types are possible; match a specific pattern or use `_`".to_string(),
                                 pos: pat_pos,
                                 def_idx: None,
+                                kind: crate::diag::DiagnosticKind::Type,
                             });
                         }
                         match crate::signature::boundary_type_for_recover_id(
@@ -3311,6 +3389,7 @@ impl Checker<'_, '_, '_> {
                                     msg: "ambiguous failure pattern in `recover`: pattern bindings require a concrete boundary failure type".to_string(),
                                     pos: pat_pos,
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                             }
                             Err(_) => {}
@@ -3542,6 +3621,7 @@ impl Checker<'_, '_, '_> {
                             msg: "fn has no exit path: every branch ends in `recur`".to_string(),
                             pos: lam.pos,
                             def_idx: None,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     }
                     if used_try {
@@ -3588,6 +3668,7 @@ impl Checker<'_, '_, '_> {
                                         ),
                                         pos: p.pos,
                                         def_idx: None,
+                                        kind: crate::diag::DiagnosticKind::Type,
                                     });
                                 }
                             }
@@ -3618,6 +3699,7 @@ impl Checker<'_, '_, '_> {
                                     ),
                                     pos: body_pos,
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                             }
                         }
@@ -3647,6 +3729,7 @@ impl Checker<'_, '_, '_> {
                     msg: "`or` pattern requires at least 2 sub-patterns".to_string(),
                     pos: self.ir.pat_pos(root),
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             };
             let mut first_vars: BTreeMap<(StrId, SymbolOrigin), (TypeId, Pos)> = BTreeMap::new();
@@ -3664,6 +3747,7 @@ impl Checker<'_, '_, '_> {
                             ),
                             pos: self.ir.pat_pos(alt),
                             def_idx: None,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     }
                 }
@@ -3676,6 +3760,7 @@ impl Checker<'_, '_, '_> {
                             ),
                             pos: alt_var_pos,
                             def_idx: None,
+                            kind: crate::diag::DiagnosticKind::Type,
                         });
                     };
                     self.expect(first_var_ty, alt_var_ty, alt_var_pos)?;
@@ -3782,6 +3867,7 @@ impl Checker<'_, '_, '_> {
                                     ),
                                     pos: self.ir.pat_pos(id),
                                     def_idx: None,
+                                    kind: crate::diag::DiagnosticKind::Type,
                                 });
                                 }
                                 (Some(None), Some(sub)) => {
@@ -3791,6 +3877,7 @@ impl Checker<'_, '_, '_> {
                                     ),
                                         pos: self.ir.pat_pos(sub),
                                         def_idx: None,
+                                        kind: crate::diag::DiagnosticKind::Type,
                                     });
                                 }
                                 (None, _) => {
@@ -3798,6 +3885,7 @@ impl Checker<'_, '_, '_> {
                                         msg: format!("unknown variant `{enum_name}/{tag_str}`"),
                                         pos: self.ir.pat_pos(id),
                                         def_idx: None,
+                                        kind: crate::diag::DiagnosticKind::Type,
                                     });
                                 }
                             }
@@ -3807,6 +3895,7 @@ impl Checker<'_, '_, '_> {
                                 msg: "`or` patterns are only allowed at the top level of a `match` or `recover` arm".to_string(),
                                 pos: self.ir.pat_pos(id),
                                 def_idx: None,
+                                kind: crate::diag::DiagnosticKind::Type,
                             });
                         }
                     }
@@ -3911,6 +4000,7 @@ impl Checker<'_, '_, '_> {
                 msg: "`partial` can only be called directly as `(partial f arg1 ...)`".to_string(),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         if let Some(b) = Builtin::from_name(name_str) {
@@ -3950,6 +4040,7 @@ impl Checker<'_, '_, '_> {
             msg,
             pos,
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         })
     }
 
@@ -4555,6 +4646,7 @@ impl Checker<'_, '_, '_> {
                     msg: "`partial` expects a function and at least one bound argument".to_string(),
                     pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
             stack.push(ExprFrame::CallFinish(CallFinishKind::Partial {
@@ -4586,6 +4678,7 @@ impl Checker<'_, '_, '_> {
                             .to_string(),
                         pos,
                         def_idx: None,
+                        kind: crate::diag::DiagnosticKind::Type,
                     });
                 }
                 let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
@@ -4609,6 +4702,7 @@ impl Checker<'_, '_, '_> {
                         msg: "dissoc expects a map followed by one or more keys".to_string(),
                         pos,
                         def_idx: None,
+                        kind: crate::diag::DiagnosticKind::Type,
                     });
                 }
                 let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
@@ -4631,6 +4725,7 @@ impl Checker<'_, '_, '_> {
                         msg: "merge expects at least 2 maps".to_string(),
                         pos,
                         def_idx: None,
+                        kind: crate::diag::DiagnosticKind::Type,
                     });
                 }
                 let (k, v) = (self.infer.fresh_id(), self.infer.fresh_id());
@@ -4670,6 +4765,7 @@ impl Checker<'_, '_, '_> {
                         msg: format!("expected {expected} arguments, found {}", tail.len()),
                         pos,
                         def_idx: None,
+                        kind: crate::diag::DiagnosticKind::Type,
                     });
                 }
                 stack.push(ExprFrame::CallFinish(CallFinishKind::Pipe {
@@ -4753,6 +4849,7 @@ impl Checker<'_, '_, '_> {
                             ),
                             pos: self.ir.expr_pos(args[0]),
                             def_idx: None,
+                            kind: crate::diag::DiagnosticKind::Type,
                         })
                     }
                 }
@@ -4818,6 +4915,7 @@ impl Checker<'_, '_, '_> {
                                 ),
                                 pos,
                                 def_idx: None,
+                                kind: crate::diag::DiagnosticKind::Type,
                             });
                         }
                         let slice = self.infer.arena.type_slice(start, fn_arity + 1);
@@ -4878,6 +4976,7 @@ impl Checker<'_, '_, '_> {
                 ),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         if k >= n {
@@ -4887,6 +4986,7 @@ impl Checker<'_, '_, '_> {
                 ),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         for ((&param, &found), &arg_pos) in params[..k].iter().zip(bound_tys).zip(bound_pos) {
@@ -4896,6 +4996,7 @@ impl Checker<'_, '_, '_> {
             msg: "`partial` remaining arity exceeds maximum".to_string(),
             pos,
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         })?;
         self.partial_arities.insert(call_id, remaining);
         if eff != EffectRowId::PURE {
@@ -4924,6 +5025,7 @@ impl Checker<'_, '_, '_> {
                 msg: "effect mismatch".to_string(),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             }),
         }
     }

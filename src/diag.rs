@@ -1,11 +1,34 @@
 use crate::ast::Pos;
 
+/// Structured category of a compile-time or host [`Diagnostic`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiagnosticKind {
+    /// Lexical or syntactic error during reading or parsing.
+    Syntax,
+    /// Error defining or expanding a `defsyntax` macro.
+    Macro,
+    /// Attempt to define or bind a name reserved by `Dialect::reserve_names`.
+    ReservedName,
+    /// Type inference, lowering, signature, or bytecode compilation error.
+    Type,
+    /// Host [`crate::SignatureContract`] violation.
+    Contract,
+    /// Helper lookup or dependency-cycle error in `declare_with_resolver`.
+    Resolver,
+    /// Source size, nesting, macro expansion, type-node, helper-count, or compile-memory limit breach.
+    Limit,
+    /// Host-supplied diagnostic (for example from a specialized command resolver).
+    Host,
+}
+
 /// A compile-time or runtime diagnostic with an optional source position and source name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub message: String,
     pub pos: Option<Pos>,
     pub source: Option<String>,
+    pub kind: DiagnosticKind,
 }
 
 impl Diagnostic {
@@ -14,6 +37,7 @@ impl Diagnostic {
             message: message.into(),
             pos: Some(pos),
             source: None,
+            kind: DiagnosticKind::Type,
         }
     }
 
@@ -22,7 +46,19 @@ impl Diagnostic {
             message: message.into(),
             pos: None,
             source: None,
+            kind: DiagnosticKind::Type,
         }
+    }
+
+    /// Returns the structured [`DiagnosticKind`] of this diagnostic.
+    pub fn kind(&self) -> DiagnosticKind {
+        self.kind
+    }
+
+    /// Returns a copy of this diagnostic categorized as `kind`.
+    pub fn with_kind(mut self, kind: DiagnosticKind) -> Diagnostic {
+        self.kind = kind;
+        self
     }
 
     /// Returns a copy of this diagnostic attributed to `source`.
@@ -126,5 +162,122 @@ mod tests {
 
         let d_scan = scan_balanced_form("(fn [x]", SourceLimits::default()).unwrap_err();
         assert_eq!(d_scan.source, None);
+    }
+
+    #[test]
+    fn given_syntax_error_when_declaring_then_kind_is_syntax() {
+        let d = declare("f", "(fn [x]").unwrap_err();
+        assert_eq!(d.kind(), DiagnosticKind::Syntax);
+        assert_eq!(d.kind, DiagnosticKind::Syntax);
+    }
+
+    #[test]
+    fn given_macro_error_when_declaring_then_kind_is_macro() {
+        let d = Dialect::new()
+            .prelude("(defsyntax broken)")
+            .precompile_preludes()
+            .unwrap_err();
+        assert_eq!(d.kind(), DiagnosticKind::Macro);
+
+        let d_forbid = declare_with(
+            &Dialect::new().forbid_user_macros(true),
+            "f",
+            "(defsyntax m ([?x] ?x)) (fn [x] (m x))",
+        )
+        .unwrap_err();
+        assert_eq!(d_forbid.kind(), DiagnosticKind::Macro);
+    }
+
+    #[test]
+    fn given_reserved_name_when_declaring_then_kind_is_reserved_name() {
+        let dialect = Dialect::new().reserve_names(["check"]);
+        let d = declare_with(&dialect, "check", "(fn [x] x)").unwrap_err();
+        assert_eq!(d.kind(), DiagnosticKind::ReservedName);
+    }
+
+    #[test]
+    fn given_type_error_when_declaring_then_kind_is_type() {
+        let d = declare("f", "(fn [x] (+ x \"a\"))").unwrap_err();
+        assert_eq!(d.kind(), DiagnosticKind::Type);
+    }
+
+    #[test]
+    fn given_contract_violations_when_declaring_then_kind_is_contract() {
+        let arity_dialect = Dialect::new().with_contract(
+            crate::SignatureContract::new().with_arity(crate::ArityConstraint::Exact(2)),
+        );
+        let d_arity = declare_with(&arity_dialect, "f", "(fn [x] (+ x 1))").unwrap_err();
+        assert_eq!(d_arity.kind(), DiagnosticKind::Contract);
+
+        let ret_dialect = Dialect::new().with_contract(
+            crate::SignatureContract::new().with_return(crate::ReturnConstraint::Scalar),
+        );
+        let d_ret = declare_with(&ret_dialect, "f", "(fn [] '(1 2))").unwrap_err();
+        assert_eq!(d_ret.kind(), DiagnosticKind::Contract);
+
+        let io_dialect =
+            Dialect::new()
+                .with_contract(crate::SignatureContract::new().with_effects(
+                    crate::EffectPolicy::default().with_io(crate::IoPolicy::Require),
+                ));
+        let d_io = declare_with(&io_dialect, "f", "(fn [] 1)").unwrap_err();
+        assert_eq!(d_io.kind(), DiagnosticKind::Contract);
+    }
+
+    #[test]
+    fn given_limit_breaches_when_declaring_then_kind_is_limit() {
+        let bytes_dialect = Dialect::new().with_source_limits(SourceLimits {
+            max_bytes: 8,
+            ..SourceLimits::default()
+        });
+        let d_bytes = declare_with(&bytes_dialect, "f", "(fn [x] (+ x 1))").unwrap_err();
+        assert_eq!(d_bytes.kind(), DiagnosticKind::Limit);
+
+        let nest_dialect = Dialect::new().with_source_limits(SourceLimits {
+            max_nesting: 2,
+            ..SourceLimits::default()
+        });
+        let d_nest = declare_with(&nest_dialect, "f", "(fn [x] (+ (+ x 1) 2))").unwrap_err();
+        assert_eq!(d_nest.kind(), DiagnosticKind::Limit);
+
+        let exp_dialect = Dialect::new()
+            .prelude("(defsyntax dup ([?x] (+ ?x ?x)))")
+            .with_expansion_limits(crate::ExpansionLimits {
+                max_nodes: 5,
+                ..crate::ExpansionLimits::default()
+            });
+        let d_exp = declare_with(&exp_dialect, "f", "(fn [x] (dup (dup (dup x))))").unwrap_err();
+        assert_eq!(d_exp.kind(), DiagnosticKind::Limit);
+
+        let type_dialect = Dialect::new().with_type_limits(crate::TypeLimits { max_nodes: 2 });
+        let d_type = declare_with(&type_dialect, "f", "(fn [x] (+ x 1))").unwrap_err();
+        assert_eq!(d_type.kind(), DiagnosticKind::Limit);
+    }
+
+    #[cfg(feature = "modules")]
+    #[test]
+    fn given_resolver_errors_when_declaring_then_kind_is_resolver() {
+        let dialect = Dialect::new();
+        let opts = crate::ResolverOptions::default();
+        let d_lookup =
+            crate::declare_with_resolver(&dialect, &opts, "main", "(fn [x] (helper x))", |_name| {
+                Err("storage unavailable".to_string())
+            })
+            .unwrap_err();
+        assert_eq!(d_lookup.kind(), DiagnosticKind::Resolver);
+
+        let no_cycles = crate::ResolverOptions::new().with_allow_cycles(false);
+        let d_cycle = crate::declare_with_resolver(
+            &dialect,
+            &no_cycles,
+            "a",
+            "(fn [^int x] (b x))",
+            |name| match name {
+                "b" => Ok(Some("(fn [^int x] (a x))".to_string())),
+                _ => Ok(None),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(d_cycle.kind(), DiagnosticKind::Resolver);
     }
 }

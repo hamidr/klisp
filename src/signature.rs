@@ -125,7 +125,8 @@ pub(crate) enum SigReject {
 impl SigReject {
     pub(crate) fn into_diagnostic(self) -> Diagnostic {
         match self {
-            SigReject::NonBoundary(d) | SigReject::BudgetExceeded(d) => d,
+            SigReject::NonBoundary(d) => d,
+            SigReject::BudgetExceeded(d) => d.with_kind(crate::diag::DiagnosticKind::Limit),
         }
     }
 }

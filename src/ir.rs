@@ -1442,6 +1442,7 @@ pub(crate) fn resolve_type_defs_on_arena(
             }
             arena.charge_budget(budget).map_err(|_| {
                 Diagnostic::new("declaration exceeds compile memory budget", use_pos)
+                    .with_kind(crate::diag::DiagnosticKind::Limit)
                     .with_source(entry_src)
             })?;
             match frame {
@@ -1832,6 +1833,7 @@ pub(crate) fn resolve_type_defs_on_arena(
         }
         arena.charge_budget(budget).map_err(|_| {
             Diagnostic::new("declaration exceeds compile memory budget", use_pos)
+                .with_kind(crate::diag::DiagnosticKind::Limit)
                 .with_source(entry_src)
         })?;
         vals.clear();
@@ -1873,12 +1875,14 @@ pub(crate) fn check_arena_budget(
             return Err(Diagnostic::new(
                 format!("declaration exceeds maximum type nodes ({limit})"),
                 pos,
-            ));
+            )
+            .with_kind(crate::diag::DiagnosticKind::Limit));
         }
     }
-    arena
-        .charge_budget(budget)
-        .map_err(|_| Diagnostic::new("declaration exceeds compile memory budget", pos))?;
+    arena.charge_budget(budget).map_err(|_| {
+        Diagnostic::new("declaration exceeds compile memory budget", pos)
+            .with_kind(crate::diag::DiagnosticKind::Limit)
+    })?;
     Ok(())
 }
 

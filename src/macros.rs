@@ -170,6 +170,14 @@ struct Expander<'a> {
     used_names: HashSet<Arc<str>>,
 }
 
+fn map_macro_err(d: Diagnostic) -> Diagnostic {
+    if d.kind == crate::diag::DiagnosticKind::Type {
+        d.with_kind(crate::diag::DiagnosticKind::Macro)
+    } else {
+        d
+    }
+}
+
 impl Expander<'_> {
     fn rename_binder(&mut self, name: &str, pos: Pos) -> Arc<str> {
         if let Some(source) = &self.template_source {
@@ -207,7 +215,8 @@ impl Expander<'_> {
                     self.limits.max_nodes
                 ),
                 pos,
-            ));
+            )
+            .with_kind(crate::diag::DiagnosticKind::Limit));
         }
         Ok(())
     }
@@ -242,6 +251,10 @@ pub(crate) struct PreludeMacros {
 
 impl PreludeMacros {
     fn compile(preludes: &[String], source_limits: SourceLimits) -> Result<Self, Diagnostic> {
+        Self::compile_inner(preludes, source_limits).map_err(map_macro_err)
+    }
+
+    fn compile_inner(preludes: &[String], source_limits: SourceLimits) -> Result<Self, Diagnostic> {
         #[cfg(test)]
         PRELUDE_COMPILES.with(|c| c.set(c.get() + 1));
         let mut defs = HashMap::new();
@@ -293,6 +306,17 @@ impl PreludeCache {
 }
 
 pub(crate) fn expand_reserving<'a>(
+    prelude_macros: &PreludeMacros,
+    local_defs: impl Iterator<Item = (&'a str, Option<&'a str>, &'a Syntax)>,
+    reserved: &BTreeSet<String>,
+    form: Syntax,
+    limits: ExpansionLimits,
+) -> Result<Syntax, Diagnostic> {
+    expand_reserving_inner(prelude_macros, local_defs, reserved, form, limits)
+        .map_err(map_macro_err)
+}
+
+fn expand_reserving_inner<'a>(
     prelude_macros: &PreludeMacros,
     local_defs: impl Iterator<Item = (&'a str, Option<&'a str>, &'a Syntax)>,
     reserved: &BTreeSet<String>,
@@ -2833,7 +2857,8 @@ fn expand_macro_once(
                 state.limits.max_depth
             ),
             pos,
-        ));
+        )
+        .with_kind(crate::diag::DiagnosticKind::Limit));
     }
     let (template_origin, matched) = {
         let def = match table {
@@ -3087,7 +3112,8 @@ fn enter_expand_node(
                     state.limits.max_nesting
                 ),
                 node.pos,
-            ));
+            )
+            .with_kind(crate::diag::DiagnosticKind::Limit));
         }
         state.nesting += 1;
         let pos = node.pos;

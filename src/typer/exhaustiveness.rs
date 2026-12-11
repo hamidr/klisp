@@ -350,6 +350,7 @@ fn is_useful_ir(
                     .to_string(),
                 pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         *steps += 1;
@@ -456,6 +457,7 @@ pub(super) fn check_match_arms_ir(
                     msg,
                     pos: pat_pos,
                     def_idx: None,
+                    kind: crate::diag::DiagnosticKind::Type,
                 });
             }
         }
@@ -509,12 +511,14 @@ pub(super) fn check_match_arms_ir(
                 msg,
                 pos: match_pos,
                 def_idx: None,
+                kind: crate::diag::DiagnosticKind::Type,
             });
         }
         return Err(TypeError {
             msg: "match is not exhaustive: add a `_` arm".to_string(),
             pos: match_pos,
             def_idx: None,
+            kind: crate::diag::DiagnosticKind::Type,
         });
     }
     Ok(())

@@ -96,7 +96,7 @@ pub use contract::{
     ArityConstraint, EffectPolicy, FailPolicy, IoPolicy, ParamConstraint, PipePolicy,
     ReturnConstraint, SignatureContract,
 };
-pub use diag::Diagnostic;
+pub use diag::{Diagnostic, DiagnosticKind};
 pub use edn_codec::ValueTextError;
 pub use host_pure::{HostCallContext, HostFuelExhausted, HostPureError, HostPureFn};
 pub use imbl::{OrdMap, OrdSet};
@@ -615,17 +615,18 @@ fn expand_declaration(
             if dialect.forbid_user_macros {
                 if let Some((_, diag_src, def)) = parsed.macro_defs.first() {
                     let mut d =
-                        Diagnostic::new("defsyntax is not allowed in declarations", def.pos);
+                        Diagnostic::new("defsyntax is not allowed in declarations", def.pos)
+                            .with_kind(DiagnosticKind::Macro);
                     if let Some(src) = diag_src {
                         d = d.with_source(src.as_str());
                     }
                     return Err(d);
                 }
                 if let Some(pos) = parsed.body.contains_defsyntax() {
-                    return Err(Diagnostic::new(
-                        "defsyntax is not allowed in declarations",
-                        pos,
-                    ));
+                    return Err(
+                        Diagnostic::new("defsyntax is not allowed in declarations", pos)
+                            .with_kind(DiagnosticKind::Macro),
+                    );
                 }
             }
             macros::expand_reserving(
@@ -654,13 +655,14 @@ fn expand_declaration(
                     return Err(Diagnostic::new(
                         "defsyntax is not allowed in declarations",
                         def.pos,
-                    ));
+                    )
+                    .with_kind(DiagnosticKind::Macro));
                 }
                 if let Some(pos) = body.contains_defsyntax() {
-                    return Err(Diagnostic::new(
-                        "defsyntax is not allowed in declarations",
-                        pos,
-                    ));
+                    return Err(
+                        Diagnostic::new("defsyntax is not allowed in declarations", pos)
+                            .with_kind(DiagnosticKind::Macro),
+                    );
                 }
             }
             let reservation = lower::Reservation::new(reserved, name);
@@ -727,7 +729,7 @@ fn compile_core_with_budget(
         &dialect.pure_fns,
         dialect.contract(),
     )
-    .map_err(|e| Diagnostic::new(e.msg, e.pos))?;
+    .map_err(|e| Diagnostic::new(e.msg, e.pos).with_kind(e.kind))?;
     let program = Program::new_single(
         Arc::from(name),
         &lowered.ir,
