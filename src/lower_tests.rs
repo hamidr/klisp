@@ -60,8 +60,8 @@ fn given_type_hints_when_lowered_then_each_attaches_to_the_next_form() {
 }
 
 #[test]
-fn given_a_quoted_list_when_called_then_it_is_a_list_value() {
-    let c = compiled("total", "(fn [] (fold + 0 '(1 2 3)))");
+fn given_a_list_literal_when_called_then_it_is_a_list_value() {
+    let c = compiled("total", "(fn [] (fold + 0 [1 2 3]))");
     assert_eq!(call(&c, vec![]), Value::Int(6));
 }
 
@@ -73,7 +73,7 @@ fn given_let_with_two_bindings_when_called_then_later_bindings_see_earlier_ones(
 
 #[test]
 fn given_a_match_with_list_patterns_when_called_then_it_recurses_by_its_own_name() {
-    let c = compiled("len", "(fn [xs] (match xs '() 0 (cons _ t) (+ 1 (len t))))");
+    let c = compiled("len", "(fn [xs] (match xs [] 0 [_ & t] (+ 1 (len t))))");
     let xs = Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
     assert_eq!(call(&c, vec![xs]), Value::Int(3));
 }
@@ -131,12 +131,9 @@ fn given_a_second_form_when_compiled_then_it_is_refused() {
 }
 
 #[test]
-fn given_a_vector_in_expression_position_when_compiled_then_it_lowers_as_a_tuple() {
+fn given_a_vector_in_expression_position_when_compiled_then_it_lowers_as_a_list() {
     let c = compiled("f", "(fn [x] [1 2 3])");
-    assert_eq!(
-        c.inferred.arena.render_type(c.inferred.ret),
-        "(tuple int int int)"
-    );
+    assert_eq!(c.inferred.arena.render_type(c.inferred.ret), "(list int)");
 }
 
 #[test]
@@ -506,10 +503,10 @@ fn given_loop_with_tuple_and_wildcard_bindings_when_called_then_it_destructures_
     let c = compiled(
         "fib_and_drop",
         "(fn [n]
-           (loop [[a b] [0 1] _ 0 i n]
+           (loop [(tuple a b) (tuple 0 1) _ 0 i n]
              (if (= i 0)
                a
-               (recur [b (+ a b)] (+ i 10) (- i 1)))))",
+               (recur (tuple b (+ a b)) (+ i 10) (- i 1)))))",
     );
     assert_eq!(call(&c, vec![Value::Int(0)]), Value::Int(0));
     assert_eq!(call(&c, vec![Value::Int(1)]), Value::Int(1));
@@ -581,7 +578,7 @@ fn given_loop_creating_closures_when_iterated_then_each_closure_captures_its_ite
     let c = compiled(
         "capture_loop",
         "(fn [n]
-           (let [fns (loop [i 0 acc '()]
+           (let [fns (loop [i 0 acc []]
                        (if (= i n)
                          acc
                          (recur (+ i 1) (cons (fn [x] (+ x i)) acc))))]
@@ -636,7 +633,7 @@ fn given_malformed_loop_forms_when_lowered_then_refused_with_clear_diagnostics()
     let err = refused("f", "(fn [] (loop [0 0] 1))");
     assert!(err.contains("irrefutable"), "{err}");
 
-    let err = refused("f", "(fn [xs] (loop [(cons h t) xs] h))");
+    let err = refused("f", "(fn [xs] (loop [[h & t] xs] h))");
     assert!(err.contains("irrefutable"), "{err}");
 
     let err = refused("f", "(fn [opt] (loop [(some x) opt] x))");
@@ -651,10 +648,10 @@ fn given_loop_and_fn_recur_when_serialized_to_artifact_then_round_trip_verifies_
         (
             "sum_loop",
             "(fn [n]
-               (loop [[i acc] [n 0]]
+               (loop [(tuple i acc) (tuple n 0)]
                  (if (= i 0)
                    acc
-                   (recur [(- i 1) (+ acc i)]))))",
+                   (recur (tuple (- i 1) (+ acc i))))))",
             vec![Value::Int(20)],
             Value::Int(210),
         ),
@@ -941,13 +938,13 @@ fn given_a_quoted_map_value_when_formatted_then_the_text_parses_back_to_the_same
 }
 
 #[test]
-fn given_quoted_lists_as_record_fields_when_declared_then_they_lower_to_list_values() {
+fn given_list_literals_as_record_fields_when_declared_then_they_lower_to_list_values() {
     let c = compiled(
         "f",
-        "(fn [] (let [r {:a '(1 2) :b '(3 4)}] (+ (fold + 0 (:a r)) (fold + 0 (:b r)))))",
+        "(fn [] (let [r {:a [1 2] :b [3 4]}] (+ (fold + 0 (:a r)) (fold + 0 (:b r)))))",
     );
     assert_eq!(call(&c, vec![]), Value::Int(10));
-    let declared = crate::declare("g", "(fn [] (fold + 0 (:b {:b '(1 2 3)})))").expect("declare");
+    let declared = crate::declare("g", "(fn [] (fold + 0 (:b {:b [1 2 3]})))").expect("declare");
     assert_eq!(declared.signature().to_string(), "() -> int");
 }
 
@@ -1265,10 +1262,10 @@ fn given_a_defsyntax_template_with_a_quoted_map_value_when_read_as_a_declaration
 }
 
 #[test]
-fn given_a_defsyntax_template_with_a_quoted_map_value_when_declared_then_it_expands_and_runs() {
+fn given_a_defsyntax_template_with_a_list_map_value_when_declared_then_it_expands_and_runs() {
     let c = compiled(
         "f",
-        "(defsyntax wrap ([?x] {:v '(1 2) :w ?x}))\n(fn [] (+ (fold + 0 (:v (wrap 3))) (:w (wrap 4))))",
+        "(defsyntax wrap ([?x] {:v [1 2] :w ?x}))\n(fn [] (+ (fold + 0 (:v (wrap 3))) (:w (wrap 4))))",
     );
     assert_eq!(call(&c, vec![]), Value::Int(7));
 }
@@ -1664,16 +1661,16 @@ fn sample_enum_aliases() -> crate::lower::TypeAliases {
 
 #[test]
 fn given_permissive_lowering_when_locals_bound_across_forms_then_excluded_and_free_collected() {
-    let source = r#"(fn [x [t1 t2] {:keys [k1 k2] :extra ex}]
+    let source = r#"(fn [x (tuple t1 t2) {:keys [k1 k2] :extra ex}]
       (let [a (helper_a x t1)
-            [b1 b2] (helper_b t2 k1)
+            (tuple b1 b2) (helper_b t2 k1)
             {:keys [r1]} (helper_c k2 ex)]
-        (loop [i 0 [acc _] [a b1]]
+        (loop [i 0 (tuple acc _) (tuple a b1)]
           (if (> i 0)
-            (recur (- i 1) [(helper_d acc r1) b2])
+            (recur (- i 1) (tuple (helper_d acc r1) b2))
             (let [m (match (helper_e i)
                       (some v) (helper_f v)
-                      (cons h t) (helper_g h t)
+                      [h & t] (helper_g h t)
                       {:keys [m1]} (helper_h m1)
                       _ (helper_i))]
               (recover (helper_j m)
@@ -1748,7 +1745,7 @@ fn given_permissive_lowering_when_unknown_type_hints_appear_then_succeeds() {
        ^(set MyKey) e
        ^{:x MyType :y (list OtherType)} f
        ^(open {:z MyType}) g
-       ^[MyType OtherType] h]
+       ^(tuple MyType OtherType) h]
       (let [inner (fn ^InnerRet [^InnerArg y] (inner_helper y))]
         (outer_helper a b c d e f g h inner)))"#;
     let found = free_syms(source, &crate::lower::TypeAliases::new());
@@ -1842,9 +1839,9 @@ fn given_multi_expression_fn_let_and_loop_under_bare_dialect_when_called_then_ev
         &dialect,
         "f_inner",
         r#"(fn [x]
-             (let [g (fn [[a b]] "side" (+ a b) (* a b))]
+             (let [g (fn [(tuple a b)] "side" (+ a b) (* a b))]
                "before"
-               (g [x (+ x 1)])))"#,
+               (g (tuple x (+ x 1)))))"#,
     )
     .unwrap();
     assert_eq!(
@@ -2227,5 +2224,166 @@ fn given_legacy_brace_map_literals_when_declared_then_refused_with_diagnostic() 
             "unexpected diagnostic for {name}: {}",
             err.message
         );
+    }
+}
+
+#[test]
+fn given_v2_list_and_tuple_expressions_when_declared_and_called_then_built_and_displayed() {
+    use crate::{declare, BoundaryType, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    let empty_l = declare("empty_l", "(fn ^(list int) [] [])").expect("empty list []");
+    assert_eq!(
+        empty_l.signature().ret,
+        BoundaryType::list(BoundaryType::Int)
+    );
+    let empty_val = empty_l.call(&[], &limits).result.unwrap();
+    assert_eq!(empty_val, Value::list(vec![]));
+    assert_eq!(empty_val.to_string(), "[]");
+
+    let nums = declare("nums", "(fn [] [1 2 3])").expect("list literal [1 2 3]");
+    let nums_val = nums.call(&[], &limits).result.unwrap();
+    assert_eq!(
+        nums_val,
+        Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)])
+    );
+    assert_eq!(nums_val.to_string(), "[1 2 3]");
+
+    let single = declare("single", "(fn [] [42])").expect("single-element list [42]");
+    assert_eq!(
+        single.call(&[], &limits).result.unwrap(),
+        Value::list(vec![Value::Int(42)])
+    );
+
+    let pair = declare(
+        "pair",
+        r#"(fn ^(tuple int text) [^int a ^text b] (tuple a b))"#,
+    )
+    .expect("tuple expr and ^(tuple ...) type");
+    assert_eq!(
+        pair.signature().ret,
+        BoundaryType::tuple(vec![BoundaryType::Int, BoundaryType::Text])
+    );
+    let pair_val = pair
+        .call(&[Value::Int(7), Value::text("ok")], &limits)
+        .result
+        .unwrap();
+    assert_eq!(
+        pair_val,
+        Value::tuple(vec![Value::Int(7), Value::text("ok")])
+    );
+    assert_eq!(pair_val.to_string(), "(tuple 7 \"ok\")");
+}
+
+#[test]
+fn given_v2_list_and_tuple_patterns_with_as_when_matched_then_destructure_and_check_exhaustiveness()
+{
+    use crate::{declare, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+
+    let list_match = declare(
+        "list_match",
+        "(fn [^(list int) xs]
+           (match xs
+             [] 0
+             [a] a
+             [a b :as pair] (+ (+ a b) (fold (fn [_ acc] (+ acc 1)) 0 pair))
+             [a b & rest :as whole] (+ (+ a b) (+ (fold (fn [_ acc] (+ acc 1)) 0 rest) (fold (fn [_ acc] (+ acc 1)) 0 whole)))))",
+    )
+    .expect("v2 list patterns with :as and & rest");
+    assert_eq!(
+        list_match
+            .call(&[Value::list(vec![])], &limits)
+            .result
+            .unwrap(),
+        Value::Int(0)
+    );
+    assert_eq!(
+        list_match
+            .call(&[Value::list(vec![Value::Int(9)])], &limits)
+            .result
+            .unwrap(),
+        Value::Int(9)
+    );
+    assert_eq!(
+        list_match
+            .call(&[Value::list(vec![Value::Int(2), Value::Int(3)])], &limits)
+            .result
+            .unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        list_match
+            .call(
+                &[Value::list(vec![
+                    Value::Int(2),
+                    Value::Int(3),
+                    Value::Int(4),
+                    Value::Int(5),
+                ])],
+                &limits,
+            )
+            .result
+            .unwrap(),
+        Value::Int(11)
+    );
+
+    let tuple_destr = declare(
+        "tuple_destr",
+        "(fn [^(tuple int int) (tuple a b :as w)]
+           (let [(tuple x y) w]
+             (+ (+ a b) (+ x y))))",
+    )
+    .expect("tuple pattern in fn and let with :as");
+    assert_eq!(
+        tuple_destr
+            .call(&[Value::tuple(vec![Value::Int(3), Value::Int(4)])], &limits)
+            .result
+            .unwrap(),
+        Value::Int(14)
+    );
+
+    let non_exhaustive = declare(
+        "non_exh",
+        "(fn [^(list int) xs]
+           (match xs
+             [] 0
+             [a] a))",
+    );
+    assert!(
+        non_exhaustive.is_err(),
+        "list match missing 2+ elements must be non-exhaustive"
+    );
+}
+
+#[test]
+fn given_legacy_list_and_tuple_syntax_when_declared_then_refused_with_diagnostic() {
+    use crate::declare;
+
+    for (name, src) in [
+        ("quoted_list_expr", "(fn [] '(1 2))"),
+        ("quoted_empty_expr", "(fn ^(list int) [] '())"),
+        ("bracket_tuple_type", "(fn ^[int text] [] (tuple 1 \"a\"))"),
+        (
+            "quoted_empty_pat",
+            "(fn [^(list int) xs] (match xs '() 0 _ 1))",
+        ),
+        (
+            "cons_pat",
+            "(fn [^(list int) xs] (match xs (cons h _t) h _ 0))",
+        ),
+        ("unary_tuple_expr", "(fn [] (tuple 1))"),
+        ("empty_tuple_expr", "(fn [] (tuple))"),
+        ("unary_tuple_pat", "(fn [x] (match x (tuple a) a))"),
+        ("unary_tuple_type", "(fn ^(tuple int) [x] x)"),
+        (
+            "rest_without_head",
+            "(fn [^(list int) xs] (match xs [& rest] (car rest)))",
+        ),
+        ("meta_quoted_list", "(syntax/meta {:tags '(1 2)} (fn [] 1))"),
+    ] {
+        assert!(declare(name, src).is_err(), "{name} must be refused");
     }
 }

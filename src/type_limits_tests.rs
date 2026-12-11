@@ -7,7 +7,7 @@ use std::time::Instant;
 fn doubling_deftypes(levels: usize) -> String {
     let mut s = String::from("(deftype A0 int)\n");
     for i in 1..=levels {
-        s.push_str(&format!("(deftype A{i} [A{} A{}])\n", i - 1, i - 1));
+        s.push_str(&format!("(deftype A{i} (tuple A{} A{}))\n", i - 1, i - 1));
     }
     s
 }
@@ -51,7 +51,7 @@ fn given_doubling_alias_chain_when_declared_for_artifact_signature_then_refused_
 fn given_doubling_type_mismatch_when_declared_then_diagnostic_is_bounded_by_cutoff() {
     let mut src = String::from("(fn [] (let [a0 1");
     for i in 1..=14 {
-        src.push_str(&format!(" a{i} [a{} a{}]", i - 1, i - 1));
+        src.push_str(&format!(" a{i} (tuple a{} a{})", i - 1, i - 1));
     }
     src.push_str("] (+ a14 1)))");
     let err = declare("diag_cutoff", &src).expect_err("type mismatch should fail");
@@ -110,7 +110,7 @@ fn given_zero_type_limits_when_declaring_empty_module_then_refused() {
 fn given_24_level_doubling_fail_effect_when_declared_or_recovered_then_finishes_under_one_second() {
     let mut prefix = String::from("(fn [^bool flag] (let [a0 1");
     for i in 1..=24 {
-        prefix.push_str(&format!(" a{i} [a{} a{}]", i - 1, i - 1));
+        prefix.push_str(&format!(" a{i} (tuple a{} a{})", i - 1, i - 1));
     }
 
     let bare_src = format!("{prefix}] (if flag (fail a24) (fail \"err\"))))");
@@ -158,7 +158,7 @@ fn given_small_type_limits_when_resolving_deftypes_then_alias_budget_refuses() {
 #[test]
 fn given_small_type_limits_when_copying_out_doubling_signature_then_refused() {
     let dialect = Dialect::new().with_type_limits(TypeLimits { max_nodes: 40 });
-    let src = "(fn [] (let [a0 1 a1 [a0 a0] a2 [a1 a1] a3 [a2 a2] a4 [a3 a3] a5 [a4 a4]] a5))";
+    let src = "(fn [] (let [a0 1 a1 (tuple a0 a0) a2 (tuple a1 a1) a3 (tuple a2 a2) a4 (tuple a3 a3) a5 (tuple a4 a4)] a5))";
     let err = declare_with(&dialect, "small_copyout", src)
         .expect_err("63-node expanded signature must be refused under max_nodes=40");
     assert!(
@@ -172,7 +172,7 @@ fn given_small_type_limits_when_copying_out_doubling_signature_then_refused() {
 fn given_doubling_fail_type_in_recover_when_declared_then_refused_before_copy_out() {
     let mut src = String::from("(fn [^bool flag] (let [a0 1");
     for i in 1..=17 {
-        src.push_str(&format!(" a{i} [a{} a{}]", i - 1, i - 1));
+        src.push_str(&format!(" a{i} (tuple a{} a{})", i - 1, i - 1));
     }
     src.push_str("] (recover (if flag (fail a17) (fail \"err\")) [l r] (if (= l a16) 1 2) _ 0)))");
     let err = declare("recover_doubling", &src)
@@ -188,7 +188,7 @@ fn given_doubling_fail_type_in_recover_when_declared_then_refused_before_copy_ou
 fn given_g3_exponential_let_doubling_when_declared_then_finishes_under_one_second() {
     let mut inner_src = String::from("(fn [] (let [a0 1");
     for i in 1..=26 {
-        inner_src.push_str(&format!(" a{i} [a{} a{}]", i - 1, i - 1));
+        inner_src.push_str(&format!(" a{i} (tuple a{} a{})", i - 1, i - 1));
     }
     inner_src.push_str("] 0))");
 
@@ -204,7 +204,7 @@ fn given_g3_exponential_let_doubling_when_declared_then_finishes_under_one_secon
 
     let mut exported_src = String::from("(fn [] (let [a0 1");
     for i in 1..=26 {
-        exported_src.push_str(&format!(" a{i} [a{} a{}]", i - 1, i - 1));
+        exported_src.push_str(&format!(" a{i} (tuple a{} a{})", i - 1, i - 1));
     }
     exported_src.push_str("] a26))");
 
@@ -260,7 +260,7 @@ fn given_representative_declarations_when_measuring_arena_then_default_is_at_lea
     let doubling_24 = {
         let mut s = String::from("(fn [] (let [a0 1");
         for i in 1..=24 {
-            s.push_str(&format!(" a{i} [a{} a{}]", i - 1, i - 1));
+            s.push_str(&format!(" a{i} (tuple a{} a{})", i - 1, i - 1));
         }
         s.push_str("] 0))");
         s
@@ -280,10 +280,10 @@ fn given_representative_declarations_when_measuring_arena_then_default_is_at_lea
         (
             "loop_and_match",
             r#"(fn [xs]
-                 (loop [rem xs acc '() total 0]
+                 (loop [rem xs acc [] total 0]
                    (match rem
-                     '() {:items acc :total total}
-                     (cons h t) (recur t (cons [h (+ h 1)] acc) (+ total h)))))"#,
+                     [] {:items acc :total total}
+                     [h & t] (recur t (cons (tuple h (+ h 1)) acc) (+ total h)))))"#,
         ),
         (
             "higher_order_and_recover",

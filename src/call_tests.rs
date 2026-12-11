@@ -281,7 +281,7 @@ fn artifact_round_trip_preserves_signature_closures_and_recursion_without_recomp
     let f = function(
         "dash_and_count",
         r"(fn [s]
-            (let [prefix '(\> \space)
+            (let [prefix [\> \space]
                   mapped (map (fn [c] (if (= c \space) \- c)) (chars s))]
               (str (fold (fn [c acc] (cons c acc)) mapped (reverse prefix)))))",
     );
@@ -481,7 +481,7 @@ proptest::proptest! {
                        s #{{{a} {b}}}]
                    (if (contains s (+ x {k}))
                      (get-or m x "miss")
-                     (match (car (cons y '()))
+                     (match (car (cons y []))
                        nil "empty"
                        (some v) (if (= v {b}) "matched" "other")))))"#
         );
@@ -503,15 +503,15 @@ fn tuple_eval_and_patterns_match_and_artifact_round_trip() {
     let f = function(
         "step_pairs",
         r#"(fn [n]
-             (let [items (cons [1 "one"] (cons [2 "two"] '()))
-                   opt (if (> n 0) (some [n "pos"]) nil)]
+             (let [items (cons (tuple 1 "one") (cons (tuple 2 "two") []))
+                   opt (if (> n 0) (some (tuple n "pos")) nil)]
                (match opt
                  nil "none"
-                 (some [0 _]) "zero"
-                 (some [x tag])
+                 (some (tuple 0 _)) "zero"
+                 (some (tuple x tag))
                    (match items
-                     (cons [k v] _) (if (= x k) v (str tag ":" v))
-                     '() tag))))"#,
+                     [(tuple k v) & _] (if (= x k) v (str tag ":" v))
+                     [] tag))))"#,
     );
     assert_eq!(
         f.call(&[Value::Int(0)], &limits).result.unwrap(),
@@ -549,9 +549,9 @@ fn tuple_eval_and_patterns_memory_budget_accounting() {
     let f = function(
         "build_tuples",
         r#"(fn [n]
-             (let [t1 [n "a" true [1 2 3] [4 5 6] [7 8 9]]
-                   t2 [t1 t1 t1 [10 20 30] [40 50 60]]]
-               (+ (fst [n "done"]) 1)))"#,
+             (let [t1 (tuple n "a" true (tuple 1 2 3) (tuple 4 5 6) (tuple 7 8 9))
+                   t2 (tuple t1 t1 t1 (tuple 10 20 30) (tuple 40 50 60))]
+               (+ (fst (tuple n "done")) 1)))"#,
     );
     let meter = Meter {
         cap: Some(128),
@@ -568,9 +568,9 @@ fn given_records_accessors_assoc_and_update_when_called_then_values_and_artifact
     let f = function(
         "record_pipeline",
         r#"(fn [^int base]
-             (let [users '({:name "ada" :age 30 :active true}
-                           {:name "lin" :age 17 :active false}
-                           {:name "grace" :age 40 :active true})
+             (let [users [{:name "ada" :age 30 :active true}
+                          {:name "lin" :age 17 :active false}
+                          {:name "grace" :age 40 :active true}]
                    active (filter :active users)
                    ages (map :age active)
                    total (fold (fn [x acc] (+ x acc)) 0 ages)
@@ -602,7 +602,7 @@ fn given_record_allocations_and_updates_when_budget_is_small_then_memory_error_i
     let alloc_fn = function(
         "alloc_records",
         r#"(fn [^int n]
-             (loop [i n acc '()]
+             (loop [i n acc []]
                (if (= i 0)
                  (fold (fn [_ n] (+ n 1)) 0 acc)
                  (recur (- i 1) (cons {:id i :label "item"} acc)))))"#,
@@ -619,7 +619,7 @@ fn given_record_allocations_and_updates_when_budget_is_small_then_memory_error_i
     let update_fn = function(
         "update_records",
         r#"(fn [^int n]
-             (loop [i n r {:a 1 :b 2 :c 3 :d 4} acc '()]
+             (loop [i n r {:a 1 :b 2 :c 3 :d 4} acc []]
                (if (= i 0)
                  (fold (fn [_ n] (+ n 1)) 0 acc)
                  (let [r2 (assoc r :a i)]

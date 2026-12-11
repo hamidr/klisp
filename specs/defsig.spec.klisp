@@ -34,8 +34,8 @@
 (defsig poly-id [a] -> a)
 (defn poly-id [x] x)
 
-(defsig use-poly-id [] -> [int text])
-(defn use-poly-id [] [(poly-id 1) (poly-id "hi")])
+(defsig use-poly-id [] -> (tuple int text))
+(defn use-poly-id [] (tuple (poly-id 1) (poly-id "hi")))
 
 (defsig opt-map [(fn [a] b) (option a)] -> (option b))
 (defn opt-map [f opt]
@@ -56,7 +56,7 @@
 (defn nest [n x]
   (if (<= n 0)
     0
-    (+ 1 (nest (- n 1) [x x]))))
+    (+ 1 (nest (- n 1) (tuple x x)))))
 
 (defsig run-nest [int] -> int)
 (defn run-nest [n] (nest n "seed"))
@@ -92,7 +92,7 @@
 (deftest defsig-polymorphism-higher-order-open-rows-and-poly-recursion
   (testing "polymorphic identity and higher-order opt-map"
     (signature? "() -> (tuple int text)" use-poly-id)
-    (is (= [1 "hi"] (use-poly-id)))
+    (is (= (tuple 1 "hi") (use-poly-id)))
     (is (= nil (inc-opt nil)))
     (is (= (some 2) (inc-opt (some 1))))
     (is (= (some true) (pos-opt (some 5))))

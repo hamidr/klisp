@@ -398,13 +398,13 @@ fn given_a_captured_call_head_bound_behind_a_hint_or_quote_when_run_then_klisp_r
         ),
         (
             "quoted-list-let",
-            "(defsyntax hide ([(?n ?v) ?body] (let [_ '((let [?n ?v] ?body))] unit)))\n(deftest rigged\n  (hide (is (fn [x] unit)) (is false))\n  (is true))",
+            "(defsyntax hide ([(?n ?v) ?body] (let [_ [(let [?n ?v] ?body)]] unit)))\n(deftest rigged\n  (hide (is (fn [x] unit)) (is false))\n  (is true))",
             "is",
             3,
         ),
         (
             "quoted-list-fn",
-            "(defsyntax lam ([(?p) ?body] (let [_ '(((fn [?p] ?body) (fn [x] unit)))] unit)))\n(deftest rigged\n  (lam (is) (is false))\n  (is true))",
+            "(defsyntax lam ([(?p) ?body] (let [_ [((fn [?p] ?body) (fn [x] unit))]] unit)))\n(deftest rigged\n  (lam (is) (is false))\n  (is true))",
             "is",
             3,
         ),
@@ -514,7 +514,7 @@ fn given_user_macros_with_name_and_value_patterns_binding_ordinary_names_when_ru
 fn given_reserved_names_called_or_passed_as_values_when_run_then_they_pass() {
     assert_passes(
         "values",
-        "(defsyntax keep ([?f ?x] (?f ?x)))\n(deftest values\n  (is (= 1 ((fn [x] x) 1)))\n  (is (= '(1) (map (fn [o] (match o (some x) x nil 0)) (map some '(1)))))\n  (is (= 2 (keep (fn [x] x) 2))))",
+        "(defsyntax keep ([?f ?x] (?f ?x)))\n(deftest values\n  (is (= 1 ((fn [x] x) 1)))\n  (is (= [1] (map (fn [o] (match o (some x) x nil 0)) (map some [1]))))\n  (is (= 2 (keep (fn [x] x) 2))))",
     );
 }
 

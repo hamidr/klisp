@@ -182,6 +182,7 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "and",
     "or",
     "hmap",
+    "tuple",
     "syntax/text",
     "syntax/line",
     "syntax/meta",
@@ -200,8 +201,8 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
 
 #[cfg(any(feature = "modules", feature = "include"))]
 const BUILTIN_TYPE_NAMES: &[&str] = &[
-    "int", "float", "text", "bool", "char", "unit", "option", "list", "map", "set", "io", "pipe",
-    "open", "_",
+    "int", "float", "text", "bool", "char", "unit", "option", "list", "tuple", "map", "set", "io",
+    "pipe", "open", "_",
 ];
 
 const NO_FN: &str = "expected a function declaration such as (fn [params] body)";
@@ -483,20 +484,11 @@ fn run_hint_tasks<'a>(
                 SyntaxKind::Map(entries) => {
                     push_record_hint_tasks(entries, node.pos, false, ir, stack)?;
                 }
-                SyntaxKind::Vector(elems) => {
-                    if elems.len() < 2 {
-                        return Err(Diagnostic::new(
-                            "tuple type must have at least 2 elements",
-                            node.pos,
-                        ));
-                    }
-                    stack.push(HintTask::BuildTuple {
-                        pos: node.pos,
-                        len: elems.len(),
-                    });
-                    for elem in elems.iter().rev() {
-                        stack.push(HintTask::VisitType(elem));
-                    }
+                SyntaxKind::Vector(_) => {
+                    return Err(Diagnostic::new(
+                        "tuple types use `(tuple T1 T2 ...)`, not `[T1 T2]`; list types use `(list T)`",
+                        node.pos,
+                    ));
                 }
                 SyntaxKind::List(elems) => {
                     push_list_hint_tasks(elems, node.pos, ir, stack)?;
@@ -868,6 +860,23 @@ fn push_list_hint_tasks<'a>(
             };
             stack.push(HintTask::BuildList(pos));
             stack.push(HintTask::VisitType(inner));
+            Ok(())
+        }
+        "tuple" => {
+            let tuple_elems = &elems[1..];
+            if tuple_elems.len() < 2 {
+                return Err(Diagnostic::new(
+                    "tuple type must have at least 2 elements: `(tuple T1 T2 ...)`",
+                    pos,
+                ));
+            }
+            stack.push(HintTask::BuildTuple {
+                pos,
+                len: tuple_elems.len(),
+            });
+            for elem in tuple_elems.iter().rev() {
+                stack.push(HintTask::VisitType(elem));
+            }
             Ok(())
         }
         "map" => {
@@ -1583,6 +1592,7 @@ enum RecordPatSlot {
 
 enum PatTask<'a> {
     Visit(Item<'a>),
+    PushEmptyList(Pos),
     BuildCons(Pos),
     BuildSome(Pos),
     BuildTuple {
@@ -1628,15 +1638,10 @@ fn lower_pattern_with<'a>(
                 forbid_hint(&item)?;
                 let pos = item.node.pos;
                 if item.quoted {
-                    match &item.node.kind {
-                        SyntaxKind::List(children) if children.is_empty() => {
-                            vals.push(ir.push_pat(PatNode::EmptyList, pos));
-                        }
-                        _ => {
-                            return Err(Diagnostic::new("only '() can be quoted in a pattern", pos))
-                        }
-                    }
-                    continue;
+                    return Err(Diagnostic::new(
+                        "quoted patterns like `'()` were removed; use `[]` for the empty list pattern",
+                        pos,
+                    ));
                 }
                 match &item.node.kind {
                     SyntaxKind::Symbol(name) if name.as_ref() == "_" => {
@@ -1706,7 +1711,9 @@ fn lower_pattern_with<'a>(
                     SyntaxKind::Unit => vals.push(ir.push_pat(PatNode::Unit, pos)),
                     SyntaxKind::Nil => vals.push(ir.push_pat(PatNode::Nil, pos)),
                     SyntaxKind::Vector(nodes) => {
-                        push_tuple_pattern_tasks(nodes, pos, ir, aliases, permissive, &mut stack)?;
+                        push_vector_list_pattern_tasks(
+                            nodes, pos, ir, aliases, permissive, &mut stack,
+                        )?;
                     }
                     SyntaxKind::List(children) => {
                         push_list_pattern_tasks(
@@ -1720,6 +1727,9 @@ fn lower_pattern_with<'a>(
                     }
                     _ => return Err(Diagnostic::new("this is not a pattern", pos)),
                 }
+            }
+            PatTask::PushEmptyList(pos) => {
+                vals.push(ir.push_pat(PatNode::EmptyList, pos));
             }
             PatTask::BuildCons(pos) => {
                 let b = vals.pop().expect("cons tail");
@@ -1895,15 +1905,20 @@ fn push_list_pattern_tasks<'a>(
             }
         }
     }
-    match items.as_slice() {
-        [head, a, b]
-            if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "cons") =>
-        {
-            stack.push(PatTask::BuildCons(pos));
-            stack.push(PatTask::Visit(*b));
-            stack.push(PatTask::Visit(*a));
-            Ok(())
+    if let Some(head) = items.first() {
+        if let (SyntaxKind::Symbol(sym), false, None) = (&head.node.kind, head.quoted, &head.hint) {
+            if sym.as_ref() == "tuple" {
+                return push_tuple_pattern_tasks(&items[1..], pos, ir, stack);
+            }
+            if sym.as_ref() == "cons" {
+                return Err(Diagnostic::new(
+                    "legacy `(cons h t)` pattern was removed; use `[h & t]` instead",
+                    pos,
+                ));
+            }
         }
+    }
+    match items.as_slice() {
         [head, inner]
             if matches!(&head.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "some") =>
         {
@@ -1912,7 +1927,7 @@ fn push_list_pattern_tasks<'a>(
             Ok(())
         }
         _ => Err(Diagnostic::new(
-            "unknown pattern; use _, a name, a literal, nil, (some p), '(), (cons head tail), or Enum/Variant",
+            "unknown pattern; use _, a name, a literal, nil, (some p), [], [a b], [h & t], (tuple a b), or Enum/Variant",
             pos,
         )),
     }
@@ -1951,15 +1966,18 @@ fn is_as_keyword_item(item: &Item<'_>) -> Res<bool> {
     Ok(false)
 }
 
-fn push_tuple_pattern_tasks<'a>(
-    nodes: &'a [Syntax],
-    pos: Pos,
+fn is_rest_amp_item(item: &Item<'_>) -> bool {
+    !item.quoted
+        && item.hint.is_none()
+        && matches!(&item.node.kind, SyntaxKind::Symbol(s) if s.as_ref() == "&")
+}
+
+fn extract_trailing_as<'a>(
+    children: &mut Vec<Item<'a>>,
+    kind_name: &str,
+    example: &str,
     ir: &mut IrArena,
-    aliases: &TypeAliases,
-    permissive: bool,
-    stack: &mut Vec<PatTask<'a>>,
-) -> Res<()> {
-    let mut children = items_with_mode(nodes, ir, aliases, permissive)?;
+) -> Res<Option<(StrId, SymbolOrigin, Pos)>> {
     let mut as_positions = Vec::new();
     for (idx, item) in children.iter().enumerate() {
         if is_as_keyword_item(item)? {
@@ -1968,47 +1986,55 @@ fn push_tuple_pattern_tasks<'a>(
     }
     if as_positions.len() > 1 {
         let dup_pos = children[as_positions[1]].node.pos;
-        return Err(Diagnostic::new("duplicate `:as` in tuple pattern", dup_pos));
+        return Err(Diagnostic::new(
+            format!("duplicate `:as` in {kind_name} pattern"),
+            dup_pos,
+        ));
     }
-    let as_bind = if let Some(as_idx) = as_positions.first().copied() {
-        if as_idx + 1 >= children.len() {
-            return Err(Diagnostic::new(
-                "`:as` in tuple pattern requires a variable name",
-                children[as_idx].node.pos,
-            ));
-        }
-        if as_idx + 2 != children.len() {
-            return Err(Diagnostic::new(
-                "`:as` must be at the end of a tuple pattern as `[a b :as whole]`",
-                children[as_idx].node.pos,
-            ));
-        }
-        let target = children[as_idx + 1];
-        forbid_hint(&target)?;
-        if target.quoted {
-            return Err(Diagnostic::new(
-                "`:as` target cannot be quoted",
-                target.node.pos,
-            ));
-        }
-        let bind = parse_as_target(target.node, ir)?;
-        children.truncate(as_idx);
-        if children.len() < 2 {
-            return Err(Diagnostic::new(
-                "a tuple pattern needs at least 2 elements before `:as`",
-                pos,
-            ));
-        }
-        Some(bind)
-    } else {
-        if children.len() < 2 {
-            return Err(Diagnostic::new(
-                "a tuple pattern needs at least 2 elements",
-                pos,
-            ));
-        }
-        None
+    let Some(as_idx) = as_positions.first().copied() else {
+        return Ok(None);
     };
+    if as_idx + 1 >= children.len() {
+        return Err(Diagnostic::new(
+            format!("`:as` in {kind_name} pattern requires a variable name"),
+            children[as_idx].node.pos,
+        ));
+    }
+    if as_idx + 2 != children.len() {
+        return Err(Diagnostic::new(
+            format!("`:as` must be at the end of a {kind_name} pattern as `{example}`"),
+            children[as_idx].node.pos,
+        ));
+    }
+    let target = children[as_idx + 1];
+    forbid_hint(&target)?;
+    if target.quoted {
+        return Err(Diagnostic::new(
+            "`:as` target cannot be quoted",
+            target.node.pos,
+        ));
+    }
+    let bind = parse_as_target(target.node, ir)?;
+    children.truncate(as_idx);
+    Ok(Some(bind))
+}
+
+fn push_tuple_pattern_tasks<'a>(
+    elem_items: &[Item<'a>],
+    pos: Pos,
+    ir: &mut IrArena,
+    stack: &mut Vec<PatTask<'a>>,
+) -> Res<()> {
+    let mut children = elem_items.to_vec();
+    let as_bind = extract_trailing_as(&mut children, "tuple", "(tuple a b :as whole)", ir)?;
+    if children.len() < 2 {
+        let msg = if as_bind.is_some() {
+            "a tuple pattern needs at least 2 elements before `:as`"
+        } else {
+            "a tuple pattern needs at least 2 elements"
+        };
+        return Err(Diagnostic::new(msg, pos));
+    }
     if let Some((name, origin, as_pos)) = as_bind {
         stack.push(PatTask::BuildAs {
             pos: as_pos,
@@ -2022,6 +2048,72 @@ fn push_tuple_pattern_tasks<'a>(
     });
     for child in children.into_iter().rev() {
         stack.push(PatTask::Visit(child));
+    }
+    Ok(())
+}
+
+fn push_vector_list_pattern_tasks<'a>(
+    nodes: &'a [Syntax],
+    pos: Pos,
+    ir: &mut IrArena,
+    aliases: &TypeAliases,
+    permissive: bool,
+    stack: &mut Vec<PatTask<'a>>,
+) -> Res<()> {
+    let mut children = items_with_mode(nodes, ir, aliases, permissive)?;
+    let as_bind = extract_trailing_as(&mut children, "list", "[a b & rest :as whole]", ir)?;
+    let mut amp_positions = Vec::new();
+    for (idx, item) in children.iter().enumerate() {
+        if is_rest_amp_item(item) {
+            amp_positions.push(idx);
+        }
+    }
+    if amp_positions.len() > 1 {
+        return Err(Diagnostic::new(
+            "duplicate `&` in list pattern",
+            children[amp_positions[1]].node.pos,
+        ));
+    }
+    let (head_pats, rest_pat) = if let Some(amp_idx) = amp_positions.first().copied() {
+        if amp_idx == 0 {
+            return Err(Diagnostic::new(
+                "list rest pattern `&` requires at least one element pattern before `&`",
+                children[amp_idx].node.pos,
+            ));
+        }
+        if amp_idx + 1 >= children.len() {
+            return Err(Diagnostic::new(
+                "`&` in list pattern must be followed by a rest pattern",
+                children[amp_idx].node.pos,
+            ));
+        }
+        if amp_idx + 2 != children.len() {
+            return Err(Diagnostic::new(
+                "`&` in list pattern must be followed by a single rest pattern",
+                children[amp_idx].node.pos,
+            ));
+        }
+        (&children[..amp_idx], Some(children[amp_idx + 1]))
+    } else {
+        (children.as_slice(), None)
+    };
+    if let Some((name, origin, as_pos)) = as_bind {
+        stack.push(PatTask::BuildAs {
+            pos: as_pos,
+            name,
+            origin,
+        });
+    }
+    for _ in 0..head_pats.len() {
+        stack.push(PatTask::BuildCons(pos));
+    }
+    if let Some(rest) = rest_pat {
+        stack.push(PatTask::Visit(rest));
+    } else {
+        stack.push(PatTask::PushEmptyList(pos));
+    }
+    for pat in head_pats.iter().rev() {
+        stack.push(PatTask::Visit(*pat));
     }
     Ok(())
 }
@@ -2546,20 +2638,6 @@ fn eval_meta_literal(root: &Syntax) -> Res<Value> {
                         stack.push(MetaTask::Visit(item));
                     }
                 }
-                SyntaxKind::Quote(inner) => match &inner.kind {
-                    SyntaxKind::List(items) => {
-                        stack.push(MetaTask::BuildList(items.len()));
-                        for item in items.iter().rev() {
-                            stack.push(MetaTask::Visit(item));
-                        }
-                    }
-                    _ => {
-                        return Err(Diagnostic::new(
-                            "only literal lists may be quoted inside `syntax/meta`",
-                            node.pos,
-                        ));
-                    }
-                },
                 SyntaxKind::Set(items) => {
                     let mut keys = Vec::with_capacity(items.len());
                     for item in items {
@@ -3406,21 +3484,10 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         forbid_hint(&item)?;
         let pos = item.node.pos;
         if item.quoted {
-            return match &item.node.kind {
-                SyntaxKind::List(children) => {
-                    let elems =
-                        items_with_mode(children, &mut self.ir, self.aliases, self.permissive)?;
-                    stack.push(ExprTask::BuildList {
-                        pos,
-                        len: elems.len(),
-                    });
-                    for child in elems.into_iter().rev() {
-                        stack.push(ExprTask::Visit(child));
-                    }
-                    Ok(())
-                }
-                _ => Err(Diagnostic::new("only a list can be quoted", pos)),
-            };
+            return Err(Diagnostic::new(
+                "quoted list literals `'(...)` were removed; use `[...]` for lists",
+                pos,
+            ));
         }
         match &item.node.kind {
             SyntaxKind::Int(n) => {
@@ -3461,16 +3528,13 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 }
             }
             SyntaxKind::Vector(nodes) => {
-                let children = items_with_mode(nodes, &mut self.ir, self.aliases, self.permissive)?;
-                if children.len() < 2 {
-                    return Err(Diagnostic::new("a tuple needs at least 2 elements", pos));
-                }
-                stack.push(ExprTask::BuildTuple {
+                let elems = items_with_mode(nodes, &mut self.ir, self.aliases, self.permissive)?;
+                stack.push(ExprTask::BuildList {
                     pos,
-                    len: children.len(),
+                    len: elems.len(),
                 });
-                for c in children.into_iter().rev() {
-                    stack.push(ExprTask::Visit(c));
+                for elem in elems.into_iter().rev() {
+                    stack.push(ExprTask::Visit(elem));
                 }
             }
             SyntaxKind::Map(entries) => {
@@ -3593,12 +3657,11 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
             SyntaxKind::List(children) => {
                 self.visit_list_form(children, pos, stack)?;
             }
-            SyntaxKind::Quote(inner) => {
-                stack.push(ExprTask::Visit(Item {
-                    node: inner,
-                    hint: None,
-                    quoted: true,
-                }));
+            SyntaxKind::Quote(_) => {
+                return Err(Diagnostic::new(
+                    "quoted list literals `'(...)` were removed; use `[...]` for lists",
+                    pos,
+                ));
             }
             SyntaxKind::Unsupported => {
                 return Err(Diagnostic::new("this literal is not supported", pos));
@@ -4086,6 +4149,22 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         stack.push(ExprTask::Visit(*item));
                     }
                     stack.push(ExprTask::Visit(*last));
+                    return Ok(());
+                }
+                "tuple" => {
+                    if rest.len() < 2 {
+                        return Err(Diagnostic::new(
+                            "a tuple needs at least 2 elements: `(tuple a b ...)`",
+                            pos,
+                        ));
+                    }
+                    stack.push(ExprTask::BuildTuple {
+                        pos,
+                        len: rest.len(),
+                    });
+                    for elem in rest.iter().rev() {
+                        stack.push(ExprTask::Visit(*elem));
+                    }
                     return Ok(());
                 }
                 "hmap" => {

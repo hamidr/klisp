@@ -78,7 +78,7 @@
 (deftest threading-and-option-macros
   (testing "->, ->>, and as->"
     (is (= 15 (-> 2 (+ 3) (* 3))))
-    (is (= '(2 4 6) (->> '(1 2 3) (map (fn [x] (* x 2))))))
+    (is (= [2 4 6] (->> [1 2 3] (map (fn [x] (* x 2))))))
     (is (= 14 (as-> 2 x (+ x 5) (* x 2)))))
   (testing "some-> and some->>"
     (is (= 12 (some-> (get (hmap "a" 10) "a") (+ 2))))
@@ -154,13 +154,13 @@
    (* (+ ?x ?step) ?scale)))
 
 (defsyntax with-rest
-  ([{:a ?a & ?rest}] [?a ?rest]))
+  ([{:a ?a & ?rest}] (tuple ?a ?rest)))
 
 (defsyntax rest-summary
-  ([{:a ?a & ?rest}] [?a (syntax/text ?rest)]))
+  ([{:a ?a & ?rest}] (tuple ?a (syntax/text ?rest))))
 
 (defsyntax opt-and-rest
-  ([{:a ?a :b (syntax/opt ?b 10) & ?rest}] [?a ?b (syntax/text ?rest)]))
+  ([{:a ?a :b (syntax/opt ?b 10) & ?rest}] (tuple ?a ?b (syntax/text ?rest))))
 
 (deftest unordered-keyword-map-patterns
   (testing "6-key literal-keyword map matches arbitrary permutations"
@@ -201,11 +201,11 @@
     (refused? "duplicate pattern variable"
       "(defsyntax bad-opt ([{:a ?x :b (syntax/opt ?x 1)}] ?x)) (def f (fn [] 0))"))
   (testing "rest pair captures extra entries and rejects malformed patterns"
-    (is (= [1 {:b 2 :c 3}] (with-rest {:c 3 :a 1 :b 2})))
-    (is (= [1 "{:c 3 :b 2}"] (rest-summary {:c 3 :a 1 :b 2})))
-    (is (= [7 "{}"] (rest-summary {:a 7})))
-    (is (= [1 10 "{:c 3}"] (opt-and-rest {:c 3 :a 1})))
-    (is (= [1 20 "{}"] (opt-and-rest {:b 20 :a 1})))
+    (is (= (tuple 1 {:b 2 :c 3}) (with-rest {:c 3 :a 1 :b 2})))
+    (is (= (tuple 1 "{:c 3 :b 2}") (rest-summary {:c 3 :a 1 :b 2})))
+    (is (= (tuple 7 "{}") (rest-summary {:a 7})))
+    (is (= (tuple 1 10 "{:c 3}") (opt-and-rest {:c 3 :a 1})))
+    (is (= (tuple 1 20 "{}") (opt-and-rest {:b 20 :a 1})))
     (refused? "&"
       "(defsyntax dup-rest ([{:a ?a & ?r1 & ?r2}] ?a)) (def f (fn [] 0))")
     (refused? "pattern variable"
@@ -241,9 +241,9 @@
     (is (= 42 (meta-inc 41))))
   (testing "defsyntax unordered map with syntax/opt emits valid syntax/meta"
     (signature? "((list int)) -> int" meta-sum)
-    (is (= 6 (meta-sum '(1 2 3))))
+    (is (= 6 (meta-sum [1 2 3])))
     (signature? "((list int)) -> int" meta-count-pos)
-    (is (= 2 (meta-count-pos '(-1 2 0 5)))))
+    (is (= 2 (meta-count-pos [-1 2 0 5]))))
   (testing "compile-time refusals for invalid syntax/meta forms"
     (refused? "compile-time literals"
       "(def f (syntax/meta {:k (+ 1 2)} (fn [x] x)))")

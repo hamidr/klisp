@@ -68,7 +68,7 @@ let module = declare_module(
 (defn main [x]
   (let [helper (fn [n] (* n 100))
         y (+ x 1)]
-    [(with_helper y) (helper y)]))
+    (tuple (with_helper y) (helper y))))
 "#,
 )
 .expect("valid module");
@@ -151,7 +151,7 @@ let f = declare_with(
     &dialect,
     "capture",
     "(defsyntax inc1 ([?x] (+ ?x 1)))\n\
-     (defsyntax show ([?x] [(syntax/text ?x) (syntax/line ?x)]))\n\
+     (defsyntax show ([?x] (tuple (syntax/text ?x) (syntax/line ?x))))\n\
      (fn []\n\
        (show\n\
          (inc1 5)))",
@@ -194,15 +194,15 @@ optional `& ?rest` pair), matching is order-independent:
   ([{:base ?base
      :step (syntax/opt ?step (default-step 5))
      & ?extra}]
-   [(+ ?base ?step) (syntax/text ?extra)]))
+   (tuple (+ ?base ?step) (syntax/text ?extra))))
 
 (deftest unordered-map-pattern-guide
-  (is (= [17 "{}"] (job-score {:base 2})))
-  (is (= [8 "{}"] (job-score {:step 6 :base 2})))
-  (is (= [8 "{:tag \"fast\" :priority 1}"]
+  (is (= (tuple 17 "{}") (job-score {:base 2})))
+  (is (= (tuple 8 "{}") (job-score {:step 6 :base 2})))
+  (is (= (tuple 8 "{:tag \"fast\" :priority 1}")
          (job-score {:tag "fast" :base 2 :priority 1 :step 6})))
   (let [default-step (fn [n] 0)]
-    (is (= [17 "{}"] (job-score {:base 2})))))
+    (is (= (tuple 17 "{}") (job-score {:base 2})))))
 ```
 
 ## Compile-time host metadata (`syntax/meta`)
@@ -237,7 +237,7 @@ changing its `Signature` or `Effects`:
 
 (deftest syntax-meta-guide
   (signature? "((list int)) -> int" sum-all)
-  (is (= 10 (sum-all '(1 2 3 4)))))
+  (is (= 10 (sum-all [1 2 3 4]))))
 ```
 
 ```rust

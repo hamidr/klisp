@@ -360,7 +360,7 @@ fn given_cache_with_recover_and_map_frames_when_serialized_then_it_round_trips_a
         "complex_io",
         "(fn [a b]
            (recover
-             (fold (fn [x acc] (+ x acc)) 0 (map (fn [k] (fetch k)) (cons a (cons b '()))))
+             (fold (fn [x acc] (+ x acc)) 0 (map (fn [k] (fetch k)) (cons a (cons b []))))
              _ -1))",
     )
     .unwrap();
@@ -567,7 +567,7 @@ fn command_containers_accept_list_and_map_and_refuse_mismatches() {
     .unwrap();
     assert_eq!(f.signature().to_string(), "(text) -> int ! {io}");
 
-    let bad_arg = refused(&dialect, "bad_batch", r#"(fn [] (batch '("a" "b")))"#);
+    let bad_arg = refused(&dialect, "bad_batch", r#"(fn [] (batch ["a" "b"]))"#);
     assert!(
         bad_arg.contains("expected (list int), found (list text)"),
         "{bad_arg}"
@@ -676,11 +676,11 @@ fn tuple_codec_and_io_accepts_heterogeneous_tuples_and_round_trips_journal_and_c
         &dialect,
         "tuple_flow",
         r#"(fn [n label]
-             (let [[ok pairs maybe_bonus] (send_pair [n label])]
+             (let [(tuple ok pairs maybe_bonus) (send_pair (tuple n label))]
                (if ok
                  (match pairs
-                   '() 0
-                   (cons [first_n first_lbl] _)
+                   [] 0
+                   [(tuple first_n first_lbl) & _]
                      (let [extra (finish_label first_lbl)]
                        (+ first_n (+ extra (match maybe_bonus nil 0 (some b) b)))))
                  -1)))"#,
@@ -827,7 +827,7 @@ fn journal_corpus_v1_resumes_and_checks_version() {
         "resume_v1",
         r#"(fn [url]
              (let [status (post url "hello")
-                   m (batch '(1 2))]
+                   m (batch [1 2])]
                (+ status (get-or m "ok" 0))))"#,
     )
     .unwrap();
@@ -1024,7 +1024,7 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
         &dialect,
         "higher_order_io",
         r#"(fn [bonus]
-             (let [active (filter (fn [u] (is_active u)) '(10 20 30))
+             (let [active (filter (fn [u] (is_active u)) [10 20 30])
                    bals (map (fn [u] (+ (get_bal u) bonus)) active)]
                (fold (fn [b acc] (+ acc b)) 0 bals)))"#,
     )
@@ -1035,7 +1035,7 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
         &dialect,
         "fold_io",
         r#"(fn [seed]
-             (fold (fn [uid acc] (+ acc (get_bal uid))) seed '(10 20 30)))"#,
+             (fold (fn [uid acc] (+ acc (get_bal uid))) seed [10 20 30]))"#,
     )
     .unwrap();
     assert_eq!(f_fold_io.signature().to_string(), "(int) -> int ! {io}");
@@ -1139,7 +1139,7 @@ fn io_await_eval_and_higher_order_supports_direct_style_let_if_match_loops_batch
     let f_first_class_cmd = declare_with(
         &dialect,
         "first_class_cmd",
-        r#"(fn [] (fold + 0 (map get_bal '(10 20))))"#,
+        r#"(fn [] (fold + 0 (map get_bal [10 20])))"#,
     )
     .unwrap();
     let mut fc_journal = Journal::new();
@@ -1195,10 +1195,10 @@ fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_
         r#"(fn [seed]
              (let [burn (fold (fn [x acc] (+ acc x))
                               0
-                              '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))
+                              [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20])
                    total (fold (fn [uid acc] (+ acc (get_bal uid)))
                                (+ seed burn)
-                               '(10 20 30))]
+                               [10 20 30])]
                total))"#,
     )
     .unwrap();
@@ -1251,7 +1251,7 @@ fn io_await_cache_snapshot_round_trips_vm_frames_across_fold_map_filter_helpers_
         r#"(fn [offset]
              (let [helper (fn [u] (+ (get_bal u) offset))
                    opts (filter (fn [opt] (check_opt opt))
-                                (cons nil (cons (some 10) (cons (some 20) '()))))
+                                (cons nil (cons (some 10) (cons (some 20) []))))
                    uids (map (fn [opt] (match opt nil 99 (some v) v)) opts)
                    active (filter (fn [u] (is_active u)) uids)
                    mapped (map (fn [u] (helper u)) active)
@@ -1324,7 +1324,7 @@ fn given_update_and_update_or_with_io_await_callbacks_when_suspended_then_iocach
         r#"(fn [seed]
              (let [burn (fold (fn [x acc] (+ acc x))
                               0
-                              '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))
+                              [1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20])
                    m0 (hmap "a" (+ seed burn) "b" 10)
                    m1 (update m0 "missing" (fn [v] (+ v (get_bal 999))))
                    m2 (update m1 "a" (fn [v] (+ v (get_bal 10))))
@@ -1408,17 +1408,17 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
         r#"(fn [^text topic ^int factor ^int floor]
              (let [src (stream_ids topic)
                    iter_p (pipe/iterate 1 (fn [x] (+ x factor)))
-                   unfold_p (pipe/unfold 0 (fn [s] (if (< s 3) (some [(* s factor) (+ s 1)]) nil)))
-                   merged (pipe/merge (cons src (cons (pipe/take iter_p 3) (cons unfold_p (cons (pipe/empty) (cons (pipe/once 99) '()))))))
+                   unfold_p (pipe/unfold 0 (fn [s] (if (< s 3) (some (tuple (* s factor) (+ s 1))) nil)))
+                   merged (pipe/merge (cons src (cons (pipe/take iter_p 3) (cons unfold_p (cons (pipe/empty) (cons (pipe/once 99) []))))))
                    filtered (pipe/filter merged (fn [x] (>= x floor)))
                    mapped (pipe/map filtered (fn [x] (* x factor)))
                    evaled (pipe/map mapped (fn [x] (+ (fetch_score x) factor)))
                    scanned (pipe/scan evaled 0 (fn [acc x] (+ acc x)))
                    timed (pipe/delay-by (pipe/timeout (pipe/debounce (pipe/throttle scanned 5) 10) 100) 1)
                    count_res (pipe/for-each timed (fn [v] (emit_audit v)))
-                   [sum cnt] (pipe/fold (pipe/from-list '(10 20 30))
-                                        [0 0]
-                                        (fn [acc x] (let [[s c] acc] [(+ s (* x factor)) (+ c 1)])))]
+                   (tuple sum cnt) (pipe/fold (pipe/from-list [10 20 30])
+                                        (tuple 0 0)
+                                        (fn [acc x] (let [(tuple s c) acc] (tuple (+ s (* x factor)) (+ c 1)))))]
                (+ count_res (+ sum cnt))))"#,
     )
     .expect("declare stream_pipeline");
@@ -1659,7 +1659,7 @@ fn pipe_step_and_snapshot_handles_apply_func_step_func_terminals_journal_replay_
     let f_batch = declare(
         "batch_pipes",
         r#"(fn [^int n]
-             (let [p1 (pipe/from-list '(1 2 3 4))
+             (let [p1 (pipe/from-list [1 2 3 4])
                    p2 (pipe/filter-map p1 (fn [x] (if (> x 1) (some (* x 10)) nil)))
                    p3 (pipe/flat-map p2 (fn [x] (pipe/once x)))
                    p4 (pipe/take-while (pipe/drop p3 1) (fn [x] (< x 100)))
@@ -1855,7 +1855,7 @@ fn suspended_counting(pipe: crate::PipeVal) -> (crate::CompiledFn, IoCache, crat
     let f = declare_with(
         &Dialect::new(),
         "count",
-        "(fn [n] (pipe/count (pipe/take (pipe/from-list '(1 2 3)) n)))",
+        "(fn [n] (pipe/count (pipe/take (pipe/from-list [1 2 3]) n)))",
     )
     .expect("declares");
     let mut cache = IoCache::new();
@@ -1906,7 +1906,7 @@ fn given_a_300_stage_pipe_when_snapshotted_mid_run_then_it_resumes_from_the_jour
     let f = declare_with(
         &Dialect::new(),
         "zipped",
-        "(fn [s] (let [grow (fn [p] (fold (fn [c q] (pipe/map q (fn [x] (+ x 1)))) p (chars s)))] (pipe/count (pipe/zip (grow (pipe/from-list '(0 1))) (grow (pipe/from-list '(10 20)))))))",
+        "(fn [s] (let [grow (fn [p] (fold (fn [c q] (pipe/map q (fn [x] (+ x 1)))) p (chars s)))] (pipe/count (pipe/zip (grow (pipe/from-list [0 1])) (grow (pipe/from-list [10 20]))))))",
     )
     .expect("declares");
     let args = [Value::text(&"a".repeat(150))];
@@ -1965,7 +1965,7 @@ fn given_a_300_stage_pipe_when_snapshotted_as_one_linear_run_then_it_resumes_fro
     let f = declare_with(
         &Dialect::new(),
         "linear",
-        r"(fn [s] (pipe/count (fold (fn [c q] (if (= c \k) (pipe/take q 100) (if (= c \d) (pipe/drop q 0) (if (= c \f) (pipe/filter q (fn [x] (> x -1))) (pipe/map q (fn [x] (+ x 1))))))) (pipe/from-list '(0 1)) (chars s))))",
+        r"(fn [s] (pipe/count (fold (fn [c q] (if (= c \k) (pipe/take q 100) (if (= c \d) (pipe/drop q 0) (if (= c \f) (pipe/filter q (fn [x] (> x -1))) (pipe/map q (fn [x] (+ x 1))))))) (pipe/from-list [0 1]) (chars s))))",
     )
     .expect("declares");
     let args = [Value::text(&linear_plan_of_300_stages())];
@@ -2211,7 +2211,7 @@ fn given_a_10000_stage_map_pipe_when_built_stepped_encoded_decoded_and_dropped_o
             let f = declare_with(
                 &Dialect::new(),
                 "mapped",
-                "(fn [s] (let [p (fold (fn [c p] (pipe/map p (fn [x] (+ x 1)))) (pipe/from-list '(0)) (chars s))] (pipe/count p)))",
+                "(fn [s] (let [p (fold (fn [c p] (pipe/map p (fn [x] (+ x 1)))) (pipe/from-list [0]) (chars s))] (pipe/count p)))",
             )
             .expect("declares");
             let args = [Value::text(&"a".repeat(10_000))];
@@ -2296,8 +2296,8 @@ fn suspended_on_combinators_nested_by_fold(
 fn given_a_pipe_of_200_nested_merges_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
     let (f, args, cache, terminal) = suspended_on_combinators_nested_by_fold(
-        "(pipe/from-list '(0 1))",
-        "(pipe/merge (cons q '()))",
+        "(pipe/from-list [0 1])",
+        "(pipe/merge (cons q []))",
         200,
     );
     let crate::PipeTerminal::Count(pipe) = &terminal else {
@@ -2314,7 +2314,7 @@ fn given_a_pipe_of_200_nested_merges_when_snapshotted_mid_run_then_it_resumes_fr
 fn given_a_pipe_of_200_nested_zips_projected_by_fst_when_snapshotted_mid_run_then_it_resumes_from_the_journal_and_the_cache(
 ) {
     let (f, args, cache, terminal) = suspended_on_combinators_nested_by_fold(
-        "(pipe/take (pipe/from-list '(0 1)) 2)",
+        "(pipe/take (pipe/from-list [0 1]) 2)",
         "(pipe/map (pipe/zip q (pipe/once 0)) fst)",
         200,
     );
@@ -2332,7 +2332,7 @@ fn suspended_summing_shifted() -> (crate::CompiledFn, [Value; 1], IoCache, crate
     let f = declare_with(
         &Dialect::new(),
         "summed",
-        "(fn [n] (pipe/fold (pipe/map (pipe/from-list '(1 2 3)) (fn [x] (+ x n))) 0 (fn [acc x] (+ acc x))))",
+        "(fn [n] (pipe/fold (pipe/map (pipe/from-list [1 2 3]) (fn [x] (+ x n))) 0 (fn [acc x] (+ acc x))))",
     )
     .expect("declares");
     let args = [Value::Int(10)];
@@ -2435,7 +2435,7 @@ fn given_a_snapshot_paused_on_collect_over_zip_and_flat_map_with_a_closure_captu
     let pair = |a, b| Value::tuple(vec![Value::Int(a), Value::Int(b)]);
     assert_derived_command_restores_and_resumes(
         &Dialect::new(),
-        "(fn [n] (let [q (pipe/from-list '(7 8 9))] (fold (fn [t acc] (let [[a b] t] (+ acc (* a b)))) 0 (pipe/collect (pipe/zip (pipe/from-list '(1 2 3)) (pipe/flat-map (pipe/from-list (cons 1 (cons n '()))) (fn [x] (pipe/take q x))))))))",
+        "(fn [n] (let [q (pipe/from-list [7 8 9])] (fold (fn [t acc] (let [(tuple a b) t] (+ acc (* a b)))) 0 (pipe/collect (pipe/zip (pipe/from-list [1 2 3]) (pipe/flat-map (pipe/from-list (cons 1 (cons n []))) (fn [x] (pipe/take q x))))))))",
         &[Value::Int(2)],
         Value::list(vec![pair(1, 7), pair(2, 7), pair(3, 8)]),
         Value::Int(45),
@@ -2447,7 +2447,7 @@ fn given_a_snapshot_paused_on_first_over_a_merge_of_take_and_drop_of_one_shared_
 ) {
     let text = assert_derived_command_restores_and_resumes(
         &Dialect::new(),
-        "(fn [n] (let [p (pipe/map (pipe/from-list '(1 2 3)) (fn [x] (+ x n)))] (pipe/first (pipe/merge (cons (pipe/take p 1) (cons (pipe/drop p 1) '()))))))",
+        "(fn [n] (let [p (pipe/map (pipe/from-list [1 2 3]) (fn [x] (+ x n)))] (pipe/first (pipe/merge (cons (pipe/take p 1) (cons (pipe/drop p 1) []))))))",
         &[Value::Int(10)],
         Value::some(Value::Int(11)),
         Value::some(Value::Int(11)),
@@ -2474,7 +2474,7 @@ fn given_a_snapshot_paused_on_for_each_over_a_merge_of_a_host_source_and_iterate
         ));
     assert_derived_command_restores_and_resumes(
         &dialect,
-        "(fn [^text topic] (let [merged (pipe/merge (cons (stream_ids topic) (cons (pipe/take (pipe/iterate 1 (fn [x] (+ x 1))) 3) '()))) scanned (pipe/scan merged 0 (fn [acc x] (+ acc x)))] (pipe/for-each scanned (fn [v] (emit_audit 0)))))",
+        "(fn [^text topic] (let [merged (pipe/merge (cons (stream_ids topic) (cons (pipe/take (pipe/iterate 1 (fn [x] (+ x 1))) 3) []))) scanned (pipe/scan merged 0 (fn [acc x] (+ acc x)))] (pipe/for-each scanned (fn [v] (emit_audit 0)))))",
         &[Value::text("orders")],
         Value::Int(5),
         Value::Int(5),
@@ -2486,7 +2486,7 @@ fn given_a_snapshot_paused_on_fold_over_unfold_with_a_captured_negative_zero_whe
 ) {
     let text = assert_derived_command_restores_and_resumes(
         &Dialect::new(),
-        "(fn [n] (let [z -0.0] (pipe/fold (pipe/unfold 0 (fn [s] (if (< s n) (some [z (+ s 1)]) nil))) z (fn [acc x] (+ acc x)))))",
+        "(fn [n] (let [z -0.0] (pipe/fold (pipe/unfold 0 (fn [s] (if (< s n) (some (tuple z (+ s 1))) nil))) z (fn [acc x] (+ acc x)))))",
         &[Value::Int(2)],
         Value::Float(-0.0),
         Value::Float(-0.0),
@@ -2545,7 +2545,7 @@ fn self_merges_nested_by_fold(levels: usize) -> Result<crate::PipeTerminal, crat
     let f = declare_with(
         &Dialect::new(),
         "self_merge",
-        "(fn [s] (pipe/count (fold (fn [c q] (pipe/merge (cons q (cons q '())))) (pipe/from-list '(1 2 3)) (chars s))))",
+        "(fn [s] (pipe/count (fold (fn [c q] (pipe/merge (cons q (cons q [])))) (pipe/from-list [1 2 3]) (chars s))))",
     )
     .expect("declares");
     let step = f.step(
@@ -2807,7 +2807,7 @@ fn given_a_merge_of_one_pipe_bound_twice_across_a_restored_snapshot_when_replaye
     let f = declare_with(
         &dialect,
         "shared_across_await",
-        "(fn [n] (let [p (pipe/from-list '(1 2 3)) q p score (fetch_score n) c (pipe/count (pipe/merge (cons p (cons q '()))))] (+ score c)))",
+        "(fn [n] (let [p (pipe/from-list [1 2 3]) q p score (fetch_score n) c (pipe/count (pipe/merge (cons p (cons q []))))] (+ score c)))",
     )
     .expect("declares");
     let limits = ChainLimits::unbounded(DEFAULT_FUEL);
@@ -3514,14 +3514,14 @@ fn given_loop_with_await_and_tuple_bindings_when_snapshotted_mid_loop_then_resum
         CommandType::Scalar(BoundaryType::Int),
     ));
     let src = "(fn [start count]
-                 (loop [[i remaining] [start count]
+                 (loop [(tuple i remaining) (tuple start count)
                         acc 0]
                    (if (<= remaining 0)
                      (+ (* i 10000) acc)
                      (let [v (if (= (% remaining 2) 0)
                                (fetch i)
                                (fetch i))]
-                       (recur [(+ i 1) (- remaining 1)] (+ acc v))))))";
+                       (recur (tuple (+ i 1) (- remaining 1)) (+ acc v))))))";
     let compiled = declare_with(&dialect, "loop_fetch", src).unwrap();
     assert_eq!(compiled.signature().to_string(), "(int, int) -> int ! {io}");
 
@@ -3811,8 +3811,8 @@ fn record_command_type_io_round_trips_journal_cache_and_rejects_mismatches() {
              (let [{:keys [ok items bonus]} (submit_order {:id id :name name})]
                (if ok
                  (match items
-                   '() 0
-                   (cons {:keys [qty tag]} _)
+                   [] 0
+                   [{:keys [qty tag]} & _]
                      (+ qty (+ (audit_tag tag)
                                (match bonus nil 0 (some b) b))))
                  -1)))"#,
@@ -4312,14 +4312,14 @@ fn given_any_record_command_when_called_with_varied_shapes_and_nested_values_the
     ));
 
     let src = r#"(fn [^int id]
-        (let [tags '("a" "b")
+        (let [tags ["a" "b"]
               _ (db/insert "audit" {:entity id
                                        :msg "ok"
                                        :tags tags
                                        :opt (some 7)
                                        :m (hmap "k" 2)
                                        :s #{"x"}
-                                       :t [1 true]
+                                       :t (tuple 1 true)
                                        :nested {:k 9}})]
           (db/insert "other" {:flag true :u unit})))"#;
     let f = declare_with(&dialect, "insert_two", src)
@@ -4559,13 +4559,13 @@ fn given_open_record_command_when_invalid_args_passed_then_rejected_at_compile_t
     let unresolved_list = declare_with(
         &dialect,
         "with_unresolved_list",
-        r#"(fn [] (let [xs '()] (db/insert "t" {:items xs})))"#,
+        r#"(fn [] (let [xs []] (db/insert "t" {:items xs})))"#,
     );
     assert!(
         unresolved_list
             .as_ref()
             .is_err_and(|d| d.message.contains("unresolved type variable")),
-        "record containing bare '() (unresolved Type::Var) must fail with unresolved type variable: {:?}",
+        "record containing bare [] (unresolved Type::Var) must fail with unresolved type variable: {:?}",
         unresolved_list
     );
     let ok_open_param = declare_with(
@@ -5168,11 +5168,11 @@ fn given_command_type_any_when_called_with_char_and_polymorphic_empties_then_ste
             _ (inspect (hmap \a 1))
             _ (inspect #{\a \b})
             _ (inspect nil)
-            _ (inspect '())
+            _ (inspect [])
             _ (inspect (hmap))
             _ (inspect {})
             _ (inspect #{})
-            _ (inspect/rec {:label "nil" :actual (car '())})]
+            _ (inspect/rec {:label "nil" :actual (car [])})]
         unit))"#;
 
     let f = declare_with(&dialect, "any_cmd", src)
@@ -5267,7 +5267,7 @@ fn given_command_type_any_when_passed_pipe_handle_then_declare_refuses() {
     let pipe_err = declare_with(
         &dialect,
         "bad_pipe",
-        "(fn [] (inspect (pipe/from-list '(1 2))))",
+        "(fn [] (inspect (pipe/from-list [1 2])))",
     )
     .unwrap_err();
     assert!(

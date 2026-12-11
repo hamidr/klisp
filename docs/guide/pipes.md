@@ -78,14 +78,14 @@ klisp callbacks per element under explicit fuel, depth, and memory limits.
 
 (defn safe_double [xs]
   (recover (double_positive xs)
-    ItemErr/Negative '()))
+    ItemErr/Negative []))
 
 (deftest pipe-stage-failure-behaviour
   (signature? "((list int)) -> (list int) ! {io, fail ItemErr}" double_positive)
   (signature? "((list int)) -> (list int) ! {io}" safe_double)
-  (is (= '(2 4 6) (double_positive '(1 2 3))))
-  (fails? ItemErr/Negative (double_positive '(1 -2 3)))
-  (is (= '() (safe_double '(1 -2 3)))))
+  (is (= [2 4 6] (double_positive [1 2 3])))
+  (fails? ItemErr/Negative (double_positive [1 -2 3]))
+  (is (= [] (safe_double [1 -2 3]))))
 ```
 
 ## Driving pipes with `klisp-lazyflow`

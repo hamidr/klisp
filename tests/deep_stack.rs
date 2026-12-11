@@ -97,7 +97,7 @@ fn let_chain_source(bindings: usize) -> String {
     let mut src = String::with_capacity(bindings * 10 + 32);
     src.push_str("(fn [] (let [a 1");
     for _ in 1..bindings {
-        src.push_str(" a [a 0]");
+        src.push_str(" a [a]");
     }
     src.push_str("] a))");
     src
@@ -136,7 +136,7 @@ fn given_a_5000_binding_let_chain_within_default_source_limits_when_declared_cal
             .call(&[], &Limits::unbounded(10_000_000))
             .result
             .expect("calls restored");
-        assert!(matches!(out, Value::Tuple(_)));
+        assert!(matches!(out, Value::List(_)));
     });
 }
 
@@ -159,7 +159,7 @@ fn given_a_deep_let_chain_with_raised_limits_when_declared_called_and_dropped_on
             .call(&[], &Limits::unbounded(10_000_000))
             .result
             .expect("calls deep let chain");
-        assert!(matches!(out, Value::Tuple(_)));
+        assert!(matches!(out, Value::List(_)));
     });
 }
 
@@ -367,7 +367,7 @@ fn given_a_24_step_alias_doubling_chain_when_declared_on_min_stack_then_it_is_re
     let mut source = String::from("(deftype A0 int)\n");
     for i in 1..=24 {
         use std::fmt::Write;
-        let _ = writeln!(source, "(deftype A{i} [A{} A{}])", i - 1, i - 1);
+        let _ = writeln!(source, "(deftype A{i} (tuple A{} A{}))", i - 1, i - 1);
     }
     source.push_str("(def f (fn ^A24 [^A24 x] x))");
 

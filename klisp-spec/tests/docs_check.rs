@@ -91,7 +91,7 @@ fn given_a_klisp_doc_block_with_requires_pipe_when_run_docs_then_it_runs_with_pi
 ```klisp
 (requires pipe)
 (deftest count-pipe
-  (is (= 2 (pipe/count (pipe/from-list '(1 2))))))
+  (is (= 2 (pipe/count (pipe/from-list [1 2])))))
 ```
 "#,
     )

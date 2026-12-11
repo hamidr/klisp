@@ -186,7 +186,7 @@ typed records (including empty records `{}`) using `CommandType::record` and
   boundary-valid extra fields.
 - **`CommandType::Any`**: parameter-position only; accepts any serializable
   runtime value, including `char` (and containers of `char`), empty records
-  `{}`, and unresolved polymorphic empty values (`nil`, `'()`, `(hmap)`, `#{}`),
+  `{}`, and unresolved polymorphic empty values (`nil`, `[]`, `(hmap)`, `#{}`),
   while still rejecting functions, `io` handles, and `pipe` handles. Useful for
   inspection, logging, or test-runner commands.
 
@@ -201,7 +201,7 @@ Open-record command rules:
   command parameter must have a concrete boundary-valid type (scalars, `unit`,
   nominal `defdata` enums, options, lists, maps, sets, tuples, or nested
   records). Closures, pipes, IO handles, and unresolved polymorphic values
-  (such as bare `nil` or `'()` without a concrete type) are rejected.
+  (such as bare `nil` or `[]` without a concrete type) are rejected.
 - **Durability**: open-record command arguments round-trip unchanged through
   `Journal` and `IoCache` serialization.
 

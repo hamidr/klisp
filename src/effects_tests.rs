@@ -674,7 +674,7 @@ fn recover_compound_patterns_enforce_types_and_exhaustiveness_and_guard_multi_fa
     );
     let bad_list_err = declare(
         "bad_list",
-        r#"(fn [] (recover (fail (cons "hi" '())) (cons x _) (+ x 1)))"#,
+        r#"(fn [] (recover (fail (cons "hi" [])) [x & _] (+ x 1)))"#,
     )
     .expect_err("mismatched list element type in single-fail recover must be rejected");
     assert!(
@@ -714,7 +714,7 @@ fn recover_compound_patterns_enforce_types_and_exhaustiveness_and_guard_multi_fa
 
     let list_exhaustive = declare(
         "list_exh",
-        "(fn [x] (recover (if (> x 0) x (fail (cons 7 (cons 8 '())))) (cons h _) h '() 0))",
+        "(fn [x] (recover (if (> x 0) x (fail (cons 7 (cons 8 [])))) [h & _] h [] 0))",
     )
     .expect("exhaustive list recover declares");
     assert_eq!(list_exhaustive.signature().to_string(), "(int) -> int");
@@ -1180,7 +1180,7 @@ fn given_polymorphic_recursion_with_defsig_effect_rows_when_checked_then_succeed
   (fn [n f x]
     (if (<= n 0)
       (f x)
-      (let [[r _] (nest (- n 1) (fn [p] (let [[u v] p] [(f u) (f v)])) [x x])]
+      (let [(tuple r _) (nest (- n 1) (fn [p] (let [(tuple u v) p] (tuple (f u) (f v)))) (tuple x x))]
         r))))
 
 (defsig run-pure [int] -> int)

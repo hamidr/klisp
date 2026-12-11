@@ -212,7 +212,7 @@ mod tests {
         let ret_dialect = Dialect::new().with_contract(
             crate::SignatureContract::new().with_return(crate::ReturnConstraint::Scalar),
         );
-        let d_ret = declare_with(&ret_dialect, "f", "(fn [] '(1 2))").unwrap_err();
+        let d_ret = declare_with(&ret_dialect, "f", "(fn [] [1 2])").unwrap_err();
         assert_eq!(d_ret.kind(), DiagnosticKind::Contract);
 
         let io_dialect =

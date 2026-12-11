@@ -130,7 +130,7 @@ let module = declare_module(
     &dialect,
     "app",
     r#"(include "math.klisp")
-       (def helper_list (fn [x] (cons x '())))
+       (def helper_list (fn [x] (cons x [])))
        (def quadruple (fn [x] (double (double x))))"#,
 )
 .expect("valid module");
@@ -177,7 +177,7 @@ let module = declare_module(
     "users",
     r#"(include "types.klisp")
        (defn format_email ^text [^EmailEvent ev] (str "mailto:" (:email ev)))
-       (defn make_user ^User [email] {:email email :tags (cons "new" '())})
+       (defn make_user ^User [email] {:email email :tags (cons "new" [])})
        (defn welcome ^text [email] (format_email (make_user email)))
        (defn noop ^AuditResult [^EmailEvent ev] unit)"#,
 )

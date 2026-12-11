@@ -9,7 +9,7 @@
   (testing "float division"
     (runtime-error? "division by zero" (/ 1.0 0.0)))
   (testing "inside a callback of a module function"
-    (runtime-error? "division by zero" (halve-all '(1 2)))))
+    (runtime-error? "division by zero" (halve-all [1 2]))))
 
 (deftest integer-overflow
   (runtime-error? "int overflow" (+ 9223372036854775807 1))

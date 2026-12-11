@@ -178,7 +178,7 @@ fn given_with_stubs_under_let_fn_match_is_or_user_macros_when_run_then_each_is_m
 (deftest via-binderless-macro
   (ctl (with-stubs {post (fn [u b] (code))} 0)))
 (deftest via-callback
-  (map (fn [code] (with-stubs {post (fn [u b] code)} 0)) '(1)))
+  (map (fn [code] (with-stubs {post (fn [u b] code)} 0)) [1]))
 (deftest via-match
   (testing "t"
     (match (some 200)
@@ -620,9 +620,9 @@ fn given_with_stubs_answering_a_pipe_source_when_a_terminal_reads_it_then_the_te
         "pipe-source",
         &piped_host(),
         r#"(deftest sums
-  (with-stubs {numbers (fn [n] (cons n (cons (* 2 n) '())))}
+  (with-stubs {numbers (fn [n] (cons n (cons (* 2 n) [])))}
     (is (= 9 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))
-    (is (= '(1 2) (pipe/collect (numbers 1))))
+    (is (= [1 2] (pipe/collect (numbers 1))))
     (is (= 2 (pipe/count (pipe/filter (numbers 5) (fn [x] (> x 1))))))))"#,
     );
 
@@ -637,9 +637,9 @@ fn given_a_pipe_whose_source_and_stage_commands_are_stubbed_when_run_then_it_rea
         "pipe-stage",
         &piped_host(),
         r#"(deftest staged
-  (with-stubs {numbers (fn [n] '(1 2 3))
+  (with-stubs {numbers (fn [n] [1 2 3])
                post (fn [u b] (if (= b "two") 500 200))}
-    (is (= '(200 500 200)
+    (is (= [200 500 200]
            (pipe/collect (pipe/map (numbers 0) (fn [x] (post "u" (if (= x 2) "two" "other")))))))))"#,
     );
 
@@ -654,7 +654,7 @@ fn given_a_stubbed_pipe_source_ending_in_a_runtime_error_when_the_terminal_runs_
         "pipe-source-failure",
         &piped_host(),
         r#"(deftest failing
-  (with-stubs {numbers (fn [n] (cons (/ 1 n) '()))}
+  (with-stubs {numbers (fn [n] (cons (/ 1 n) []))}
     (is (= 0 (recover (pipe/count (numbers 0)) _ 0)))))"#,
     );
 
@@ -671,7 +671,7 @@ fn given_a_pipe_source_or_stage_command_with_no_stub_when_the_terminal_runs_then
         r#"(deftest source
   (pipe/count (numbers 3)))
 (deftest stage
-  (with-stubs {numbers (fn [n] '(1))}
+  (with-stubs {numbers (fn [n] [1])}
     (pipe/collect (pipe/map (numbers 0) (fn [x] (lookup "k"))))))"#,
     );
 

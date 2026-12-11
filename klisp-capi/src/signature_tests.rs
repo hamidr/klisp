@@ -79,7 +79,7 @@ fn declared(source: &str) -> Signature {
 #[test]
 fn given_a_pure_function_then_params_return_and_an_empty_effects_row_read_back() {
     let signature =
-        declared("(fn [xs ^{:email text} user] [(map (fn [x] (+ x 1)) xs) (:email user)])");
+        declared("(fn [xs ^{:email text} user] (tuple (map (fn [x] (+ x 1)) xs) (:email user)))");
     let sig = Sig::of(&signature);
     assert_eq!(sig.count(klisp_signature_get_param_count), 2);
     assert_eq!(sig.param(0).kind(), KLISP_TYPE_KIND_LIST);

@@ -159,7 +159,7 @@ fn given_25_level_alias_doubling_when_resolved_then_arena_stays_linear_and_fast(
     let mut defs = Vec::new();
     defs.push(("test".to_string(), parsed("(deftype A0 int)")));
     for i in 1..=24 {
-        let src = format!("(deftype A{i} [A{} A{}])", i - 1, i - 1);
+        let src = format!("(deftype A{i} (tuple A{} A{}))", i - 1, i - 1);
         defs.push(("test".to_string(), parsed(&src)));
     }
     let start = std::time::Instant::now();
@@ -208,7 +208,7 @@ fn given_250_level_alias_chain_when_resolved_on_256kib_stack_then_succeeds() {
 fn given_recursive_deftype_aliases_when_resolved_then_cycle_detected() {
     for defs_src in [
         vec!["(deftype A A)"],
-        vec!["(deftype A (list B))", "(deftype B [A int])"],
+        vec!["(deftype A (list B))", "(deftype B (tuple A int))"],
         vec!["(defdata Box (Wrap Box))"],
     ] {
         let defs: Vec<(String, Syntax)> = defs_src
@@ -285,8 +285,8 @@ fn given_bare_division_symbol_when_lowered_to_ir_then_not_split_as_variant() {
 #[test]
 fn given_comprehensive_forms_when_lowered_to_ir_then_post_order_invariant_holds() {
     let form = parsed(
-        r#"(fn ^int [^int x ^[text bool] pair]
-          (let [[s b] pair
+        r#"(fn ^int [^int x ^(tuple text bool) pair]
+          (let [(tuple s b) pair
                 r {:a x :b s}
                 r2 (assoc r :a 1)
                 r3 (update r2 :a (fn [v] (+ v 1)))]

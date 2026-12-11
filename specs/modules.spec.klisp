@@ -4,7 +4,7 @@
 (deftype Named (open {:email Email}))
 
 (defdata Color Red Green Blue)
-(defdata Shape (Circle float) (Rect [float float]))
+(defdata Shape (Circle float) (Rect (tuple float float)))
 (defdata Box (Wrap int))
 
 (defsyntax mk-const
@@ -29,12 +29,12 @@
 
 (defn user-email ^Email [^User u] (:email u))
 (defn named-email [^Named r] (:email r))
-(defn quoted-map-val [] {:xs '(1 2 3)})
+(defn quoted-map-val [] {:xs [1 2 3]})
 
 (defn shape-area ^float [^Shape s]
   (match s
     (Shape/Circle r) (* 3.0 (* r r))
-    (Shape/Rect [w h]) (* w h)))
+    (Shape/Rect (tuple w h)) (* w h)))
 
 (defn color-code ^int [^Color c]
   (match-color c 1 2 3))
@@ -47,7 +47,7 @@
   (is (= false (is-even 5)))
   (is (= true (is-odd 5)))
   (is (= 42 (forty-two)))
-  (is (= {:xs '(1 2 3)} (quoted-map-val)))
+  (is (= {:xs [1 2 3]} (quoted-map-val)))
   (let [add5 (fn [x] (+ 5 x))]
     (is (= 9 (add5 4))))
   (refused? "unknown module form" "(+ 1 2)"))
@@ -67,7 +67,7 @@
   (signature? "(Color) -> int" color-code)
   (signature? "(Box) -> int" unbox)
   (is (= 12.0 (shape-area (Shape/Circle 2.0))))
-  (is (= 6.0 (shape-area (Shape/Rect [2.0 3.0]))))
+  (is (= 6.0 (shape-area (Shape/Rect (tuple 2.0 3.0)))))
   (is (= 1 (color-code Color/Red)))
   (is (= 2 (color-code Color/Green)))
   (is (= 3 (color-code Color/Blue)))

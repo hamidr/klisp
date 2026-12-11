@@ -626,7 +626,7 @@ mod tests {
     ) {
         let mut repl = new_repl();
         repl.line(
-            "(def helper_list (fn [x] (cons x '()))) \
+            "(def helper_list (fn [x] (cons x []))) \
              (def even_n (pred [^int n] (if (<= n 0) true (odd_n (- n 1))))) \
              (def odd_n (pred [^int n] (if (<= n 0) false (even_n (- n 1)))))",
         );

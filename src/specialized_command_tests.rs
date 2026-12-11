@@ -70,8 +70,8 @@ fn given_two_calls_to_specialized_command_with_different_tables_then_each_unifie
         r#"(fn [pid sku]
              (let [p (tx/get "person" {:id pid})
                    o (tx/get "order" {:sku sku})]
-               [(match p (some r) (:name r) nil "missing")
-                (match o (some r) (:cents r) nil 0)]))"#,
+               (tuple (match p (some r) (:name r) nil "missing")
+                      (match o (some r) (:cents r) nil 0))))"#,
     )
     .expect("two calls to tx/get with distinct schemas must typecheck");
     assert!(f.signature().effects.io);

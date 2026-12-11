@@ -39,15 +39,15 @@ impl Form {
 
     fn close(self) -> &'static str {
         match self {
-            Form::List | Form::Wrapped => ")",
-            Form::Tuple => "]",
+            Form::List => "]",
+            Form::Tuple | Form::Wrapped => ")",
             Form::Entries => "}",
         }
     }
 }
 
 /// Writes scalars as literals and containers by their children: lists as
-/// `'(a b)`, tuples as `[a b]`, maps as `{k v, ...}`, records as
+/// `[a b]`, tuples as `(tuple a b)`, maps as `{k v, ...}`, records as
 /// `{:field v, ...}`, sets as `#{k ...}`, options as `nil` or `(some v)`,
 /// variants as `Enum/Tag` or `(Enum/Tag v)`, functions by their `Debug`
 /// form and pipes as `#<pipe>`. Formatter flags are ignored.
@@ -127,11 +127,12 @@ fn display_level<'a>(
             Form::Wrapped
         }
         Value::List(_) => {
-            f.write_str("'(")?;
+            f.write_str("[")?;
             Form::List
         }
+        Value::Tuple(items) if items.is_empty() => return f.write_str("(tuple)"),
         Value::Tuple(_) => {
-            f.write_str("[")?;
+            f.write_str("(tuple ")?;
             Form::Tuple
         }
         Value::Map(_) | Value::Record(_) => {

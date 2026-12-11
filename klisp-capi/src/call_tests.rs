@@ -177,7 +177,7 @@ fn given_functions_of_several_signatures_when_called_then_each_result_and_fuel_e
             vec![Value::Float(1.25), Value::Bool(true)],
         ),
         (
-            "(fn [^(list int) xs ^(map text float) m] [xs m])",
+            "(fn [^(list int) xs ^(map text float) m] (tuple xs m))",
             vec![
                 Value::list(vec![Value::Int(1), Value::Int(2)]),
                 Value::map([(klisp::Key::Text("k".into()), Value::Float(0.5))]),

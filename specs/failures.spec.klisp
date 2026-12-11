@@ -147,4 +147,4 @@
   (let [why "from a local"]
     (fails? "from a local" (reject why)))
   (testing "inside a callback"
-    (map (fn [why] (fails? "listed" (reject why))) '("listed" "listed"))))
+    (map (fn [why] (fails? "listed" (reject why))) ["listed" "listed"])))

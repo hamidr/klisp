@@ -772,8 +772,8 @@ fn given_optional_scalar_return_constraint_when_declaring_then_scalars_and_optio
     assert!(declare_with(&dialect, "ret_opt_float", "(fn [x] (some (+ x 1.0)))").is_ok());
 
     for (name, src) in [
-        ("ret_list", "(fn [] '(1 2))"),
-        ("ret_opt_list", "(fn [] (some '(1 2)))"),
+        ("ret_list", "(fn [] [1 2])"),
+        ("ret_opt_list", "(fn [] (some [1 2]))"),
         ("ret_opt_opt", "(fn [x] (some (some (+ x 1))))"),
         ("ret_unit", "(fn [] unit)"),
         ("ret_opt_unit", "(fn [] (some unit))"),

@@ -75,7 +75,7 @@ mod module_reservations {
 
     #[test]
     fn given_is_reserved_when_a_destructured_fn_parameter_binds_is_then_the_module_is_refused() {
-        assert_refused(&reserving_is(), "(def f (fn [[a is]] a))", 1);
+        assert_refused(&reserving_is(), "(def f (fn [(tuple a is)] a))", 1);
     }
 
     #[test]
@@ -105,7 +105,7 @@ mod module_reservations {
     fn given_is_reserved_when_a_match_arm_binds_is_inside_cons_then_the_module_is_refused() {
         assert_refused(
             &reserving_is(),
-            "(def f (fn [xs] (match xs (cons h is) h '() 0)))",
+            "(def f (fn [xs] (match xs [h & is] h [] 0)))",
             1,
         );
     }
@@ -153,9 +153,9 @@ mod module_reservations {
     #[test]
     fn given_is_reserved_when_quoted_list_code_binds_is_then_the_module_is_refused() {
         for source in [
-            "(def f (fn [x] '((let [is x] is))))",
-            "(def f (fn [x] '(((fn [is] is) x))))",
-            "(def f (fn [x] #{'((match x is is))}))",
+            "(def f (fn [x] [(let [is x] is)]))",
+            "(def f (fn [x] [((fn [is] is) x)]))",
+            "(def f (fn [x] #{[(match x is is)]}))",
         ] {
             assert_refused(&reserving_is(), source, 1);
         }
@@ -198,7 +198,7 @@ mod module_reservations {
     fn given_a_reserved_name_when_an_included_source_binds_it_then_the_diagnostic_names_that_source_and_line(
     ) {
         let dialect = reserving_is().with_loader(|name| match name {
-            "helpers.klisp" => Ok("(deftype Pair [int int])\n(deftype is int)".to_string()),
+            "helpers.klisp" => Ok("(deftype Pair (tuple int int))\n(deftype is int)".to_string()),
             other => Err(format!("unknown include: {other}")),
         });
         assert_refused_at(
@@ -389,7 +389,7 @@ mod declaration_reservations {
     fn given_is_reserved_when_declare_with_fn_parameter_binds_is_then_it_is_refused() {
         assert_refused(&reserving_is(), "(fn [x\n is] x)", 2);
         assert_refused(&reserving_is(), "(fn ^int [^int is] 1)", 1);
-        assert_refused(&reserving_is(), "(fn [[a is]] a)", 1);
+        assert_refused(&reserving_is(), "(fn [(tuple a is)] a)", 1);
     }
 
     #[test]
@@ -412,11 +412,7 @@ mod declaration_reservations {
     fn given_is_reserved_when_declare_with_match_binds_is_then_it_is_refused() {
         assert_refused(&reserving_is(), "(fn [x] (match x is is))", 1);
         assert_refused(&reserving_is(), "(fn [x] (match x nil 0 (some is) is))", 1);
-        assert_refused(
-            &reserving_is(),
-            "(fn [xs] (match xs (cons h is) h '() 0))",
-            1,
-        );
+        assert_refused(&reserving_is(), "(fn [xs] (match xs [h & is] h [] 0))", 1);
         assert_refused(&reserving_is(), "(fn [p] (match p [a is] a))", 1);
     }
 
@@ -437,7 +433,7 @@ mod declaration_reservations {
         #[test]
         fn given_is_reserved_when_included_deftype_names_is_then_declare_with_refuses_it() {
             let dialect = reserving_is().with_loader(|name| match name {
-                "types.klisp" => Ok("(deftype Pair [int int])\n(deftype is int)".to_string()),
+                "types.klisp" => Ok("(deftype Pair (tuple int int))\n(deftype is int)".to_string()),
                 other => Err(format!("unknown include: {other}")),
             });
             assert_refused_at(

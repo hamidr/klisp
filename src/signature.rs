@@ -1727,8 +1727,11 @@ mod tests {
 
     #[test]
     fn given_concrete_tuple_param_and_return_when_declared_then_signature_call_and_artifact_work() {
-        let f = declare("swap_inc", r#"(fn [p] [(str (snd p) "!") (+ (fst p) 1)])"#)
-            .expect("concrete tuple boundary should declare");
+        let f = declare(
+            "swap_inc",
+            r#"(fn [p] (tuple (str (snd p) "!") (+ (fst p) 1)))"#,
+        )
+        .expect("concrete tuple boundary should declare");
         assert_eq!(
             f.signature().to_string(),
             "((tuple int text)) -> (tuple text int)"
@@ -1808,7 +1811,7 @@ mod tests {
 
     #[test]
     fn given_open_list_or_unsupported_type_when_declared_then_refused() {
-        let open_list = declare("f", "(fn [] '())").unwrap_err();
+        let open_list = declare("f", "(fn [] [])").unwrap_err();
         assert!(
             open_list.message.contains("open"),
             "expected open type error for empty list, got: {}",
@@ -2022,15 +2025,14 @@ mod tests {
             ret_opt.message
         );
 
-        let ret_list =
-            declare("f", "(fn [ev] (if (> (:age ev) 0) (cons ev '()) '()))").unwrap_err();
+        let ret_list = declare("f", "(fn [ev] (if (> (:age ev) 0) (cons ev []) []))").unwrap_err();
         assert!(
             ret_list.message.contains("result has an open type"),
             "expected list return open error, got: {}",
             ret_list.message
         );
 
-        let ret_tuple = declare("f", "(fn [ev] [(+ (:age ev) 1) ev])").unwrap_err();
+        let ret_tuple = declare("f", "(fn [ev] (tuple (+ (:age ev) 1) ev))").unwrap_err();
         assert!(
             ret_tuple.message.contains("result has an open type"),
             "expected tuple return open error, got: {}",

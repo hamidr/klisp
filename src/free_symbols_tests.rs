@@ -9,16 +9,16 @@ fn sym_set(names: &[&str]) -> BTreeSet<String> {
 #[test]
 fn given_bindings_across_forms_when_querying_free_symbols_then_locals_excluded_and_helpers_and_self_kept(
 ) {
-    let source = r#"(fn [x [t1 t2] {:keys [k1 k2] :extra ex}]
+    let source = r#"(fn [x (tuple t1 t2) {:keys [k1 k2] :extra ex}]
       (let [a (helper_a x t1)
-            [b1 b2] (helper_b t2 k1)
+            (tuple b1 b2) (helper_b t2 k1)
             {:keys [r1]} (helper_c k2 ex)]
-        (loop [i 0 [acc _] [a b1]]
+        (loop [i 0 (tuple acc _) (tuple a b1)]
           (if (> i 0)
-            (recur (- i 1) [(self_fn acc r1) b2])
+            (recur (- i 1) (tuple (self_fn acc r1) b2))
             (let [m (match (helper_e i)
                       (some v) (helper_f v)
-                      (cons h t) (helper_g h t)
+                      [h & t] (helper_g h t)
                       {:keys [m1]} (helper_h m1)
                       _ (helper_i))]
               (recover (helper_j m)

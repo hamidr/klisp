@@ -446,7 +446,7 @@ fn given_an_effectful_stage_callback_when_stepped_with_step_func_and_recovered_t
         let func = declare_fn(
             dialect,
             "pipeline",
-            "(fn [] (recover (pipe/collect (pipe/map (pipe/from-list '(10 20)) (fn [x] (lookup x)))) err '()))",
+            "(fn [] (recover (pipe/collect (pipe/map (pipe/from-list [10 20]) (fn [x] (lookup x)))) err []))",
         );
 
         let mut outer_journal = ptr::null_mut();
@@ -836,7 +836,7 @@ fn given_every_pipe_head_and_stage_kind_when_inspected_then_all_accessors_match(
         let f_merge = declare_fn(
             ptr::null(),
             "p_merge",
-            "(fn [] (pipe/merge (cons (pipe/once 1) (cons (pipe/once 2) '()))))",
+            "(fn [] (pipe/merge (cons (pipe/once 1) (cons (pipe/once 2) []))))",
         );
         let mut vm = ptr::null_mut();
         assert_eq!(
@@ -901,7 +901,7 @@ fn given_every_pipe_head_and_stage_kind_when_inspected_then_all_accessors_match(
         let f_unfold = declare_fn(
             ptr::null(),
             "p_unfold",
-            "(fn [] (pipe/unfold 0 (fn [s] (some [s (+ s 1)]))))",
+            "(fn [] (pipe/unfold 0 (fn [s] (some (tuple s (+ s 1))))))",
         );
         let mut vu = ptr::null_mut();
         assert_eq!(

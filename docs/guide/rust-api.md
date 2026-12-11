@@ -568,7 +568,7 @@ their host `Dialect`:
   spec or listed with a reason in `uncovered.txt`.
 - Spec authoring notes: `(is (= <literal> expr))` compares expected literals
   built in Rust (including `char`, `(some <literal>)`, and polymorphic empties
-  `nil`, `'()`, `{}`, `#{}`) against `Value` equality without calling klisp's
+  `nil`, `[]`, `{}`, `#{}`) against `Value` equality without calling klisp's
   `=`; `(refused? "<substring>" "<source>")` matches diagnostic containment
   (prefer specific phrases over short substrings); `(requires pipe)` at the
   top of a file skips it on builds without `pipe`.

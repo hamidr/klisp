@@ -54,7 +54,7 @@ fn given_a_spec_calling_a_builtin_when_checked_then_it_is_covered() {
     write(
         &dir,
         "lists.spec.klisp",
-        "(deftest heads (is (= nil (car '()))))\n",
+        "(deftest heads (is (= nil (car []))))\n",
     );
     let report = checked(&dir);
     assert!(report.covered.contains("car"));
@@ -67,7 +67,7 @@ fn given_a_builtin_passed_as_a_value_when_checked_then_it_is_covered() {
     write(
         &dir,
         "fold.spec.klisp",
-        "(deftest sums (is (= 6 (fold + 0 '(1 2 3)))))\n",
+        "(deftest sums (is (= 6 (fold + 0 [1 2 3]))))\n",
     );
     assert!(checked(&dir).covered.contains("+"));
 }
@@ -93,7 +93,7 @@ fn given_a_builtin_inside_a_quoted_list_when_checked_then_it_counts_as_code() {
     write(
         &dir,
         "quoted.spec.klisp",
-        "(deftest t (is (= 1 (car '((+ 1 0) (car (reverse '(1 2))))))))\n",
+        "(deftest t (is (= 1 (car [(+ 1 0) (car (reverse [1 2]))]))))\n",
     );
     let report = checked(&dir);
     assert!(report.covered.contains("car"));
@@ -111,7 +111,7 @@ fn given_a_builtin_written_in_an_included_fixture_when_checked_then_it_is_covere
     write(
         &dir,
         "uses.spec.klisp",
-        "(include \"fixtures/lists.klisp\")\n(deftest t (is (= '(2 1) (rev '(1 2)))))\n",
+        "(include \"fixtures/lists.klisp\")\n(deftest t (is (= [2 1] (rev [1 2]))))\n",
     );
     assert!(checked(&dir).covered.contains("reverse"));
 }
@@ -133,7 +133,7 @@ fn given_a_requires_pipe_spec_when_checked_then_its_names_count_on_every_build()
     write(
         &dir,
         "piped.spec.klisp",
-        "(requires pipe)\n(deftest t (is (= '(2 1) (reverse '(1 2)))))\n",
+        "(requires pipe)\n(deftest t (is (= [2 1] (reverse [1 2]))))\n",
     );
     assert!(checked(&dir).covered.contains("reverse"));
 }
@@ -144,7 +144,7 @@ fn given_an_uncovered_file_listing_every_other_name_when_checked_then_there_is_n
     write(
         &dir,
         "lists.spec.klisp",
-        "(deftest heads (is (= nil (car '()))))\n",
+        "(deftest heads (is (= nil (car []))))\n",
     );
     let first = checked(&dir);
     let listed: String = first
@@ -162,7 +162,7 @@ fn given_the_uncovered_file_lists_a_covered_name_when_checked_then_the_stale_ent
     write(
         &dir,
         "lists.spec.klisp",
-        "(deftest heads (is (= nil (car '()))))\n",
+        "(deftest heads (is (= nil (car []))))\n",
     );
     write(&dir, "uncovered.txt", "car not yet migrated\n");
     let gaps: Vec<String> = checked(&dir).gaps.iter().map(ToString::to_string).collect();

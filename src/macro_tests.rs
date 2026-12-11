@@ -160,8 +160,8 @@ fn expanded_preserves_all_literals_and_hints() {
                         "z"))))
 
 (fn ^text [^float s ^int n ^bool flag ^text label]
-  (let [unused '(1 2 3)
-        empty '()
+  (let [unused [1 2 3]
+        empty []
         opt nil
         ch \newline
         tab \tab]
@@ -297,7 +297,7 @@ proptest! {
 "#;
         let make_list_src = r#"
 (defsyntax make_list
-  ([?xs ...] '(?xs ...)))
+  ([?xs ...] [?xs ...]))
 
 (fn [x y z]
   (fold + 0 (make_list x y z)))
@@ -904,7 +904,8 @@ fn given_a_macro_call_outside_syntax_text_in_the_same_declaration_when_called_th
 #[test]
 fn given_syntax_text_of_a_macro_call_inside_a_vector_literal_when_called_then_the_text_is_the_unexpanded_call(
 ) {
-    let source = "(defsyntax inc1 ([?x] (+ ?x 1)))\n(fn [] [(syntax/text (inc1 1)) (inc1 1)])";
+    let source =
+        "(defsyntax inc1 ([?x] (+ ?x 1)))\n(fn [] (tuple (syntax/text (inc1 1)) (inc1 1)))";
     assert_eq!(
         call_nullary(source),
         Value::tuple(vec![Value::text("(inc1 1)"), Value::Int(2)])
@@ -1078,7 +1079,7 @@ fn given_user_defsyntax_overriding_prelude_helper_when_prelude_delegates_to_help
 (defsyntax helper
   ([?x] 999))
 
-(fn [x] [(outer x) (helper x)])
+(fn [x] (tuple (outer x) (helper x)))
 "#;
     let f = declared(&dialect, "f", source);
     let limits = Limits::unbounded(1_000);
@@ -1103,7 +1104,7 @@ fn given_module_defsyntax_calling_module_helper_when_caller_let_shadows_helper_t
 (defn main [x]
   (let [helper (fn [n] (* n 100))
         y (+ x 1)]
-    [(with_helper y) (helper y)]))
+    (tuple (with_helper y) (helper y))))
 
 (defn helper [n]
   (+ n 10))
@@ -1417,7 +1418,7 @@ fn given_literal_keyword_map_pattern_when_keys_are_reordered_then_it_matches_and
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![Value::Int(123), Value::Int(123), Value::Int(123)])
+        Value::list(vec![Value::Int(123), Value::Int(123), Value::Int(123)])
     );
 }
 
@@ -1448,7 +1449,7 @@ fn given_duplicate_keys_in_input_map_when_matching_keyword_map_pattern_then_matc
 "#;
     let f = declared(&Dialect::new(), "dup_input", source);
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
-    assert_eq!(val, Value::tuple(vec![Value::Int(-1), Value::Int(-1)]));
+    assert_eq!(val, Value::list(vec![Value::Int(-1), Value::Int(-1)]));
 }
 
 #[test]
@@ -1467,7 +1468,7 @@ fn given_extra_or_missing_keys_in_input_map_when_matching_keyword_map_pattern_th
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
+        Value::list(vec![
             Value::Int(-1),
             Value::Int(-1),
             Value::Int(-1),
@@ -1502,10 +1503,7 @@ fn given_nested_patterns_and_repeats_in_keyword_map_when_keys_are_reordered_then
         .call(&[], &Limits::unbounded(10_000))
         .result
         .unwrap();
-    assert_eq!(
-        val_repeat,
-        Value::tuple(vec![Value::Int(3), Value::Int(30)])
-    );
+    assert_eq!(val_repeat, Value::list(vec![Value::Int(3), Value::Int(30)]));
 }
 
 #[test]
@@ -1530,7 +1528,7 @@ fn given_non_keyword_map_pattern_when_keys_are_reordered_then_matching_stays_pos
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
+        Value::list(vec![
             Value::Int(34),
             Value::Int(-1),
             Value::Int(34),
@@ -1567,7 +1565,7 @@ fn given_optional_keyword_entry_when_present_or_absent_then_binds_input_or_defau
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
+        Value::list(vec![
             Value::Int(205),
             Value::Int(205),
             Value::Int(210),
@@ -1697,10 +1695,10 @@ fn given_optional_keyword_entry_inside_ellipsis_repeat_when_expanded_then_collec
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
-            Value::tuple(vec![Value::Int(11), Value::Int(22), Value::Int(13)]),
-            Value::tuple(vec![Value::Int(0), Value::Int(0)]),
-            Value::tuple(vec![Value::Int(0), Value::Int(0), Value::Int(15)]),
+        Value::list(vec![
+            Value::list(vec![Value::Int(11), Value::Int(22), Value::Int(13)]),
+            Value::list(vec![Value::Int(0), Value::Int(0)]),
+            Value::list(vec![Value::Int(0), Value::Int(0), Value::Int(15)]),
         ])
     );
 }
@@ -1709,19 +1707,19 @@ fn given_optional_keyword_entry_inside_ellipsis_repeat_when_expanded_then_collec
 fn given_keyword_map_with_rest_when_extra_keys_present_then_captures_unmatched_in_order() {
     let source = r#"
 (defsyntax pair_order
-  ([{?k1 ?v1 ?k2 ?v2}] [(syntax/text ?k1) ?v1 (syntax/text ?k2) ?v2])
-  ([{?k1 ?v1 ?k2 ?v2 ?k3 ?v3}] [(syntax/text ?k1) ?v1 (syntax/text ?k2) ?v2 (syntax/text ?k3) ?v3])
+  ([{?k1 ?v1 ?k2 ?v2}] (tuple (syntax/text ?k1) ?v1 (syntax/text ?k2) ?v2))
+  ([{?k1 ?v1 ?k2 ?v2 ?k3 ?v3}] (tuple (syntax/text ?k1) ?v1 (syntax/text ?k2) ?v2 (syntax/text ?k3) ?v3))
   ([{}] "empty"))
 (defsyntax split_a
-  ([{:a ?a & ?rest}] [?a (pair_order ?rest)]))
+  ([{:a ?a & ?rest}] (tuple ?a (pair_order ?rest))))
 (defsyntax only_rest
   ([{& ?rest}] (pair_order ?rest)))
 (fn []
-  [(split_a {:c 3 :a 1 :b 2})
-   (split_a {:a 10 "x" 20 :z 30 4 40})
-   (split_a {:a 7})
-   (only_rest {:y 2 :x 1})
-   (only_rest {})])
+  (tuple (split_a {:c 3 :a 1 :b 2})
+         (split_a {:a 10 "x" 20 :z 30 4 40})
+         (split_a {:a 7})
+         (only_rest {:y 2 :x 1})
+         (only_rest {})))
 "#;
     let f = declared(&Dialect::new(), "rest_capture", source);
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
@@ -1779,11 +1777,11 @@ fn given_keyword_map_with_opt_and_rest_when_matched_then_binds_opt_default_and_r
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
-            Value::tuple(vec![Value::Int(1), Value::Int(100), Value::Int(0)]),
-            Value::tuple(vec![Value::Int(1), Value::Int(2), Value::Int(0)]),
-            Value::tuple(vec![Value::Int(1), Value::Int(100), Value::Int(2)]),
-            Value::tuple(vec![Value::Int(1), Value::Int(20), Value::Int(1)]),
+        Value::list(vec![
+            Value::list(vec![Value::Int(1), Value::Int(100), Value::Int(0)]),
+            Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(0)]),
+            Value::list(vec![Value::Int(1), Value::Int(100), Value::Int(2)]),
+            Value::list(vec![Value::Int(1), Value::Int(20), Value::Int(1)]),
         ])
     );
 }
@@ -1857,7 +1855,7 @@ fn given_duplicate_keyword_in_input_map_when_matching_rest_map_pattern_then_matc
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
+        Value::list(vec![
             Value::Int(1),
             Value::Int(-1),
             Value::Int(-1),
@@ -1887,10 +1885,10 @@ fn given_rest_map_pattern_inside_ellipsis_repeat_when_expanded_then_collects_res
     let val = f.call(&[], &Limits::unbounded(10_000)).result.unwrap();
     assert_eq!(
         val,
-        Value::tuple(vec![
-            Value::tuple(vec![Value::Int(1), Value::Int(12), Value::Int(101)]),
-            Value::tuple(vec![Value::Int(0), Value::Int(0)]),
-            Value::tuple(vec![Value::Int(0), Value::Int(0), Value::Int(6)]),
+        Value::list(vec![
+            Value::list(vec![Value::Int(1), Value::Int(12), Value::Int(101)]),
+            Value::list(vec![Value::Int(0), Value::Int(0)]),
+            Value::list(vec![Value::Int(0), Value::Int(0), Value::Int(6)]),
         ])
     );
 }

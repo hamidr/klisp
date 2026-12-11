@@ -14,15 +14,15 @@
   (post u2 "second"))
 
 (deftest tuple-eval-and-destructuring
-  (is (= 10 (fst [10 "hi"])))
-  (is (= "hi" (snd [10 "hi"])))
-  (let [[a b c] [(+ 1 1) "two" true]]
+  (is (= 10 (fst (tuple 10 "hi"))))
+  (is (= "hi" (snd (tuple 10 "hi"))))
+  (let [(tuple a b c) (tuple (+ 1 1) "two" true)]
     (is (= "two:two" (if c (str b ":" (if (= a 2) "two" "other")) "no"))))
-  (let [[[x y] w] [[10 20] 30]]
+  (let [(tuple (tuple x y) w) (tuple (tuple 10 20) 30)]
     (is (= 60 (+ (+ x y) w))))
   (let [eq-check (fn [x]
-                   (and (= [x "a" [true 1]] [1 "a" [true 1]])
-                        (!= [x "a"] [2 "a"])))]
+                   (and (= (tuple x "a" (tuple true 1)) (tuple 1 "a" (tuple true 1)))
+                        (!= (tuple x "a") (tuple 2 "a"))))]
     (testing "tuple equality"
       (is (= true (eq-check 1)))
       (is (= false (eq-check 2))))))
@@ -113,18 +113,18 @@
       (is (= {:a 11 :b 20 :c 30} (bump r)))
       (is (= 9 (explicit r2)))))
   (testing "tuple :as in let and fn"
-    (let [[a b :as p] [10 20]
-          swap-or-keep (fn [[x y :as pair]] (if (< x y) pair [y x]))]
+    (let [(tuple a b :as p) (tuple 10 20)
+          swap-or-keep (fn [(tuple x y :as pair)] (if (< x y) pair (tuple y x)))]
       (is (= 30 (+ a b)))
-      (is (= [10 20] p))
-      (is (= [1 2] (swap-or-keep [1 2])))
-      (is (= [1 2] (swap-or-keep [2 1])))))
+      (is (= (tuple 10 20) p))
+      (is (= (tuple 1 2) (swap-or-keep (tuple 1 2))))
+      (is (= (tuple 1 2) (swap-or-keep (tuple 2 1))))))
   (testing "nested :as across records and tuples"
-    (let [[{:keys [x] :as inner} y :as outer] [{:x 3 :z 4} 5]
-          {:point [px py :as pt] :as box} {:point [6 7] :label "ok"}]
+    (let [(tuple {:keys [x] :as inner} y :as outer) (tuple {:x 3 :z 4} 5)
+          {:point (tuple px py :as pt) :as box} {:point (tuple 6 7) :label "ok"}]
       (is (= 12 (+ (+ x (:z inner)) y)))
-      (is (= [{:x 3 :z 4} 5] outer))
-      (is (= [6 7] pt))
+      (is (= (tuple {:x 3 :z 4} 5) outer))
+      (is (= (tuple 6 7) pt))
       (is (= "ok" (:label box)))
       (is (= 13 (+ px py)))))
   (testing ":as in loop bindings and recur rebinding"
@@ -132,10 +132,10 @@
                 (if (<= n 0)
                   (+ acc (:bias st))
                   (recur (assoc st :n (- n 1) :acc (+ acc n)))))))
-    (is (= [0 6] (loop [[i acc :as pair] [3 0]]
-                   (if (<= i 0)
-                     pair
-                     (recur [(- i 1) (+ acc i)]))))))
+    (is (= (tuple 0 6) (loop [(tuple i acc :as pair) (tuple 3 0)]
+                         (if (<= i 0)
+                           pair
+                           (recur (tuple (- i 1) (+ acc i))))))))
   (testing ":as in match arms with refutable nested patterns"
     (let [classify-rec (fn [r]
                          (match r
@@ -144,29 +144,29 @@
                            {:keys [val] :as whole} (- val (:val whole))))
           classify-tup (fn [t]
                          (match t
-                           [0 b :as p] (+ b (snd p))
-                           [a b :as p] (+ (+ a b) (fst p))))]
+                           (tuple 0 b :as p) (+ b (snd p))
+                           (tuple a b :as p) (+ (+ a b) (fst p))))]
       (is (= 0 (classify-rec {:tag "zero" :val 0})))
       (is (= 10 (classify-rec {:tag "pos" :val 5})))
       (is (= 0 (classify-rec {:tag "other" :val 9})))
-      (is (= 8 (classify-tup [0 4])))
-      (is (= 9 (classify-tup [2 5])))))
+      (is (= 8 (classify-tup (tuple 0 4))))
+      (is (= 9 (classify-tup (tuple 2 5))))))
   (testing "refusals for invalid :as record and tuple patterns"
     (refused? "duplicate `:as` in record pattern"
               "(def f (fn [r] (let [{:keys [a] :as x :as y} r] a)))")
     (refused? "duplicate `:as` in tuple pattern"
-              "(def f (fn [p] (let [[a b :as x :as y] p] a)))")
+              "(def f (fn [p] (let [(tuple a b :as x :as y) p] a)))")
     (refused? "duplicate variable `a` in pattern"
               "(def f (fn [r] (let [{:keys [a] :as a} r] a)))")
     (refused? "duplicate variable `a` in pattern"
-              "(def f (fn [p] (let [[a b :as a] p] a)))")
+              "(def f (fn [p] (let [(tuple a b :as a) p] a)))")
     (refused? "`:as` target must be a plain variable name"
               "(def f (fn [r] (let [{:keys [a] :as 1} r] a)))")
     (refused? "`:as` target must be a plain variable name"
-              "(def f (fn [p] (let [[a b :as [c d]] p] a)))")
+              "(def f (fn [p] (let [(tuple a b :as (tuple c d)) p] a)))")
     (refused? "`:as` target must be a plain variable name, not `_`"
               "(def f (fn [r] (let [{:keys [a] :as _} r] a)))")
     (refused? "`:as` must be at the end of a tuple pattern"
-              "(def f (fn [p] (let [[a :as whole b] p] a)))")
+              "(def f (fn [p] (let [(tuple a :as whole b) p] a)))")
     (refused? "a record pattern with `:as` must destructure at least one field"
               "(def f (fn [r] (let [{:as whole} r] whole)))")))

@@ -75,7 +75,7 @@ fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stop
         ),
         (
             "from-entries",
-            r#"(fn [] (map-len (from-entries '(["a" 1] ["b" 2]))))"#,
+            r#"(fn [] (map-len (from-entries [(tuple "a" 1) (tuple "b" 2)])))"#,
         ),
     ];
 
@@ -219,7 +219,7 @@ fn given_tight_budget_when_allocating_set_builtins_run_then_budget_exceeded_stop
         ("set/to-list", r##"(fn [] (car (set/to-list #{1 2})))"##),
         (
             "set/from-list",
-            r##"(fn [] (set/len (set/from-list '(1 2 3))))"##,
+            r##"(fn [] (set/len (set/from-list [1 2 3])))"##,
         ),
     ];
 
@@ -555,13 +555,13 @@ fn given_unique_list_in_loop_and_fold_when_cons_runs_then_cost_is_linear_and_sha
     let cases = [
         (
             "cons_loop",
-            "(fn [n] (car (loop [acc '() i 0] (if (>= i n) acc (recur (cons i acc) (+ i 1))))))",
+            "(fn [n] (car (loop [acc [] i 0] (if (>= i n) acc (recur (cons i acc) (+ i 1))))))",
             vec![Value::Int(n)],
             Value::some(Value::Int(n - 1)),
         ),
         (
             "cons_fold",
-            "(fn [xs] (car (fold (fn [^int x acc] (cons x acc)) '() xs)))",
+            "(fn [xs] (car (fold (fn [^int x acc] (cons x acc)) [] xs)))",
             vec![xs],
             Value::some(Value::Int(n - 1)),
         ),
@@ -581,7 +581,7 @@ fn given_unique_list_in_loop_and_fold_when_cons_runs_then_cost_is_linear_and_sha
     }
 
     let shared_src = r#"(fn []
-        (let [xs '(2 3)
+        (let [xs [2 3]
               a (cons 1 xs)
               b (cons 9 xs)]
           (+ (* (match (car xs) nil 0 (some x) x) 100)
@@ -643,7 +643,7 @@ fn given_unique_list_when_reversed_in_loop_then_zero_allocation_is_charged_and_s
     }
 
     let shared_src = r#"(fn []
-        (let [xs '(1 2 3)
+        (let [xs [1 2 3]
               rev (reverse xs)]
           (+ (* (match (car xs) nil 0 (some x) x) 10)
              (match (car rev) nil 0 (some x) x))))"#;
@@ -721,7 +721,7 @@ fn given_shared_map_and_set_snapshots_in_loop_when_updated_then_persistent_shari
     let linear_fuel = 20_000;
 
     let shared_map_snaps = r#"(fn [n]
-        (let [snaps (loop [m (hmap) acc '() i 0]
+        (let [snaps (loop [m (hmap) acc [] i 0]
                       (if (>= i n)
                         acc
                         (let [m2 (assoc m i i)]
@@ -729,7 +729,7 @@ fn given_shared_map_and_set_snapshots_in_loop_when_updated_then_persistent_shari
           (map-len (match (car snaps) nil (hmap) (some x) x))))"#;
 
     let shared_set_snaps = r##"(fn [n]
-        (let [snaps (loop [s #{} acc '() i 0]
+        (let [snaps (loop [s #{} acc [] i 0]
                       (if (>= i n)
                         acc
                         (let [s2 (set/conj s i)]

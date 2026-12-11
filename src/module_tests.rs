@@ -12,7 +12,7 @@ fn module_visibility_exposes_boundary_defs_and_hides_non_boundary_helpers() {
 (def sum_list (fn [xs] (fold (fn [x acc] (+ x acc)) 0 xs)))
 (def apply_twice (fn [f x] (f (f x))))
 (def first_char (fn [s] \a))
-(def sum_pair (fn [a b] (sum_list (cons a (cons b '())))))
+(def sum_pair (fn [a b] (sum_list (cons a (cons b [])))))
 "#;
     let m = declare_module(&Dialect::new(), "vis", source)
         .unwrap_or_else(|d| panic!("{}", d.render("vis", source)));
@@ -541,7 +541,7 @@ fn given_defdata_shared_across_include_with_modules_then_types_and_duplicates_wo
     let src = r#"
 (include "aliases.klisp")
 (def make_all (fn ^StatusList [^text msg]
-  (cons Status/Active (cons (Status/Paused msg) '()))))
+  (cons Status/Active (cons (Status/Paused msg) []))))
 (def label_status (fn ^text [^Status s]
   (match s
     Status/Active "active"
@@ -762,7 +762,7 @@ fn given_defsig_concrete_and_order_independent_when_declared_then_disambiguates_
 (def is-a (fn [c] (= c \a)))
 
 (defsig starts-with-a [text] -> bool)
-(def starts-with-a (fn [s] (match (chars s) '() false (cons c _) (is-a c))))
+(def starts-with-a (fn [s] (match (chars s) [] false [c & _] (is-a c))))
 
 (defsig user-status [User] -> Status)
 (def user-status (fn [u] (if (= (:email u) "") (Status/Err "empty") Status/Ok)))

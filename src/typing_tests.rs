@@ -98,7 +98,7 @@ fn io_effect_typing_infers_io_row_for_commands_and_higher_order_callbacks() {
             "(fn [a b]
                (fold (fn [uid acc] (+ acc (get_balance uid)))
                      0
-                     (cons a (cons b '()))))"
+                     (cons a (cons b []))))"
         ),
         "(int, int) -> int ! {io}"
     );
@@ -106,7 +106,7 @@ fn io_effect_typing_infers_io_row_for_commands_and_higher_order_callbacks() {
         io_sig(
             "f",
             "(fn [x]
-               (let [items (map (fn [id] (get_balance id)) (cons x '()))]
+               (let [items (map (fn [id] (get_balance id)) (cons x []))]
                  (match (car items) nil 0 (some v) v)))"
         ),
         "(int) -> int ! {io}"
@@ -150,7 +150,7 @@ fn pipe_refused(name: &str, source: &str) -> String {
 fn pipe_type_rules_sources_operators_and_terminals() {
     // Pure sources
     assert_eq!(
-        pipe_core_ret("f", "(fn [x] (pipe/from-list (cons x '())))"),
+        pipe_core_ret("f", "(fn [x] (pipe/from-list (cons x [])))"),
         "(pipe _)"
     );
     assert_eq!(pipe_core_ret("f", "(fn [] (pipe/empty))"), "(pipe _)");
@@ -162,7 +162,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     assert_eq!(
         pipe_core_ret(
             "f",
-            r#"(fn [n] (pipe/unfold n (fn [s] (if (< s 3) (some ["v" (+ s 1)]) nil))))"#
+            r#"(fn [n] (pipe/unfold n (fn [s] (if (< s 3) (some (tuple "v" (+ s 1))) nil))))"#
         ),
         "(pipe text)"
     );
@@ -223,7 +223,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     assert_eq!(
         pipe_core_ret(
             "f",
-            "(fn [] (pipe/merge (cons (pipe/once 1) (cons (pipe/once 2) '()))))"
+            "(fn [] (pipe/merge (cons (pipe/once 1) (cons (pipe/once 2) []))))"
         ),
         "(pipe int)"
     );
@@ -266,7 +266,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
             "f",
             "(fn [n]
                (let [p (pipe/take (pipe/iterate n (fn [x] (+ x 1))) 5)
-                     [sum cnt] (pipe/fold p [0 0] (fn [acc x] (let [[s c] acc] [(+ s x) (+ c 1)])))]
+                     (tuple sum cnt) (pipe/fold p (tuple 0 0) (fn [acc x] (let [(tuple s c) acc] (tuple (+ s x) (+ c 1)))))]
                  (+ sum cnt)))"
         ),
         "(int) -> int ! {io}"
@@ -305,7 +305,10 @@ fn pipe_type_rules_equatability_and_boundary_support() {
         eq_err.contains("values of type (pipe int) cannot be compared with `=` or `!=`"),
         "{eq_err}"
     );
-    let ne_err = pipe_refused("f", "(fn [] (!= [1 (pipe/once 1)] [1 (pipe/once 2)]))");
+    let ne_err = pipe_refused(
+        "f",
+        "(fn [] (!= (tuple 1 (pipe/once 1)) (tuple 1 (pipe/once 2))))",
+    );
     assert!(
         ne_err.contains("cannot be compared with `=` or `!=`"),
         "{ne_err}"
@@ -342,7 +345,7 @@ fn pipe_type_rules_allow_io_and_fail_in_every_stage_callback() {
         ),
         (
             "pipe/unfold",
-            "(fn [x] (pipe/count (pipe/unfold x (fn [s] (some [(get_balance s) s])))))",
+            "(fn [x] (pipe/count (pipe/unfold x (fn [s] (some (tuple (get_balance s) s))))))",
         ),
         (
             "pipe/map",
@@ -470,7 +473,7 @@ fn given_bare_unit_literal_and_hints_when_declared_then_inferred_evaluated_and_r
         crate::Value::Int(1)
     );
 
-    let f_const = crate::declare("const_units", "(fn [] '(unit unit))")
+    let f_const = crate::declare("const_units", "(fn [] [unit unit])")
         .expect("constant list of unit should compile");
     assert_eq!(f_const.signature().to_string(), "() -> (list unit)");
     let restored_const = crate::CompiledFn::from_artifact_text(&f_const.to_artifact_text())
@@ -619,11 +622,11 @@ fn given_adversarial_wide_bool_tuple_match_when_checked_then_complexity_limit_st
         for val in ["true", "false"] {
             let mut pat = vec!["_"; cols];
             pat[col] = val;
-            arms.push(format!("[{}] 1", pat.join(" ")));
+            arms.push(format!("(tuple {}) 1", pat.join(" ")));
         }
     }
     let src = format!(
-        "(fn [{}] (match [{}] {}))",
+        "(fn [{}] (match (tuple {}) {}))",
         params.join(" "),
         tuple_expr.join(" "),
         arms.join(" ")
@@ -638,10 +641,14 @@ fn given_adversarial_wide_bool_tuple_match_when_checked_then_complexity_limit_st
 fn given_5000_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
     let mut binds = String::from("a 1");
     for _ in 0..5000 {
-        binds.push_str(" a [a 0]");
+        binds.push_str(" a (tuple a 0)");
     }
     let src = format!("(fn [] (let [{binds}] a))");
-    let form = crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("parse");
+    let limits = crate::SourceLimits {
+        max_bytes: 128 * 1024,
+        ..crate::SourceLimits::default()
+    };
+    let form = crate::syntax::parse_form(&src, limits).expect("parse");
     let aliases = crate::lower::TypeAliases::new();
     let lowered =
         crate::lower::lower_form_to_ir(&form, &aliases, crate::lower::Reservation::none())
@@ -673,7 +680,7 @@ fn given_5000_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
 fn given_600_distinct_binding_let_chain_when_inferred_on_256kib_stack_then_succeeds() {
     let mut binds = String::from("a0 1");
     for i in 1..=600 {
-        binds.push_str(&format!(" a{i} [a{} 0]", i - 1));
+        binds.push_str(&format!(" a{i} (tuple a{} 0)", i - 1));
     }
     let src = format!("(fn [] (let [{binds}] a600))");
     let form = crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("parse");
@@ -752,7 +759,7 @@ fn given_25_level_alias_doubling_when_inferred_then_under_100ms_and_under_100_ar
         crate::syntax::parse_form("(deftype A0 int)", crate::SourceLimits::default()).expect("A0"),
     ));
     for i in 1..=25 {
-        let src = format!("(deftype A{i} [A{} A{}])", i - 1, i - 1);
+        let src = format!("(deftype A{i} (tuple A{} A{}))", i - 1, i - 1);
         defs.push((
             "doubling".to_string(),
             crate::syntax::parse_form(&src, crate::SourceLimits::default()).expect("Ai"),
@@ -963,7 +970,7 @@ fn given_inline_fn_type_hint_when_declared_then_checks_higher_order_fn() {
     assert_eq!(
         crate::declare(
             "use_apply_poly",
-            "(fn [] (let [ap (fn ^a [^(fn [a] a) f ^a x] (f x))] [(ap (fn [n] (+ n 1)) 41) (ap (fn [s] s) \"ok\")]))",
+            "(fn [] (let [ap (fn ^a [^(fn [a] a) f ^a x] (f x))] (tuple (ap (fn [n] (+ n 1)) 41) (ap (fn [s] s) \"ok\"))))",
         )
         .expect("polymorphic inline fn hint must be reusable at int and text")
         .call(&[], &lim)
@@ -1045,7 +1052,7 @@ fn given_inline_rigid_type_var_on_fn_when_polymorphic_then_succeeds_and_rejects_
 
     let let_poly = crate::declare(
         "let_first_poly",
-        "(fn [] (let [first (fn ^a [^a x ^a y] x)] [(first 1 2) (first \"a\" \"b\")]))",
+        "(fn [] (let [first (fn ^a [^a x ^a y] x)] (tuple (first 1 2) (first \"a\" \"b\"))))",
     )
     .expect("let-bound fn with rigid ^a must generalize for multiple call sites");
     assert_eq!(

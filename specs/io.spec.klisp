@@ -19,7 +19,7 @@
   (testing "commands run in evaluation order"
     (with-commands [(post "u1" "a") 10
                     (post "u2" "b") 20]
-      (is (= '(10 20) (cons (post "u1" "a") (cons (post "u2" "b") '()))))))
+      (is (= [10 20] (cons (post "u1" "a") (cons (post "u2" "b") []))))))
   (testing "direct-style helper"
     (with-commands [(lookup "k1") (some "found")
                     (lookup "k2") nil]

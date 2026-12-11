@@ -2,61 +2,61 @@
 
 (deftest pipe-sources-and-terminals
   (testing "from_list, empty, once, count, first, collect"
-    (is (= '(1 2 3) (pipe/collect (pipe/from-list '(1 2 3)))))
+    (is (= [1 2 3] (pipe/collect (pipe/from-list [1 2 3]))))
     (is (= 0 (pipe/count (pipe/empty))))
-    (is (= '(42) (pipe/collect (pipe/once 42))))
-    (is (= (some 1) (pipe/first (pipe/from-list '(1 2 3)))))
+    (is (= [42] (pipe/collect (pipe/once 42))))
+    (is (= (some 1) (pipe/first (pipe/from-list [1 2 3]))))
     (is (= nil (pipe/first (pipe/empty)))))
   (testing "iterate and unfold"
-    (is (= '(1 2 3 4)
+    (is (= [1 2 3 4]
            (pipe/collect (pipe/take (pipe/iterate 1 (fn [n] (+ n 1))) 4))))
-    (is (= '(0 1 2)
+    (is (= [0 1 2]
            (pipe/collect
-                (pipe/unfold 0 (fn [n] (if (< n 3) (some [n (+ n 1)]) nil)))))))
+                (pipe/unfold 0 (fn [n] (if (< n 3) (some (tuple n (+ n 1))) nil)))))))
   (testing "for_each"
     (with-stubs {post (fn [u b] 200)}
-      (is (= 2 (pipe/for-each (pipe/from-list '("a" "b")) (fn [x] (post x "ok"))))))))
+      (is (= 2 (pipe/for-each (pipe/from-list ["a" "b"]) (fn [x] (post x "ok"))))))))
 
 (deftest pipe-transformations
   (testing "map, filter, filter_map, flat_map"
-    (is (= '(2 4 6)
-           (pipe/collect (pipe/map (pipe/from-list '(1 2 3)) (fn [x] (* x 2))))))
-    (is (= '(2 4)
-           (pipe/collect (pipe/filter (pipe/from-list '(1 2 3 4)) (fn [x] (= 0 (% x 2)))))))
-    (is (= '(20 40)
+    (is (= [2 4 6]
+           (pipe/collect (pipe/map (pipe/from-list [1 2 3]) (fn [x] (* x 2))))))
+    (is (= [2 4]
+           (pipe/collect (pipe/filter (pipe/from-list [1 2 3 4]) (fn [x] (= 0 (% x 2)))))))
+    (is (= [20 40]
            (pipe/collect
-                (pipe/filter-map (pipe/from-list '(1 2 3 4))
+                (pipe/filter-map (pipe/from-list [1 2 3 4])
                                  (fn [x] (if (= 0 (% x 2)) (some (* x 10)) nil))))))
-    (is (= '(1 10 2 20)
+    (is (= [1 10 2 20]
            (pipe/collect
-                (pipe/flat-map (pipe/from-list '(1 2))
-                               (fn [x] (pipe/from-list (cons x (cons (* x 10) '())))))))))
+                (pipe/flat-map (pipe/from-list [1 2])
+                               (fn [x] (pipe/from-list (cons x (cons (* x 10) [])))))))))
   (testing "take, drop, take_while, scan, chunks, enumerate"
-    (is (= '(2 3) (pipe/collect (pipe/take (pipe/drop (pipe/from-list '(1 2 3 4)) 1) 2))))
-    (is (= '(1 2) (pipe/collect (pipe/take-while (pipe/from-list '(1 2 5 1)) (fn [x] (< x 5))))))
-    (is (= '(1 3 6)
-           (pipe/collect (pipe/scan (pipe/from-list '(1 2 3)) 0 (fn [acc x] (+ acc x))))))
-    (is (= '('(1 2) '(3 4) '(5))
-           (pipe/collect (pipe/chunks (pipe/from-list '(1 2 3 4 5)) 2))))
-    (is (= '([0 "a"] [1 "b"])
-           (pipe/collect (pipe/enumerate (pipe/from-list '("a" "b")))))))
+    (is (= [2 3] (pipe/collect (pipe/take (pipe/drop (pipe/from-list [1 2 3 4]) 1) 2))))
+    (is (= [1 2] (pipe/collect (pipe/take-while (pipe/from-list [1 2 5 1]) (fn [x] (< x 5))))))
+    (is (= [1 3 6]
+           (pipe/collect (pipe/scan (pipe/from-list [1 2 3]) 0 (fn [acc x] (+ acc x))))))
+    (is (= [[1 2] [3 4] [5]]
+           (pipe/collect (pipe/chunks (pipe/from-list [1 2 3 4 5]) 2))))
+    (is (= [(tuple 0 "a") (tuple 1 "b")]
+           (pipe/collect (pipe/enumerate (pipe/from-list ["a" "b"]))))))
   (testing "anonymous fn lambdas in pipe/map"
-    (is (= '(11 21)
+    (is (= [11 21]
            (pipe/collect
-             (pipe/map (pipe/from-list '({:score 10} {:score 20}))
+             (pipe/map (pipe/from-list [{:score 10} {:score 20}])
                        (fn [r] (+ (:score r) 1))))))))
 
 (deftest pipe-combinators-and-time-operators
   (testing "merge and zip"
-    (is (= 4 (pipe/count (pipe/merge (cons (pipe/from-list '(1 2)) (cons (pipe/from-list '(3 4)) '()))))))
-    (is (= '([1 "a"] [2 "b"])
-           (pipe/collect (pipe/zip (pipe/from-list '(1 2 3)) (pipe/from-list '("a" "b")))))))
+    (is (= 4 (pipe/count (pipe/merge (cons (pipe/from-list [1 2]) (cons (pipe/from-list [3 4]) []))))))
+    (is (= [(tuple 1 "a") (tuple 2 "b")]
+           (pipe/collect (pipe/zip (pipe/from-list [1 2 3]) (pipe/from-list ["a" "b"]))))))
   (testing "throttle, debounce, timeout, delay_by, chunks_timeout"
-    (is (= '(1 2) (pipe/collect (pipe/throttle (pipe/from-list '(1 2)) 0))))
-    (is (= '(2) (pipe/collect (pipe/debounce (pipe/from-list '(1 2)) 1))))
-    (is (= '(1 2) (pipe/collect (pipe/timeout (pipe/from-list '(1 2)) 1000))))
-    (is (= '(1 2) (pipe/collect (pipe/delay-by (pipe/from-list '(1 2)) 0))))
-    (is (= '('(1 2)) (pipe/collect (pipe/chunks-timeout (pipe/from-list '(1 2)) 5 100))))))
+    (is (= [1 2] (pipe/collect (pipe/throttle (pipe/from-list [1 2]) 0))))
+    (is (= [2] (pipe/collect (pipe/debounce (pipe/from-list [1 2]) 1))))
+    (is (= [1 2] (pipe/collect (pipe/timeout (pipe/from-list [1 2]) 1000))))
+    (is (= [1 2] (pipe/collect (pipe/delay-by (pipe/from-list [1 2]) 0))))
+    (is (= [[1 2]] (pipe/collect (pipe/chunks-timeout (pipe/from-list [1 2]) 5 100))))))
 
 (defdata StageErr BadItem (TooBig int))
 
@@ -82,31 +82,31 @@
     (signature? "((list text)) -> (list text) ! {io}" filter-with-io)
     (with-stubs {lookup (fn [k] (if (= k "keep") (some "v") nil))
                  post (fn [u b] (if (= u "a") 200 201))}
-      (is (= '("keep") (filter-with-io '("drop" "keep" "drop2"))))
-      (is (= '(200 201)
+      (is (= ["keep"] (filter-with-io ["drop" "keep" "drop2"])))
+      (is (= [200 201]
              (pipe/collect
-               (pipe/map (pipe/from-list '("a" "b")) (fn [u] (post u "ping"))))))
-      (is (= '("v")
+               (pipe/map (pipe/from-list ["a" "b"]) (fn [u] (post u "ping"))))))
+      (is (= ["v"]
              (pipe/collect
-               (pipe/filter-map (pipe/from-list '("miss" "keep")) (fn [k] (lookup k))))))
-      (is (= '(200 401)
+               (pipe/filter-map (pipe/from-list ["miss" "keep"]) (fn [k] (lookup k))))))
+      (is (= [200 401]
              (pipe/collect
-               (pipe/scan (pipe/from-list '("a" "b")) 0 (fn [acc u] (+ acc (post u "x")))))))))
+               (pipe/scan (pipe/from-list ["a" "b"]) 0 (fn [acc u] (+ acc (post u "x")))))))))
   (testing "stage failures fail the terminal and are recoverable around the terminal"
     (signature? "((list int)) -> (list int) ! {io, fail StageErr}" map-checked)
-    (is (= '(2 4 6) (map-checked '(1 2 3))))
-    (fails? StageErr/BadItem (map-checked '(1 -1 3)))
-    (fails? (StageErr/TooBig 20) (map-checked '(1 20 3)))
-    (is (= '(-1)
-           (recover (map-checked '(1 -1 3))
-             StageErr/BadItem '(-1)
-             (StageErr/TooBig n) (cons n '()))))
-    (is (= '(20)
-           (recover (map-checked '(1 20 3))
-             StageErr/BadItem '(-1)
-             (StageErr/TooBig n) (cons n '())))))
+    (is (= [2 4 6] (map-checked [1 2 3])))
+    (fails? StageErr/BadItem (map-checked [1 -1 3]))
+    (fails? (StageErr/TooBig 20) (map-checked [1 20 3]))
+    (is (= [-1]
+           (recover (map-checked [1 -1 3])
+             StageErr/BadItem [-1]
+             (StageErr/TooBig n) (cons n []))))
+    (is (= [20]
+           (recover (map-checked [1 20 3])
+             StageErr/BadItem [-1]
+             (StageErr/TooBig n) (cons n [])))))
   (testing "text stage failures in filter and map"
     (fails? "empty"
       (pipe/collect
-        (pipe/filter (pipe/from-list '("ok" ""))
+        (pipe/filter (pipe/from-list ["ok" ""])
                      (fn [s] (if (= s "") (fail "empty") true)))))))

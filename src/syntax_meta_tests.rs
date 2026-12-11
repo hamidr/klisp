@@ -69,7 +69,7 @@ fn given_direct_syntax_meta_with_all_literal_kinds_when_declared_then_values_mat
    :nothing nil
    :u unit
    :tags ["x" "y"]
-   :quoted '(1 2 3)
+   :nums [1 2 3]
    :nested {:a true :b :ok}
    :empty_map {}
    :int_map {1 "one" 2 "two"}
@@ -92,7 +92,7 @@ fn given_direct_syntax_meta_with_all_literal_kinds_when_declared_then_values_mat
         Some(&Value::list(vec![Value::text("x"), Value::text("y")]))
     );
     assert_eq!(
-        meta.get("quoted"),
+        meta.get("nums"),
         Some(&Value::list(vec![
             Value::Int(1),
             Value::Int(2),

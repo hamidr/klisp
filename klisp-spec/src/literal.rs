@@ -35,12 +35,10 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
         SyntaxKind::Str(s) => Ok(Value::Text(Arc::clone(s))),
         SyntaxKind::Unit => Ok(Value::Unit),
         SyntaxKind::Nil => Ok(Value::nil()),
-        SyntaxKind::Vector(items) if items.len() >= 2 => Ok(Value::tuple(literal_values(items)?)),
-        SyntaxKind::Vector(_) => Err("a tuple literal needs at least 2 elements".to_string()),
-        SyntaxKind::Quote(inner) => match &inner.kind {
-            SyntaxKind::List(items) => Ok(Value::list(literal_values(items)?)),
-            _ => Err("only a list can be quoted".to_string()),
-        },
+        SyntaxKind::Vector(items) => Ok(Value::list(literal_values(items)?)),
+        SyntaxKind::Quote(_) => {
+            Err("quoted lists `'(...)` were removed; use `[...]` for lists".to_string())
+        }
         SyntaxKind::Set(members) => Ok(Value::set(
             members
                 .iter()
@@ -80,6 +78,19 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
                 },
                 rest @ ..,
             ] if head.as_ref() == "hmap" => hmap_value(rest),
+            [
+                Syntax {
+                    kind: SyntaxKind::Symbol(head),
+                    ..
+                },
+                rest @ ..,
+            ] if head.as_ref() == "tuple" => {
+                if rest.len() < 2 {
+                    Err("a tuple literal needs at least 2 elements".to_string())
+                } else {
+                    Ok(Value::tuple(literal_values(rest)?))
+                }
+            }
             [
                 Syntax {
                     kind: SyntaxKind::Symbol(head),
@@ -211,18 +222,20 @@ mod tests {
     #[test]
     fn given_compound_literals_when_decoded_then_values_are_built_in_rust() {
         assert_eq!(
-            expected_value("[1 \"a\"]"),
+            expected_value("(tuple 1 \"a\")"),
             Ok(Value::tuple(vec![Value::Int(1), Value::text("a")]))
         );
+        assert_eq!(expected_value("[]"), Ok(Value::list(vec![])));
+        assert_eq!(expected_value("[1]"), Ok(Value::list(vec![Value::Int(1)])));
         assert_eq!(
-            expected_value("'(1 [2 3])"),
+            expected_value("[1 (tuple 2 3)]"),
             Ok(Value::list(vec![
                 Value::Int(1),
                 Value::tuple(vec![Value::Int(2), Value::Int(3)]),
             ]))
         );
         assert_eq!(
-            expected_value("{:a 1 :b [true \\c]}"),
+            expected_value("{:a 1 :b (tuple true \\c)}"),
             Ok(Value::record(BTreeMap::from([
                 (Arc::from("a"), Value::Int(1)),
                 (
@@ -260,7 +273,9 @@ mod tests {
             "#{y}",
             ":k",
             "'x",
-            "[1]",
+            "'(1 2)",
+            "(tuple)",
+            "(tuple 1)",
             "{:a 1 2 3}",
             "{\"a\" 1}",
             "(hmap 1)",
@@ -342,7 +357,7 @@ mod tests {
             Ok(Value::some(Value::some(Value::text("a"))))
         );
         assert_eq!(
-            expected_value("[1 (some \"a\")]"),
+            expected_value("(tuple 1 (some \"a\"))"),
             Ok(Value::tuple(vec![
                 Value::Int(1),
                 Value::some(Value::text("a")),

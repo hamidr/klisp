@@ -92,7 +92,7 @@ fn given_a_memory_blow_up_in_a_deftest_when_run_then_it_stops_with_a_memory_fail
     let tests = run_one(
         "memory-blow-up",
         &format!(
-            "(defn hog [n acc] (if (= n 0) n (hog (- n 1) (cons {{:{key} n}} acc))))\n(deftest hogs\n  (is (= 0 (hog 100000 '()))))"
+            "(defn hog [n acc] (if (= n 0) n (hog (- n 1) (cons {{:{key} n}} acc))))\n(deftest hogs\n  (is (= 0 (hog 100000 []))))"
         ),
     );
 
@@ -431,7 +431,7 @@ fn given_a_pipe_source_stub_inside_with_fuel_when_it_burns_more_than_the_block_a
     let tests = run_piped(
         "pipe-stub-charged",
         &format!(
-            "{SPIN}(deftest sums\n  (with-stubs {{numbers (fn [n] (cons (spin-to 5000) '()))}}\n    (with-fuel 2000\n      (is (= '(5000) (pipe/collect (numbers 1)))))))"
+            "{SPIN}(deftest sums\n  (with-stubs {{numbers (fn [n] (cons (spin-to 5000) []))}}\n    (with-fuel 2000\n      (is (= [5000] (pipe/collect (numbers 1)))))))"
         ),
     );
 
@@ -452,7 +452,7 @@ fn given_a_stage_callback_that_never_ends_when_the_terminal_runs_then_the_pipe_l
  {
     let tests = run_piped(
         "pipe-limit-catchable",
-        "(defn forever [i] (if (< i 0) i (forever (+ i 1))))\n(deftest stage\n  (with-stubs {numbers (fn [n] (cons n '()))}\n    (fails? \"pipe budget exceeded: max_total_fuel\"\n            (pipe/collect (pipe/map (numbers 1) (fn [x] (forever x)))))))",
+        "(defn forever [i] (if (< i 0) i (forever (+ i 1))))\n(deftest stage\n  (with-stubs {numbers (fn [n] (cons n []))}\n    (fails? \"pipe budget exceeded: max_total_fuel\"\n            (pipe/collect (pipe/map (numbers 1) (fn [x] (forever x)))))))",
     );
 
     assert_passed(&tests);
@@ -464,7 +464,7 @@ fn given_a_pipe_stage_inside_with_fuel_when_it_exceeds_the_block_budget_then_the
     let tests = run_piped(
         "pipe-stage-with-fuel",
         &format!(
-            "{SPIN}(deftest stage-fuel\n  (with-stubs {{numbers (fn [n] (cons n '()))}}\n    (with-fuel 200\n      (fails? \"pipe budget exceeded: max_total_fuel\"\n              (pipe/collect (pipe/map (numbers 1) (fn [x] (+ x (spin-to 500)))))))))"
+            "{SPIN}(deftest stage-fuel\n  (with-stubs {{numbers (fn [n] (cons n []))}}\n    (with-fuel 200\n      (fails? \"pipe budget exceeded: max_total_fuel\"\n              (pipe/collect (pipe/map (numbers 1) (fn [x] (+ x (spin-to 500)))))))))"
         ),
     );
 

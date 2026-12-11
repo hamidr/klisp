@@ -35,7 +35,7 @@ fn pipe_chain_with_cap(
 ) -> Result<klisp::PipeVal, klisp::CallError> {
     on_host_thread(move || {
         let src = format!(
-            "(fn [s] (let [p (fold (fn [c p] {grow}) (pipe/from-list '(0)) (chars s))] (pipe/count p)))"
+            "(fn [s] (let [p (fold (fn [c p] {grow}) (pipe/from-list [0]) (chars s))] (pipe/count p)))"
         );
         let f = declare("stages", &src).expect("declares");
         let text = "a".repeat(rounds);
@@ -99,7 +99,7 @@ fn given_stricter_limits_max_pipe_operators_when_stepped_then_pipe_past_cap_is_r
 
 #[test]
 fn given_looser_limits_max_pipe_operators_when_stepped_then_pipe_above_default_is_allowed() {
-    let self_merge = "(pipe/merge (cons p (cons p '())))";
+    let self_merge = "(pipe/merge (cons p (cons p [])))";
     let default_err = pipe_chain(self_merge, 14).expect_err("default cap refuses 32767 operators");
     assert!(
         format!("{default_err:?}").contains(&format!(

@@ -2945,7 +2945,7 @@ mod stack_safe_bytecode_tests {
     fn given_5000_binding_let_chain_when_declared_and_called_on_256kib_stack_then_succeeds() {
         let mut binds = String::from("a 1");
         for _ in 0..5000 {
-            binds.push_str(" a [a 0]");
+            binds.push_str(" a [a]");
         }
         let src = format!("(fn [] (let [{binds}] a))");
         run_on_256kib(move || {

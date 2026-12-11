@@ -70,24 +70,24 @@ const TYPED_LETS: &str = r##"(fn [n name]
         add      (fn [a b] {:cents (+ (:cents a) (:cents b)) :currency (:currency a)})
         label    (fn [x] (if (> (:id x) 0) (str (:name x) "#" (:ref x)) (:name x)))
         item     (fn [sku qty c] {:sku sku :qty qty :price (money c "EUR")})
-        items    (cons (item "a" 1 100) (cons (item "b" 2 250) (cons (item "c" n 75) '())))
-        customer {:id n :ref "C-1" :name name :tags (cons "new" '())
+        items    (cons (item "a" 1 100) (cons (item "b" 2 250) (cons (item "c" n 75) [])))
+        customer {:id n :ref "C-1" :name name :tags (cons "new" [])
                   :address {:street "Main" :city "Oslo" :zip "0150"}}
         order    {:id (+ n 1) :ref "O-1" :name "order" :customer customer :items items}
         zero     (money 0 "EUR")
         total    (fold (fn [li acc]
                          (add acc (money (* (:qty li) (:cents (:price li))) "EUR")))
                        zero items)
-        pairs    (map (fn [li] [(:sku li) (:qty li)]) items)
-        summary  [(label customer) (label order) total pairs]]
-    (let [[cl ol t ps] summary
-          counts (fold (fn [p acc] (let [[_ q] p] (+ acc q))) 0 ps)
+        pairs    (map (fn [li] (tuple (:sku li) (:qty li))) items)
+        summary  (tuple (label customer) (label order) total pairs)]
+    (let [(tuple cl ol t ps) summary
+          counts (fold (fn [p acc] (let [(tuple _ q) p] (+ acc q))) 0 ps)
           city   (:city (:address (:customer order)))
-          tags   (map (fn [tag] [tag (:id customer)]) (:tags customer))]
+          tags   (map (fn [tag] (tuple tag (:id customer))) (:tags customer))]
       (match tags
-        (cons [first_tag _] _)
+        [(tuple first_tag _) & _]
           (if (> (:cents t) counts) (str cl "/" ol "@" city ":" first_tag) city)
-        '() name))))"##;
+        [] name))))"##;
 
 #[cfg(feature = "modules")]
 const ALIAS_CHAIN_DEPTH: usize = 8;
@@ -105,8 +105,8 @@ const ORDER_MODULE: &str = r##"
   Pending
   (Paid Money)
   (Shipped {:carrier text :tracking text})
-  (Refunded [Money text]))
-(defdata Event (Placed Order) (Updated [int Status]) Cancelled)
+  (Refunded (tuple Money text)))
+(defdata Event (Placed Order) (Updated (tuple int Status)) Cancelled)
 
 (def make_money (fn ^Money [cents currency] {:cents cents :currency currency}))
 (def zero_money (fn ^Money [currency] (make_money 0 currency)))
@@ -116,8 +116,8 @@ const ORDER_MODULE: &str = r##"
   (make_money (* (:qty li) (:cents (:price li))) (:currency (:price li)))))
 (def sum_lines (fn ^Money [items currency]
   (match items
-    '() (zero_money currency)
-    (cons h t) (add_money (line_total h) (sum_lines t currency)))))
+    [] (zero_money currency)
+    [h & t] (add_money (line_total h) (sum_lines t currency)))))
 (def order_total (fn ^Money [^Order o] (sum_lines (:items o) (:currency (:total o)))))
 (def label (fn ^text [^(open {:name text :id int}) x]
   (if (> (:id x) 0) (str (:name x) "#") (:name x))))
@@ -139,30 +139,30 @@ const ORDER_MODULE: &str = r##"
     Status/Pending "pending"
     (Status/Paid m) (str "paid " (:currency m))
     (Status/Shipped {:carrier c :tracking t}) (str c ":" t)
-    (Status/Refunded [m why]) (str "refunded " (:currency m) " " why))))
+    (Status/Refunded (tuple m why)) (str "refunded " (:currency m) " " why))))
 (def status_amount (fn ^int [^Status s]
   (match s
     Status/Pending 0
     (Status/Paid m) (:cents m)
     (Status/Shipped _) 0
-    (Status/Refunded [m _]) (- 0 (:cents m)))))
+    (Status/Refunded (tuple m _)) (- 0 (:cents m)))))
 (def ship (fn ^Status [carrier tracking] (Status/Shipped {:carrier carrier :tracking tracking})))
-(def refund (fn ^Status [^Money m why] (Status/Refunded [m why])))
-(def update_event (fn ^Event [id ^Status s] (Event/Updated [id s])))
+(def refund (fn ^Status [^Money m why] (Status/Refunded (tuple m why))))
+(def update_event (fn ^Event [id ^Status s] (Event/Updated (tuple id s))))
 (def describe_event (fn ^text [^Event e]
   (match e
     (Event/Placed o) (str "placed " (ship_to o))
-    (Event/Updated [_ s]) (describe_status s)
+    (Event/Updated (tuple _ s)) (describe_status s)
     Event/Cancelled "cancelled")))
 (def events_for (fn [^Order o]
   (cons (Event/Placed o)
     (cons (update_event (:id o) (Status/Paid (order_total o)))
-      (cons (update_event (:id o) (ship "post" "T-1")) '())))))
+      (cons (update_event (:id o) (ship "post" "T-1")) [])))))
 (def describe_all (fn [^Order o] (map describe_event (events_for o))))
-(def even_items (fn [xs] (match xs '() true (cons _ t) (odd_items t))))
-(def odd_items (fn [xs] (match xs '() false (cons _ t) (even_items t))))
+(def even_items (fn [xs] (match xs [] true [_ & t] (odd_items t))))
+(def odd_items (fn [xs] (match xs [] false [_ & t] (even_items t))))
 (def parity (fn ^text [^Order o] (if (even_items (:items o)) "even" "odd")))
-(def orders_for (fn [^Ledger l name] (get-or l name '())))
+(def orders_for (fn [^Ledger l name] (get-or l name [])))
 (def big_orders (fn [os min]
   (filter (fn [o] (> (:cents (order_total o)) min)) os)))
 (def ledger_cents (fn ^int [^Ledger l name]
@@ -208,7 +208,7 @@ fn alias_chain(depth: usize) -> String {
     let mut src = String::from(
         "(deftype L0 {:id int :name text :tags (list text)})\n\
          (def read_0 (fn ^int [^L0 x] (:id x)))\n\
-         (def make_0 (fn ^L0 [n] {:id n :name \"leaf\" :tags (cons \"t\" '())}))\n",
+         (def make_0 (fn ^L0 [n] {:id n :name \"leaf\" :tags (cons \"t\" [])}))\n",
     );
     for i in 1..=depth {
         let p = i - 1;

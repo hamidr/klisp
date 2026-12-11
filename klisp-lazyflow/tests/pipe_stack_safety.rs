@@ -16,7 +16,7 @@ const GRAPH_SRC: &str = r#"
   (fn [n p]
     (if (<= n 0)
       p
-      (deep_merge (- n 1) (pipe/merge (cons p (cons (pipe/once n) '())))))))
+      (deep_merge (- n 1) (pipe/merge (cons p (cons (pipe/once n) [])))))))
 
 (def deep_zip
   (fn [n p]

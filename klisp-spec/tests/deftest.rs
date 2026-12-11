@@ -174,9 +174,9 @@ fn given_a_deftest_whose_assertions_hold_when_run_then_it_is_reported_passed() {
   (let [x (+ 2 2)]
     (is (= 4 x)))
   (is (> 5 1))
-  (is (= [1 "a"] [1 "a"]))
+  (is (= (tuple 1 "a") (tuple 1 "a")))
   (is (= {:a 1 :b "x"} {:a 1 :b "x"}))
-  (is (= '(1 2 3) '(1 2 3)))
+  (is (= [1 2 3] [1 2 3]))
   (is (= #{1 2} #{2 1}))
   (is (= nil (nothing))))"#,
     );
@@ -382,7 +382,7 @@ fn given_a_pipe_over_pure_sources_when_its_terminal_is_awaited_then_the_runner_r
     let tests = run_one(
         "pipe-terminal",
         &Dialect::new(),
-        "(deftest counts\n  (is (= 3 (pipe/count (pipe/from-list '(1 2 3))))))",
+        "(deftest counts\n  (is (= 3 (pipe/count (pipe/from-list [1 2 3])))))",
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -707,7 +707,7 @@ fn given_runtime_error_inside_let_is_fn_or_a_user_macro_when_run_then_each_is_an
   (testing "wrapped"
     (is (= 0 (runtime-error? "division by zero" (/ 1 0))))))
 (deftest in-fn
-  (is (= '(1) (map (fn [x] (runtime-error? "division by zero" (/ 1 x))) '(0)))))
+  (is (= [1] (map (fn [x] (runtime-error? "division by zero" (/ 1 x))) [0]))))
 (deftest in-user-macro
   (raises-zero-division (/ 1 0)))"#,
         &[],
@@ -818,7 +818,7 @@ fn given_runtime_error_in_code_that_never_runs_when_run_then_each_form_is_report
         "runtime-error-dead-code",
         &Dialect::new(),
         r#"(deftest dead-misplaced
-  (map (fn [x] (runtime-error? "division by zero" (/ 1 x))) '())
+  (map (fn [x] (runtime-error? "division by zero" (/ 1 x))) [])
   (if false (runtime-error? "division by zero" (/ 1 0)) 1)
   (is true))"#,
     );
@@ -1093,7 +1093,7 @@ fn given_a_failure_with_different_text_when_fails_is_asserted_then_both_texts_ar
     let tests = run_one(
         "fails-differs",
         &Dialect::new(),
-        "(deftest fails\n  (testing \"t\"\n    (fails? \"boom\"\n      (fail \"boom!\")))\n  (map (fn [why] (fails? \"a\" (fail why))) '(\"b\")))",
+        "(deftest fails\n  (testing \"t\"\n    (fails? \"boom\"\n      (fail \"boom!\")))\n  (map (fn [why] (fails? \"a\" (fail why))) [\"b\"]))",
     );
 
     assert_eq!(
@@ -1506,7 +1506,7 @@ fn given_with_commands_in_let_callbacks_and_in_sequence_when_run_then_each_block
     (let [n (with-commands [(post "a" "1") 1] (post "a" "1"))]
       (is (= 1 n))))
   (testing "in a callback"
-    (is (= '(7 7) (map (fn [x] (with-commands [(post "a" "x") 7] (post "a" "x"))) '(1 2))))))
+    (is (= [7 7] (map (fn [x] (with-commands [(post "a" "x") 7] (post "a" "x"))) [1 2])))))
 (deftest sequential
   (is (= 1 (with-commands [(post "a" "1") 1] (post "a" "1"))))
   (is (= 2 (with-commands [(post "a" "1") 2] (post "a" "1")))))"#,
@@ -1721,7 +1721,7 @@ fn given_a_deftest_whose_only_check_is_one_assertion_or_one_ended_script_when_ru
   (with-commands []
     1))
 (deftest in-callback
-  (map (fn [x] (is (= 1 x))) '(1)))"#,
+  (map (fn [x] (is (= 1 x))) [1]))"#,
     );
 
     assert_eq!(tests.len(), 9);
@@ -1761,17 +1761,17 @@ fn given_char_and_polymorphic_empty_actuals_when_asserted_with_is_equals_then_th
         &Dialect::new(),
         r#"(deftest chars-pass
   (is (= \a \a))
-  (is (= '(\a \b) (chars "ab")))
+  (is (= [\a \b] (chars "ab")))
   (is (= (hmap \a 1) (hmap \a 1)))
   (is (= #{\a \b} #{\a \b})))
 (deftest chars-fail
   (is (= \a \b)))
 (deftest empties-pass
-  (is (= nil (car '())))
-  (is (= '() (cdr '())))
-  (is (= (hmap) (from-entries '())))
+  (is (= nil (car [])))
+  (is (= [] (cdr [])))
+  (is (= (hmap) (from-entries [])))
   (is (= {} {}))
-  (is (= #{} (set/from-list '()))))
+  (is (= #{} (set/from-list []))))
 (deftest truthiness-checks-non-bool
   (is \a)
   (is nil))

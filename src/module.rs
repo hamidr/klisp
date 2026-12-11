@@ -426,7 +426,7 @@ struct SourceFrame {
 ///        (deftype EmailEvent (open {:email text}))
 ///        (defdata Event Pending (Signup {:email text}))
 ///        (def format_email (fn ^text [^EmailEvent ev] (str "mailto:" (:email ev))))
-///        (def make_user (fn ^User [email] {:email email :tags (cons "new" '())}))
+///        (def make_user (fn ^User [email] {:email email :tags (cons "new" [])}))
 ///        (def welcome (fn ^text [email] (format_email (make_user email))))
 ///        (def describe_event (fn ^text [^Event ev]
 ///          (match ev

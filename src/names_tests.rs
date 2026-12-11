@@ -81,6 +81,7 @@ fn given_any_build_when_listing_special_forms_then_the_expression_forms_are_list
         "and",
         "or",
         "hmap",
+        "tuple",
         "syntax/text",
         "syntax/line",
         "syntax/meta",
@@ -517,7 +518,7 @@ mod adr_048_t1_kebab_case_and_v4 {
             ),
             (
                 "from_entries",
-                r#"(fn [] (map-len (from-entries '(["a" 1] ["b" 2]))))"#,
+                r#"(fn [] (map-len (from-entries [(tuple "a" 1) (tuple "b" 2)])))"#,
                 Value::Int(2),
             ),
             (
@@ -549,7 +550,7 @@ mod adr_048_t1_kebab_case_and_v4 {
         }
 
         let pipe_src = r#"(fn []
-            (let [p1 (pipe/from-list '(1 2 3 4))
+            (let [p1 (pipe/from-list [1 2 3 4])
                   p2 (pipe/filter-map p1 (fn [x] (if (> x 1) (some x) nil)))
                   p3 (pipe/flat-map p2 (fn [x] (pipe/once x)))
                   p4 (pipe/take-while p3 (fn [x] (< x 4)))

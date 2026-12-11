@@ -93,12 +93,12 @@
   (testing "tuple or-pattern combined with :when guard"
     (let [score (fn [p]
                   (match p
-                    (or [1 x] [2 x]) :when (> x 10) (+ x 100)
-                    (or [1 x] [2 x]) x
+                    (or (tuple 1 x) (tuple 2 x)) :when (> x 10) (+ x 100)
+                    (or (tuple 1 x) (tuple 2 x)) x
                     _ 0))]
-      (is (= 120 (score [1 20])))
-      (is (= 5 (score [2 5])))
-      (is (= 0 (score [3 50])))))
+      (is (= 120 (score (tuple 1 20))))
+      (is (= 5 (score (tuple 2 5))))
+      (is (= 0 (score (tuple 3 50))))))
   (testing "or-pattern in recover discharges enum fail effect"
     (signature? "(bool) -> text" recover-auth-or)
     (is (= "handled" (recover-auth-or true)))
@@ -130,3 +130,25 @@
               "(def f (fn [x] (match x (some (or 1 2)) 1 _ 2)))")
     (refused? "top level"
               "(def f (fn [x] (match x (or (or 1 2) 3) 1 _ 2)))")))
+
+(deftest list-patterns-and-v2-refusals
+  (testing "length-indexed list patterns with & rest and :as"
+    (let [classify (fn [^(list int) xs]
+                     (match xs
+                       [] 0
+                       [a] a
+                       [a b :as pair] (+ (+ a b) (fold (fn [_ n] (+ n 1)) 0 pair))
+                       [a b & rest :as whole]
+                         (+ (+ a b) (+ (fold (fn [_ n] (+ n 1)) 0 rest)
+                                       (fold (fn [_ n] (+ n 1)) 0 whole)))))]
+      (is (= 0 (classify [])))
+      (is (= 9 (classify [9])))
+      (is (= 7 (classify [2 3])))
+      (is (= 11 (classify [2 3 4 5])))))
+  (testing "legacy list/tuple syntax refusals"
+    (refused? "removed" "(def f (fn [] '(1 2)))")
+    (refused? "tuple" "(def f (fn ^[int text] [] (tuple 1 \"a\")))")
+    (refused? "removed" "(def f (fn [^(list int) xs] (match xs '() 0 _ 1)))")
+    (refused? "removed" "(def f (fn [^(list int) xs] (match xs (cons h _) h _ 0)))")
+    (refused? "tuple" "(def f (fn [] (tuple 1)))")
+    (refused? "not exhaustive" "(def f (fn [^(list int) xs] (match xs [] 0 [a] a)))")))

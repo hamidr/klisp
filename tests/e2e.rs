@@ -62,12 +62,12 @@ impl Budget for TrackingBudget {
 fn given_core_language_collections_and_tuples_when_persisted_then_artifact_and_expanded_match_original(
 ) {
     let source = r##"(fn [^text probe ^int bonus]
-  (let [pair [probe (+ bonus 3)]
-        [key adjusted] pair
+  (let [pair (tuple probe (+ bonus 3))
+        (tuple key adjusted) pair
         scale (fn [x] (+ x adjusted))
         tri (scale 10)
         base (assoc (hmap "b" 10 "a" 20) "c" 30 "a" 25)
-        extra (from-entries '(["d" 40] ["b" 15] ["e" 50]))
+        extra (from-entries [(tuple "d" 40) (tuple "b" 15) (tuple "e" 50)])
         merged (merge base extra (hmap "f" 60))
         pruned (dissoc merged "e" "missing")
         bumped (update pruned "b" (fn [v] (+ v tri)))
@@ -76,7 +76,7 @@ fn given_core_language_collections_and_tuples_when_persisted_then_artifact_and_e
         key_order (fold (fn [k acc] (if (= acc "") k (str acc "," k))) "" (keys with_default))
         val_sum (fold (fn [v acc] (+ acc v)) 0 (vals with_default))
         entry_sum (fold (fn [p acc] (+ acc (snd p))) 0 (entries with_default))
-        s1 (set/conj (set/from-list '("x" "a" "b" "a")) "c")
+        s1 (set/conj (set/from-list ["x" "a" "b" "a"]) "c")
         s2 (set/disj (set/union s1 #{"d" "e"}) "x")
         s_inter (set/intersection s2 #{"b" "d" "z"})
         s_diff (set/difference s2 s_inter)
@@ -198,7 +198,7 @@ fn given_host_dsl_embedding_when_scanned_inspected_and_expanded_then_macros_comp
                        (+ 5)
                        (as-> n (- n 1))))]
     (if-let [v adjusted]
-      (->> (cons v '(10 20))
+      (->> (cons v [10 20])
            (map (fn [x] (+ x 1)))
            (fold (fn [x acc] (+ acc x)) 0))
       -1))) ; trailing host text"#;

@@ -1643,7 +1643,7 @@ fn enter_hygiene_pat<'a>(
             if matches!(
                 children.first().map(|n| &n.kind),
                 Some(SyntaxKind::Symbol(s))
-                    if matches!(s.as_ref(), "some" | "cons") || is_qualified_ctor(s)
+                    if matches!(s.as_ref(), "some" | "tuple") || is_qualified_ctor(s)
             ) =>
         {
             let mut out = Vec::with_capacity(children.len());
@@ -2235,7 +2235,7 @@ fn is_qualified_ctor(name: &str) -> bool {
 }
 
 fn is_hygiene_binder(name: &str) -> bool {
-    !is_pat_var(name) && name != "_" && name != "..." && !is_qualified_ctor(name)
+    !is_pat_var(name) && name != "_" && name != "..." && name != "&" && !is_qualified_ctor(name)
 }
 
 enum CloneFrame<'a> {
@@ -2903,13 +2903,6 @@ enum ExpandFrame {
     Quote {
         pos: Pos,
     },
-    QuotedList {
-        pos: Pos,
-        inner_pos: Pos,
-        inner_origin: SymbolOrigin,
-        remaining: std::vec::IntoIter<Syntax>,
-        out: Vec<Syntax>,
-    },
     Seq {
         kind: SeqKind,
         pos: Pos,
@@ -3119,25 +3112,8 @@ fn enter_expand_node(
         let pos = node.pos;
         match node.into_kind() {
             SyntaxKind::Quote(inner) => {
-                let inner_pos = inner.pos;
-                let inner_origin = inner.origin;
-                match inner.into_kind() {
-                    SyntaxKind::List(elems) => {
-                        let len = elems.len();
-                        frames.push(ExpandFrame::QuotedList {
-                            pos,
-                            inner_pos,
-                            inner_origin,
-                            remaining: elems.into_iter(),
-                            out: Vec::with_capacity(len),
-                        });
-                        return Ok(None);
-                    }
-                    other => {
-                        frames.push(ExpandFrame::Quote { pos });
-                        node = Syntax::with_origin(other, inner_pos, inner_origin);
-                    }
-                }
+                frames.push(ExpandFrame::Quote { pos });
+                node = *inner;
             }
             SyntaxKind::List(items) => {
                 match enter_expand_list(items, pos, locals, locals_undo, depth, state, frames)? {
@@ -3215,7 +3191,7 @@ fn expand_root(form: Syntax, state: &mut Expander) -> Result<Syntax, Diagnostic>
                         state.nesting -= 1;
                         syn = Syntax::new(SyntaxKind::Quote(Box::new(syn)), p);
                     }
-                    ExpandFrame::QuotedList { out, .. } | ExpandFrame::Seq { out, .. } => {
+                    ExpandFrame::Seq { out, .. } => {
                         out.push(syn);
                         break;
                     }
@@ -3255,9 +3231,7 @@ fn expand_root(form: Syntax, state: &mut Expander) -> Result<Syntax, Diagnostic>
         }
 
         let next = match frames.last_mut().expect("active expand frame") {
-            ExpandFrame::QuotedList { remaining, .. } | ExpandFrame::Seq { remaining, .. } => {
-                remaining.next()
-            }
+            ExpandFrame::Seq { remaining, .. } => remaining.next(),
             ExpandFrame::Map {
                 remaining,
                 pending_val,
@@ -3326,17 +3300,6 @@ fn expand_root(form: Syntax, state: &mut Expander) -> Result<Syntax, Diagnostic>
         }
 
         match frames.pop().expect("finished expand frame") {
-            ExpandFrame::QuotedList {
-                pos,
-                inner_pos,
-                inner_origin,
-                out,
-                ..
-            } => {
-                state.nesting -= 1;
-                let inner = Syntax::with_origin(SyntaxKind::List(out), inner_pos, inner_origin);
-                pending = Some(Syntax::new(SyntaxKind::Quote(Box::new(inner)), pos));
-            }
             ExpandFrame::Seq {
                 kind,
                 pos,
@@ -3402,7 +3365,9 @@ fn collect_match_pat_vars(root: &Syntax, locals: &mut LocalSet, undo: &mut Local
     let mut stack = vec![root];
     while let Some(pat) = stack.pop() {
         match &pat.kind {
-            SyntaxKind::Symbol(name) if name.as_ref() != "_" && !is_qualified_ctor(name) => {
+            SyntaxKind::Symbol(name)
+                if name.as_ref() != "_" && name.as_ref() != "&" && !is_qualified_ctor(name) =>
+            {
                 insert_local(locals, undo, (Arc::clone(name), pat.origin));
             }
             SyntaxKind::Vector(children) => {
@@ -3412,7 +3377,7 @@ fn collect_match_pat_vars(root: &Syntax, locals: &mut LocalSet, undo: &mut Local
                 if matches!(
                     children.first().map(|n| &n.kind),
                     Some(SyntaxKind::Symbol(s))
-                        if matches!(s.as_ref(), "some" | "cons") || is_qualified_ctor(s)
+                        if matches!(s.as_ref(), "some" | "tuple") || is_qualified_ctor(s)
                 ) =>
             {
                 stack.extend(children[1..].iter().rev());

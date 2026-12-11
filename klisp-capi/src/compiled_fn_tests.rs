@@ -176,7 +176,7 @@ fn given_declared_functions_when_reading_their_signatures_then_the_text_equals_r
         ADD_ONE,
         r#"(fn ^(option text) [^(open {:email text}) ev]
              (if (= (:email ev) "") nil (some (str "mailto:" (:email ev)))))"#,
-        "(fn [^(list int) xs ^(map text float) m] [xs m])",
+        "(fn [^(list int) xs ^(map text float) m] (tuple xs m))",
         "(fn ^int [^int x] (if (< x 0) (fail \"negative\") x))",
     ];
     for source in sources {

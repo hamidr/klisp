@@ -39,19 +39,19 @@ fn forms(kind: Kind) -> Forms {
     let word = std::mem::size_of::<Value>();
     match kind {
         Kind::List => Forms {
-            display: ("'(", ")"),
+            display: ("[", "]"),
             debug: ("List(ListVal { buf: [", "], off: 0 })"),
             edn: ("[", "]"),
             heap_bytes: word,
         },
         Kind::ListTail => Forms {
-            display: ("'(", ")"),
+            display: ("[", "]"),
             debug: ("List(ListVal { buf: [Int(0), ", "], off: 1 })"),
             edn: ("[", "]"),
             heap_bytes: word,
         },
         Kind::Tuple => Forms {
-            display: ("[0 ", "]"),
+            display: ("(tuple 0 ", ")"),
             debug: ("Tuple([Int(0), ", "])"),
             edn: ("(tuple 0 ", ")"),
             heap_bytes: 2 * word,
@@ -457,24 +457,27 @@ impl fmt::Display for OldDisplay<'_> {
             Value::Char(c) => old_write_char(f, *c),
             Value::Unit => f.write_str("unit"),
             Value::List(l) => {
-                f.write_str("'(")?;
+                f.write_str("[")?;
                 for (i, v) in l.as_slice().iter().enumerate() {
                     if i > 0 {
                         f.write_str(" ")?;
                     }
                     write!(f, "{}", show(v))?;
                 }
-                f.write_str(")")
+                f.write_str("]")
             }
             Value::Tuple(items) => {
-                f.write_str("[")?;
+                if items.is_empty() {
+                    return f.write_str("(tuple)");
+                }
+                f.write_str("(tuple ")?;
                 for (i, v) in items.iter().enumerate() {
                     if i > 0 {
                         f.write_str(" ")?;
                     }
                     write!(f, "{}", show(v))?;
                 }
-                f.write_str("]")
+                f.write_str(")")
             }
             Value::Map(m) => {
                 f.write_str("{")?;

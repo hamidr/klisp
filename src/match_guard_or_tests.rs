@@ -128,7 +128,7 @@ fn given_match_when_guard_captures_outer_local_in_lambda_then_works() {
                         (match x
                           n :when (> n limit) "over"
                           _ "under"))]
-            [(check 15) (check 5)]))
+            (tuple (check 15) (check 5))))
     "#;
     assert_eq!(
         call_val(src, &[Value::Int(10)]),
@@ -141,8 +141,8 @@ fn given_match_or_pattern_with_literals_and_guard_then_evaluates_correctly() {
     let src = r#"
         (fn [p]
           (match p
-            (or [1 x] [2 x]) :when (> x 10) (+ x 100)
-            (or [1 x] [2 x]) x
+            (or (tuple 1 x) (tuple 2 x)) :when (> x 10) (+ x 100)
+            (or (tuple 1 x) (tuple 2 x)) x
             _ 0))
     "#;
     assert_eq!(
@@ -246,8 +246,8 @@ fn given_compiled_fn_with_when_and_or_when_artifact_round_tripped_then_v3_compat
     let src = r#"
         (fn [p]
           (match p
-            (or [1 x] [2 x]) :when (> x 5) (+ x 10)
-            (or [1 x] [2 x]) x
+            (or (tuple 1 x) (tuple 2 x)) :when (> x 5) (+ x 10)
+            (or (tuple 1 x) (tuple 2 x)) x
             _ 0))
     "#;
     let f = compile(src);

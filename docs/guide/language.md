@@ -31,7 +31,7 @@ boundary types:
 Inside functions and across internal helpers, klisp supports:
 
 - `char`: Unicode scalar value
-- Homogeneous lists: `'(1 2 3)`, `'()`, `(cons h t)`
+- Homogeneous lists: `[1 2 3]`, `[]`, `(cons h t)`
 - Fixed-arity heterogeneous tuples: `[e1 e2 ...]` (arity >= 2)
 - Row-polymorphic structural records: `{:name "ada" :age 30}`
 - Immutable maps: `{k v}` (persistent `imbl::OrdMap`, deterministic sorted order)
@@ -52,8 +52,8 @@ Inside functions and across internal helpers, klisp supports:
 - `:keyword` accessors: `(:k rec)` reads field `:k`, and bare `:k` is a
   first-class accessor function.
 - `if`, `cond`, `and`, `or`: strict boolean branching and short-circuit logic.
-- `match`: pattern matching over literals, `nil`, `(some p)`, `'()`,
-  `(cons h t)`, tuples, structural records, and `defdata` `Enum/Variant`
+- `match`: pattern matching over literals, `nil`, `(some p)`, `[]`,
+  `[a b]`, `[h & t]`, `(tuple p1 p2 ...)`, structural records, and `defdata` `Enum/Variant`
   constructors, with optional `:when` boolean guards, top-level `(or ...)`
   patterns, type-directed exhaustiveness checking, and refutable nested
   sub-patterns.
@@ -79,7 +79,7 @@ Surface syntax after `^` matches `Signature::Display`:
   - `^(map K V)` where `K` resolves (after alias expansion) to a boundary key
     type (`int`, `bool`, or `text`)
   - `^(set K)` with the same key-type rule
-  - `^[T1 T2 ...]` for fixed-arity tuples of length >= 2
+  - `^(tuple T1 T2 ...)` for fixed-arity tuples of length >= 2
   - `^(pipe T)`
 - **Records**:
   - `^{:k1 T1 :k2 T2}` for non-empty closed records whose field types may be
@@ -147,7 +147,7 @@ single-function `declare_with` scripts):
   - Payload variants construct values via application
     (`(Event/Signup {:email "ada@example.test"})`) and are also first-class
     functions of type `(PayloadType) -> Enum`, usable with `map`, closures, and
-    other higher-order functions (for example `(map UserId/UserId '(1 2 3))`).
+    other higher-order functions (for example `(map UserId/UserId [1 2 3])`).
 - **Type-directed exhaustive `match`**:
   - Matching on a `defdata` enum checks that every variant is covered (and
     recursively checks each variant's payload sub-patterns, such as
@@ -273,7 +273,7 @@ let describe = declare(
                u1 (make_user name age)
                u2 (update (assoc u1 :age (+ (:age u1) 1)) :age (fn [a] (+ a 1)))
                tagged {:name "lin" :age 25 :role "admin"}
-               names (map :name (cons u2 (cons {:name "bob" :age 12} '())))]
+               names (map :name (cons u2 (cons {:name "bob" :age 12} [])))]
            (let [{:name first_name :age new_age} u2]
              (if (and (adult? u2) (adult? tagged) (= new_age 32))
                (fold (fn [s acc] (if (= acc "") s (str acc "," s))) "" names)
@@ -321,10 +321,10 @@ let promote = declare(
     "promote",
     r#"(fn [name age]
          (let [bump (fn [{:keys [age] :as user}] (assoc user :age (+ age 1)))
-               [first _ :as pair] [age (+ age 10)]
+               (tuple first _ :as pair) (tuple age (+ age 10))
                u (bump {:name name :age first})]
-           (match [u pair]
-             [{:name n :as whole} [_ hi :as p]]
+           (match (tuple u pair)
+             (tuple {:name n :as whole} (tuple _ hi :as p))
                (if (= n "ada")
                  (+ (:age whole) (+ hi (fst p)))
                  0))))"#,
@@ -585,10 +585,10 @@ use klisp::{declare, Limits, Value, DEFAULT_FUEL};
 let fib = declare(
     "fib",
     r#"(fn [n]
-         (loop [i n [a b] [0 1]]
+         (loop [i n (tuple a b) (tuple 0 1)]
            (if (<= i 0)
              a
-             (recur (- i 1) [b (+ a b)]))))"#,
+             (recur (- i 1) (tuple b (+ a b))))))"#,
 )
 .expect("valid loop function");
 
@@ -824,7 +824,7 @@ use klisp::{declare, Limits, Value, DEFAULT_FUEL};
 
 let inspect = declare(
     "inspect",
-    "(fn [] [(syntax/text (+ 1 2))\n        (syntax/line (+ 1 2))])",
+    "(fn [] (tuple (syntax/text (+ 1 2))\n               (syntax/line (+ 1 2))))",
 )
 .expect("valid syntax/text and syntax/line");
 
@@ -841,6 +841,6 @@ assert_eq!(
   dynamic `Any` type.
 - Strict `bool` conditions in `if` and `cond`; `nil` belongs only to optional
   types.
-- `[...]` denotes fixed-arity heterogeneous tuples in expressions and patterns;
-  variable-length lists are written `'(1 2 3)`.
+- `[1 2 3]` and `[]` denote homogeneous lists; fixed-arity heterogeneous tuples
+  are written `(tuple a b ...)`.
 - Strict, pure evaluation with no `defmacro`, mutable atoms, or ambient IO.

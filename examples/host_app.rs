@@ -48,7 +48,7 @@ pub mod app {
              (if (< v f) f v))))
 
         (def private_tag_list
-          (fn [a b] (cons a (cons b '()))))
+          (fn [a b] (cons a (cons b []))))
 
         (def apply_vip_discount
           (fn [^int amount ^bool vip]

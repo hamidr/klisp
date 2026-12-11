@@ -60,9 +60,9 @@ fn quiet() -> Arguments {
     }
 }
 
-const PIPE_SPEC: &str = "; sums a stubbed pipe source\n(requires pipe)\n\n(deftest sums\n  (with-stubs {numbers (fn [n] (cons n (cons (* 2 n) '())))}\n    (is (= 9 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))))\n(deftest collects\n  (with-stubs {numbers (fn [n] '(1 2))}\n    (is (= '(1 2) (pipe/collect (numbers 0))))))\n";
+const PIPE_SPEC: &str = "; sums a stubbed pipe source\n(requires pipe)\n\n(deftest sums\n  (with-stubs {numbers (fn [n] (cons n (cons (* 2 n) [])))}\n    (is (= 9 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))))\n(deftest collects\n  (with-stubs {numbers (fn [n] [1 2])}\n    (is (= [1 2] (pipe/collect (numbers 0))))))\n";
 
-const PIPE_WITHOUT_REQUIRES: &str = "(deftest sums\n  (with-stubs {numbers (fn [n] '(1 2))}\n    (is (= 3 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))))\n";
+const PIPE_WITHOUT_REQUIRES: &str = "(deftest sums\n  (with-stubs {numbers (fn [n] [1 2])}\n    (is (= 3 (pipe/fold (numbers 3) 0 (fn [acc x] (+ acc x)))))))\n";
 
 #[cfg(not(feature = "pipe"))]
 #[test]
@@ -197,7 +197,7 @@ fn given_a_file_that_requires_pipe_when_an_assertion_fails_with_the_feature_then
         "met-failing",
         &[(
             "one.spec.klisp",
-            "(requires pipe) (deftest off\n  (with-stubs {numbers (fn [n] '(1))}\n    (is (= 2 (pipe/count (numbers 0))))))\n",
+            "(requires pipe) (deftest off\n  (with-stubs {numbers (fn [n] [1])}\n    (is (= 2 (pipe/count (numbers 0))))))\n",
         )],
     );
 
@@ -265,7 +265,7 @@ fn given_requires_anywhere_but_the_first_form_when_run_then_the_file_is_refused_
         &[
             (
                 "one.spec.klisp",
-                "(requires pipe)\n(include \"shared/helper.klisp\")\n(requires pipe)\n(deftest t\n  (testing \"inner\"\n    (requires pipe))\n  (is (= '(requires pipe) '(requires pipe))))\n",
+                "(requires pipe)\n(include \"shared/helper.klisp\")\n(requires pipe)\n(deftest t\n  (testing \"inner\"\n    (requires pipe))\n  (is (= [requires pipe] [requires pipe])))\n",
             ),
             (
                 "shared/helper.klisp",

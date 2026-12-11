@@ -31,8 +31,8 @@
 (defn cmp-text [^text a ^text b] (and (< a b) (!= a b)))
 (defn is-empty-chars [s] (is-nil (car (chars s))))
 (defn pinned-id [^int x] x)
-(defn pair-fn [^int a ^text b] [a b])
-(defn swap-pair [p] [(snd p) (fst p)])
+(defn pair-fn [^int a ^text b] (tuple a b))
+(defn swap-pair [p] (tuple (snd p) (fst p)))
 (defn evens [xs] (filter (fn [x] (= 0 (% x 2))) xs))
 (defn add-ten [x] (+ 10 x))
 
@@ -43,14 +43,14 @@
 (defn poly-id [x] x)
 
 (defn use-poly []
-  [(poly-id 1) (poly-id "a")])
+  (tuple (poly-id 1) (poly-id "a")))
 
 (defn email-of [ev] (str "" (:email ev)))
 (defn with-closed-rec ^{:a int :b text} [^{:a int :b text} r] r)
 (defn with-open-rec [^(open {:email text}) ev] (:email ev))
 (defn destruct-rec [{:keys [a b]}] (+ a b))
-(defn compound-hints [^(list int) xs ^(option text) opt ^[int text] p]
-  [(map (fn [n] (+ n 1)) xs) opt (fst p)])
+(defn compound-hints [^(list int) xs ^(option text) opt ^(tuple int text) p]
+  (tuple (map (fn [n] (+ n 1)) xs) opt (fst p)))
 
 (deftest core-signatures
   (signature? "(int) -> text" tier)
@@ -89,16 +89,16 @@
   (refused? "did you mean `car`" "(def f (fn [xs] (first xs)))"))
 
 (deftest tuple-typing-and-behavior
-  (is (= ["hi" 1] (swap-pair [1 "hi"])))
-  (let [[a b] [10 20]]
+  (is (= (tuple "hi" 1) (swap-pair (tuple 1 "hi"))))
+  (let [(tuple a b) (tuple 10 20)]
     (is (= 30 (+ a b))))
-  (is (= true (= [1 "a"] [1 "a"])))
-  (is (= false (!= [1 "a"] [1 "a"])))
-  (refused? "tuple" "(def f (fn [] []))")
-  (refused? "tuple" "(def f (fn [] [1]))")
-  (refused? "tuple" "(def f (fn [] (fst [1 2 3])))")
-  (refused? "tuple" "(def f (fn [] (snd [1 2 3])))")
-  (refused? "not exhaustive" "(def f (fn [^bool a ^bool b] (match [a b] [true true] 1 [false false] 2)))"))
+  (is (= true (= (tuple 1 "a") (tuple 1 "a"))))
+  (is (= false (!= (tuple 1 "a") (tuple 1 "a"))))
+  (refused? "tuple" "(def f (fn [] (tuple)))")
+  (refused? "tuple" "(def f (fn [] (tuple 1)))")
+  (refused? "tuple" "(def f (fn [] (fst (tuple 1 2 3))))")
+  (refused? "tuple" "(def f (fn [] (snd (tuple 1 2 3))))")
+  (refused? "not exhaustive" "(def f (fn [^bool a ^bool b] (match (tuple a b) (tuple true true) 1 (tuple false false) 2)))"))
 
 (deftest map-set-and-loop-refusals
   (refused? "assoc" "(def f (fn [] (assoc (hmap \"a\" 1) \"b\")))")
@@ -113,13 +113,13 @@
 
 (deftest unified-inline-type-annotations-and-legacy-refusals
   (is (= 15 (add-ten 5)))
-  (is (= '(2 4) (evens '(1 2 3 4))))
+  (is (= [2 4] (evens [1 2 3 4])))
   (let [apply-int (fn ^int [^(fn [int] int) f ^int x] (f x))]
     (is (= 42 (apply-int (fn [n] (+ n 1)) 41))))
   (let [first-of (fn ^a [^a x ^a y] x)]
-    (is (= [1 "a"] [(first-of 1 2) (first-of "a" "b")])))
+    (is (= (tuple 1 "a") (tuple (first-of 1 2) (first-of "a" "b")))))
   (let [apply-poly (fn ^a [^(fn [a] a) f ^a x] (f x))]
-    (is (= [42 "ok"] [(apply-poly (fn [n] (+ n 1)) 41) (apply-poly (fn [s] s) "ok")])))
+    (is (= (tuple 42 "ok") (tuple (apply-poly (fn [n] (+ n 1)) 41) (apply-poly (fn [s] s) "ok")))))
   (refused? "expected int or float, found a" "(def f (fn ^a [^a x ^a y] (+ x y)))")
   (refused? "hinted ^a" "(def f (fn ^a [^a x ^b y] y))")
   (refused? "partial" "(def f (fn [x] ((partial + 1) x)))")
@@ -131,7 +131,7 @@
   (is (= {:a 10 :b "x"} (assoc {:a 1 :b "x"} :a 10)))
   (is (= {:a 2 :b "x"} (update {:a 1 :b "x"} :a (fn [n] (+ n 1)))))
   (let [id (fn [x] x)]
-    (is (= [1 "a"] [(id 1) (id "a")])))
+    (is (= (tuple 1 "a") (tuple (id 1) (id "a")))))
   (refused? "duplicate record field" "(def f (fn [] {:a 1 :a 2}))")
   (refused? "hinted ^{:a int}" "(def f (fn [^{:a int} r] (:b r)))")
   (refused? "open" "(def f (fn ^(open {:a int}) [^(open {:a int}) r] r))"))

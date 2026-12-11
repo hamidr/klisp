@@ -912,8 +912,8 @@ pub fn builtin_names() -> impl Iterator<Item = &'static str> {
 
 /// Every special form this build reads by name instead of calling: the
 /// expression forms (`fn`, `let`, `loop`, `recur`, `if`, `cond`, `match`,
-/// `fail`, `recover`, `finally`, `?`, `and`, `or`, `hmap`, `syntax/text`,
-/// `syntax/line`, `syntax/meta`) and the top-level
+/// `fail`, `recover`, `finally`, `?`, `and`, `or`, `hmap`, `tuple`,
+/// `syntax/text`, `syntax/line`, `syntax/meta`) and the top-level
 /// forms the enabled Cargo features compile in (`def` with `modules`,
 /// `deftype` and `defdata` with `modules` or `include`, `include` with
 /// `include`, `defsyntax` with `macros`).
