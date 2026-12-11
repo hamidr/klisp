@@ -94,6 +94,14 @@ limits. Builder methods:
   `Dialect::compile_budget()`). Unset by default for zero accounting overhead.
 - `command(CommandSig)` (`io`): register an IO command callable from klisp
   functions, introducing the `io` effect.
+- `specialized_command(name, resolver)` / `specialized_command_names()`:
+  register a host IO command whose `CommandSig` is resolved per call site from
+  compile-time literal arguments (`SpecializedCall` with `LiteralArg::{Int,
+  Float, Bool, Text, Dynamic}`). Returning `Err(msg)` emits a diagnostic at
+  `call.pos` with `DiagnosticKind::Host`; returned signatures follow the same
+  validation rules as `command`. Specialized commands must be called directly
+  (not used as first-class values), emit the original command name at runtime,
+  and are excluded from `free_symbols` and reported by `is_reserved_name`.
 - `pipe_source(CommandSig)` (`pipe`): register a host stream source.
 - `pure_fn(CommandSig, F)` / `pure_fn_arc(CommandSig, Arc<dyn HostPureFn>)` /
   `pure_fns() -> &[CommandSig]`: register a pure, deterministic Rust function
@@ -348,7 +356,8 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   recompile a stored artifact across bytecode versions by extracting
   `ArtifactFallbackInfo`, validating up front that `dialect` supplies every
   recorded entry in `commands`, `pipe_sources`, and `host_pure_fns` with an
-  identical `CommandSig`, compiling `:expanded` against a clone of `dialect`
+  identical `CommandSig` (plus every name in `specialized_commands`), compiling
+  `:expanded` against a clone of `dialect`
   with preludes stripped and `forbid_user_macros(true)` applied (so prelude
   edits since declaration cannot alter `:expanded`), automatically synthesizing
   `ParamConstraint::Exact(BoundaryType::OpenRecord(..))` floors from stored
@@ -362,14 +371,13 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   accept signature changes can compose `artifact_fallback_info_with` and
   `declare_with` directly.
 
-Artifacts omit `:host_pure_fns` when empty (preserving backwards compatibility
-with existing v3 artifacts) and serialize the required pure host function
-signatures when non-empty. Loading an artifact that references pure host
-functions with `from_artifact_text` or `from_artifact_text_with` fails with
-`ArtifactError::InvalidFormat`; use `from_artifact_text_with_dialect` or
-`from_artifact_text_with_dialect_and_limits` to bind every required signature
-against `dialect` (failing with `ArtifactError::InvalidFormat` if any pure host
-function is missing or its signature differs).
+Artifacts omit `:host_pure_fns` and `:specialized_commands` when empty
+(preserving backwards compatibility with existing v3 artifacts) and serialize
+them when non-empty. Loading an artifact that references pure host functions or
+specialized commands with `from_artifact_text` or `from_artifact_text_with` fails
+with `ArtifactError::InvalidFormat`; use `from_artifact_text_with_dialect` or
+`from_artifact_text_with_dialect_and_limits` to validate every required
+capability against `dialect`.
 
 Similarly, artifacts omit `:meta` when `CompiledFn::meta()` is empty and
 serialize `:meta {...}` when non-empty. `CompiledFn::from_artifact_text`
