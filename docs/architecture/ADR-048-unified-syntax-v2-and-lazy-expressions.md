@@ -1,7 +1,7 @@
 ---
 id: ADR-048
 title: Unified surface syntax v2 and transparent pure lazy expressions
-status: proposed
+status: accepted
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Unify lists, tuples, hmap, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness
