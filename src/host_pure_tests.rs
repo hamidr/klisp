@@ -925,7 +925,7 @@ fn given_pure_fn_in_pipe_map_when_invoked_via_apply_func_then_executes_synchrono
     let f = declare_with(
         &dialect,
         "len_pipe",
-        "(fn [xs] (pipe/map (pipe/from_list xs) text/len_host))",
+        "(fn [xs] (pipe/map (pipe/from-list xs) text/len_host))",
     )
     .unwrap();
     let limits = Limits::unbounded(10_000);

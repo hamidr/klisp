@@ -25,10 +25,7 @@ pub(crate) enum TypeNode {
     Set(KeyType),
     Record(Fields),
     OpenRecord(Fields),
-    Enum {
-        name: String,
-        variants: Variants,
-    },
+    Enum { name: String, variants: Variants },
     Any,
     Pipe(Box<TypeNode>),
 }

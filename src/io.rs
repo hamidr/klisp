@@ -1980,7 +1980,7 @@ impl PipeTerminal {
                 args: vec![encode_journal_pipe(pipe)],
             },
             PipeTerminal::ForEach { pipe, action } => Command {
-                name: "pipe/for_each".to_string(),
+                name: "pipe/for-each".to_string(),
                 args: vec![encode_journal_pipe(pipe), encode_journal_func(action)],
             },
         }

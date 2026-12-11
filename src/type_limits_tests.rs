@@ -275,7 +275,7 @@ fn given_representative_declarations_when_measuring_arena_then_default_is_at_lea
                                                       :score (+ (:a it) (:b it))}))
                                  {}
                                  items)]
-                   {:count (map_len acc) :entries acc}))"#,
+                   {:count (map-len acc) :entries acc}))"#,
         ),
         (
             "loop_and_match",

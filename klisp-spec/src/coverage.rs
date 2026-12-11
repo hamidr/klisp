@@ -116,8 +116,8 @@ impl fmt::Display for Gap {
 /// do count. Not counted are comments, text literals (the sources given to
 /// `refused?` included), keywords, parameters of
 /// `fn`, `defn`, `defn-`, `pred` and `action` (destructuring and `:keys`
-/// included); binding names of `let`, `loop`, `if_let`, `when_let`, `as->`
-/// and `when_let` (the values bound still count); `match` patterns; the names
+/// included); binding names of `let`, `loop`, `if-let`, `when-let`, `as->`
+/// and `when-let` (the values bound still count); `match` patterns; the names
 /// `def`, `defn`, `defn-`, `defsyntax` and `deftest` define, anywhere in the
 /// module; the bodies of `deftype` and `defdata`; type hints; and what the
 /// spec prelude reads as text instead of running it: the `=` and expected

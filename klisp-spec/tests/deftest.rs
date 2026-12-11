@@ -382,7 +382,7 @@ fn given_a_pipe_over_pure_sources_when_its_terminal_is_awaited_then_the_runner_r
     let tests = run_one(
         "pipe-terminal",
         &Dialect::new(),
-        "(deftest counts\n  (is (= 3 (pipe/count (pipe/from_list '(1 2 3))))))",
+        "(deftest counts\n  (is (= 3 (pipe/count (pipe/from-list '(1 2 3))))))",
     );
 
     assert_eq!(tests[0].outcome, TestOutcome::Passed);
@@ -1769,8 +1769,8 @@ fn given_char_and_polymorphic_empty_actuals_when_asserted_with_is_equals_then_th
 (deftest empties-pass
   (is (= nil (car '())))
   (is (= '() (cdr '())))
-  (is (= {} (from_entries '())))
-  (is (= #{} (set/from_list '()))))
+  (is (= {} (from-entries '())))
+  (is (= #{} (set/from-list '()))))
 (deftest truthiness-checks-non-bool
   (is \a)
   (is nil))

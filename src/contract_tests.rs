@@ -315,7 +315,7 @@ fn return_constraint_pipe_record_accepts_superset_and_rejects_missing_or_wrong_f
     let ok = declare_with(
         &dialect,
         "scores",
-        "(fn [xs] (pipe/map (pipe/from_list xs) (fn [id] {:entity id :score 1.0})))",
+        "(fn [xs] (pipe/map (pipe/from-list xs) (fn [id] {:entity id :score 1.0})))",
     )
     .expect("pipe of record containing :entity int should pass");
     assert_eq!(
@@ -329,7 +329,7 @@ fn return_constraint_pipe_record_accepts_superset_and_rejects_missing_or_wrong_f
     let err_missing = declare_with(
         &dialect,
         "missing_entity",
-        "(fn [xs] (pipe/map (pipe/from_list xs) (fn [s] {:score s})))",
+        "(fn [xs] (pipe/map (pipe/from-list xs) (fn [s] {:score s})))",
     )
     .unwrap_err();
     assert!(
@@ -341,7 +341,7 @@ fn return_constraint_pipe_record_accepts_superset_and_rejects_missing_or_wrong_f
     let err_wrong_ty = declare_with(
         &dialect,
         "wrong_entity",
-        r#"(fn [xs] (pipe/map (pipe/from_list xs) (fn [s] {:entity (str s "!")})))"#,
+        r#"(fn [xs] (pipe/map (pipe/from-list xs) (fn [s] {:entity (str s "!")})))"#,
     )
     .unwrap_err();
     assert!(
@@ -507,7 +507,7 @@ fn effect_policy_pipes_forbid_and_allow() {
     assert!(declare_with(
         &forbid,
         "internal_pipe_ok",
-        "(fn [xs] (pipe/count (pipe/map (pipe/from_list xs) (fn [x] (+ x 1)))))"
+        "(fn [xs] (pipe/count (pipe/map (pipe/from-list xs) (fn [x] (+ x 1)))))"
     )
     .is_ok());
     let err_param = declare_with(
@@ -524,7 +524,7 @@ fn effect_policy_pipes_forbid_and_allow() {
     let err_ret = declare_with(
         &forbid,
         "pipe_ret",
-        "(fn [xs] (pipe/map (pipe/from_list xs) (fn [x] (+ x 1))))",
+        "(fn [xs] (pipe/map (pipe/from-list xs) (fn [x] (+ x 1))))",
     )
     .unwrap_err();
     assert!(
@@ -561,7 +561,7 @@ fn effect_policy_pure_forbids_io_fail_and_pipe() {
     assert!(declare_with(
         &dialect,
         "bad_pipe",
-        "(fn [xs] (pipe/map (pipe/from_list xs) (fn [x] (+ x 1))))"
+        "(fn [xs] (pipe/map (pipe/from-list xs) (fn [x] (+ x 1))))"
     )
     .is_err());
 }
@@ -740,7 +740,7 @@ fn declare_module_ignores_single_target_contract() {
         (def add2 (fn [a b] (+ a b)))
         (def noisy (fn [m] (log! m)))
         (def risky (fn [x] (if (> x 0) x (fail "bad"))))
-        (def stream (fn [xs] (pipe/map (pipe/from_list xs) (fn [x] (+ x 1)))))
+        (def stream (fn [xs] (pipe/map (pipe/from-list xs) (fn [x] (+ x 1)))))
         "#,
     )
     .expect("declare_module must ignore Dialect::with_contract");

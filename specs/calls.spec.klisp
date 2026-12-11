@@ -52,8 +52,8 @@
           m2 (put-c 7)
           m3 (drop-from "a")
           m4 (merge-into {"b" 7})]
-      (is (= 31 (+ (+ (get_or m1 "c" 0) (get_or m2 "c" 0))
-                   (+ (get_or m3 "a" 10) (get_or m4 "b" 0)))))))
+      (is (= 31 (+ (+ (get-or m1 "c" 0) (get-or m2 "c" 0))
+                   (+ (get-or m3 "a" 10) (get-or m4 "b" 0)))))))
   (testing "captures outer locals"
     (let [combine (fn [a b c] (+ a (+ b c)))
           factory (fn [mid] (partial combine 100 mid))
@@ -89,7 +89,7 @@
       (is (= 30 (+ (assoc r :x 3) (add-off r)))))))
 
 (deftest implicit-do-multi-expression-bodies
-  (testing "pure multi-expression fn, let, loop, defn, and when_let"
+  (testing "pure multi-expression fn, let, loop, defn, and when-let"
     (let [f (fn [x] (+ x 1) (* x 2) (+ x 3))
           g (fn ^int [^int x] (str "ignored" "") (+ x 5))]
       (is (= 13 (f 10)))
@@ -101,8 +101,8 @@
                   acc
                   (recur (- i 1) (+ acc i))))))
     (is (= 15 (multi-pure 5)))
-    (is (= (some 12) (when_let [x (some 10)] (+ x 1) (+ x 2))))
-    (is (= nil (when_let [x nil] (+ x 1) (+ x 2)))))
+    (is (= (some 12) (when-let [x (some 10)] (+ x 1) (+ x 2))))
+    (is (= nil (when-let [x nil] (+ x 1) (+ x 2)))))
   (testing "io multi-expression sequencing in fn, let, loop, and defn"
     (with-commands [(post "u1" "first") 100
                     (post "u2" "second") 200]

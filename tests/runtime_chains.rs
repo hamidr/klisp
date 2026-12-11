@@ -35,7 +35,7 @@ fn pipe_chain_with_cap(
 ) -> Result<klisp::PipeVal, klisp::CallError> {
     on_host_thread(move || {
         let src = format!(
-            "(fn [s] (let [p (fold (fn [c p] {grow}) (pipe/from_list '(0)) (chars s))] (pipe/count p)))"
+            "(fn [s] (let [p (fold (fn [c p] {grow}) (pipe/from-list '(0)) (chars s))] (pipe/count p)))"
         );
         let f = declare("stages", &src).expect("declares");
         let text = "a".repeat(rounds);
@@ -139,7 +139,7 @@ fn given_filter_and_filter_map_beside_map_when_counted_then_they_join_one_fused_
     let pipe = from_list_pipe()
         .append(script_stage("(pipe/filter p (fn [x] (> x 0)))"))
         .append(script_stage(MAP_STAGE))
-        .append(script_stage("(pipe/filter_map p (fn [x] (some x)))"))
+        .append(script_stage("(pipe/filter-map p (fn [x] (some x)))"))
         .append(klisp::PipeStage::Enumerate);
     assert_eq!(pipe.expanded_operators(), 1 + 1 + 1);
 }
@@ -168,10 +168,10 @@ fn one_stage_of_every_kind() -> Vec<klisp::PipeStage> {
     let scripted = [
         MAP_STAGE,
         "(pipe/filter p (fn [x] (> x 0)))",
-        "(pipe/filter_map p (fn [x] (some x)))",
-        "(pipe/flat_map p (fn [x] (pipe/once x)))",
+        "(pipe/filter-map p (fn [x] (some x)))",
+        "(pipe/flat-map p (fn [x] (pipe/once x)))",
         "(pipe/scan p 0 (fn [acc x] (+ acc x)))",
-        "(pipe/take_while p (fn [x] (> x 0)))",
+        "(pipe/take-while p (fn [x] (> x 0)))",
     ];
     let mut stages: Vec<PipeStage> = scripted.into_iter().map(script_stage).collect();
     stages.extend([

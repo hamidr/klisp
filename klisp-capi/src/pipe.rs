@@ -17,7 +17,7 @@ pub type klisp_pipe_head_kind = i32;
 /// Not a pipe: `klisp_pipe_get_head_kind` returns it for a null handle.
 pub const KLISP_PIPE_HEAD_KIND_INVALID: klisp_pipe_head_kind = 0;
 
-/// `(pipe/from_list xs)`: read items with `klisp_pipe_get_head_list_length` and `_item`.
+/// `(pipe/from-list xs)`: read items with `klisp_pipe_get_head_list_length` and `_item`.
 pub const KLISP_PIPE_HEAD_KIND_FROM_LIST: klisp_pipe_head_kind = 1;
 
 /// `(pipe/empty)`: yields no elements.
@@ -57,10 +57,10 @@ pub const KLISP_PIPE_STAGE_KIND_MAP: klisp_pipe_stage_kind = 1;
 /// `(pipe/filter p f)`: read `f` with `klisp_pipe_get_stage_func`.
 pub const KLISP_PIPE_STAGE_KIND_FILTER: klisp_pipe_stage_kind = 2;
 
-/// `(pipe/filter_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+/// `(pipe/filter-map p f)`: read `f` with `klisp_pipe_get_stage_func`.
 pub const KLISP_PIPE_STAGE_KIND_FILTER_MAP: klisp_pipe_stage_kind = 3;
 
-/// `(pipe/flat_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+/// `(pipe/flat-map p f)`: read `f` with `klisp_pipe_get_stage_func`.
 pub const KLISP_PIPE_STAGE_KIND_FLAT_MAP: klisp_pipe_stage_kind = 4;
 
 /// `(pipe/scan p init step)`: read `init` with `klisp_pipe_get_stage_init` and `step` with `klisp_pipe_get_stage_func`.
@@ -72,7 +72,7 @@ pub const KLISP_PIPE_STAGE_KIND_TAKE: klisp_pipe_stage_kind = 6;
 /// `(pipe/drop p n)`: read `n` with `klisp_pipe_get_stage_int`.
 pub const KLISP_PIPE_STAGE_KIND_DROP: klisp_pipe_stage_kind = 7;
 
-/// `(pipe/take_while p f)`: read `f` with `klisp_pipe_get_stage_func`.
+/// `(pipe/take-while p f)`: read `f` with `klisp_pipe_get_stage_func`.
 pub const KLISP_PIPE_STAGE_KIND_TAKE_WHILE: klisp_pipe_stage_kind = 8;
 
 /// `(pipe/chunks p n)`: read `n` with `klisp_pipe_get_stage_int`.
@@ -81,7 +81,7 @@ pub const KLISP_PIPE_STAGE_KIND_CHUNKS: klisp_pipe_stage_kind = 9;
 /// `(pipe/enumerate p)`: pairs each element with its zero-based index.
 pub const KLISP_PIPE_STAGE_KIND_ENUMERATE: klisp_pipe_stage_kind = 10;
 
-/// `(pipe/chunks_timeout p size timeout_ms)`: read `size` with `klisp_pipe_get_stage_int` and `timeout_ms` with `klisp_pipe_get_stage_timeout_ms`.
+/// `(pipe/chunks-timeout p size timeout_ms)`: read `size` with `klisp_pipe_get_stage_int` and `timeout_ms` with `klisp_pipe_get_stage_timeout_ms`.
 pub const KLISP_PIPE_STAGE_KIND_CHUNKS_TIMEOUT: klisp_pipe_stage_kind = 11;
 
 /// `(pipe/throttle p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
@@ -93,7 +93,7 @@ pub const KLISP_PIPE_STAGE_KIND_DEBOUNCE: klisp_pipe_stage_kind = 13;
 /// `(pipe/timeout p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
 pub const KLISP_PIPE_STAGE_KIND_TIMEOUT: klisp_pipe_stage_kind = 14;
 
-/// `(pipe/delay_by p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
+/// `(pipe/delay-by p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
 pub const KLISP_PIPE_STAGE_KIND_DELAY_BY: klisp_pipe_stage_kind = 15;
 
 /// A stage kind this header does not name, from a newer klisp.
@@ -118,7 +118,7 @@ pub const KLISP_PIPE_TERMINAL_KIND_FIRST: klisp_pipe_terminal_kind = 3;
 /// `(pipe/count pipe)`: read `pipe`.
 pub const KLISP_PIPE_TERMINAL_KIND_COUNT: klisp_pipe_terminal_kind = 4;
 
-/// `(pipe/for_each pipe action)`: read `pipe` and `action`.
+/// `(pipe/for-each pipe action)`: read `pipe` and `action`.
 pub const KLISP_PIPE_TERMINAL_KIND_FOR_EACH: klisp_pipe_terminal_kind = 5;
 
 /// A terminal kind this header does not name, from a newer klisp.

@@ -297,8 +297,8 @@ mod prelude_macros {
             .prelude_macro_names()
             .expect("standard prelude parses");
         let mut expected: BTreeSet<String> = [
-            "->", "->>", "as->", "do", "if_let", "or-fail", "pred", "some->", "some->>", "try-opt",
-            "when_let",
+            "->", "->>", "as->", "do", "if-let", "or-fail", "pred", "some->", "some->>", "try-opt",
+            "when-let",
         ]
         .into_iter()
         .map(String::from)
@@ -477,5 +477,135 @@ mod prelude_macros {
             .is_reserved_name("user_defined_fn")
             .expect_err("malformed prelude must fail is_reserved_name");
         assert!(!err.message.is_empty());
+    }
+}
+
+mod adr_048_t1_kebab_case_and_v4 {
+    use crate::{declare, declare_with, ArtifactError, CompiledFn, Dialect, Limits, Value};
+
+    #[test]
+    fn given_v4_artifact_when_decoding_v3_then_unsupported_version_3_is_returned() {
+        let compiled = declare("inc", "(fn [^int x] (+ x 1))").expect("compile succeeds");
+        let text = compiled.to_artifact_text();
+        assert!(
+            text.starts_with("{:version 4 "),
+            "expected v4 artifact, got: {text}"
+        );
+        let v3 = text.replacen("{:version 4 ", "{:version 3 ", 1);
+        assert_eq!(
+            CompiledFn::from_artifact_text(&v3).unwrap_err(),
+            ArtifactError::UnsupportedVersion(3)
+        );
+    }
+
+    #[test]
+    fn given_kebab_case_builtins_and_prelude_macros_when_compiled_then_all_succeed() {
+        let dialect = Dialect::new().with_core_prelude();
+        let limits = Limits::unbounded(100_000);
+        let cases: &[(&str, &str, Value)] = &[
+            ("is_nil", "(fn [] (is-nil nil))", Value::Bool(true)),
+            ("to_float", "(fn [] (to-float 3))", Value::Float(3.0)),
+            ("get_or", r#"(fn [] (get-or {"a" 1} "b" 7))"#, Value::Int(7)),
+            (
+                "update_or",
+                r#"(fn [] (get-or (update-or {"a" 1} "b" 2 (fn [v] (+ v 3))) "b" 0))"#,
+                Value::Int(5),
+            ),
+            (
+                "from_entries",
+                r#"(fn [] (map-len (from-entries '(["a" 1] ["b" 2]))))"#,
+                Value::Int(2),
+            ),
+            (
+                "has_key",
+                r#"(fn [] (has-key {"a" 1} "a"))"#,
+                Value::Bool(true),
+            ),
+            (
+                "set_roundtrip",
+                r##"(fn [] (set/len (set/from-list (set/to-list #{1 2 3}))))"##,
+                Value::Int(3),
+            ),
+            (
+                "if_let",
+                "(fn [] (if-let [x (some 4)] (+ x 1) 0))",
+                Value::Int(5),
+            ),
+            (
+                "when_let",
+                "(fn [] (when-let [x (some 4)] (+ x 1)))",
+                Value::Option(Some(std::sync::Arc::new(Value::Int(5)))),
+            ),
+        ];
+        for (name, src, expected) in cases {
+            let compiled = declare_with(&dialect, name, src)
+                .unwrap_or_else(|d| panic!("{name} failed to compile: {}", d.render(name, src)));
+            let out = compiled.call(&[], &limits).result.unwrap();
+            assert_eq!(out, *expected, "case {name}");
+        }
+
+        let pipe_src = r#"(fn []
+            (let [p1 (pipe/from-list '(1 2 3 4))
+                  p2 (pipe/filter-map p1 (fn [x] (if (> x 1) (some x) nil)))
+                  p3 (pipe/flat-map p2 (fn [x] (pipe/once x)))
+                  p4 (pipe/take-while p3 (fn [x] (< x 4)))
+                  p5 (pipe/delay-by (pipe/chunks-timeout p4 2 50) 1)]
+              (pipe/for-each p5 (fn [chunk] (car chunk)))))"#;
+        declare_with(&dialect, "pipe_kebab", pipe_src)
+            .unwrap_or_else(|d| panic!("pipe_kebab failed: {}", d.render("pipe_kebab", pipe_src)));
+    }
+
+    #[test]
+    fn given_legacy_snake_case_names_when_compiled_then_rejected_with_diagnostic() {
+        let dialect = Dialect::new().with_standard_prelude();
+        let legacy_cases = [
+            "(fn [] (is_nil nil))",
+            "(fn [] (to_float 1))",
+            r#"(fn [] (get_or {"a" 1} "a" 0))"#,
+            r#"(fn [] (update_or {"a" 1} "a" 0 (fn [v] v)))"#,
+            r#"(fn [] (from_entries '(["a" 1])))"#,
+            r#"(fn [] (has_key {"a" 1} "a"))"#,
+            r#"(fn [] (map_len {"a" 1}))"#,
+            r##"(fn [] (set/to_list #{1}))"##,
+            "(fn [] (set/from_list '(1)))",
+            "(fn [] (pipe/count (pipe/from_list '(1))))",
+            "(fn [] (pipe/count (pipe/filter_map (pipe/from-list '(1)) (fn [x] (some x)))))",
+            "(fn [] (pipe/count (pipe/flat_map (pipe/from-list '(1)) (fn [x] (pipe/once x)))))",
+            "(fn [] (pipe/count (pipe/take_while (pipe/from-list '(1)) (fn [x] (> x 0)))))",
+            "(fn [] (pipe/count (pipe/chunks_timeout (pipe/from-list '(1)) 2 10)))",
+            "(fn [] (pipe/count (pipe/delay_by (pipe/from-list '(1)) 1)))",
+            "(fn [] (pipe/for_each (pipe/from-list '(1)) (fn [x] x)))",
+            "(fn [] (if_let [x (some 1)] x 0))",
+            "(fn [] (when_let [x (some 1)] x))",
+        ];
+        for src in legacy_cases {
+            assert!(
+                declare_with(&dialect, "legacy", src).is_err(),
+                "expected legacy snake_case form to fail with Diagnostic: {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_pipe_stage_tags_when_encoding_then_kebab_case_tags_are_emitted() {
+        use crate::builtins::Builtin;
+        use crate::value::{Callable, Func, PipeStage};
+        let f = Func(Callable::Builtin(Builtin::Reverse));
+        let cases = [
+            (PipeStage::FilterMap(f.clone()), "filter-map"),
+            (PipeStage::FlatMap(f.clone()), "flat-map"),
+            (PipeStage::TakeWhile(f), "take-while"),
+            (
+                PipeStage::ChunksTimeout {
+                    size: 2,
+                    timeout_ms: 10,
+                },
+                "chunks-timeout",
+            ),
+            (PipeStage::DelayBy { ms: 5 }, "delay-by"),
+        ];
+        for (stage, expected) in cases {
+            assert_eq!(stage.tag(), expected);
+        }
     }
 }

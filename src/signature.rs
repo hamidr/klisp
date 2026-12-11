@@ -1762,7 +1762,7 @@ mod tests {
     fn given_map_and_set_params_and_returns_when_declared_then_signature_call_and_artifact_work() {
         let fm = declare(
             "bump_map",
-            r#"(fn [m] (assoc m "total" (+ (get_or m "a" 0) 1)))"#,
+            r#"(fn [m] (assoc m "total" (+ (get-or m "a" 0) 1)))"#,
         )
         .expect("map boundary should declare");
         assert_eq!(

@@ -247,7 +247,7 @@ void run_demo() {
                           "(fn [^(list int) xs] "
                           "  (recover "
                           "    (pipe/collect "
-                          "      (pipe/map (pipe/from_list xs) "
+                          "      (pipe/map (pipe/from-list xs) "
                           "                (fn [x] (if (< x 0) (fail \"negative\") (* x 2))))) "
                           "    err '()))"),
       "declare safe_collect");

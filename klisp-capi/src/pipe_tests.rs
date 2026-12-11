@@ -446,7 +446,7 @@ fn given_an_effectful_stage_callback_when_stepped_with_step_func_and_recovered_t
         let func = declare_fn(
             dialect,
             "pipeline",
-            "(fn [] (recover (pipe/collect (pipe/map (pipe/from_list '(10 20)) (fn [x] (lookup x)))) err '()))",
+            "(fn [] (recover (pipe/collect (pipe/map (pipe/from-list '(10 20)) (fn [x] (lookup x)))) err '()))",
         );
 
         let mut outer_journal = ptr::null_mut();
@@ -698,7 +698,7 @@ fn given_every_pipe_head_and_stage_kind_when_inspected_then_all_accessors_match(
         let f_stages = declare_fn(
             ptr::null(),
             "p_stages",
-            "(fn [] (pipe/delay_by (pipe/timeout (pipe/debounce (pipe/throttle (pipe/chunks_timeout (pipe/enumerate (pipe/chunks (pipe/take_while (pipe/drop (pipe/take (pipe/scan (pipe/flat_map (pipe/filter_map (pipe/filter (pipe/map (pipe/once 7) (fn [x] x)) (fn [x] true)) (fn [x] (some x))) (fn [x] (pipe/once x))) 0 (fn [a x] (+ a x))) 5) 1) (fn [x] true)) 2)) 3 100) 10) 20) 30) 40))",
+            "(fn [] (pipe/delay-by (pipe/timeout (pipe/debounce (pipe/throttle (pipe/chunks-timeout (pipe/enumerate (pipe/chunks (pipe/take-while (pipe/drop (pipe/take (pipe/scan (pipe/flat-map (pipe/filter-map (pipe/filter (pipe/map (pipe/once 7) (fn [x] x)) (fn [x] true)) (fn [x] (some x))) (fn [x] (pipe/once x))) 0 (fn [a x] (+ a x))) 5) 1) (fn [x] true)) 2)) 3 100) 10) 20) 30) 40))",
         );
         let mut vs = ptr::null_mut();
         assert_eq!(
@@ -967,7 +967,7 @@ fn given_null_handles_when_calling_pipe_accessors_then_invalid_is_returned() {
         let f_each = declare_fn(
             ptr::null(),
             "t_each",
-            "(fn [] (pipe/for_each (pipe/once 1) (fn [x] unit)))",
+            "(fn [] (pipe/for-each (pipe/once 1) (fn [x] unit)))",
         );
         for (f, expected_kind) in [
             (f_first, KLISP_PIPE_TERMINAL_KIND_FIRST),

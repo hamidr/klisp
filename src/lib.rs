@@ -134,7 +134,7 @@ pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");
 /// Opt-in pure body macros usable in any dialect with `macros` enabled:
 ///
 /// - Threading: `->`, `->>`, `as->`
-/// - Option threading and binding: `some->`, `some->>`, `if_let`, `when_let`
+/// - Option threading and binding: `some->`, `some->>`, `if-let`, `when-let`
 ///
 /// Register it on a [`Dialect`] with [`Dialect::with_core_prelude`] or
 /// [`Dialect::prelude`].
@@ -409,7 +409,7 @@ impl Dialect {
     }
 
     /// Registers [`CORE_PRELUDE`] (`->`, `->>`, `as->`, `some->`, `some->>`,
-    /// `if_let`, `when_let`) without role, IO, or module macros.
+    /// `if-let`, `when-let`) without role, IO, or module macros.
     pub fn with_core_prelude(self) -> Self {
         self.prelude(CORE_PRELUDE)
     }
@@ -422,7 +422,7 @@ impl Dialect {
 
     /// Registers the opt-in standard prelude slices matching the enabled Cargo
     /// features: [`PRED_PRELUDE`] (`pred`) and [`CORE_PRELUDE`] (`->`, `->>`,
-    /// `as->`, `some->`, `some->>`, `if_let`, `when_let`, `do`, `or-fail`,
+    /// `as->`, `some->`, `some->>`, `if-let`, `when-let`, `do`, `or-fail`,
     /// `try-opt`), plus `MODULE_PRELUDE` (`defn`) when `modules` is enabled.
     ///
     /// The standard prelude is never loaded by default.
@@ -570,8 +570,8 @@ impl Dialect {
     /// and `loop` bindings, `fn` parameters, and `match` and `recover`
     /// pattern variables, in every pattern shape and wherever the binding
     /// form is lowered as code (inside a quoted list, behind a type hint or
-    /// quote on its head or binding vector, or expanded from `as->`, `if_let`
-    /// and `when_let`). A binder of a reserved name that a user macro
+    /// quote on its head or binding vector, or expanded from `as->`, `if-let`
+    /// and `when-let`). A binder of a reserved name that a user macro
     /// template introduces itself (in the declaration, module, or an included
     /// source) is refused too, at the template's line (or the call line for
     /// binders reaching lowering through another macro), when the macro is

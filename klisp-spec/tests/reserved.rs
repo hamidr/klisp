@@ -503,7 +503,7 @@ fn given_user_macros_with_name_and_value_patterns_binding_ordinary_names_when_ru
   (bind (y 2) (is (= 2 y)))
   (helper (fn [s] s))
   (is (= 42 (answer)))
-  (is (= 3 (if_let [v (some 3)] v 0)))
+  (is (= 3 (if-let [v (some 3)] v 0)))
   (is (= 4 (as-> 2 n (+ n 2))))
   (fails? "nope" (fail "nope")))"#
         ),

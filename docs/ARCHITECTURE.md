@@ -96,7 +96,7 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
   mutate shared state.
 - Collections (`Record`, `Map`, `Set`) use deterministic ordered structures
   (`BTreeMap` for records, persistent `imbl::OrdMap` / `imbl::OrdSet` for maps
-  and sets), so iteration (`keys`, `vals`, `entries`, `set/to_list`) and
+  and sets), so iteration (`keys`, `vals`, `entries`, `set/to-list`) and
   serialization produce identical output on every host.
 - Floating-point operations reject NaN and infinity at value boundaries.
 

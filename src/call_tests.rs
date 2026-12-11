@@ -382,7 +382,7 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
 
     let const_col_fn = function(
         "h",
-        r##"(fn [k] (if (contains #{"a" "b"} k) (get_or {"a" 10 "b" 20} k 0) (:x {:x 99})))"##,
+        r##"(fn [k] (if (contains #{"a" "b"} k) (get-or {"a" 10 "b" 20} k 0) (:x {:x 99})))"##,
     );
     let const_col_art = const_col_fn.to_artifact_text();
     assert!(
@@ -480,7 +480,7 @@ proptest::proptest! {
                  (let [m {{{a} "hit" {b} "alt"}}
                        s #{{{a} {b}}}]
                    (if (contains s (+ x {k}))
-                     (get_or m x "miss")
+                     (get-or m x "miss")
                      (match (car (cons y '()))
                        nil "empty"
                        (some v) (if (= v {b}) "matched" "other")))))"#
@@ -638,7 +638,7 @@ fn given_partial_in_update_callback_when_called_then_map_entry_is_updated_and_ar
         "bump_entry",
         r#"(fn [^text k ^int delta]
              (let [m (update {"a" 10 "b" 20} k (partial + delta))]
-               (get_or m k -1)))"#,
+               (get-or m k -1)))"#,
     );
     let limits = Limits::unbounded(10_000);
     assert_eq!(

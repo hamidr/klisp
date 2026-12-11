@@ -49,13 +49,13 @@
      nil nil
      (some v) (some->> (?f v) ?rest ...))))
 
-(defsyntax if_let
+(defsyntax if-let
   ([[?x ?opt] ?then ?else]
    (match ?opt
      nil ?else
      (some ?x) ?then)))
 
-(defsyntax when_let
+(defsyntax when-let
   ([[?x ?opt] ?body]
    (match ?opt
      nil nil

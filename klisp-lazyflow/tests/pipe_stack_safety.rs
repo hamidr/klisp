@@ -39,7 +39,7 @@ const RUNTIME_NESTING_SRC: &str = r#"
     (if (<= n 0)
       (pipe/once 1)
       (pipe/map
-        (pipe/flat_map (pipe/once n) (fn [x] (nest_flat (- n 1))))
+        (pipe/flat-map (pipe/once n) (fn [x] (nest_flat (- n 1))))
         (fn [x] (+ x 1))))))
 
 (def run_flat
@@ -58,12 +58,12 @@ const RUNTIME_NESTING_SRC: &str = r#"
   (fn [^int n]
     (if (<= n 0)
       (hit 1)
-      (pipe/for_each (pipe/once n)
+      (pipe/for-each (pipe/once n)
         (fn [x] (nest_for_each (- n 1)))))))
 
 (def inf_flat
   (fn [n]
-    (pipe/flat_map (pipe/once n) (fn [x] (inf_flat (+ x 1))))))
+    (pipe/flat-map (pipe/once n) (fn [x] (inf_flat (+ x 1))))))
 
 (def run_inf_flat
   (fn [^int n]
@@ -77,13 +77,13 @@ const RUNTIME_NESTING_SRC: &str = r#"
 
 (def inf_for_each
   (fn [^int n]
-    (pipe/for_each (pipe/once n)
+    (pipe/for-each (pipe/once n)
       (fn [x] (inf_for_each (+ x 1))))))
 
 (def dynamic_inner
   (fn [^int n]
     (fold + 0 (pipe/collect
-      (pipe/flat_map (pipe/once n)
+      (pipe/flat-map (pipe/once n)
         (fn [x] (pipe/take (pipe/take (pipe/take (pipe/once x) 1) 1) 1)))))))
 "#;
 

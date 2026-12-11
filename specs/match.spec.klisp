@@ -10,7 +10,7 @@
 
 (defn guard-io-check [^text k]
   (match k
-    key :when (not (is_nil (lookup key))) "found"
+    key :when (not (is-nil (lookup key))) "found"
     _ "missing"))
 
 (defn check-status [^Status s]

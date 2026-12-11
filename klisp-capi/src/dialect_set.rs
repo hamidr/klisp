@@ -114,7 +114,7 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_prelude(
 }
 
 /// Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
-/// `if_let`, `when_let`, `do`, `or-fail`, `try-opt`), as
+/// `if-let`, `when-let`, `do`, `or-fail`, `try-opt`), as
 /// `Dialect::with_core_prelude` does.
 ///
 /// # Safety

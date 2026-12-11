@@ -85,11 +85,11 @@
     (is (= nil (some-> (get {"a" 10} "missing") (+ 2))))
     (is (= 5 (some->> (some 10) (- 15))))
     (is (= nil (some->> (get {"a" 1} "missing") (- 15)))))
-  (testing "if_let and when_let"
-    (is (= 11 (if_let [x (get {"a" 10} "a")] (+ x 1) 0)))
-    (is (= 0 (if_let [x (get {"a" 10} "missing")] (+ x 1) 0)))
-    (is (= (some 11) (when_let [x (get {"a" 10} "a")] (+ x 1))))
-    (is (= nil (when_let [x (get {"a" 10} "missing")] (+ x 1))))))
+  (testing "if-let and when-let"
+    (is (= 11 (if-let [x (get {"a" 10} "a")] (+ x 1) 0)))
+    (is (= 0 (if-let [x (get {"a" 10} "missing")] (+ x 1) 0)))
+    (is (= (some 11) (when-let [x (get {"a" 10} "a")] (+ x 1))))
+    (is (= nil (when-let [x (get {"a" 10} "missing")] (+ x 1))))))
 
 (deftest syntax-text-and-line-with-macros
   (is (= "(my-add 1 2)" (syntax/text (my-add 1 2))))

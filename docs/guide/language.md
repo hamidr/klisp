@@ -512,22 +512,22 @@ Immutable maps (`{k v}`, backed by persistent `imbl::OrdMap`) and sets
 (`#{k ...}`, backed by persistent `imbl::OrdSet`) are built into the
 zero-feature core with deterministic key order and bounded memory accounting:
 
-- **Maps**: `get`, `get_or`, `assoc`, `dissoc`, `update`, `update_or`, `merge`,
-  `keys`, `vals`, `entries`, `from_entries`, `has_key`, `map_len`.
+- **Maps**: `get`, `get-or`, `assoc`, `dissoc`, `update`, `update-or`, `merge`,
+  `keys`, `vals`, `entries`, `from-entries`, `has-key`, `map-len`.
   - Direct calls to `assoc` (`1 + 2n` args, `n >= 1`, left-to-right), `dissoc`
     (`1 + n` args, `n >= 1`), and `merge` (`>= 2` maps, right-biased
     left-to-right) are variadic while retaining fixed arity as first-class
     function values.
   - `keys`, `vals`, and `entries` return lists in deterministic key order;
-    `from_entries` keeps the last value on duplicate keys; `map_len` is O(1).
-  - `update` (no-op if the key is absent) and `update_or` (always runs the
-    callback on `(get_or m k default)`) support `io`-effect callbacks
+    `from-entries` keeps the last value on duplicate keys; `map-len` is O(1).
+  - `update` (no-op if the key is absent) and `update-or` (always runs the
+    callback on `(get-or m k default)`) support `io`-effect callbacks
     including `IoCache` snapshot and
     resume.
 - **Sets**: `contains`, `set/conj`, `set/disj`, `set/union`,
-  `set/intersection`, `set/difference`, `set/to_list`, `set/from_list`,
+  `set/intersection`, `set/difference`, `set/to-list`, `set/from-list`,
   `set/len`.
-  - `set/to_list` returns elements in deterministic key order; `set/len` is
+  - `set/to-list` returns elements in deterministic key order; `set/len` is
     O(1).
 
 ```rust
@@ -537,11 +537,11 @@ let summary = declare(
     "summary",
     r#"(fn [k]
          (let [m (merge (assoc {"a" 1} "b" 2 "c" 3) {"b" 20})
-               m2 (update_or (dissoc m "c") k 0 (fn [v] (+ v 1)))
-               s (set/union (set/from_list (keys m2)) #{"z"})]
-           (+ (* (map_len m2) 100)
+               m2 (update-or (dissoc m "c") k 0 (fn [v] (+ v 1)))
+               s (set/union (set/from-list (keys m2)) #{"z"})]
+           (+ (* (map-len m2) 100)
               (+ (* (set/len s) 10)
-                 (get_or m2 k 0)))))"#,
+                 (get-or m2 k 0)))))"#,
 )
 .expect("valid map/set function");
 
@@ -612,7 +612,7 @@ assert_eq!(out.result.unwrap(), Value::Int(120));
 ## Multi-expression bodies (implicit `do`)
 
 `fn` (including return-hinted `(fn ^ret [params] ...)`), `defn`, `let`, `loop`,
-and `when_let` accept one or more body expressions (`e1 e2 ... eN`) without an
+and `when-let` accept one or more body expressions (`e1 e2 ... eN`) without an
 explicit `(do ...)` wrapper:
 
 - **Evaluation order**: expressions run left-to-right, discarding the results
@@ -782,7 +782,7 @@ callbacks, and `partial`:
   - `(do e1 e2 ...)`: sequences expressions left-to-right and returns the last
     value (expands to nested `let`), useful in single-expression positions such
     as `if` branches or `match` / `recover` arms (`fn`, `defn`, `let`, `loop`,
-    and `when_let` accept multi-expression bodies directly).
+    and `when-let` accept multi-expression bodies directly).
   - `(or-fail opt err)`: unwraps `(some v)` to `v` or raises `(fail err)` on
     `nil` (composes cleanly in `->` pipelines).
   - `(try-opt expr)`: evaluates a single-`fail` expression to `(some val)` on

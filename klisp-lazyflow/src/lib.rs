@@ -40,7 +40,7 @@ pub struct PipeLimits {
     pub max_depth: usize,
     /// Maximum expanded operator count for pipes lowered or built during stream execution.
     pub max_pipe_operators: usize,
-    /// Maximum number of IO steps permitted inside a single effectful stage or `pipe/for_each` element closure.
+    /// Maximum number of IO steps permitted inside a single effectful stage or `pipe/for-each` element closure.
     pub max_steps_per_element: usize,
     /// Cooperative cancellation token shared with the underlying [`Pipe`].
     pub cancel: CancelToken,
@@ -128,7 +128,7 @@ impl PipeLimits {
         self
     }
 
-    /// Sets the maximum number of IO steps per element in effectful pipe stages and `pipe/for_each`.
+    /// Sets the maximum number of IO steps per element in effectful pipe stages and `pipe/for-each`.
     pub fn with_max_steps_per_element(mut self, max_steps: usize) -> Self {
         self.max_steps_per_element = max_steps;
         self
@@ -1059,7 +1059,7 @@ impl FusedStep {
                     Value::Option(Some(v)) => Ok(Some(Value::clone(v))),
                     Value::Option(None) => Ok(None),
                     _ => Err(PipeError::from(
-                        "pipe/filter_map closure must return (option T)",
+                        "pipe/filter-map closure must return (option T)",
                     )),
                 }
             }
@@ -1496,7 +1496,7 @@ fn lower_stage(
                             Value::Option(Some(v)) => Ok(Some(Value::clone(v))),
                             Value::Option(None) => Ok(None),
                             _ => Err(PipeError::from(
-                                "pipe/filter_map closure must return (option T)",
+                                "pipe/filter-map closure must return (option T)",
                             )),
                         }
                     }
@@ -1528,7 +1528,7 @@ fn lower_stage(
                         .await?;
                         let Value::Pipe(inner_pipe) = &val else {
                             return Err(PipeError::from(
-                                "pipe/flat_map closure must return (pipe T)",
+                                "pipe/flat-map closure must return (pipe T)",
                             ));
                         };
                         compile_pipe_with_state(compiled, &inner_pipe.0, registry, &lim, st)
@@ -1539,7 +1539,7 @@ fn lower_stage(
                     let val = eval_pure_func(&compiled, &func, &[elem], &lim, &st)?;
                     let Value::Pipe(inner_pipe) = &val else {
                         return Err(PipeError::from(
-                            "pipe/flat_map closure must return (pipe T)",
+                            "pipe/flat-map closure must return (pipe T)",
                         ));
                     };
                     compile_pipe_with_state(
@@ -1613,7 +1613,7 @@ fn lower_stage(
                         match eval_io_func(compiled, func, vec![elem], registry, lim, st).await? {
                             Value::Bool(keep) => Ok(keep),
                             _ => Err(PipeError::from(
-                                "pipe/take_while predicate must return bool",
+                                "pipe/take-while predicate must return bool",
                             )),
                         }
                     }
@@ -1623,7 +1623,7 @@ fn lower_stage(
                     match eval_pure_func(&compiled, &func, std::slice::from_ref(elem), &lim, &st)? {
                         Value::Bool(keep) => Ok(keep),
                         _ => Err(PipeError::from(
-                            "pipe/take_while predicate must return bool",
+                            "pipe/take-while predicate must return bool",
                         )),
                     }
                 })
@@ -2059,15 +2059,15 @@ mod tests {
                  (let [iter_p (pipe/iterate 1 (fn [x] (+ x 1)))
                        evens (pipe/filter iter_p (fn [x] (= (% x 2) 0)))
                        mapped (pipe/map evens (fn [x] (* x factor)))
-                       fmap (pipe/filter_map mapped (fn [x] (if (> x 20) (some (+ x 1)) nil)))
-                       flat (pipe/flat_map fmap (fn [x] (pipe/from_list (cons x (cons (+ x 100) '())))))
+                       fmap (pipe/filter-map mapped (fn [x] (if (> x 20) (some (+ x 1)) nil)))
+                       flat (pipe/flat-map fmap (fn [x] (pipe/from-list (cons x (cons (+ x 100) '())))))
                        taken (pipe/take (pipe/drop flat 1) 4)
                        scanned (pipe/scan taken 0 (fn [acc x] (+ acc x)))
                        unfold_p (pipe/unfold [0 1] (fn [st]
                                   (let [[a b] st]
                                     (if (> a 20) nil (some [a [b (+ a b)]])))))
                        zipped (pipe/enumerate (pipe/zip scanned unfold_p))
-                       chunked (pipe/chunks_timeout (pipe/chunks zipped 2) 2 50)
+                       chunked (pipe/chunks-timeout (pipe/chunks zipped 2) 2 50)
                        batches (pipe/collect chunked)]
                    (fold (fn [outer acc1]
                            (+ acc1
@@ -2132,8 +2132,8 @@ mod tests {
             r#"(fn [^text topic ^int bonus]
                  (let [src (events topic)
                        enriched (pipe/map src (fn [x] (+ (enrich x) bonus)))
-                       bounded (pipe/take_while enriched (fn [x] (< x 50)))]
-                   (pipe/for_each bounded (fn [v] (record_sink v)))))"#,
+                       bounded (pipe/take-while enriched (fn [x] (< x 50)))]
+                   (pipe/for-each bounded (fn [v] (record_sink v)))))"#,
         )
         .expect("valid process_events");
 
@@ -2184,7 +2184,7 @@ mod tests {
         assert_eq!(res, Value::Int(3));
         assert_eq!(*recorded.lock().unwrap(), vec![15, 25, 35]);
         assert_eq!(journal.len(), 1);
-        assert_eq!(journal.entries()[0].command, "pipe/for_each");
+        assert_eq!(journal.entries()[0].command, "pipe/for-each");
     }
 
     #[tokio::test]
@@ -2364,9 +2364,9 @@ mod tests {
             r#"(fn [^int base]
                  (let [p1 (pipe/once base)
                        p2 (pipe/empty)
-                       p3 (pipe/from_list (cons (+ base 10) (cons (+ base 20) '())))
+                       p3 (pipe/from-list (cons (+ base 10) (cons (+ base 20) '())))
                        merged (pipe/merge (cons p1 (cons p2 (cons p3 '()))))
-                       timed (pipe/delay_by (pipe/timeout (pipe/debounce (pipe/throttle merged 1) 1) 200) 1)
+                       timed (pipe/delay-by (pipe/timeout (pipe/debounce (pipe/throttle merged 1) 1) 200) 1)
                        first_val (match (pipe/first merged) nil 0 (some v) v)
                        [sum cnt] (pipe/fold timed
                                                [0 0]
@@ -2439,7 +2439,7 @@ mod tests {
      {
         let (compiled, pipe) = collected_pipe(
             r#"(fn []
-                 (let [base (pipe/map (pipe/from_list '(1 2 3 4)) (fn [x] (+ x 1)))
+                 (let [base (pipe/map (pipe/from-list '(1 2 3 4)) (fn [x] (+ x 1)))
                        evens (pipe/filter base (fn [x] (= (% x 2) 0)))
                        tens (pipe/take (pipe/map base (fn [x] (* x 10))) 3)
                        more (pipe/map tens (fn [x] (+ x 1)))]
@@ -2516,7 +2516,7 @@ mod tests {
             r#"(fn []
                  (let [a (pipe/map (pipe/once 1) (fn [x] (+ x 1)))
                        b (pipe/map a (fn [x] (* x 10)))
-                       c (pipe/filter_map b (fn [x] (some (- x 3))))]
+                       c (pipe/filter-map b (fn [x] (some (- x 3))))]
                    (fold + 0 (pipe/collect (pipe/merge (cons a (cons b (cons c '()))))))))"#,
         );
         let PipeHead::Merge(inputs) = pipe.head() else {
@@ -2575,9 +2575,9 @@ mod tests {
     async fn fused_run_of_map_filter_and_filter_map_yields_the_unfused_elements() {
         let (compiled, pipe) = collected_pipe(
             r#"(fn []
-                 (let [tripled (pipe/map (pipe/from_list '(1 2 3 4 5 6)) (fn [x] (* x 3)))
+                 (let [tripled (pipe/map (pipe/from-list '(1 2 3 4 5 6)) (fn [x] (* x 3)))
                        evens (pipe/filter tripled (fn [x] (= (% x 2) 0)))
-                       big (pipe/filter_map evens (fn [x] (if (> x 6) (some (+ x 1)) nil)))
+                       big (pipe/filter-map evens (fn [x] (if (> x 6) (some (+ x 1)) nil)))
                        scaled (pipe/map big (fn [x] (* x 10)))]
                    (fold + 0 (pipe/collect scaled))))"#,
         );
@@ -2618,15 +2618,15 @@ mod tests {
     async fn a_lone_map_filter_or_filter_map_lowers_as_a_one_step_fused_run() {
         let cases = [
             (
-                "(pipe/map (pipe/from_list '(1 2 3)) (fn [x] (* x 10)))",
+                "(pipe/map (pipe/from-list '(1 2 3)) (fn [x] (* x 10)))",
                 ints([10, 20, 30]),
             ),
             (
-                "(pipe/filter (pipe/from_list '(1 2 3)) (fn [x] (> x 1)))",
+                "(pipe/filter (pipe/from-list '(1 2 3)) (fn [x] (> x 1)))",
                 ints([2, 3]),
             ),
             (
-                "(pipe/filter_map (pipe/from_list '(1 2 3)) (fn [x] (if (> x 2) (some (* x 7)) nil)))",
+                "(pipe/filter-map (pipe/from-list '(1 2 3)) (fn [x] (if (> x 2) (some (* x 7)) nil)))",
                 ints([21]),
             ),
         ];
@@ -2668,10 +2668,10 @@ mod tests {
     async fn fused_run_is_split_by_scan_and_take_into_two_fused_operators() {
         let (compiled, pipe) = collected_pipe(
             r#"(fn []
-                 (let [front (pipe/filter (pipe/map (pipe/from_list '(1 2 3 4)) (fn [x] (+ x 1)))
+                 (let [front (pipe/filter (pipe/map (pipe/from-list '(1 2 3 4)) (fn [x] (+ x 1)))
                                           (fn [x] (> x 2)))
                        sums (pipe/take (pipe/scan front 0 (fn [acc x] (+ acc x))) 2)
-                       back (pipe/filter_map (pipe/map sums (fn [x] (* x 2)))
+                       back (pipe/filter-map (pipe/map sums (fn [x] (* x 2)))
                                              (fn [x] (some (+ x 1))))]
                    (fold + 0 (pipe/collect back))))"#,
         );
@@ -2755,7 +2755,7 @@ mod tests {
             .spawn(|| {
                 let (compiled, seed) = collected_pipe(
                     r#"(fn []
-                         (fold + 0 (pipe/collect (pipe/filter (pipe/map (pipe/from_list '(0 1 2 3 4 5 6 7 8 9))
+                         (fold + 0 (pipe/collect (pipe/filter (pipe/map (pipe/from-list '(0 1 2 3 4 5 6 7 8 9))
                                                                  (fn [x] (+ x 1)))
                                                        (fn [x] (< x 5005))))))"#,
                 );
@@ -3300,7 +3300,7 @@ mod tests {
                 &dialect,
                 "effectful_pipe",
                 r#"(fn []
-                     (let [p (-> (pipe/from_list '(1 2 3 4))
+                     (let [p (-> (pipe/from-list '(1 2 3 4))
                                  (pipe/map (fn [x] (+ x 1)))
                                  (pipe/filter (fn [x] (> x 1)))
                                  (pipe/filter (fn [x] (keep? x)))
@@ -3367,7 +3367,7 @@ mod tests {
                 (recover
                   (fold + 0
                     (pipe/collect
-                      (pipe/map (pipe/from_list '(1 2 3))
+                      (pipe/map (pipe/from-list '(1 2 3))
                         (fn [x]
                           (if (= x 2)
                             (fail (StageErr/BadItem x))
@@ -3418,7 +3418,7 @@ mod tests {
             (def run
               (fn []
                 (pipe/collect
-                  (pipe/map (pipe/from_list '(1 2 3))
+                  (pipe/map (pipe/from-list '(1 2 3))
                     (fn [x]
                       (if (= x 2)
                         (fail (StageErr/BadItem x))
@@ -3476,7 +3476,7 @@ mod tests {
                 (let [_ (pause n)]
                   (recover
                     (pipe/count
-                      (pipe/map (pipe/from_list '(1))
+                      (pipe/map (pipe/from-list '(1))
                         (fn [_] (fail (BranchErr/Left n)))))
                     (BranchErr/Left k) (+ 1000 k)
                     (BranchErr/Right k) (+ 9000 k)))))
@@ -3485,14 +3485,14 @@ mod tests {
                 (let [_ (pause n)]
                   (recover
                     (pipe/count
-                      (pipe/map (pipe/from_list '(1))
+                      (pipe/map (pipe/from-list '(1))
                         (fn [_] (fail (BranchErr/Right n)))))
                     (BranchErr/Left k) (+ 9000 k)
                     (BranchErr/Right k) (+ 2000 k)))))
             (def run
               (fn []
-                (let [left (pipe/map (pipe/from_list '(1 2 3)) fail_left)
-                      right (pipe/map (pipe/from_list '(4 5 6)) fail_right)]
+                (let [left (pipe/map (pipe/from-list '(1 2 3)) fail_left)
+                      right (pipe/map (pipe/from-list '(4 5 6)) fail_right)]
                   (pipe/collect (pipe/merge (cons left (cons right '())))))))
             "#,
         )
@@ -3612,7 +3612,7 @@ mod tests {
                      (let [big (fn [x]
                                  (let [s "0123456789abcdef0123456789abcdef"]
                                    (str s (str s (str s s)))))]
-                       (pipe/collect (pipe/map (pipe/from_list '(1 2 3)) big))))"#,
+                       (pipe/collect (pipe/map (pipe/from-list '(1 2 3)) big))))"#,
             )
             .expect("vm_oom declares"),
         );
@@ -3647,7 +3647,7 @@ mod tests {
                      (let [mk (fn [_] "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
                        (pipe/collect
                          (pipe/chunks
-                           (pipe/map (pipe/from_list '(1 2 3 4 5 6 7 8)) mk)
+                           (pipe/map (pipe/from-list '(1 2 3 4 5 6 7 8)) mk)
                            4))))"#,
             )
             .expect("chunks_collect_budget declares"),
@@ -3697,7 +3697,7 @@ mod tests {
                 r#"(fn []
                      (let [mk (fn [_] "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")]
                        (pipe/collect
-                         (pipe/map (pipe/from_list '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) mk))))"#,
+                         (pipe/map (pipe/from-list '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16)) mk))))"#,
             )
             .expect("max_mem_pipe_wide declares"),
         );
@@ -3939,7 +3939,7 @@ mod tests {
             "io_sub_journal_budget",
             r#"(fn []
                  (pipe/count
-                   (pipe/map (pipe/from_list '(1))
+                   (pipe/map (pipe/from-list '(1))
                      (fn [_]
                        (let [_ (blob) _ (blob) _ (blob) _ (blob)
                              _ (blob) _ (blob) _ (blob) _ (blob)]
@@ -4045,7 +4045,7 @@ mod tests {
                 "io_sub_journal_err",
                 r#"(fn []
                      (pipe/count
-                       (pipe/map (pipe/from_list '(1))
+                       (pipe/map (pipe/from-list '(1))
                          (fn [_] (let [_ (fail_cmd)] 1)))))"#,
             )
             .expect("declares"),
@@ -4258,7 +4258,7 @@ mod shared_budget {
                      (let [mk (fn [_]
                                 (let [s "0123456789abcdef0123456789abcdef"]
                                   (str s (str s (str s (str s s))))))]
-                       (pipe/count (pipe/map (pipe/from_list '(1 2 3 4)) mk))))"#,
+                       (pipe/count (pipe/map (pipe/from-list '(1 2 3 4)) mk))))"#,
             )
             .expect("declares"),
         );
@@ -4330,7 +4330,7 @@ mod shared_budget {
     async fn chunks_timeout_operator_enforces_shared_budget_and_releases() {
         let (f, terminal) = step_to_terminal(
             "chunks_timeout_budget",
-            r#"(fn [] (pipe/count (pipe/chunks_timeout (items) 8 5000)))"#,
+            r#"(fn [] (pipe/count (pipe/chunks-timeout (items) 8 5000)))"#,
         );
         let registry = items_registry(16, 128);
 
@@ -4398,10 +4398,10 @@ mod shared_budget {
             "flat_map_budget",
             r#"(fn []
                  (pipe/count
-                   (pipe/flat_map (items)
+                   (pipe/flat-map (items)
                      (fn [x]
                        (pipe/chunks
-                         (pipe/from_list (cons x (cons x (cons x (cons x (cons x (cons x '())))))))
+                         (pipe/from-list (cons x (cons x (cons x (cons x (cons x (cons x '())))))))
                          6)))))"#,
         );
         let registry = items_registry(4, 128);
@@ -4557,7 +4557,7 @@ mod shared_budget {
             "io_sub_journal_lifecycle",
             r#"(fn []
                  (pipe/count
-                   (pipe/map (pipe/from_list '(1))
+                   (pipe/map (pipe/from-list '(1))
                      (fn [_]
                        (let [_ (blob) _ (blob) _ (blob) _ (hang)]
                          1)))))"#,

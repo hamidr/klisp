@@ -67,25 +67,25 @@ fn given_core_language_collections_and_tuples_when_persisted_then_artifact_and_e
         scale (fn [x] (+ x adjusted))
         tri (scale 10)
         base (assoc {"b" 10 "a" 20} "c" 30 "a" 25)
-        extra (from_entries '(["d" 40] ["b" 15] ["e" 50]))
+        extra (from-entries '(["d" 40] ["b" 15] ["e" 50]))
         merged (merge base extra {"f" 60})
         pruned (dissoc merged "e" "missing")
         bumped (update pruned "b" (fn [v] (+ v tri)))
         untouched (update bumped "absent" (fn [v] (+ v 999)))
-        with_default (update_or untouched "g" 5 (fn [v] (* v 2)))
+        with_default (update-or untouched "g" 5 (fn [v] (* v 2)))
         key_order (fold (fn [k acc] (if (= acc "") k (str acc "," k))) "" (keys with_default))
         val_sum (fold (fn [v acc] (+ acc v)) 0 (vals with_default))
         entry_sum (fold (fn [p acc] (+ acc (snd p))) 0 (entries with_default))
-        s1 (set/conj (set/from_list '("x" "a" "b" "a")) "c")
+        s1 (set/conj (set/from-list '("x" "a" "b" "a")) "c")
         s2 (set/disj (set/union s1 #{"d" "e"}) "x")
         s_inter (set/intersection s2 #{"b" "d" "z"})
         s_diff (set/difference s2 s_inter)
-        set_order (fold (fn [k acc] (if (= acc "") k (str acc "," k))) "" (set/to_list s_diff))
+        set_order (fold (fn [k acc] (if (= acc "") k (str acc "," k))) "" (set/to-list s_diff))
         probe_val (match (get with_default key)
                     nil -1
                     (some v) v)
-        has_probe (if (has_key with_default key) "yes" "no")
-        checks (if (and (= (map_len with_default) 6)
+        has_probe (if (has-key with_default key) "yes" "no")
+        checks (if (and (= (map-len with_default) 6)
                         (= (set/len s_inter) 2)
                         (= val_sum entry_sum))
                  "ok"
@@ -193,11 +193,11 @@ fn given_host_dsl_embedding_when_scanned_inspected_and_expanded_then_macros_comp
                           (get member)
                           add_bonus
                           double_opt)
-        adjusted (when_let [s score_opt]
+        adjusted (when-let [s score_opt]
                    (-> s
                        (+ 5)
                        (as-> n (- n 1))))]
-    (if_let [v adjusted]
+    (if-let [v adjusted]
       (->> (cons v '(10 20))
            (map (fn [x] (+ x 1)))
            (fold (fn [x acc] (+ acc x)) 0))
@@ -218,7 +218,7 @@ fn given_host_dsl_embedding_when_scanned_inspected_and_expanded_then_macros_comp
 
     let expanded_src = compiled.expanded();
     for macro_name in [
-        "->", "->>", "as->", "some->", "some->>", "if_let", "when_let",
+        "->", "->>", "as->", "some->", "some->>", "if-let", "when-let",
     ] {
         assert!(
             !expanded_src.contains(macro_name),
@@ -265,7 +265,7 @@ fn given_fs_loaded_module_graph_with_defn_when_forbid_user_macros_enabled_then_c
 
 (defn score_lookup ^int [^text key ^int fallback]
   (let [scores (assoc {"alpha" 10} "beta" 25 "gamma" 40)]
-    (if_let [v (get scores key)]
+    (if-let [v (get scores key)]
       v
       fallback)))
 "##;
@@ -359,15 +359,15 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
   (let [cart (-> {"apple" 10 "pear" 20}
                  (assoc "plum" 30))
         m1 (update cart "apple" (fn [v] (+ v (fetch_delta "apple"))))
-        m2 (update_or m1 item 5 (fn [v] (+ v (fetch_delta item))))
+        m2 (update-or m1 item 5 (fn [v] (+ v (fetch_delta item))))
         bonus (recover (fetch_bonus item) _ 3)]
-    (if_let [total (some-> (get m2 item)
+    (if-let [total (some-> (get m2 item)
                            (add_apple m2 bonus))]
       total
       -1)))
 
 (defn add_apple [v m bonus]
-  (some (+ (+ v (get_or m "apple" 0)) bonus)))
+  (some (+ (+ v (get-or m "apple" 0)) bonus)))
 
 (defn fetch_both [^text a ^text b]
   (+ (fetch_delta a) (fetch_delta b)))
@@ -496,7 +496,7 @@ fn given_pipe_blueprint_with_prelude_threading_when_stepped_then_fused_stages_an
         labels (assoc {"a" "alpha"} "b" "beta" "c" "gamma")]
     (-> (events)
         (pipe/filter (fn [k] (contains allowed k)))
-        (pipe/map (fn [k] (get_or labels k "unknown")))
+        (pipe/map (fn [k] (get-or labels k "unknown")))
         (pipe/take 10)
         pipe/count)))"##;
 

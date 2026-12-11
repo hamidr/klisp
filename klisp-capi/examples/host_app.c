@@ -37,7 +37,7 @@ static const char HOST_MODULE_SOURCE[] =
     "          (pred [^int amount ^bool vip]\n"
     "            (let [tags (private_tag_list \"order\" \"checked\")\n"
     "                  net  (apply_vip_discount amount vip)]\n"
-    "              (and (not (is_nil (car tags)))\n"
+    "              (and (not (is-nil (car tags)))\n"
     "                   (<= net 500)))))\n"
     "\n"
     "        (def compute_net_total\n"

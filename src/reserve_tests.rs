@@ -256,8 +256,8 @@ mod module_reservations {
             let dialect = reserving_is().with_core_prelude();
             for source in [
                 "(def f (fn ^int [^int x] (as-> x is (+ is 1))))",
-                "(def f (fn [o] (if_let [is o] is 0)))",
-                "(def f (fn [o] (when_let [is o] is)))",
+                "(def f (fn [o] (if-let [is o] is 0)))",
+                "(def f (fn [o] (when-let [is o] is)))",
             ] {
                 assert_refused(&dialect, source, 1);
             }
@@ -519,8 +519,8 @@ mod declaration_reservations {
             let dialect = reserving_is().with_core_prelude();
             for source in [
                 "(fn ^int [^int x] (as-> x is (+ is 1)))",
-                "(fn [o] (if_let [is o] is 0))",
-                "(fn [o] (when_let [is o] is))",
+                "(fn [o] (if-let [is o] is 0))",
+                "(fn [o] (when-let [is o] is))",
             ] {
                 assert_refused(&dialect, source, 1);
             }

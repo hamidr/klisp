@@ -64,7 +64,7 @@ pub mod app {
           (pred [^int amount ^bool vip]
             (let [tags (private_tag_list "order" "checked")
                   net  (apply_vip_discount amount vip)]
-              (and (not (is_nil (car tags)))
+              (and (not (is-nil (car tags)))
                    (<= net 500)))))
 
         (def compute_net_total

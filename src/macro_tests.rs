@@ -154,7 +154,7 @@ fn expanded_preserves_all_literals_and_hints() {
 (defsyntax tag_score
   ([?s]
    (cond (>= ?s 90.0) (str "a\"b\\c\nd\te")
-         (>= ?s 0.0)  (get_or {1 "one" 2 "two"} 1 "other")
+         (>= ?s 0.0)  (get-or {1 "one" 2 "two"} 1 "other")
          :else        (if (contains #{"x" "y"} "x")
                         (str (map (fn [c] (if (= c \space) \- c)) (chars "a b")))
                         "z"))))
@@ -572,12 +572,12 @@ fn standard_prelude_new_macros_expanded_round_trip() {
         ),
         (
             "rt_if_let",
-            "(fn [^bool ok] (if_let [n (if ok (some 7) nil)] (+ n 1) 0))",
+            "(fn [^bool ok] (if-let [n (if ok (some 7) nil)] (+ n 1) 0))",
             vec![vec![Value::Bool(true)], vec![Value::Bool(false)]],
         ),
         (
             "rt_when_let",
-            "(fn [^bool ok] (when_let [n (if ok (some 7) nil)] (* n 2)))",
+            "(fn [^bool ok] (when-let [n (if ok (some 7) nil)] (* n 2)))",
             vec![vec![Value::Bool(true)], vec![Value::Bool(false)]],
         ),
     ];
@@ -586,7 +586,7 @@ fn standard_prelude_new_macros_expanded_round_trip() {
         let orig = declared(&with_std, name, src);
         let expanded = orig.expanded();
         for macro_name in [
-            "->", "->>", "as->", "some->", "some->>", "if_let", "when_let", "defn",
+            "->", "->>", "as->", "some->", "some->>", "if-let", "when-let", "defn",
         ] {
             assert!(
                 !expanded.contains(macro_name),
@@ -611,7 +611,7 @@ fn standard_prelude_new_macros_expanded_round_trip() {
         let mod_src = r#"
 (defn pipeline ^int [^int x]
   (let [inc_opt (fn [a] (some (+ a 1)))]
-    (if_let [n (when_let [y (some-> (some x) inc_opt)]
+    (if-let [n (when-let [y (some-> (some x) inc_opt)]
                  (-> y (* 2)))]
       n
       0)))
@@ -776,7 +776,7 @@ fn core_prelude_exposes_only_pure_body_macros() {
     let f = declared(
         &dialect,
         "pipe_opt",
-        "(fn [x] (if_let [v (some-> (if (> x 0) (some x) nil) ((fn [n] (some (+ n 1)))))] (-> v (* 2)) 0))",
+        "(fn [x] (if-let [v (some-> (if (> x 0) (some x) nil) ((fn [n] (some (+ n 1)))))] (-> v (* 2)) 0))",
     );
     assert_eq!(
         f.call(&[Value::Int(4)], &limits).result.unwrap(),
@@ -974,7 +974,7 @@ fn given_caller_let_shadowing_some_let_and_plus_when_calling_standard_prelude_ma
     let f_when = declared(
         &dialect,
         "f_when",
-        "(fn [opt] (let [some (fn [x] 999) let 0 + (fn [a b] 0)] (when_let [v opt] (add_ten v))))",
+        "(fn [opt] (let [some (fn [x] 999) let 0 + (fn [a b] 0)] (when-let [v opt] (add_ten v))))",
     );
     assert_eq!(
         f_when
@@ -991,7 +991,7 @@ fn given_caller_let_shadowing_some_let_and_plus_when_calling_standard_prelude_ma
     let f_if = declared(
         &dialect,
         "f_if",
-        "(fn [opt] (let [some (fn [x] 999) let 0 + (fn [a b] 0)] (if_let [v opt] (add_ten v) 0)))",
+        "(fn [opt] (let [some (fn [x] 999) let 0 + (fn [a b] 0)] (if-let [v opt] (add_ten v) 0)))",
     );
     assert_eq!(
         f_if.call(&[Value::some(Value::Int(5))], &limits)
@@ -1046,10 +1046,10 @@ fn given_module_def_shadowing_some_and_plus_when_calling_standard_prelude_macros
 (def + (fn [a b] 0))
 
 (defn use_when [opt]
-  (when_let [v opt] (add_ten v)))
+  (when-let [v opt] (add_ten v)))
 
 (defn use_if [opt]
-  (if_let [v opt] (add_ten v) -1))
+  (if-let [v opt] (add_ten v) -1))
 
 (defn use_as [x]
   (as-> x n (add_ten n) (add_ten n)))
@@ -1808,12 +1808,12 @@ fn given_keyword_map_with_rest_when_extra_keys_present_then_captures_unmatched_i
 #[test]
 fn given_keyword_map_with_opt_and_rest_when_matched_then_binds_opt_default_and_rest() {
     let source = r#"
-(defsyntax map_len
+(defsyntax map-len
   ([{}] 0)
   ([{?k1 ?v1}] 1)
   ([{?k1 ?v1 ?k2 ?v2}] 2))
 (defsyntax cfg
-  ([{:a ?a :b (syntax/opt ?b 100) & ?rest}] [?a ?b (map_len ?rest)]))
+  ([{:a ?a :b (syntax/opt ?b 100) & ?rest}] [?a ?b (map-len ?rest)]))
 (fn []
   [(cfg {:a 1})
    (cfg {:b 2 :a 1})
@@ -1915,14 +1915,14 @@ fn given_duplicate_keyword_in_input_map_when_matching_rest_map_pattern_then_matc
 #[test]
 fn given_rest_map_pattern_inside_ellipsis_repeat_when_expanded_then_collects_rest_maps() {
     let source = r#"
-(defsyntax map_len
+(defsyntax map-len
   ([{}] 0)
   ([{?k1 ?v1}] 1)
   ([{?k1 ?v1 ?k2 ?v2}] 2))
 (defsyntax rest_counts
-  ([{:a ?a & ?rest} ...] [(+ ?a (map_len ?rest)) ...]))
+  ([{:a ?a & ?rest} ...] [(+ ?a (map-len ?rest)) ...]))
 (defsyntax rest_counts_with_zero
-  ([{:a ?a & ?rest} ...] [0 0 (+ ?a (map_len ?rest)) ...]))
+  ([{:a ?a & ?rest} ...] [0 0 (+ ?a (map-len ?rest)) ...]))
 (fn []
   [(rest_counts {:a 1} {:b 2 :a 10 :c 3} {:a 100 :d 4})
    (rest_counts_with_zero)

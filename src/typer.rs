@@ -4651,7 +4651,7 @@ impl Checker<'_, '_, '_> {
                 let term_eff = self.infer.arena.intern_effect_row(ArenaEffectRow {
                     io: true,
                     io_origin: Some(EffectOrigin {
-                        call: Arc::from("pipe/for_each"),
+                        call: Arc::from("pipe/for-each"),
                         pos,
                     }),
                     fails: Vec::new(),
@@ -5328,7 +5328,7 @@ impl Checker<'_, '_, '_> {
                     self.infer
                         .arena
                         .intern_effect_row(ArenaEffectRow::io(Some(EffectOrigin {
-                            call: Arc::from("pipe/for_each"),
+                            call: Arc::from("pipe/for-each"),
                             pos,
                         })));
                 let merged1 = self.union_effects(io_eff, p_eff, pos)?;

@@ -573,7 +573,7 @@ typedef int32_t klisp_value_kind;
 #define KLISP_PIPE_HEAD_KIND_INVALID 0
 
 /**
- * `(pipe/from_list xs)`: read items with `klisp_pipe_get_head_list_length` and `_item`.
+ * `(pipe/from-list xs)`: read items with `klisp_pipe_get_head_list_length` and `_item`.
  */
 #define KLISP_PIPE_HEAD_KIND_FROM_LIST 1
 
@@ -633,12 +633,12 @@ typedef int32_t klisp_value_kind;
 #define KLISP_PIPE_STAGE_KIND_FILTER 2
 
 /**
- * `(pipe/filter_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ * `(pipe/filter-map p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_FILTER_MAP 3
 
 /**
- * `(pipe/flat_map p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ * `(pipe/flat-map p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_FLAT_MAP 4
 
@@ -658,7 +658,7 @@ typedef int32_t klisp_value_kind;
 #define KLISP_PIPE_STAGE_KIND_DROP 7
 
 /**
- * `(pipe/take_while p f)`: read `f` with `klisp_pipe_get_stage_func`.
+ * `(pipe/take-while p f)`: read `f` with `klisp_pipe_get_stage_func`.
  */
 #define KLISP_PIPE_STAGE_KIND_TAKE_WHILE 8
 
@@ -673,7 +673,7 @@ typedef int32_t klisp_value_kind;
 #define KLISP_PIPE_STAGE_KIND_ENUMERATE 10
 
 /**
- * `(pipe/chunks_timeout p size timeout_ms)`: read `size` with `klisp_pipe_get_stage_int` and `timeout_ms` with `klisp_pipe_get_stage_timeout_ms`.
+ * `(pipe/chunks-timeout p size timeout_ms)`: read `size` with `klisp_pipe_get_stage_int` and `timeout_ms` with `klisp_pipe_get_stage_timeout_ms`.
  */
 #define KLISP_PIPE_STAGE_KIND_CHUNKS_TIMEOUT 11
 
@@ -693,7 +693,7 @@ typedef int32_t klisp_value_kind;
 #define KLISP_PIPE_STAGE_KIND_TIMEOUT 14
 
 /**
- * `(pipe/delay_by p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
+ * `(pipe/delay-by p ms)`: read `ms` with `klisp_pipe_get_stage_int`.
  */
 #define KLISP_PIPE_STAGE_KIND_DELAY_BY 15
 
@@ -728,7 +728,7 @@ typedef int32_t klisp_value_kind;
 #define KLISP_PIPE_TERMINAL_KIND_COUNT 4
 
 /**
- * `(pipe/for_each pipe action)`: read `pipe` and `action`.
+ * `(pipe/for-each pipe action)`: read `pipe` and `action`.
  */
 #define KLISP_PIPE_TERMINAL_KIND_FOR_EACH 5
 
@@ -1534,7 +1534,7 @@ klisp_status klisp_dialect_builder_add_prelude(klisp_dialect_builder *builder,
 
 /**
  * Adds klisp's core prelude (`->`, `->>`, `as->`, `some->`, `some->>`,
- * `if_let`, `when_let`, `do`, `or-fail`, `try-opt`), as
+ * `if-let`, `when-let`, `do`, `or-fail`, `try-opt`), as
  * `Dialect::with_core_prelude` does.
  *
  * # Safety

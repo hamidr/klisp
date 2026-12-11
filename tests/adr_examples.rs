@@ -41,13 +41,13 @@ const DASHIFY: &str = r"(fn [s]
   (str (map (fn [c] (if (= c \space) \- c)) (chars s))))";
 
 const RATIO: &str = "(fn ^float [^int a ^int b]
-  (/ (to_float a) (to_float b)))";
+  (/ (to-float a) (to-float b)))";
 
 const NICK: &str = r#"(fn [first last]
   (if (= last "") nil (str first "." last)))"#;
 
 const GRADE: &str = r#"(fn [score]
-  (get_or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))"#;
+  (get-or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))"#;
 
 const STOPWORD: &str = r##"(fn ^bool [w]
   (contains #{"a" "an" "the"} w))"##;
@@ -238,7 +238,7 @@ fn given_a_type_error_in_a_branch_when_declared_then_it_is_refused() {
 
 #[test]
 fn given_a_map_keyed_by_a_list_when_declared_then_it_is_refused() {
-    let text = refused("m", "(fn [x] (get_or {(chars x) 1} (chars x) 0))");
+    let text = refused("m", "(fn [x] (get-or {(chars x) 1} (chars x) 0))");
     assert!(
         text.contains("map keys must be int, text, bool or char"),
         "{text}"
@@ -253,8 +253,8 @@ fn given_nil_where_a_plain_value_is_required_when_declared_then_it_is_refused() 
 
 #[test]
 fn given_clojure_spellings_when_declared_then_the_klisp_name_is_offered() {
-    assert!(refused("c", "(fn [x] (to-float x))").contains("did you mean `to_float`"));
-    assert!(refused("c", "(fn [x] (nil? x))").contains("did you mean `is_nil`"));
+    assert!(refused("c", "(fn [x] (to_float x))").contains("did you mean `to-float`"));
+    assert!(refused("c", "(fn [x] (nil? x))").contains("did you mean `is-nil`"));
     assert!(refused("c", "(defn c [x] x)").contains("declare a function with `(fn [params] body)`"));
 }
 

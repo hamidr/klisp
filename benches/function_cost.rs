@@ -43,7 +43,7 @@ const TWENTY_LINES: &str = r#"(fn [score age name]
                     :else         0)
         total (+ base bonus)
         label (str band "-" name)
-        grade (get_or {90 "A" 80 "B" 70 "C" 60 "D"}
+        grade (get-or {90 "A" 80 "B" 70 "C" 60 "D"}
                       (* 10 (/ score 10))
                       "F")
         flag  (contains #{"gold" "silver"} band)]
@@ -162,7 +162,7 @@ const ORDER_MODULE: &str = r##"
 (def even_items (fn [xs] (match xs '() true (cons _ t) (odd_items t))))
 (def odd_items (fn [xs] (match xs '() false (cons _ t) (even_items t))))
 (def parity (fn ^text [^Order o] (if (even_items (:items o)) "even" "odd")))
-(def orders_for (fn [^Ledger l name] (get_or l name '())))
+(def orders_for (fn [^Ledger l name] (get-or l name '())))
 (def big_orders (fn [os min]
   (filter (fn [o] (> (:cents (order_total o)) min)) os)))
 (def ledger_cents (fn ^int [^Ledger l name]

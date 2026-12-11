@@ -605,7 +605,7 @@ mod tests {
     {
         let mut repl = new_repl();
         repl.line(":cmd lookup [text] -> int?");
-        repl.line(r#":def check (fn [k] (is_nil (lookup k)))"#);
+        repl.line(r#":def check (fn [k] (is-nil (lookup k)))"#);
         repl.line(r#"check "a""#);
         assert!(repl.pending_command_summary().is_some());
         repl.line(r#":reply "wrong""#);

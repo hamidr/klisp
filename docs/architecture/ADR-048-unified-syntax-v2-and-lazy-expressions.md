@@ -247,7 +247,7 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 
 ## Tasks
 
-- [ ] T1 Bump `ARTIFACT_VERSION` to `4` (`src/artifact.rs`), rename all `snake_case` builtins (`src/builtins.rs`), `PipeStage::tag()` EDN tags (`src/value.rs`), and prelude macros (`if-let`, `when-let` in `prelude/core.klisp` and `prelude/standard.klisp`) to `kebab-case`, and update affected tests/specs
+- [x] T1 Bump `ARTIFACT_VERSION` to `4` (`src/artifact.rs`), rename all `snake_case` builtins (`src/builtins.rs`), `PipeStage::tag()` EDN tags (`src/value.rs`), and prelude macros (`if-let`, `when-let` in `prelude/core.klisp` and `prelude/standard.klisp`) to `kebab-case`, and update affected tests/specs
 - [ ] T2 Remove `partial` (`ADR-017`) and `#fn` (`ADR-044`), and unify inline `^` type annotations with `defsig` (function types, effect rows, rigid `fn`-scoped lowercase type variables) across `src/lower.rs`, `src/typer.rs`, and tests/specs (after: T1)
 - [ ] T3 Make `{:k v}` and bare `{}` structural records exclusively across expressions, `BoundaryType::Record`, `BoundaryType::OpenRecord`, `CommandType::any_record()`, and `klisp-capi`; add `(hmap k v ...)` / `(hmap)` for maps and reject legacy `{"a" 1}` map literals (after: T2)
 - [ ] T4 Switch lists to `[...]` / `[]`, list patterns to `[]` / `[p1 ... pn]` / `[p1 ... pn & rest]` (desugaring to `PatNode::Cons` / `EmptyList`), tuples to `(tuple ...)` exprs/patterns and `^(tuple ...)` types with `:as` destructuring, drop `'(...)` in `syntax/meta` and `QuotedList` in `src/macros.rs`, and migrate specs/tests (after: T3)

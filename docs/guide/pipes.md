@@ -16,18 +16,18 @@ resource limits.
 - Host sources registered via `Dialect::pipe_source(CommandSig)` (parameters
   may use `CommandType::OpenRecord` / `CommandType::any_record()`; stream
   element return types must remain closed)
-- Pure constructors: `pipe/from_list`, `pipe/empty`, `pipe/once`,
+- Pure constructors: `pipe/from-list`, `pipe/empty`, `pipe/once`,
   `pipe/iterate`, `pipe/unfold`
 
 ### Operators
 
-- Element transforms: `pipe/map`, `pipe/filter`, `pipe/filter_map`,
-  `pipe/flat_map`, `pipe/scan`, `pipe/enumerate`
-- Slicing and batching: `pipe/take`, `pipe/drop`, `pipe/take_while`,
-  `pipe/chunks`, `pipe/chunks_timeout`
+- Element transforms: `pipe/map`, `pipe/filter`, `pipe/filter-map`,
+  `pipe/flat-map`, `pipe/scan`, `pipe/enumerate`
+- Slicing and batching: `pipe/take`, `pipe/drop`, `pipe/take-while`,
+  `pipe/chunks`, `pipe/chunks-timeout`
 - Combining streams: `pipe/merge`, `pipe/zip`
 - Time-based stages: `pipe/throttle`,
-  `pipe/debounce`, `pipe/timeout`, `pipe/delay_by`
+  `pipe/debounce`, `pipe/timeout`, `pipe/delay-by`
 
 ### Terminals
 
@@ -37,17 +37,17 @@ Terminals perform the `io` effect and yield `StepResult::Pipe` when driven:
 - `pipe/collect`
 - `pipe/first`
 - `pipe/count`
-- `pipe/for_each`
+- `pipe/for-each`
 
 ## Effectful stages, fusion, and recoverable stage failures
 
-Every stage callback (`pipe/map`, `pipe/filter`, `pipe/filter_map`,
-`pipe/flat_map`, `pipe/scan`, `pipe/take_while`, and so on) may perform `io`
+Every stage callback (`pipe/map`, `pipe/filter`, `pipe/filter-map`,
+`pipe/flat-map`, `pipe/scan`, `pipe/take-while`, and so on) may perform `io`
 and `fail`. The stream driver picks the execution path from the callback's
 inferred effect row:
 
 - **Pure stages (empty effect row)**: adjacent stateless stages (`map`,
-  `filter`, `filter_map`) fuse into a single per-element pass via
+  `filter`, `filter-map`) fuse into a single per-element pass via
   `FusableStage` and execute through `CompiledFn::apply_func`.
 - **Effectful stages (non-empty effect row)**: stages whose callbacks perform
   `io` or `fail` run sequentially through `CompiledFn::step_func`, with host
@@ -70,7 +70,7 @@ klisp callbacks per element under explicit fuel, depth, and memory limits.
 
 (defn double_positive [xs]
   (pipe/collect
-    (pipe/map (pipe/from_list xs)
+    (pipe/map (pipe/from-list xs)
               (fn [x]
                 (if (< x 0)
                   (fail ItemErr/Negative)
@@ -113,7 +113,7 @@ blueprints onto `lazyflow` 0.15 `Pipe<Value>` streams on Tokio:
 
 `PipeLimits::with_budget(Arc<dyn Budget + Send + Sync>)` wires a single host
 memory budget end to end across `lazyflow` 0.15 buffering operators (`chunks`,
-`chunks_timeout`, `zip`, `flat_map`, `merge`, `collect`), per-element VM
+`chunks-timeout`, `zip`, `flat-map`, `merge`, `collect`), per-element VM
 allocations, `pipe/fold` and `pipe/scan` accumulators, and effectful
 `eval_io_func` sub-journals. Multiple concurrent pipes can share the same
 atomic `Budget` handle to enforce one live host arena cap, with all charged

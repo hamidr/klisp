@@ -33,7 +33,7 @@ fn given_a_standard_dialect_when_checked_then_builtins_special_forms_and_prelude
 {
     let report = checked(&fresh_dir("names"));
     for name in [
-        "car", "set/conj", "fail", "if", "match", "deftype", "->", "if_let", "defn",
+        "car", "set/conj", "fail", "if", "match", "deftype", "->", "if-let", "defn",
     ] {
         assert!(report.names.contains(name), "{name} missing");
     }

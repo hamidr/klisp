@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-const ARTIFACT_VERSION: i64 = 3;
+const ARTIFACT_VERSION: i64 = 4;
 const CACHE_VERSION: i64 = 2;
 
 /// Error returned when decoding a serialized bytecode artifact or [`IoCache`] snapshot.
@@ -5614,7 +5614,7 @@ mod record_artifact_tests {
             "(fn [^int x] (let [s (math/scale x) w (db/write s)] (pipe/collect (events/nums w))))";
         let orig = crate::declare_with(&dialect, "workflow", src).expect("declare workflow");
         let artifact = orig.to_artifact_text();
-        let stale = artifact.replacen("{:version 3 ", "{:version 99 ", 1);
+        let stale = artifact.replacen("{:version 4 ", "{:version 99 ", 1);
 
         assert_eq!(
             CompiledFn::from_artifact_text_with_dialect(&dialect, &stale).unwrap_err(),
@@ -5655,7 +5655,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 3 ", "{:version 99 ", 1);
+            .replacen("{:version 4 ", "{:version 99 ", 1);
 
         let no_cmd = Dialect::new()
             .pipe_source(dialect.pipe_sources()[0].clone())
@@ -5705,7 +5705,7 @@ mod record_artifact_tests {
         let stale = crate::declare_with(&dialect, "workflow", src)
             .expect("declare")
             .to_artifact_text()
-            .replacen("{:version 3 ", "{:version 99 ", 1);
+            .replacen("{:version 4 ", "{:version 99 ", 1);
 
         let wrong_cmd = CommandSig::new(
             "db/write",
@@ -5779,7 +5779,7 @@ mod record_artifact_tests {
         let orig = crate::declare("inc", "(fn [^int x] (+ x 1))").expect("declare");
         let drifted = orig
             .to_artifact_text()
-            .replacen("{:version 3 ", "{:version 99 ", 1)
+            .replacen("{:version 4 ", "{:version 99 ", 1)
             .replacen(":ret \"int\"", ":ret \"text\"", 1);
 
         let err = recompile_artifact(&Dialect::new(), "inc", &drifted).unwrap_err();
@@ -5807,7 +5807,7 @@ mod record_artifact_tests {
             .expect("declare open-record trigger");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 3 ", "{:version 99 ", 1);
+            .replacen("{:version 4 ", "{:version 99 ", 1);
 
         let recompiled = recompile_artifact(&Dialect::new(), "trigger", &stale)
             .expect("recompile_artifact must unify stored OpenRecord base fields automatically");
@@ -5840,7 +5840,7 @@ mod record_artifact_tests {
             .expect("declare with old prelude");
         let stale = orig
             .to_artifact_text()
-            .replacen("{:version 3 ", "{:version 99 ", 1);
+            .replacen("{:version 4 ", "{:version 99 ", 1);
 
         let new_dialect = Dialect::new().prelude("(defsyntax + ([?a ?b] \"broken\"))");
         let recompiled =
@@ -5857,7 +5857,7 @@ mod record_artifact_tests {
         let orig = crate::declare("f", "(fn [^int x] (+ x 1))").expect("declare");
         let tampered = orig
             .to_artifact_text()
-            .replacen("{:version 3 ", "{:version 99 ", 1)
+            .replacen("{:version 4 ", "{:version 99 ", 1)
             .replacen("(+ x 1)", "(do (defsyntax m ([?a] ?a)) (m (+ x 1)))", 1);
         assert!(matches!(
             recompile_artifact(&Dialect::new(), "f", &tampered).unwrap_err(),

@@ -358,19 +358,19 @@ impl PipeStage {
         match self {
             PipeStage::Map(_) => "map",
             PipeStage::Filter(_) => "filter",
-            PipeStage::FilterMap(_) => "filter_map",
-            PipeStage::FlatMap(_) => "flat_map",
+            PipeStage::FilterMap(_) => "filter-map",
+            PipeStage::FlatMap(_) => "flat-map",
             PipeStage::Scan { .. } => "scan",
             PipeStage::Take(_) => "take",
             PipeStage::Drop(_) => "drop",
-            PipeStage::TakeWhile(_) => "take_while",
+            PipeStage::TakeWhile(_) => "take-while",
             PipeStage::Chunks(_) => "chunks",
             PipeStage::Enumerate => "enumerate",
-            PipeStage::ChunksTimeout { .. } => "chunks_timeout",
+            PipeStage::ChunksTimeout { .. } => "chunks-timeout",
             PipeStage::Throttle { .. } => "throttle",
             PipeStage::Debounce { .. } => "debounce",
             PipeStage::Timeout { .. } => "timeout",
-            PipeStage::DelayBy { .. } => "delay_by",
+            PipeStage::DelayBy { .. } => "delay-by",
         }
     }
 
@@ -405,18 +405,18 @@ impl PipeStage {
         let stage = match tag {
             "map" => PipeStage::Map(reader.next_func()?),
             "filter" => PipeStage::Filter(reader.next_func()?),
-            "filter_map" => PipeStage::FilterMap(reader.next_func()?),
-            "flat_map" => PipeStage::FlatMap(reader.next_func()?),
+            "filter-map" => PipeStage::FilterMap(reader.next_func()?),
+            "flat-map" => PipeStage::FlatMap(reader.next_func()?),
             "scan" => PipeStage::Scan {
                 init: reader.next_value()?,
                 step: reader.next_func()?,
             },
             "take" => PipeStage::Take(reader.next_int()?),
             "drop" => PipeStage::Drop(reader.next_int()?),
-            "take_while" => PipeStage::TakeWhile(reader.next_func()?),
+            "take-while" => PipeStage::TakeWhile(reader.next_func()?),
             "chunks" => PipeStage::Chunks(reader.next_int()?),
             "enumerate" => PipeStage::Enumerate,
-            "chunks_timeout" => PipeStage::ChunksTimeout {
+            "chunks-timeout" => PipeStage::ChunksTimeout {
                 size: reader.next_int()?,
                 timeout_ms: reader.next_int()?,
             },
@@ -429,7 +429,7 @@ impl PipeStage {
             "timeout" => PipeStage::Timeout {
                 ms: reader.next_int()?,
             },
-            "delay_by" => PipeStage::DelayBy {
+            "delay-by" => PipeStage::DelayBy {
                 ms: reader.next_int()?,
             },
             _ => return Ok(None),

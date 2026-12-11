@@ -12,13 +12,13 @@
   (str (map (fn [c] (if (= c \space) \- c)) (chars s))))
 
 (defn ratio ^float [^int a ^int b]
-  (/ (to_float a) (to_float b)))
+  (/ (to-float a) (to-float b)))
 
 (defn nick [first last]
   (if (= last "") nil (str first "." last)))
 
 (defn grade [score]
-  (get_or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))
+  (get-or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))
 
 (defn stopword [w]
   (contains #{"a" "an" "the"} w))
@@ -29,7 +29,7 @@
 (defn add-default [a b] (+ a b))
 (defn add-float [a] (+ a 1.0))
 (defn cmp-text [^text a ^text b] (and (< a b) (!= a b)))
-(defn is-empty-chars [s] (is_nil (car (chars s))))
+(defn is-empty-chars [s] (is-nil (car (chars s))))
 (defn pinned-id [^int x] x)
 (defn pair-fn [^int a ^text b] [a b])
 (defn swap-pair [p] [(snd p) (fst p)])
@@ -80,7 +80,7 @@
 (deftest core-type-refusals
   (refused? "expected" "(def f (fn [a] (+ (+ a 1.0) (+ a 1))))")
   (refused? "expected int or float, found text" "(def f (fn [s] (+ s \"x\")))")
-  (refused? "map keys must be int, text, bool or char" "(def f (fn [x] (get_or {(chars x) 1} (chars x) 0)))")
+  (refused? "map keys must be int, text, bool or char" "(def f (fn [x] (get-or {(chars x) 1} (chars x) 0)))")
   (refused? "set members must be int, text, bool or char" "(def f (fn [x] (contains #{(chars x)} (chars x))))")
   (refused? "found (option" "(def f (fn [x] (+ x nil)))")
   (refused? "found text" "(def f (fn [b] (if b 1 \"a\")))")

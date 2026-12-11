@@ -154,7 +154,7 @@ impl Walk {
         match head {
             "fn" | "pred" | "action" => self.function(rest, scope),
             "defn" | "defn-" => self.function(after_first, scope),
-            "let" | "loop" | "if_let" | "when_let" => self.bindings(rest, scope),
+            "let" | "loop" | "if-let" | "when-let" => self.bindings(rest, scope),
             "as->" => self.threaded_as(rest, scope),
             "match" => self.match_arms(rest, scope),
             "def" => self.each(after_first.iter().copied(), scope),
@@ -304,8 +304,8 @@ mod tests {
     #[test]
     fn given_pred_and_action_when_counted_then_their_parameters_do_not_count() {
         assert_written(
-            "(def p (pred [car] (is_nil car)))\n(def a (fn [cdr] (fail cdr)))",
-            &["pred", "is_nil", "fail"],
+            "(def p (pred [car] (is-nil car)))\n(def a (fn [cdr] (fail cdr)))",
+            &["pred", "is-nil", "fail"],
             &["car", "cdr"],
         );
     }
@@ -322,10 +322,10 @@ mod tests {
     #[test]
     fn given_option_and_io_binders_when_counted_then_names_do_not_count_and_values_do() {
         assert_written(
-            "(def f (fn [m] (if_let [car (get m 1)] car (when_let [cdr (get_or m 1 nil)] cdr))))\n\
+            "(def f (fn [m] (if-let [car (get m 1)] car (when-let [cdr (get-or m 1 nil)] cdr))))\n\
              (def g (fn [] (let [keys 1] (as-> (reverse '()) vals (str vals keys)))))",
             &[
-                "if_let", "when_let", "get", "get_or", "as->", "reverse", "str",
+                "if-let", "when-let", "get", "get-or", "as->", "reverse", "str",
             ],
             &["car", "cdr", "keys", "vals"],
         );

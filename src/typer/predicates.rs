@@ -456,12 +456,12 @@ pub(super) fn clojure_hint(name: &str) -> Option<String> {
         "reduce" => return Some("did you mean `fold`?".to_string()),
         "first" => return Some("did you mean `car`?".to_string()),
         "rest" => return Some("did you mean `cdr`?".to_string()),
-        "nil?" => return Some("did you mean `is_nil`?".to_string()),
+        "nil?" => return Some("did you mean `is-nil`?".to_string()),
         _ => {}
     }
-    let snake = name.trim_end_matches('?').replace('-', "_");
-    if snake != name && Builtin::from_name(&snake).is_some() {
-        return Some(format!("did you mean `{snake}`?"));
+    let kebab = name.trim_end_matches('?').replace('_', "-");
+    if kebab != name && Builtin::from_name(&kebab).is_some() {
+        return Some(format!("did you mean `{kebab}`?"));
     }
     None
 }

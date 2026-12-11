@@ -54,7 +54,7 @@ fn given_a_map_or_set_result_when_declared_then_concrete_boundary_types_succeed_
 
 #[test]
 fn given_a_wrong_argument_type_to_a_built_in_when_declared_then_the_argument_is_blamed() {
-    let text = refused("f", r#"(fn [x] (to_float "a"))"#);
+    let text = refused("f", r#"(fn [x] (to-float "a"))"#);
     assert!(
         text.contains("line 1, col 19: expected int, found text"),
         "{text}"
@@ -150,7 +150,7 @@ fn pipe_refused(name: &str, source: &str) -> String {
 fn pipe_type_rules_sources_operators_and_terminals() {
     // Pure sources
     assert_eq!(
-        pipe_core_ret("f", "(fn [x] (pipe/from_list (cons x '())))"),
+        pipe_core_ret("f", "(fn [x] (pipe/from-list (cons x '())))"),
         "(pipe _)"
     );
     assert_eq!(pipe_core_ret("f", "(fn [] (pipe/empty))"), "(pipe _)");
@@ -183,14 +183,14 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     assert_eq!(
         pipe_core_ret(
             "f",
-            r#"(fn [] (pipe/filter_map (pipe/once 1) (fn [x] (if (> x 0) (some "pos") nil))))"#
+            r#"(fn [] (pipe/filter-map (pipe/once 1) (fn [x] (if (> x 0) (some "pos") nil))))"#
         ),
         "(pipe text)"
     );
     assert_eq!(
         pipe_core_ret(
             "f",
-            "(fn [] (pipe/flat_map (pipe/once 1) (fn [x] (pipe/once (+ x 1)))))"
+            "(fn [] (pipe/flat-map (pipe/once 1) (fn [x] (pipe/once (+ x 1)))))"
         ),
         "(pipe int)"
     );
@@ -212,7 +212,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     assert_eq!(
         pipe_core_ret(
             "f",
-            "(fn [] (pipe/take_while (pipe/once 1) (fn [x] (< x 10))))"
+            "(fn [] (pipe/take-while (pipe/once 1) (fn [x] (< x 10))))"
         ),
         "(pipe int)"
     );
@@ -237,7 +237,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
     );
     // Time-based operators
     assert_eq!(
-        pipe_core_ret("f", "(fn [] (pipe/chunks_timeout (pipe/once 1) 10 500))"),
+        pipe_core_ret("f", "(fn [] (pipe/chunks-timeout (pipe/once 1) 10 500))"),
         "(pipe (list int))"
     );
     assert_eq!(
@@ -253,7 +253,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
         "(pipe int)"
     );
     assert_eq!(
-        pipe_core_ret("f", "(fn [] (pipe/delay_by (pipe/once 1) 100))"),
+        pipe_core_ret("f", "(fn [] (pipe/delay-by (pipe/once 1) 100))"),
         "(pipe int)"
     );
     // Effectful operator & terminals
@@ -292,7 +292,7 @@ fn pipe_type_rules_sources_operators_and_terminals() {
         pipe_sig(
             "f",
             "(fn [n]
-               (pipe/for_each (pipe/once (+ n 1)) (fn [id] (fetch id))))"
+               (pipe/for-each (pipe/once (+ n 1)) (fn [id] (fetch id))))"
         ),
         "(int) -> int ! {io}"
     );
@@ -353,20 +353,20 @@ fn pipe_type_rules_allow_io_and_fail_in_every_stage_callback() {
             "(fn [x] (pipe/count (pipe/filter (pipe/once x) (fn [a] (> (get_balance a) 0)))))",
         ),
         (
-            "pipe/filter_map",
-            "(fn [x] (pipe/count (pipe/filter_map (pipe/once x) (fn [a] (some (get_balance a))))))",
+            "pipe/filter-map",
+            "(fn [x] (pipe/count (pipe/filter-map (pipe/once x) (fn [a] (some (get_balance a))))))",
         ),
         (
-            "pipe/flat_map",
-            "(fn [x] (pipe/count (pipe/flat_map (pipe/once x) (fn [a] (pipe/once (get_balance a))))))",
+            "pipe/flat-map",
+            "(fn [x] (pipe/count (pipe/flat-map (pipe/once x) (fn [a] (pipe/once (get_balance a))))))",
         ),
         (
             "pipe/scan",
             "(fn [x] (pipe/count (pipe/scan (pipe/once x) 0 (fn [acc a] (+ acc (get_balance a))))))",
         ),
         (
-            "pipe/take_while",
-            "(fn [x] (pipe/count (pipe/take_while (pipe/once x) (fn [a] (> (get_balance a) 0)))))",
+            "pipe/take-while",
+            "(fn [x] (pipe/count (pipe/take-while (pipe/once x) (fn [a] (> (get_balance a) 0)))))",
         ),
         (
             "pipe/fold",
@@ -405,7 +405,7 @@ fn pipe_type_rules_allow_io_and_fail_in_every_stage_callback() {
         pipe_sig(
             "f",
             "(fn [x]
-               (pipe/for_each (pipe/once (+ x 1))
+               (pipe/for-each (pipe/once (+ x 1))
                               (fn [id] (fetch id))))"
         ),
         "(int) -> int ! {io}"

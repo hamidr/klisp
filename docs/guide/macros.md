@@ -15,8 +15,8 @@ enabled Cargo features) or compose individual slices:
 - **`CORE_PRELUDE` / `with_core_prelude()`** (`macros`): pure body macros
   `->`, `->>`, `as->` (accepting both `(f args ...)` and bare-symbol `f`
   steps), `some->`, `some->>` (short-circuiting on `nil` without
-  double-wrapping `option`), `if_let` (`(if_let [x opt] then else)`),
-  `when_let` (`(when_let [x opt] body)` returning `(option R)`), `do`,
+  double-wrapping `option`), `if-let` (`(if-let [x opt] then else)`),
+  `when-let` (`(when-let [x opt] body)` returning `(option R)`), `do`,
   `or-fail`, and `try-opt`.
 - **`PRED_PRELUDE`** (`macros`): `pred` role sugar (`(fn ^bool [params] body)`).
 - **`MODULE_PRELUDE` / `with_module_prelude()`** (`macros` + `modules`): `defn`
@@ -119,7 +119,7 @@ let bonus = declare_with(
     r#"(fn [k]
          (let [scores (-> {"a" 10} (assoc "b" 20) (update "b" (fn [v] (+ v 5))))
                double_opt (fn [n] (some (* n 2)))]
-           (if_let [v (some-> (get scores k) double_opt)]
+           (if-let [v (some-> (get scores k) double_opt)]
              v
              0)))"#,
 )

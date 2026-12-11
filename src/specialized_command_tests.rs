@@ -219,7 +219,7 @@ fn given_specialized_command_fn_when_round_tripped_through_artifact_and_recompil
         StepResult::Done(Value::text("missing"))
     );
 
-    let stale = text.replacen("{:version 3 ", "{:version 99 ", 1);
+    let stale = text.replacen("{:version 4 ", "{:version 99 ", 1);
     let missing = crate::recompile_artifact(&Dialect::new(), "fetch_person", &stale).unwrap_err();
     assert!(
         matches!(

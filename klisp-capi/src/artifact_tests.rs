@@ -190,7 +190,7 @@ fn given_corrupted_artifacts_when_restored_then_each_is_an_artifact_error_equal_
     let corrupted = [
         artifact[..artifact.len() / 2].to_string(),
         "[1 2 3]".to_string(),
-        "{:version 3}".to_string(),
+        "{:version 4}".to_string(),
         artifact.replacen(":expanded", ":unexpanded", 1),
         String::new(),
         "{:a 1} {:b 2}".to_string(),
@@ -229,7 +229,7 @@ fn given_an_artifact_of_another_version_when_extracting_its_expanded_text_then_i
 #[test]
 fn given_corrupted_text_when_extracting_its_expanded_text_then_it_is_an_artifact_error_equal_to_rusts()
  {
-    for text in ["[1 2]", "{:version 3}", "{:expanded \"x\"}", "{"] {
+    for text in ["[1 2]", "{:version 4}", "{:expanded \"x\"}", "{"] {
         let expected = klisp::artifact_expanded_text(text).unwrap_err();
         assert_eq!(
             expanded_of(text.as_bytes()).unwrap_err(),

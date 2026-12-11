@@ -159,7 +159,7 @@ fn given_null_handles_when_freeing_cloning_or_reading_then_nothing_happens_or_th
 fn given_a_null_builder_when_calling_any_setter_then_each_is_refused_naming_the_builder() {
     let name: *const c_char = c"x".as_ptr();
     let name_len = 1usize;
-let mut setters: Vec<Box<dyn Fn(*mut *mut klisp_error) -> klisp_status>> = vec![
+    let mut setters: Vec<Box<dyn Fn(*mut *mut klisp_error) -> klisp_status>> = vec![
         Box::new(|error| unsafe {
             klisp_dialect_builder_set_source_limits(ptr::null_mut(), 1, 1, error)
         }),
