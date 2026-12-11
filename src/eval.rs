@@ -231,6 +231,14 @@ impl Program {
         self.host_pure_handlers = host_pure_handlers.into();
         self
     }
+
+    pub(crate) fn with_specialized_commands(
+        mut self,
+        specialized_commands: impl Into<Arc<Vec<String>>>,
+    ) -> Self {
+        self.specialized_commands = specialized_commands.into();
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

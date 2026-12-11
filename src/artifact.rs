@@ -67,6 +67,8 @@ pub struct ArtifactFallbackInfo {
     pub pipe_sources: Vec<CommandSig>,
     /// Pure host functions declared by the artifact.
     pub host_pure_fns: Vec<CommandSig>,
+    /// Literal-specialized host IO command names declared by the artifact.
+    pub specialized_commands: Vec<String>,
 }
 
 /// Error returned by [`recompile_artifact`] and [`recompile_artifact_with`].
@@ -197,6 +199,16 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
                 out.push(' ');
             }
             write_cmd_sig(&mut out, pf);
+        }
+        out.push(']');
+    }
+    if !f.program.specialized_commands.is_empty() {
+        out.push_str(" :specialized_commands [");
+        for (i, name) in f.program.specialized_commands.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_str(&mut out, name);
         }
         out.push(']');
     }
@@ -1988,12 +2000,14 @@ pub fn artifact_fallback_info_with(
     let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
     let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
+    let specialized_commands = decode_str_list(pairs, "specialized_commands")?;
     Ok(ArtifactFallbackInfo {
         expanded,
         signature,
         commands,
         pipe_sources,
         host_pure_fns,
+        specialized_commands,
     })
 }
 
@@ -2034,6 +2048,18 @@ pub fn recompile_artifact_with(
         &info.host_pure_fns,
         dialect.pure_fns(),
     )?;
+    for expected in &info.specialized_commands {
+        if !dialect
+            .specialized_commands
+            .iter()
+            .any(|c| c.name == *expected)
+        {
+            return Err(ArtifactRecompileError::MissingCapability {
+                kind: "specialized command",
+                name: expected.clone(),
+            });
+        }
+    }
     let mut recompile_dialect = dialect
         .without_preludes()
         .forbid_user_macros(true)
@@ -2111,6 +2137,8 @@ pub(crate) fn fn_from_text_with_dialect(
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
     let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
     let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
+    let specialized_commands = decode_str_list(pairs, "specialized_commands")?;
+    validate_specialized_commands(&specialized_commands, dialect)?;
     let meta = decode_meta_field(pairs)?;
 
     let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
@@ -2137,7 +2165,8 @@ pub(crate) fn fn_from_text_with_dialect(
         commands,
         pipe_sources,
     )
-    .with_host_pure(host_pure_fns, host_pure_handlers);
+    .with_host_pure(host_pure_fns, host_pure_handlers)
+    .with_specialized_commands(specialized_commands);
     Ok(CompiledFn {
         program,
         signature,
@@ -2313,6 +2342,50 @@ fn bind_host_pure_handlers(
         handlers.push(Arc::clone(&dialect.pure_fn_handlers[pos]));
     }
     Ok(handlers)
+}
+
+fn decode_str_list(pairs: &[(Node, Node)], field: &str) -> Result<Vec<String>, ArtifactError> {
+    let Some(node) = find_field(pairs, field) else {
+        return Ok(Vec::new());
+    };
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "expected vector :{field}"
+        )));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let NodeKind::Str(s) = &item.kind else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "expected string entry in :{field}"
+            )));
+        };
+        out.push(decode_esc(s)?);
+    }
+    Ok(out)
+}
+
+fn validate_specialized_commands(
+    specialized: &[String],
+    dialect: Option<&Dialect>,
+) -> Result<(), ArtifactError> {
+    if specialized.is_empty() {
+        return Ok(());
+    }
+    let Some(dialect) = dialect else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "artifact requires specialized command(s) [{}]; load with CompiledFn::from_artifact_text_with_dialect",
+            specialized.join(", ")
+        )));
+    };
+    for name in specialized {
+        if !dialect.specialized_commands.iter().any(|c| c.name == *name) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "missing specialized command `{name}` in dialect"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {

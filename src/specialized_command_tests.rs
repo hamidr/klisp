@@ -152,3 +152,87 @@ fn given_specialized_command_in_value_position_then_rejected_at_compile_time() {
     assert_eq!(err.kind(), DiagnosticKind::Type);
     assert!(err.message.contains("called directly"));
 }
+
+#[test]
+fn given_specialized_command_fn_when_round_tripped_through_artifact_and_recompile_then_capabilities_validate(
+) {
+    let plain = crate::declare("plain", "(fn [^int x] (+ x 1))").unwrap();
+    assert!(
+        !plain.to_artifact_text().contains(":specialized_commands"),
+        "artifacts without specialized commands must omit :specialized_commands"
+    );
+
+    let dialect = tx_dialect();
+    let orig = declare_with(
+        &dialect,
+        "fetch_person",
+        r#"(fn [pid]
+             (match (tx/get "person" {:id pid})
+               (some r) (:name r)
+               nil "missing"))"#,
+    )
+    .expect("declare fetch_person");
+    let text = orig.to_artifact_text();
+    assert!(
+        text.contains(":specialized_commands"),
+        "expected :specialized_commands in artifact text"
+    );
+
+    let info = crate::artifact_fallback_info(&text).expect("fallback info");
+    assert_eq!(info.specialized_commands, vec!["tx/get".to_string()]);
+
+    assert!(
+        matches!(
+            crate::CompiledFn::from_artifact_text(&text),
+            Err(crate::ArtifactError::InvalidFormat(_))
+        ),
+        "from_artifact_text without dialect must reject specialized commands"
+    );
+    assert!(
+        matches!(
+            crate::CompiledFn::from_artifact_text_with_dialect(&Dialect::new(), &text),
+            Err(crate::ArtifactError::InvalidFormat(_))
+        ),
+        "from_artifact_text_with_dialect must reject missing specializer"
+    );
+
+    let loaded = crate::CompiledFn::from_artifact_text_with_dialect(&dialect, &text)
+        .expect("from_artifact_text_with_dialect with specializer must succeed");
+    assert_eq!(loaded.signature(), orig.signature());
+
+    let mut journal = Journal::new();
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let step = loaded
+        .step(&[Value::Int(7)], &journal, &limits)
+        .result
+        .unwrap();
+    let StepResult::Command { command: cmd, .. } = step else {
+        panic!("expected command, got {step:?}");
+    };
+    assert_eq!(cmd.name, "tx/get");
+    journal.push(cmd.name, cmd.args, Value::nil());
+    assert_eq!(
+        loaded
+            .step(&[Value::Int(7)], &journal, &limits)
+            .result
+            .unwrap(),
+        StepResult::Done(Value::text("missing"))
+    );
+
+    let stale = text.replacen("{:version 3 ", "{:version 99 ", 1);
+    let missing = crate::recompile_artifact(&Dialect::new(), "fetch_person", &stale).unwrap_err();
+    assert!(
+        matches!(
+            missing,
+            crate::ArtifactRecompileError::MissingCapability {
+                kind: "specialized command",
+                ref name,
+            } if name == "tx/get"
+        ),
+        "expected MissingCapability for specialized command, got {missing:?}"
+    );
+
+    let recompiled = crate::recompile_artifact(&dialect, "fetch_person", &stale)
+        .expect("recompile_artifact with specializer must succeed");
+    assert_eq!(recompiled.signature(), orig.signature());
+}
