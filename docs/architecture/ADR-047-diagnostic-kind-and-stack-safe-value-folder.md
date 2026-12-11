@@ -1,7 +1,7 @@
 ---
 id: ADR-047
 title: Structured DiagnosticKind and public stack-safe ValueFolder traversal
-status: proposed
+status: implementing
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Categorize Diagnostic via DiagnosticKind and expose heap-backed Value::try_fold_ref for stack-safe host conversion
@@ -39,28 +39,35 @@ host value adapters reintroduce stack-overflow risk on untrusted or deep values.
 
 ## Objective
 
-Pass condition: `Diagnostic` exposes `pub fn kind(&self) -> DiagnosticKind`
-covering `Syntax`, `Macro`, `ReservedName`, `Type`, `Contract`, `Resolver`,
-`Limit`, and `Host` (`#[non_exhaustive]`), and `Value` exposes
-`Value::try_fold_ref<F: ValueFolder>(&self, folder: &mut F) -> Result<F::Out,
-F::Err>` backed by `src/traverse.rs` so a 50,000-deep nested `Value` folds on a
-256 KiB thread stack without overflowing. This satisfies the Demand by giving
-hosts typed diagnostic classification and stack-safe value conversion without
-exposing internal traversal state.
+Pass condition: `Diagnostic` exposes `pub kind: DiagnosticKind` and `pub fn
+kind(&self) -> DiagnosticKind` covering `Syntax`, `Macro`, `ReservedName`,
+`Type`, `Contract`, `Resolver`, `Limit`, and `Host` (`#[non_exhaustive]`), and
+`Value` exposes `Value::try_fold_ref<F: ValueFolder>(&self, folder: &mut F) ->
+Result<F::Out, F::Err>` backed by `src/traverse.rs` so a 50,000-deep nested
+`Value` folds on a 256 KiB thread stack without overflowing. This satisfies the
+Demand by giving hosts typed diagnostic classification and stack-safe value
+conversion without exposing internal traversal state.
 
 ## Decision
 
-1. **Structured `DiagnosticKind` via method.** Add `#[non_exhaustive] pub enum
-   DiagnosticKind { Syntax, Macro, ReservedName, Type, Contract, Resolver,
-   Limit, Host }` and `pub fn kind(&self) -> DiagnosticKind` on `Diagnostic`.
-   Keep `kind` private (or default-initialized in internal constructors) if
-   non-breaking struct-literal compatibility is required, and tag every
-   compile-time diagnostic producer with its exact variant.
+1. **Structured `DiagnosticKind` on `Diagnostic`.** Add `#[non_exhaustive] pub
+   enum DiagnosticKind { Syntax, Macro, ReservedName, Type, Contract, Resolver,
+   Limit, Host }`. Add `pub kind: DiagnosticKind` on `Diagnostic` (consistent
+   with `pub message`, `pub pos`, `pub source`), `pub fn kind(&self) ->
+   DiagnosticKind`, and `pub fn with_kind(mut self, kind: DiagnosticKind) ->
+   Diagnostic`. Tag every compile-time diagnostic producer with its exact
+   variant (parse/syntax -> `Syntax`, macro expansion/definition -> `Macro`,
+   `reserve_names` -> `ReservedName`, type/lowering errors -> `Type`,
+   `SignatureContract` -> `Contract`, `declare_with_resolver` lookup/cycle ->
+   `Resolver`, source/expansion/type/compile-budget limits -> `Limit`).
 2. **Public bottom-up `ValueFolder` trait and `Value::try_fold_ref`.** Expose a
-   `ValueFolder` trait with typed methods (`unit`, `int`, `float`, `bool`,
-   `text`, `option`, `list`, `tuple`, `map`, `set`, `record`, `variant`,
-   `pipe`, `other`) driven iteratively by `src/traverse.rs` on an explicit heap
-   stack. Errors returned by any method short-circuit traversal immediately.
+   `ValueFolder` trait with explicit methods (`unit`, `int`, `float`, `bool`,
+   `text`, `option`, `list`, `tuple`, `map`, `set`, `record`, `variant(enum_name,
+   tag, Option<Out>)`, `pipe`, `other(&Value)`) driven iteratively by
+   `src/traverse.rs` on an explicit heap stack. `Value::Char` and `Value::Func`
+   route to `other`. All methods are required (no silent defaults) so hosts
+   consciously decide how to handle every variant. Errors returned by any
+   method short-circuit traversal immediately.
 
 ### Rejected alternatives
 
@@ -70,6 +77,11 @@ exposing internal traversal state.
 - Adding a top-down callback visitor instead of a bottom-up folder: does not
   compose naturally with constructing immutable target domain trees (where
   parent nodes need converted child outputs).
+- Making `Diagnostic::kind` private: in Rust, adding a private field to an
+  all-public struct still breaks struct-literal construction, while hiding the
+  field breaks consistency with `pub message`, `pub pos`, and `pub source`.
+- Defaulting `ValueFolder::pipe` or `other` to an error or noop: hides
+  unhandled variants from hosts implementing conversions.
 - Keeping `Diagnostic` untyped and documenting message prefixes: remains
   fragile under wording improvements and localization.
 
@@ -77,8 +89,7 @@ exposing internal traversal state.
 
 - Hosts can match exhaustively (with a wildcard for `#[non_exhaustive]`) on
   `diag.kind()` without string matching.
-- Adding a new `Value` variant in the future can route through `ValueFolder::other`
-  or a new defaulted trait method without breaking existing folders.
+- `klisp-capi` tests constructing `Diagnostic` literals must include `kind`.
 - `klisp` commits to maintaining `ValueFolder` as a stable host-boundary trait.
 
 ## Measurement plan
@@ -94,11 +105,11 @@ exposing internal traversal state.
 - G3 Full gates: `cargo test --all-features`, `cargo test --no-default-features`,
   clippy, fmt, and `scripts/callgraph-gate.sh` pass with zero new cycles.
 
-## Open questions
+## Tasks
 
-- Should `Diagnostic::kind` be a private field exposed only via `pub fn kind(&self)`
-  (avoiding a breaking struct-literal change) or a public field in the next
-  minor release?
-- Should `ValueFolder` provide default implementations for non-boundary
-  variants (like `pipe` and `other`) so hosts converting pure data values only
-  implement the variants they support?
+- [ ] T1 Add `DiagnosticKind` to `Diagnostic` and tag all compile-time diagnostic producers with unit tests
+- [ ] T2 Add `ValueFolder` and stack-safe `Value::try_fold_ref` backed by `Traversal` with unit and deep-stack tests (after: T1)
+- [ ] T3 Update `docs/guide/rust-api.md` and `klisp-capi` tests for `DiagnosticKind` and `ValueFolder` (after: T2)
+- [ ] G1 Verify `DiagnosticKind` coverage tests pass (after: T1)
+- [ ] G2 Verify stack-safe `Value::try_fold_ref` 50,000-deep 256 KiB stack test and short-circuiting pass (after: T2)
+- [ ] G3 Verify full test suites (`--all-features`, `--no-default-features`), clippy, fmt, and `scripts/callgraph-gate.sh` pass (after: T3)
