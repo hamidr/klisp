@@ -58,7 +58,7 @@ checksum = "2a0813be332553f857953298749fa19549e8b61b80589757c29b4e2a804fa9c6"
 
 [[package]]
 name = "klisp"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "clojure-reader",
  "imbl",
@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "klisp-capi"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "klisp",
 ]

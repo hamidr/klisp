@@ -3,6 +3,40 @@
 This guide lists breaking changes across `klisp`, `klisp-capi`, and
 `klisp-lazyflow` releases and how to migrate host code.
 
+## Upgrading to `0.13.0`
+
+### `klisp`
+
+- **Implicit `do` in binding and branch forms (ADR-040)**:
+  `fn`, `defn`, `let`, `loop`, and prelude macros (`when`, `unless`, `with`,
+  `try`) now accept multiple body expressions, evaluating all expressions in
+  order and returning the last.
+- **Unified `:as` destructuring in record and tuple patterns (ADR-041)**:
+  Record patterns `{:a a :as whole}` and tuple patterns `[a b :as pair]` bind
+  the whole matched value alongside destructured elements across `fn`, `let`,
+  `loop`, and `match`.
+- **Match `:when` guards and top-level `(or ...)` patterns (ADR-042)**:
+  `match` supports `pat :when guard body` (with `io`/`fail` effect propagation
+  and sound non-covering exhaustiveness) and top-level `(or pat1 pat2 ...)`
+  arms in `match` and `recover` (requiring identical variable sets and unified
+  types). Immediately after a pattern in `match`, `:when` is now reserved as
+  the guard marker (analogous to `:else` in `cond`).
+- **Compile-time host metadata via `syntax/meta` (ADR-043)**:
+  Top-level `(syntax/meta {:k lit ...} fn-form)` attaches validated literal
+  metadata to `CompiledFn::meta() -> &BTreeMap<String, Value>` with zero
+  runtime overhead and optional `:meta {...}` serialization in
+  `ARTIFACT_VERSION = 3` (omitted when empty; preserved by
+  `recompile_artifact`).
+- **Shorthand anonymous lambdas via `#fn` (ADR-044)**:
+  Valid EDN `#fn (+ % 1)` / `#fn (+ %1 %2)` desugars in the syntax reader to
+  standard `(fn [__arg1 ...] ...)` lambdas with `%` and `%1`..`%16`
+  placeholders (rejecting nested `#fn` and invalid placeholders).
+
+### `klisp-capi`
+
+- **ABI version bumped to `13`**: `KLISP_ABI_VERSION` is now `13` to match the
+  `0.13.0` release line; no existing C symbols were removed or changed.
+
 ## Upgrading to `0.12.0`
 
 ### `klisp`
