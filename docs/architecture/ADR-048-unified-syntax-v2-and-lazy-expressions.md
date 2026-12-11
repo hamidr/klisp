@@ -5,7 +5,7 @@ status: proposed
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Unify lists, tuples, #map, ^/defsig, kebab-case, drop partial, and add transparent pure 'expr laziness
-depends_on: [ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-027, ADR-032, ADR-044]
+depends_on: [ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-022, ADR-025, ADR-027, ADR-032, ADR-043, ADR-044, ADR-046, ADR-047]
 supersedes: []
 superseded_by: []
 ---
@@ -31,8 +31,11 @@ overlapping conventions:
   lowering, and typing path (`docs/guide/language.md:651-730`).
 - Builtins and prelude macros mix `snake_case` (`is_nil`, `get_or`,
   `pipe/delay_by` in `src/builtins.rs:91-143`; `if_let`, `when_let` in
-  `prelude/core.klisp:48-66`) with `kebab-case` (`or-fail`, `try-opt` in
-  `prelude/core.klisp:71-79`).
+  `prelude/core.klisp:48-66` and `prelude/standard.klisp:52-66`) with
+  `kebab-case` (`or-fail`, `try-opt` in `prelude/core.klisp:71-79` and
+  `prelude/standard.klisp:75-83`).
+- `syntax/meta` (`src/lower.rs:2781-2800`) accepts both `[...]` and `'(...)` as
+  literal lists.
 - Expressions are strictly eager; deferring pure work with memoization is not
   possible because klisp has no mutable cells.
 
@@ -97,21 +100,43 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      `{...}`, `#map {...}`, `Enum/Variant`, or `(some ...)`. At any strict
      elimination point (`if`, `cond`, `match`, arithmetic/comparisons,
      builtins, `:k` field access, `=`, call target, host command arguments, and
-     deep-forcing at host boundary return), the VM forces the thunk once,
-     caches the resulting `Value` in a `Send + Sync` cell, drops the captured
-     closure environment, and guards against re-entrant cycles (blackholing).
-   - **Stack safety & `IoCache`**: `Value::Lazy` participates in `src/traverse.rs`
-     iteratively (preserving the `ADR-032` call-graph gate) and serializes in
-     `IoCache` across `!` suspension points.
+     deep-forcing at every host and `pipe`-stage boundary), the VM forces the
+     thunk once, caches the resulting `Value`, drops the captured closure
+     environment, and guards against re-entrant cycles (blackholing returns
+     `CallError::Body { reason: "cyclic lazy evaluation", pos, source }`,
+     matching division-by-zero and overflow without changing `CallError` or
+     `klisp-capi` status codes). On any abnormal exit during forcing (`Fuel`,
+     `Memory`, `Cancelled`, or `Body` error), the thunk rolls back to
+     `Unevaluated` so no cell is ever left poisoned/blackholed. Because
+     `Value::Lazy` is deep-forced before crossing any host or `pipe` boundary,
+     it never enters `klisp-lazyflow` and forcing is strictly single-threaded
+     within one VM execution.
+   - **Stack safety, `ValueFolder`, & `IoCache`**: `Value::Lazy` participates
+     in `src/traverse.rs` iteratively (preserving the `ADR-032` call-graph
+     gate), routes to `ValueFolder::other` (`ADR-047`) if ever inspected
+     unforced, and serializes in `IoCache` across `!` suspension points using a
+     per-snapshot thunk-ID table so aliased `Arc` thunks preserve sharing
+     identity and exact fuel counts on resume.
+   - **Macros, `#fn`, & `syntax/text`**: drop the `QuotedList` special case in
+     `src/macros.rs:3121-3141` and placeholder skipping in `#fn` so macros
+     (`'(-> x f g)`) and `#fn` placeholders (`#fn '(+ % 1)`) expand normally
+     inside `'expr`; `defsyntax` patterns and `syntax/text`/`syntax/line` keep
+     `SyntaxKind::Quote` as a normal syntax node with no list-only restriction.
+   - **`syntax/meta`**: drop `'(...)` list support in `syntax/meta`
+     (`src/lower.rs:2787-2800`), keeping `[...]` exclusively.
 3. **Records and maps.**
-   - `{:a 1}` and bare `{}` are structural records exclusively (relaxing the
-     non-empty record restriction so `{}` is a valid empty record).
+   - `{:a 1}` and bare `{}` are structural records exclusively, accepted
+     uniformly across expressions, `BoundaryType::Record`,
+     `BoundaryType::OpenRecord`, `CommandType::any_record()`, and `klisp-capi`
+     (removing the non-empty record special case from `ADR-018`/`ADR-019`).
    - `#map {"a" 1}` and `#map {}` are maps exclusively, removing keyword-vs-key
      disambiguation in `{...}`.
 4. **Unified type grammar (`^` and `defsig`) and removal of `partial`.**
    - Share one type-expression parser and lowerer across `^`, `deftype`,
      `defdata`, and `defsig`, allowing function types (`^(fn [int] int)`),
-     type variables, and effect rows inline.
+     type variables, and effect rows inline. Lowercase type variables written
+     inline on `fn` (`(fn ^a [^a x ^a y] x)`) are scoped to the enclosing `fn`
+     and rigid, matching `defsig` (`ADR-027`) 1-to-1.
    - Remove `partial` as a core form (superseding `ADR-017` upon
      implementation); callers use `#fn`.
 5. **Uniform `kebab-case` naming.**
@@ -137,10 +162,28 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
   suspension replay and failure-caching semantics for little gain.
 - `(map ...)` constructor for maps: collides with the `map` list-transform
   builtin.
-- Keeping bare `{}` forbidden: creates an unnecessary special case once maps
-  move to `#map {}`.
+- Keeping bare `{}` forbidden or restricting `OpenRecord`/`any_record()` to
+  non-empty records: preserves a special case once maps move to `#map {}`.
 - Keeping `partial` as a core form or prelude macro: duplicates `#fn` with a
   narrower feature set.
+- Allowing `Value::Lazy` across `klisp-lazyflow` pipe stages with thread-aware
+  synchronization (`Condvar` + thread-ID cycle checks): adds cross-task lock
+  contention and requires a concurrent state-machine protocol across Tokio
+  tasks.
+- Adding a dedicated `CallError::CyclicLazy` variant: breaks `CallError`
+  exhaustiveness and adds a `klisp-capi` status code for an error class already
+  covered by `CallError::Body`.
+- Leaving a thunk permanently blackholed after abnormal exit (`Fuel`, `Memory`,
+  `Cancelled`, `Body`): poisons cells on transient budget/cancellation aborts.
+- Serializing `Value::Lazy` inline in `IoCache` without a sharing table: breaks
+  memoization and fuel parity between resumed and replayed runs when two locals
+  alias one thunk.
+- Keeping `QuotedList` and `#fn` placeholder skipping inside `'expr`: breaks
+  normal macro calls (`'(-> x f g)`) and shorthand lambdas (`#fn '(+ % 1)`)
+  inside lazy expressions.
+- Flexible (unifying) inline `^a` type variables: diverges from `defsig`'s
+  rigid polymorphism (`ADR-027`) and splits semantics between inline and
+  top-level annotations.
 - Splitting into two separate ADRs: the `'` -> `[...]` -> `(tuple ...)` ->
   `'expr` cut is tightly coupled and lands in one artifact-version bump.
 
@@ -178,22 +221,3 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - G4 Artifact version and eager-path benchmark: `ARTIFACT_VERSION == 4` rejects
   v3 artifacts cleanly, and `cargo bench --bench function_cost` measures and
   records the eager-path overhead of the `Value::Lazy` strictness check.
-
-## Open questions
-
-1. **Empty record `{}` at host boundaries**: should `BoundaryType::Record` and
-   `CommandType::any_record()` accept `{}` everywhere, or should
-   `CommandType::OpenRecord` require at least one field?
-2. **Cycle/blackhole error behavior**: when a lazy thunk forces itself
-   recursively (via recursive `def` or mutual thunks), should it return a
-   dedicated `CallError` variant or a runtime error (e.g. `"cyclic lazy
-   evaluation"`), and should fuel accounting bound it identically?
-3. **Budget exhaustion inside a thunk**: if forcing `'expr` hits `Budget` fuel
-   or memory limits mid-evaluation, the thunk must not remain permanently
-   blackholed if inspected or dropped; confirm rollback to unevaluated state.
-4. **Aliasing in `IoCache`**: if two locals reference the same `Value::Lazy`
-   `Arc` across a `!` suspension point, must `IoCache` preserve sharing identity
-   on deserialize (via thunk-ID table) or may it duplicate unevaluated thunks?
-5. **`syntax/text`, `syntax/line`, and `defsyntax` interaction**: confirm
-   whether `'` inside `defsyntax` templates/patterns and `syntax/text` remains
-   a plain `SyntaxKind::Quote` node with no special list-only restriction.
