@@ -123,7 +123,7 @@ pub use types::{TypeLimits, DEFAULT_MAX_TYPE_NODES};
 pub use value::{
     Func, FusableStage, Pipe, PipeHead, PipeStage, PipeTerminal, PipeVal, StagePrefixId,
 };
-pub use value::{Key, ListVal, Value, VariantVal};
+pub use value::{Key, ListVal, Value, ValueFolder, VariantVal};
 
 /// Opt-in predicate role macro (`pred`) expanding to `(fn ^bool [params] body)`.
 pub const PRED_PRELUDE: &str = include_str!("../prelude/pred.klisp");

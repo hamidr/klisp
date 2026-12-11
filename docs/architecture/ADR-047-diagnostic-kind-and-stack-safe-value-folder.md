@@ -108,7 +108,7 @@ conversion without exposing internal traversal state.
 ## Tasks
 
 - [x] T1 Add `DiagnosticKind` to `Diagnostic` and tag all compile-time diagnostic producers with unit tests
-- [ ] T2 Add `ValueFolder` and stack-safe `Value::try_fold_ref` backed by `Traversal` with unit and deep-stack tests (after: T1)
+- [x] T2 Add `ValueFolder` and stack-safe `Value::try_fold_ref` backed by `Traversal` with unit and deep-stack tests (after: T1)
 - [ ] T3 Update `docs/guide/rust-api.md` and `klisp-capi` tests for `DiagnosticKind` and `ValueFolder` (after: T2)
 - [ ] G1 Verify `DiagnosticKind` coverage tests pass (after: T1)
 - [ ] G2 Verify stack-safe `Value::try_fold_ref` 50,000-deep 256 KiB stack test and short-circuiting pass (after: T2)

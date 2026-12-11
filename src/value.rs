@@ -1707,6 +1707,152 @@ impl Value {
     }
 }
 
+/// Bottom-up folder for stack-safe iterative conversion of a [`Value`] tree via
+/// [`Value::try_fold_ref`].
+///
+/// Every container variant receives its already-folded child outputs in
+/// deterministic order. Non-boundary runtime variants (`Value::Char`,
+/// `Value::Func`) are delivered to [`ValueFolder::other`]. Returning `Err` from
+/// any method aborts traversal immediately.
+pub trait ValueFolder {
+    type Out;
+    type Err;
+
+    fn unit(&mut self) -> Result<Self::Out, Self::Err>;
+    fn int(&mut self, v: i64) -> Result<Self::Out, Self::Err>;
+    fn float(&mut self, v: f64) -> Result<Self::Out, Self::Err>;
+    fn bool(&mut self, v: bool) -> Result<Self::Out, Self::Err>;
+    fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err>;
+    fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err>;
+    fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
+    fn tuple(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
+    fn map(&mut self, entries: Vec<(&Key, Self::Out)>) -> Result<Self::Out, Self::Err>;
+    fn set(&mut self, items: &OrdSet<Key>) -> Result<Self::Out, Self::Err>;
+    fn record(&mut self, fields: Vec<(&Arc<str>, Self::Out)>) -> Result<Self::Out, Self::Err>;
+    fn variant(
+        &mut self,
+        enum_name: &str,
+        tag: &str,
+        payload: Option<Self::Out>,
+    ) -> Result<Self::Out, Self::Err>;
+    fn pipe(&mut self, pipe: &Pipe) -> Result<Self::Out, Self::Err>;
+    fn other(&mut self, val: &Value) -> Result<Self::Out, Self::Err>;
+}
+
+enum FoldExit<'a> {
+    OptionSome,
+    List(usize),
+    Tuple(usize),
+    Map(Vec<&'a Key>),
+    Record(Vec<&'a Arc<str>>),
+    VariantSome { enum_name: &'a str, tag: &'a str },
+}
+
+impl Value {
+    /// Iteratively folds `self` bottom-up using a heap stack backed by the
+    /// crate's traversal engine, safe for arbitrarily deep nested values
+    /// without growing the call stack.
+    pub fn try_fold_ref<F: ValueFolder>(&self, folder: &mut F) -> Result<F::Out, F::Err> {
+        let mut walk: Traversal<&Value, FoldExit<'_>> = Traversal::new();
+        let mut outputs: Vec<F::Out> = Vec::new();
+        walk.enter(self);
+
+        while let Some(ev) = walk.next() {
+            match ev {
+                Event::Enter(val) => match val {
+                    Value::Unit => outputs.push(folder.unit()?),
+                    Value::Int(v) => outputs.push(folder.int(*v)?),
+                    Value::Float(v) => outputs.push(folder.float(*v)?),
+                    Value::Bool(v) => outputs.push(folder.bool(*v)?),
+                    Value::Text(v) => outputs.push(folder.text(v)?),
+                    Value::Option(None) => outputs.push(folder.option(None)?),
+                    Value::Option(Some(inner)) => {
+                        walk.exit(FoldExit::OptionSome);
+                        walk.enter(inner.as_ref());
+                    }
+                    Value::List(items) => {
+                        let slice = items.as_slice();
+                        walk.exit(FoldExit::List(slice.len()));
+                        walk.enter_all(slice.iter());
+                    }
+                    Value::Tuple(items) => {
+                        walk.exit(FoldExit::Tuple(items.len()));
+                        walk.enter_all(items.iter());
+                    }
+                    Value::Map(entries) => {
+                        let mut keys = Vec::with_capacity(entries.len());
+                        let mut vals = Vec::with_capacity(entries.len());
+                        for (k, v) in entries.iter() {
+                            keys.push(k);
+                            vals.push(v);
+                        }
+                        walk.exit(FoldExit::Map(keys));
+                        walk.enter_all(vals);
+                    }
+                    Value::Set(items) => outputs.push(folder.set(items)?),
+                    Value::Record(fields) => {
+                        let mut names = Vec::with_capacity(fields.len());
+                        let mut vals = Vec::with_capacity(fields.len());
+                        for (k, v) in fields.iter() {
+                            names.push(k);
+                            vals.push(v);
+                        }
+                        walk.exit(FoldExit::Record(names));
+                        walk.enter_all(vals);
+                    }
+                    Value::Variant(variant) => match &variant.payload {
+                        None => {
+                            outputs.push(folder.variant(&variant.enum_name, &variant.tag, None)?)
+                        }
+                        Some(payload) => {
+                            walk.exit(FoldExit::VariantSome {
+                                enum_name: &variant.enum_name,
+                                tag: &variant.tag,
+                            });
+                            walk.enter(payload);
+                        }
+                    },
+                    Value::Pipe(pipe) => outputs.push(folder.pipe(pipe)?),
+                    Value::Char(_) | Value::Func(_) => outputs.push(folder.other(val)?),
+                },
+                Event::Exit(exit) => {
+                    let out = match exit {
+                        FoldExit::OptionSome => {
+                            let inner = outputs.pop().expect("option child output");
+                            folder.option(Some(inner))?
+                        }
+                        FoldExit::List(n) => {
+                            let items = outputs.split_off(outputs.len() - n);
+                            folder.list(items)?
+                        }
+                        FoldExit::Tuple(n) => {
+                            let items = outputs.split_off(outputs.len() - n);
+                            folder.tuple(items)?
+                        }
+                        FoldExit::Map(keys) => {
+                            let vals = outputs.split_off(outputs.len() - keys.len());
+                            let entries = keys.into_iter().zip(vals).collect();
+                            folder.map(entries)?
+                        }
+                        FoldExit::Record(names) => {
+                            let vals = outputs.split_off(outputs.len() - names.len());
+                            let fields = names.into_iter().zip(vals).collect();
+                            folder.record(fields)?
+                        }
+                        FoldExit::VariantSome { enum_name, tag } => {
+                            let payload = outputs.pop().expect("variant payload output");
+                            folder.variant(enum_name, tag, Some(payload))?
+                        }
+                    };
+                    outputs.push(out);
+                }
+            }
+        }
+
+        Ok(outputs.pop().expect("fold root output"))
+    }
+}
+
 /// Structural equality. Scalars compare by value, floats as `f64` (so a NaN
 /// equals nothing), and containers of one kind by their children in order:
 /// record fields and map entries by key and value, variants by enum name,

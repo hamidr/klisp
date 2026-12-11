@@ -981,4 +981,238 @@ mod pipes {
             assert_eq!(format!("{terminal:?}"), expected);
         }
     }
+
+    struct CountingSummaryFolder {
+        visits: usize,
+        fail_on_int: Option<i64>,
+    }
+
+    impl crate::ValueFolder for CountingSummaryFolder {
+        type Out = String;
+        type Err = &'static str;
+
+        fn unit(&mut self) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok("unit".to_string())
+        }
+
+        fn int(&mut self, v: i64) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            if self.fail_on_int == Some(v) {
+                return Err("boom");
+            }
+            Ok(format!("i:{v}"))
+        }
+
+        fn float(&mut self, v: f64) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("f:{v}"))
+        }
+
+        fn bool(&mut self, v: bool) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("b:{v}"))
+        }
+
+        fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("t:{v}"))
+        }
+
+        fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(match inner {
+                None => "none".to_string(),
+                Some(s) => format!("some({s})"),
+            })
+        }
+
+        fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("list[{}]", items.join(",")))
+        }
+
+        fn tuple(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("tuple[{}]", items.join(",")))
+        }
+
+        fn map(&mut self, entries: Vec<(&crate::Key, Self::Out)>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            let parts: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| format!("{k:?}={v}"))
+                .collect();
+            Ok(format!("map{{{}}}", parts.join(",")))
+        }
+
+        fn set(&mut self, items: &imbl::OrdSet<crate::Key>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("set({})", items.len()))
+        }
+
+        fn record(&mut self, fields: Vec<(&Arc<str>, Self::Out)>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            let parts: Vec<String> = fields
+                .into_iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect();
+            Ok(format!("rec{{{}}}", parts.join(",")))
+        }
+
+        fn variant(
+            &mut self,
+            enum_name: &str,
+            tag: &str,
+            payload: Option<Self::Out>,
+        ) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(match payload {
+                None => format!("{enum_name}/{tag}"),
+                Some(p) => format!("{enum_name}/{tag}({p})"),
+            })
+        }
+
+        fn pipe(&mut self, _pipe: &crate::Pipe) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok("pipe".to_string())
+        }
+
+        fn other(&mut self, val: &Value) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            match val {
+                Value::Char(c) => Ok(format!("char:{c}")),
+                Value::Func(_) => Ok("func".to_string()),
+                _ => Err("unexpected other"),
+            }
+        }
+    }
+
+    #[test]
+    fn given_every_value_variant_when_folded_with_try_fold_ref_then_structure_and_order_are_preserved(
+    ) {
+        let mut fields = BTreeMap::new();
+        fields.insert(Arc::from("a"), Value::Int(1));
+        fields.insert(Arc::from("b"), Value::some(Value::text("hi")));
+        let mut map = imbl::OrdMap::new();
+        map.insert(crate::Key::Int(7), Value::Bool(true));
+        let mut set = imbl::OrdSet::new();
+        set.insert(crate::Key::Int(1));
+        set.insert(crate::Key::Int(2));
+
+        let root = Value::tuple(vec![
+            Value::Unit,
+            Value::Float(1.5),
+            Value::nil(),
+            Value::list(vec![Value::Int(10), Value::Int(20)]),
+            Value::record(fields),
+            Value::Map(map),
+            Value::Set(set),
+            Value::variant("Status", "Pending", None),
+            Value::variant("Status", "Done", Some(Value::Int(99))),
+            Value::pipe(PipeVal::new(PipeHead::Empty)),
+            Value::Char('z'),
+            Value::Func(Func(Callable::Builtin(Builtin::Eq))),
+        ]);
+
+        let mut folder = CountingSummaryFolder {
+            visits: 0,
+            fail_on_int: None,
+        };
+        let out = root.try_fold_ref(&mut folder).expect("fold must succeed");
+        assert_eq!(
+            out,
+            "tuple[unit,f:1.5,none,list[i:10,i:20],rec{a:i:1,b:some(t:hi)},map{Int(7)=b:true},set(2),Status/Pending,Status/Done(i:99),pipe,char:z,func]"
+        );
+    }
+
+    #[test]
+    fn given_folder_returning_err_when_folding_then_traversal_short_circuits_immediately() {
+        let list = Value::list(vec![Value::Int(1), Value::Int(2), Value::Int(3)]);
+        let mut folder = CountingSummaryFolder {
+            visits: 0,
+            fail_on_int: Some(2),
+        };
+        let err = list.try_fold_ref(&mut folder).expect_err("must fail on 2");
+        assert_eq!(err, "boom");
+        assert_eq!(
+            folder.visits, 2,
+            "traversal must stop immediately after element 2 fails"
+        );
+    }
+
+    #[test]
+    fn given_50000_deep_nested_value_when_folded_on_256k_stack_then_it_completes_without_overflow()
+    {
+        struct DepthFolder;
+        impl crate::ValueFolder for DepthFolder {
+            type Out = usize;
+            type Err = ();
+            fn unit(&mut self) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn int(&mut self, _: i64) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn float(&mut self, _: f64) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn bool(&mut self, _: bool) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn text(&mut self, _: &Arc<str>) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn option(&mut self, inner: Option<usize>) -> Result<usize, ()> {
+                Ok(inner.map_or(1, |d| d + 1))
+            }
+            fn list(&mut self, items: Vec<usize>) -> Result<usize, ()> {
+                Ok(items.into_iter().max().unwrap_or(0) + 1)
+            }
+            fn tuple(&mut self, items: Vec<usize>) -> Result<usize, ()> {
+                Ok(items.into_iter().max().unwrap_or(0) + 1)
+            }
+            fn map(&mut self, entries: Vec<(&crate::Key, usize)>) -> Result<usize, ()> {
+                Ok(entries.into_iter().map(|(_, d)| d).max().unwrap_or(0) + 1)
+            }
+            fn set(&mut self, _: &imbl::OrdSet<crate::Key>) -> Result<usize, ()> {
+                Ok(1)
+            }
+            fn record(&mut self, fields: Vec<(&Arc<str>, usize)>) -> Result<usize, ()> {
+                Ok(fields.into_iter().map(|(_, d)| d).max().unwrap_or(0) + 1)
+            }
+            fn variant(&mut self, _: &str, _: &str, payload: Option<usize>) -> Result<usize, ()> {
+                Ok(payload.map_or(1, |d| d + 1))
+            }
+            fn pipe(&mut self, _: &crate::Pipe) -> Result<usize, ()> {
+                Ok(1)
+            }
+            fn other(&mut self, _: &Value) -> Result<usize, ()> {
+                Ok(1)
+            }
+        }
+
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut v = Value::Int(0);
+                for i in 0..50_000 {
+                    v = match i % 3 {
+                        0 => Value::some(v),
+                        1 => Value::list(vec![v]),
+                        _ => {
+                            let mut fields = BTreeMap::new();
+                            fields.insert(Arc::from("n"), v);
+                            Value::record(fields)
+                        }
+                    };
+                }
+                let depth = v
+                    .try_fold_ref(&mut DepthFolder)
+                    .expect("50,000-deep fold must succeed on 256 KiB stack");
+                assert_eq!(depth, 50_000);
+            })
+            .expect("spawn 256 KiB stack thread");
+        handle.join().expect("thread must not overflow stack");
+    }
 }
