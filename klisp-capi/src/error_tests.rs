@@ -102,6 +102,7 @@ fn given_an_attributed_diagnostic_when_converted_then_the_source_is_reported() {
         message: "unbound symbol `y`".into(),
         pos: Some(Pos { line: 3, col: 7 }),
         source: Some("helpers.klisp".into()),
+        kind: klisp::DiagnosticKind::Type,
     };
     let error = klisp_error::from(diagnostic);
     assert_eq!(source(&error).as_deref(), Some("helpers.klisp"));
@@ -114,6 +115,7 @@ fn given_an_unplaced_diagnostic_when_converted_then_no_position_is_reported() {
         message: "empty source".into(),
         pos: None,
         source: None,
+        kind: klisp::DiagnosticKind::Syntax,
     };
     let error = klisp_error::from(diagnostic);
     assert_eq!(position(&error), None);
@@ -126,6 +128,7 @@ fn given_an_empty_source_name_when_converted_then_the_source_is_present_and_empt
         message: "bad".into(),
         pos: None,
         source: Some(String::new()),
+        kind: klisp::DiagnosticKind::Type,
     };
     assert_eq!(source(&klisp_error::from(diagnostic)).as_deref(), Some(""));
 }

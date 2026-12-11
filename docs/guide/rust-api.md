@@ -513,14 +513,22 @@ or query language):
 - `inspect_form(source, limits) -> Result<FormInfo, Diagnostic>`: inspect a
   form's head and shape before macro expansion.
 - `Diagnostic`: structured compile error carrying `message`, optional local
-  source position (`pos: Option<Pos>`), and optional source attribution
-  (`source: Option<String>`, settable with `Diagnostic::with_source`), plus
+  source position (`pos: Option<Pos>`), optional source attribution
+  (`source: Option<String>`, settable with `Diagnostic::with_source`), and
+  structured category (`kind: DiagnosticKind`, readable via `Diagnostic::kind()`
+  and settable with `Diagnostic::with_kind`, covering `Syntax`, `Macro`,
+  `ReservedName`, `Type`, `Contract`, `Resolver`, `Limit`, and `Host`), plus
   offset framing helpers (`with_base_pos`, `render_with_base`) so host parsers
   can map klisp spans back to the outer document. `source` is `Some(...)` for
   errors in `declare_with_helpers`, `declare_with_resolver` (except resolver
   errors or cycles originating in the target function itself), `declare_module`,
   and `include`d files in `declare_with` / `free_symbols`, and `None` for
   single-source main-body errors.
+- `Value::try_fold_ref(&self, folder: &mut impl ValueFolder) -> Result<F::Out, F::Err>`:
+  iteratively folds any `Value` bottom-up on a heap stack (backed by the crate's
+  internal traversal engine) so hosts can convert arbitrarily deep values into
+  domain types on small thread stacks without recursion or stack overflow.
+  Returning `Err` from any `ValueFolder` method aborts traversal immediately.
 
 ## Spec suite for hosts (`klisp-spec`)
 
