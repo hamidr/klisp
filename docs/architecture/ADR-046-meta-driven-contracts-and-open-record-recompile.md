@@ -1,7 +1,7 @@
 ---
 id: ADR-046
 title: Optional-scalar return constraint, meta-driven contracts, and open-record recompile unification
-status: implementing
+status: implemented
 date: 2026-12-11
 status_date: 2026-12-11
 summary: Add ReturnConstraint::OptionalScalar, Dialect::with_meta_contract, and OpenRecord floor unification in recompile
@@ -127,7 +127,7 @@ verification. This satisfies the Demand by moving all three checks into
 - [x] T2 Add `Dialect::with_meta_contract` and wire it through `declare_with`, `declare_with_helpers`, and `declare_with_resolver` with unit tests (after: T1)
 - [x] T3 Synthesize `OpenRecord` parameter floors in `recompile_artifact_with` with unit tests (after: T2)
 - [x] T4 Update `docs/guide/rust-api.md` for `OptionalScalar`, `with_meta_contract`, and `OpenRecord` fallback recompilation (after: T3)
-- [ ] G1 Verify `OptionalScalar` tests pass (after: T1)
-- [ ] G2 Verify `with_meta_contract` tests pass (after: T2)
-- [ ] G3 Verify `OpenRecord` recompile tests pass (after: T3)
-- [ ] G4 Verify full test suites (`--all-features`, `--no-default-features`), clippy, fmt, and `klisp-capi` pass (after: T4)
+- [x] G1 Verify `OptionalScalar` tests pass (after: T1)
+- [x] G2 Verify `with_meta_contract` tests pass (after: T2)
+- [x] G3 Verify `OpenRecord` recompile tests pass (after: T3)
+- [x] G4 Verify full test suites (`--all-features`, `--no-default-features`), clippy, fmt, and `klisp-capi` pass (after: T4)
