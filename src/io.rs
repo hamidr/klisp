@@ -1746,204 +1746,460 @@ pub(crate) fn drive_step_func(
     StepOutcome { result, fuel_used }
 }
 
-fn encode_journal_value(v: &Value) -> Value {
-    match v {
-        Value::Int(_)
-        | Value::Float(_)
-        | Value::Bool(_)
-        | Value::Text(_)
-        | Value::Char(_)
-        | Value::Unit
-        | Value::Set(_) => v.clone(),
-        Value::List(l) => Value::list(l.as_slice().iter().map(encode_journal_value).collect()),
-        Value::Tuple(items) => Value::tuple(items.iter().map(encode_journal_value).collect()),
-        Value::Map(m) => {
-            let mut out = imbl::OrdMap::new();
-            for (k, val) in m.iter() {
-                out.insert(k.clone(), encode_journal_value(val));
+enum JournalEncTask<'a> {
+    Val(&'a Value),
+    Func(&'a Func),
+    Pipe(&'a PipeVal),
+    Immediate(Value),
+    BuildList(usize),
+    BuildTuple(usize),
+    BuildMap(Vec<crate::value::Key>),
+    BuildRecord(Vec<Arc<str>>),
+    BuildSome,
+    BuildVariant(Arc<str>, Arc<str>),
+    BuildClosure(u32, usize),
+    BuildPipe {
+        node_count: usize,
+        root: Value,
+    },
+    BuildPipeChain {
+        tag: &'static str,
+        stage_count: usize,
+    },
+    BuildPipeExtend {
+        base: Value,
+        stage_count: usize,
+    },
+    BuildStage {
+        tag: &'static str,
+        arg_count: usize,
+    },
+    BuildHeadFromList(usize),
+    BuildHeadOnce,
+    BuildHeadIterate,
+    BuildHeadUnfold,
+    BuildHeadSource(Arc<str>, usize),
+}
+
+fn push_journal_pipe_head<'a>(
+    head: &'a PipeHead,
+    inputs: &[usize],
+    tasks: &mut Vec<JournalEncTask<'a>>,
+) {
+    let input = |index: &usize| journal_node_index(*index);
+    match head {
+        PipeHead::FromList(l) => {
+            let items = l.as_slice();
+            tasks.push(JournalEncTask::BuildHeadFromList(items.len()));
+            for item in items.iter().rev() {
+                tasks.push(JournalEncTask::Val(item));
             }
-            Value::Map(out)
         }
-        Value::Record(r) => {
-            let mut out = std::collections::BTreeMap::new();
-            for (k, val) in r.iter() {
-                out.insert(Arc::clone(k), encode_journal_value(val));
+        PipeHead::Empty => {
+            tasks.push(JournalEncTask::Immediate(Value::tuple(vec![
+                Value::text("empty"),
+                Value::nil(),
+            ])));
+        }
+        PipeHead::Once(v) => {
+            tasks.push(JournalEncTask::BuildHeadOnce);
+            tasks.push(JournalEncTask::Val(v));
+        }
+        PipeHead::Iterate { init, step } => {
+            tasks.push(JournalEncTask::BuildHeadIterate);
+            tasks.push(JournalEncTask::Func(step));
+            tasks.push(JournalEncTask::Val(init));
+        }
+        PipeHead::Unfold { seed, step } => {
+            tasks.push(JournalEncTask::BuildHeadUnfold);
+            tasks.push(JournalEncTask::Func(step));
+            tasks.push(JournalEncTask::Val(seed));
+        }
+        PipeHead::Source { name, args } => {
+            tasks.push(JournalEncTask::BuildHeadSource(name.clone(), args.len()));
+            for arg in args.iter().rev() {
+                tasks.push(JournalEncTask::Val(arg));
             }
-            Value::Record(Arc::new(out))
         }
-        Value::Option(None) => Value::nil(),
-        Value::Option(Some(inner)) => Value::some(encode_journal_value(inner)),
-        Value::Variant(variant) => Value::variant(
-            Arc::clone(&variant.enum_name),
-            Arc::clone(&variant.tag),
-            variant.payload.as_ref().map(encode_journal_value),
-        ),
-        Value::Func(f) => encode_journal_func(f),
-        Value::Pipe(p) => encode_journal_pipe(&p.0),
-        Value::Lazy(_) => Value::text("#<lazy>"),
+        PipeHead::Merge(_) => {
+            tasks.push(JournalEncTask::Immediate(Value::tuple(vec![
+                Value::text("merge"),
+                Value::list(inputs.iter().map(input).collect()),
+            ])));
+        }
+        PipeHead::Zip(..) => {
+            let mut items = vec![Value::text("zip")];
+            items.extend(inputs.iter().map(input));
+            tasks.push(JournalEncTask::Immediate(Value::tuple(items)));
+        }
     }
+}
+
+fn push_journal_stages<'a>(
+    stages: &[&'a crate::value::PipeStage],
+    tasks: &mut Vec<JournalEncTask<'a>>,
+) {
+    for stage in stages.iter().rev() {
+        let args = stage.args();
+        let slice = args.as_slice();
+        tasks.push(JournalEncTask::BuildStage {
+            tag: stage.tag(),
+            arg_count: slice.len(),
+        });
+        for arg in slice.iter().rev() {
+            match *arg {
+                StageArg::Func(f) => tasks.push(JournalEncTask::Func(f)),
+                StageArg::Value(v) => tasks.push(JournalEncTask::Val(v)),
+                StageArg::Int(n) => tasks.push(JournalEncTask::Immediate(Value::Int(n))),
+            }
+        }
+    }
+}
+
+fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
+    let mut tasks = vec![first];
+    let mut out: Vec<Value> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            JournalEncTask::Immediate(v) => out.push(v),
+            JournalEncTask::Val(v) => match v {
+                Value::Int(_)
+                | Value::Float(_)
+                | Value::Bool(_)
+                | Value::Text(_)
+                | Value::Char(_)
+                | Value::Unit
+                | Value::Set(_) => out.push(v.clone()),
+                Value::List(l) => {
+                    let items = l.as_slice();
+                    tasks.push(JournalEncTask::BuildList(items.len()));
+                    for item in items.iter().rev() {
+                        tasks.push(JournalEncTask::Val(item));
+                    }
+                }
+                Value::Tuple(items) => {
+                    tasks.push(JournalEncTask::BuildTuple(items.len()));
+                    for item in items.iter().rev() {
+                        tasks.push(JournalEncTask::Val(item));
+                    }
+                }
+                Value::Map(m) => {
+                    let mut keys = Vec::with_capacity(m.len());
+                    let mut vals = Vec::with_capacity(m.len());
+                    for (k, val) in m.iter() {
+                        keys.push(k.clone());
+                        vals.push(val);
+                    }
+                    tasks.push(JournalEncTask::BuildMap(keys));
+                    for val in vals.into_iter().rev() {
+                        tasks.push(JournalEncTask::Val(val));
+                    }
+                }
+                Value::Record(r) => {
+                    let mut keys = Vec::with_capacity(r.len());
+                    let mut vals = Vec::with_capacity(r.len());
+                    for (k, val) in r.iter() {
+                        keys.push(Arc::clone(k));
+                        vals.push(val);
+                    }
+                    tasks.push(JournalEncTask::BuildRecord(keys));
+                    for val in vals.into_iter().rev() {
+                        tasks.push(JournalEncTask::Val(val));
+                    }
+                }
+                Value::Option(None) => out.push(Value::nil()),
+                Value::Option(Some(inner)) => {
+                    tasks.push(JournalEncTask::BuildSome);
+                    tasks.push(JournalEncTask::Val(inner));
+                }
+                Value::Variant(variant) => {
+                    if let Some(payload) = &variant.payload {
+                        tasks.push(JournalEncTask::BuildVariant(
+                            Arc::clone(&variant.enum_name),
+                            Arc::clone(&variant.tag),
+                        ));
+                        tasks.push(JournalEncTask::Val(payload));
+                    } else {
+                        out.push(Value::variant(
+                            Arc::clone(&variant.enum_name),
+                            Arc::clone(&variant.tag),
+                            None,
+                        ));
+                    }
+                }
+                Value::Func(f) => tasks.push(JournalEncTask::Func(f)),
+                Value::Pipe(p) => tasks.push(JournalEncTask::Pipe(&p.0)),
+                Value::Lazy(_) => out.push(Value::text("#<lazy>")),
+            },
+            JournalEncTask::Func(f) => match &f.0 {
+                Callable::Closure { chunk_id, captures } => {
+                    tasks.push(JournalEncTask::BuildClosure(*chunk_id, captures.len()));
+                    for cap in captures.iter().rev() {
+                        tasks.push(JournalEncTask::Val(cap));
+                    }
+                }
+                Callable::Builtin(b) => {
+                    out.push(Value::tuple(vec![
+                        Value::text("builtin"),
+                        Value::text(b.name()),
+                    ]));
+                }
+                Callable::Command(name) => {
+                    out.push(Value::tuple(vec![
+                        Value::text("command"),
+                        Value::Text(name.clone()),
+                    ]));
+                }
+                Callable::PipeSource(name) => {
+                    out.push(Value::tuple(vec![
+                        Value::text("pipe_source"),
+                        Value::Text(name.clone()),
+                    ]));
+                }
+            },
+            JournalEncTask::Pipe(p) => {
+                let nodes = crate::artifact::pipe_node_table(p);
+                let root = journal_node_index(nodes.len() - 1);
+                tasks.push(JournalEncTask::BuildPipe {
+                    node_count: nodes.len(),
+                    root,
+                });
+                for node in nodes.into_iter().rev() {
+                    match node {
+                        PipeNode::Chain {
+                            head,
+                            inputs,
+                            stages,
+                        } if stages.is_empty() => {
+                            push_journal_pipe_head(head, &inputs, &mut tasks);
+                        }
+                        PipeNode::Chain {
+                            head,
+                            inputs,
+                            stages,
+                        } => {
+                            tasks.push(JournalEncTask::BuildPipeChain {
+                                tag: "chain",
+                                stage_count: stages.len(),
+                            });
+                            push_journal_stages(&stages, &mut tasks);
+                            push_journal_pipe_head(head, &inputs, &mut tasks);
+                        }
+                        PipeNode::Extend { base, stages } => {
+                            tasks.push(JournalEncTask::BuildPipeExtend {
+                                base: journal_node_index(base),
+                                stage_count: stages.len(),
+                            });
+                            push_journal_stages(&stages, &mut tasks);
+                        }
+                    }
+                }
+            }
+            JournalEncTask::BuildList(n) => {
+                let items = out.split_off(out.len() - n);
+                out.push(Value::list(items));
+            }
+            JournalEncTask::BuildTuple(n) => {
+                let items = out.split_off(out.len() - n);
+                out.push(Value::tuple(items));
+            }
+            JournalEncTask::BuildMap(keys) => {
+                let vals = out.split_off(out.len() - keys.len());
+                let mut m = imbl::OrdMap::new();
+                for (k, v) in keys.into_iter().zip(vals) {
+                    m.insert(k, v);
+                }
+                out.push(Value::Map(m));
+            }
+            JournalEncTask::BuildRecord(keys) => {
+                let vals = out.split_off(out.len() - keys.len());
+                let mut r = std::collections::BTreeMap::new();
+                for (k, v) in keys.into_iter().zip(vals) {
+                    r.insert(k, v);
+                }
+                out.push(Value::Record(Arc::new(r)));
+            }
+            JournalEncTask::BuildSome => {
+                let inner = out.pop().expect("some inner");
+                out.push(Value::some(inner));
+            }
+            JournalEncTask::BuildVariant(enum_name, tag) => {
+                let payload = out.pop().expect("variant payload");
+                out.push(Value::variant(enum_name, tag, Some(payload)));
+            }
+            JournalEncTask::BuildClosure(chunk_id, n) => {
+                let captures = out.split_off(out.len() - n);
+                out.push(Value::tuple(vec![
+                    Value::text("closure"),
+                    Value::Int(i64::from(chunk_id)),
+                    Value::list(captures),
+                ]));
+            }
+            JournalEncTask::BuildPipe { node_count, root } => {
+                let nodes = out.split_off(out.len() - node_count);
+                out.push(Value::tuple(vec![
+                    Value::text("pipes"),
+                    Value::list(nodes),
+                    root,
+                ]));
+            }
+            JournalEncTask::BuildPipeChain { tag, stage_count } => {
+                let stages = out.split_off(out.len() - stage_count);
+                let from = out.pop().expect("pipe chain head");
+                out.push(Value::tuple(vec![
+                    Value::text(tag),
+                    from,
+                    Value::list(stages),
+                ]));
+            }
+            JournalEncTask::BuildPipeExtend { base, stage_count } => {
+                let stages = out.split_off(out.len() - stage_count);
+                out.push(Value::tuple(vec![
+                    Value::text("extend"),
+                    base,
+                    Value::list(stages),
+                ]));
+            }
+            JournalEncTask::BuildStage { tag, arg_count } => {
+                let args = out.split_off(out.len() - arg_count);
+                let mut items = Vec::with_capacity(1 + arg_count.max(1));
+                items.push(Value::text(tag));
+                if args.is_empty() {
+                    items.push(Value::nil());
+                } else {
+                    items.extend(args);
+                }
+                out.push(Value::tuple(items));
+            }
+            JournalEncTask::BuildHeadFromList(n) => {
+                let items = out.split_off(out.len() - n);
+                out.push(Value::tuple(vec![
+                    Value::text("from_list"),
+                    Value::list(items),
+                ]));
+            }
+            JournalEncTask::BuildHeadOnce => {
+                let v = out.pop().expect("once val");
+                out.push(Value::tuple(vec![Value::text("once"), v]));
+            }
+            JournalEncTask::BuildHeadIterate => {
+                let step = out.pop().expect("iterate step");
+                let init = out.pop().expect("iterate init");
+                out.push(Value::tuple(vec![Value::text("iterate"), init, step]));
+            }
+            JournalEncTask::BuildHeadUnfold => {
+                let step = out.pop().expect("unfold step");
+                let seed = out.pop().expect("unfold seed");
+                out.push(Value::tuple(vec![Value::text("unfold"), seed, step]));
+            }
+            JournalEncTask::BuildHeadSource(name, n) => {
+                let args = out.split_off(out.len() - n);
+                out.push(Value::tuple(vec![
+                    Value::text("source"),
+                    Value::Text(name),
+                    Value::list(args),
+                ]));
+            }
+        }
+    }
+    out.pop().expect("journal encode root")
+}
+
+fn encode_journal_value(v: &Value) -> Value {
+    run_journal_encode(JournalEncTask::Val(v))
 }
 
 fn encode_journal_func(f: &Func) -> Value {
-    match &f.0 {
-        Callable::Closure { chunk_id, captures } => Value::tuple(vec![
-            Value::text("closure"),
-            Value::Int(i64::from(*chunk_id)),
-            Value::list(captures.iter().map(encode_journal_value).collect()),
-        ]),
-        Callable::Builtin(b) => Value::tuple(vec![Value::text("builtin"), Value::text(b.name())]),
-        Callable::Command(name) => {
-            Value::tuple(vec![Value::text("command"), Value::Text(name.clone())])
-        }
-        Callable::PipeSource(name) => {
-            Value::tuple(vec![Value::text("pipe_source"), Value::Text(name.clone())])
-        }
-    }
+    run_journal_encode(JournalEncTask::Func(f))
 }
 
 fn encode_journal_pipe(p: &PipeVal) -> Value {
-    let nodes = crate::artifact::pipe_node_table(p);
-    let root = journal_node_index(nodes.len() - 1);
-    let nodes = nodes.iter().map(encode_journal_pipe_node).collect();
-    Value::tuple(vec![Value::text("pipes"), Value::list(nodes), root])
+    run_journal_encode(JournalEncTask::Pipe(p))
 }
 
 fn journal_node_index(index: usize) -> Value {
     Value::Int(i64::try_from(index).unwrap_or(i64::MAX))
 }
 
-fn encode_journal_pipe_node(node: &PipeNode<'_>) -> Value {
-    let (tag, from, stages) = match node {
-        PipeNode::Chain {
-            head,
-            inputs,
-            stages,
-        } if stages.is_empty() => return encode_journal_pipe_head(head, inputs),
-        PipeNode::Chain {
-            head,
-            inputs,
-            stages,
-        } => ("chain", encode_journal_pipe_head(head, inputs), stages),
-        PipeNode::Extend { base, stages } => ("extend", journal_node_index(*base), stages),
-    };
-    let stages = stages
-        .iter()
-        .map(|stage| {
-            let args = stage.args();
-            let args = args.as_slice();
-            let mut items = Vec::with_capacity(1 + args.len().max(1));
-            items.push(Value::text(stage.tag()));
-            if args.is_empty() {
-                items.push(Value::nil());
-            } else {
-                for arg in args {
-                    items.push(encode_journal_stage_arg(*arg));
+fn is_pure_data_value(root: &Value) -> bool {
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Int(_)
+            | Value::Float(_)
+            | Value::Bool(_)
+            | Value::Text(_)
+            | Value::Char(_)
+            | Value::Unit
+            | Value::Set(_)
+            | Value::Option(None) => {}
+            Value::Option(Some(inner)) => stack.push(inner),
+            Value::List(l) => stack.extend(l.as_slice().iter()),
+            Value::Tuple(items) => {
+                if items.len() < 2 {
+                    return false;
+                }
+                stack.extend(items.iter());
+            }
+            Value::Map(m) => stack.extend(m.values()),
+            Value::Record(r) => stack.extend(r.values()),
+            Value::Variant(variant) => {
+                if variant.enum_name.is_empty() || variant.tag.is_empty() {
+                    return false;
+                }
+                if let Some(payload) = &variant.payload {
+                    stack.push(payload);
                 }
             }
-            Value::tuple(items)
-        })
-        .collect();
-    Value::tuple(vec![Value::text(tag), from, Value::list(stages)])
-}
-
-fn encode_journal_pipe_head(head: &PipeHead, inputs: &[usize]) -> Value {
-    let input = |index: &usize| journal_node_index(*index);
-    match head {
-        PipeHead::FromList(l) => Value::tuple(vec![
-            Value::text("from_list"),
-            Value::list(l.as_slice().iter().map(encode_journal_value).collect()),
-        ]),
-        PipeHead::Empty => Value::tuple(vec![Value::text("empty"), Value::nil()]),
-        PipeHead::Once(v) => Value::tuple(vec![Value::text("once"), encode_journal_value(v)]),
-        PipeHead::Iterate { init, step } => Value::tuple(vec![
-            Value::text("iterate"),
-            encode_journal_value(init),
-            encode_journal_func(step),
-        ]),
-        PipeHead::Unfold { seed, step } => Value::tuple(vec![
-            Value::text("unfold"),
-            encode_journal_value(seed),
-            encode_journal_func(step),
-        ]),
-        PipeHead::Source { name, args } => Value::tuple(vec![
-            Value::text("source"),
-            Value::Text(name.clone()),
-            Value::list(args.iter().map(encode_journal_value).collect()),
-        ]),
-        PipeHead::Merge(_) => Value::tuple(vec![
-            Value::text("merge"),
-            Value::list(inputs.iter().map(input).collect()),
-        ]),
-        PipeHead::Zip(..) => {
-            let mut items = vec![Value::text("zip")];
-            items.extend(inputs.iter().map(input));
-            Value::tuple(items)
+            Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => return false,
         }
     }
-}
-
-fn encode_journal_stage_arg(arg: StageArg<'_>) -> Value {
-    match arg {
-        StageArg::Func(f) => encode_journal_func(f),
-        StageArg::Value(v) => encode_journal_value(v),
-        StageArg::Int(n) => Value::Int(n),
-    }
-}
-
-fn is_pure_data_value(v: &Value) -> bool {
-    match v {
-        Value::Int(_)
-        | Value::Float(_)
-        | Value::Bool(_)
-        | Value::Text(_)
-        | Value::Char(_)
-        | Value::Unit
-        | Value::Set(_)
-        | Value::Option(None) => true,
-        Value::Option(Some(inner)) => is_pure_data_value(inner),
-        Value::List(l) => l.as_slice().iter().all(is_pure_data_value),
-        Value::Tuple(items) => items.len() >= 2 && items.iter().all(is_pure_data_value),
-        Value::Map(m) => m.values().all(is_pure_data_value),
-        Value::Record(r) => r.values().all(is_pure_data_value),
-        Value::Variant(variant) => {
-            !variant.enum_name.is_empty()
-                && !variant.tag.is_empty()
-                && variant.payload.as_ref().is_none_or(is_pure_data_value)
-        }
-        Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => false,
-    }
+    true
 }
 
 fn matches_init_shape(init: &Value, v: &Value) -> bool {
     if !is_pure_data_value(v) {
         return false;
     }
-    match (init, v) {
-        (Value::Int(_), Value::Int(_))
-        | (Value::Float(_), Value::Float(_))
-        | (Value::Bool(_), Value::Bool(_))
-        | (Value::Text(_), Value::Text(_))
-        | (Value::Char(_), Value::Char(_))
-        | (Value::Unit, Value::Unit)
-        | (Value::List(_), Value::List(_))
-        | (Value::Map(_), Value::Map(_))
-        | (Value::Set(_), Value::Set(_))
-        | (Value::Option(_), Value::Option(_)) => true,
-        (Value::Tuple(a), Value::Tuple(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(ia, ib)| matches_init_shape(ia, ib))
+    let mut stack = vec![(init, v)];
+    while let Some((a, b)) = stack.pop() {
+        match (a, b) {
+            (Value::Int(_), Value::Int(_))
+            | (Value::Float(_), Value::Float(_))
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Text(_), Value::Text(_))
+            | (Value::Char(_), Value::Char(_))
+            | (Value::Unit, Value::Unit)
+            | (Value::List(_), Value::List(_))
+            | (Value::Map(_), Value::Map(_))
+            | (Value::Set(_), Value::Set(_))
+            | (Value::Option(_), Value::Option(_)) => {}
+            (Value::Tuple(ta), Value::Tuple(tb)) => {
+                if ta.len() != tb.len() {
+                    return false;
+                }
+                stack.extend(ta.iter().zip(tb.iter()));
+            }
+            (Value::Record(ra), Value::Record(rb)) => {
+                if ra.len() != rb.len() {
+                    return false;
+                }
+                for ((ka, va), (kb, vb)) in ra.iter().zip(rb.iter()) {
+                    if ka != kb {
+                        return false;
+                    }
+                    stack.push((va, vb));
+                }
+            }
+            (Value::Variant(va), Value::Variant(vb)) => {
+                if va.enum_name != vb.enum_name {
+                    return false;
+                }
+            }
+            _ => return false,
         }
-        (Value::Record(a), Value::Record(b)) => {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|((ka, va), (kb, vb))| ka == kb && matches_init_shape(va, vb))
-        }
-        (Value::Variant(a), Value::Variant(b)) => a.enum_name == b.enum_name,
-        _ => false,
     }
+    true
 }
 
 impl PipeTerminal {

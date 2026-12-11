@@ -947,7 +947,7 @@ fn write_thunk_table(out: &mut String, thunks: &RefCell<ThunkTable>) {
         match snapshot_entry {
             Err(func) => {
                 out.push_str("[\"unevaluated\" ");
-                write_func_with_ctx(out, &func, None, Some(thunks));
+                write_func_with_thunks(out, &func, thunks);
                 out.push(']');
             }
             Ok(val) => {
@@ -1213,10 +1213,10 @@ fn write_closure_head(out: &mut String, chunk_id: u32) {
     out.push_str(" [");
 }
 
-fn write_func_with_ctx(
+fn write_func_cached(
     out: &mut String,
     func: &Func,
-    pipes: Option<&HashMap<*const PipeVal, String>>,
+    pipes: &HashMap<*const PipeVal, String>,
     thunks: Option<&RefCell<ThunkTable>>,
 ) {
     match &func.0 {
@@ -1226,7 +1226,7 @@ fn write_func_with_ctx(
                 if i > 0 {
                     out.push(' ');
                 }
-                write_rt_value_with_ctx(out, v, pipes, thunks);
+                write_rt_value_cached(out, v, pipes, thunks);
             }
             out.push_str("]]");
         }
@@ -1235,7 +1235,19 @@ fn write_func_with_ctx(
 }
 
 fn write_func_with_thunks(out: &mut String, func: &Func, thunks: &RefCell<ThunkTable>) {
-    write_func_with_ctx(out, func, None, Some(thunks));
+    match &func.0 {
+        Callable::Closure { chunk_id, captures } => {
+            write_closure_head(out, *chunk_id);
+            for (i, v) in captures.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_rt_value_with_thunks(out, v, thunks);
+            }
+            out.push_str("]]");
+        }
+        _ => write_named_func(out, func),
+    }
 }
 
 /// Writes a function that holds no values: a builtin, a command or a pipe
@@ -1366,7 +1378,7 @@ fn write_pipe_val_with_cache(
     let nodes = pipe.node_table(
         |head, inputs| {
             let mut form = String::new();
-            write_pipe_head(&mut form, head, inputs, Some(pipes), thunks);
+            write_pipe_head(&mut form, head, inputs, pipes, thunks);
             if inputs.is_empty() {
                 forms.heads.insert(std::ptr::from_ref(head), form.clone());
             }
@@ -1374,7 +1386,7 @@ fn write_pipe_val_with_cache(
         },
         |stage| {
             let mut form = String::new();
-            write_pipe_stage(&mut form, stage, Some(pipes), thunks);
+            write_pipe_stage(&mut form, stage, pipes, thunks);
             forms.stages.insert(std::ptr::from_ref(stage), form.clone());
             form
         },
@@ -1384,7 +1396,7 @@ fn write_pipe_val_with_cache(
         if i > 0 {
             out.push(' ');
         }
-        write_pipe_node(out, node, &forms, Some(pipes), thunks);
+        write_pipe_node(out, node, &forms, pipes, thunks);
     }
     out.push_str("] ");
     out.push_str(&(nodes.len() - 1).to_string());
@@ -1396,12 +1408,12 @@ pub(crate) fn pipe_node_table(pipe: &PipeVal) -> Vec<PipeNode<'_>> {
     pipe.node_table(
         |head, inputs| {
             let mut form = String::new();
-            write_pipe_head(&mut form, head, inputs, Some(&cache), None);
+            write_pipe_head(&mut form, head, inputs, &cache, None);
             form
         },
         |stage| {
             let mut form = String::new();
-            write_pipe_stage(&mut form, stage, Some(&cache), None);
+            write_pipe_stage(&mut form, stage, &cache, None);
             form
         },
     )
@@ -1412,7 +1424,7 @@ fn write_cached_head(
     head: &PipeHead,
     inputs: &[usize],
     forms: &PipeFormCache,
-    pipes: Option<&HashMap<*const PipeVal, String>>,
+    pipes: &HashMap<*const PipeVal, String>,
     thunks: Option<&RefCell<ThunkTable>>,
 ) {
     if let Some(form) = forms.heads.get(&std::ptr::from_ref(head)) {
@@ -1426,7 +1438,7 @@ fn write_pipe_node(
     out: &mut String,
     node: &PipeNode<'_>,
     forms: &PipeFormCache,
-    pipes: Option<&HashMap<*const PipeVal, String>>,
+    pipes: &HashMap<*const PipeVal, String>,
     thunks: Option<&RefCell<ThunkTable>>,
 ) {
     let stages = match node {
@@ -1470,7 +1482,7 @@ fn write_pipe_node(
 fn write_pipe_stage(
     out: &mut String,
     stage: &PipeStage,
-    pipes: Option<&HashMap<*const PipeVal, String>>,
+    pipes: &HashMap<*const PipeVal, String>,
     thunks: Option<&RefCell<ThunkTable>>,
 ) {
     out.push_str("[\"");
@@ -1479,8 +1491,8 @@ fn write_pipe_stage(
     for arg in stage.args().as_slice() {
         out.push(' ');
         match *arg {
-            StageArg::Func(f) => write_func_with_ctx(out, f, pipes, thunks),
-            StageArg::Value(v) => write_rt_value_with_ctx(out, v, pipes, thunks),
+            StageArg::Func(f) => write_func_cached(out, f, pipes, thunks),
+            StageArg::Value(v) => write_rt_value_cached(out, v, pipes, thunks),
             StageArg::Int(n) => out.push_str(&n.to_string()),
         }
     }
@@ -1500,7 +1512,7 @@ fn write_pipe_head(
     out: &mut String,
     head: &PipeHead,
     inputs: &[usize],
-    pipes: Option<&HashMap<*const PipeVal, String>>,
+    pipes: &HashMap<*const PipeVal, String>,
     thunks: Option<&RefCell<ThunkTable>>,
 ) {
     match head {
@@ -1510,28 +1522,28 @@ fn write_pipe_head(
                 if i > 0 {
                     out.push(' ');
                 }
-                write_rt_value_with_ctx(out, v, pipes, thunks);
+                write_rt_value_cached(out, v, pipes, thunks);
             }
             out.push_str("]]");
         }
         PipeHead::Empty => out.push_str("[\"empty\"]"),
         PipeHead::Once(v) => {
             out.push_str("[\"once\" ");
-            write_rt_value_with_ctx(out, v, pipes, thunks);
+            write_rt_value_cached(out, v, pipes, thunks);
             out.push(']');
         }
         PipeHead::Iterate { init, step } => {
             out.push_str("[\"iterate\" ");
-            write_rt_value_with_ctx(out, init, pipes, thunks);
+            write_rt_value_cached(out, init, pipes, thunks);
             out.push(' ');
-            write_func_with_ctx(out, step, pipes, thunks);
+            write_func_cached(out, step, pipes, thunks);
             out.push(']');
         }
         PipeHead::Unfold { seed, step } => {
             out.push_str("[\"unfold\" ");
-            write_rt_value_with_ctx(out, seed, pipes, thunks);
+            write_rt_value_cached(out, seed, pipes, thunks);
             out.push(' ');
-            write_func_with_ctx(out, step, pipes, thunks);
+            write_func_cached(out, step, pipes, thunks);
             out.push(']');
         }
         PipeHead::Source { name, args } => {
@@ -1542,7 +1554,7 @@ fn write_pipe_head(
                 if i > 0 {
                     out.push(' ');
                 }
-                write_rt_value_with_ctx(out, a, pipes, thunks);
+                write_rt_value_cached(out, a, pipes, thunks);
             }
             out.push_str("]]");
         }
@@ -1596,70 +1608,99 @@ fn write_pipe_terminal(out: &mut String, term: &PipeTerminal, thunks: &RefCell<T
 }
 
 fn write_rt_value_with_thunks(out: &mut String, v: &Value, thunks: &RefCell<ThunkTable>) {
-    write_rt_value_with_ctx(out, v, None, Some(thunks));
+    write_with(out, v, &mut RuntimeText { thunks });
 }
 
-fn write_rt_value_with_ctx(
+fn write_rt_value_cached(
     out: &mut String,
     v: &Value,
-    pipes: Option<&HashMap<*const PipeVal, String>>,
+    pipes: &HashMap<*const PipeVal, String>,
     thunks: Option<&RefCell<ThunkTable>>,
 ) {
-    write_with(out, v, &mut RuntimeText { pipes, thunks });
+    write_with(out, v, &mut CachedRuntimeText { pipes, thunks });
 }
 
 /// The text form of runtime values in an IO cache: value text, with
 /// functions as `(func ...)`, pipes as `(pipe ...)`, and lazy thunks as
 /// `(lazy <id>)`.
-struct RuntimeText<'p, 't> {
-    pipes: Option<&'p HashMap<*const PipeVal, String>>,
+struct RuntimeText<'t> {
+    thunks: &'t RefCell<ThunkTable>,
+}
+
+struct CachedRuntimeText<'p, 't> {
+    pipes: &'p HashMap<*const PipeVal, String>,
     thunks: Option<&'t RefCell<ThunkTable>>,
 }
 
-impl<'a> ValueWriter<'a> for RuntimeText<'_, '_> {
-    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
-        match v {
-            Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
-                out.push_str("(func ");
-                write_closure_head(out, *chunk_id);
-                Some(Level {
-                    children: Children::Items(captures.iter()),
-                    close: "]])",
-                    spaced: false,
-                })
-            }
-            Value::Func(func) => {
-                out.push_str("(func ");
-                write_named_func(out, func);
-                out.push(')');
-                None
-            }
-            Value::Pipe(pipe) => {
-                out.push_str("(pipe ");
-                if let Some(cache) = self.pipes {
-                    let cached = cache
-                        .get(&std::ptr::from_ref(&*pipe.0))
-                        .expect("pre-serialized nested pipe");
-                    out.push_str(cached);
-                } else {
-                    write_pipe_val(out, &pipe.0, self.thunks);
-                }
-                out.push(')');
-                None
-            }
-            Value::Lazy(lazy) => {
-                if let Some(thunks) = self.thunks {
-                    let id = thunks.borrow_mut().intern(lazy);
-                    out.push_str("(lazy ");
-                    out.push_str(&id.to_string());
-                    out.push(')');
-                    None
-                } else {
-                    open_value_text(out, v)
-                }
-            }
-            _ => open_value_text(out, v),
+fn open_runtime_non_pipe<'a>(
+    out: &mut String,
+    v: &'a Value,
+    thunks: Option<&RefCell<ThunkTable>>,
+) -> Option<Level<'a>> {
+    match v {
+        Value::Func(Func(Callable::Closure { chunk_id, captures })) => {
+            out.push_str("(func ");
+            write_closure_head(out, *chunk_id);
+            Some(Level {
+                children: Children::Items(captures.iter()),
+                close: "]])",
+                spaced: false,
+            })
         }
+        Value::Func(func) => {
+            out.push_str("(func ");
+            write_named_func(out, func);
+            out.push(')');
+            None
+        }
+        Value::Lazy(lazy) => {
+            if let Some(thunks) = thunks {
+                let id = thunks.borrow_mut().intern(lazy);
+                out.push_str("(lazy ");
+                out.push_str(&id.to_string());
+                out.push(')');
+                None
+            } else {
+                open_value_text(out, v)
+            }
+        }
+        _ => open_value_text(out, v),
+    }
+}
+
+impl<'a> ValueWriter<'a> for RuntimeText<'_> {
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
+        if let Value::Pipe(pipe) = v {
+            out.push_str("(pipe ");
+            write_pipe_val(out, &pipe.0, Some(self.thunks));
+            out.push(')');
+            return None;
+        }
+        open_runtime_non_pipe(out, v, Some(self.thunks))
+    }
+
+    fn entry_key(&mut self, out: &mut String, key: &Key) {
+        write_key(out, key);
+    }
+
+    fn field_name(&mut self, out: &mut String, name: &str) {
+        write_record_key(out, name);
+    }
+}
+
+impl<'a> ValueWriter<'a> for CachedRuntimeText<'_, '_> {
+    fn open(&mut self, out: &mut String, v: &'a Value) -> Option<Level<'a>> {
+        if let Value::Pipe(pipe) = v {
+            out.push_str("(pipe ");
+            let cached = self
+                .pipes
+                .get(&std::ptr::from_ref(&*pipe.0))
+                .expect("pre-serialized nested pipe");
+            out.push_str(cached);
+            out.push(')');
+            return None;
+        }
+        open_runtime_non_pipe(out, v, self.thunks)
     }
 
     fn entry_key(&mut self, out: &mut String, key: &Key) {
@@ -3945,9 +3986,15 @@ fn verify_pat_rule(rule: &PatRule, locals_count: u16) -> Result<(), ArtifactErro
 }
 
 #[derive(Clone, Copy)]
-struct SnapshotDecoder<'p, 't> {
+struct SnapshotDecoder<'t> {
     max_pipe_operators: usize,
-    decoded_pipes: Option<&'p HashMap<usize, Arc<PipeVal>>>,
+    thunks: &'t [LazyVal],
+}
+
+#[derive(Clone, Copy)]
+struct CachedSnapshotDecoder<'p, 't> {
+    max_pipe_operators: usize,
+    decoded_pipes: &'p HashMap<usize, Arc<PipeVal>>,
     thunks: &'t [LazyVal],
 }
 
@@ -3992,7 +4039,6 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
         .collect();
     let decoder = SnapshotDecoder {
         max_pipe_operators: limits.max_pipe_operators,
-        decoded_pipes: None,
         thunks: &thunks,
     };
     for (i, tnode) in thunk_nodes.iter().enumerate() {
@@ -4075,7 +4121,7 @@ pub(crate) fn cache_from_text(text: &str, limits: SourceLimits) -> Result<IoCach
     })
 }
 
-impl SnapshotDecoder<'_, '_> {
+impl SnapshotDecoder<'_> {
     fn decode_thunk_entry(self, node: &Node) -> Result<LazyState, ArtifactError> {
         let NodeKind::Vector(items, _) = &node.kind else {
             return Err(ArtifactError::InvalidFormat(
@@ -4422,7 +4468,7 @@ impl SnapshotDecoder<'_, '_> {
     }
 
     fn decode_func(self, node: &Node) -> Result<Func, ArtifactError> {
-        match self.func_form(node)? {
+        match decode_func_form(node)? {
             FuncForm::Closure(chunk_id, capture_nodes) => {
                 let mut captures = Vec::with_capacity(capture_nodes.len());
                 for capture in capture_nodes {
@@ -4436,63 +4482,63 @@ impl SnapshotDecoder<'_, '_> {
             FuncForm::Whole(func) => Ok(func),
         }
     }
+}
 
-    fn func_form<'a, 'e>(self, node: &'a Node<'e>) -> Result<FuncForm<'a, 'e>, ArtifactError> {
-        let NodeKind::Vector(items, _) = &node.kind else {
-            return Err(ArtifactError::InvalidFormat(
-                "func must be vector".to_string(),
-            ));
-        };
-        let Some(Node {
-            kind: NodeKind::Str(tag),
-            ..
-        }) = items.first()
-        else {
-            return Err(ArtifactError::InvalidFormat("func missing tag".to_string()));
-        };
-        match (*tag, items.as_slice()) {
-            (
-                "closure",
-                [_, cid, Node {
-                    kind: NodeKind::Vector(cnodes, _),
-                    ..
-                }],
-            ) => Ok(FuncForm::Closure(decode_u32(cid)?, cnodes)),
-            (
-                "builtin",
-                [_, Node {
-                    kind: NodeKind::Str(s),
-                    ..
-                }],
-            ) => {
-                let bname = decode_esc(s)?;
-                let Some(b) = Builtin::from_name(&bname) else {
-                    return Err(ArtifactError::InvalidFormat(format!(
-                        "unknown builtin `{bname}`"
-                    )));
-                };
-                Ok(FuncForm::Whole(Func(Callable::Builtin(b))))
-            }
-            (
-                "command",
-                [_, Node {
-                    kind: NodeKind::Str(s),
-                    ..
-                }],
-            ) => Ok(FuncForm::Whole(Func(Callable::Command(Arc::from(
-                decode_esc(s)?,
-            ))))),
-            (
-                "pipe_source",
-                [_, Node {
-                    kind: NodeKind::Str(s),
-                    ..
-                }],
-            ) => Ok(FuncForm::Whole(Func(Callable::PipeSource(Arc::from(
-                decode_esc(s)?,
-            ))))),
-            _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
+fn decode_func_form<'a, 'e>(node: &'a Node<'e>) -> Result<FuncForm<'a, 'e>, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            "func must be vector".to_string(),
+        ));
+    };
+    let Some(Node {
+        kind: NodeKind::Str(tag),
+        ..
+    }) = items.first()
+    else {
+        return Err(ArtifactError::InvalidFormat("func missing tag".to_string()));
+    };
+    match (*tag, items.as_slice()) {
+        (
+            "closure",
+            [_, cid, Node {
+                kind: NodeKind::Vector(cnodes, _),
+                ..
+            }],
+        ) => Ok(FuncForm::Closure(decode_u32(cid)?, cnodes)),
+        (
+            "builtin",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => {
+            let bname = decode_esc(s)?;
+            let Some(b) = Builtin::from_name(&bname) else {
+                return Err(ArtifactError::InvalidFormat(format!(
+                    "unknown builtin `{bname}`"
+                )));
+            };
+            Ok(FuncForm::Whole(Func(Callable::Builtin(b))))
         }
+        (
+            "command",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(FuncForm::Whole(Func(Callable::Command(Arc::from(
+            decode_esc(s)?,
+        ))))),
+        (
+            "pipe_source",
+            [_, Node {
+                kind: NodeKind::Str(s),
+                ..
+            }],
+        ) => Ok(FuncForm::Whole(Func(Callable::PipeSource(Arc::from(
+            decode_esc(s)?,
+        ))))),
+        _ => Err(ArtifactError::InvalidFormat("invalid func".to_string())),
     }
 }
 
@@ -4536,7 +4582,7 @@ fn pipe_refused(msg: String) -> ArtifactError {
 }
 
 struct ArtifactStageArgReader<'a, 'src, 'p, 't> {
-    decoder: SnapshotDecoder<'p, 't>,
+    decoder: CachedSnapshotDecoder<'p, 't>,
     args: std::slice::Iter<'a, Node<'src>>,
 }
 
@@ -4683,7 +4729,7 @@ fn scan_pipe_node_for_child_pipes<'a, 'e>(pipe_node: &'a Node<'e>, out: &mut Vec
     }
 }
 
-impl SnapshotDecoder<'_, '_> {
+impl SnapshotDecoder<'_> {
     fn decode_top_pipe_val(self, root: &Node) -> Result<PipeVal, ArtifactError> {
         let mut decoded: HashMap<usize, Arc<PipeVal>> = HashMap::new();
         let mut children = Vec::new();
@@ -4696,9 +4742,9 @@ impl SnapshotDecoder<'_, '_> {
                 continue;
             }
             if expanded {
-                let sub_decoder = SnapshotDecoder {
+                let sub_decoder = CachedSnapshotDecoder {
                     max_pipe_operators: self.max_pipe_operators,
-                    decoded_pipes: Some(&decoded),
+                    decoded_pipes: &decoded,
                     thunks: self.thunks,
                 };
                 let pipe = sub_decoder.decode_pipe_val(node)?;
@@ -4716,9 +4762,9 @@ impl SnapshotDecoder<'_, '_> {
                 }
             }
         }
-        let root_decoder = SnapshotDecoder {
+        let root_decoder = CachedSnapshotDecoder {
             max_pipe_operators: self.max_pipe_operators,
-            decoded_pipes: Some(&decoded),
+            decoded_pipes: &decoded,
             thunks: self.thunks,
         };
         let pipe = root_decoder.decode_pipe_val(root)?;
@@ -4726,7 +4772,9 @@ impl SnapshotDecoder<'_, '_> {
             .map_err(pipe_refused)?;
         Ok(pipe)
     }
+}
 
+impl CachedSnapshotDecoder<'_, '_> {
     fn decode_pipe_val(self, node: &Node) -> Result<PipeVal, ArtifactError> {
         match tagged_pipe_form(node)? {
             ("pipes", items) => self.decode_pipe_table(items),
@@ -4822,7 +4870,7 @@ impl SnapshotDecoder<'_, '_> {
         let mut current = node;
         let mut decode_tree_input = |input: &Node| {
             self.decoded_pipes
-                .and_then(|cache| cache.get(&(std::ptr::from_ref(input) as usize)))
+                .get(&(std::ptr::from_ref(input) as usize))
                 .cloned()
                 .ok_or_else(|| ArtifactError::InvalidFormat("invalid pipe_val".to_string()))
         };
@@ -4948,6 +4996,28 @@ impl SnapshotDecoder<'_, '_> {
             .ok_or_else(|| ArtifactError::InvalidFormat("invalid pipe_val".to_string()))
     }
 
+    fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
+        decode_with(node, &self)
+    }
+
+    fn decode_func(self, node: &Node) -> Result<Func, ArtifactError> {
+        match decode_func_form(node)? {
+            FuncForm::Closure(chunk_id, capture_nodes) => {
+                let mut captures = Vec::with_capacity(capture_nodes.len());
+                for capture in capture_nodes {
+                    captures.push(self.decode_rt_value(capture)?);
+                }
+                Ok(Func(Callable::Closure {
+                    chunk_id,
+                    captures: Arc::new(captures),
+                }))
+            }
+            FuncForm::Whole(func) => Ok(func),
+        }
+    }
+}
+
+impl SnapshotDecoder<'_> {
     fn decode_pipe_terminal(self, node: &Node) -> Result<PipeTerminal, ArtifactError> {
         let NodeKind::Vector(items, _) = &node.kind else {
             return Err(ArtifactError::InvalidFormat(
@@ -5024,7 +5094,7 @@ fn tagged_pipe_form<'n, 'e>(
     Ok((tag, items))
 }
 
-impl SnapshotDecoder<'_, '_> {
+impl SnapshotDecoder<'_> {
     fn decode_rt_value(self, node: &Node) -> Result<Value, ArtifactError> {
         decode_with(node, &self)
     }
@@ -5037,7 +5107,7 @@ enum FuncForm<'a, 'e> {
     Whole(Func),
 }
 
-impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder<'_, '_> {
+impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder<'_> {
     type Error = ArtifactError;
 
     fn invalid(&self, message: String) -> ArtifactError {
@@ -5053,7 +5123,7 @@ impl<'a, 'e> ValueReader<'a, 'e> for SnapshotDecoder<'_, '_> {
     }
 }
 
-impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_, '_> {
+impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_> {
     const UNSUPPORTED_LIST: &'static str = "unsupported list form in value";
     const UNSUPPORTED_VALUE: &'static str = "unsupported value in artifact";
 
@@ -5067,7 +5137,7 @@ impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_, '_> {
             return None;
         };
         match head {
-            "func" => Some(self.func_form(inner).map(|form| match form {
+            "func" => Some(decode_func_form(inner).map(|form| match form {
                 FuncForm::Closure(chunk_id, captures) => {
                     walk.exit(Build::Closure {
                         chunk_id,
@@ -5078,16 +5148,72 @@ impl<'a, 'e> EdnDialect<'a, 'e> for SnapshotDecoder<'_, '_> {
                 }
                 FuncForm::Whole(func) => Some(Value::Func(func)),
             })),
-            "pipe" => Some(if let Some(cache) = self.decoded_pipes {
-                cache
+            "pipe" => Some(
+                self.decode_top_pipe_val(inner)
+                    .map(|pipe| Some(Value::Pipe(Pipe(Arc::new(pipe))))),
+            ),
+            "lazy" => Some(decode_usize(inner).and_then(|id| {
+                self.thunks
+                    .get(id)
+                    .cloned()
+                    .map(|lazy| Some(Value::Lazy(lazy)))
+                    .ok_or_else(|| {
+                        ArtifactError::InvalidFormat(format!("lazy thunk id {id} out of range"))
+                    })
+            })),
+            _ => None,
+        }
+    }
+}
+
+impl<'a, 'e> ValueReader<'a, 'e> for CachedSnapshotDecoder<'_, '_> {
+    type Error = ArtifactError;
+
+    fn invalid(&self, message: String) -> ArtifactError {
+        ArtifactError::InvalidFormat(message)
+    }
+
+    fn level(
+        &self,
+        node: &'a Node<'e>,
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Result<Option<Value>, ArtifactError> {
+        read_edn_level(self, node, walk)
+    }
+}
+
+impl<'a, 'e> EdnDialect<'a, 'e> for CachedSnapshotDecoder<'_, '_> {
+    const UNSUPPORTED_LIST: &'static str = "unsupported list form in value";
+    const UNSUPPORTED_VALUE: &'static str = "unsupported value in artifact";
+
+    fn head_form(
+        &self,
+        head: &str,
+        args: &'a [Node<'e>],
+        walk: &mut DecodeWalk<'a, 'e>,
+    ) -> Option<Result<Option<Value>, ArtifactError>> {
+        let [inner] = args else {
+            return None;
+        };
+        match head {
+            "func" => Some(decode_func_form(inner).map(|form| match form {
+                FuncForm::Closure(chunk_id, captures) => {
+                    walk.exit(Build::Closure {
+                        chunk_id,
+                        captures: captures.len(),
+                    });
+                    walk.enter_all(captures.iter().map(Read::Node));
+                    None
+                }
+                FuncForm::Whole(func) => Some(Value::Func(func)),
+            })),
+            "pipe" => Some(
+                self.decoded_pipes
                     .get(&(std::ptr::from_ref(inner) as usize))
                     .cloned()
                     .ok_or_else(|| ArtifactError::InvalidFormat("invalid pipe_val".to_string()))
-                    .map(|pipe| Some(Value::Pipe(Pipe(pipe))))
-            } else {
-                self.decode_top_pipe_val(inner)
-                    .map(|pipe| Some(Value::Pipe(Pipe(Arc::new(pipe)))))
-            }),
+                    .map(|pipe| Some(Value::Pipe(Pipe(pipe)))),
+            ),
             "lazy" => Some(decode_usize(inner).and_then(|id| {
                 self.thunks
                     .get(id)
