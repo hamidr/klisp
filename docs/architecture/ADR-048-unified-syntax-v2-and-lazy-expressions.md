@@ -82,8 +82,12 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 1. **Lists and tuples.**
    - Expressions: `[1 2 3]` and `[]` build homogeneous lists `(list T)`;
      `(tuple a b ...)` builds fixed-arity heterogeneous tuples (arity >= 2).
-   - Patterns (`match`, `let`, `fn`, `loop`): `[]`, `[a b ...]`, and `[h & t]`
-     destructure lists; `(tuple a b ...)` destructures tuples.
+   - Patterns (`match`, `let`, `fn`, `loop`): `[]`, `[p1 ... pn]`, and
+     `[p1 ... pn & rest]` destructure lists, desugaring in `lower.rs` to nested
+     `PatNode::Cons` / `EmptyList` so `src/typer/exhaustiveness.rs:147` checks
+     length-indexed list arms without new exhaustiveness constructors;
+     `(tuple p1 p2 ...)` destructures tuples. `ADR-041` `:as` whole-value
+     binding applies to both `(tuple p1 p2 :as w)` and `[p1 ... & rest :as w]`.
    - Types: `^(list T)` for lists; `^(tuple T1 T2 ...)` for tuples (replacing
      `^[T1 T2]`).
    - Parameter and binding vectors (`fn [x]`, `let [x 1]`, `loop [x 0]`,
@@ -99,18 +103,26 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      passed as a function argument, or placed inside `[...]`, `(tuple ...)`,
      `{...}`, `#map {...}`, `Enum/Variant`, or `(some ...)`. At any strict
      elimination point (`if`, `cond`, `match`, arithmetic/comparisons,
-     builtins, `:k` field access, `=`, call target, host command arguments, and
-     deep-forcing at every host and `pipe`-stage boundary), the VM forces the
-     thunk once, caches the resulting `Value`, drops the captured closure
-     environment, and guards against re-entrant cycles (blackholing returns
-     `CallError::Body { reason: "cyclic lazy evaluation", pos, source }`,
-     matching division-by-zero and overflow without changing `CallError` or
-     `klisp-capi` status codes). On any abnormal exit during forcing (`Fuel`,
-     `Memory`, `Cancelled`, or `Body` error), the thunk rolls back to
-     `Unevaluated` so no cell is ever left poisoned/blackholed. Because
-     `Value::Lazy` is deep-forced before crossing any host or `pipe` boundary,
-     it never enters `klisp-lazyflow` and forcing is strictly single-threaded
-     within one VM execution.
+     builtins, `:k` field access, `=`, `!=`, ordering comparisons, map/set key
+     conversion, call target, host command arguments, and deep-forcing at every
+     host and `pipe`-stage boundary), the VM forces the thunk once, caches the
+     resulting `Value`, drops the captured closure environment, and guards
+     against re-entrant cycles (blackholing returns `CallError::Body { reason:
+     "cyclic lazy evaluation", pos, source }`, matching division-by-zero and
+     overflow without changing `CallError` or `klisp-capi` status codes). On
+     any abnormal exit during forcing (`Fuel`, `Memory`, `Cancelled`, or `Body`
+     error), the thunk rolls back to `Unevaluated` so no cell is ever left
+     poisoned/blackholed. Because `Value::Lazy` is deep-forced before crossing
+     any host or `pipe` boundary, it never enters `klisp-lazyflow` and forcing
+     is strictly single-threaded within one VM execution.
+   - **Iterative forcing & structural equality**: forcing never calls
+     `Machine::run` recursively; it pushes an explicit VM continuation frame
+     (with a heap work-stack for deep-force and nested structural `=` / `!=`)
+     so arbitrarily nested `'('('(...)))` thunks force in O(1) Rust stack space
+     under `Budget` (`ADR-032`). `Builtin::Eq` and `Builtin::Ne` force operands
+     (including nested container elements) inside the VM rather than delegating
+     to Rust `Value::PartialEq`; map/set operations force keys before `Key`
+     conversion.
    - **Stack safety, `ValueFolder`, & `IoCache`**: `Value::Lazy` participates
      in `src/traverse.rs` iteratively (preserving the `ADR-032` call-graph
      gate), routes to `ValueFolder::other` (`ADR-047`) if ever inspected
@@ -144,8 +156,9 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      `is-nil`, `to-float`, `get-or`, `update-or`, `from-entries`, `has-key`,
      `map-len`, `set/to-list`, `set/from-list`, `pipe/from-list`,
      `pipe/filter-map`, `pipe/flat-map`, `pipe/take-while`,
-     `pipe/chunks-timeout`, `pipe/delay-by`, `pipe/for-each`) and prelude macros
-     (`if-let`, `when-let`) to `kebab-case`.
+     `pipe/chunks-timeout`, `pipe/delay-by`, `pipe/for-each`), their matching
+     `PipeStage::tag()` EDN wire names (`src/value.rs:357-375`), and prelude
+     macros (`if-let`, `when-let`) to `kebab-case`.
 
 ### Rejected alternatives
 
@@ -211,13 +224,17 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
   rejected with `Diagnostic`.
 - G2 Transparent pure `'expr` semantics: unit and spec tests verify `'expr` is
   not evaluated when unused, evaluates once and memoizes when forced multiple
-  times across strict ops and container extraction, rejects `io`/`fail` inside
-  `'expr` at compile time, reports a runtime error on self-referential cycles,
-  and deep-forces nested lazy values at the host boundary.
+  times across strict ops, nested structural equality (`(= ['(+ 1 2)] [3])`),
+  map/set keys, and container extraction, rejects `io`/`fail` inside `'expr` at
+  compile time, reports `CallError::Body` on self-referential cycles, rolls
+  back on abnormal exit, and deep-forces nested lazy values at host and `pipe`
+  boundaries.
 - G3 Budgets, stack safety, and `IoCache`: `scripts/gates.sh` passes including
   `scripts/callgraph-gate.sh` (zero unclassified cycles), deep-stack tests on a
   64 KiB release stack, `IoCache` round-trip tests with live unevaluated and
   forced thunks across `!` suspension points, and `klisp-capi` ABI tests.
 - G4 Artifact version and eager-path benchmark: `ARTIFACT_VERSION == 4` rejects
-  v3 artifacts cleanly, and `cargo bench --bench function_cost` measures and
-  records the eager-path overhead of the `Value::Lazy` strictness check.
+  v3 artifacts cleanly, and `cargo bench --bench function_cost` shows `<= 5%`
+  median regression on pure eager benchmarks from the `Value::Lazy` strictness
+  check (exceeding 5% blocks acceptance of transparent forcing and triggers a
+  design revisit).
