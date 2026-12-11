@@ -161,7 +161,8 @@ limits. Builder methods:
     the final `Signature`.
   - `with_return(ReturnConstraint)`: `Exact(BoundaryType)`,
     `NonOptional(BoundaryType)`, `PipeRecord(BTreeMap<String, BoundaryType>)`,
-    or `Scalar`.
+    `Scalar`, or `OptionalScalar` (accepting `int`, `float`, `bool`, `text`, or
+    `(option T)` for those four scalar types).
   - `with_effects(EffectPolicy)`: defaults to `EffectPolicy::new()` (allowing
     all effects; `EffectPolicy::pure()` forbids all three) with builders
     `with_io(IoPolicy::{Forbid, Allow, Require})`,
@@ -170,6 +171,12 @@ limits. Builder methods:
   Parameter and return constraints unify during type inference so mismatches
   report source-precise `Diagnostic` positions at the offending expression;
   effect policies check after effect-row generalization.
+- `with_meta_contract(F)`: select a `SignatureContract` dynamically after macro
+  expansion from the target function's collected `syntax/meta` map
+  (`Fn(&BTreeMap<String, Value>) -> Result<Option<SignatureContract>, String> +
+  Send + Sync + 'static`). Returning `Ok(Some(c))` overrides any static
+  `with_contract`, `Ok(None)` falls back to `with_contract`, and `Err(msg)`
+  fails declaration with `DiagnosticKind::Contract`.
 
 ```rust
 use klisp::{
@@ -343,8 +350,11 @@ Compiled functions serialize to inspectable plain-text bytecode artifacts:
   recorded entry in `commands`, `pipe_sources`, and `host_pure_fns` with an
   identical `CommandSig`, compiling `:expanded` against a clone of `dialect`
   with preludes stripped and `forbid_user_macros(true)` applied (so prelude
-  edits since declaration cannot alter `:expanded`), and failing closed if the
-  recompiled `Signature` differs from the stored `:signature`.
+  edits since declaration cannot alter `:expanded`), automatically synthesizing
+  `ParamConstraint::Exact(BoundaryType::OpenRecord(..))` floors from stored
+  `OpenRecord` parameters when `dialect` has no explicit contract or
+  meta-contract attached, and failing closed if the recompiled `Signature`
+  differs from the stored `:signature`.
 - `ArtifactRecompileError` (`#[non_exhaustive]`): `Artifact(ArtifactError)`,
   `MissingCapability { kind, name }`,
   `CapabilityMismatch { kind, name, expected, found }`, `Compile(Diagnostic)`,
