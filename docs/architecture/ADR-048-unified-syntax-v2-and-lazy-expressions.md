@@ -4,7 +4,7 @@ title: Unified surface syntax v2 and transparent pure lazy expressions
 status: proposed
 date: 2026-12-11
 status_date: 2026-12-11
-summary: Unify lists, tuples, #map, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness
+summary: Unify lists, tuples, hmap, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness
 depends_on: [ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-022, ADR-025, ADR-027, ADR-032, ADR-043, ADR-044, ADR-046, ADR-047]
 supersedes: []
 superseded_by: []
@@ -67,7 +67,7 @@ migration cost.
 Pass condition: klisp adopts a single clean-break v2 surface syntax (with
 `ARTIFACT_VERSION` bumped to `4` and all legacy syntax/fallbacks removed) where
 lists use `[...]`, tuples use `(tuple ...)`, records use `{...}` (including
-bare `{}`), maps use `#map {...}`, `^` and `defsig` share one type grammar,
+bare `{}`), maps use `(hmap ...)`, `^` and `defsig` share one type grammar,
 `partial` and `#fn` are removed, all builtins and prelude macros use
 `kebab-case`, and `'expr` evaluates as a pure, memoized, transparently
 auto-forced lazy expression of static type `T`. Reaching this satisfies the
@@ -102,7 +102,7 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      rejected at compile time).
    - **Evaluation & memoization**: `'expr` is not evaluated when bound in `let`,
      passed as a function argument, or placed inside `[...]`, `(tuple ...)`,
-     `{...}`, `#map {...}`, `Enum/Variant`, or `(some ...)`. At any strict
+     `{...}`, `(hmap k v)` (value position), `Enum/Variant`, or `(some ...)`. At any strict
      elimination point (`if`, `cond`, `match`, arithmetic/comparisons,
      builtins, `:k` field access, `=`, `!=`, ordering comparisons, map/set key
      conversion, call target, host command arguments, and deep-forcing at every
@@ -141,8 +141,10 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      uniformly across expressions, `BoundaryType::Record`,
      `BoundaryType::OpenRecord`, `CommandType::any_record()`, and `klisp-capi`
      (removing the non-empty record special case from `ADR-018`/`ADR-019`).
-   - `#map {"a" 1}` and `#map {}` are maps exclusively, removing keyword-vs-key
-     disambiguation in `{...}`.
+   - `(hmap k1 v1 ...)` and `(hmap)` construct maps exclusively (odd argument
+     counts are rejected at compile time), removing keyword-vs-key
+     disambiguation in `{...}` and leaving zero non-standard `#` reader tags in
+     the language.
 4. **Unified type grammar (`^` and `defsig`) and removal of `partial` and `#fn`.**
    - Share one type-expression parser and lowerer across `^`, `deftype`,
      `defdata`, and `defsig`, allowing function types (`^(fn [int] int)`),
@@ -175,9 +177,12 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - Effectful `(lazy T)` allowing `io` and `fail`: complicates `IoCache`
   suspension replay and failure-caching semantics for little gain.
 - `(map ...)` constructor for maps: collides with the `map` list-transform
-  builtin.
+  builtin and (if converting a record) cannot express dynamic or non-text keys.
+- `#map {...}` reader tag or `(hmap {...})` brace wrapper: adds a `#` tag or a
+  special non-record brace form only valid inside `hmap`; `(hmap k v ...)`
+  matches `(tuple ...)` cleanly with zero brace special-casing.
 - Keeping bare `{}` forbidden or restricting `OpenRecord`/`any_record()` to
-  non-empty records: preserves a special case once maps move to `#map {}`.
+  non-empty records: preserves a special case once maps move to `(hmap ...)`.
 - Keeping `partial` or `#fn` alongside `(fn [...] ...)`: adds extra lambda
   syntax and desugaring/placeholder rules when `(fn [...] ...)` is already
   clear and concise.
@@ -220,8 +225,8 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - G1 Syntax and collections: `cargo test` and `klisp-spec` pass with all specs
   migrated to `[...]` lists, `[]`/`[a b]`/`[h & t]` list patterns,
   `(tuple ...)` exprs/patterns, `^(tuple ...)`, `{}` / `{:k v}` records,
-  `#map {}` / `#map {...}` maps, unified `^`/`defsig` types, `kebab-case`
-  names, and legacy forms (`'(1 2)`, `partial`, `#fn`, `if_let`,
+  `(hmap)` / `(hmap k v ...)` maps, unified `^`/`defsig` types, `kebab-case`
+  names, and legacy forms (`'(1 2)`, `{"a" 1}`, `partial`, `#fn`, `if_let`,
   `pipe/delay_by`) rejected with `Diagnostic`.
 - G2 Transparent pure `'expr` semantics: unit and spec tests verify `'expr` is
   not evaluated when unused, evaluates once and memoizes when forced multiple
