@@ -788,3 +788,100 @@ fn given_optional_scalar_return_constraint_when_declaring_then_scalars_and_optio
         );
     }
 }
+
+#[test]
+fn given_meta_contract_when_prelude_emits_streaming_meta_then_selected_contract_is_enforced() {
+    let dialect = Dialect::new()
+        .prelude(
+            r#"(defsyntax role-agg
+                 ([:streaming ?body] (syntax/meta {:streaming true} ?body))
+                 ([:pure ?body] (syntax/meta {:streaming false} ?body)))"#,
+        )
+        .command(log_command())
+        .with_meta_contract(|meta| match meta.get("streaming") {
+            Some(crate::Value::Bool(true)) => Ok(Some(
+                SignatureContract::new()
+                    .with_param(0, ParamConstraint::AnyPipe)
+                    .with_effects(EffectPolicy::new().with_io(IoPolicy::Require)),
+            )),
+            Some(crate::Value::Bool(false)) => Ok(Some(
+                SignatureContract::new().with_effects(EffectPolicy::pure()),
+            )),
+            _ => Err("missing :streaming metadata".to_string()),
+        });
+
+    assert!(declare_with(
+        &dialect,
+        "stream_ok",
+        "(role-agg :streaming (fn [xs] (pipe/fold xs 0 (fn [acc x] (+ acc x)))))"
+    )
+    .is_ok());
+    let err_stream_param = declare_with(
+        &dialect,
+        "stream_bad_param",
+        "(role-agg :streaming (fn [^int x] (+ x 1)))",
+    )
+    .unwrap_err();
+    assert!(
+        err_stream_param.message.contains("pipe"),
+        "expected pipe mismatch, got: {}",
+        err_stream_param.message
+    );
+
+    let err_stream_pure = declare_with(
+        &dialect,
+        "stream_bad_io",
+        "(role-agg :streaming (fn [xs] (pipe/map xs (fn [^int x] (+ x 1)))))",
+    )
+    .unwrap_err();
+    assert_eq!(err_stream_pure.kind(), crate::DiagnosticKind::Contract);
+
+    assert!(declare_with(&dialect, "pure_ok", "(role-agg :pure (fn [x] (+ x 1)))").is_ok());
+    let err_pure_io =
+        declare_with(&dialect, "pure_bad", "(role-agg :pure (fn [m] (log! m)))").unwrap_err();
+    assert_eq!(err_pure_io.kind(), crate::DiagnosticKind::Contract);
+
+    let err_missing = declare_with(&dialect, "no_meta", "(fn [x] x)").unwrap_err();
+    assert_eq!(err_missing.kind(), crate::DiagnosticKind::Contract);
+    assert!(err_missing.message.contains("missing :streaming metadata"));
+}
+
+#[test]
+fn given_meta_contract_returning_none_when_static_contract_is_set_then_static_contract_applies() {
+    let dialect = Dialect::new()
+        .with_contract(SignatureContract::new().with_arity(ArityConstraint::Exact(1)))
+        .with_meta_contract(|_| Ok(None));
+
+    assert!(declare_with(&dialect, "ok1", "(fn [x] (+ x 1))").is_ok());
+    let err = declare_with(&dialect, "bad2", "(fn [a b] (+ a b))").unwrap_err();
+    assert_eq!(err.kind(), crate::DiagnosticKind::Contract);
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_meta_contract_when_declaring_with_resolver_then_target_meta_selects_contract() {
+    let dialect = Dialect::new().with_meta_contract(|meta| {
+        if meta.get("pure") == Some(&crate::Value::Bool(true)) {
+            Ok(Some(
+                SignatureContract::new().with_effects(EffectPolicy::pure()),
+            ))
+        } else {
+            Ok(None)
+        }
+    });
+    let opts = crate::ResolverOptions::default();
+    let res = crate::declare_with_resolver(
+        &dialect,
+        &opts,
+        "main",
+        "(syntax/meta {:pure true} (fn [x] (inc x)))",
+        |name| match name {
+            "inc" => Ok(Some("(fn [n] (+ n 1))".to_string())),
+            _ => Ok(None),
+        },
+    );
+    assert!(
+        res.is_ok(),
+        "pure target with pure helper must pass: {res:?}"
+    );
+}

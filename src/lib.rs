@@ -160,6 +160,12 @@ type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
 type CompileBudget = Arc<dyn Budget + Send + Sync>;
 
+type MetaContractResolver = Arc<
+    dyn Fn(&std::collections::BTreeMap<String, Value>) -> Result<Option<SignatureContract>, String>
+        + Send
+        + Sync,
+>;
+
 /// Host configuration passed to [`declare_with`].
 ///
 /// Cloning a [`Dialect`] shares its compiled prelude cache across clones,
@@ -184,6 +190,7 @@ pub struct Dialect {
     loader: Option<IncludeLoader>,
     pub(crate) reserved_names: std::collections::BTreeSet<String>,
     pub(crate) contract: Option<Arc<SignatureContract>>,
+    pub(crate) meta_contract: Option<MetaContractResolver>,
 }
 
 impl std::fmt::Debug for Dialect {
@@ -204,6 +211,7 @@ impl std::fmt::Debug for Dialect {
         s.field("has_loader", &self.loader.is_some());
         s.field("reserved_names", &self.reserved_names);
         s.field("contract", &self.contract);
+        s.field("has_meta_contract", &self.meta_contract.is_some());
         s.finish()
     }
 }
@@ -270,6 +278,43 @@ impl Dialect {
     /// Returns the active [`SignatureContract`], if any.
     pub fn contract(&self) -> Option<&SignatureContract> {
         self.contract.as_deref()
+    }
+
+    /// Selects a [`SignatureContract`] after macro expansion using the
+    /// function's collected `syntax/meta` map.
+    ///
+    /// Returning `Ok(Some(contract))` overrides any static contract attached
+    /// via [`Dialect::with_contract`] for that declaration; returning
+    /// `Ok(None)` falls back to the static contract (if set); returning
+    /// `Err(msg)` fails declaration with [`DiagnosticKind::Contract`].
+    pub fn with_meta_contract<F>(mut self, resolver: F) -> Self
+    where
+        F: Fn(
+                &std::collections::BTreeMap<String, Value>,
+            ) -> Result<Option<SignatureContract>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.meta_contract = Some(Arc::new(resolver));
+        self
+    }
+
+    pub(crate) fn resolve_contract(
+        &self,
+        meta: &std::collections::BTreeMap<String, Value>,
+        pos: Pos,
+    ) -> Result<Option<std::borrow::Cow<'_, SignatureContract>>, Diagnostic> {
+        if let Some(resolver) = &self.meta_contract {
+            match resolver(meta) {
+                Ok(Some(contract)) => return Ok(Some(std::borrow::Cow::Owned(contract))),
+                Ok(None) => {}
+                Err(msg) => {
+                    return Err(Diagnostic::new(msg, pos).with_kind(DiagnosticKind::Contract));
+                }
+            }
+        }
+        Ok(self.contract.as_deref().map(std::borrow::Cow::Borrowed))
     }
 
     pub(crate) fn compile_budget_ref(&self) -> Option<&dyn Budget> {
@@ -387,6 +432,7 @@ impl Dialect {
             loader: None,
             reserved_names: self.reserved_names.clone(),
             contract: self.contract.clone(),
+            meta_contract: self.meta_contract.clone(),
         }
     }
 
@@ -717,6 +763,8 @@ fn compile_core_with_budget(
     let lowered =
         lower::lower_form_to_ir_with_budget(&expanded_node, &aliases, reservation, budget)?;
     let expanded = syntax::format_syntax_with_capacity(&expanded_node, source.len());
+    let resolved_contract =
+        dialect.resolve_contract(&lowered.meta, lowered.ir.lambda(lowered.root).pos)?;
     let inferred = typer::check_lambda_with_limits(
         &lowered.ir,
         &aliases,
@@ -727,7 +775,7 @@ fn compile_core_with_budget(
         &dialect.commands,
         &dialect.pipe_sources,
         &dialect.pure_fns,
-        dialect.contract(),
+        resolved_contract.as_deref(),
     )
     .map_err(|e| Diagnostic::new(e.msg, e.pos).with_kind(e.kind))?;
     let program = Program::new_single(

@@ -1424,7 +1424,24 @@ fn compile_collected(
         }
     }
 
-    let target_contract = required_export.and_then(|name| dialect.contract().map(|c| (name, c)));
+    let empty_meta = BTreeMap::new();
+    let resolved_target_contract = match required_export {
+        Some(target_name) => {
+            let target_meta = def_metas.get(target_name).unwrap_or(&empty_meta);
+            let target_pos = lowered_defs
+                .iter()
+                .find(|(n, _)| n.as_ref() == target_name)
+                .map(|(_, lam_id)| ir.lambda(*lam_id).pos)
+                .unwrap_or(crate::Pos { line: 1, col: 1 });
+            dialect
+                .resolve_contract(target_meta, target_pos)?
+                .map(|c| (target_name, c))
+        }
+        None => None,
+    };
+    let target_contract = resolved_target_contract
+        .as_ref()
+        .map(|(name, c)| (*name, c.as_ref()));
     let module_inferred = typer::check_module_defs_with_limits(
         &ir,
         &type_aliases,
