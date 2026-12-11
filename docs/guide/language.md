@@ -218,11 +218,11 @@ Statically typed structural records with row polymorphism are built into the
 zero-feature core, backed by deterministic sorted keys (`BTreeMap`) and bounded
 memory accounting:
 
-- **Record literals vs maps**: A non-empty `{:name "ada" :age 30}` whose keys
-  are all `:keyword` literals lowers to a closed structural record. Non-keyword
-  keys lower to a homogeneous map `{k v}`, and empty `{}` remains an empty map.
-  Duplicate keys or mixing `:keyword` and non-keyword keys in one `{...}`
-  literal is a compile-time error.
+- **Record literals vs maps**: `{:name "ada" :age 30}` and bare `{}` lower
+  exclusively to closed structural records; every key in `{...}` must be a
+  unique `:keyword` label (non-keyword keys or duplicate keys are compile-time
+  errors). Homogeneous maps use `(hmap k1 v1 ...)` and `(hmap)` (odd argument
+  counts are compile-time errors).
 - **Row-polymorphic field access**: `(:age u)` reads field `:age` with inferred
   type `{:age T | r} -> T`. A bare `:name` in expression position is a
   first-class accessor function (for example `(map :name users)` or
@@ -538,7 +538,7 @@ use klisp::{declare, Limits, Value, DEFAULT_FUEL};
 let summary = declare(
     "summary",
     r#"(fn [k]
-         (let [m (merge (assoc {"a" 1} "b" 2 "c" 3) {"b" 20})
+         (let [m (merge (assoc (hmap "a" 1) "b" 2 "c" 3) (hmap "b" 20))
                m2 (update-or (dissoc m "c") k 0 (fn [v] (+ v 1)))
                s (set/union (set/from-list (keys m2)) #{"z"})]
            (+ (* (map-len m2) 100)

@@ -131,7 +131,7 @@ impl CommandType {
         CommandType::OpenRecord(fields)
     }
 
-    /// Builds an open structural record command type accepting any non-empty boundary-valid record.
+    /// Builds an open structural record command type accepting any boundary-valid record.
     ///
     /// # Example
     ///
@@ -603,7 +603,7 @@ impl CommandType {
                     walk.enter_all(tys.iter().zip(vals.iter()));
                 }
                 (CommandType::Record(field_tys), Value::Record(rec)) => {
-                    if field_tys.is_empty() || field_tys.len() != rec.len() {
+                    if field_tys.len() != rec.len() {
                         return false;
                     }
                     for (k, fty) in field_tys {
@@ -614,9 +614,6 @@ impl CommandType {
                     }
                 }
                 (CommandType::OpenRecord(field_tys), Value::Record(rec)) => {
-                    if rec.is_empty() {
-                        return false;
-                    }
                     for (k, fty) in field_tys {
                         let Some(fval) = rec.get(k.as_str()) else {
                             return false;
@@ -892,9 +889,6 @@ fn is_any_command_value_compound(v: &Value) -> bool {
             }
             Value::Map(map) => walk.enter_all(map.values()),
             Value::Record(rec) => {
-                if rec.is_empty() {
-                    return false;
-                }
                 walk.enter_all(rec.values());
             }
             Value::Variant(variant) => {
@@ -1911,7 +1905,7 @@ fn is_pure_data_value(v: &Value) -> bool {
         Value::List(l) => l.as_slice().iter().all(is_pure_data_value),
         Value::Tuple(items) => items.len() >= 2 && items.iter().all(is_pure_data_value),
         Value::Map(m) => m.values().all(is_pure_data_value),
-        Value::Record(r) => !r.is_empty() && r.values().all(is_pure_data_value),
+        Value::Record(r) => r.values().all(is_pure_data_value),
         Value::Variant(variant) => {
             !variant.enum_name.is_empty()
                 && !variant.tag.is_empty()

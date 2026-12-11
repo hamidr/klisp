@@ -154,7 +154,7 @@ fn expanded_preserves_all_literals_and_hints() {
 (defsyntax tag_score
   ([?s]
    (cond (>= ?s 90.0) (str "a\"b\\c\nd\te")
-         (>= ?s 0.0)  (get-or {1 "one" 2 "two"} 1 "other")
+         (>= ?s 0.0)  (get-or (hmap 1 "one" 2 "two") 1 "other")
          :else        (if (contains #{"x" "y"} "x")
                         (str (map (fn [c] (if (= c \space) \- c)) (chars "a b")))
                         "z"))))
@@ -559,7 +559,7 @@ fn standard_prelude_new_macros_expanded_round_trip() {
         ),
         (
             "rt_some_first",
-            "(fn [^text k] (some-> (get {\"a\" {\"b\" 9}} \"a\") (get k)))",
+            "(fn [^text k] (some-> (get (hmap \"a\" (hmap \"b\" 9)) \"a\") (get k)))",
             vec![vec![Value::text("b")], vec![Value::text("z")]],
         ),
         (

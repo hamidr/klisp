@@ -754,7 +754,7 @@ fn failure_value_memory_limit_accounts_for_sets_and_map_keys() {
     .expect("big_set_fail declares");
     let f_map = declare(
         "big_map_fail",
-        r#"(fn ^int [] (fail {"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 1 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 2}))"#,
+        r#"(fn ^int [] (fail (hmap "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 1 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" 2)))"#,
     )
     .expect("big_map_fail declares");
     let cancel = || false;

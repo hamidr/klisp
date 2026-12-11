@@ -604,17 +604,24 @@ fn given_null_tag_arrays_or_an_invalid_tag_when_an_enum_is_built_then_it_is_refu
 }
 
 #[test]
-fn given_no_fields_when_a_record_or_open_record_is_built_then_it_is_refused() {
-    let message = refused(Box::new(|out, err| unsafe {
+fn given_no_fields_when_a_record_or_open_record_is_built_then_it_is_accepted() {
+    let closed = child(|out, err| unsafe {
         klisp_type_new_record(ptr::null(), ptr::null(), ptr::null(), 0, out, err)
-    }));
-    assert_eq!(message, "a record needs at least 1 field");
-    let message = refused(Box::new(|out, err| unsafe {
+    });
+    assert_eq!(closed.kind(), KLISP_TYPE_KIND_RECORD);
+    assert_eq!(length(&closed), 0);
+    assert_eq!(closed.text(), "{}");
+    assert_eq!(closed.boundary(), Ok(BoundaryType::record(BTreeMap::new())));
+
+    let open = child(|out, err| unsafe {
         klisp_type_new_open_record(ptr::null(), ptr::null(), ptr::null(), 0, out, err)
-    }));
+    });
+    assert_eq!(open.kind(), KLISP_TYPE_KIND_OPEN_RECORD);
+    assert_eq!(length(&open), 0);
+    assert_eq!(open.text(), "{...}");
     assert_eq!(
-        message,
-        "an open record needs at least 1 field; klisp_type_new_any_record builds one with none"
+        open.boundary(),
+        Ok(BoundaryType::open_record(BTreeMap::new()))
     );
 }
 
@@ -680,7 +687,7 @@ fn given_a_payload_that_is_not_a_closed_boundary_type_when_an_enum_is_built_then
         ),
         (
             list(&any_record()),
-            "variant `A` payload: `{...}` (any record) is a command parameter type, not a boundary type",
+            "variant `A` payload holds an open record; enum payloads are closed types",
         ),
         (
             list(&open),
@@ -696,23 +703,17 @@ fn given_a_payload_that_is_not_a_closed_boundary_type_when_an_enum_is_built_then
 }
 
 #[test]
-fn given_any_or_any_record_inside_when_an_option_is_built_then_it_is_refused() {
-    let cases = [
-        (
-            any(),
-            "option inner type: `any` is a command parameter type, not a boundary type",
-        ),
-        (
-            list(&any_record()),
-            "option inner type: `{...}` (any record) is a command parameter type, not a boundary type",
-        ),
-    ];
-    for (inner, expected) in cases {
-        let message = refused(Box::new(|out, err| unsafe {
-            klisp_type_new_option(inner.ptr(), out, err)
-        }));
-        assert_eq!(message, expected);
-    }
+fn given_any_inside_when_an_option_is_built_then_it_is_refused() {
+    let message = refused(Box::new(|out, err| unsafe {
+        klisp_type_new_option(any().ptr(), out, err)
+    }));
+    assert_eq!(
+        message,
+        "option inner type: `any` is a command parameter type, not a boundary type"
+    );
+    let opt_open = option(&list(&any_record()));
+    assert_eq!(opt_open.kind(), KLISP_TYPE_KIND_OPTION);
+    assert_eq!(opt_open.text(), "(option (list {...}))");
 }
 
 #[test]
@@ -1010,23 +1011,15 @@ fn given_types_built_from_c_then_they_convert_to_and_from_the_same_boundary_type
 }
 
 #[test]
-fn given_any_or_any_record_anywhere_then_the_boundary_conversion_refuses_it() {
+fn given_any_anywhere_then_the_boundary_conversion_refuses_it() {
     let cases = [
         (
             any(),
             "`any` is a command parameter type, not a boundary type",
         ),
         (
-            any_record(),
-            "`{...}` (any record) is a command parameter type, not a boundary type",
-        ),
-        (
             list(&any()),
             "`any` is a command parameter type, not a boundary type",
-        ),
-        (
-            record(&[("a", &int()), ("rest", &any_record())]),
-            "`{...}` (any record) is a command parameter type, not a boundary type",
         ),
         (
             map(KLISP_KEY_KIND_INT, &tuple(&[&int(), &any()])),
@@ -1036,6 +1029,20 @@ fn given_any_or_any_record_anywhere_then_the_boundary_conversion_refuses_it() {
     for (ty, expected) in cases {
         assert_eq!(ty.boundary(), Err(expected.to_string()), "{}", ty.text());
     }
+    assert_eq!(
+        any_record().boundary(),
+        Ok(BoundaryType::open_record(BTreeMap::new()))
+    );
+    assert_eq!(
+        record(&[("a", &int()), ("rest", &any_record())]).boundary(),
+        Ok(BoundaryType::record(BTreeMap::from([
+            ("a".to_string(), BoundaryType::Int),
+            (
+                "rest".to_string(),
+                BoundaryType::open_record(BTreeMap::new()),
+            ),
+        ])))
+    );
 }
 
 #[test]

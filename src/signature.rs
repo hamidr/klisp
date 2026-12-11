@@ -548,9 +548,6 @@ fn is_boundary_value_compound(v: &Value) -> bool {
                 }
             }
             Value::Record(rec) => {
-                if rec.is_empty() {
-                    return false;
-                }
                 walk.enter_all(rec.values());
             }
             Value::Variant(variant) => {
@@ -853,7 +850,7 @@ impl BoundaryType {
                     }
                 }
                 (BoundaryType::Record(field_tys), Value::Record(rec)) => {
-                    if field_tys.is_empty() || field_tys.len() != rec.len() {
+                    if field_tys.len() != rec.len() {
                         return false;
                     }
                     for (k, fty) in field_tys {
@@ -864,9 +861,6 @@ impl BoundaryType {
                     }
                 }
                 (BoundaryType::OpenRecord(field_tys), Value::Record(rec)) => {
-                    if field_tys.is_empty() {
-                        return false;
-                    }
                     for (k, fty) in field_tys {
                         let Some(fval) = rec.get(k.as_str()) else {
                             return false;
@@ -1254,12 +1248,8 @@ impl BoundaryType {
                     TypeNode::Record { start, len, tail } => {
                         let fields = arena.field_slice(start, len);
                         let open = tail != u32::MAX;
-                        if open {
-                            if cur_pos == Position::Return || fields.is_empty() {
-                                return Err(BoundaryReject::Open);
-                            }
-                        } else if fields.is_empty() {
-                            return Err(BoundaryReject::Unsupported);
+                        if open && cur_pos == Position::Return {
+                            return Err(BoundaryReject::Open);
                         }
                         let keys: Vec<String> = fields
                             .iter()
@@ -1984,7 +1974,8 @@ mod tests {
         let empty_open_ty = super::BoundaryType::open_record(BTreeMap::new());
         let mut non_empty_rec = BTreeMap::new();
         non_empty_rec.insert(Arc::from("email"), Value::text("a@b.c"));
-        assert!(!empty_open_ty.matches_value(&Value::record(non_empty_rec)));
+        assert!(empty_open_ty.matches_value(&Value::record(non_empty_rec)));
+        assert!(empty_open_ty.matches_value(&Value::record(BTreeMap::new())));
     }
 
     #[test]

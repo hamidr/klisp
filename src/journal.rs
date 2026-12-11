@@ -206,7 +206,7 @@ mod record_journal_tests {
 
         let text = to_text(&journal);
         assert!(text.contains("{:age 30 :name \"ada\"}"));
-        assert!(text.contains("{}"));
+        assert!(text.contains("(hmap)"));
 
         let decoded = from_text(&text).expect("decode journal");
         assert_eq!(decoded.entries().len(), 1);

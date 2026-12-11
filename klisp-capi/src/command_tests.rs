@@ -173,7 +173,7 @@ fn given_registered_commands_when_functions_call_them_then_signatures_carry_io_a
         "(fn [^int id] (:name (db/get id)))",
         r#"(fn [ev] (audit/write "signup" {:email (str "" (:email ev)) :ok true}))"#,
         r#"(fn [^text to] (mail/send {:email to :id 1} [1 2]))"#,
-        r#"(fn [] (batch '(1 2) {"k" '(1 2)} nil [1 {:x 1}]))"#,
+        r#"(fn [] (batch '(1 2) (hmap "k" '(1 2)) nil [1 {:x 1}]))"#,
         "(fn [] (+ (tick) (tick)))",
     ] {
         let signature = declared_signature(&built, source);

@@ -174,21 +174,21 @@ at the storage layer.
 
 ## Structural records across the IO boundary
 
-Host commands (and `pipe_source` signatures) can accept and return non-empty
-closed typed records using `CommandType::record` and `Value::record`. In
-parameter positions, commands can also accept open records:
+Host commands (and `pipe_source` signatures) can accept and return closed
+typed records (including empty records `{}`) using `CommandType::record` and
+`Value::record`. In parameter positions, commands can also accept open records:
 
-- **`CommandType::any_record()`**: accepts any non-empty record whose fields
-  all have concrete boundary-serializable types (useful for generic structured
-  write commands such as `(db/insert "audit" {:entity 1 :msg "ok"})`).
+- **`CommandType::any_record()`**: accepts any record (including `{}`) whose
+  fields all have concrete boundary-serializable types (useful for generic
+  structured write commands such as `(db/insert "audit" {:entity 1 :msg "ok"})`).
 - **`CommandType::open_record(req)` / `CommandType::OpenRecord(req)`**:
   partially typed open record requiring specific fields (`req`) plus any
   boundary-valid extra fields.
 - **`CommandType::Any`**: parameter-position only; accepts any serializable
-  runtime value, including `char` (and containers of `char`) and unresolved
-  polymorphic empty values (`nil`, `'()`, `{}`, `#{}`), while still rejecting
-  functions, `io` handles, and `pipe` handles. Useful for inspection, logging,
-  or test-runner commands.
+  runtime value, including `char` (and containers of `char`), empty records
+  `{}`, and unresolved polymorphic empty values (`nil`, `'()`, `(hmap)`, `#{}`),
+  while still rejecting functions, `io` handles, and `pipe` handles. Useful for
+  inspection, logging, or test-runner commands.
 
 Open-record command rules:
 
@@ -200,9 +200,8 @@ Open-record command rules:
 - **Strict static field checking**: every field passed to an open-record
   command parameter must have a concrete boundary-valid type (scalars, `unit`,
   nominal `defdata` enums, options, lists, maps, sets, tuples, or nested
-  records). Closures, pipes, IO handles, empty records, and unresolved
-  polymorphic values (such as bare `nil` or `'()` without a concrete type) are
-  rejected.
+  records). Closures, pipes, IO handles, and unresolved polymorphic values
+  (such as bare `nil` or `'()` without a concrete type) are rejected.
 - **Durability**: open-record command arguments round-trip unchanged through
   `Journal` and `IoCache` serialization.
 

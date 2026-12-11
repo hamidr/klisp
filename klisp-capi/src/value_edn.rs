@@ -24,8 +24,8 @@ pub const KLISP_DEFAULT_MAX_NESTING: usize = 100;
 /// byte limit `KLISP_DEFAULT_MAX_SOURCE_BYTES`. Writes the new handle to
 /// `*out_value`; the caller frees it.
 ///
-/// The text holds exactly one value form. An empty record has the same text
-/// as an empty map, `{}`, and reads back as an empty map.
+/// The text holds exactly one value form. Empty records are written `{}`
+/// and maps are written `(hmap ...)` (or `(hmap)` when empty).
 ///
 /// The value may nest at any depth: reading, writing, comparing and freeing
 /// it use a bounded stack, so walk it with an explicit stack of handles,
@@ -86,10 +86,9 @@ pub unsafe extern "C" fn klisp_value_from_edn_with(
 
 /// Writes the EDN text of `value` to `*out_text` as a new `klisp_string`;
 /// the caller frees it with `klisp_string_free`. The text reads back to an
-/// equal value with `klisp_value_from_edn`, except that an empty record
-/// reads back as an empty map, and that functions and pipes, which are not
-/// data, are written as `nil`, so a `KLISP_VALUE_KIND_UNKNOWN` value reads
-/// back as `none`.
+/// equal value with `klisp_value_from_edn`, except that functions and pipes,
+/// which are not data, are written as `nil`, so a `KLISP_VALUE_KIND_UNKNOWN`
+/// value reads back as `none`.
 ///
 /// # Safety
 ///

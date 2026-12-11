@@ -3965,8 +3965,8 @@ klisp_status klisp_type_new_any(klisp_type **out_type, klisp_error **out_error);
 
 /**
  * Builds the any-record `{...}`: an open record with no required fields
- * that accepts any non-empty record. Only an io command parameter may use
- * it. Its kind is `KLISP_TYPE_KIND_OPEN_RECORD` with length 0.
+ * that accepts any boundary-valid record (including `{}`). Its kind is
+ * `KLISP_TYPE_KIND_OPEN_RECORD` with length 0.
  *
  * # Safety
  *
@@ -4057,8 +4057,9 @@ klisp_status klisp_type_new_set(klisp_key_kind key, klisp_type **out_type, klisp
 /**
  * Builds the closed record `{:name type ...}` of `len` fields: the field
  * named by the `name_lens[i]` UTF-8 bytes at `names[i]` has the borrowed
- * type `types[i]`. A record has at least one field. No fields, an empty,
- * repeated or invalid UTF-8 name, or a null pointer returns
+ * type `types[i]`. `len` may be 0 for the empty record `{}` (when `len` is
+ * 0, `names`, `name_lens`, and `types` may be null). An empty, repeated or
+ * invalid UTF-8 name, or a null pointer when `len > 0` returns
  * `KLISP_STATUS_INVALID_ARGUMENT`.
  *
  * # Safety
@@ -4078,10 +4079,9 @@ klisp_status klisp_type_new_record(const char *const *names,
 /**
  * Builds the open record `{:name type ..., ...}`: a record holding at
  * least these fields, with any extra boundary-valid ones. Arguments and
- * refusals are those of `klisp_type_new_record`; for a record with no
- * required fields use `klisp_type_new_any_record`. klisp accepts open
- * records only in parameter position, which the call that uses the type
- * checks.
+ * refusals are those of `klisp_type_new_record` (`len == 0` builds `{...}`,
+ * equivalent to `klisp_type_new_any_record`). klisp accepts open records
+ * only in parameter position, which the call that uses the type checks.
  *
  * # Safety
  *
@@ -4160,8 +4160,8 @@ void klisp_value_free(klisp_value *value);
  * byte limit `KLISP_DEFAULT_MAX_SOURCE_BYTES`. Writes the new handle to
  * `*out_value`; the caller frees it.
  *
- * The text holds exactly one value form. An empty record has the same text
- * as an empty map, `{}`, and reads back as an empty map.
+ * The text holds exactly one value form. Empty records are written `{}`
+ * and maps are written `(hmap ...)` (or `(hmap)` when empty).
  *
  * The value may nest at any depth: reading, writing, comparing and freeing
  * it use a bounded stack, so walk it with an explicit stack of handles,
@@ -4201,10 +4201,9 @@ klisp_status klisp_value_from_edn_with(const char *text,
 /**
  * Writes the EDN text of `value` to `*out_text` as a new `klisp_string`;
  * the caller frees it with `klisp_string_free`. The text reads back to an
- * equal value with `klisp_value_from_edn`, except that an empty record
- * reads back as an empty map, and that functions and pipes, which are not
- * data, are written as `nil`, so a `KLISP_VALUE_KIND_UNKNOWN` value reads
- * back as `none`.
+ * equal value with `klisp_value_from_edn`, except that functions and pipes,
+ * which are not data, are written as `nil`, so a `KLISP_VALUE_KIND_UNKNOWN`
+ * value reads back as `none`.
  *
  * # Safety
  *

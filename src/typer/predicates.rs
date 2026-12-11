@@ -242,22 +242,13 @@ fn check_boundary_value_type_id(
                     TypeNode::Set(k) => {
                         check_boundary_key_type_id(arena, k, "set element", allowed_open).err()
                     }
-                    TypeNode::Record { start, len, tail } => {
-                        let tail_open = tail != u32::MAX
-                            && allowed_open.is_some_and(|s| s.contains(&tail));
-                        if len == 0 && !tail_open {
-                            Some(
-                                "open-record command argument requires a non-empty record with concrete fields"
-                                    .to_string(),
-                            )
-                        } else {
-                            for &(fname, v) in arena.field_slice(start, len).iter().rev() {
-                                stack.push(Frame::PopPath);
-                                stack.push(Frame::Enter(v));
-                                stack.push(Frame::PushPath(PathStep::Field(fname)));
-                            }
-                            None
+                    TypeNode::Record { start, len, .. } => {
+                        for &(fname, v) in arena.field_slice(start, len).iter().rev() {
+                            stack.push(Frame::PopPath);
+                            stack.push(Frame::Enter(v));
+                            stack.push(Frame::PushPath(PathStep::Field(fname)));
                         }
+                        None
                     }
                     TypeNode::Enum { name, start, len } => {
                         if len == 0 {

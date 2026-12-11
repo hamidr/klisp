@@ -117,7 +117,7 @@ let bonus = declare_with(
     &dialect,
     "bonus",
     r#"(fn [k]
-         (let [scores (-> {"a" 10} (assoc "b" 20) (update "b" (fn [v] (+ v 5))))
+         (let [scores (-> (hmap "a" 10) (assoc "b" 20) (update "b" (fn [v] (+ v 5))))
                double_opt (fn [n] (some (* n 2)))]
            (if-let [v (some-> (get scores k) double_opt)]
              v

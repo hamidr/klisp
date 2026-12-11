@@ -47,7 +47,7 @@ const NICK: &str = r#"(fn [first last]
   (if (= last "") nil (str first "." last)))"#;
 
 const GRADE: &str = r#"(fn [score]
-  (get-or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))"#;
+  (get-or (hmap 90 "A" 80 "B" 70 "C") (* 10 (/ score 10)) "F"))"#;
 
 const STOPWORD: &str = r##"(fn ^bool [w]
   (contains #{"a" "an" "the"} w))"##;
@@ -238,7 +238,7 @@ fn given_a_type_error_in_a_branch_when_declared_then_it_is_refused() {
 
 #[test]
 fn given_a_map_keyed_by_a_list_when_declared_then_it_is_refused() {
-    let text = refused("m", "(fn [x] (get-or {(chars x) 1} (chars x) 0))");
+    let text = refused("m", "(fn [x] (get-or (hmap (chars x) 1) (chars x) 0))");
     assert!(
         text.contains("map keys must be int, text, bool or char"),
         "{text}"

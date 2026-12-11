@@ -68,29 +68,33 @@ fn boundary_values() -> Vec<(Value, &'static str)> {
             Value::tuple(vec![Value::Int(1), Value::text("x")]),
             r#"(tuple 1 "x")"#,
         ),
-        (Value::map([]), "{}"),
+        (Value::map([]), "(hmap)"),
         (
             Value::map([
                 (Key::Int(2), Value::text("b")),
                 (Key::Int(1), Value::text("a")),
             ]),
-            r#"{1 "a" 2 "b"}"#,
+            r#"(hmap 1 "a" 2 "b")"#,
         ),
         (
             Value::map([(text_key("k"), Value::Bool(true))]),
-            r#"{"k" true}"#,
+            r#"(hmap "k" true)"#,
         ),
         (
             Value::map([
                 (Key::Bool(true), Value::Int(1)),
                 (Key::Bool(false), Value::Int(0)),
             ]),
-            "{false 0 true 1}",
+            "(hmap false 0 true 1)",
         ),
-        (Value::map([(Key::Char('a'), Value::Int(1))]), r"{\a 1}"),
+        (
+            Value::map([(Key::Char('a'), Value::Int(1))]),
+            r"(hmap \a 1)",
+        ),
         (Value::set([]), "#{}"),
         (Value::set([Key::Int(3), Key::Int(1)]), "#{1 3}"),
         (Value::set([text_key("y"), text_key("x")]), r#"#{"x" "y"}"#),
+        (Value::record(BTreeMap::new()), "{}"),
         (
             record(&[("name", Value::text("ada")), ("age", Value::Int(30))]),
             r#"{:age 30 :name "ada"}"#,
@@ -106,7 +110,7 @@ fn boundary_values() -> Vec<(Value, &'static str)> {
         (signup, r#"(variant "Event" "Signup" {:email "a@b.test"})"#),
         (
             nested,
-            r#"[{:tags #{"a"} :when (some (tuple 1 (variant "Outer" "Wrap" {1 [unit]})))}]"#,
+            r#"[{:tags #{"a"} :when (some (tuple 1 (variant "Outer" "Wrap" (hmap 1 [unit]))))}]"#,
         ),
     ]
 }
@@ -135,10 +139,14 @@ fn given_edn_text_with_surrounding_blanks_and_comments_when_read_then_value_is_d
 }
 
 #[test]
-fn given_an_empty_record_when_round_tripped_then_it_reads_back_as_an_empty_map() {
-    let empty = Value::record(BTreeMap::new());
-    assert_eq!(empty.to_edn_text(), "{}");
-    assert_eq!(Value::from_edn_text("{}"), Ok(Value::map([])));
+fn given_an_empty_record_and_empty_map_when_round_tripped_then_they_stay_distinct() {
+    let empty_rec = Value::record(BTreeMap::new());
+    assert_eq!(empty_rec.to_edn_text(), "{}");
+    assert_eq!(Value::from_edn_text("{}"), Ok(empty_rec));
+
+    let empty_map = Value::map([]);
+    assert_eq!(empty_map.to_edn_text(), "(hmap)");
+    assert_eq!(Value::from_edn_text("(hmap)"), Ok(empty_map));
 }
 
 #[test]

@@ -1736,11 +1736,6 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                                     "expected record field vector".into(),
                                 ));
                             };
-                            if fnodes.is_empty() {
-                                return Err(ArtifactError::InvalidFormat(
-                                    "record boundary type requires at least 1 field".into(),
-                                ));
-                            }
                             let mut keys = Vec::with_capacity(fnodes.len());
                             let mut subnodes = Vec::with_capacity(fnodes.len());
                             for fnode in fnodes {
@@ -2499,11 +2494,6 @@ fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
                                 "expected record field vector".into(),
                             ));
                         };
-                        if !open && fnodes.is_empty() {
-                            return Err(ArtifactError::InvalidFormat(
-                                "record command type requires at least 1 field".into(),
-                            ));
-                        }
                         let mut keys = Vec::with_capacity(fnodes.len());
                         let mut subnodes = Vec::with_capacity(fnodes.len());
                         for fnode in fnodes {
@@ -3096,11 +3086,6 @@ fn decode_op(node: &Node) -> Result<Op, ArtifactError> {
                 ..
             }],
         ) => {
-            if knodes.is_empty() {
-                return Err(ArtifactError::InvalidFormat(
-                    "record op requires at least one key".to_string(),
-                ));
-            }
             let mut keys = Vec::with_capacity(knodes.len());
             for kn in knodes {
                 let NodeKind::Str(s) = &kn.kind else {
@@ -3574,11 +3559,6 @@ fn verify_chunks(
                         ));
                     }
                     verify_pat_rule(rule, chunk.locals_count)?;
-                }
-                Op::MakeRecord(keys) if keys.is_empty() => {
-                    return Err(ArtifactError::InvalidFormat(
-                        "record op requires at least one key".to_string(),
-                    ));
                 }
                 Op::MakeVariant { enum_name, tag, .. }
                     if enum_name.is_empty() || tag.is_empty() =>

@@ -41,9 +41,9 @@ fn given_a_list_result_when_declared_then_it_is_not_a_boundary_type() {
 #[test]
 fn given_a_map_or_set_result_when_declared_then_concrete_boundary_types_succeed_and_open_or_char_fail(
 ) {
-    let map = refused("f", "(fn [x] {1 x})");
+    let map = refused("f", "(fn [x] (hmap 1 x))");
     assert!(map.contains("open type"), "{map}");
-    assert_eq!(sig("f", "(fn [] {1 2})"), "() -> (map int int)");
+    assert_eq!(sig("f", "(fn [] (hmap 1 2))"), "() -> (map int int)");
     assert_eq!(sig("f", "(fn [] #{1 2})"), "() -> (set int)");
     let char_set = refused("f", r"(fn [] #{\a})");
     assert!(

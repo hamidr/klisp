@@ -2067,3 +2067,165 @@ fn given_when_let_with_multi_expression_body_when_called_then_runs_all_expressio
         Value::nil()
     );
 }
+
+#[test]
+fn given_empty_record_expr_and_type_annotations_when_declared_and_called_then_accepted() {
+    use crate::{declare, BoundaryType, Limits, DEFAULT_FUEL};
+    use std::collections::BTreeMap;
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let make_empty = declare("make_empty", "(fn ^ {} [] {})").expect("empty record expr and ret");
+    assert_eq!(
+        make_empty.signature().ret,
+        BoundaryType::record(BTreeMap::new())
+    );
+    assert_eq!(
+        make_empty.call(&[], &limits).result.unwrap(),
+        Value::record(BTreeMap::new())
+    );
+
+    let id_closed = declare("id_closed", "(fn ^ {} [^ {} r] r)").expect("empty record param");
+    assert_eq!(
+        id_closed.signature().params,
+        vec![BoundaryType::record(BTreeMap::new())]
+    );
+    assert_eq!(
+        id_closed
+            .call(&[Value::record(BTreeMap::new())], &limits)
+            .result
+            .unwrap(),
+        Value::record(BTreeMap::new())
+    );
+
+    let accept_open =
+        declare("accept_open", "(fn ^int [^(open {}) _r] 1)").expect("empty open record param");
+    assert_eq!(
+        accept_open.signature().params,
+        vec![BoundaryType::open_record(BTreeMap::new())]
+    );
+    assert_eq!(
+        accept_open
+            .call(&[Value::record(BTreeMap::new())], &limits)
+            .result
+            .unwrap(),
+        Value::Int(1)
+    );
+    let mut non_empty = BTreeMap::new();
+    non_empty.insert(std::sync::Arc::from("a"), Value::Int(1));
+    assert_eq!(
+        accept_open
+            .call(&[Value::record(non_empty)], &limits)
+            .result
+            .unwrap(),
+        Value::Int(1)
+    );
+}
+
+#[test]
+fn given_empty_record_command_types_when_declared_and_stepped_then_accepted() {
+    use crate::{
+        declare_with, BoundaryType, ChainLimits, CommandSig, CommandType, Dialect, IoCache,
+        Journal, StepResult, DEFAULT_FUEL,
+    };
+    use std::collections::BTreeMap;
+
+    let dialect = Dialect::new()
+        .command(CommandSig::new(
+            "emit-any",
+            vec![CommandType::any_record()],
+            CommandType::record(BTreeMap::new()),
+        ))
+        .command(CommandSig::new(
+            "emit-exact",
+            vec![CommandType::record(BTreeMap::new())],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+    let f = declare_with(
+        &dialect,
+        "use_empty_cmds",
+        "(fn [] (let [r (emit-any {})] (emit-exact r)))",
+    )
+    .expect("declare empty record commands");
+    let limits = ChainLimits::unbounded(DEFAULT_FUEL);
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let step1 = f.step_cached(&[], &journal, &mut cache, &limits);
+    match step1.result.unwrap() {
+        StepResult::Command { command, .. } => {
+            assert_eq!(command.name, "emit-any");
+            assert_eq!(command.args, vec![Value::record(BTreeMap::new())]);
+            journal.push("emit-any", command.args, Value::record(BTreeMap::new()));
+        }
+        other => panic!("expected emit-any command, got {other:?}"),
+    }
+    let journal = Journal::from_text(&journal.to_text()).expect("journal round-trip");
+    let mut cache = IoCache::from_text(&cache.to_text()).expect("cache round-trip");
+    let step2 = f.step_cached(&[], &journal, &mut cache, &limits);
+    match step2.result.unwrap() {
+        StepResult::Command { command, .. } => {
+            assert_eq!(command.name, "emit-exact");
+            assert_eq!(command.args, vec![Value::record(BTreeMap::new())]);
+        }
+        other => panic!("expected emit-exact command, got {other:?}"),
+    }
+}
+
+#[test]
+fn given_hmap_expressions_when_declared_and_called_then_maps_built_and_odd_arity_refused() {
+    use crate::{declare, Key, Limits, DEFAULT_FUEL};
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let empty_m = declare("empty_m", "(fn ^(map text int) [] (hmap))").expect("empty hmap");
+    assert_eq!(empty_m.call(&[], &limits).result.unwrap(), Value::map([]));
+
+    let str_m = declare("str_m", r#"(fn [] (hmap "a" 1 "b" 2))"#).expect("string-keyed hmap");
+    assert_eq!(
+        str_m.call(&[], &limits).result.unwrap(),
+        Value::map([
+            (Key::Text(std::sync::Arc::from("a")), Value::Int(1)),
+            (Key::Text(std::sync::Arc::from("b")), Value::Int(2)),
+        ])
+    );
+
+    let int_m = declare("int_m", r#"(fn [] (hmap 1 "one"))"#).expect("int-keyed hmap");
+    assert_eq!(
+        int_m.call(&[], &limits).result.unwrap(),
+        Value::map([(Key::Int(1), Value::text("one"))])
+    );
+
+    let dyn_m = declare("dyn_m", "(fn [^text k ^int v] (hmap k v))").expect("dynamic hmap");
+    assert_eq!(
+        dyn_m
+            .call(&[Value::text("k"), Value::Int(9)], &limits)
+            .result
+            .unwrap(),
+        Value::map([(Key::Text(std::sync::Arc::from("k")), Value::Int(9))])
+    );
+
+    assert!(
+        declare("odd1", r#"(fn [] (hmap "a"))"#).is_err(),
+        "odd-arity hmap must be refused"
+    );
+    assert!(
+        declare("odd3", r#"(fn [] (hmap "a" 1 "b"))"#).is_err(),
+        "odd-arity hmap with 3 args must be refused"
+    );
+}
+
+#[test]
+fn given_legacy_brace_map_literals_when_declared_then_refused_with_diagnostic() {
+    use crate::declare;
+
+    for (name, src) in [
+        ("str_key", r#"(fn [] {"a" 1})"#),
+        ("int_key", r#"(fn [] {1 "x"})"#),
+        ("var_key", r#"(fn [^text k ^int v] {k v})"#),
+    ] {
+        let err = declare(name, src).expect_err(&format!("{name} must be refused"));
+        assert!(
+            err.message.contains("hmap") || err.message.contains("keyword"),
+            "unexpected diagnostic for {name}: {}",
+            err.message
+        );
+    }
+}

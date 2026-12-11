@@ -9,7 +9,7 @@
   (if (= last "") nil (str first "." last)))
 
 (defn grade [score]
-  (get-or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))
+  (get-or (hmap 90 "A" 80 "B" 70 "C") (* 10 (/ score 10)) "F"))
 
 (defn stopword [w]
   (contains #{"a" "an" "the"} w))
@@ -88,16 +88,16 @@
     (is (= "F" (grade 12)))
     (is (= true (stopword "the")))
     (is (= false (stopword "cat")))
-    (is (= 2 (get-or {"x" 1 "y" 2} "y" 0))))
+    (is (= 2 (get-or (hmap "x" 1 "y" 2) "y" 0))))
   (testing "get returns some on hit and nil on miss"
-    (is (= (some 10) (get {"a" 10 "b" 20} "a")))
-    (is (= nil (get {"a" 10 "b" 20} "z")))
-    (is (= true (is-nil (get {} "a")))))
+    (is (= (some 10) (get (hmap "a" 10 "b" 20) "a")))
+    (is (= nil (get (hmap "a" 10 "b" 20) "z")))
+    (is (= true (is-nil (get (hmap) "a")))))
   (testing "has-key and map-len"
-    (is (= true (has-key {"a" 1 "b" 2} "a")))
-    (is (= false (has-key {"a" 1 "b" 2} "c")))
-    (is (= false (has-key {} "a")))
-    (let [m0 {}
+    (is (= true (has-key (hmap "a" 1 "b" 2) "a")))
+    (is (= false (has-key (hmap "a" 1 "b" 2) "c")))
+    (is (= false (has-key (hmap) "a")))
+    (let [m0 (hmap)
           m1 (assoc m0 "a" 1)
           m2 (assoc m1 "a" 2)
           m3 (dissoc m2 "missing")
@@ -111,64 +111,64 @@
 
 (deftest map-updates-and-merges
   (testing "assoc variadic and first-class"
-    (let [m {"a" 1}
+    (let [m (hmap "a" 1)
           m2 (assoc m "b" 2 "a" 10 "c" 3 "b" 20)
           f assoc]
       (testing "assoc results"
-        (is (= {"a" 1} m))
-        (is (= {"a" 10 "b" 20 "c" 3} m2))
-        (is (= (some 2) (get (f {"a" 1} "b" 2) "b"))))))
+        (is (= (hmap "a" 1) m))
+        (is (= (hmap "a" 10 "b" 20 "c" 3) m2))
+        (is (= (some 2) (get (f (hmap "a" 1) "b" 2) "b"))))))
   (testing "dissoc variadic and first-class"
-    (let [m {"a" 1 "b" 2 "c" 3}
+    (let [m (hmap "a" 1 "b" 2 "c" 3)
           m2 (dissoc m "a" "missing" "c")
           f dissoc]
       (testing "dissoc results"
         (is (= 3 (map-len m)))
-        (is (= {"b" 2} m2))
-        (is (= 0 (map-len (dissoc {} "x"))))
-        (is (= 1 (map-len (f {"a" 1 "b" 2} "a")))))))
+        (is (= (hmap "b" 2) m2))
+        (is (= 0 (map-len (dissoc (hmap) "x"))))
+        (is (= 1 (map-len (f (hmap "a" 1 "b" 2) "a")))))))
   (testing "merge right-biased, variadic, and first-class"
-    (let [m (merge {"a" 1 "b" 2} {"b" 20 "c" 3} {"c" 30 "d" 4})
-          folded (fold merge {} '({"a" 1 "b" 2} {"a" 10} {"c" 3}))]
+    (let [m (merge (hmap "a" 1 "b" 2) (hmap "b" 20 "c" 3) (hmap "c" 30 "d" 4))
+          folded (fold merge (hmap) '((hmap "a" 1 "b" 2) (hmap "a" 10) (hmap "c" 3)))]
       (testing "merge results"
-        (is (= {"a" 1 "b" 20 "c" 30 "d" 4} m))
-        (is (= {"a" 1 "b" 2 "c" 3} folded)))))
+        (is (= (hmap "a" 1 "b" 20 "c" 30 "d" 4) m))
+        (is (= (hmap "a" 1 "b" 2 "c" 3) folded)))))
   (testing "update and update-or"
-    (let [m {"a" 10 "b" 20}
+    (let [m (hmap "a" 10 "b" 20)
           m2 (update m "a" (fn [v] (+ v 5)))
-          m3 (update {"a" 10} "missing" (fn [v] (/ v 0)))
+          m3 (update (hmap "a" 10) "missing" (fn [v] (/ v 0)))
           u update]
       (testing "update results"
         (is (= 10 (get-or m "a" 0)))
-        (is (= {"a" 15 "b" 20} m2))
-        (is (= {"a" 10} m3))
-        (is (= (some false) (get (update {"a" true "b" false} "a" not) "a")))
-        (is (= (some true) (get (update {"a" true "b" false} "z" not) "a")))
-        (is (= 12 (get-or (u {"a" 3} "a" (fn [v] (* v 4))) "a" 0)))))
-    (let [m {"a" 10}
+        (is (= (hmap "a" 15 "b" 20) m2))
+        (is (= (hmap "a" 10) m3))
+        (is (= (some false) (get (update (hmap "a" true "b" false) "a" not) "a")))
+        (is (= (some true) (get (update (hmap "a" true "b" false) "z" not) "a")))
+        (is (= 12 (get-or (u (hmap "a" 3) "a" (fn [v] (* v 4))) "a" 0)))))
+    (let [m (hmap "a" 10)
           present (update-or m "a" 100 (fn [v] (+ v 1)))
           absent (update-or m "b" 5 (fn [v] (* v 3)))
           u update-or
           counts (fold (fn [k acc] (u acc k 0 (fn [n] (+ n 1))))
-                       {}
+                       (hmap)
                        '("a" "b" "a" "c" "a"))]
       (testing "update-or results"
         (is (= 10 (get-or m "a" 0)))
-        (is (= {"a" 11} present))
-        (is (= {"a" 10 "b" 15} absent))
-        (is (= {"k" 9} (update-or {} "k" 7 (fn [v] (+ v 2)))))
-        (is (= {"a" 3 "b" 1 "c" 1} counts))))))
+        (is (= (hmap "a" 11) present))
+        (is (= (hmap "a" 10 "b" 15) absent))
+        (is (= (hmap "k" 9) (update-or (hmap) "k" 7 (fn [v] (+ v 2)))))
+        (is (= (hmap "a" 3 "b" 1 "c" 1) counts))))))
 
 (deftest map-keys-vals-entries
-  (is (= '("a" "b" "c") (keys {"c" 3 "a" 1 "b" 2})))
-  (is (= '(1 2 3) (vals {"c" 3 "a" 1 "b" 2})))
-  (is (= "abc" (fold (fn [p acc] (str acc (fst p))) "" (entries {"c" 3 "a" 1 "b" 2}))))
-  (is (= true (is-nil (car (keys {})))))
-  (is (= true (is-nil (car (vals {})))))
-  (is (= true (is-nil (car (entries {})))))
-  (is (= {"a" 9 "b" 2} (from-entries '(["a" 1] ["b" 2] ["a" 9]))))
-  (is (= {"z" 26 "a" 1 "m" 13} (from-entries (entries {"z" 26 "a" 1 "m" 13}))))
-  (is (= {} (from-entries '()))))
+  (is (= '("a" "b" "c") (keys (hmap "c" 3 "a" 1 "b" 2))))
+  (is (= '(1 2 3) (vals (hmap "c" 3 "a" 1 "b" 2))))
+  (is (= "abc" (fold (fn [p acc] (str acc (fst p))) "" (entries (hmap "c" 3 "a" 1 "b" 2)))))
+  (is (= true (is-nil (car (keys (hmap))))))
+  (is (= true (is-nil (car (vals (hmap))))))
+  (is (= true (is-nil (car (entries (hmap))))))
+  (is (= (hmap "a" 9 "b" 2) (from-entries '(["a" 1] ["b" 2] ["a" 9]))))
+  (is (= (hmap "z" 26 "a" 1 "m" 13) (from-entries (entries (hmap "z" 26 "a" 1 "m" 13)))))
+  (is (= (hmap) (from-entries '()))))
 
 (deftest set-builtins
   (testing "set/conj and set/disj"

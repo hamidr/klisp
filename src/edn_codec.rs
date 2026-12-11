@@ -202,7 +202,15 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             out.push('[');
             ("]", false)
         }
-        Value::Map(_) | Value::Record(_) => {
+        Value::Map(map) if map.is_empty() => {
+            out.push_str("(hmap)");
+            return None;
+        }
+        Value::Map(_) => {
+            out.push_str("(hmap");
+            (")", true)
+        }
+        Value::Record(_) => {
             out.push('{');
             ("}", false)
         }
@@ -222,7 +230,6 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
 /// walk reports the error a left-to-right reading meets first.
 pub(crate) enum Read<'a, 'e> {
     Node(&'a Node<'e>),
-    NotRecordKey(&'a Node<'e>),
     Key(&'static str),
     Fail(String),
 }
@@ -283,11 +290,6 @@ pub(crate) fn decode_with<'a, 'e, R: ValueReader<'a, 'e>>(
                     built.push(value);
                 }
             }
-            Event::Enter(Read::NotRecordKey(key)) => {
-                if decode_record_key(key).is_some() {
-                    return Err(reader.invalid("mixed record and map keys".to_string()));
-                }
-            }
             Event::Enter(Read::Key(invalid)) => {
                 if built.last().and_then(Value::key).is_none() {
                     return Err(reader.invalid(invalid.to_string()));
@@ -339,7 +341,7 @@ impl<'a, 'e> ValueReader<'a, 'e> for ValueText {
 
 impl<'a, 'e> EdnDialect<'a, 'e> for ValueText {
     const UNSUPPORTED_LIST: &'static str =
-        "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])";
+        "list value must be (some <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])";
     const UNSUPPORTED_VALUE: &'static str = "unsupported value form";
 
     fn head_form(
@@ -427,6 +429,18 @@ fn schedule_list_form<'a, 'e>(
                 Err(error) => walk.enter(Read::Fail(error.to_string())),
             }
         }
+        [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("hmap")) => {
+            if !items.len().is_multiple_of(2) {
+                walk.enter(Read::Fail(
+                    "hmap requires an even number of arguments".to_string(),
+                ));
+            } else {
+                walk.exit(Build::Map(items.len() / 2));
+                walk.enter_all(items.as_chunks::<2>().0.iter().flat_map(|[k, v]| {
+                    [Read::Node(k), Read::Key("invalid map key"), Read::Node(v)]
+                }));
+            }
+        }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
             match decode_variant_parts(items) {
                 Ok((enum_name, tag, payload)) => {
@@ -449,22 +463,10 @@ fn schedule_map_form<'a, 'e>(
     pairs: &'a [(Node<'e>, Node<'e>)],
     walk: &mut DecodeWalk<'a, 'e>,
 ) -> Option<Value> {
-    let Some((first_key, _)) = pairs.first() else {
-        return Some(Value::Map(imbl::OrdMap::new()));
-    };
-    if decode_record_key(first_key).is_some() {
-        schedule_record(pairs, walk);
-        return None;
+    if pairs.is_empty() {
+        return Some(Value::Record(Arc::new(BTreeMap::new())));
     }
-    walk.exit(Build::Map(pairs.len()));
-    walk.enter_all(pairs.iter().flat_map(|(key, value)| {
-        [
-            Read::NotRecordKey(key),
-            Read::Node(key),
-            Read::Key("invalid map key"),
-            Read::Node(value),
-        ]
-    }));
+    schedule_record(pairs, walk);
     None
 }
 
@@ -478,7 +480,7 @@ fn schedule_record<'a, 'e>(pairs: &'a [(Node<'e>, Node<'e>)], walk: &mut DecodeW
     let mut seen = BTreeSet::new();
     for (index, (key, _)) in pairs.iter().enumerate() {
         let Some(field) = decode_record_key(key) else {
-            let error = Read::Fail("mixed record and map keys".to_string());
+            let error = Read::Fail("record keys must be keywords".to_string());
             walk.enter_all(values(&pairs[..index]).chain([error]));
             return;
         };

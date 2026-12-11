@@ -66,9 +66,9 @@ fn given_core_language_collections_and_tuples_when_persisted_then_artifact_and_e
         [key adjusted] pair
         scale (fn [x] (+ x adjusted))
         tri (scale 10)
-        base (assoc {"b" 10 "a" 20} "c" 30 "a" 25)
+        base (assoc (hmap "b" 10 "a" 20) "c" 30 "a" 25)
         extra (from-entries '(["d" 40] ["b" 15] ["e" 50]))
-        merged (merge base extra {"f" 60})
+        merged (merge base extra (hmap "f" 60))
         pruned (dissoc merged "e" "missing")
         bumped (update pruned "b" (fn [v] (+ v tri)))
         untouched (update bumped "absent" (fn [v] (+ v 999)))
@@ -185,8 +185,8 @@ fn given_host_dsl_embedding_when_scanned_inspected_and_expanded_then_macros_comp
     use klisp::{declare_with, inspect_form, scan_balanced_form, Dialect, SourceLimits};
 
     let host_doc = r#"rule score_member = (fn ^int [^text team ^text member ^int bonus]
-  (let [roster {"eng" {"ada" 10 "lin" 20}
-                "ops" {"sam" 30}}
+  (let [roster (hmap "eng" (hmap "ada" 10 "lin" 20)
+                     "ops" (hmap "sam" 30))
         add_bonus (fn [n] (some (+ n bonus)))
         double_opt (fn [n] (some (* n 2)))
         score_opt (some-> (get roster team)
@@ -264,7 +264,7 @@ fn given_fs_loaded_module_graph_with_defn_when_forbid_user_macros_enabled_then_c
       (set/union #{"core"})))
 
 (defn score_lookup ^int [^text key ^int fallback]
-  (let [scores (assoc {"alpha" 10} "beta" 25 "gamma" 40)]
+  (let [scores (assoc (hmap "alpha" 10) "beta" 25 "gamma" 40)]
     (if-let [v (get scores key)]
       v
       fallback)))
@@ -356,7 +356,7 @@ fn given_io_module_with_batch_catch_and_update_callbacks_when_restarted_on_every
 
     let io_src = r#"
 (defn adjust_cart [^text item]
-  (let [cart (-> {"apple" 10 "pear" 20}
+  (let [cart (-> (hmap "apple" 10 "pear" 20)
                  (assoc "plum" 30))
         m1 (update cart "apple" (fn [v] (+ v (fetch_delta "apple"))))
         m2 (update-or m1 item 5 (fn [v] (+ v (fetch_delta item))))
@@ -493,7 +493,7 @@ fn given_pipe_blueprint_with_prelude_threading_when_stepped_then_fused_stages_an
 
     let source = r##"(fn []
   (let [allowed (set/union #{"a" "b"} (set/conj #{} "c"))
-        labels (assoc {"a" "alpha"} "b" "beta" "c" "gamma")]
+        labels (assoc (hmap "a" "alpha") "b" "beta" "c" "gamma")]
     (-> (events)
         (pipe/filter (fn [k] (contains allowed k)))
         (pipe/map (fn [k] (get-or labels k "unknown")))

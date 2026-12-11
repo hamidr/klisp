@@ -59,7 +59,7 @@ fn forms(kind: Kind) -> Forms {
         Kind::Map => Forms {
             display: ("{0 ", "}"),
             debug: ("Map({Int(0): ", "})"),
-            edn: ("{0 ", "}"),
+            edn: ("(hmap 0 ", ")"),
             heap_bytes: 2 * word,
         },
         Kind::Record => Forms {
@@ -190,8 +190,12 @@ fn record_node_chain(levels: usize) -> Node<'static> {
 
 fn map_node_chain(levels: usize) -> Node<'static> {
     (0..levels).fold(node(NodeKind::Int(1)), |inner, _| {
-        node(NodeKind::Map(
-            vec![(node(NodeKind::Int(0)), inner)],
+        node(NodeKind::List(
+            vec![
+                node(NodeKind::Symbol("hmap")),
+                node(NodeKind::Int(0)),
+                inner,
+            ],
             Vec::new(),
         ))
     })
@@ -647,16 +651,18 @@ fn old_write_value(out: &mut String, v: &Value) {
             out.push(']');
         }
         Value::Map(m) => {
-            out.push('{');
-            for (i, (k, val)) in m.iter().enumerate() {
-                if i > 0 {
+            if m.is_empty() {
+                out.push_str("(hmap)");
+            } else {
+                out.push_str("(hmap");
+                for (k, val) in m.iter() {
                     out.push(' ');
+                    write_key(out, k);
+                    out.push(' ');
+                    old_write_value(out, val);
                 }
-                write_key(out, k);
-                out.push(' ');
-                old_write_value(out, val);
+                out.push(')');
             }
-            out.push('}');
         }
         Value::Record(r) => {
             out.push('{');
@@ -737,6 +743,19 @@ fn old_decode_list_form(children: &[Node]) -> Result<Value, String> {
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("tuple")) => Ok(Value::tuple(
             old_decode_values(decode_tuple_items(items).map_err(str::to_string)?)?,
         )),
+        [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("hmap")) => {
+            if !items.len().is_multiple_of(2) {
+                return Err("hmap requires an even number of arguments".to_string());
+            }
+            let mut map = imbl::OrdMap::new();
+            for [k, v] in items.as_chunks::<2>().0 {
+                map.insert(
+                    old_decode_key(k, "invalid map key")?,
+                    old_decode_value(v)?,
+                );
+            }
+            Ok(Value::Map(map))
+        }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
             let (enum_name, tag, payload_node) =
                 decode_variant_parts(items).map_err(str::to_string)?;
@@ -744,39 +763,29 @@ fn old_decode_list_form(children: &[Node]) -> Result<Value, String> {
             Ok(Value::variant(enum_name, tag, payload))
         }
         _ => Err(
-            "list value must be (some <value>), (tuple <v1> <v2> ...), or (variant <enum> <tag> [payload])"
+            "list value must be (some <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])"
                 .to_string(),
         ),
     }
 }
 
 fn old_decode_map_form(pairs: &[(Node, Node)]) -> Result<Value, String> {
-    let Some((first_key, _)) = pairs.first() else {
-        return Ok(Value::Map(imbl::OrdMap::new()));
-    };
-    if decode_record_key(first_key).is_some() {
-        let mut rec = BTreeMap::new();
-        for (k, v) in pairs {
-            let Some(field) = decode_record_key(k) else {
-                return Err("mixed record and map keys".to_string());
-            };
-            if rec
-                .insert(Arc::from(field.as_str()), old_decode_value(v)?)
-                .is_some()
-            {
-                return Err(format!("duplicate record key :{field}"));
-            }
-        }
-        return Ok(Value::Record(Arc::new(rec)));
+    if pairs.is_empty() {
+        return Ok(Value::Record(Arc::new(BTreeMap::new())));
     }
-    let mut map = imbl::OrdMap::new();
+    let mut rec = BTreeMap::new();
     for (k, v) in pairs {
-        if decode_record_key(k).is_some() {
-            return Err("mixed record and map keys".to_string());
+        let Some(field) = decode_record_key(k) else {
+            return Err("record keys must be keywords".to_string());
+        };
+        if rec
+            .insert(Arc::from(field.as_str()), old_decode_value(v)?)
+            .is_some()
+        {
+            return Err(format!("duplicate record key :{field}"));
         }
-        map.insert(old_decode_key(k, "invalid map key")?, old_decode_value(v)?);
     }
-    Ok(Value::Map(map))
+    Ok(Value::Record(Arc::new(rec)))
 }
 
 mod pipes {

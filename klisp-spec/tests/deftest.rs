@@ -1762,14 +1762,15 @@ fn given_char_and_polymorphic_empty_actuals_when_asserted_with_is_equals_then_th
         r#"(deftest chars-pass
   (is (= \a \a))
   (is (= '(\a \b) (chars "ab")))
-  (is (= {\a 1} {\a 1}))
+  (is (= (hmap \a 1) (hmap \a 1)))
   (is (= #{\a \b} #{\a \b})))
 (deftest chars-fail
   (is (= \a \b)))
 (deftest empties-pass
   (is (= nil (car '())))
   (is (= '() (cdr '())))
-  (is (= {} (from-entries '())))
+  (is (= (hmap) (from-entries '())))
+  (is (= {} {}))
   (is (= #{} (set/from-list '()))))
 (deftest truthiness-checks-non-bool
   (is \a)
@@ -1800,7 +1801,7 @@ fn given_char_and_polymorphic_empty_actuals_when_asserted_with_is_equals_then_th
             Expect {
                 assertion: r"(is \a)".to_string(),
                 path: vec![],
-                line: 14,
+                line: 15,
                 kind: Kind::Mismatch {
                     expected: "true".to_string(),
                     actual: r"\a".to_string(),
@@ -1809,7 +1810,7 @@ fn given_char_and_polymorphic_empty_actuals_when_asserted_with_is_equals_then_th
             Expect {
                 assertion: "(is nil)".to_string(),
                 path: vec![],
-                line: 15,
+                line: 16,
                 kind: Kind::Mismatch {
                     expected: "true".to_string(),
                     actual: "nil".to_string(),
@@ -1865,8 +1866,8 @@ fn given_some_literals_in_is_equals_and_with_commands_then_present_and_nested_op
         "some-literals",
         &dialect,
         r#"(deftest present-option-in-is-equals
-  (is (= (some 10) (get {"a" 10} "a")))
-  (is (= (some 10) (get {"a" 99} "a"))))
+  (is (= (some 10) (get (hmap "a" 10) "a")))
+  (is (= (some 10) (get (hmap "a" 99) "a"))))
 (deftest scripted-option-answers
   (with-commands [(lookup "a") (some "v")
                   (lookup2 "b") (some nil)
@@ -1882,7 +1883,7 @@ fn given_some_literals_in_is_equals_and_with_commands_then_present_and_nested_op
     assert_eq!(
         failures(&tests[0]),
         &[Expect {
-            assertion: r#"(is (= (some 10) (get {"a" 99} "a")))"#.to_string(),
+            assertion: r#"(is (= (some 10) (get (hmap "a" 99) "a")))"#.to_string(),
             path: vec![],
             line: 3,
             kind: Kind::Mismatch {

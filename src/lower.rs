@@ -181,6 +181,7 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "?",
     "and",
     "or",
+    "hmap",
     "syntax/text",
     "syntax/line",
     "syntax/meta",
@@ -808,9 +809,6 @@ fn push_record_hint_tasks<'a>(
     ir: &mut IrArena,
     stack: &mut Vec<HintTask<'a>>,
 ) -> Res<()> {
-    if entries.is_empty() {
-        return Err(Diagnostic::new("record type cannot be empty", pos));
-    }
     let mut seen: BTreeSet<StrId> = BTreeSet::new();
     let mut keys = Vec::with_capacity(entries.len());
     for (k, _) in entries {
@@ -3476,7 +3474,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                 }
             }
             SyntaxKind::Map(entries) => {
-                self.visit_map_or_record(entries, pos, stack)?;
+                self.visit_record(entries, pos, stack)?;
             }
             SyntaxKind::Symbol(name) => {
                 if item.node.origin != SymbolOrigin::Prelude
@@ -3609,7 +3607,7 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
         Ok(())
     }
 
-    fn visit_map_or_record<'s>(
+    fn visit_record<'s>(
         &mut self,
         entries: &'s [(Syntax, Syntax)],
         pos: Pos,
@@ -3617,65 +3615,37 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
     ) -> Res<()> {
         if entries.is_empty() {
             self.expr_stack.push(self.ir.push_expr(
-                ExprNode::Map {
-                    pairs_start: 0,
-                    pairs_len: 0,
+                ExprNode::Record {
+                    fields_start: 0,
+                    fields_len: 0,
                 },
                 pos,
             ));
             return Ok(());
         }
-        let any_key = entries
-            .iter()
-            .any(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)));
-        let all_keys = entries
-            .iter()
-            .all(|(k, _)| matches!(k.kind, SyntaxKind::Key(_)));
-        if any_key && !all_keys {
-            return Err(Diagnostic::new(
-                "cannot mix `:keyword` and non-keyword keys in a map/record literal",
-                pos,
-            ));
-        }
-        if all_keys {
-            let mut seen: BTreeSet<StrId> = BTreeSet::new();
-            let mut fields = Vec::with_capacity(entries.len());
-            for (k, _) in entries {
-                let SyntaxKind::Key(raw) = &k.kind else {
-                    unreachable!();
-                };
-                let field = keyword_name(raw, k.pos)?;
-                let field_id = self.ir.intern_arc_str(field);
-                if !seen.insert(field_id) {
-                    return Err(Diagnostic::new(
-                        format!("duplicate record field `:{}`", self.ir.str(field_id)),
-                        k.pos,
-                    ));
-                }
-                fields.push(field_id);
+        let mut seen: BTreeSet<StrId> = BTreeSet::new();
+        let mut fields = Vec::with_capacity(entries.len());
+        for (k, _) in entries {
+            let SyntaxKind::Key(raw) = &k.kind else {
+                return Err(Diagnostic::new(
+                    "record literal keys must be `:keyword` labels; use `(hmap k v ...)` for maps",
+                    k.pos,
+                ));
+            };
+            let field = keyword_name(raw, k.pos)?;
+            let field_id = self.ir.intern_arc_str(field);
+            if !seen.insert(field_id) {
+                return Err(Diagnostic::new(
+                    format!("duplicate record field `:{}`", self.ir.str(field_id)),
+                    k.pos,
+                ));
             }
-            stack.push(ExprTask::BuildRecord { pos, fields });
-            for (_, v) in entries.iter().rev() {
-                stack.push(ExprTask::Visit(Item {
-                    node: v,
-                    hint: None,
-                    quoted: false,
-                }));
-            }
-            return Ok(());
+            fields.push(field_id);
         }
-        stack.push(ExprTask::BuildMap {
-            pos,
-            pairs: entries.len(),
-        });
-        for (k, v) in entries.iter().rev() {
+        stack.push(ExprTask::BuildRecord { pos, fields });
+        for (_, v) in entries.iter().rev() {
             stack.push(ExprTask::Visit(Item {
                 node: v,
-                hint: None,
-                quoted: false,
-            }));
-            stack.push(ExprTask::Visit(Item {
-                node: k,
                 hint: None,
                 quoted: false,
             }));
@@ -4116,6 +4086,33 @@ impl<'a, 'b, 'g> Lower<'a, 'b, 'g> {
                         stack.push(ExprTask::Visit(*item));
                     }
                     stack.push(ExprTask::Visit(*last));
+                    return Ok(());
+                }
+                "hmap" => {
+                    if !rest.len().is_multiple_of(2) {
+                        return Err(Diagnostic::new(
+                            "hmap takes an even number of key and value arguments",
+                            pos,
+                        ));
+                    }
+                    if rest.is_empty() {
+                        self.expr_stack.push(self.ir.push_expr(
+                            ExprNode::Map {
+                                pairs_start: 0,
+                                pairs_len: 0,
+                            },
+                            pos,
+                        ));
+                        return Ok(());
+                    }
+                    stack.push(ExprTask::BuildMap {
+                        pos,
+                        pairs: rest.len() / 2,
+                    });
+                    for &[k, v] in rest.as_chunks::<2>().0.iter().rev() {
+                        stack.push(ExprTask::Visit(v));
+                        stack.push(ExprTask::Visit(k));
+                    }
                     return Ok(());
                 }
                 _ => {

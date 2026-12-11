@@ -1272,14 +1272,14 @@ impl Value {
     /// Scalars are written as EDN literals (`42`, `1.5`, `true`, `"text"`,
     /// `\a`), `Unit` as `unit`, options as `nil` and `(some v)`, lists as
     /// `[...]`, tuples as `(tuple a b ...)`, maps as `{k v ...}`, sets as
-    /// `#{...}`, records as `{:field v ...}` (a field name that is not a bare
+    /// `#{...}`, maps as `(hmap k v ...)` (or `(hmap)` when empty), records as
+    /// `{:field v ...}` (or `{}` when empty; a field name that is not a bare
     /// keyword is written `#klisp/key "name"`), and variants as
     /// `(variant "Enum" "Tag")` or `(variant "Enum" "Tag" payload)`.
     ///
     /// Functions and pipes are not data and are written as `nil`. A
     /// non-finite float is written as text that [`Value::from_edn_text`]
-    /// refuses, and an empty record is written `{}`, which reads back as an
-    /// empty map.
+    /// refuses.
     ///
     /// ```
     /// use klisp::Value;

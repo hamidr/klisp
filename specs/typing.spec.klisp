@@ -18,7 +18,7 @@
   (if (= last "") nil (str first "." last)))
 
 (defn grade [score]
-  (get-or {90 "A" 80 "B" 70 "C"} (* 10 (/ score 10)) "F"))
+  (get-or (hmap 90 "A" 80 "B" 70 "C") (* 10 (/ score 10)) "F"))
 
 (defn stopword [w]
   (contains #{"a" "an" "the"} w))
@@ -80,7 +80,7 @@
 (deftest core-type-refusals
   (refused? "expected" "(def f (fn [a] (+ (+ a 1.0) (+ a 1))))")
   (refused? "expected int or float, found text" "(def f (fn [s] (+ s \"x\")))")
-  (refused? "map keys must be int, text, bool or char" "(def f (fn [x] (get-or {(chars x) 1} (chars x) 0)))")
+  (refused? "map keys must be int, text, bool or char" "(def f (fn [x] (get-or (hmap (chars x) 1) (chars x) 0)))")
   (refused? "set members must be int, text, bool or char" "(def f (fn [x] (contains #{(chars x)} (chars x))))")
   (refused? "found (option" "(def f (fn [x] (+ x nil)))")
   (refused? "found text" "(def f (fn [b] (if b 1 \"a\")))")
@@ -101,9 +101,11 @@
   (refused? "not exhaustive" "(def f (fn [^bool a ^bool b] (match [a b] [true true] 1 [false false] 2)))"))
 
 (deftest map-set-and-loop-refusals
-  (refused? "assoc" "(def f (fn [] (assoc {\"a\" 1} \"b\")))")
-  (refused? "expected int, found text" "(def f (fn [] (assoc {\"a\" 1} \"b\" \"two\")))")
-  (refused? "expected" "(def f (fn [] (update {\"a\" 1} \"a\" (fn [v] \"s\"))))")
+  (refused? "assoc" "(def f (fn [] (assoc (hmap \"a\" 1) \"b\")))")
+  (refused? "expected int, found text" "(def f (fn [] (assoc (hmap \"a\" 1) \"b\" \"two\")))")
+  (refused? "expected" "(def f (fn [] (update (hmap \"a\" 1) \"a\" (fn [v] \"s\"))))")
+  (refused? "hmap" "(def f (fn [] {\"a\" 1}))")
+  (refused? "even" "(def f (fn [] (hmap \"a\")))")
   (refused? "expected" "(def f (fn [] (set/union #{1} #{\"a\"})))")
   (refused? "tail position" "(def f (fn [n] (+ 1 (loop [i 0] (if (= i n) 0 (+ 1 (recur (+ i 1))))))))")
   (refused? "recur" "(def f (fn [n] (loop [i 0] (if (= i n) 0 (recur 1 2)))))")

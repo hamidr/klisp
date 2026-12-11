@@ -47,7 +47,7 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
                 .map(literal_key)
                 .collect::<Result<Vec<_>, _>>()?,
         )),
-        SyntaxKind::Map(entries) => map_value(entries),
+        SyntaxKind::Map(entries) => record_value(entries),
         SyntaxKind::Symbol(name) => {
             if let Some((enum_name, tag)) = split_variant_name(name) {
                 Ok(Value::variant(enum_name, tag, None))
@@ -73,6 +73,13 @@ pub(crate) fn literal_value(form: &Syntax) -> Result<Value, String> {
                 },
                 ..,
             ] if head.as_ref() == "some" => Err("`some` takes one literal argument".to_string()),
+            [
+                Syntax {
+                    kind: SyntaxKind::Symbol(head),
+                    ..
+                },
+                rest @ ..,
+            ] if head.as_ref() == "hmap" => hmap_value(rest),
             [
                 Syntax {
                     kind: SyntaxKind::Symbol(head),
@@ -129,36 +136,37 @@ fn literal_key(form: &Syntax) -> Result<Key, String> {
     }
 }
 
-fn map_value(entries: &[(Syntax, Syntax)]) -> Result<Value, String> {
-    let fields: Vec<(&str, &Syntax)> = entries
-        .iter()
-        .filter_map(|(key, value)| match &key.kind {
-            SyntaxKind::Key(raw) => Some((raw.strip_prefix(':').unwrap_or(raw), value)),
-            _ => None,
-        })
-        .collect();
-    if fields.is_empty() {
-        let mut pairs = BTreeMap::new();
-        for (key, value) in entries {
-            let k = literal_key(key)?;
-            let v = literal_value(value)?;
-            if pairs.insert(k.clone(), v).is_some() {
-                return Err(format!("duplicate map key `{k}`"));
-            }
-        }
-        return Ok(Value::map(pairs));
-    }
-    if fields.len() != entries.len() {
-        return Err("a literal cannot mix keyword and non-keyword keys".to_string());
-    }
+fn record_value(entries: &[(Syntax, Syntax)]) -> Result<Value, String> {
     let mut record = BTreeMap::new();
-    for (name, value) in fields {
+    for (key, value) in entries {
+        let SyntaxKind::Key(raw) = &key.kind else {
+            return Err(
+                "record literal keys must be `:keyword` labels; use `(hmap k v ...)` for maps"
+                    .to_string(),
+            );
+        };
+        let name = raw.strip_prefix(':').unwrap_or(raw);
         let v = literal_value(value)?;
         if record.insert(Arc::from(name), v).is_some() {
             return Err(format!("duplicate record field `:{name}`"));
         }
     }
     Ok(Value::record(record))
+}
+
+fn hmap_value(items: &[Syntax]) -> Result<Value, String> {
+    if !items.len().is_multiple_of(2) {
+        return Err("`hmap` takes an even number of key and value arguments".to_string());
+    }
+    let mut pairs = BTreeMap::new();
+    for [k_node, v_node] in items.as_chunks::<2>().0 {
+        let k = literal_key(k_node)?;
+        let v = literal_value(v_node)?;
+        if pairs.insert(k.clone(), v).is_some() {
+            return Err(format!("duplicate map key `{k}`"));
+        }
+    }
+    Ok(Value::map(pairs))
 }
 
 #[cfg(test)]
@@ -224,13 +232,14 @@ mod tests {
             ])))
         );
         assert_eq!(
-            expected_value("{1 \"one\" 2 \"two\"}"),
+            expected_value("(hmap 1 \"one\" 2 \"two\")"),
             Ok(Value::map([
                 (Key::Int(1), Value::text("one")),
                 (Key::Int(2), Value::text("two")),
             ]))
         );
-        assert_eq!(expected_value("{}"), Ok(Value::map([])));
+        assert_eq!(expected_value("(hmap)"), Ok(Value::map([])));
+        assert_eq!(expected_value("{}"), Ok(Value::record(BTreeMap::new())));
         assert_eq!(
             expected_value("#{\"x\" \"y\"}"),
             Ok(Value::set([
@@ -253,6 +262,8 @@ mod tests {
             "'x",
             "[1]",
             "{:a 1 2 3}",
+            "{\"a\" 1}",
+            "(hmap 1)",
             "1 2",
             "1] [2",
         ] {
@@ -303,19 +314,19 @@ mod tests {
             "unexpected error: {nested_rec_err}"
         );
 
-        let int_map_err = expected_value("{1 \"a\" 1 \"b\"}").unwrap_err();
+        let int_map_err = expected_value("(hmap 1 \"a\" 1 \"b\")").unwrap_err();
         assert!(
             int_map_err.contains("duplicate map key `1`"),
             "unexpected error: {int_map_err}"
         );
 
-        let text_map_err = expected_value("{\"k\" 1 \"k\" 2}").unwrap_err();
+        let text_map_err = expected_value("(hmap \"k\" 1 \"k\" 2)").unwrap_err();
         assert!(
             text_map_err.contains("duplicate map key `\"k\"`"),
             "unexpected error: {text_map_err}"
         );
 
-        let char_map_err = expected_value("{\\a 1 \\a 2}").unwrap_err();
+        let char_map_err = expected_value("(hmap \\a 1 \\a 2)").unwrap_err();
         assert!(
             char_map_err.contains("duplicate map key `\\a`"),
             "unexpected error: {char_map_err}"

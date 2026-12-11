@@ -230,7 +230,7 @@ fn artifact_sources() -> Vec<&'static str> {
         "(fn [^{:done unit} r] (:done r))",
         "(fn [u] (match u unit 42))",
         "(fn [] '(unit unit))",
-        "(fn [] {1 \"one\" 2 \"two\"})",
+        "(fn [] (hmap 1 \"one\" 2 \"two\"))",
         "(fn [] #{1 2 3})",
         "(fn [] (fold + 0 (:b {:b '(1 2 3)})))",
     ]

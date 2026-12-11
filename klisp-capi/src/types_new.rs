@@ -96,8 +96,8 @@ pub unsafe extern "C" fn klisp_type_new_any(
 }
 
 /// Builds the any-record `{...}`: an open record with no required fields
-/// that accepts any non-empty record. Only an io command parameter may use
-/// it. Its kind is `KLISP_TYPE_KIND_OPEN_RECORD` with length 0.
+/// that accepts any boundary-valid record (including `{}`). Its kind is
+/// `KLISP_TYPE_KIND_OPEN_RECORD` with length 0.
 ///
 /// # Safety
 ///
@@ -259,8 +259,9 @@ unsafe fn fields_arg(
 
 /// Builds the closed record `{:name type ...}` of `len` fields: the field
 /// named by the `name_lens[i]` UTF-8 bytes at `names[i]` has the borrowed
-/// type `types[i]`. A record has at least one field. No fields, an empty,
-/// repeated or invalid UTF-8 name, or a null pointer returns
+/// type `types[i]`. `len` may be 0 for the empty record `{}` (when `len` is
+/// 0, `names`, `name_lens`, and `types` may be null). An empty, repeated or
+/// invalid UTF-8 name, or a null pointer when `len > 0` returns
 /// `KLISP_STATUS_INVALID_ARGUMENT`.
 ///
 /// # Safety
@@ -287,10 +288,9 @@ pub unsafe extern "C" fn klisp_type_new_record(
 
 /// Builds the open record `{:name type ..., ...}`: a record holding at
 /// least these fields, with any extra boundary-valid ones. Arguments and
-/// refusals are those of `klisp_type_new_record`; for a record with no
-/// required fields use `klisp_type_new_any_record`. klisp accepts open
-/// records only in parameter position, which the call that uses the type
-/// checks.
+/// refusals are those of `klisp_type_new_record` (`len == 0` builds `{...}`,
+/// equivalent to `klisp_type_new_any_record`). klisp accepts open records
+/// only in parameter position, which the call that uses the type checks.
 ///
 /// # Safety
 ///

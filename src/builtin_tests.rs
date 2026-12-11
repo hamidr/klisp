@@ -44,7 +44,7 @@ fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stop
         }
     }
 
-    let baseline = compile("f", r#"(fn [] (map-len {"a" 1}))"#).unwrap();
+    let baseline = compile("f", r#"(fn [] (map-len (hmap "a" 1)))"#).unwrap();
     let cap = 0;
     let base_budget = CapBudget {
         used: AtomicUsize::new(0),
@@ -57,19 +57,22 @@ fn given_tight_budget_when_allocating_map_builtins_run_then_budget_exceeded_stop
     ));
 
     let cases = [
-        ("get", r#"(fn [] (get {"a" 1} "a"))"#),
-        ("assoc", r#"(fn [] (map-len (assoc {"a" 1} "b" 2)))"#),
+        ("get", r#"(fn [] (get (hmap "a" 1) "a"))"#),
+        ("assoc", r#"(fn [] (map-len (assoc (hmap "a" 1) "b" 2)))"#),
         (
             "dissoc_shared",
-            r#"(fn [] (let [m {"a" 1}] (+ (map-len (dissoc m "a")) (map-len m))))"#,
+            r#"(fn [] (let [m (hmap "a" 1)] (+ (map-len (dissoc m "a")) (map-len m))))"#,
         ),
         (
             "merge_shared",
-            r#"(fn [] (let [m {"a" 1}] (+ (map-len (merge m {})) (map-len m))))"#,
+            r#"(fn [] (let [m (hmap "a" 1)] (+ (map-len (merge m (hmap))) (map-len m))))"#,
         ),
-        ("keys", r#"(fn [] (car (keys {"a" 1})))"#),
-        ("vals", r#"(fn [] (car (vals {"a" 1})))"#),
-        ("entries", r#"(fn [] (is-nil (car (entries {"a" 1}))))"#),
+        ("keys", r#"(fn [] (car (keys (hmap "a" 1))))"#),
+        ("vals", r#"(fn [] (car (vals (hmap "a" 1))))"#),
+        (
+            "entries",
+            r#"(fn [] (is-nil (car (entries (hmap "a" 1)))))"#,
+        ),
         (
             "from-entries",
             r#"(fn [] (map-len (from-entries '(["a" 1] ["b" 2]))))"#,
@@ -119,7 +122,11 @@ fn given_tight_budget_when_update_and_update_or_allocate_then_budget_exceeded_st
 
     let cap = 0;
 
-    let absent_noop = compile("f", r#"(fn [] (map-len (update {"a" 1} "z" (fn [v] v))))"#).unwrap();
+    let absent_noop = compile(
+        "f",
+        r#"(fn [] (map-len (update (hmap "a" 1) "z" (fn [v] v))))"#,
+    )
+    .unwrap();
     let noop_budget = CapBudget {
         used: AtomicUsize::new(0),
         cap,
@@ -133,15 +140,15 @@ fn given_tight_budget_when_update_and_update_or_allocate_then_budget_exceeded_st
     let cases = [
         (
             "update",
-            r#"(fn [] (map-len (update {"a" 1 "b" 2} "a" (fn [v] (+ v 1)))))"#,
+            r#"(fn [] (map-len (update (hmap "a" 1 "b" 2) "a" (fn [v] (+ v 1)))))"#,
         ),
         (
             "update_or_present",
-            r#"(fn [] (map-len (update-or {"a" 1 "b" 2} "a" 0 (fn [v] (+ v 1)))))"#,
+            r#"(fn [] (map-len (update-or (hmap "a" 1 "b" 2) "a" 0 (fn [v] (+ v 1)))))"#,
         ),
         (
             "update_or_absent",
-            r#"(fn [] (map-len (update-or {"a" 1 "b" 2} "c" 0 (fn [v] (+ v 1)))))"#,
+            r#"(fn [] (map-len (update-or (hmap "a" 1 "b" 2) "c" 0 (fn [v] (+ v 1)))))"#,
         ),
     ];
 
@@ -276,17 +283,17 @@ fn given_unique_map_in_fold_when_assoc_dissoc_merge_run_then_cost_is_linear_and_
     let cases = [
         (
             "assoc_fold",
-            "(fn [xs] (map-len (fold (fn [^int x m] (assoc m x x)) {} xs)))",
+            "(fn [xs] (map-len (fold (fn [^int x m] (assoc m x x)) (hmap) xs)))",
             Value::Int(n),
         ),
         (
             "dissoc_fold",
-            "(fn [xs] (let [m (fold (fn [^int x acc] (assoc acc x x)) {} xs)] (map-len (fold (fn [^int x acc] (dissoc acc x)) m xs))))",
+            "(fn [xs] (let [m (fold (fn [^int x acc] (assoc acc x x)) (hmap) xs)] (map-len (fold (fn [^int x acc] (dissoc acc x)) m xs))))",
             Value::Int(0),
         ),
         (
             "merge_fold",
-            "(fn [xs] (map-len (fold (fn [^int x m] (merge m {x x})) {} xs)))",
+            "(fn [xs] (map-len (fold (fn [^int x m] (merge m (hmap x x))) (hmap) xs)))",
             Value::Int(n),
         ),
     ];
@@ -305,10 +312,10 @@ fn given_unique_map_in_fold_when_assoc_dissoc_merge_run_then_cost_is_linear_and_
     }
 
     let shared_src = r#"(fn []
-        (let [m {"a" 1 "b" 2}
+        (let [m (hmap "a" 1 "b" 2)
               m_assoc (assoc m "a" 99)
               m_dissoc (dissoc m "a")
-              m_merge (merge m {"a" 50 "c" 3})]
+              m_merge (merge m (hmap "a" 50 "c" 3))]
           (+ (* (get-or m "a" 0) 1000)
              (+ (* (get-or m_assoc "a" 0) 10)
                 (+ (map-len m_dissoc) (get-or m_merge "c" 0))))))"#;
@@ -329,12 +336,12 @@ fn given_unique_map_in_fold_when_update_and_update_or_run_then_cost_is_linear_an
     let cases = [
         (
             "update_or_fold",
-            "(fn [xs] (map-len (fold (fn [^int x m] (update-or m x 0 (fn [v] (+ v 1)))) {} xs)))",
+            "(fn [xs] (map-len (fold (fn [^int x m] (update-or m x 0 (fn [v] (+ v 1)))) (hmap) xs)))",
             Value::Int(n),
         ),
         (
             "update_fold",
-            "(fn [xs] (get-or (fold (fn [^int x m] (update m x (fn [v] (+ v 1)))) (fold (fn [^int x m] (assoc m x 10)) {} xs) xs) 0 0))",
+            "(fn [xs] (get-or (fold (fn [^int x m] (update m x (fn [v] (+ v 1)))) (fold (fn [^int x m] (assoc m x 10)) (hmap) xs) xs) 0 0))",
             Value::Int(11),
         ),
     ];
@@ -365,14 +372,14 @@ fn given_unique_map_in_loop_recur_when_updated_then_move_local_keeps_cost_linear
 
     let loop_assoc = r#"(fn [n]
         (map-len
-          (loop [m {} i 0]
+          (loop [m (hmap) i 0]
             (if (>= i n)
               m
               (recur (assoc m i i) (+ i 1))))))"#;
 
     let loop_update_or = r#"(fn [n]
         (map-len
-          (loop [m {} i 0]
+          (loop [m (hmap) i 0]
             (if (>= i n)
               m
               (recur (update-or m i 0 (fn [v] (+ v 1))) (+ i 1))))))"#;
@@ -395,7 +402,7 @@ fn given_unique_map_in_loop_recur_when_updated_then_move_local_keeps_cost_linear
 
     let read_twice_in_recur = r#"(fn [n]
         (get-or
-          (loop [m {0 1} i 1]
+          (loop [m (hmap 0 1) i 1]
             (if (>= i n)
               m
               (recur (assoc m i (+ (get-or m (- i 1) 0) 1)) (+ i 1))))
@@ -591,7 +598,7 @@ fn given_unique_map_in_loop_when_assoc_overwrites_existing_key_then_zero_allocat
     let n = 500i64;
     let src = r#"(fn [n]
         (get-or
-          (loop [m {0 0} i 0]
+          (loop [m (hmap 0 0) i 0]
             (if (>= i n)
               m
               (recur (assoc m 0 (+ i 1)) (+ i 1))))
@@ -652,7 +659,7 @@ fn given_constant_map_and_set_literals_when_used_in_loop_then_zero_allocation_is
         (loop [acc 0 i 0]
           (if (>= i n)
             acc
-            (let [v (get-or {0 1 1 2 2 3 3 4} (% i 4) 0)
+            (let [v (get-or (hmap 0 1 1 2 2 3 3 4) (% i 4) 0)
                   hit (contains #{1 3} v)]
               (recur (+ acc (if hit v 0)) (+ i 1))))))"#;
     let c = compile("f", src).unwrap_or_else(|d| panic!("{}", d.render("f", src)));
@@ -714,12 +721,12 @@ fn given_shared_map_and_set_snapshots_in_loop_when_updated_then_persistent_shari
     let linear_fuel = 20_000;
 
     let shared_map_snaps = r#"(fn [n]
-        (let [snaps (loop [m {} acc '() i 0]
+        (let [snaps (loop [m (hmap) acc '() i 0]
                       (if (>= i n)
                         acc
                         (let [m2 (assoc m i i)]
                           (recur m2 (cons m2 acc) (+ i 1)))))]
-          (map-len (match (car snaps) nil {} (some x) x))))"#;
+          (map-len (match (car snaps) nil (hmap) (some x) x))))"#;
 
     let shared_set_snaps = r##"(fn [n]
         (let [snaps (loop [s #{} acc '() i 0]

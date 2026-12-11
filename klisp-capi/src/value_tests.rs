@@ -971,12 +971,20 @@ fn given_invalid_utf8_edn_when_read_then_it_is_refused_as_an_invalid_argument() 
 }
 
 #[test]
-fn given_an_empty_record_when_written_and_read_back_then_it_is_an_empty_map() {
-    let empty = record(&[]);
-    assert_eq!(empty.kind(), KLISP_VALUE_KIND_RECORD);
-    let read = from_edn(&to_edn(&empty));
-    assert_eq!(read.kind(), KLISP_VALUE_KIND_MAP);
-    assert_eq!(length(&read), 0);
+fn given_an_empty_record_and_empty_map_when_written_and_read_back_then_they_stay_distinct() {
+    let empty_rec = record(&[]);
+    assert_eq!(empty_rec.kind(), KLISP_VALUE_KIND_RECORD);
+    assert_eq!(to_edn(&empty_rec), "{}");
+    let read_rec = from_edn(&to_edn(&empty_rec));
+    assert_eq!(read_rec.kind(), KLISP_VALUE_KIND_RECORD);
+    assert_eq!(length(&read_rec), 0);
+
+    let empty_map = map(&[], &[]);
+    assert_eq!(empty_map.kind(), KLISP_VALUE_KIND_MAP);
+    assert_eq!(to_edn(&empty_map), "(hmap)");
+    let read_map = from_edn(&to_edn(&empty_map));
+    assert_eq!(read_map.kind(), KLISP_VALUE_KIND_MAP);
+    assert_eq!(length(&read_map), 0);
 }
 
 #[test]

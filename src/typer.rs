@@ -5423,7 +5423,7 @@ mod tests {
             err.message
         );
 
-        let empty_err = crate::signature::from_arena_sig(
+        let empty_open_sig = crate::signature::from_arena_sig(
             &arena,
             &[empty_open],
             TypeId::INT,
@@ -5431,11 +5431,7 @@ mod tests {
             &ir,
             root,
         )
-        .unwrap_err();
-        assert!(
-            empty_err.message.contains("parameter `u` has an open type"),
-            "{}",
-            empty_err.message
-        );
+        .unwrap();
+        assert_eq!(empty_open_sig.to_string(), "({...}) -> int");
     }
 }

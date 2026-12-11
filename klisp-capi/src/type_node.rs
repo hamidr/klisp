@@ -49,19 +49,10 @@ impl TypeNode {
     }
 
     pub(crate) fn record(fields: Fields) -> Result<TypeNode, String> {
-        if fields.is_empty() {
-            return Err("a record needs at least 1 field".to_string());
-        }
         Ok(TypeNode::Record(fields))
     }
 
     pub(crate) fn open_record(fields: Fields) -> Result<TypeNode, String> {
-        if fields.is_empty() {
-            return Err(
-                "an open record needs at least 1 field; klisp_type_new_any_record builds one with none"
-                    .to_string(),
-            );
-        }
         Ok(TypeNode::OpenRecord(fields))
     }
 
@@ -332,9 +323,6 @@ impl TypeNode {
                         let keys: Vec<String> = fields.keys().cloned().collect();
                         stack.push(Step::Record(keys));
                         stack.extend(fields.values().rev().map(Step::Enter));
-                    }
-                    TypeNode::OpenRecord(fields) if fields.is_empty() => {
-                        return Err(command_only("`{...}` (any record)"));
                     }
                     TypeNode::OpenRecord(fields) => {
                         let keys: Vec<String> = fields.keys().cloned().collect();

@@ -382,7 +382,7 @@ fn given_tampered_bytecode_artifacts_when_decoded_then_verifier_rejects_each_wit
 
     let const_col_fn = function(
         "h",
-        r##"(fn [k] (if (contains #{"a" "b"} k) (get-or {"a" 10 "b" 20} k 0) (:x {:x 99})))"##,
+        r##"(fn [k] (if (contains #{"a" "b"} k) (get-or (hmap "a" 10 "b" 20) k 0) (:x {:x 99})))"##,
     );
     let const_col_art = const_col_fn.to_artifact_text();
     assert!(
@@ -477,7 +477,7 @@ proptest::proptest! {
     fn artifact_round_trip_proptest(a in -1000i64..1000, b in -1000i64..1000, k in 1i64..50) {
         let src = format!(
             r#"(fn [x y]
-                 (let [m {{{a} "hit" {b} "alt"}}
+                 (let [m (hmap {a} "hit" {b} "alt")
                        s #{{{a} {b}}}]
                    (if (contains s (+ x {k}))
                      (get-or m x "miss")

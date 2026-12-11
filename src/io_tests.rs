@@ -1325,7 +1325,7 @@ fn given_update_and_update_or_with_io_await_callbacks_when_suspended_then_iocach
              (let [burn (fold (fn [x acc] (+ acc x))
                               0
                               '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))
-                   m0 {"a" (+ seed burn) "b" 10}
+                   m0 (hmap "a" (+ seed burn) "b" 10)
                    m1 (update m0 "missing" (fn [v] (+ v (get_bal 999))))
                    m2 (update m1 "a" (fn [v] (+ v (get_bal 10))))
                    m3 (update-or m2 "c" 5 (fn [v] (+ v (get_bal 20))))
@@ -4317,7 +4317,7 @@ fn given_any_record_command_when_called_with_varied_shapes_and_nested_values_the
                                        :msg "ok"
                                        :tags tags
                                        :opt (some 7)
-                                       :m {"k" 2}
+                                       :m (hmap "k" 2)
                                        :s #{"x"}
                                        :t [1 true]
                                        :nested {:k 9}})]
@@ -4568,14 +4568,15 @@ fn given_open_record_command_when_invalid_args_passed_then_rejected_at_compile_t
         "record containing bare '() (unresolved Type::Var) must fail with unresolved type variable: {:?}",
         unresolved_list
     );
-    assert!(
-        declare_with(
-            &dialect,
-            "with_unresolved_param",
-            r#"(fn [ev] (db/insert "t" ev))"#
-        )
-        .is_err(),
-        "unconstrained open-record parameter must fail"
+    let ok_open_param = declare_with(
+        &dialect,
+        "with_open_param",
+        r#"(fn [ev] (db/insert "t" ev))"#,
+    )
+    .expect("empty open-record parameter is now a valid boundary type");
+    assert_eq!(
+        ok_open_param.signature().to_string(),
+        "({...}) -> unit ! {io}"
     );
 
     let ok_concrete_nil = declare_with(
@@ -4616,7 +4617,7 @@ fn given_open_record_command_when_invalid_args_passed_then_rejected_at_compile_t
 fn given_open_record_command_type_when_matching_runtime_values_then_enforces_non_empty_and_boundary_values(
 ) {
     let any = CommandType::any_record();
-    assert!(!any.matches_value(&Value::record(BTreeMap::new())));
+    assert!(any.matches_value(&Value::record(BTreeMap::new())));
     assert!(!any.matches_value(&Value::Int(1)));
     assert!(any.matches_value(&Value::record(BTreeMap::from([
         (Arc::from("a"), Value::Int(1)),
@@ -5164,10 +5165,11 @@ fn given_command_type_any_when_called_with_char_and_polymorphic_empties_then_ste
     let src = r#"(fn []
       (let [_ (inspect \a)
             _ (inspect (chars "ab"))
-            _ (inspect {\a 1})
+            _ (inspect (hmap \a 1))
             _ (inspect #{\a \b})
             _ (inspect nil)
             _ (inspect '())
+            _ (inspect (hmap))
             _ (inspect {})
             _ (inspect #{})
             _ (inspect/rec {:label "nil" :actual (car '())})]
@@ -5195,6 +5197,7 @@ fn given_command_type_any_when_called_with_char_and_polymorphic_empties_then_ste
         ("inspect", vec![Value::nil()]),
         ("inspect", vec![Value::list(vec![])]),
         ("inspect", vec![Value::map([])]),
+        ("inspect", vec![Value::record(BTreeMap::new())]),
         ("inspect", vec![Value::set([])]),
         (
             "inspect/rec",
@@ -5360,7 +5363,7 @@ fn given_command_type_any_when_matching_values_then_accepts_chars_and_rejects_ha
         Arc::from("c"),
         Value::Char('c'),
     )]))));
-    assert!(!any.matches_value(&Value::record(BTreeMap::new())));
+    assert!(any.matches_value(&Value::record(BTreeMap::new())));
 }
 
 #[test]

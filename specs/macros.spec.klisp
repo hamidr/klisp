@@ -81,15 +81,15 @@
     (is (= '(2 4 6) (->> '(1 2 3) (map (fn [x] (* x 2))))))
     (is (= 14 (as-> 2 x (+ x 5) (* x 2)))))
   (testing "some-> and some->>"
-    (is (= 12 (some-> (get {"a" 10} "a") (+ 2))))
-    (is (= nil (some-> (get {"a" 10} "missing") (+ 2))))
+    (is (= 12 (some-> (get (hmap "a" 10) "a") (+ 2))))
+    (is (= nil (some-> (get (hmap "a" 10) "missing") (+ 2))))
     (is (= 5 (some->> (some 10) (- 15))))
-    (is (= nil (some->> (get {"a" 1} "missing") (- 15)))))
+    (is (= nil (some->> (get (hmap "a" 1) "missing") (- 15)))))
   (testing "if-let and when-let"
-    (is (= 11 (if-let [x (get {"a" 10} "a")] (+ x 1) 0)))
-    (is (= 0 (if-let [x (get {"a" 10} "missing")] (+ x 1) 0)))
-    (is (= (some 11) (when-let [x (get {"a" 10} "a")] (+ x 1))))
-    (is (= nil (when-let [x (get {"a" 10} "missing")] (+ x 1))))))
+    (is (= 11 (if-let [x (get (hmap "a" 10) "a")] (+ x 1) 0)))
+    (is (= 0 (if-let [x (get (hmap "a" 10) "missing")] (+ x 1) 0)))
+    (is (= (some 11) (when-let [x (get (hmap "a" 10) "a")] (+ x 1))))
+    (is (= nil (when-let [x (get (hmap "a" 10) "missing")] (+ x 1))))))
 
 (deftest syntax-text-and-line-with-macros
   (is (= "(my-add 1 2)" (syntax/text (my-add 1 2))))
@@ -117,8 +117,8 @@
   (testing "or-fail converts option to typed fail and composes with ->"
     (is (= 10 (or-fail (some 10) LookupErr/Missing)))
     (fails? LookupErr/Missing (or-fail nil LookupErr/Missing))
-    (is (= 15 (-> (get {"a" 10} "a") (or-fail "not-found") (+ 5))))
-    (fails? "not-found" (-> (get {"a" 10} "b") (or-fail "not-found") (+ 5))))
+    (is (= 15 (-> (get (hmap "a" 10) "a") (or-fail "not-found") (+ 5))))
+    (fails? "not-found" (-> (get (hmap "a" 10) "b") (or-fail "not-found") (+ 5))))
   (testing "try-opt bridges single-fail expressions into option and ?"
     (is (= (some 5) (try-opt (safe-div 10 2))))
     (is (= nil (try-opt (safe-div 10 0))))
@@ -127,7 +127,7 @@
     (is (= nil (chain-try-opt 12 2 0))))
   (testing "definition-site hygiene isolates prelude templates from caller shadowing"
     (let [v 999
-          opt (get {"a" 7} "a")
+          opt (get (hmap "a" 7) "a")
           some (fn [x] (+ x 100))]
       (do
         (is (= 7 (or-fail opt "err")))

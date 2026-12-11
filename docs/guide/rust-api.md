@@ -301,11 +301,11 @@ parsing in `clojure-reader` and voids this bound.
   `Value::from_edn_text(text) -> Result<Value, ValueTextError>` and
   `Value::from_edn_text_with(text, limits)`: the EDN text form of a value,
   the same text a `Journal` stores for command arguments and results, so
-  hosts and journals share one form. Records are `{:field v}`, maps
-  `{k v}`, sets `#{...}`, options `nil` and `(some v)`, tuples
-  `(tuple a b)`, variants `(variant "Enum" "Tag" payload)` and unit `unit`.
-  Functions and pipes are written as `nil`; non-finite floats are refused
-  on read; an empty record reads back as an empty map. Reading takes
+  hosts and journals share one form. Records are `{:field v}` (or `{}` when
+  empty), maps `(hmap k v ...)` (or `(hmap)` when empty), sets `#{...}`,
+  options `nil` and `(some v)`, tuples `(tuple a b)`, variants
+  `(variant "Enum" "Tag" payload)` and unit `unit`. Functions and pipes are
+  written as `nil`; non-finite floats are refused on read. Reading takes
   exactly one value form and refuses oversized (`SourceLimits::max_bytes`),
   malformed, or non-value text with a `#[non_exhaustive]` `ValueTextError`.
 - **Compile-time local-slot limit**: each compiled function (including partial
@@ -328,7 +328,7 @@ use klisp::{Key, Value};
 
 let v = Value::map([(Key::Int(1), Value::some(Value::text("a")))]);
 let text = v.to_edn_text();
-assert_eq!(text, r#"{1 (some "a")}"#);
+assert_eq!(text, r#"(hmap 1 (some "a"))"#);
 assert_eq!(Value::from_edn_text(&text), Ok(v));
 ```
 

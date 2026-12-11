@@ -80,6 +80,7 @@ fn given_any_build_when_listing_special_forms_then_the_expression_forms_are_list
         "match",
         "and",
         "or",
+        "hmap",
         "syntax/text",
         "syntax/line",
         "syntax/meta",
@@ -504,10 +505,14 @@ mod adr_048_t1_kebab_case_and_v4 {
         let cases: &[(&str, &str, Value)] = &[
             ("is_nil", "(fn [] (is-nil nil))", Value::Bool(true)),
             ("to_float", "(fn [] (to-float 3))", Value::Float(3.0)),
-            ("get_or", r#"(fn [] (get-or {"a" 1} "b" 7))"#, Value::Int(7)),
+            (
+                "get_or",
+                r#"(fn [] (get-or (hmap "a" 1) "b" 7))"#,
+                Value::Int(7),
+            ),
             (
                 "update_or",
-                r#"(fn [] (get-or (update-or {"a" 1} "b" 2 (fn [v] (+ v 3))) "b" 0))"#,
+                r#"(fn [] (get-or (update-or (hmap "a" 1) "b" 2 (fn [v] (+ v 3))) "b" 0))"#,
                 Value::Int(5),
             ),
             (
@@ -517,7 +522,7 @@ mod adr_048_t1_kebab_case_and_v4 {
             ),
             (
                 "has_key",
-                r#"(fn [] (has-key {"a" 1} "a"))"#,
+                r#"(fn [] (has-key (hmap "a" 1) "a"))"#,
                 Value::Bool(true),
             ),
             (

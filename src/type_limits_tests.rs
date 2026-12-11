@@ -273,7 +273,7 @@ fn given_representative_declarations_when_measuring_arena_then_default_is_at_lea
                                    (assoc m (:id it) {:name (:name it)
                                                       :tags (:tags it)
                                                       :score (+ (:a it) (:b it))}))
-                                 {}
+                                 (hmap)
                                  items)]
                    {:count (map-len acc) :entries acc}))"#,
         ),
