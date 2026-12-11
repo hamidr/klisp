@@ -4,7 +4,7 @@ title: Unified surface syntax v2 and transparent pure lazy expressions
 status: proposed
 date: 2026-12-11
 status_date: 2026-12-11
-summary: Unify lists, tuples, #map, ^/defsig, kebab-case, drop partial, and add transparent pure 'expr laziness
+summary: Unify lists, tuples, #map, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness
 depends_on: [ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-022, ADR-025, ADR-027, ADR-032, ADR-043, ADR-044, ADR-046, ADR-047]
 supersedes: []
 superseded_by: []
@@ -27,8 +27,9 @@ overlapping conventions:
 - Inline `^TypeExpr` annotations cannot express function types or type
   variables, which exist only in top-level `defsig`
   (`docs/guide/language.md:68-99`).
-- `partial` (`ADR-017`) duplicates `#fn` (`ADR-044`) with a dedicated IR,
-  lowering, and typing path (`docs/guide/language.md:651-730`).
+- `partial` (`ADR-017`) and `#fn` (`ADR-044`) add two extra callable
+  shorthands alongside `(fn [...] ...)` (`docs/guide/language.md:651-730`),
+  each with its own syntax/lowering/typing path.
 - Builtins and prelude macros mix `snake_case` (`is_nil`, `get_or`,
   `pipe/delay_by` in `src/builtins.rs:91-143`; `if_let`, `when_let` in
   `prelude/core.klisp:48-66` and `prelude/standard.klisp:52-66`) with
@@ -50,8 +51,8 @@ Six concrete friction points are visible in the current codebase:
    `defsyntax`, and empty-record representation.
 3. Separate type grammars for `^` and `defsig` (`docs/guide/language.md:96-99`)
    force users to learn two notations for the same type system.
-4. `partial` maintains a separate compiler path whose use cases are subsumed by
-   `#fn` (`docs/guide/language.md:701-730`).
+4. `partial` and `#fn` maintain extra callable-shorthand compiler paths
+   alongside `(fn [...] ...)` (`docs/guide/language.md:651-730`).
 5. Mixed `snake_case` and `kebab-case` names (`src/builtins.rs:91-143`,
    `prelude/core.klisp:48-79`) cause constant lookup errors.
 6. Scripts have no memoized call-by-need mechanism for expensive pure
@@ -67,11 +68,11 @@ Pass condition: klisp adopts a single clean-break v2 surface syntax (with
 `ARTIFACT_VERSION` bumped to `4` and all legacy syntax/fallbacks removed) where
 lists use `[...]`, tuples use `(tuple ...)`, records use `{...}` (including
 bare `{}`), maps use `#map {...}`, `^` and `defsig` share one type grammar,
-`partial` is removed, all builtins and prelude macros use `kebab-case`, and
-`'expr` evaluates as a pure, memoized, transparently auto-forced lazy
-expression of static type `T`. Reaching this satisfies the Demand by removing
-all five syntax asymmetries in one coordinated breaking cut while adding
-ergonomic call-by-need evaluation without extra force syntax.
+`partial` and `#fn` are removed, all builtins and prelude macros use
+`kebab-case`, and `'expr` evaluates as a pure, memoized, transparently
+auto-forced lazy expression of static type `T`. Reaching this satisfies the
+Demand by removing all five syntax asymmetries in one coordinated breaking cut
+while adding ergonomic call-by-need evaluation without extra force syntax.
 
 ## Decision
 
@@ -129,10 +130,9 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      unforced, and serializes in `IoCache` across `!` suspension points using a
      per-snapshot thunk-ID table so aliased `Arc` thunks preserve sharing
      identity and exact fuel counts on resume.
-   - **Macros, `#fn`, & `syntax/text`**: drop the `QuotedList` special case in
-     `src/macros.rs:3121-3141` and placeholder skipping in `#fn` so macros
-     (`'(-> x f g)`) and `#fn` placeholders (`#fn '(+ % 1)`) expand normally
-     inside `'expr`; `defsyntax` patterns and `syntax/text`/`syntax/line` keep
+   - **Macros & `syntax/text`**: drop the `QuotedList` special case in
+     `src/macros.rs:3121-3141` so macros (`'(-> x f g)`) expand normally inside
+     `'expr`; `defsyntax` patterns and `syntax/text`/`syntax/line` keep
      `SyntaxKind::Quote` as a normal syntax node with no list-only restriction.
    - **`syntax/meta`**: drop `'(...)` list support in `syntax/meta`
      (`src/lower.rs:2787-2800`), keeping `[...]` exclusively.
@@ -143,14 +143,15 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
      (removing the non-empty record special case from `ADR-018`/`ADR-019`).
    - `#map {"a" 1}` and `#map {}` are maps exclusively, removing keyword-vs-key
      disambiguation in `{...}`.
-4. **Unified type grammar (`^` and `defsig`) and removal of `partial`.**
+4. **Unified type grammar (`^` and `defsig`) and removal of `partial` and `#fn`.**
    - Share one type-expression parser and lowerer across `^`, `deftype`,
      `defdata`, and `defsig`, allowing function types (`^(fn [int] int)`),
      type variables, and effect rows inline. Lowercase type variables written
      inline on `fn` (`(fn ^a [^a x ^a y] x)`) are scoped to the enclosing `fn`
      and rigid, matching `defsig` (`ADR-027`) 1-to-1.
-   - Remove `partial` as a core form (superseding `ADR-017` upon
-     implementation); callers use `#fn`.
+   - Remove both `partial` (`ADR-017`) and `#fn` (`ADR-044`), keeping
+     `(fn [...] ...)` (and `:kw` record accessors) as the single anonymous
+     function syntax.
 5. **Uniform `kebab-case` naming.**
    - Rename all `snake_case` builtins (`src/builtins.rs:91-143`, including
      `is-nil`, `to-float`, `get-or`, `update-or`, `from-entries`, `has-key`,
@@ -177,8 +178,9 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
   builtin.
 - Keeping bare `{}` forbidden or restricting `OpenRecord`/`any_record()` to
   non-empty records: preserves a special case once maps move to `#map {}`.
-- Keeping `partial` as a core form or prelude macro: duplicates `#fn` with a
-  narrower feature set.
+- Keeping `partial` or `#fn` alongside `(fn [...] ...)`: adds extra lambda
+  syntax and desugaring/placeholder rules when `(fn [...] ...)` is already
+  clear and concise.
 - Allowing `Value::Lazy` across `klisp-lazyflow` pipe stages with thread-aware
   synchronization (`Condvar` + thread-ID cycle checks): adds cross-task lock
   contention and requires a concurrent state-machine protocol across Tokio
@@ -191,9 +193,8 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - Serializing `Value::Lazy` inline in `IoCache` without a sharing table: breaks
   memoization and fuel parity between resumed and replayed runs when two locals
   alias one thunk.
-- Keeping `QuotedList` and `#fn` placeholder skipping inside `'expr`: breaks
-  normal macro calls (`'(-> x f g)`) and shorthand lambdas (`#fn '(+ % 1)`)
-  inside lazy expressions.
+- Keeping `QuotedList` inside `'expr`: breaks normal macro calls
+  (`'(-> x f g)`) inside lazy expressions.
 - Flexible (unifying) inline `^a` type variables: diverges from `defsig`'s
   rigid polymorphism (`ADR-027`) and splits semantics between inline and
   top-level annotations.
@@ -211,8 +212,8 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - Allowing empty records `{}` requires updating `OpenRecord`,
   `CommandType::any_record()`, and record-empty checks (`ADR-018`, `ADR-019`,
   `ADR-046`).
-- `ADR-017` (`partial`) will transition to `superseded` when this ADR is
-  accepted and implemented.
+- `ADR-017` (`partial`) and `ADR-044` (`#fn`) will transition to `superseded`
+  when this ADR is accepted and implemented.
 
 ## Measurement plan
 
@@ -220,8 +221,8 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
   migrated to `[...]` lists, `[]`/`[a b]`/`[h & t]` list patterns,
   `(tuple ...)` exprs/patterns, `^(tuple ...)`, `{}` / `{:k v}` records,
   `#map {}` / `#map {...}` maps, unified `^`/`defsig` types, `kebab-case`
-  names, and legacy forms (`'(1 2)`, `partial`, `if_let`, `pipe/delay_by`)
-  rejected with `Diagnostic`.
+  names, and legacy forms (`'(1 2)`, `partial`, `#fn`, `if_let`,
+  `pipe/delay_by`) rejected with `Diagnostic`.
 - G2 Transparent pure `'expr` semantics: unit and spec tests verify `'expr` is
   not evaluated when unused, evaluates once and memoizes when forced multiple
   times across strict ops, nested structural equality (`(= ['(+ 1 2)] [3])`),
