@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 004
 
-**Next ADR number:** 048
+**Next ADR number:** 049
 
 ## PRDs
 
@@ -67,3 +67,4 @@ document, then regenerate.
 | [ADR-045](architecture/ADR-045-literal-specialized-host-commands.md) | Compile-time literal-specialized host command signatures | implemented | 8/8 | ADR-006, ADR-019, ADR-022, ADR-039, ADR-047 | Allow Dialect host commands to resolve per-call-site CommandSig from compile-time literal arguments |  |
 | [ADR-046](architecture/ADR-046-meta-driven-contracts-and-open-record-recompile.md) | Optional-scalar return constraint, meta-driven contracts, and open-record recompile unification | implemented | 8/8 | ADR-019, ADR-038, ADR-039, ADR-043, ADR-047 | Add ReturnConstraint::OptionalScalar, Dialect::with_meta_contract, and OpenRecord floor unification in recompile |  |
 | [ADR-047](architecture/ADR-047-diagnostic-kind-and-stack-safe-value-folder.md) | Structured DiagnosticKind and public stack-safe ValueFolder traversal | implemented | 6/6 | ADR-032, ADR-038 | Categorize Diagnostic via DiagnosticKind and expose heap-backed Value::try_fold_ref for stack-safe host conversion |  |
+| [ADR-048](architecture/ADR-048-unified-syntax-v2-and-lazy-expressions.md) | Unified surface syntax v2 and transparent pure lazy expressions | proposed | -- | ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-027, ADR-032, ADR-044 | Unify lists, tuples, #map, ^/defsig, kebab-case, drop partial, and add transparent pure 'expr laziness |  |
