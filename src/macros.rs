@@ -268,6 +268,10 @@ impl PreludeMacros {
         }
         out
     }
+
+    pub(crate) fn contains(&self, name: &str) -> bool {
+        self.defs.contains_key(name)
+    }
 }
 
 /// A dialect's compiled preludes, built on first use and shared by clones.

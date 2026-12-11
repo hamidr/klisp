@@ -380,4 +380,102 @@ mod prelude_macros {
             .expect_err("declaring under an oversized prelude must fail source limits");
         assert_eq!(declare_err.message, names_err.message);
     }
+
+    #[test]
+    fn given_precompiled_dialect_when_cloned_with_commands_and_contract_then_preludes_are_not_recompiled(
+    ) {
+        let dialect = Dialect::new()
+            .with_core_prelude()
+            .prelude("(defsyntax inc ([?x] (+ ?x 1)))");
+        let before = crate::macros::prelude_compiles_on_this_thread();
+        dialect
+            .precompile_preludes()
+            .expect("valid preludes must precompile");
+        assert_eq!(
+            crate::macros::prelude_compiles_on_this_thread() - before,
+            1,
+            "precompile_preludes must compile preludes once"
+        );
+
+        let cloned = dialect
+            .clone()
+            .command(crate::CommandSig::new(
+                "io/ping",
+                vec![],
+                crate::CommandType::Scalar(crate::BoundaryType::Int),
+            ))
+            .with_contract(
+                crate::SignatureContract::new()
+                    .with_arity(crate::ArityConstraint::Exact(1))
+                    .with_return(crate::ReturnConstraint::Exact(crate::BoundaryType::Int)),
+            );
+        crate::declare_with(&cloned, "f", "(fn [x] (inc x))")
+            .expect("declaration on cloned dialect must succeed");
+        assert_eq!(
+            crate::macros::prelude_compiles_on_this_thread() - before,
+            1,
+            "cloning and declaring must reuse the precompiled prelude cache"
+        );
+    }
+
+    #[test]
+    fn given_malformed_prelude_when_precompiling_preludes_then_diagnostic_is_returned() {
+        let dialect = Dialect::new().prelude("(defsyntax broken)");
+        let err = dialect
+            .precompile_preludes()
+            .expect_err("malformed prelude must fail precompile_preludes");
+        assert!(!err.message.is_empty());
+    }
+
+    #[test]
+    fn given_dialect_with_all_name_sources_when_checking_is_reserved_name_then_categories_match() {
+        let int_ty = crate::CommandType::Scalar(crate::BoundaryType::Int);
+        let dialect = Dialect::new()
+            .with_core_prelude()
+            .prelude("(defsyntax custom-mac ([?x] ?x))")
+            .command(crate::CommandSig::new("io/get", vec![], int_ty.clone()))
+            .pipe_source(crate::CommandSig::new("src/rows", vec![], int_ty.clone()))
+            .pure_fn(
+                crate::CommandSig::new("host/double", vec![int_ty.clone()], int_ty),
+                |args: &[crate::Value], _ctx: &mut crate::HostCallContext<'_>| match args {
+                    [crate::Value::Int(n)] => Ok(crate::Value::Int(n * 2)),
+                    _ => unreachable!(),
+                },
+            )
+            .reserve_names(["host_reserved"]);
+
+        for reserved in [
+            "+",
+            "if",
+            "->",
+            "custom-mac",
+            "io/get",
+            "src/rows",
+            "host/double",
+            "host_reserved",
+        ] {
+            assert!(
+                dialect
+                    .is_reserved_name(reserved)
+                    .expect("valid dialect must not error"),
+                "expected `{reserved}` to be reserved"
+            );
+        }
+
+        assert!(
+            !dialect
+                .is_reserved_name("user_defined_fn")
+                .expect("valid dialect must not error"),
+            "expected free user name not to be reserved"
+        );
+    }
+
+    #[test]
+    fn given_malformed_prelude_when_checking_is_reserved_name_then_diagnostic_is_returned() {
+        let dialect = Dialect::new().prelude("(defsyntax broken)");
+        let err = dialect
+            .is_reserved_name("user_defined_fn")
+            .expect_err("malformed prelude must fail is_reserved_name");
+        assert!(!err.message.is_empty());
+    }
 }

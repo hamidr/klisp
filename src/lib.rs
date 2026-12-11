@@ -161,6 +161,12 @@ type IncludeLoader = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 type CompileBudget = Arc<dyn Budget + Send + Sync>;
 
 /// Host configuration passed to [`declare_with`].
+///
+/// Cloning a [`Dialect`] shares its compiled prelude cache across clones,
+/// avoiding re-parsing registered preludes as long as [`Dialect::prelude`]
+/// and [`Dialect::with_source_limits`] are not called on the clone. Call
+/// [`Dialect::precompile_preludes`] once on a base dialect before cloning to
+/// validate and warm the cache eagerly.
 #[derive(Clone, Default)]
 pub struct Dialect {
     pub(crate) source_limits: SourceLimits,
@@ -323,6 +329,11 @@ impl Dialect {
     }
 
     /// Registers a macro prelude source containing `defsyntax` definitions.
+    ///
+    /// Mutating preludes resets the compiled prelude cache for this dialect.
+    /// Once all preludes are registered, [`Dialect::precompile_preludes`] can
+    /// warm the cache so subsequent [`Dialect::clone`] calls share the
+    /// compiled macros without re-parsing.
     pub fn prelude(mut self, source: impl Into<String>) -> Self {
         self.preludes.push(source.into());
         self.compiled_preludes = macros::PreludeCache::default();
@@ -396,6 +407,54 @@ impl Dialect {
     /// ```
     pub fn prelude_macro_names(&self) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
         Ok(self.prelude_macros()?.names())
+    }
+
+    /// Parses and compiles all registered preludes into this dialect's shared
+    /// cache immediately.
+    ///
+    /// Subsequent [`Dialect::clone`] calls inherit the compiled preludes
+    /// without re-parsing, provided [`Dialect::prelude`] and
+    /// [`Dialect::with_source_limits`] are not called on the clone.
+    ///
+    /// ```
+    /// use klisp::Dialect;
+    ///
+    /// let base = Dialect::new().with_core_prelude();
+    /// base.precompile_preludes().expect("valid preludes");
+    /// let derived = base.clone();
+    /// assert!(derived.is_reserved_name("->").expect("valid preludes"));
+    /// ```
+    pub fn precompile_preludes(&self) -> Result<(), Diagnostic> {
+        self.prelude_macros().map(|_| ())
+    }
+
+    /// Returns `true` if `name` is a klisp builtin, special form, prelude
+    /// macro, registered command, pipe source, pure host function, or host
+    /// reserved name on this dialect.
+    ///
+    /// Returns [`Err`] with a [`Diagnostic`] if any registered prelude is malformed.
+    ///
+    /// ```
+    /// use klisp::Dialect;
+    ///
+    /// let dialect = Dialect::new()
+    ///     .with_core_prelude()
+    ///     .reserve_names(["host_only"]);
+    /// assert!(dialect.is_reserved_name("+").unwrap());
+    /// assert!(dialect.is_reserved_name("if").unwrap());
+    /// assert!(dialect.is_reserved_name("->").unwrap());
+    /// assert!(dialect.is_reserved_name("host_only").unwrap());
+    /// assert!(!dialect.is_reserved_name("my_fn").unwrap());
+    /// ```
+    pub fn is_reserved_name(&self, name: &str) -> Result<bool, Diagnostic> {
+        let prelude_macros = self.prelude_macros()?;
+        Ok(builtin_names().any(|n| n == name)
+            || special_forms().any(|n| n == name)
+            || prelude_macros.contains(name)
+            || self.commands.iter().any(|c| c.name == name)
+            || self.pipe_sources.iter().any(|c| c.name == name)
+            || self.pure_fns.iter().any(|c| c.name == name)
+            || self.reserved_names.contains(name))
     }
 
     pub(crate) fn prelude_macros(&self) -> Result<&macros::PreludeMacros, Diagnostic> {

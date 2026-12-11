@@ -63,7 +63,9 @@ application. For full type signatures and rustdoc comments, run
   and variant patterns and keeping self-recursive calls raw.
 
 Prelude macros are not listed there: query them from
-`Dialect::prelude_macro_names()`.
+`Dialect::prelude_macro_names()`, or check whether a user-chosen name collides
+with any builtin, special form, prelude macro, registered host command/source/
+pure function, or `reserve_names` entry via `Dialect::is_reserved_name(name)`.
 
 ## Configuring a `Dialect`
 
@@ -118,7 +120,10 @@ limits. Builder methods:
 - `prelude(source)` / `with_core_prelude()` / `with_standard_prelude()`
   (`macros`) and `with_module_prelude()` (`modules`): register `defsyntax`
   preludes. `with_standard_prelude()` registers only the slices matching
-  enabled Cargo features.
+  enabled Cargo features. Call `precompile_preludes()` once on a base dialect
+  to validate and warm the compiled prelude cache; subsequent `Dialect::clone()`
+  calls share that cache without re-parsing as long as `prelude()` and
+  `with_source_limits()` are not called on the clone.
 - `with_expansion_limits(ExpansionLimits)` (`macros`): bound macro expansion
   depth and node count (`DEFAULT_MAX_EXPANSION_DEPTH`,
   `DEFAULT_MAX_EXPANSION_NODES`).
