@@ -1,13 +1,13 @@
 ---
 id: ADR-044
 title: Shorthand anonymous lambdas via #fn reader tag
-status: implemented
+status: superseded
 date: 2026-12-10
-status_date: 2026-12-10
+status_date: 2026-12-11
 summary: Add #fn (...) shorthand anonymous lambdas with %, %1..%N placeholders via clojure-reader Tagged forms
 depends_on: [ADR-002, ADR-017, ADR-032]
 supersedes: []
-superseded_by: []
+superseded_by: [ADR-048]
 ---
 
 # ADR-044: Shorthand anonymous lambdas via #fn reader tag

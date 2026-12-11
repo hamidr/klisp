@@ -16,9 +16,9 @@ boundary types:
 - `text`: UTF-8 string
 - `unit`: zero-payload unit value (`unit` literal, `^unit` hint)
 - Homogeneous lists (`(list T)`), fixed-arity tuples (`(tuple T1 T2 ...)`),
-  typed maps (`(map K V)`), typed sets (`(set K)`), non-empty closed
-  structural records (`{:k1 T1 :k2 T2}`), and parameter-position open
-  structural records (`{:k1 T1, ...}`)
+  typed maps (`(map K V)`), typed sets (`(set K)`), closed structural records
+  (`{}` and `{:k1 T1 :k2 T2}`), and parameter-position open structural records
+  (`{:k1 T1, ...}`)
 - Nominal tagged unions and single-variant newtypes declared with `defdata`
   (`BoundaryType::Enum`, formatted by enum name such as `Event`)
 - Optional values (`(option T)` and top-level optional returns `T?` via `nil`
@@ -32,9 +32,9 @@ Inside functions and across internal helpers, klisp supports:
 
 - `char`: Unicode scalar value
 - Homogeneous lists: `[1 2 3]`, `[]`, `(cons h t)`
-- Fixed-arity heterogeneous tuples: `[e1 e2 ...]` (arity >= 2)
-- Row-polymorphic structural records: `{:name "ada" :age 30}`
-- Immutable maps: `{k v}` (persistent `imbl::OrdMap`, deterministic sorted order)
+- Fixed-arity heterogeneous tuples: `(tuple e1 e2 ...)` (arity >= 2)
+- Row-polymorphic structural records: `{:name "ada" :age 30}`, `{}`
+- Immutable maps: `(hmap k v ...)`, `(hmap)` (persistent `imbl::OrdMap`, deterministic sorted order)
 - Immutable sets: `#{k ...}` (persistent `imbl::OrdSet`, deterministic sorted order)
 - First-class functions and closures
 - Lazy stream blueprints: `(pipe T)`
@@ -43,8 +43,12 @@ Inside functions and across internal helpers, klisp supports:
 
 - `fn`: anonymous functions with optional parameter and return `^`
   type annotations (`^int`, `^unit`, `^(option text)`, `^(list {:id int})`,
-  `^(open {:email text})`, `^(fn [int] int)`, `^a`, `^User`), tuple/record
-  parameter destructuring, and multi-expression bodies (implicit `do`).
+  `^(tuple int text)`, `^(open {:email text})`, `^(fn [int] int)`, `^a`,
+  `^User`), tuple/record parameter destructuring, and multi-expression bodies
+  (implicit `do`).
+- `'expr`: transparent pure memoized lazy expression with the same static type
+  `T` as `expr` (no explicit force syntax; `io` and `fail` effects are rejected
+  at compile time).
 - `let`: sequential local bindings with irrefutable pattern destructuring and
   multi-expression bodies (implicit `do`).
 - `loop` and `recur`: O(1)-stack tail-recursive iteration with
@@ -82,9 +86,9 @@ Surface syntax after `^` matches `Signature::Display`:
   - `^(tuple T1 T2 ...)` for fixed-arity tuples of length >= 2
   - `^(pipe T)`
 - **Records**:
-  - `^{:k1 T1 :k2 T2}` for non-empty closed records whose field types may be
+  - `^{}` and `^{:k1 T1 :k2 T2}` for closed records whose field types may be
     any compound type annotation (for example `^{:name text :tags (list text)}`)
-  - `^(open {:k1 T1 ...})` for non-empty open records ("at least these
+  - `^(open {:k1 T1 ...})` (or `^(open {})`) for open records ("at least these
     fields"). Permitted in parameter positions (including nested inside
     `option`, `list`, tuples, or outer records) and rejected anywhere in return
     position after alias expansion.
@@ -232,13 +236,13 @@ memory accounting:
 - **Destructuring and pattern matching**: Both Clojure `{:keys [name age]}`
   shorthand and explicit `{:name n :age a}` (including nested patterns) work in
   `let`, `fn` / `defn` parameters, `loop` bindings, `match` arms (with
-  refutable nested sub-patterns), and `recover` arms. Append `:as whole` in
-  either a record pattern (`{:keys [name age] :as user}`, `{:name n :as user}`)
-  or a tuple pattern (`[a b :as pair]`) to bind the whole matched value
-  alongside its destructured parts. `:as` accepts any single non-reserved
-  variable name (at most one per pattern, no duplicate binders, and at least
-  one destructured field in a record pattern or two elements in a tuple
-  pattern).
+  refutable nested sub-patterns), and `recover` arms. Append `:as whole` in a
+  record pattern (`{:keys [name age] :as user}`, `{:name n :as user}`), a tuple
+  pattern (`(tuple a b :as pair)`), or a list pattern (`[h & t :as xs]`) to
+  bind the whole matched value alongside its destructured parts. `:as` accepts
+  any single non-reserved variable name (at most one per pattern, no duplicate
+  binders, and at least one destructured field in a record pattern or two
+  elements in a tuple pattern).
 - **Record type annotations**: Annotate `fn` / `defn` parameters or returns
   with closed record hints (including compound field types, such as
   `^{:age int :name text :tags (list text)}`), or annotate parameters with open
@@ -253,9 +257,9 @@ memory accounting:
   positions and nested inside `List`, `Option`, `Tuple`, and outer
   `OpenRecord` parameters. At call time, the host may pass any
   `Value::Record` containing the required fields plus extra boundary-valid
-  fields (no closures, pipes, or IO handles). Empty open records, accessed
-  fields with unresolved polymorphic types, and open records in return
-  position are still rejected at the boundary.
+  fields (no closures, pipes, or IO handles). Accessed fields with unresolved
+  polymorphic types and open records in return position are rejected at the
+  boundary.
 - **Same-type updates**: `(assoc u :age 31)` (with one or more `:k v` pairs)
   and `(update u :age f)` require every updated field to exist in the record's
   type and preserve its type, catching field-name typos at compile time. With
@@ -510,9 +514,13 @@ assert!(declare("bad_escape", r#"(fn [] "\u0041")"#).is_err());
 
 ## Maps and sets
 
-Immutable maps (`{k v}`, backed by persistent `imbl::OrdMap`) and sets
-(`#{k ...}`, backed by persistent `imbl::OrdSet`) are built into the
-zero-feature core with deterministic key order and bounded memory accounting:
+Immutable maps (`(hmap k1 v1 ...)` and `(hmap)`, backed by persistent
+`imbl::OrdMap`) and sets (`#{k ...}`, backed by persistent `imbl::OrdSet`) are
+built into the zero-feature core with deterministic key order and bounded
+memory accounting. All builtins and `STANDARD_PRELUDE` macros use uniform
+`kebab-case` names (`is-nil`, `to-float`, `get-or`, `update-or`,
+`from-entries`, `has-key`, `map-len`, `set/to-list`, `set/from-list`,
+`if-let`, `when-let`, `pipe/from-list`, `pipe/delay-by`, etc.):
 
 - **Maps**: `get`, `get-or`, `assoc`, `dissoc`, `update`, `update-or`, `merge`,
   `keys`, `vals`, `entries`, `from-entries`, `has-key`, `map-len`.
@@ -558,8 +566,9 @@ stack space by compiling to VM `StoreLocal` and `Jump` opcodes:
 
 - **Bindings**: `(loop [pat init ...] body1 body2 ...)` evaluates each `init`
   expression sequentially (like `let`) and binds any irrefutable pattern (`_`,
-  variable names, tuple destructuring `[a b]` / `[a b :as pair]`, or record
-  destructuring `{:keys [...]}` / `{:k pat}` with optional `:as whole`).
+  variable names, tuple destructuring `(tuple a b)` / `(tuple a b :as pair)`,
+  or record destructuring `{:keys [...]}` / `{:k pat}` with optional `:as
+  whole`).
 - **Targets**: `(recur expr ...)` evaluates its arguments against the current
   bindings, then simultaneously rebinds and jumps to the nearest enclosing
   `loop`, or if none, the nearest enclosing `fn` (enabling anonymous
@@ -835,6 +844,90 @@ assert_eq!(
 );
 ```
 
+## Lists, tuples, and patterns
+
+- **Homogeneous lists**: `[1 2 3]` and `[]` construct `(list T)` values
+  (alongside `(cons h t)`).
+- **List patterns in `match`**: `[]`, fixed-length `[p1 ... pn]`, and rest
+  patterns `[p1 ... pn & rest]` (with optional trailing `:as whole`) match
+  lists with length-indexed exhaustiveness checking.
+- **Fixed-arity heterogeneous tuples**: `(tuple a b ...)` constructs tuples of
+  arity >= 2, annotated with `^(tuple T1 T2 ...)` and destructured with
+  `(tuple p1 p2 ...)` (with optional trailing `:as whole`) in `let`, `fn`,
+  `loop`, `match`, and `recover`.
+
+```klisp
+(defn score-list [^(list int) xs]
+  (match xs
+    [] 0
+    [x] x
+    [a b & rest :as whole]
+      (if (= 0 (fold (fn [_ n] (+ n 1)) 0 rest))
+        (+ a b)
+        (fold + 0 whole))))
+
+(defn swap-pair [^(tuple int text) (tuple n s)]
+  (tuple s n))
+
+(deftest lists-tuples-and-patterns-guide
+  (is (= 0 (score-list [])))
+  (is (= 7 (score-list [7])))
+  (is (= 5 (score-list [2 3])))
+  (is (= 10 (score-list [1 2 3 4])))
+  (is (= (tuple "hi" 42) (swap-pair (tuple 42 "hi")))))
+```
+
+## Lazy expressions (`'expr`)
+
+Prefixing an expression with `'` constructs a transparent, pure, memoized lazy
+expression (`Value::Lazy`) with the exact same static type `T` as `expr` (no
+wrapper type and no explicit force syntax):
+
+- **Purity**: the body of `'expr` must be pure; `io` and `fail` effects inside
+  `'expr` are rejected at compile time.
+- **Call-by-need memoization**: `'expr` is not evaluated when bound in `let`,
+  passed as a function argument, or placed inside `[...]`, `(tuple ...)`,
+  `{...}`, `(hmap k v)` (value position), `(some ...)`, or `Enum/Variant`. It
+  forces at most once at any strict elimination point (`if`, `cond`, `match`,
+  arithmetic, comparisons, builtins, `:k` field access, `=` / `!=` including
+  nested containers, map/set key insertion and lookup, call target, host
+  command arguments, and deep-forcing at host and `pipe` boundaries) and caches
+  the resulting value.
+- **Cycle and budget safety**: iterative VM continuation forcing avoids Rust
+  stack growth on deeply chained thunks; abnormal exits (`Fuel`, `Memory`,
+  `Cancelled`, or `Body` errors including re-entrant cycles) roll the thunk
+  back to unevaluated so no cell is left poisoned. Across `!` / `io/await`
+  suspension points, `IoCache` serializes live thunks with a sharing table so
+  aliased bindings keep memoization identity on resume.
+
+```klisp
+(defn pick-first [a _b] a)
+
+(deftest lazy-expressions-guide
+  (let [unused '(/ 1 0)
+        computed '(+ 20 22)]
+    (is (= 42 (pick-first computed unused)))
+    (is (= 84 (+ computed computed)))
+    (is (= true (= ['(+ 1 2)] [3])))
+    (is (= (some "two") (get (hmap '(+ 1 1) "two") 2)))))
+```
+
+```rust
+use klisp::{declare, Limits, Value, DEFAULT_FUEL};
+
+let lazy_fn = declare(
+    "lazy_fn",
+    r#"(fn [x]
+         (let [unused '(/ 1 0)
+               val '(+ x 1)]
+           (tuple val {:doubled '(* val 2)})))"#,
+)
+.expect("valid lazy function");
+
+let out = lazy_fn.call(&[Value::Int(20)], &Limits::unbounded(DEFAULT_FUEL));
+assert_eq!(out.result.unwrap().to_edn_text(), "(tuple 21 {:doubled 42})");
+```
+
 ## Intentional departures from Clojure
 
 - Static Hindley-Milner type inference with homogeneous collections and no
@@ -842,5 +935,9 @@ assert_eq!(
 - Strict `bool` conditions in `if` and `cond`; `nil` belongs only to optional
   types.
 - `[1 2 3]` and `[]` denote homogeneous lists; fixed-arity heterogeneous tuples
-  are written `(tuple a b ...)`.
-- Strict, pure evaluation with no `defmacro`, mutable atoms, or ambient IO.
+  are written `(tuple a b ...)`; `{...}` (including `{}`) is exclusively a
+  structural record, while maps use `(hmap k v ...)` and `(hmap)`.
+- `'expr` constructs a transparent pure memoized lazy expression rather than an
+  unevaluated quoted datum; there is no `defmacro`, mutable atoms, or ambient
+  IO.
+- Uniform `kebab-case` naming across all builtins and `STANDARD_PRELUDE` macros.

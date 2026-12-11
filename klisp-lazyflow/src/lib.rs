@@ -4990,4 +4990,52 @@ mod shared_budget {
             "expected DriveError::Unregistered(\"host/ping\"), got {err:?}"
         );
     }
+
+    #[tokio::test]
+    async fn given_lazy_values_in_pipe_source_and_stage_when_collected_then_deep_forced_at_pipe_boundary()
+     {
+        use std::collections::BTreeMap;
+
+        let f = Arc::new(
+            declare(
+                "lazy_pipe",
+                r#"(fn [^int base]
+                     (pipe/collect
+                       (pipe/map
+                         (pipe/from-list ['(+ base 1) '(+ base 2)])
+                         (fn [x] {:v '(* x 10) :xs ['(+ x 1)]}))))"#,
+            )
+            .expect("declares lazy pipe"),
+        );
+        let StepResult::Pipe { terminal, .. } = f
+            .step(
+                &[Value::Int(10)],
+                &Journal::new(),
+                &ChainLimits::unbounded(DEFAULT_FUEL),
+            )
+            .result
+            .expect("steps to terminal")
+        else {
+            panic!("expected Pipe terminal");
+        };
+        let val = run_terminal(
+            Arc::clone(&f),
+            &terminal,
+            Arc::new(PipeRegistry::new()),
+            &PipeLimits::new(),
+        )
+        .await
+        .expect("pipe collects deep-forced values");
+        let expected = Value::list(vec![
+            Value::record(BTreeMap::from([
+                (Arc::from("v"), Value::Int(110)),
+                (Arc::from("xs"), Value::list(vec![Value::Int(12)])),
+            ])),
+            Value::record(BTreeMap::from([
+                (Arc::from("v"), Value::Int(120)),
+                (Arc::from("xs"), Value::list(vec![Value::Int(13)])),
+            ])),
+        ]);
+        assert_eq!(val, expected);
+    }
 }

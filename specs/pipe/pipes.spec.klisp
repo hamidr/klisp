@@ -109,4 +109,11 @@
     (fails? "empty"
       (pipe/collect
         (pipe/filter (pipe/from-list ["ok" ""])
-                     (fn [s] (if (= s "") (fail "empty") true)))))))
+                     (fn [s] (if (= s "") (fail "empty") true))))))
+  (testing "lazy values deep-force across pipe boundaries and legacy snake_case is refused"
+    (is (= [{:v 20} {:v 40}]
+           (pipe/collect
+             (pipe/map (pipe/from-list ['(+ 1 1) '(+ 2 2)])
+                       (fn [x] {:v '(* x 10)})))))
+    (is (= [[3]] (pipe/collect (pipe/once ['(+ 1 2)]))))
+    (refused? "pipe/delay_by" "(def f (fn [] (pipe/collect (pipe/delay_by (pipe/from-list [1 2]) 0))))")))

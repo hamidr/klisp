@@ -38,7 +38,7 @@ module.rs       (include resolution with cycle detection and cumulative SourceLi
 macros.rs       (hygienic defsyntax expansion under ExpansionLimits -> macro-free source)
   |
   v
-lower.rs        (EDN forms -> arena-backed core IR in ir.rs: fn, let, loop/recur, partial, match, records, maps, sets, deftype, defdata, ^ hints)
+lower.rs        (EDN forms -> arena-backed core IR in ir.rs: fn, let, loop/recur, 'expr lazy, match, lists, tuples, records, hmap, sets, deftype, defdata, unified ^ hints)
   |
   v
 typer.rs        (Hindley-Milner inference over TypeArena in types.rs, row polymorphism, TypeLimits, boundary Signature validation)
@@ -99,6 +99,11 @@ io.rs           (StepResult, Journal replay, IoCache continuation snapshots, ste
   and sets), so iteration (`keys`, `vals`, `entries`, `set/to-list`) and
   serialization produce identical output on every host.
 - Floating-point operations reject NaN and infinity at value boundaries.
+- Transparent lazy expressions (`'expr`, ADR-048) are pure-only (`io` and
+  `fail` effects are rejected at compile time), memoize on first force via
+  iterative VM continuation frames (`Value::Lazy`), roll back to unevaluated
+  on abnormal exit (`Fuel`, `Memory`, `Cancelled`, or `Body`), and deep-force
+  before crossing host or `pipe` boundaries so forcing stays single-threaded.
 
 ## Resource Budgets
 
@@ -135,10 +140,12 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 - `typer.rs` performs Hindley-Milner inference with let-polymorphism,
   row-polymorphic structural records (ADR-018), and nominal `Type::Enum`
   tagged unions with type-directed exhaustive `match` (ADR-021).
-- Surface `^` type annotations cover all boundary types (`int`, `float`,
-  `text`, `bool`, `unit`, `option`, `list`, `map`, `set`, tuples, `pipe`,
-  closed records, parameter-position `open` records, return-position
-  `(io T)` / `(io _)`, and named `deftype` / `defdata` types). Top-level
+- Surface `^` type annotations share one grammar with `defsig`, covering all
+  boundary types (`int`, `float`, `text`, `bool`, `unit`, `option`, `list`,
+  `map`, `set`, `(tuple T1 T2 ...)`, `pipe`, closed records including `{}`,
+  parameter-position `open` records, and named `deftype` / `defdata` types)
+  plus inline function types (`^(fn [int] int)`), effect rows, and rigid
+  `fn`-scoped lowercase type variables (ADR-027, ADR-048). Top-level
   `(deftype Name TypeExpr)` aliases expand structurally during lowering with
   zero runtime or codec impact (ADR-020), while `(defdata Name Variant...)`
   declares nominal tagged unions and newtypes with `Enum/Variant` constructors
@@ -177,7 +184,8 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
   failure) in deterministic step order.
 - `IoCache` snapshots VM call frames and operand stacks at `!` / `io/await`
   suspension points (ADR-008) so `step_cached` resumes without re-executing
-  completed prefixes.
+  completed prefixes, using a per-snapshot thunk-ID sharing table for
+  `Value::Lazy` (ADR-048) to preserve aliasing and fuel parity across resumes.
 - Both `Journal` and `IoCache` serialize to plain text (`to_text` /
   `from_text`) using `edn_codec.rs`.
 
@@ -197,7 +205,7 @@ Every VM execution is bounded by `Limits` / `Budget` (`src/budget.rs`):
 | `host_pure.rs` | Synchronous deterministic host functions (`HostPureFn`, `HostCallContext`, `HostPureError`, `HostFuelExhausted`) registered via `Dialect::pure_fn` (ADR-037). |
 | `ast.rs` | Core `Pos`, `SymbolOrigin`, and shared AST/IR metadata types. |
 | `ir.rs` | Arena-backed core IR (`IrArena`, `ExprId`, `PatId`, `LambdaId`, `TypeHintId`) used by lowering, typing, and bytecode compilation. |
-| `lower.rs` | Iterative EDN-to-IR lowering (including `loop`/`recur`, `partial`, record/map literal disambiguation, compound `^` hints, and `deftype`/`defdata` resolution). |
+| `lower.rs` | Iterative EDN-to-IR lowering (including `loop`/`recur`, `'expr` lazy thunks, `[...]` lists and list patterns, `(tuple ...)`, `{...}` records, `(hmap ...)`, unified `^`/`defsig` hints, and `deftype`/`defdata` resolution). |
 | `types.rs` | Interned `TypeArena`, type variables, row types, `TypeLimits`, and nominal `Type::Enum`. |
 | `typer.rs` | Iterative Hindley-Milner type inference, unification, `SignatureContract` / `EffectPolicy` checks, exhaustiveness/exit-path checks. |
 | `signature.rs` | `BoundaryType` and `Signature` validation, iterative `Drop`/`Display`, and formatting. |

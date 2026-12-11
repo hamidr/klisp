@@ -621,3 +621,28 @@ fn given_one_function_and_shared_limits_when_many_threads_call_it_then_results_c
         }
     });
 }
+
+#[test]
+fn given_lazy_and_nested_lazy_returns_when_called_via_capi_then_values_are_deep_forced() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let limits = OwnedLimits::new();
+    let (scalar_fn, _) = function("lazy_scalar", "(fn ^int [^int x] '(+ x 1))");
+    let scalar_out = call(&scalar_fn, &[Value::Int(41)], limits.ptr());
+    assert_eq!(scalar_out.result, Ok(Value::Int(42)));
+
+    let (nested_fn, _) = function(
+        "lazy_nested",
+        "(fn [^int x] [{:a '(+ x 1) :b ['(* x 2) '(+ x 3)]}])",
+    );
+    let nested_out = call(&nested_fn, &[Value::Int(10)], limits.ptr());
+    let expected = Value::list(vec![Value::record(BTreeMap::from([
+        (Arc::from("a"), Value::Int(11)),
+        (
+            Arc::from("b"),
+            Value::list(vec![Value::Int(20), Value::Int(13)]),
+        ),
+    ]))]);
+    assert_eq!(nested_out.result, Ok(expected));
+}

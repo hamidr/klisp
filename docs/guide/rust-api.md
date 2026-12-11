@@ -308,10 +308,9 @@ parsing in `clojure-reader` and voids this bound.
   written as `nil`; non-finite floats are refused on read. Reading takes
   exactly one value form and refuses oversized (`SourceLimits::max_bytes`),
   malformed, or non-value text with a `#[non_exhaustive]` `ValueTextError`.
-- **Compile-time local-slot limit**: each compiled function (including partial
-  application wrappers) supports at most `65,535` (`u16::MAX`) simultaneous
-  local slots; sequential scopes reuse slots, and exceeding the limit returns a
-  compile-time `Diagnostic`.
+- **Compile-time local-slot limit**: each compiled function supports at most
+  `65,535` (`u16::MAX`) simultaneous local slots; sequential scopes reuse slots,
+  and exceeding the limit returns a compile-time `Diagnostic`.
 - `BoundaryType`: boundary types for `Signature` (`Int`, `Float`, `Bool`,
   `Text`, `Unit`, `Option`, `List`, `Tuple`, `Map`, `Set`, closed `Record`,
   parameter-position `OpenRecord`, nominal tagged union `Enum` via

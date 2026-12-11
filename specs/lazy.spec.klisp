@@ -1,0 +1,82 @@
+(defdata Box (Box int))
+
+(defn spin-work [^int n]
+  (loop [i 0 acc 0]
+    (if (< i n)
+      (recur (+ i 1) (+ acc 1))
+      acc)))
+
+(defn spin-lazy []
+  '(+ 1 (spin-lazy)))
+
+(defn ignore-second [a _b] a)
+
+(deftest lazy-unused-never-evaluates
+  (testing "unused lazy expression in let, fn arg, and containers"
+    (let [boom '(/ 1 0)
+          xs [1 boom]
+          tup (tuple 1 boom)
+          rec {:ok 1 :bad boom}
+          mp (hmap "ok" 1 "bad" boom)
+          opt (some boom)
+          bx (Box/Box boom)]
+      (is (= 42 (ignore-second 42 boom)))
+      (is (= (some 1) (car xs)))
+      (is (= 1 (fst tup)))
+      (is (= 1 (:ok rec)))
+      (is (= (some 1) (get mp "ok")))
+      (is (= true (match opt (some _) true nil false)))
+      (is (= true (match bx (Box/Box _) true)))))
+  (testing "forcing a failing lazy expression raises its runtime error"
+    (runtime-error? "division by zero" (let [boom '(/ 1 0)] (+ boom 1)))))
+
+(deftest lazy-memoization
+  (testing "forcing one thunk many times evaluates its body only once"
+    (with-fuel 2500
+      (runtime-error? "out of fuel"
+                      (+ (+ (+ (spin-work 120) (spin-work 120))
+                            (+ (spin-work 120) (spin-work 120)))
+                         (+ (+ (spin-work 120) (spin-work 120))
+                            (+ (spin-work 120) (spin-work 120)))))
+      (let [x '(spin-work 120)]
+        (is (= 960 (+ (+ (+ x x) (+ x x)) (+ (+ x x) (+ x x)))))))))
+
+(deftest lazy-transparent-forcing
+  (testing "strict elimination points and nested thunks"
+    (is (= 10 (if '(= 1 1) '(+ 4 6) '(/ 1 0))))
+    (is (= 20 (cond 'false '(/ 1 0) :else '(* 4 5))))
+    (is (= 7 (match '(+ 3 4) 7 7 _ 0)))
+    (is (= 3 (:a '{:a '(+ 1 2)})))
+    (is (= 6 ('(fn [x] (+ x 1)) '(+ 2 3))))
+    (is (= 9 ''(+ 4 5)))
+    (is (= 9 (let [inner '(+ 4 5)] 'inner)))
+    (is (= 9 '(-> 1 (+ 2) (* 3)))))
+  (testing "nested structural equality and inequality"
+    (is (= true (= ['(+ 1 2)] [3])))
+    (is (= false (!= ['(+ 1 2)] [3])))
+    (is (= true (!= ['(+ 1 2)] [4])))
+    (is (= true (= (tuple '(+ 1 2) '(* 2 3)) (tuple 3 6))))
+    (is (= true (= {:a '(+ 1 2) :b '(str "o" "k")} {:a 3 :b "ok"})))
+    (is (= true (= (hmap "k" '(+ 1 2)) (hmap "k" 3)))))
+  (testing "map and set keys force transparently"
+    (let [m (hmap '(+ 1 1) "two" '(* 2 2) "four")
+          s #{'(+ 1 1) '(* 2 3)}]
+      (is (= (some "two") (get m 2)))
+      (is (= (some "four") (get m '(+ 2 2))))
+      (is (= true (contains s 2)))
+      (is (= true (contains s '(+ 3 3))))
+      (is (= false (contains s '(+ 1 0)))))))
+
+(deftest lazy-purity-and-cycle-checks
+  (testing "io and fail effects inside 'expr are refused at compile time"
+    (refused? "unexpected effect `io`" "(def f (fn [] '(post \"https://example.test\" \"body\")))")
+    (refused? "unexpected effect `fail text`" "(def f (fn [] '(fail \"boom\")))"))
+  (testing "self-referential recursive lazy thunk fails at runtime"
+    (runtime-error? "recursion too deep" (+ (spin-lazy) 0))))
+
+(deftest lazy-host-boundary-deep-forcing
+  (testing "host command arguments deep-force lazy values"
+    (with-commands [(post "https://example.test" "hello") 200
+                    (lookup "key-1") (some "val-1")]
+      (is (= 200 (post '(str "https://" "example.test") '(str "hel" "lo"))))
+      (is (= (some "val-1") (lookup '(str "key" "-1")))))))

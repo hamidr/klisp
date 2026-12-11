@@ -1308,8 +1308,8 @@ impl Value {
     ///
     /// Scalars are written as EDN literals (`42`, `1.5`, `true`, `"text"`,
     /// `\a`), `Unit` as `unit`, options as `nil` and `(some v)`, lists as
-    /// `[...]`, tuples as `(tuple a b ...)`, maps as `{k v ...}`, sets as
-    /// `#{...}`, maps as `(hmap k v ...)` (or `(hmap)` when empty), records as
+    /// `[...]`, tuples as `(tuple a b ...)`, sets as `#{...}`, maps as
+    /// `(hmap k v ...)` (or `(hmap)` when empty), records as
     /// `{:field v ...}` (or `{}` when empty; a field name that is not a bare
     /// keyword is written `#klisp/key "name"`), and variants as
     /// `(variant "Enum" "Tag")` or `(variant "Enum" "Tag" payload)`.

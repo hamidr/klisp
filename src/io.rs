@@ -32,14 +32,14 @@ pub enum CommandType {
     /// Validated at compile/declare time for both IO commands and pipe sources:
     /// rejected anywhere in return position, and `BoundaryType::OpenRecord` is
     /// rejected inside `CommandType::Scalar` or `CommandType::Option`. At each
-    /// call site, passed records must be non-empty with concrete boundary-valid
-    /// field types (no closures, pipes, IO handles, or unresolved polymorphic
-    /// values).
+    /// call site, passed records must have concrete boundary-valid field types
+    /// (including empty `{}` when no fields are required; no closures, pipes,
+    /// IO handles, or unresolved polymorphic values).
     OpenRecord(BTreeMap<String, CommandType>),
     /// Any serializable runtime value (parameter position only).
     ///
     /// Accepts every boundary value plus `char` (and containers of `char`) and
-    /// unresolved polymorphic empty values (`nil`, `'()`, `{}`, `#{}`). Rejects
+    /// unresolved polymorphic empty values (`nil`, `[]`, `(hmap)`, `#{}`). Rejects
     /// function values, `io` handles, and `pipe` handles, and is rejected
     /// anywhere in return position.
     Any,

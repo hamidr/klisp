@@ -1,13 +1,13 @@
 ---
 id: ADR-017
 title: Core partial application via compile-time closure desugaring
-status: implemented
+status: superseded
 date: 2026-12-02
-status_date: 2026-12-02
+status_date: 2026-12-11
 summary: Add Clojure-style partial with deferred arity inference and compile-time desugaring to Callable::Closure
 depends_on: [ADR-002, ADR-006, ADR-008, ADR-015]
 supersedes: []
-superseded_by: []
+superseded_by: [ADR-048]
 ---
 
 # ADR-017: Core partial application via compile-time closure desugaring

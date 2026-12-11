@@ -123,7 +123,8 @@
   (refused? "expected int or float, found a" "(def f (fn ^a [^a x ^a y] (+ x y)))")
   (refused? "hinted ^a" "(def f (fn ^a [^a x ^b y] y))")
   (refused? "partial" "(def f (fn [x] ((partial + 1) x)))")
-  (refused? "this literal is not supported" "(def f (fn [xs] (map #fn (+ % 1) xs)))"))
+  (refused? "this literal is not supported" "(def f (fn [xs] (map #fn (+ % 1) xs)))")
+  (refused? "if_let" "(def f (fn [x] (if_let [v x] v 0)))"))
 
 (deftest records-and-polymorphism
   (is (= "a@b.test" (email-of {:email "a@b.test" :id 1})))

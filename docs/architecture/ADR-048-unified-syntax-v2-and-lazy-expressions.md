@@ -6,7 +6,7 @@ date: 2026-12-11
 status_date: 2026-12-11
 summary: Unify lists, tuples, hmap, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness
 depends_on: [ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-022, ADR-025, ADR-027, ADR-032, ADR-043, ADR-044, ADR-046, ADR-047]
-supersedes: []
+supersedes: [ADR-017, ADR-044]
 superseded_by: []
 ---
 
@@ -253,7 +253,7 @@ syntax with no deprecated aliases and bumping `ARTIFACT_VERSION` from `3` to
 - [x] T4 Switch lists to `[...]` / `[]`, list patterns to `[]` / `[p1 ... pn]` / `[p1 ... pn & rest]` (desugaring to `PatNode::Cons` / `EmptyList`), tuples to `(tuple ...)` exprs/patterns and `^(tuple ...)` types with `:as` destructuring, drop `'(...)` in `syntax/meta` and `QuotedList` in `src/macros.rs`, and migrate specs/tests (after: T3)
 - [x] T5 Add pure-only `'expr` lowering/typing, `Value::Lazy` with iterative `src/traverse.rs` and `ValueFolder::other`, and iterative VM continuation forcing (strict ops, nested `=`/`!=`, `Key` conversion, host/pipe deep-forcing, `CallError::Body` cycle detection, abnormal-exit rollback) with unit and deep-stack tests (after: T4)
 - [x] T6 Add per-snapshot thunk-ID sharing serialization for `Value::Lazy` in `IoCache` (`src/edn_codec.rs`, `src/io.rs`) with round-trip and aliased fuel-parity tests (after: T5)
-- [ ] T7 Complete `klisp-spec`, `klisp-capi`, `klisp-lazyflow`, and `docs/guide/*.md` / `docs/ARCHITECTURE.md` coverage and doc-tests for v2 syntax and `'expr` laziness, and record `ADR-017`/`ADR-044` supersession links (after: T6)
+- [x] T7 Complete `klisp-spec`, `klisp-capi`, `klisp-lazyflow`, and `docs/guide/*.md` / `docs/ARCHITECTURE.md` coverage and doc-tests for v2 syntax and `'expr` laziness, and record `ADR-017`/`ADR-044` supersession links (after: T6)
 - [ ] G1 Verify `cargo test` and `klisp-spec` pass with v2 syntax, collections, unified `^`/`defsig`, `kebab-case`, and legacy-form refusals (`'(1 2)`, `{"a" 1}`, `partial`, `#fn`, `if_let`, `pipe/delay_by`) (after: T7)
 - [ ] G2 Verify transparent pure `'expr` semantics (unused, memoized, nested `=`, map/set keys, purity refusal, cycles, abnormal-exit rollback, host/pipe deep-forcing) (after: T7)
 - [ ] G3 Run `scripts/gates.sh` including `scripts/callgraph-gate.sh` (zero unclassified cycles), 64 KiB deep-stack tests, `IoCache` thunk round-trip tests, and `klisp-capi` ABI tests (after: T7)
