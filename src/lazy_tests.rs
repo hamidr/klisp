@@ -912,3 +912,182 @@ fn given_lazy_value_inside_pipe_when_pipe_terminal_runs_then_it_is_deep_forced()
     assert_eq!(terminal, eager_terminal);
     assert!(entries > 0);
 }
+
+fn boundary_scans_during<T>(run: impl FnOnce() -> T) -> (T, u64) {
+    let before = crate::eval::boundary_lazy_scans();
+    let out = run();
+    let after = crate::eval::boundary_lazy_scans();
+    (out, after - before)
+}
+
+fn call_outcome(source: &str) -> (Result<Value, crate::CallError>, u64) {
+    let f = compile(source);
+    boundary_scans_during(|| f.call(&[], &Limits::unbounded(10_000)).result)
+}
+
+fn step_outcome(f: &CompiledFn) -> (Result<StepResult, crate::CallError>, u64) {
+    boundary_scans_during(|| {
+        f.step(
+            &[],
+            &Journal::new(),
+            &ChainLimits::new(Limits::unbounded(10_000)),
+        )
+        .result
+    })
+}
+
+const EAGER_RETURN_SOURCE: &str = "(fn [] (tuple 3 {:a 7}))";
+const LAZY_RETURN_SOURCE: &str = "(fn [] (tuple '(+ 1 2) {:a '(+ 3 4)}))";
+
+#[test]
+fn given_eager_program_when_container_is_returned_by_call_then_boundary_scan_is_skipped() {
+    let (out, scans) = call_outcome(EAGER_RETURN_SOURCE);
+    assert!(out.is_ok());
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_returned_container_when_called_then_it_is_deep_forced() {
+    let (out, scans) = call_outcome(LAZY_RETURN_SOURCE);
+    let (eager, _) = call_outcome(EAGER_RETURN_SOURCE);
+    assert_eq!(out.unwrap(), eager.unwrap());
+    assert!(scans > 0);
+}
+
+#[test]
+fn given_eager_program_when_container_is_returned_by_step_then_boundary_scan_is_skipped() {
+    let (out, scans) = step_outcome(&compile(EAGER_RETURN_SOURCE));
+    assert!(matches!(out, Ok(StepResult::Done(_))));
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_returned_container_when_stepped_then_it_is_deep_forced() {
+    let (out, scans) = step_outcome(&compile(LAZY_RETURN_SOURCE));
+    let (eager, _) = step_outcome(&compile(EAGER_RETURN_SOURCE));
+    assert_eq!(out.unwrap(), eager.unwrap());
+    assert!(scans > 0);
+}
+
+const EAGER_FAIL_SOURCE: &str = "(fn [] (if true (fail [3 4]) 0))";
+const LAZY_FAIL_SOURCE: &str = "(fn [] (if true (fail ['(+ 1 2) 4]) 0))";
+
+#[test]
+fn given_eager_program_when_fail_carries_container_by_call_then_boundary_scan_is_skipped() {
+    let (out, scans) = call_outcome(EAGER_FAIL_SOURCE);
+    assert_eq!(out, Err(crate::CallError::Failed(int_list(&[3, 4]))));
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_failure_when_called_then_it_is_deep_forced() {
+    let (out, scans) = call_outcome(LAZY_FAIL_SOURCE);
+    let (eager, _) = call_outcome(EAGER_FAIL_SOURCE);
+    assert_eq!(out, eager);
+    assert!(scans > 0);
+}
+
+#[test]
+fn given_eager_program_when_fail_carries_container_by_step_then_boundary_scan_is_skipped() {
+    let (out, scans) = step_outcome(&compile(EAGER_FAIL_SOURCE));
+    assert_eq!(out, Err(crate::CallError::Failed(int_list(&[3, 4]))));
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_failure_when_stepped_then_it_is_deep_forced() {
+    let (out, scans) = step_outcome(&compile(LAZY_FAIL_SOURCE));
+    let (eager, _) = step_outcome(&compile(EAGER_FAIL_SOURCE));
+    assert_eq!(out, eager);
+    assert!(scans > 0);
+}
+
+fn send_list_dialect() -> Dialect {
+    Dialect::new().command(CommandSig::new(
+        "send-list",
+        vec![CommandType::list(CommandType::Scalar(BoundaryType::Int))],
+        CommandType::Scalar(BoundaryType::Int),
+    ))
+}
+
+fn command_args_and_scans(source: &str) -> (Vec<Value>, u64) {
+    let f = declare_with(&send_list_dialect(), "boundary_cmd", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("boundary_cmd", source)));
+    match step_outcome(&f) {
+        (Ok(StepResult::Command { command, .. }), scans) => (command.args, scans),
+        (other, _) => panic!("expected Command, got {other:?}"),
+    }
+}
+
+const EAGER_COMMAND_SOURCE: &str = "(fn [] (send-list [3 7]))";
+
+#[test]
+fn given_eager_program_when_command_is_called_with_container_then_boundary_scan_is_skipped() {
+    let (args, scans) = command_args_and_scans(EAGER_COMMAND_SOURCE);
+    assert_eq!(args, vec![int_list(&[3, 7])]);
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_command_argument_when_called_then_it_is_deep_forced() {
+    let (args, scans) = command_args_and_scans("(fn [] (send-list ['(+ 1 2) '(+ 3 4)]))");
+    let (eager, _) = command_args_and_scans(EAGER_COMMAND_SOURCE);
+    assert_eq!(args, eager);
+    assert!(scans > 0);
+}
+
+const EAGER_MAPPED_COMMAND_SOURCE: &str = "(fn [] (map send-list [[3 7]]))";
+
+#[test]
+fn given_eager_program_when_command_runs_as_map_callback_then_boundary_scan_is_skipped() {
+    let (args, scans) = command_args_and_scans(EAGER_MAPPED_COMMAND_SOURCE);
+    assert_eq!(args, vec![int_list(&[3, 7])]);
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_mapped_command_argument_when_called_then_it_is_deep_forced() {
+    let (args, scans) = command_args_and_scans("(fn [] (map send-list [['(+ 1 2) '(+ 3 4)]]))");
+    let (eager, _) = command_args_and_scans(EAGER_MAPPED_COMMAND_SOURCE);
+    assert_eq!(args, eager);
+    assert!(scans > 0);
+}
+
+fn host_args_and_scans(source: &str) -> (Vec<Vec<Value>>, u64) {
+    let seen: Arc<std::sync::Mutex<Vec<Vec<Value>>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let dialect = Dialect::new().pure_fn(
+        CommandSig::new(
+            "host/count",
+            vec![CommandType::list(CommandType::Scalar(BoundaryType::Int))],
+            CommandType::Scalar(BoundaryType::Int),
+        ),
+        move |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| {
+            record.lock().unwrap().push(args.to_vec());
+            Ok(Value::Int(args.len() as i64))
+        },
+    );
+    let f = declare_with(&dialect, "boundary_host", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("boundary_host", source)));
+    let (out, scans) = boundary_scans_during(|| f.call(&[], &Limits::unbounded(10_000)).result);
+    out.unwrap_or_else(|e| panic!("call failed: {e:?}"));
+    let args = seen.lock().unwrap().clone();
+    (args, scans)
+}
+
+const EAGER_HOST_SOURCE: &str = "(fn [] (host/count [3 7]))";
+
+#[test]
+fn given_eager_program_when_host_pure_fn_gets_container_then_boundary_scan_is_skipped() {
+    let (args, scans) = host_args_and_scans(EAGER_HOST_SOURCE);
+    assert_eq!(args, vec![vec![int_list(&[3, 7])]]);
+    assert_eq!(scans, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_host_pure_argument_when_called_then_it_is_deep_forced() {
+    let (args, scans) = host_args_and_scans("(fn [] (host/count ['(+ 1 2) '(+ 3 4)]))");
+    let (eager, _) = host_args_and_scans(EAGER_HOST_SOURCE);
+    assert_eq!(args, eager);
+    assert!(scans > 0);
+}

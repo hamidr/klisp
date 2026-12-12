@@ -652,6 +652,24 @@ pub(crate) fn builtin_arg_forcing_entries() -> u64 {
     BUILTIN_ARG_FORCING_ENTRIES.with(std::cell::Cell::get)
 }
 
+#[cfg(test)]
+thread_local! {
+    static BOUNDARY_LAZY_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of times this thread scanned a value for lazy cells at a host boundary.
+#[cfg(test)]
+pub(crate) fn boundary_lazy_scans() -> u64 {
+    BOUNDARY_LAZY_SCANS.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn scan_boundary_value(val: &Value) -> bool {
+    #[cfg(test)]
+    BOUNDARY_LAZY_SCANS.with(|n| n.set(n.get() + 1));
+    contains_lazy(val)
+}
+
 pub(crate) struct Machine<'p, 'l> {
     program: &'p Program,
     may_create_lazy: bool,
@@ -690,6 +708,21 @@ impl<'p, 'l> Machine<'p, 'l> {
             depth: 0,
             spare_locals: Vec::new(),
         }
+    }
+
+    /// Whether `val` must be deep-forced before it reaches the host; never scans in a program that cannot create lazy values.
+    #[inline]
+    fn boundary_has_lazy(&self, val: &Value) -> bool {
+        self.may_create_lazy && scan_boundary_value(val)
+    }
+
+    /// Offset of the first value in `vals` that must be deep-forced before it reaches the host; never scans in a program that cannot create lazy values.
+    #[inline]
+    fn first_boundary_lazy(&self, vals: &[Value]) -> Option<usize> {
+        if !self.may_create_lazy {
+            return None;
+        }
+        vals.iter().position(scan_boundary_value)
     }
 
     pub(crate) fn release_all(&mut self) {
@@ -1546,7 +1579,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
             Value::Func(Func(Callable::Command(ref name))) if can_await => {
                 let name = Arc::clone(name);
-                if args.iter().any(contains_lazy) {
+                if self.first_boundary_lazy(&args).is_some() {
                     let args_start = stack.len();
                     stack.extend(args);
                     frames.push(CallFrame::PendingInlineCall {
@@ -1635,7 +1668,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         while !frames.is_empty() {
             match self.step_one_frame(chunks, frames, stack, base_depth, false) {
                 Ok(Some(VmStep::Done(v))) => {
-                    if contains_lazy(&v) {
+                    if self.boundary_has_lazy(&v) {
                         self.start_deep_force(
                             v,
                             ForceTarget::Push,
@@ -1651,7 +1684,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                     unreachable!("pure exec_frames cannot suspend on IO")
                 }
                 Ok(None) => {}
-                Err(Stop::Failed(v)) if contains_lazy(&v) => {
+                Err(Stop::Failed(v)) if self.boundary_has_lazy(&v) => {
                     frames.clear();
                     stack.clear();
                     self.start_deep_force(v, ForceTarget::Push, Pos::default(), frames, base_depth);
@@ -1691,7 +1724,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         while !frames.is_empty() {
             match self.step_one_frame(chunks, frames, stack, base_depth, true) {
                 Ok(Some(VmStep::Done(v))) => {
-                    if contains_lazy(&v) {
+                    if self.boundary_has_lazy(&v) {
                         self.start_deep_force(
                             v,
                             ForceTarget::Push,
@@ -1705,7 +1738,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                 }
                 Ok(Some(step)) => return Ok(step),
                 Ok(None) => {}
-                Err(Stop::Failed(v)) if contains_lazy(&v) => {
+                Err(Stop::Failed(v)) if self.boundary_has_lazy(&v) => {
                     frames.clear();
                     stack.clear();
                     self.start_deep_force(v, ForceTarget::Push, Pos::default(), frames, base_depth);
@@ -2489,7 +2522,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                 Ok(None)
             }
             Value::Func(Func(Callable::Command(ref name))) => {
-                if let Some(i) = (args_start..stack.len()).find(|&i| contains_lazy(&stack[i])) {
+                if let Some(i) = self.first_boundary_lazy(&stack[args_start..]) {
+                    let i = args_start + i;
                     let val = stack[i].clone();
                     self.start_deep_force(
                         val,
@@ -3416,9 +3450,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                             let idx = usize::from(*idx);
                             let count = usize::from(*argc);
                             let split = stack.len() - count;
-                            if let Some(i) =
-                                (split..stack.len()).find(|&i| contains_lazy(&stack[i]))
-                            {
+                            if let Some(i) = self.first_boundary_lazy(&stack[split..]) {
+                                let i = split + i;
                                 *frame_pc -= 1;
                                 let val = stack[i].clone();
                                 self.start_deep_force(
@@ -3521,9 +3554,8 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     Value::Func(Func(Callable::Command(_)))
                                 )
                             {
-                                if let Some(i) =
-                                    (split..stack.len()).find(|&i| contains_lazy(&stack[i]))
-                                {
+                                if let Some(i) = self.first_boundary_lazy(&stack[split..]) {
+                                    let i = split + i;
                                     *frame_pc -= 1;
                                     let val = stack[i].clone();
                                     self.start_deep_force(
