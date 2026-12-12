@@ -818,3 +818,97 @@ fn given_artifact_of_program_without_lazy_expr_when_loaded_then_chunks_report_no
     let loaded = round_trip(&compile(EAGER_SOURCE));
     assert!(!loaded.program.chunks.may_create_lazy());
 }
+
+fn forcing_entries_during(source: &str, args: &[Value]) -> (Value, u64) {
+    let f = compile(source);
+    let before = crate::eval::builtin_arg_forcing_entries();
+    let out = f.call(args, &Limits::unbounded(50_000));
+    let after = crate::eval::builtin_arg_forcing_entries();
+    let v = out.result.unwrap_or_else(|e| panic!("call failed: {e:?}"));
+    (v, after - before)
+}
+
+fn int_list(items: &[i64]) -> Value {
+    Value::list(items.iter().map(|&n| Value::Int(n)).collect())
+}
+
+#[test]
+fn given_eager_program_when_builtin_runs_as_map_callback_then_forcing_path_is_skipped() {
+    let (v, entries) = forcing_entries_during("(fn [] (map reverse [[1 2] [3]]))", &[]);
+    assert_eq!(v, Value::list(vec![int_list(&[2, 1]), int_list(&[3])]));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_item_when_builtin_runs_as_map_callback_then_argument_is_forced() {
+    let (v, entries) = forcing_entries_during("(fn [] (map reverse ['[1 2] [3]]))", &[]);
+    assert_eq!(v, Value::list(vec![int_list(&[2, 1]), int_list(&[3])]));
+    assert!(entries > 0);
+}
+
+#[test]
+fn given_eager_program_when_builtin_is_called_by_name_then_forcing_path_is_skipped() {
+    let (v, entries) = forcing_entries_during("(fn [] (reverse [1 2]))", &[]);
+    assert_eq!(v, int_list(&[2, 1]));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_argument_when_builtin_is_called_by_name_then_argument_is_forced() {
+    let (v, entries) = forcing_entries_during("(fn [] (reverse '[1 2]))", &[]);
+    assert_eq!(v, int_list(&[2, 1]));
+    assert!(entries > 0);
+}
+
+#[test]
+fn given_eager_program_when_builtin_is_called_as_a_value_then_forcing_path_is_skipped() {
+    let (v, entries) = forcing_entries_during(
+        "(fn [x] (let [f (if (= x 0) reverse cdr)] (f [1 2])))",
+        &[Value::Int(0)],
+    );
+    assert_eq!(v, int_list(&[2, 1]));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_argument_when_builtin_is_called_as_a_value_then_argument_is_forced() {
+    let (v, entries) = forcing_entries_during(
+        "(fn [x] (let [f (if (= x 0) reverse cdr)] (f '[1 2])))",
+        &[Value::Int(0)],
+    );
+    assert_eq!(v, int_list(&[2, 1]));
+    assert!(entries > 0);
+}
+
+fn pipe_terminal_and_forcing_entries(source: &str) -> (crate::PipeTerminal, u64) {
+    let f = compile(source);
+    let before = crate::eval::builtin_arg_forcing_entries();
+    let out = f.step(
+        &[],
+        &Journal::new(),
+        &ChainLimits::new(Limits::unbounded(10_000)),
+    );
+    let after = crate::eval::builtin_arg_forcing_entries();
+    match out.result.unwrap_or_else(|e| panic!("step failed: {e:?}")) {
+        StepResult::Pipe { terminal, .. } => (terminal, after - before),
+        other => panic!("expected a pipe terminal, got {other:?}"),
+    }
+}
+
+const EAGER_PIPE_SOURCE: &str = "(fn [] (pipe/collect (pipe/from-list [3 4])))";
+
+#[test]
+fn given_eager_program_when_pipe_terminal_runs_then_deep_check_is_skipped() {
+    let (terminal, entries) = pipe_terminal_and_forcing_entries(EAGER_PIPE_SOURCE);
+    assert!(matches!(terminal, crate::PipeTerminal::Collect(_)));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_value_inside_pipe_when_pipe_terminal_runs_then_it_is_deep_forced() {
+    let (terminal, entries) =
+        pipe_terminal_and_forcing_entries("(fn [] (pipe/collect (pipe/from-list ['(+ 1 2) 4])))");
+    let (eager_terminal, _) = pipe_terminal_and_forcing_entries(EAGER_PIPE_SOURCE);
+    assert_eq!(terminal, eager_terminal);
+    assert!(entries > 0);
+}

@@ -166,8 +166,6 @@ impl ChunkSet {
     }
 
     /// Whether running this chunk set can ever create a lazy value.
-    // TODO: drop the allow once the VM gates its lazy checks on this flag (next change).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn may_create_lazy(&self) -> bool {
         self.may_create_lazy
     }

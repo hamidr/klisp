@@ -641,8 +641,20 @@ fn value_has_effectful_func(program: &Program, val: &Value) -> bool {
     false
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILTIN_ARG_FORCING_ENTRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of times this thread entered the builtin argument forcing path.
+#[cfg(test)]
+pub(crate) fn builtin_arg_forcing_entries() -> u64 {
+    BUILTIN_ARG_FORCING_ENTRIES.with(std::cell::Cell::get)
+}
+
 pub(crate) struct Machine<'p, 'l> {
     program: &'p Program,
+    may_create_lazy: bool,
     limits: &'l Limits<'l>,
     pub(crate) used: u64,
     charged: usize,
@@ -671,6 +683,7 @@ impl<'p, 'l> Machine<'p, 'l> {
     pub(crate) fn with_used(program: &'p Program, limits: &'l Limits<'l>, used: u64) -> Self {
         Machine {
             program,
+            may_create_lazy: program.chunks.may_create_lazy(),
             limits,
             used,
             charged: 0,
@@ -2438,8 +2451,10 @@ impl<'p, 'l> Machine<'p, 'l> {
         };
         match callee {
             Value::Func(Func(Callable::Builtin(b))) => {
-                if self
-                    .force_builtin_args_on_stack(b, args_start, pos, frames, stack, base_depth)?
+                if self.may_create_lazy
+                    && self.force_builtin_args_on_stack(
+                        b, args_start, pos, frames, stack, base_depth,
+                    )?
                 {
                     return Ok(None);
                 }
@@ -2512,6 +2527,8 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut [Value],
         base_depth: usize,
     ) -> Result<bool, Stop> {
+        #[cfg(test)]
+        BUILTIN_ARG_FORCING_ENTRIES.with(|n| n.set(n.get() + 1));
         if b.is_pipe_terminal() {
             if let Some(i) = (split..stack.len()).find(|&i| contains_lazy(&stack[i])) {
                 let val = stack[i].clone();
@@ -3342,9 +3359,11 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 continue;
                             }
                             let caller_idx = frames.len() - 1;
-                            if self.force_builtin_args_on_stack(
-                                b, split, pos, frames, stack, base_depth,
-                            )? {
+                            if self.may_create_lazy
+                                && self.force_builtin_args_on_stack(
+                                    b, split, pos, frames, stack, base_depth,
+                                )?
+                            {
                                 if let Some(CallFrame::Bytecode { pc: caller_pc, .. }) =
                                     frames.get_mut(caller_idx)
                                 {
@@ -3469,9 +3488,11 @@ impl<'p, 'l> Machine<'p, 'l> {
                                     continue;
                                 }
                                 let caller_idx = frames.len() - 1;
-                                if self.force_builtin_args_on_stack(
-                                    b, split, pos, frames, stack, base_depth,
-                                )? {
+                                if self.may_create_lazy
+                                    && self.force_builtin_args_on_stack(
+                                        b, split, pos, frames, stack, base_depth,
+                                    )?
+                                {
                                     if let Some(CallFrame::Bytecode { pc: caller_pc, .. }) =
                                         frames.get_mut(caller_idx)
                                     {
