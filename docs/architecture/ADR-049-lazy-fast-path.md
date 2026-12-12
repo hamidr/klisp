@@ -149,7 +149,7 @@ expression never runs is within 5% of its eager twin.
 
 ## Tasks
 
-- [ ] T1 Add benchmarks: a large-container return, and `closure_calls` and `loop_sum` variants holding one unused `'expr`
+- [x] T1 Add benchmarks: a large-container return, and `closure_calls` and `loop_sum` variants holding one unused `'expr`
 - [ ] T2 Bundle chunks and the lazy flag in one type that computes the flag at construction, used by all three `Program` paths, with a test per path (after: G1)
 - [ ] T3 Gate builtin argument forcing and the pipe-terminal deep check behind the flag, with a skip test and a still-forces test per site (after: T2)
 - [ ] T4 Gate command-argument and top-level return and failure deep checks behind the flag, with a skip test and a still-forces test per site (after: T3)

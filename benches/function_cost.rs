@@ -1,5 +1,6 @@
 //! Per-call cost of compiled functions, VM hot loops (dispatch, calls,
-//! record reads), and parse plus typecheck of declarations: a 20-line
+//! record reads, lazy twins holding one unused `'expr`, and a large-container
+//! return), and parse plus typecheck of declarations: a 20-line
 //! function, a long `let` chain, a function built from nested `let`s over
 //! records, tuples and lists with a row-polymorphic helper, with `macros`
 //! the standard prelude, and with `modules` a `deftype` alias chain eight
@@ -58,6 +59,23 @@ const LOOP_SUM: &str = "(fn [n] (loop [i 0 acc 0] (if (>= i n) acc (recur (+ i 1
 const CLOSURE_CALLS: &str = "(fn [n]
   (let [inc (fn [x] (+ x 1))]
     (loop [i 0 acc 0] (if (>= i n) acc (recur (+ i 1) (inc acc))))))";
+
+const LOOP_SUM_LAZY: &str = "(fn [n]
+  (let [unused '(+ n 1)]
+    (loop [i 0 acc 0] (if (>= i n) acc (recur (+ i 1) (+ acc i))))))";
+
+const CLOSURE_CALLS_LAZY: &str = "(fn [n]
+  (let [unused '(+ n 1)
+        inc (fn [x] (+ x 1))]
+    (loop [i 0 acc 0] (if (>= i n) acc (recur (+ i 1) (inc acc))))))";
+
+const LARGE_CONTAINER: &str = r#"(fn [n]
+  (loop [i 0 acc []]
+    (if (>= i n) acc (recur (+ i 1) (cons {:id i :sq (* i i) :tag "row"} acc)))))"#;
+
+const LARGE_CONTAINER_LEN: i64 = 2_000;
+
+const LAZY_OPS: [&str; 2] = [r#"["lazy" "#, r#"["lazy_move" "#];
 
 const RECORD_READS: &str = "(fn [n]
   (let [r {:a 1 :b 2 :c 3 :d 4}]
@@ -224,11 +242,45 @@ fn alias_chain(depth: usize) -> String {
     src
 }
 
+fn has_lazy_op(compiled: &klisp::CompiledFn) -> bool {
+    let text = compiled.to_artifact_text();
+    LAZY_OPS.iter().any(|op| text.contains(op))
+}
+
+fn declare_lazy_twin(
+    name: &str,
+    src: &str,
+    eager: &klisp::CompiledFn,
+    limits: &Limits<'_>,
+) -> klisp::CompiledFn {
+    let lazy = declare(name, src).unwrap();
+    assert!(has_lazy_op(&lazy));
+    assert!(!has_lazy_op(eager));
+    let args = [Value::Int(LOOP_ITERATIONS)];
+    assert_eq!(
+        lazy.call(&args, limits).result.unwrap(),
+        eager.call(&args, limits).result.unwrap()
+    );
+    lazy
+}
+
 fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     let fib = declare("fib", FIB).unwrap();
     let loop_sum = declare("loop_sum", LOOP_SUM).unwrap();
     let closure_calls = declare("closure_calls", CLOSURE_CALLS).unwrap();
     let record_reads = declare("record_reads", RECORD_READS).unwrap();
+    let loop_sum_lazy = declare_lazy_twin("loop_sum_lazy", LOOP_SUM_LAZY, &loop_sum, limits);
+    let closure_calls_lazy = declare_lazy_twin(
+        "closure_calls_lazy",
+        CLOSURE_CALLS_LAZY,
+        &closure_calls,
+        limits,
+    );
+    let large_container = declare("large_container", LARGE_CONTAINER).unwrap();
+    let large_args = [Value::Int(LARGE_CONTAINER_LEN)];
+    let large_out = large_container.call(&large_args, limits).result.unwrap();
+    assert!(!has_lazy_op(&large_container));
+    assert!(matches!(&large_out, Value::List(xs) if xs.len() == LARGE_CONTAINER_LEN as usize));
 
     let mut group = c.benchmark_group("vm");
     group.bench_function("fib_20_non_tail_calls", |b| {
@@ -242,6 +294,15 @@ fn bench_hot_loops(c: &mut Criterion, limits: &Limits<'_>) {
     });
     group.bench_function("record_reads_10k", |b| {
         b.iter(|| record_reads.call(black_box(&[Value::Int(LOOP_ITERATIONS)]), limits))
+    });
+    group.bench_function("loop_sum_10k_dispatch_lazy", |b| {
+        b.iter(|| loop_sum_lazy.call(black_box(&[Value::Int(LOOP_ITERATIONS)]), limits))
+    });
+    group.bench_function("closure_calls_10k_lazy", |b| {
+        b.iter(|| closure_calls_lazy.call(black_box(&[Value::Int(LOOP_ITERATIONS)]), limits))
+    });
+    group.bench_function("large_container_return", |b| {
+        b.iter(|| large_container.call(black_box(&large_args), limits))
     });
     group.finish();
 }
