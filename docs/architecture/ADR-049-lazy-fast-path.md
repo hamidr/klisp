@@ -153,7 +153,7 @@ expression never runs is within 5% of its eager twin.
 - [x] T2 Bundle chunks and the lazy flag in one type that computes the flag at construction, used by all three `Program` paths, with a test per path (after: G1)
 - [x] T3 Gate builtin argument forcing and the pipe-terminal deep check behind the flag, with a skip test and a still-forces test per site (after: T2)
 - [x] T4 Gate command-argument and top-level return and failure deep checks behind the flag, with a skip test and a still-forces test per site (after: T3)
-- [ ] T5 Add the inline shallow tag test in front of the out-of-line forcing path at builtin calls (after: T4)
+- [x] T5 Add the inline shallow tag test in front of the out-of-line forcing path at builtin calls (after: T4)
 - [x] G1 Attribution: with all lazy checks stubbed out on a throwaway branch, the Demand benchmark command shows `vm/closure_calls_10k` within 5% of 0.14.0, back to back
 - [ ] G2 Eager parity: every `vm/` and `call/` benchmark, plus the large-container return, individually within 5% of 0.14.0, back to back (after: T1, T4)
 - [x] G3 Flag invariant: `cargo test` passes the per-site tests and the three-path construction test (after: T4)

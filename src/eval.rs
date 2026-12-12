@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
-use crate::builtins::{first_lazy_strict_arg, Builtin};
+use crate::builtins::{builtin_args_need_forcing, first_lazy_strict_arg, Builtin};
 use crate::bytecode::{compile_functions, Chunk, ChunkSet, Op, PatRule, PatRuleNode};
 use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{Event, Traversal};
@@ -2485,6 +2485,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         match callee {
             Value::Func(Func(Callable::Builtin(b))) => {
                 if self.may_create_lazy
+                    && builtin_args_need_forcing(b, &stack[args_start..])
                     && self.force_builtin_args_on_stack(
                         b, args_start, pos, frames, stack, base_depth,
                     )?
@@ -3394,6 +3395,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                             }
                             let caller_idx = frames.len() - 1;
                             if self.may_create_lazy
+                                && builtin_args_need_forcing(b, &stack[split..])
                                 && self.force_builtin_args_on_stack(
                                     b, split, pos, frames, stack, base_depth,
                                 )?
@@ -3522,6 +3524,7 @@ impl<'p, 'l> Machine<'p, 'l> {
                                 }
                                 let caller_idx = frames.len() - 1;
                                 if self.may_create_lazy
+                                    && builtin_args_need_forcing(b, &stack[split..])
                                     && self.force_builtin_args_on_stack(
                                         b, split, pos, frames, stack, base_depth,
                                     )?

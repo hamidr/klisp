@@ -913,6 +913,81 @@ fn given_lazy_value_inside_pipe_when_pipe_terminal_runs_then_it_is_deep_forced()
     assert!(entries > 0);
 }
 
+fn forcing_entries_in_lazy_program(source: &str, args: &[Value]) -> (Value, u64) {
+    assert!(
+        compile(source).program.chunks.may_create_lazy(),
+        "test program must contain a lazy expression: {source}"
+    );
+    forcing_entries_during(source, args)
+}
+
+#[test]
+fn given_lazy_program_when_builtin_runs_as_map_callback_with_plain_items_then_forcing_path_is_skipped(
+) {
+    let (v, entries) = forcing_entries_in_lazy_program(
+        "(fn [x] (let [t '[[9]]] (if (= x 1) t (map reverse [[1 2] [3]]))))",
+        &[Value::Int(0)],
+    );
+    assert_eq!(v, Value::list(vec![int_list(&[2, 1]), int_list(&[3])]));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_program_when_builtin_is_called_by_name_with_plain_arguments_then_forcing_path_is_skipped(
+) {
+    let (v, entries) = forcing_entries_in_lazy_program(
+        "(fn [x] (let [t '[9]] (if (= x 1) t (reverse [1 2]))))",
+        &[Value::Int(0)],
+    );
+    assert_eq!(v, int_list(&[2, 1]));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_program_when_builtin_is_called_as_a_value_with_plain_arguments_then_forcing_path_is_skipped(
+) {
+    let (v, entries) = forcing_entries_in_lazy_program(
+        "(fn [x] (let [t '[9] f (if (= x 0) reverse cdr)] (if (= x 1) t (f [1 2]))))",
+        &[Value::Int(0)],
+    );
+    assert_eq!(v, int_list(&[2, 1]));
+    assert_eq!(entries, 0);
+}
+
+#[test]
+fn given_lazy_item_inside_list_argument_when_str_is_called_then_it_is_forced() {
+    let (v, entries) = forcing_entries_in_lazy_program("(fn [] (str ['\\a '\\b]))", &[]);
+    assert_eq!(v, Value::text("ab"));
+    assert!(entries > 0);
+}
+
+#[test]
+fn given_lazy_item_inside_list_argument_when_set_from_list_is_called_then_it_is_forced() {
+    let (v, entries) =
+        forcing_entries_in_lazy_program("(fn [] (contains (set/from-list ['(+ 1 1) 4]) 2))", &[]);
+    assert_eq!(v, Value::Bool(true));
+    assert!(entries > 0);
+}
+
+#[test]
+fn given_lazy_entry_inside_list_argument_when_from_entries_is_called_then_it_is_forced() {
+    let (v, entries) = forcing_entries_in_lazy_program(
+        "(fn [] (get-or (from-entries ['(tuple '(+ 1 1) 20) (tuple 3 30)]) 2 0))",
+        &[],
+    );
+    assert_eq!(v, Value::Int(20));
+    assert!(entries > 0);
+}
+
+#[test]
+fn given_lazy_pipe_inside_list_argument_when_pipe_merge_is_called_then_it_is_forced() {
+    let (terminal, entries) = pipe_terminal_and_forcing_entries(
+        "(fn [] (pipe/collect (pipe/merge (cons '(pipe/once 1) []))))",
+    );
+    assert!(matches!(terminal, crate::PipeTerminal::Collect(_)));
+    assert!(entries > 0);
+}
+
 fn boundary_scans_during<T>(run: impl FnOnce() -> T) -> (T, u64) {
     let before = crate::eval::boundary_lazy_scans();
     let out = run();

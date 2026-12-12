@@ -187,6 +187,17 @@ impl Builtin {
                 | Builtin::PipeForEach
         )
     }
+
+    /// True for builtins whose argument forcing looks inside an argument,
+    /// not only at its top-level tag.
+    #[inline]
+    pub(crate) fn forces_nested_args(self) -> bool {
+        self.is_pipe_terminal()
+            || matches!(
+                self,
+                Builtin::Str | Builtin::SetFromList | Builtin::PipeMerge | Builtin::FromEntries
+            )
+    }
 }
 
 fn checked(r: Option<i64>, pos: Pos) -> Result<Value, Stop> {
@@ -258,6 +269,13 @@ fn is_simple_eq_scalar(v: &Value) -> bool {
             | Value::Unit
             | Value::Option(None)
     )
+}
+
+/// Cheap inline test for whether the out-of-line argument forcing path can
+/// have work: a top-level lazy argument, or a builtin that forces nested values.
+#[inline]
+pub(crate) fn builtin_args_need_forcing(b: Builtin, args: &[Value]) -> bool {
+    b.forces_nested_args() || args.iter().any(|v| matches!(v, Value::Lazy(_)))
 }
 
 pub(crate) fn first_lazy_strict_arg(b: Builtin, args: &[Value]) -> Option<usize> {
