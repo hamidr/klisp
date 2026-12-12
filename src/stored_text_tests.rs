@@ -1,4 +1,4 @@
-use crate::bytecode::{Chunk, Op, PatRule, PatRuleNode};
+use crate::bytecode::{Chunk, ChunkSet, Op, PatRule, PatRuleNode};
 use crate::edn_codec::{decode_value, is_blank};
 use crate::eval::Program;
 use crate::signature::{BoundaryType, Effects, Signature};
@@ -196,7 +196,7 @@ fn artifact_of(chunks: Vec<Chunk>) -> CompiledFn {
     CompiledFn {
         program: Program::from_bytecode(
             Arc::from("consts"),
-            Arc::new(chunks),
+            Arc::new(ChunkSet::new(chunks)),
             0,
             Vec::new(),
             Vec::new(),

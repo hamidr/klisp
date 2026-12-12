@@ -2517,3 +2517,40 @@ fn given_self_recursion_and_diamond_dag_when_allow_cycles_is_false_then_declare_
         Value::Int(16)
     );
 }
+
+#[cfg(feature = "modules")]
+fn module_export_may_create_lazy(source: &str, export: &str) -> bool {
+    let m = declare_module(&Dialect::new(), "lazy_flag", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("lazy_flag", source)));
+    m.get(export)
+        .expect("export is public")
+        .program
+        .chunks
+        .may_create_lazy()
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_export_with_lazy_expr_when_built_then_chunks_report_may_create_lazy() {
+    let source = "(def lazy_inc (fn [x] (let [t '(+ x 1)] (+ t 0))))";
+    assert!(module_export_may_create_lazy(source, "lazy_inc"));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_without_lazy_expr_when_built_then_export_chunks_report_no_lazy() {
+    let source = "(def inc (fn [x] (+ x 1)))";
+    assert!(!module_export_may_create_lazy(source, "inc"));
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_module_where_one_export_has_lazy_expr_when_built_then_every_export_reports_may_create_lazy(
+) {
+    let source = r#"
+(def lazy_inc (fn [x] (let [t '(+ x 1)] (+ t 0))))
+(def inc (fn [x] (+ x 1)))
+"#;
+    assert!(module_export_may_create_lazy(source, "lazy_inc"));
+    assert!(module_export_may_create_lazy(source, "inc"));
+}

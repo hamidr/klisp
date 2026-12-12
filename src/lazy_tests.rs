@@ -786,3 +786,35 @@ fn given_invalid_lazy_thunk_id_in_io_cache_when_decoded_then_returns_invalid_for
         "expected InvalidFormat, got {err:?}"
     );
 }
+
+const LAZY_SOURCE: &str = "(fn [x] (let [t '(+ x 1)] (+ t 0)))";
+const EAGER_SOURCE: &str = "(fn [x] (let [t (+ x 1)] (+ t 0)))";
+
+fn round_trip(f: &CompiledFn) -> CompiledFn {
+    CompiledFn::from_artifact_text(&f.to_artifact_text())
+        .unwrap_or_else(|e| panic!("artifact load failed: {e:?}"))
+}
+
+#[test]
+fn given_declared_program_with_lazy_expr_when_built_then_chunks_report_may_create_lazy() {
+    let f = compile(LAZY_SOURCE);
+    assert!(f.program.chunks.may_create_lazy());
+}
+
+#[test]
+fn given_declared_program_without_lazy_expr_when_built_then_chunks_report_no_lazy() {
+    let f = compile(EAGER_SOURCE);
+    assert!(!f.program.chunks.may_create_lazy());
+}
+
+#[test]
+fn given_artifact_of_program_with_lazy_expr_when_loaded_then_chunks_report_may_create_lazy() {
+    let loaded = round_trip(&compile(LAZY_SOURCE));
+    assert!(loaded.program.chunks.may_create_lazy());
+}
+
+#[test]
+fn given_artifact_of_program_without_lazy_expr_when_loaded_then_chunks_report_no_lazy() {
+    let loaded = round_trip(&compile(EAGER_SOURCE));
+    assert!(!loaded.program.chunks.may_create_lazy());
+}

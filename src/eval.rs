@@ -1,7 +1,7 @@
 use crate::ast::Pos;
 use crate::budget::{Limits, CANCEL_POLL_STEPS};
 use crate::builtins::{first_lazy_strict_arg, Builtin};
-use crate::bytecode::{compile_functions, Chunk, Op, PatRule, PatRuleNode};
+use crate::bytecode::{compile_functions, Chunk, ChunkSet, Op, PatRule, PatRuleNode};
 use crate::ir::{IrArena, LambdaId};
 use crate::traverse::{Event, Traversal};
 use crate::typer::{EffectfulLambdas, RecoverPatTypes};
@@ -123,7 +123,7 @@ pub(crate) struct Program {
     pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_fns: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_handlers: Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>,
-    pub(crate) chunks: Arc<Vec<Chunk>>,
+    pub(crate) chunks: Arc<ChunkSet>,
     pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
 }
@@ -194,7 +194,7 @@ impl Program {
             pipe_sources,
             host_pure_fns,
             host_pure_handlers,
-            chunks: Arc::new(chunks),
+            chunks: Arc::new(ChunkSet::new(chunks)),
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
         })
@@ -202,7 +202,7 @@ impl Program {
 
     pub(crate) fn from_bytecode(
         name: Arc<str>,
-        chunks: Arc<Vec<Chunk>>,
+        chunks: Arc<ChunkSet>,
         entry_chunk: u32,
         commands: impl Into<Arc<Vec<crate::io::CommandSig>>>,
         pipe_sources: impl Into<Arc<Vec<crate::io::CommandSig>>>,
@@ -1618,7 +1618,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut Vec<Value>,
         base_depth: usize,
     ) -> Result<Value, Stop> {
-        let chunks = self.program.chunks.as_slice();
+        let chunks = &self.program.chunks[..];
         while !frames.is_empty() {
             match self.step_one_frame(chunks, frames, stack, base_depth, false) {
                 Ok(Some(VmStep::Done(v))) => {
@@ -1674,7 +1674,7 @@ impl<'p, 'l> Machine<'p, 'l> {
         stack: &mut Vec<Value>,
         base_depth: usize,
     ) -> Result<VmStep, Stop> {
-        let chunks = self.program.chunks.as_slice();
+        let chunks = &self.program.chunks[..];
         while !frames.is_empty() {
             match self.step_one_frame(chunks, frames, stack, base_depth, true) {
                 Ok(Some(VmStep::Done(v))) => {
@@ -4011,7 +4011,7 @@ mod record_vm_tests {
     fn make_program(chunks: Vec<Chunk>) -> Program {
         Program::from_bytecode(
             Arc::from("test"),
-            Arc::new(chunks),
+            Arc::new(ChunkSet::new(chunks)),
             0,
             Vec::new(),
             Vec::new(),
@@ -4618,7 +4618,7 @@ mod runtime_walk_tests {
         run_on_small_stack(|| {
             let prog = Program::from_bytecode(
                 Arc::from("test"),
-                Arc::new(vec![
+                Arc::new(ChunkSet::new(vec![
                     Chunk {
                         params_count: 0,
                         locals_count: 0,
@@ -4635,7 +4635,7 @@ mod runtime_walk_tests {
                         source: None,
                         has_effects: true,
                     },
-                ]),
+                ])),
                 0,
                 Vec::new(),
                 Vec::new(),
@@ -4762,7 +4762,12 @@ mod runtime_walk_tests {
         };
         let prog = Program::from_bytecode(
             Arc::from("ho_apply"),
-            Arc::new(vec![inc_chunk, is_even_chunk, add2_chunk, fail_chunk]),
+            Arc::new(ChunkSet::new(vec![
+                inc_chunk,
+                is_even_chunk,
+                add2_chunk,
+                fail_chunk,
+            ])),
             0,
             Vec::new(),
             Vec::new(),
@@ -4913,7 +4918,7 @@ mod runtime_walk_tests {
             };
             let prog = Program::from_bytecode(
                 Arc::from("deep_ho"),
-                Arc::new(vec![chunk0]),
+                Arc::new(ChunkSet::new(vec![chunk0])),
                 0,
                 Vec::new(),
                 Vec::new(),

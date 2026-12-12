@@ -1,6 +1,6 @@
 use crate::ast::Pos;
 use crate::builtins::Builtin;
-use crate::bytecode::{Chunk, Op, PatRule, PatRuleNode};
+use crate::bytecode::{Chunk, ChunkSet, Op, PatRule, PatRuleNode};
 use crate::edn_codec::{
     decode_with, find_field, unescape_str, write_char, write_float, write_str, write_with, Build,
     DecodeWalk, Level, Read, ValueReader, ValueWriter,
@@ -2303,7 +2303,7 @@ pub(crate) fn fn_from_text_with_dialect(
 
     let program = Program::from_bytecode(
         Arc::from(name.as_str()),
-        Arc::new(chunks),
+        Arc::new(ChunkSet::new(chunks)),
         entry_chunk,
         commands,
         pipe_sources,
@@ -5283,7 +5283,7 @@ mod record_artifact_tests {
         );
         let program = Program::from_bytecode(
             Arc::from("rec_test"),
-            Arc::new(vec![chunk.clone(), helper.clone()]),
+            Arc::new(ChunkSet::new(vec![chunk.clone(), helper.clone()])),
             0,
             Vec::new(),
             Vec::new(),
@@ -5302,7 +5302,7 @@ mod record_artifact_tests {
 
         let text = fn_to_text(&compiled);
         let decoded = fn_from_text(&text, SourceLimits::default()).expect("decode artifact");
-        assert_eq!(decoded.program.chunks.as_ref(), &[chunk, helper]);
+        assert_eq!(&decoded.program.chunks[..], &[chunk, helper]);
     }
 
     #[test]
@@ -5413,7 +5413,7 @@ mod record_artifact_tests {
         );
         let program = Program::from_bytecode(
             Arc::from("variant_test"),
-            Arc::new(vec![chunk.clone()]),
+            Arc::new(ChunkSet::new(vec![chunk.clone()])),
             0,
             Vec::new(),
             Vec::new(),
@@ -5432,7 +5432,7 @@ mod record_artifact_tests {
 
         let text = fn_to_text(&compiled);
         let decoded = fn_from_text(&text, SourceLimits::default()).expect("decode artifact");
-        assert_eq!(decoded.program.chunks.as_ref(), &[chunk]);
+        assert_eq!(&decoded.program.chunks[..], &[chunk]);
     }
 
     #[test]
@@ -5604,7 +5604,7 @@ mod record_artifact_tests {
         let chunk = chunk_with(1, 1, vec![Op::LoadConst(const_val.clone()), Op::Return]);
         let program = Program::from_bytecode(
             Arc::from("emit_event"),
-            Arc::new(vec![chunk]),
+            Arc::new(ChunkSet::new(vec![chunk])),
             0,
             vec![CommandSig::new(
                 "audit/emit",

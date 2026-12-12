@@ -145,6 +145,42 @@ impl Chunk {
     }
 }
 
+/// The chunks of one program, with whether any of them can create a lazy value.
+#[derive(Debug)]
+pub(crate) struct ChunkSet {
+    chunks: Vec<Chunk>,
+    may_create_lazy: bool,
+}
+
+impl ChunkSet {
+    /// Takes ownership of `chunks` and records whether any op in them creates a lazy value.
+    pub(crate) fn new(chunks: Vec<Chunk>) -> Self {
+        let may_create_lazy = chunks
+            .iter()
+            .flat_map(|chunk| chunk.code.iter())
+            .any(|op| matches!(op, Op::MakeLazy { .. }));
+        Self {
+            chunks,
+            may_create_lazy,
+        }
+    }
+
+    /// Whether running this chunk set can ever create a lazy value.
+    // TODO: drop the allow once the VM gates its lazy checks on this flag (next change).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn may_create_lazy(&self) -> bool {
+        self.may_create_lazy
+    }
+}
+
+impl std::ops::Deref for ChunkSet {
+    type Target = [Chunk];
+
+    fn deref(&self) -> &[Chunk] {
+        &self.chunks
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_functions(
     ir: &IrArena,
@@ -2967,8 +3003,13 @@ mod variant_bytecode_tests {
                 )
         )));
 
-        let prog =
-            Program::from_bytecode(Arc::from("f"), Arc::new(chunks), 0, Vec::new(), Vec::new());
+        let prog = Program::from_bytecode(
+            Arc::from("f"),
+            Arc::new(ChunkSet::new(chunks)),
+            0,
+            Vec::new(),
+            Vec::new(),
+        );
         let (res, _) = run(&prog, vec![Value::Int(42)], 1000);
         assert_eq!(res.unwrap(), Value::Int(42));
     }
@@ -3003,8 +3044,13 @@ mod stack_safe_bytecode_tests {
             &[],
         )
         .expect("compile");
-        let prog =
-            Program::from_bytecode(Arc::from("f"), Arc::new(chunks), 0, Vec::new(), Vec::new());
+        let prog = Program::from_bytecode(
+            Arc::from("f"),
+            Arc::new(ChunkSet::new(chunks)),
+            0,
+            Vec::new(),
+            Vec::new(),
+        );
         let (res, _) = run(&prog, args, 10_000_000);
         res.expect("program should succeed")
     }

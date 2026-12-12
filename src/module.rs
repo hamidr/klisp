@@ -1471,17 +1471,19 @@ fn compile_collected(
     let inferred_map = module_inferred.defs;
     let used_specialized_commands = Arc::new(module_inferred.used_specialized_commands);
 
-    let shared_chunks = Arc::new(crate::bytecode::compile_functions_with_sources(
-        &ir,
-        &lowered_defs,
-        &def_sources,
-        &module_inferred.recover_pat_types,
-        &module_inferred.effectful_lambdas,
-        &dialect.commands,
-        &used_specialized_commands,
-        &dialect.pipe_sources,
-        &dialect.pure_fns,
-    )?);
+    let shared_chunks = Arc::new(crate::bytecode::ChunkSet::new(
+        crate::bytecode::compile_functions_with_sources(
+            &ir,
+            &lowered_defs,
+            &def_sources,
+            &module_inferred.recover_pat_types,
+            &module_inferred.effectful_lambdas,
+            &dialect.commands,
+            &used_specialized_commands,
+            &dialect.pipe_sources,
+            &dialect.pure_fns,
+        )?,
+    ));
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
