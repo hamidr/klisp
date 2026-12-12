@@ -158,4 +158,4 @@ expression never runs is within 5% of its eager twin.
 - [ ] G2 Eager parity: every `vm/` and `call/` benchmark, plus the large-container return, individually within 5% of 0.14.0, back to back (after: T1, T4)
 - [x] G3 Flag invariant: `cargo test` passes the per-site tests and the three-path construction test (after: T4)
 - [x] G4 Lazy-using scripts: the `closure_calls` and `loop_sum` `'expr` variants each within 5% of their eager twin, back to back (after: T1, T5)
-- [ ] G5 No regressions: `scripts/gates.sh` passes, including the call-graph gate and `klisp-spec` (after: T5)
+- [x] G5 No regressions: `scripts/gates.sh` passes, including the call-graph gate and `klisp-spec` (after: T5)
