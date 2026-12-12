@@ -345,13 +345,14 @@ impl Machine<'_, '_> {
     ) -> Option<Result<Value, Stop>> {
         let res = match b {
             Builtin::Add | Builtin::Sub | Builtin::Mul | Builtin::Div | Builtin::Rem => {
-                match args {
-                    [Value::Int(_), Value::Int(_)] | [Value::Float(_), Value::Float(_)] => {
-                        arithmetic(b, args, pos)
-                    }
-                    _ if args.iter().any(|v| matches!(v, Value::Lazy(_))) => return None,
-                    _ => arithmetic(b, args, pos),
+                if !matches!(
+                    args,
+                    [Value::Int(_), Value::Int(_)] | [Value::Float(_), Value::Float(_)]
+                ) && args.iter().any(|v| matches!(v, Value::Lazy(_)))
+                {
+                    return None;
                 }
+                arithmetic(b, args, pos)
             }
             Builtin::Lt | Builtin::Gt | Builtin::Le | Builtin::Ge => {
                 let ord = args[0].compare(&args[1]);
