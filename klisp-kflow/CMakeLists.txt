@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.21)
 project(klisp_kflow VERSION 0.1.0 LANGUAGES CXX)
 
 option(KLISP_KFLOW_BUILD_TESTS "Build klisp-kflow test suite" ON)
@@ -7,32 +7,32 @@ option(KLISP_KFLOW_NO_EXCEPTIONS "Compile with -fno-exceptions" ON)
 set(KFLOW_SOURCE_DIR "" CACHE PATH "Path to kflow source directory")
 set(KLISP_CAPI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../klisp-capi" CACHE PATH "Path to klisp-capi directory")
 
-if(NOT KFLOW_SOURCE_DIR)
-  message(FATAL_ERROR "Set -DKFLOW_SOURCE_DIR=/path/to/kflow")
+if(NOT TARGET kflow::kflow)
+  if(NOT KFLOW_SOURCE_DIR)
+    message(FATAL_ERROR "Set -DKFLOW_SOURCE_DIR=/path/to/kflow or provide target kflow::kflow")
+  endif()
+  set(KFLOW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(KFLOW_SANITIZE ${KLISP_KFLOW_SANITIZE} CACHE BOOL "" FORCE)
+  set(KFLOW_NO_EXCEPTIONS ${KLISP_KFLOW_NO_EXCEPTIONS} CACHE BOOL "" FORCE)
+  add_subdirectory("${KFLOW_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/kflow")
 endif()
 
-set(KFLOW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(KFLOW_SANITIZE ${KLISP_KFLOW_SANITIZE} CACHE BOOL "" FORCE)
-set(KFLOW_NO_EXCEPTIONS ${KLISP_KFLOW_NO_EXCEPTIONS} CACHE BOOL "" FORCE)
-add_subdirectory("${KFLOW_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/kflow")
-
-find_library(KLISP_CAPI_LIB
-  NAMES klisp_capi klisp
-  PATHS
-    "${KLISP_CAPI_DIR}/target/release"
-    "${KLISP_CAPI_DIR}/target/debug"
-    "${KLISP_CAPI_DIR}/build"
-  NO_DEFAULT_PATH
-  REQUIRED
-)
+if(NOT TARGET klisp::klisp)
+  if(KLISP_CAPI_DIR AND EXISTS "${KLISP_CAPI_DIR}/CMakeLists.txt")
+    set(KLISP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(KLISP_SANITIZE ${KLISP_KFLOW_SANITIZE} CACHE BOOL "" FORCE)
+    add_subdirectory("${KLISP_CAPI_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/klisp-capi")
+  else()
+    find_package(klisp REQUIRED)
+  endif()
+endif()
 
 add_library(klisp_kflow INTERFACE)
 add_library(klisp::kflow ALIAS klisp_kflow)
 target_include_directories(klisp_kflow INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
-  "${KLISP_CAPI_DIR}/include"
 )
-target_link_libraries(klisp_kflow INTERFACE kflow::kflow "${KLISP_CAPI_LIB}")
+target_link_libraries(klisp_kflow INTERFACE kflow::kflow klisp::klisp)
 target_compile_features(klisp_kflow INTERFACE cxx_std_20)
 
 if(KLISP_KFLOW_BUILD_TESTS)
