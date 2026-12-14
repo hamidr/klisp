@@ -541,6 +541,75 @@ void given_byte_cap_budget_when_released_past_zero_then_clamps_to_zero() {
   CHECK(cap.charge(100).has_value());
 }
 
+void given_pipe_exceeding_max_pipe_operators_when_lowered_then_refused() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "many_ops",
+          "(fn [] (pipe/collect (pipe/take (pipe/drop (pipe/chunks (pipe/from-list [1 2 3 4]) 2) 0) 2)))"),
+      "many_ops");
+  klisp_kflow::PipeRegistry registry;
+  klisp_kflow::PipeLimits limits;
+  limits.max_pipe_operators = 2;
+  klisp_kflow::DriveOptions opts;
+  opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits, opts));
+  CHECK(!res.has_value());
+}
+
+void given_prefix_cache_when_first_pipe_drops_then_cache_retains_pipe_preventing_aba() {
+  auto dialect = make_test_dialect();
+  auto fn1 = ok_klisp(
+      klisp::declare_with(
+          dialect, "p1",
+          "(fn [] (pipe/map (pipe/from-list [1 2 3]) (fn [x] (+ x 10))))"),
+      "p1");
+  auto fn2 = ok_klisp(
+      klisp::declare_with(
+          dialect, "p2",
+          "(fn [] (pipe/map (pipe/from-list [1 2 3]) (fn [x] (+ x 20))))"),
+      "p2");
+
+  klisp_kflow::PrefixCache cache;
+  {
+    auto out1 = fn1.call({});
+    auto pipe1 = ok_klisp(out1.result.value().as_pipe(), "pipe1");
+    auto plan1 = klisp_kflow::plan_lowered_ops(fn1, pipe1, &cache);
+    CHECK(plan1.has_value());
+  }
+  CHECK(cache.retained_pipe_count() >= 1);
+  auto out2 = fn2.call({});
+  auto pipe2 = ok_klisp(out2.result.value().as_pipe(), "pipe2");
+  auto plan2 = klisp_kflow::plan_lowered_ops(fn2, pipe2, &cache);
+  CHECK(plan2.has_value());
+  cache.clear();
+  CHECK(cache.retained_pipe_count() == 0);
+}
+
+void given_deeply_nested_merge_tree_when_lowered_then_succeeds_iteratively() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "deep_merge",
+          "(fn [^int depth] "
+          "  (loop [i 0 p (pipe/once 1)] "
+          "    (if (>= i depth) "
+          "      (pipe/count p) "
+          "      (recur (+ i 1) (pipe/merge (cons p (cons (pipe/empty) [])))))))"),
+      "deep_merge");
+  klisp_kflow::PipeRegistry registry;
+  klisp_kflow::PipeLimits limits;
+  limits.max_pipe_operators = 4096;
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {make_int(300)}, registry, limits));
+  CHECK(res.has_value());
+  if (res.has_value()) {
+    CHECK(ok_klisp(res.value().as_int(), "deep_merge count") == 1);
+  }
+}
+
 }
 
 int main() {
@@ -562,5 +631,8 @@ int main() {
   RUN(given_growing_fold_accumulator_when_budget_exceeded_then_fails_and_releases_to_zero);
   RUN(given_growing_scan_accumulator_when_budget_exceeded_then_fails_and_releases_to_zero);
   RUN(given_byte_cap_budget_when_released_past_zero_then_clamps_to_zero);
+  RUN(given_pipe_exceeding_max_pipe_operators_when_lowered_then_refused);
+  RUN(given_prefix_cache_when_first_pipe_drops_then_cache_retains_pipe_preventing_aba);
+  RUN(given_deeply_nested_merge_tree_when_lowered_then_succeeds_iteratively);
   return check::finish("test_klisp_kflow");
 }
