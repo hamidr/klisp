@@ -24,3 +24,11 @@ cmake -S klisp-kflow -B klisp-kflow/build \
 cmake --build klisp-kflow/build
 ctest --test-dir klisp-kflow/build --output-on-failure
 ```
+
+## Example
+
+[examples/stream_app.cpp](examples/stream_app.cpp) runs a full end-to-end C++20
+stream host over `kflow::Runtime` (bounded `kflow::Channel` source, fused pure
+stages, async command enrichment, `fail`/`recover`, `scan` + `chunks`, fail-fast
+memory budget, and `timeout`) and is checked by `ctest` against
+[tests/stream_app.expected](tests/stream_app.expected).

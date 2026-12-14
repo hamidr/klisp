@@ -1,0 +1,5 @@
+1. async_order_total = 970
+2. valid = [20 40 60], recovered = []
+3. running_batches = [[10 30] [60 100]]
+4. budget_guard = MemoryExceeded, remaining_bytes = 0
+5. timeout_guard = Timeout
