@@ -4,6 +4,7 @@
 #include "klisp.hpp"
 #include "kflow/kflow.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -34,7 +35,7 @@ struct StageFailureError {
   ::klisp::Value value;
 };
 
-/// Resource, fuel, element, step, and cancellation limits for klisp pipe execution.
+/// Resource, fuel, element, step, operator, and cancellation limits for klisp pipe execution.
 struct PipeLimits {
   std::uint64_t per_element_fuel = KLISP_DEFAULT_FUEL;
   std::uint64_t max_total_fuel = KLISP_DEFAULT_FUEL * 16;
@@ -42,8 +43,24 @@ struct PipeLimits {
   std::optional<std::size_t> max_memory_bytes;
   std::shared_ptr<MemoryBudget> budget;
   std::size_t max_depth = KLISP_DEFAULT_MAX_DEPTH;
+  std::size_t max_pipe_operators = KLISP_DEFAULT_MAX_PIPE_OPERATORS;
   std::size_t max_steps_per_element = KLISP_DEFAULT_MAX_STEPS;
   CancelToken cancel;
+};
+
+/// How `drive()` handles infrastructure PipeErrors returned by pipe terminals.
+enum class PipeErrorPolicy {
+  /// Record PipeError as a string pipe error in the journal (default).
+  JournalError,
+  /// Abort driving immediately and return the PipeError.
+  FailFast,
+};
+
+/// Configuration for `drive()`.
+struct DriveOptions {
+  std::uint64_t step_fuel = KLISP_DEFAULT_FUEL;
+  std::size_t max_steps = KLISP_DEFAULT_MAX_STEPS;
+  PipeErrorPolicy pipe_error_policy = PipeErrorPolicy::JournalError;
 };
 
 /// Registry mapping Dialect::pipe_source names and Dialect::command names to host handlers.
@@ -178,13 +195,130 @@ class ByteCapBudget final : public MemoryBudget {
   }
 
   void release(std::size_t bytes) noexcept override {
-    used_.fetch_sub(bytes, std::memory_order_acq_rel);
+    std::size_t cur = used_.load(std::memory_order_relaxed);
+    for (;;) {
+      std::size_t next = cur > bytes ? cur - bytes : 0;
+      if (used_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                      std::memory_order_relaxed)) {
+        return;
+      }
+    }
   }
 
  private:
   std::size_t cap_;
   std::atomic<std::size_t> used_{0};
 };
+
+inline std::size_t value_heap_bytes(const ::klisp::Value &v) {
+  auto bytes = v.heap_bytes();
+  return bytes ? bytes.value() : sizeof(::klisp::Value);
+}
+
+inline std::size_t values_heap_bytes(const std::vector<::klisp::Value> &values) {
+  std::size_t total = 0;
+  for (const auto &v : values) {
+    std::size_t b = value_heap_bytes(v);
+    total = (total > SIZE_MAX - b) ? SIZE_MAX : (total + b);
+  }
+  return total;
+}
+
+class BudgetGuard {
+ public:
+  explicit BudgetGuard(std::shared_ptr<MemoryBudget> budget) : budget_(std::move(budget)) {}
+  BudgetGuard(const BudgetGuard &) = delete;
+  BudgetGuard &operator=(const BudgetGuard &) = delete;
+  BudgetGuard(BudgetGuard &&other) noexcept
+      : budget_(std::move(other.budget_)), charged_(other.charged_) {
+    other.charged_ = 0;
+  }
+  BudgetGuard &operator=(BudgetGuard &&other) noexcept {
+    if (this != &other) {
+      release_all();
+      budget_ = std::move(other.budget_);
+      charged_ = other.charged_;
+      other.charged_ = 0;
+    }
+    return *this;
+  }
+  ~BudgetGuard() { release_all(); }
+
+  Result<void, PipeError> charge(std::size_t bytes, const CancelToken &cancel) {
+    if (!budget_ || bytes == 0) {
+      return Result<void, PipeError>::ok();
+    }
+    if (charged_ > SIZE_MAX - bytes) {
+      cancel.cancel();
+      return Result<void, PipeError>::err(PipeError::memory_exceeded());
+    }
+    auto res = budget_->charge(bytes);
+    if (!res) {
+      cancel.cancel();
+      return Result<void, PipeError>::err(PipeError::memory_exceeded());
+    }
+    charged_ += bytes;
+    return Result<void, PipeError>::ok();
+  }
+
+  Result<void, PipeError> set_bytes(std::size_t target, const CancelToken &cancel) {
+    if (!budget_) {
+      return Result<void, PipeError>::ok();
+    }
+    if (target > charged_) {
+      return charge(target - charged_, cancel);
+    }
+    if (target < charged_) {
+      std::size_t delta = charged_ - target;
+      budget_->release(delta);
+      charged_ = target;
+    }
+    return Result<void, PipeError>::ok();
+  }
+
+  void release_all() noexcept {
+    if (budget_ && charged_ > 0) {
+      budget_->release(charged_);
+      charged_ = 0;
+    }
+  }
+
+ private:
+  std::shared_ptr<MemoryBudget> budget_;
+  std::size_t charged_ = 0;
+};
+
+struct ScanState {
+  ::klisp::Value acc;
+  BudgetGuard guard;
+  bool charged_init = false;
+
+  ScanState(::klisp::Value init, std::shared_ptr<MemoryBudget> budget)
+      : acc(std::move(init)), guard(std::move(budget)) {}
+};
+
+inline Result<std::shared_ptr<::klisp::Limits>, PipeError> build_klisp_limits(
+    std::uint64_t fuel, std::size_t max_depth, std::size_t max_pipe_operators,
+    std::size_t max_steps, const CancelToken &cancel,
+    const std::shared_ptr<MemoryBudget> &budget) {
+  auto kl = ::klisp::Limits::create();
+  if (!kl) {
+    return Result<std::shared_ptr<::klisp::Limits>, PipeError>::err(
+        PipeError::custom_message(std::string(kl.error().message())));
+  }
+  auto klimits = std::make_shared<::klisp::Limits>(std::move(kl).value());
+  (void)klimits->set_fuel(fuel);
+  (void)klimits->set_max_depth(max_depth);
+  (void)klimits->set_max_pipe_operators(max_pipe_operators);
+  (void)klimits->set_max_steps(max_steps);
+  (void)klimits->set_cancel([cancel]() { return cancel.is_cancelled(); });
+  if (budget) {
+    (void)klimits->set_budget(
+        [budget](std::size_t bytes) { return budget->charge(bytes).has_value(); },
+        [budget](std::size_t bytes) { budget->release(bytes); });
+  }
+  return Result<std::shared_ptr<::klisp::Limits>, PipeError>::ok(std::move(klimits));
+}
 
 class StreamBudgetState {
  public:
@@ -207,6 +341,21 @@ class StreamBudgetState {
       }
     }
     return budget_;
+  }
+
+  Result<std::shared_ptr<::klisp::Limits>, PipeError> element_limits(const PipeLimits &limits) {
+    auto budget = resolved_budget(limits);
+    std::lock_guard<std::mutex> lock(budget_mutex_);
+    if (!element_limits_) {
+      auto built = build_klisp_limits(limits.per_element_fuel, limits.max_depth,
+                                      limits.max_pipe_operators, limits.max_steps_per_element,
+                                      limits.cancel, budget);
+      if (!built) {
+        return built;
+      }
+      element_limits_ = std::move(built).value();
+    }
+    return Result<std::shared_ptr<::klisp::Limits>, PipeError>::ok(element_limits_);
   }
 
   Result<void, PipeError> check_cancel(const PipeLimits &limits) const {
@@ -246,6 +395,7 @@ class StreamBudgetState {
   std::mutex budget_mutex_;
   bool budget_initialized_ = false;
   std::shared_ptr<MemoryBudget> budget_;
+  std::shared_ptr<::klisp::Limits> element_limits_;
 };
 
 inline PipeError klisp_error_to_pipe_error(const ::klisp::Error &err, const PipeLimits &limits) {
@@ -273,27 +423,6 @@ inline PipeError klisp_error_to_pipe_error(const ::klisp::Error &err, const Pipe
   }
 }
 
-inline Result<::klisp::Limits, PipeError> make_klisp_limits(
-    const PipeLimits &limits, const std::shared_ptr<StreamBudgetState> &state) {
-  auto kl = ::klisp::Limits::create();
-  if (!kl) {
-    return Result<::klisp::Limits, PipeError>::err(
-        PipeError::custom_message(std::string(kl.error().message())));
-  }
-  auto klimits = std::move(kl).value();
-  (void)klimits.set_fuel(limits.per_element_fuel);
-  (void)klimits.set_max_depth(limits.max_depth);
-  (void)klimits.set_max_steps(limits.max_steps_per_element);
-  auto cancel = limits.cancel;
-  (void)klimits.set_cancel([cancel]() { return cancel.is_cancelled(); });
-  if (auto budget = state->resolved_budget(limits)) {
-    (void)klimits.set_budget(
-        [budget](std::size_t bytes) { return budget->charge(bytes).has_value(); },
-        [budget](std::size_t bytes) { budget->release(bytes); });
-  }
-  return Result<::klisp::Limits, PipeError>::ok(std::move(klimits));
-}
-
 inline Result<::klisp::Value, PipeError> eval_pure_func(
     const ::klisp::CompiledFn &owner, const ::klisp::Func &fn, const std::vector<::klisp::Value> &args,
     const PipeLimits &limits, const std::shared_ptr<StreamBudgetState> &state) {
@@ -306,11 +435,11 @@ inline Result<::klisp::Value, PipeError> eval_pure_func(
   if (!ok) {
     return Result<::klisp::Value, PipeError>::err(std::move(ok).error());
   }
-  auto klimits = make_klisp_limits(limits, state);
+  auto klimits = state->element_limits(limits);
   if (!klimits) {
     return Result<::klisp::Value, PipeError>::err(std::move(klimits).error());
   }
-  auto outcome = owner.apply_func(fn, args, klimits.value());
+  auto outcome = owner.apply_func(fn, args, *klimits.value());
   auto charged = state->charge_fuel(outcome.fuel_used, limits);
   if (!charged) {
     return Result<::klisp::Value, PipeError>::err(std::move(charged).error());
@@ -337,6 +466,7 @@ inline Task<Result<::klisp::Value, PipeError>> eval_io_func(
         PipeError::custom_message(std::string(j_res.error().message())));
   }
   auto sub_journal = std::move(j_res).value();
+  BudgetGuard journal_guard(state->resolved_budget(limits));
   std::uint64_t elem_fuel_spent = 0;
 
   for (;;) {
@@ -349,11 +479,11 @@ inline Task<Result<::klisp::Value, PipeError>> eval_io_func(
     if (!ok) {
       co_return Result<::klisp::Value, PipeError>::err(std::move(ok).error());
     }
-    auto klimits = make_klisp_limits(limits, state);
+    auto klimits = state->element_limits(limits);
     if (!klimits) {
       co_return Result<::klisp::Value, PipeError>::err(std::move(klimits).error());
     }
-    auto outcome = owner.step_func(fn, args, sub_journal, klimits.value(), elem_fuel_spent);
+    auto outcome = owner.step_func(fn, args, sub_journal, *klimits.value(), elem_fuel_spent);
     elem_fuel_spent += outcome.fuel_used;
     auto charged = state->charge_fuel(outcome.fuel_used, limits);
     if (!charged) {
@@ -376,12 +506,24 @@ inline Task<Result<::klisp::Value, PipeError>> eval_io_func(
       }
       auto cmd_res = co_await (*handler)(cmd.args);
       if (cmd_res) {
+        std::size_t entry_bytes =
+            cmd.name.size() + values_heap_bytes(cmd.args) + value_heap_bytes(cmd_res.value());
+        auto jc = journal_guard.charge(entry_bytes, limits.cancel);
+        if (!jc) {
+          co_return Result<::klisp::Value, PipeError>::err(std::move(jc).error());
+        }
         auto pushed = sub_journal.push(cmd.name, cmd.args, cmd_res.value());
         if (!pushed) {
           co_return Result<::klisp::Value, PipeError>::err(
               PipeError::custom_message(std::string(pushed.error().message())));
         }
       } else {
+        std::size_t entry_bytes =
+            cmd.name.size() + values_heap_bytes(cmd.args) + cmd_res.error().size();
+        auto jc = journal_guard.charge(entry_bytes, limits.cancel);
+        if (!jc) {
+          co_return Result<::klisp::Value, PipeError>::err(std::move(jc).error());
+        }
         auto pushed = sub_journal.push_error(cmd.name, cmd.args, cmd_res.error());
         if (!pushed) {
           co_return Result<::klisp::Value, PipeError>::err(
@@ -394,6 +536,10 @@ inline Task<Result<::klisp::Value, PipeError>> eval_io_func(
       auto nested_res =
           co_await run_terminal_with_state(owner, step.pipe->terminal, registry, limits, state);
       if (nested_res) {
+        auto jc = journal_guard.charge(value_heap_bytes(nested_res.value()), limits.cancel);
+        if (!jc) {
+          co_return Result<::klisp::Value, PipeError>::err(std::move(jc).error());
+        }
         auto pushed = sub_journal.push_pipe(step.pipe->terminal, nested_res.value());
         if (!pushed) {
           co_return Result<::klisp::Value, PipeError>::err(
@@ -401,6 +547,12 @@ inline Task<Result<::klisp::Value, PipeError>> eval_io_func(
         }
       } else {
         const auto *stage_fail = nested_res.error().downcast_ref<StageFailureError>();
+        std::size_t entry_bytes = stage_fail != nullptr ? value_heap_bytes(stage_fail->value)
+                                                        : nested_res.error().message().size();
+        auto jc = journal_guard.charge(entry_bytes, limits.cancel);
+        if (!jc) {
+          co_return Result<::klisp::Value, PipeError>::err(std::move(jc).error());
+        }
         ::klisp::result<void> pushed =
             stage_fail != nullptr
                 ? sub_journal.push_pipe_failed(step.pipe->terminal, stage_fail->value)
@@ -417,6 +569,48 @@ inline Task<Result<::klisp::Value, PipeError>> eval_io_func(
   }
 }
 
+class FromListPull final : public PullOperator<::klisp::Value> {
+ public:
+  FromListPull(::klisp::Pipe kpipe, std::size_t len, PipeLimits limits,
+               std::shared_ptr<StreamBudgetState> state)
+      : kpipe_(std::move(kpipe)), len_(len), limits_(std::move(limits)), state_(std::move(state)) {}
+
+  Task<Result<std::optional<std::vector<::klisp::Value>>, PipeError>> next_chunk() override {
+    auto ok = state_->check_cancel(limits_);
+    if (!ok) {
+      co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
+          std::move(ok).error());
+    }
+    if (pos_ >= len_) {
+      co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(std::nullopt);
+    }
+    std::size_t take_n = std::min<std::size_t>(64, len_ - pos_);
+    std::vector<::klisp::Value> chunk;
+    chunk.reserve(take_n);
+    for (std::size_t i = 0; i < take_n; ++i) {
+      auto ch = state_->charge_element(limits_);
+      if (!ch) {
+        co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
+            std::move(ch).error());
+      }
+      auto item = kpipe_.head_list_item(pos_++);
+      if (!item) {
+        co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
+            PipeError::custom_message(std::string(item.error().message())));
+      }
+      chunk.push_back(std::move(item).value());
+    }
+    co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(std::move(chunk));
+  }
+
+ private:
+  ::klisp::Pipe kpipe_;
+  std::size_t len_;
+  std::size_t pos_ = 0;
+  PipeLimits limits_;
+  std::shared_ptr<StreamBudgetState> state_;
+};
+
 class IteratePull final : public PullOperator<::klisp::Value> {
  public:
   IteratePull(::klisp::CompiledFn owner, std::shared_ptr<const PipeRegistry> registry,
@@ -428,7 +622,8 @@ class IteratePull final : public PullOperator<::klisp::Value> {
         step_(std::move(step)),
         effectful_(effectful),
         limits_(std::move(limits)),
-        state_(std::move(state)) {}
+        state_(std::move(state)),
+        guard_(state_->resolved_budget(limits_)) {}
 
   Task<Result<std::optional<std::vector<::klisp::Value>>, PipeError>> next_chunk() override {
     auto ok = state_->check_cancel(limits_);
@@ -437,6 +632,7 @@ class IteratePull final : public PullOperator<::klisp::Value> {
           std::move(ok).error());
     }
     if (!current_.has_value()) {
+      guard_.release_all();
       co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(std::nullopt);
     }
     auto ch = state_->charge_element(limits_);
@@ -446,6 +642,11 @@ class IteratePull final : public PullOperator<::klisp::Value> {
     }
     if (!emitted_first_) {
       emitted_first_ = true;
+      auto bc = guard_.set_bytes(value_heap_bytes(*current_), limits_.cancel);
+      if (!bc) {
+        co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
+            std::move(bc).error());
+      }
       co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(
           std::vector<::klisp::Value>{*current_});
     }
@@ -456,10 +657,16 @@ class IteratePull final : public PullOperator<::klisp::Value> {
                                             state_)
                     : eval_pure_func(owner_, step_, {std::move(cur)}, limits_, state_);
     if (!next) {
+      guard_.release_all();
       co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
           std::move(next).error());
     }
     ::klisp::Value out = next.value();
+    auto bc = guard_.set_bytes(value_heap_bytes(out), limits_.cancel);
+    if (!bc) {
+      co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
+          std::move(bc).error());
+    }
     current_.emplace(std::move(next).value());
     co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(
         std::vector<::klisp::Value>{std::move(out)});
@@ -474,6 +681,7 @@ class IteratePull final : public PullOperator<::klisp::Value> {
   bool emitted_first_ = false;
   PipeLimits limits_;
   std::shared_ptr<StreamBudgetState> state_;
+  BudgetGuard guard_;
 };
 
 class UnfoldPull final : public PullOperator<::klisp::Value> {
@@ -487,7 +695,8 @@ class UnfoldPull final : public PullOperator<::klisp::Value> {
         step_(std::move(step)),
         effectful_(effectful),
         limits_(std::move(limits)),
-        state_(std::move(state)) {}
+        state_(std::move(state)),
+        guard_(state_->resolved_budget(limits_)) {}
 
   Task<Result<std::optional<std::vector<::klisp::Value>>, PipeError>> next_chunk() override {
     auto ok = state_->check_cancel(limits_);
@@ -496,6 +705,7 @@ class UnfoldPull final : public PullOperator<::klisp::Value> {
           std::move(ok).error());
     }
     if (!seed_.has_value()) {
+      guard_.release_all();
       co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(std::nullopt);
     }
     ::klisp::Value cur = std::move(*seed_);
@@ -511,11 +721,13 @@ class UnfoldPull final : public PullOperator<::klisp::Value> {
                      ? co_await eval_io_func(owner_, step_, {cur}, registry_, limits_, state_)
                      : eval_pure_func(owner_, step_, {cur}, limits_, state_);
       if (!out) {
+        guard_.release_all();
         co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
             std::move(out).error());
       }
       auto is_some = out.value().is_some();
       if (!is_some) {
+        guard_.release_all();
         co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
             PipeError::custom_message("pipe/unfold step must return option"));
       }
@@ -525,17 +737,20 @@ class UnfoldPull final : public PullOperator<::klisp::Value> {
       }
       auto pair = out.value().some_value();
       if (!pair) {
+        guard_.release_all();
         co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
             PipeError::custom_message("pipe/unfold step missing tuple"));
       }
       auto item0 = pair.value().item(0);
       auto item1 = pair.value().item(1);
       if (!item0 || !item1) {
+        guard_.release_all();
         co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
             PipeError::custom_message("pipe/unfold step must return 2-tuple"));
       }
       auto ch = state_->charge_element(limits_);
       if (!ch) {
+        guard_.release_all();
         co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
             std::move(ch).error());
       }
@@ -543,7 +758,14 @@ class UnfoldPull final : public PullOperator<::klisp::Value> {
       cur = std::move(item1).value();
     }
     if (!ended) {
+      auto bc = guard_.set_bytes(value_heap_bytes(cur), limits_.cancel);
+      if (!bc) {
+        co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::err(
+            std::move(bc).error());
+      }
       seed_.emplace(std::move(cur));
+    } else {
+      guard_.release_all();
     }
     if (chunk.empty()) {
       co_return Result<std::optional<std::vector<::klisp::Value>>, PipeError>::ok(std::nullopt);
@@ -559,6 +781,7 @@ class UnfoldPull final : public PullOperator<::klisp::Value> {
   bool effectful_;
   PipeLimits limits_;
   std::shared_ptr<StreamBudgetState> state_;
+  BudgetGuard guard_;
 };
 
 inline std::shared_ptr<MemoryContext> make_memory_context(std::shared_ptr<MemoryBudget> budget) {
@@ -769,24 +992,10 @@ inline Result<Pipe<::klisp::Value>, PipeError> lower_pipe_with_state(
         return Result<Pipe<::klisp::Value>, PipeError>::err(
             PipeError::custom_message(std::string(len.error().message())));
       }
-      std::vector<::klisp::Value> items;
-      items.reserve(len.value());
-      for (std::size_t i = 0; i < len.value(); ++i) {
-        auto item = kpipe.head_list_item(i);
-        if (!item) {
-          return Result<Pipe<::klisp::Value>, PipeError>::err(
-              PipeError::custom_message(std::string(item.error().message())));
-        }
-        items.push_back(std::move(item).value());
-      }
-      stream = Pipe<::klisp::Value>::from_vec(std::move(items))
-                   .try_map([limits, state](::klisp::Value v) -> Result<::klisp::Value, PipeError> {
-                     auto ch = state->charge_element(limits);
-                     if (!ch) {
-                       return Result<::klisp::Value, PipeError>::err(std::move(ch).error());
-                     }
-                     return Result<::klisp::Value, PipeError>::ok(std::move(v));
-                   });
+      std::size_t total = len.value();
+      stream = Pipe<::klisp::Value>::from_pull([kpipe, total, limits, state]() {
+        return std::make_unique<FromListPull>(kpipe, total, limits, state);
+      });
       break;
     }
     case ::klisp::PipeHeadKind::Iterate: {
@@ -1112,27 +1321,47 @@ inline Result<Pipe<::klisp::Value>, PipeError> lower_pipe_with_state(
         auto f = std::move(fn).value();
         auto eff = owner.func_has_effects(f);
         bool is_eff = eff ? eff.value() : false;
+        auto scan_state =
+            std::make_shared<ScanState>(std::move(init).value(), state->resolved_budget(limits));
         stream = stream.eval_scan(
-            std::move(init).value(),
-            [owner, f, is_eff, registry, limits, state](::klisp::Value acc, ::klisp::Value item)
-                -> Task<Result<std::pair<::klisp::Value, ::klisp::Value>, PipeError>> {
-              return [](::klisp::CompiledFn ow, ::klisp::Func func, bool effectful, ::klisp::Value a,
-                        ::klisp::Value v, std::shared_ptr<const PipeRegistry> reg, PipeLimits lim,
+            std::move(scan_state),
+            [owner, f, is_eff, registry, limits, state](std::shared_ptr<ScanState> st_acc,
+                                                        ::klisp::Value item)
+                -> Task<Result<std::pair<std::shared_ptr<ScanState>, ::klisp::Value>, PipeError>> {
+              return [](::klisp::CompiledFn ow, ::klisp::Func func, bool effectful,
+                        std::shared_ptr<ScanState> acc_box, ::klisp::Value v,
+                        std::shared_ptr<const PipeRegistry> reg, PipeLimits lim,
                         std::shared_ptr<StreamBudgetState> st)
-                         -> Task<Result<std::pair<::klisp::Value, ::klisp::Value>, PipeError>> {
+                         -> Task<Result<std::pair<std::shared_ptr<ScanState>, ::klisp::Value>,
+                                        PipeError>> {
+                if (!acc_box->charged_init) {
+                  acc_box->charged_init = true;
+                  auto bc = acc_box->guard.set_bytes(value_heap_bytes(acc_box->acc), lim.cancel);
+                  if (!bc) {
+                    co_return Result<std::pair<std::shared_ptr<ScanState>, ::klisp::Value>,
+                                     PipeError>::err(std::move(bc).error());
+                  }
+                }
                 auto out =
                     effectful
-                        ? co_await eval_io_func(ow, func, {std::move(a), std::move(v)}, reg, lim,
+                        ? co_await eval_io_func(ow, func, {acc_box->acc, std::move(v)}, reg, lim,
                                                 st)
-                        : eval_pure_func(ow, func, {std::move(a), std::move(v)}, lim, st);
+                        : eval_pure_func(ow, func, {acc_box->acc, std::move(v)}, lim, st);
                 if (!out) {
-                  co_return Result<std::pair<::klisp::Value, ::klisp::Value>, PipeError>::err(
-                      std::move(out).error());
+                  acc_box->guard.release_all();
+                  co_return Result<std::pair<std::shared_ptr<ScanState>, ::klisp::Value>,
+                                   PipeError>::err(std::move(out).error());
                 }
                 ::klisp::Value next = std::move(out).value();
-                co_return Result<std::pair<::klisp::Value, ::klisp::Value>, PipeError>::ok(
-                    std::make_pair(next, next));
-              }(owner, f, is_eff, std::move(acc), std::move(item), registry, limits, state);
+                auto bc = acc_box->guard.set_bytes(value_heap_bytes(next), lim.cancel);
+                if (!bc) {
+                  co_return Result<std::pair<std::shared_ptr<ScanState>, ::klisp::Value>,
+                                   PipeError>::err(std::move(bc).error());
+                }
+                acc_box->acc = next;
+                co_return Result<std::pair<std::shared_ptr<ScanState>, ::klisp::Value>,
+                                 PipeError>::ok(std::make_pair(std::move(acc_box), std::move(next)));
+              }(owner, f, is_eff, std::move(st_acc), std::move(item), registry, limits, state);
             });
         break;
       }
@@ -1353,20 +1582,38 @@ inline Task<Result<::klisp::Value, PipeError>> run_terminal_with_state(
       auto f = std::move(fn).value();
       auto eff = owner.func_has_effects(f);
       bool is_eff = eff ? eff.value() : false;
-      co_return co_await stream.eval_fold(
-          std::move(init).value(),
-          [owner, f, is_eff, registry, limits, state](::klisp::Value acc, ::klisp::Value item)
+      auto fold_guard = std::make_shared<BudgetGuard>(state->resolved_budget(limits));
+      ::klisp::Value init_val = std::move(init).value();
+      auto init_bc = fold_guard->set_bytes(value_heap_bytes(init_val), limits.cancel);
+      if (!init_bc) {
+        co_return Result<::klisp::Value, PipeError>::err(std::move(init_bc).error());
+      }
+      auto res = co_await stream.eval_fold(
+          std::move(init_val),
+          [owner, f, is_eff, registry, limits, state, fold_guard](::klisp::Value acc,
+                                                                  ::klisp::Value item)
               -> Task<Result<::klisp::Value, PipeError>> {
-            if (is_eff) {
-              return eval_io_func(owner, f, {std::move(acc), std::move(item)}, registry, limits,
-                                  state);
-            }
-            return [](::klisp::CompiledFn ow, ::klisp::Func func, ::klisp::Value a, ::klisp::Value v,
-                      PipeLimits lim,
-                      std::shared_ptr<StreamBudgetState> st) -> Task<Result<::klisp::Value, PipeError>> {
-              co_return eval_pure_func(ow, func, {std::move(a), std::move(v)}, lim, st);
-            }(owner, f, std::move(acc), std::move(item), limits, state);
+            return [](::klisp::CompiledFn ow, ::klisp::Func func, bool effectful, ::klisp::Value a,
+                      ::klisp::Value v, std::shared_ptr<const PipeRegistry> reg, PipeLimits lim,
+                      std::shared_ptr<StreamBudgetState> st,
+                      std::shared_ptr<BudgetGuard> fg) -> Task<Result<::klisp::Value, PipeError>> {
+              auto out = effectful ? co_await eval_io_func(ow, func, {std::move(a), std::move(v)},
+                                                           reg, lim, st)
+                                   : eval_pure_func(ow, func, {std::move(a), std::move(v)}, lim, st);
+              if (!out) {
+                fg->release_all();
+                co_return Result<::klisp::Value, PipeError>::err(std::move(out).error());
+              }
+              auto bc = fg->set_bytes(value_heap_bytes(out.value()), lim.cancel);
+              if (!bc) {
+                co_return Result<::klisp::Value, PipeError>::err(std::move(bc).error());
+              }
+              co_return Result<::klisp::Value, PipeError>::ok(std::move(out).value());
+            }(owner, f, is_eff, std::move(acc), std::move(item), registry, limits, state,
+              fold_guard);
           });
+      fold_guard->release_all();
+      co_return res;
     }
     case ::klisp::PipeTerminalKind::ForEach: {
       auto fn = terminal.func();
@@ -1447,24 +1694,39 @@ inline Task<Result<::klisp::Value, PipeError>> run_terminal(::klisp::CompiledFn 
 inline Task<Result<::klisp::Value, PipeError>> drive(::klisp::CompiledFn fn,
                                                    std::vector<::klisp::Value> args,
                                                    PipeRegistry registry,
-                                                   PipeLimits limits = {}) {
+                                                   PipeLimits limits = {},
+                                                   DriveOptions options = {}) {
   auto reg = std::make_shared<PipeRegistry>(std::move(registry));
+  auto state = std::make_shared<detail::StreamBudgetState>();
+  auto ok = state->check_cancel(limits);
+  if (!ok) {
+    co_return Result<::klisp::Value, PipeError>::err(std::move(ok).error());
+  }
   auto j_res = ::klisp::Journal::create();
   if (!j_res) {
     co_return Result<::klisp::Value, PipeError>::err(
         PipeError::custom_message(std::string(j_res.error().message())));
   }
   auto journal = std::move(j_res).value();
+  auto step_limits = detail::build_klisp_limits(
+      options.step_fuel, limits.max_depth, limits.max_pipe_operators, options.max_steps,
+      limits.cancel, state->resolved_budget(limits));
+  if (!step_limits) {
+    co_return Result<::klisp::Value, PipeError>::err(std::move(step_limits).error());
+  }
   std::uint64_t fuel_spent = 0;
 
   for (;;) {
-    auto state = std::make_shared<detail::StreamBudgetState>();
-    auto klimits = detail::make_klisp_limits(limits, state);
-    if (!klimits) {
-      co_return Result<::klisp::Value, PipeError>::err(std::move(klimits).error());
+    auto cancel_ok = state->check_cancel(limits);
+    if (!cancel_ok) {
+      co_return Result<::klisp::Value, PipeError>::err(std::move(cancel_ok).error());
     }
-    auto outcome = fn.step(args, journal, klimits.value(), fuel_spent);
+    auto outcome = fn.step(args, journal, *step_limits.value(), fuel_spent);
     fuel_spent += outcome.fuel_used;
+    auto fuel_ok = state->charge_fuel(outcome.fuel_used, limits);
+    if (!fuel_ok) {
+      co_return Result<::klisp::Value, PipeError>::err(std::move(fuel_ok).error());
+    }
     if (!outcome.result) {
       co_return Result<::klisp::Value, PipeError>::err(
           detail::klisp_error_to_pipe_error(outcome.result.error(), limits));
@@ -1474,6 +1736,10 @@ inline Task<Result<::klisp::Value, PipeError>> drive(::klisp::CompiledFn fn,
       co_return Result<::klisp::Value, PipeError>::ok(std::move(*step.value));
     }
     if (step.kind == ::klisp::StepKind::Command && step.command) {
+      auto cmd_cancel = state->check_cancel(limits);
+      if (!cmd_cancel) {
+        co_return Result<::klisp::Value, PipeError>::err(std::move(cmd_cancel).error());
+      }
       const auto &cmd = step.command->command;
       auto handler = reg->find_command(cmd.name);
       if (!handler) {
@@ -1497,9 +1763,8 @@ inline Task<Result<::klisp::Value, PipeError>> drive(::klisp::CompiledFn fn,
       continue;
     }
     if (step.kind == ::klisp::StepKind::Pipe && step.pipe) {
-      auto pipe_state = std::make_shared<detail::StreamBudgetState>();
-      auto pipe_res = co_await detail::run_terminal_with_state(fn, step.pipe->terminal, reg, limits,
-                                                               pipe_state);
+      auto pipe_res =
+          co_await detail::run_terminal_with_state(fn, step.pipe->terminal, reg, limits, state);
       if (pipe_res) {
         auto pushed = journal.push_pipe(step.pipe->terminal, pipe_res.value());
         if (!pushed) {
@@ -1508,6 +1773,9 @@ inline Task<Result<::klisp::Value, PipeError>> drive(::klisp::CompiledFn fn,
         }
       } else {
         const auto *stage_fail = pipe_res.error().downcast_ref<StageFailureError>();
+        if (stage_fail == nullptr && options.pipe_error_policy == PipeErrorPolicy::FailFast) {
+          co_return Result<::klisp::Value, PipeError>::err(std::move(pipe_res).error());
+        }
         ::klisp::result<void> pushed =
             stage_fail != nullptr
                 ? journal.push_pipe_failed(step.pipe->terminal, stage_fail->value)

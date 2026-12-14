@@ -369,6 +369,178 @@ void given_value_heap_budget_when_collect_exceeds_cap_then_fails_and_releases_to
   CHECK(budget->used() == 0);
 }
 
+class TrackingBudget final : public kflow::MemoryBudget {
+ public:
+  explicit TrackingBudget(std::size_t cap) : cap_(cap) {}
+  kflow::Result<void, kflow::MemoryExceeded> charge(std::size_t bytes) override {
+    std::size_t cur = used_.load(std::memory_order_relaxed);
+    for (;;) {
+      if (bytes > cap_ || cur > cap_ - bytes) {
+        return kflow::Result<void, kflow::MemoryExceeded>::err(kflow::MemoryExceeded{});
+      }
+      if (used_.compare_exchange_weak(cur, cur + bytes, std::memory_order_acq_rel,
+                                      std::memory_order_relaxed)) {
+        std::size_t next = cur + bytes;
+        std::size_t prev_peak = peak_.load(std::memory_order_relaxed);
+        while (next > prev_peak &&
+               !peak_.compare_exchange_weak(prev_peak, next, std::memory_order_acq_rel,
+                                            std::memory_order_relaxed)) {
+        }
+        return kflow::Result<void, kflow::MemoryExceeded>::ok();
+      }
+    }
+  }
+  void release(std::size_t bytes) noexcept override {
+    std::size_t cur = used_.load(std::memory_order_relaxed);
+    for (;;) {
+      std::size_t next = cur > bytes ? cur - bytes : 0;
+      if (used_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
+                                      std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+  std::size_t used() const noexcept { return used_.load(std::memory_order_acquire); }
+  std::size_t peak() const noexcept { return peak_.load(std::memory_order_acquire); }
+
+ private:
+  std::size_t cap_;
+  std::atomic<std::size_t> used_{0};
+  std::atomic<std::size_t> peak_{0};
+};
+
+void given_precancelled_token_when_drive_runs_then_aborts_before_step_with_cancelled() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(klisp::declare_with(dialect, "cmd_once", "(fn [] (enrich 1))"), "cmd_once");
+  auto invoked = std::make_shared<std::atomic<int>>(0);
+  klisp_kflow::PipeRegistry registry;
+  registry.register_command(
+      "enrich",
+      [invoked](std::vector<klisp::Value>) -> kflow::Task<kflow::Result<klisp::Value, std::string>> {
+        invoked->fetch_add(1, std::memory_order_relaxed);
+        co_return kflow::Result<klisp::Value, std::string>::ok(make_int(1));
+      });
+  klisp_kflow::PipeLimits limits;
+  limits.cancel.cancel();
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits));
+  CHECK(!res.has_value());
+  if (!res.has_value()) {
+    CHECK(res.error().kind() == kflow::PipeErrorKind::Cancelled);
+  }
+  CHECK(invoked->load(std::memory_order_relaxed) == 0);
+}
+
+void given_fail_fast_policy_when_pipe_exceeds_memory_then_drive_returns_memory_exceeded() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "recover_mem",
+          "(fn [] "
+          "  (recover "
+          "    (pipe/collect (pipe/from-list [\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" \"cccccccccccccccccccccccccccccccc\"])) "
+          "    err []))"),
+      "recover_mem");
+  auto budget = std::make_shared<TrackingBudget>(64);
+  klisp_kflow::PipeRegistry registry;
+  klisp_kflow::PipeLimits limits;
+  limits.budget = budget;
+  klisp_kflow::DriveOptions opts;
+  opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits, opts));
+  CHECK(!res.has_value());
+  if (!res.has_value()) {
+    CHECK(res.error().kind() == kflow::PipeErrorKind::MemoryExceeded);
+  }
+  CHECK(budget->used() == 0);
+}
+
+void given_multiple_pipes_in_drive_when_total_fuel_exceeded_then_second_pipe_fails() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "two_pipes",
+          "(fn [] "
+          "  (let [a (pipe/count (pipe/map (pipe/from-list [1 2 3 4 5]) (fn [x] (+ x 1)))) "
+          "        b (pipe/count (pipe/map (pipe/from-list [1 2 3 4 5]) (fn [x] (+ x 2))))] "
+          "    (+ a b)))"),
+      "two_pipes");
+  klisp_kflow::PipeRegistry registry;
+  klisp_kflow::PipeLimits limits;
+  limits.per_element_fuel = 1000;
+  limits.max_total_fuel = 25;
+  klisp_kflow::DriveOptions opts;
+  opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits, opts));
+  CHECK(!res.has_value());
+}
+
+void given_growing_fold_accumulator_when_budget_exceeded_then_fails_and_releases_to_zero() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "grow_fold",
+          "(fn [] "
+          "  (pipe/fold (pipe/from-list [\"aaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbb\" \"cccccccccccccccc\" \"dddddddddddddddd\" \"eeeeeeeeeeeeeeee\"]) "
+          "             [] "
+          "             (fn [acc x] (cons x acc))))"),
+      "grow_fold");
+  auto budget = std::make_shared<TrackingBudget>(96);
+  klisp_kflow::PipeRegistry registry;
+  klisp_kflow::PipeLimits limits;
+  limits.budget = budget;
+  klisp_kflow::DriveOptions opts;
+  opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits, opts));
+  CHECK(!res.has_value());
+  if (!res.has_value()) {
+    CHECK(res.error().kind() == kflow::PipeErrorKind::MemoryExceeded);
+  }
+  CHECK(budget->peak() > 0);
+  CHECK(budget->used() == 0);
+}
+
+void given_growing_scan_accumulator_when_budget_exceeded_then_fails_and_releases_to_zero() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "grow_scan",
+          "(fn [] "
+          "  (pipe/count (pipe/scan (pipe/from-list [\"aaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbb\" \"cccccccccccccccc\" \"dddddddddddddddd\" \"eeeeeeeeeeeeeeee\"]) "
+          "                         [] "
+          "                         (fn [acc x] (cons x acc)))))"),
+      "grow_scan");
+  auto budget = std::make_shared<TrackingBudget>(96);
+  klisp_kflow::PipeRegistry registry;
+  klisp_kflow::PipeLimits limits;
+  limits.budget = budget;
+  klisp_kflow::DriveOptions opts;
+  opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits, opts));
+  CHECK(!res.has_value());
+  if (!res.has_value()) {
+    CHECK(res.error().kind() == kflow::PipeErrorKind::MemoryExceeded);
+  }
+  CHECK(budget->peak() > 0);
+  CHECK(budget->used() == 0);
+}
+
+void given_byte_cap_budget_when_released_past_zero_then_clamps_to_zero() {
+  klisp_kflow::detail::ByteCapBudget cap(100);
+  CHECK(cap.charge(40).has_value());
+  cap.release(80);
+  CHECK(cap.charge(100).has_value());
+}
+
 }
 
 int main() {
@@ -384,5 +556,11 @@ int main() {
   RUN(given_pure_stage_chain_when_planned_then_fuses_into_single_op_and_splits_on_effects);
   RUN(given_branched_pipe_with_shared_prefix_when_planned_then_reuses_fused_segment);
   RUN(given_value_heap_budget_when_collect_exceeds_cap_then_fails_and_releases_to_zero);
+  RUN(given_precancelled_token_when_drive_runs_then_aborts_before_step_with_cancelled);
+  RUN(given_fail_fast_policy_when_pipe_exceeds_memory_then_drive_returns_memory_exceeded);
+  RUN(given_multiple_pipes_in_drive_when_total_fuel_exceeded_then_second_pipe_fails);
+  RUN(given_growing_fold_accumulator_when_budget_exceeded_then_fails_and_releases_to_zero);
+  RUN(given_growing_scan_accumulator_when_budget_exceeded_then_fails_and_releases_to_zero);
+  RUN(given_byte_cap_budget_when_released_past_zero_then_clamps_to_zero);
   return check::finish("test_klisp_kflow");
 }
