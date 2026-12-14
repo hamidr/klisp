@@ -113,9 +113,10 @@ pub use journal::{
     klisp_journal_push_pipe, klisp_journal_push_pipe_error, klisp_journal_push_pipe_failed,
 };
 pub use limits::{
-    KLISP_DEFAULT_FUEL, KLISP_DEFAULT_MAX_DEPTH, klisp_budget_charge_fn, klisp_budget_release_fn,
-    klisp_cancel_fn, klisp_limits, klisp_limits_free, klisp_limits_new, klisp_limits_set_budget,
-    klisp_limits_set_cancel, klisp_limits_set_fuel, klisp_limits_set_max_depth,
+    KLISP_DEFAULT_FUEL, KLISP_DEFAULT_MAX_DEPTH, KLISP_DEFAULT_MAX_PIPE_OPERATORS,
+    klisp_budget_charge_fn, klisp_budget_release_fn, klisp_cancel_fn, klisp_limits,
+    klisp_limits_free, klisp_limits_new, klisp_limits_set_budget, klisp_limits_set_cancel,
+    klisp_limits_set_fuel, klisp_limits_set_max_depth, klisp_limits_set_max_pipe_operators,
     klisp_limits_set_memory_cap,
 };
 pub use limits::{KLISP_DEFAULT_MAX_STEPS, klisp_limits_set_max_steps};
@@ -145,16 +146,16 @@ pub use pipe::{
     KLISP_PIPE_TERMINAL_KIND_COUNT, KLISP_PIPE_TERMINAL_KIND_FIRST, KLISP_PIPE_TERMINAL_KIND_FOLD,
     KLISP_PIPE_TERMINAL_KIND_FOR_EACH, KLISP_PIPE_TERMINAL_KIND_INVALID,
     KLISP_PIPE_TERMINAL_KIND_UNKNOWN, klisp_func, klisp_func_clone, klisp_func_free, klisp_pipe,
-    klisp_pipe_clone, klisp_pipe_free, klisp_pipe_get_head_func, klisp_pipe_get_head_input,
-    klisp_pipe_get_head_input_count, klisp_pipe_get_head_kind, klisp_pipe_get_head_list_item,
-    klisp_pipe_get_head_list_length, klisp_pipe_get_head_source_arg,
+    klisp_pipe_check_operator_limit, klisp_pipe_clone, klisp_pipe_free, klisp_pipe_get_head_func,
+    klisp_pipe_get_head_input, klisp_pipe_get_head_input_count, klisp_pipe_get_head_kind,
+    klisp_pipe_get_head_list_item, klisp_pipe_get_head_list_length, klisp_pipe_get_head_source_arg,
     klisp_pipe_get_head_source_arg_count, klisp_pipe_get_head_source_name,
     klisp_pipe_get_head_value, klisp_pipe_get_stage_count, klisp_pipe_get_stage_func,
     klisp_pipe_get_stage_init, klisp_pipe_get_stage_int, klisp_pipe_get_stage_kind,
-    klisp_pipe_get_stage_timeout_ms, klisp_pipe_head_kind, klisp_pipe_stage_kind,
-    klisp_pipe_terminal, klisp_pipe_terminal_clone, klisp_pipe_terminal_free,
-    klisp_pipe_terminal_get_func, klisp_pipe_terminal_get_init, klisp_pipe_terminal_get_kind,
-    klisp_pipe_terminal_get_pipe, klisp_pipe_terminal_kind,
+    klisp_pipe_get_stage_prefix_id, klisp_pipe_get_stage_timeout_ms, klisp_pipe_head_kind,
+    klisp_pipe_stage_kind, klisp_pipe_terminal, klisp_pipe_terminal_clone,
+    klisp_pipe_terminal_free, klisp_pipe_terminal_get_func, klisp_pipe_terminal_get_init,
+    klisp_pipe_terminal_get_kind, klisp_pipe_terminal_get_pipe, klisp_pipe_terminal_kind,
 };
 pub use pipe_exec::{
     klisp_compiled_fn_apply_func, klisp_compiled_fn_func_has_effects, klisp_compiled_fn_step_func,
@@ -238,9 +239,9 @@ pub use value_get::klisp_value_get_pipe;
 pub use value_get::{
     klisp_value_get_bool, klisp_value_get_char, klisp_value_get_entry, klisp_value_get_enum_name,
     klisp_value_get_field, klisp_value_get_field_name, klisp_value_get_float,
-    klisp_value_get_has_payload, klisp_value_get_int, klisp_value_get_is_some,
-    klisp_value_get_item, klisp_value_get_length, klisp_value_get_payload, klisp_value_get_some,
-    klisp_value_get_tag, klisp_value_get_text,
+    klisp_value_get_has_payload, klisp_value_get_heap_bytes, klisp_value_get_int,
+    klisp_value_get_is_some, klisp_value_get_item, klisp_value_get_length, klisp_value_get_payload,
+    klisp_value_get_some, klisp_value_get_tag, klisp_value_get_text,
 };
 pub use value_new::klisp_value_new_pipe;
 pub use value_new::{

@@ -22,6 +22,10 @@ pub const KLISP_DEFAULT_MAX_DEPTH: usize = 250;
 /// klisp's `DEFAULT_MAX_STEPS` (`io` feature).
 pub const KLISP_DEFAULT_MAX_STEPS: usize = 16;
 
+/// The expanded pipe operator cap a new `klisp_limits` enforces, klisp's
+/// `DEFAULT_MAX_PIPE_OPERATORS` (`pipe` feature).
+pub const KLISP_DEFAULT_MAX_PIPE_OPERATORS: usize = 16_384;
+
 /// A cancel check: called with the `user_data` given to
 /// `klisp_limits_set_cancel` every few thousand evaluation steps of a call;
 /// returning `true` stops the call with `KLISP_CALL_ERROR_CANCELLED`. It
@@ -83,6 +87,7 @@ struct HostBudget {
 pub struct klisp_limits {
     fuel: u64,
     max_depth: usize,
+    max_pipe_operators: usize,
     memory_cap: usize,
     cancel: Option<HostCancel>,
     budget: Option<HostBudget>,
@@ -94,6 +99,7 @@ impl Default for klisp_limits {
         klisp_limits {
             fuel: KLISP_DEFAULT_FUEL,
             max_depth: KLISP_DEFAULT_MAX_DEPTH,
+            max_pipe_operators: KLISP_DEFAULT_MAX_PIPE_OPERATORS,
             memory_cap: usize::MAX,
             cancel: None,
             budget: None,
@@ -113,6 +119,7 @@ impl klisp_limits {
         };
         let limits = Limits::unbounded(self.fuel)
             .with_max_depth(self.max_depth)
+            .with_max_pipe_operators(self.max_pipe_operators)
             .with_cancel(&cancel)
             .with_budget(&budget);
         call(&limits)
@@ -302,6 +309,26 @@ pub unsafe extern "C" fn klisp_limits_set_max_depth(
     unsafe {
         change_limits(limits, out_error, |limits| {
             limits.max_depth = max_depth;
+            Ok(())
+        })
+    }
+}
+
+/// Sets the maximum expanded pipe operator count permitted while building
+/// pipes during a call or step.
+///
+/// # Safety
+///
+/// As for `klisp_limits_set_fuel`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_limits_set_max_pipe_operators(
+    limits: *mut klisp_limits,
+    max_operators: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_limits(limits, out_error, |limits| {
+            limits.max_pipe_operators = max_operators;
             Ok(())
         })
     }

@@ -118,6 +118,12 @@
 #define KLISP_DEFAULT_MAX_STEPS 16
 
 /**
+ * The expanded pipe operator cap a new `klisp_limits` enforces, klisp's
+ * `DEFAULT_MAX_PIPE_OPERATORS` (`pipe` feature).
+ */
+#define KLISP_DEFAULT_MAX_PIPE_OPERATORS 16384
+
+/**
  * The byte length `klisp_value_from_edn` accepts, klisp's default
  * `SourceLimits::max_bytes`.
  */
@@ -2246,6 +2252,18 @@ klisp_status klisp_limits_set_max_depth(klisp_limits *limits,
                                         klisp_error **out_error);
 
 /**
+ * Sets the maximum expanded pipe operator count permitted while building
+ * pipes during a call or step.
+ *
+ * # Safety
+ *
+ * As for `klisp_limits_set_fuel`.
+ */
+klisp_status klisp_limits_set_max_pipe_operators(klisp_limits *limits,
+                                                 size_t max_operators,
+                                                 klisp_error **out_error);
+
+/**
  * Sets the built-in memory cap: a call may hold at most `bytes` of heap
  * its evaluation allocates at once, counted by klisp without calling the
  * host; past it the call fails with `KLISP_CALL_ERROR_MEMORY`. Each call
@@ -2845,6 +2863,21 @@ klisp_status klisp_pipe_get_stage_prefix_id(const klisp_pipe *pipe,
                                             size_t index,
                                             uint64_t *out_id,
                                             klisp_error **out_error);
+
+/**
+ * Checks that `pipe`'s expanded operator count does not exceed `max_operators`.
+ * Returns `KLISP_STATUS_OK` when within the cap, or
+ * `KLISP_STATUS_INVALID_ARGUMENT` with a diagnostic message when exceeded or
+ * when `pipe` is null.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_error` is null or valid
+ * for one write.
+ */
+klisp_status klisp_pipe_check_operator_limit(const klisp_pipe *pipe,
+                                             size_t max_operators,
+                                             klisp_error **out_error);
 
 /**
  * Returns a new handle to the same pipe terminal; free it with

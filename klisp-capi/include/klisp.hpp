@@ -1184,6 +1184,13 @@ class Limits
     return detail::to_result(klisp_limits_set_max_depth(raw(), max_depth, &error), error);
   }
 
+  /// Maximum expanded pipe operator count permitted while building pipes.
+  result<void> set_max_pipe_operators(std::size_t max_operators) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_limits_set_max_pipe_operators(raw(), max_operators, &error),
+                             error);
+  }
+
   /// At most `bytes` of heap at once per call; `SIZE_MAX` means no cap.
   result<void> set_memory_cap(std::size_t bytes) {
     klisp_error *error = nullptr;
@@ -2148,6 +2155,12 @@ class Pipe
     return detail::read<std::uint64_t>([&](std::uint64_t *out, klisp_error **error) {
       return klisp_pipe_get_stage_prefix_id(raw(), index, out, error);
     });
+  }
+
+  /// Checks that this pipe's expanded operator count does not exceed `max_operators`.
+  result<void> check_operator_limit(std::size_t max_operators) const {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_pipe_check_operator_limit(raw(), max_operators, &error), error);
   }
 };
 

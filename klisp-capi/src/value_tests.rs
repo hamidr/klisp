@@ -1072,3 +1072,37 @@ fn given_a_key_then_it_converts_to_the_matching_value() {
     assert_eq!(key_value(&Key::Char('a')), Value::Char('a'));
     assert_eq!(key_value(&Key::Text("t".into())), Value::text("t"));
 }
+
+#[test]
+fn given_values_when_heap_bytes_is_queried_then_matches_value_size_and_null_is_refused() {
+    let small_text = "hi";
+    let big_text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let small = built(Box::new(move |out, err| unsafe {
+        klisp_value_new_text(small_text.as_ptr().cast(), small_text.len(), out, err)
+    }));
+    let big = built(Box::new(move |out, err| unsafe {
+        klisp_value_new_text(big_text.as_ptr().cast(), big_text.len(), out, err)
+    }));
+    let mut small_bytes = 0;
+    let mut big_bytes = 0;
+    unsafe {
+        assert_eq!(
+            klisp_value_get_heap_bytes(small.ptr(), &mut small_bytes, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_value_get_heap_bytes(big.ptr(), &mut big_bytes, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(small_bytes, small.value().heap_bytes());
+        assert_eq!(big_bytes, big.value().heap_bytes());
+        assert!(big_bytes > small_bytes);
+
+        let mut out = 99;
+        assert_eq!(
+            klisp_value_get_heap_bytes(ptr::null(), &mut out, ptr::null_mut()),
+            KLISP_STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(out, 0);
+    }
+}

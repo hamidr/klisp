@@ -48,7 +48,11 @@ pub unsafe extern "C" fn klisp_value_get_heap_bytes(
     out: *mut usize,
     out_error: *mut *mut klisp_error,
 ) -> klisp_status {
-    unsafe { read(value, "value", out, 0, out_error, |handle| Ok(handle.value().heap_bytes())) }
+    unsafe {
+        read(value, "value", out, 0, out_error, |handle| {
+            Ok(handle.value().heap_bytes())
+        })
+    }
 }
 
 /// Writes the int held by `value` to `*out`.

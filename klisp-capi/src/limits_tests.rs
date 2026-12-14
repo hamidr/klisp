@@ -169,6 +169,7 @@ fn given_null_limits_when_each_setter_runs_then_it_is_refused() {
     let messages = [
         refused(|error| unsafe { klisp_limits_set_fuel(null, 1, error) }),
         refused(|error| unsafe { klisp_limits_set_max_depth(null, 1, error) }),
+        refused(|error| unsafe { klisp_limits_set_max_pipe_operators(null, 1, error) }),
         refused(|error| unsafe { klisp_limits_set_memory_cap(null, 1, error) }),
         refused(|error| unsafe { klisp_limits_set_cancel(null, Some(never), null.cast(), error) }),
         refused(|error| unsafe {
@@ -176,6 +177,17 @@ fn given_null_limits_when_each_setter_runs_then_it_is_refused() {
         }),
     ];
     assert!(messages.iter().all(|message| message == "limits is null"));
+}
+
+#[test]
+fn given_limits_when_max_pipe_operators_is_set_then_it_updates_the_limit() {
+    let limits = OwnedLimits::new();
+    assert_eq!(
+        limits.get().max_pipe_operators,
+        KLISP_DEFAULT_MAX_PIPE_OPERATORS
+    );
+    succeeds(|error| unsafe { klisp_limits_set_max_pipe_operators(limits.ptr(), 32, error) });
+    assert_eq!(limits.get().max_pipe_operators, 32);
 }
 
 #[test]

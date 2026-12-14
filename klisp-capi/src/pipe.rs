@@ -1,12 +1,12 @@
 use std::ffi::c_char;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use klisp::{Func, PipeHead, PipeStage, PipeTerminal, PipeVal, Value};
 
 use crate::error::klisp_error;
-use crate::guard::value_guard;
-use crate::handle::{at, read, read_text};
+use crate::guard::{status_guard, value_guard};
+use crate::handle::{at, handle_arg, read, read_text};
 use crate::status::klisp_status;
 use crate::value::klisp_value;
 
@@ -181,11 +181,28 @@ pub unsafe extern "C" fn klisp_func_free(func: *mut klisp_func) {
 #[allow(non_camel_case_types)]
 pub struct klisp_pipe {
     pipe: Arc<PipeVal>,
+    stage_prefix_ids: OnceLock<Box<[u64]>>,
 }
 
 impl klisp_pipe {
     pub(crate) fn into_raw(pipe: Arc<PipeVal>) -> *mut klisp_pipe {
-        Arc::into_raw(Arc::new(klisp_pipe { pipe })).cast_mut()
+        Arc::into_raw(Arc::new(klisp_pipe {
+            pipe,
+            stage_prefix_ids: OnceLock::new(),
+        }))
+        .cast_mut()
+    }
+
+    fn stage_prefix_ids(&self) -> &[u64] {
+        self.stage_prefix_ids.get_or_init(|| {
+            let mut ids: Vec<u64> = self
+                .pipe
+                .stage_prefixes()
+                .map(|(id, _)| id.as_raw() as u64)
+                .collect();
+            ids.reverse();
+            ids.into_boxed_slice()
+        })
     }
 
     pub(crate) fn pipe(&self) -> &Arc<PipeVal> {
@@ -707,13 +724,34 @@ pub unsafe extern "C" fn klisp_pipe_get_stage_prefix_id(
 ) -> klisp_status {
     unsafe {
         read(pipe, "pipe", out_id, 0, out_error, |held| {
-            let len = held.pipe.stages().len();
-            if index >= len {
-                return at(None, index, len);
-            }
-            let rev_index = len - 1 - index;
-            let (id, _) = at(held.pipe.stage_prefixes().nth(rev_index), index, len)?;
-            Ok(id.as_raw() as u64)
+            let ids = held.stage_prefix_ids();
+            let id = at(ids.get(index), index, ids.len())?;
+            Ok(*id)
+        })
+    }
+}
+
+/// Checks that `pipe`'s expanded operator count does not exceed `max_operators`.
+/// Returns `KLISP_STATUS_OK` when within the cap, or
+/// `KLISP_STATUS_INVALID_ARGUMENT` with a diagnostic message when exceeded or
+/// when `pipe` is null.
+///
+/// # Safety
+///
+/// `pipe` is null or a live `klisp_pipe` handle. `out_error` is null or valid
+/// for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_pipe_check_operator_limit(
+    pipe: *const klisp_pipe,
+    max_operators: usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            let held = handle_arg(pipe, "pipe")?;
+            held.pipe
+                .check_operator_limit(max_operators)
+                .map_err(klisp_error::invalid_argument)
         })
     }
 }

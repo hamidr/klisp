@@ -29,13 +29,14 @@ use crate::pipe::{
     KLISP_PIPE_STAGE_KIND_TIMEOUT, KLISP_PIPE_TERMINAL_KIND_COLLECT,
     KLISP_PIPE_TERMINAL_KIND_COUNT, KLISP_PIPE_TERMINAL_KIND_FIRST, KLISP_PIPE_TERMINAL_KIND_FOLD,
     KLISP_PIPE_TERMINAL_KIND_FOR_EACH, KLISP_PIPE_TERMINAL_KIND_INVALID, klisp_func,
-    klisp_func_clone, klisp_func_free, klisp_pipe, klisp_pipe_clone, klisp_pipe_free,
-    klisp_pipe_get_head_func, klisp_pipe_get_head_input, klisp_pipe_get_head_input_count,
-    klisp_pipe_get_head_kind, klisp_pipe_get_head_list_item, klisp_pipe_get_head_list_length,
-    klisp_pipe_get_head_source_arg, klisp_pipe_get_head_source_arg_count,
-    klisp_pipe_get_head_source_name, klisp_pipe_get_head_value, klisp_pipe_get_stage_count,
-    klisp_pipe_get_stage_func, klisp_pipe_get_stage_init, klisp_pipe_get_stage_int,
-    klisp_pipe_get_stage_kind, klisp_pipe_get_stage_timeout_ms, klisp_pipe_terminal,
+    klisp_func_clone, klisp_func_free, klisp_pipe, klisp_pipe_check_operator_limit,
+    klisp_pipe_clone, klisp_pipe_free, klisp_pipe_get_head_func, klisp_pipe_get_head_input,
+    klisp_pipe_get_head_input_count, klisp_pipe_get_head_kind, klisp_pipe_get_head_list_item,
+    klisp_pipe_get_head_list_length, klisp_pipe_get_head_source_arg,
+    klisp_pipe_get_head_source_arg_count, klisp_pipe_get_head_source_name,
+    klisp_pipe_get_head_value, klisp_pipe_get_stage_count, klisp_pipe_get_stage_func,
+    klisp_pipe_get_stage_init, klisp_pipe_get_stage_int, klisp_pipe_get_stage_kind,
+    klisp_pipe_get_stage_prefix_id, klisp_pipe_get_stage_timeout_ms, klisp_pipe_terminal,
     klisp_pipe_terminal_clone, klisp_pipe_terminal_free, klisp_pipe_terminal_get_func,
     klisp_pipe_terminal_get_init, klisp_pipe_terminal_get_kind, klisp_pipe_terminal_get_pipe,
 };
@@ -1011,5 +1012,148 @@ fn given_null_handles_when_calling_pipe_accessors_then_invalid_is_returned() {
             klisp_value_get_text,
             klisp_value_new_list,
         );
+    }
+}
+
+#[test]
+fn given_branched_pipes_when_stage_prefix_id_is_queried_then_shared_stages_match_and_oob_fails() {
+    unsafe {
+        let f = declare_fn(
+            ptr::null(),
+            "shared_prefix",
+            "(fn [] (let [base (pipe/filter (pipe/map (pipe/from-list [1 2 3]) (fn [x] (+ x 1))) (fn [x] (> x 1))) \
+                         left (pipe/map base (fn [x] (* x 2))) \
+                         right (pipe/map base (fn [x] (* x 3)))] \
+                     (pipe/zip left right)))",
+        );
+        let mut val = ptr::null_mut();
+        assert_eq!(
+            klisp_compiled_fn_call(
+                f,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &mut val,
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            KLISP_STATUS_OK
+        );
+        let mut zip_pipe = ptr::null_mut();
+        assert_eq!(
+            klisp_value_get_pipe(val, &mut zip_pipe, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let mut left = ptr::null_mut();
+        let mut right = ptr::null_mut();
+        assert_eq!(
+            klisp_pipe_get_head_input(zip_pipe, 0, &mut left, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_get_head_input(zip_pipe, 1, &mut right, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+
+        let mut l0 = 0;
+        let mut l1 = 0;
+        let mut l2 = 0;
+        let mut r0 = 0;
+        let mut r1 = 0;
+        let mut r2 = 0;
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(left, 0, &mut l0, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(left, 1, &mut l1, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(left, 2, &mut l2, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(right, 0, &mut r0, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(right, 1, &mut r1, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(right, 2, &mut r2, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(l0, r0);
+        assert_eq!(l1, r1);
+        assert_ne!(l2, r2);
+        assert_ne!(l0, 0);
+        assert_ne!(l1, 0);
+
+        let mut oob = 99;
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(left, 3, &mut oob, ptr::null_mut()),
+            KLISP_STATUS_INVALID_ARGUMENT
+        );
+        assert_eq!(oob, 0);
+        assert_eq!(
+            klisp_pipe_get_stage_prefix_id(ptr::null(), 0, &mut oob, ptr::null_mut()),
+            KLISP_STATUS_INVALID_ARGUMENT
+        );
+
+        klisp_pipe_free(left);
+        klisp_pipe_free(right);
+        klisp_pipe_free(zip_pipe);
+        klisp_value_free(val);
+        klisp_compiled_fn_free(f);
+    }
+}
+
+#[test]
+fn given_pipe_when_check_operator_limit_runs_then_within_cap_passes_and_over_cap_fails() {
+    unsafe {
+        let f = declare_fn(
+            ptr::null(),
+            "op_cap",
+            "(fn [] (pipe/map (pipe/filter (pipe/from-list [1 2 3]) (fn [x] (> x 0))) (fn [x] (+ x 1))))",
+        );
+        let mut val = ptr::null_mut();
+        assert_eq!(
+            klisp_compiled_fn_call(
+                f,
+                ptr::null(),
+                0,
+                ptr::null(),
+                &mut val,
+                ptr::null_mut(),
+                ptr::null_mut()
+            ),
+            KLISP_STATUS_OK
+        );
+        let mut pipe = ptr::null_mut();
+        assert_eq!(
+            klisp_value_get_pipe(val, &mut pipe, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        assert_eq!(
+            klisp_pipe_check_operator_limit(pipe, 10, ptr::null_mut()),
+            KLISP_STATUS_OK
+        );
+        let mut err = ptr::null_mut();
+        assert_eq!(
+            klisp_pipe_check_operator_limit(pipe, 1, &mut err),
+            KLISP_STATUS_INVALID_ARGUMENT
+        );
+        assert!(!err.is_null());
+        klisp_error_free(err);
+        assert_eq!(
+            klisp_pipe_check_operator_limit(ptr::null(), 10, ptr::null_mut()),
+            KLISP_STATUS_INVALID_ARGUMENT
+        );
+
+        klisp_pipe_free(pipe);
+        klisp_value_free(val);
+        klisp_compiled_fn_free(f);
     }
 }
