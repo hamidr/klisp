@@ -690,6 +690,34 @@ pub unsafe extern "C" fn klisp_pipe_get_stage_timeout_ms(
     }
 }
 
+/// Writes the opaque `StagePrefixId` for the prefix ending at stage `index`
+/// to `*out_id`. Two pipes sharing a stage prefix return the same id for every
+/// shared stage index while both pipes remain alive.
+///
+/// # Safety
+///
+/// `pipe` is null or a live `klisp_pipe` handle. `out_id` and `out_error` are
+/// null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_pipe_get_stage_prefix_id(
+    pipe: *const klisp_pipe,
+    index: usize,
+    out_id: *mut u64,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read(pipe, "pipe", out_id, 0, out_error, |held| {
+            let len = held.pipe.stages().len();
+            if index >= len {
+                return at(None, index, len);
+            }
+            let rev_index = len - 1 - index;
+            let (id, _) = at(held.pipe.stage_prefixes().nth(rev_index), index, len)?;
+            Ok(id.as_raw() as u64)
+        })
+    }
+}
+
 /// A yielded stream terminal operation (`klisp::PipeTerminal`, `pipe` feature).
 /// Opaque, immutable, and refcounted; free with `klisp_pipe_terminal_free`.
 #[allow(non_camel_case_types)]

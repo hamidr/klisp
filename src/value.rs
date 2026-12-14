@@ -461,6 +461,13 @@ pub struct PipeVal {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StagePrefixId(usize);
 
+impl StagePrefixId {
+    /// Returns the opaque numeric identity of this stage prefix for FFI callers.
+    pub fn as_raw(self) -> usize {
+        self.0
+    }
+}
+
 impl fmt::Debug for StagePrefixId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("StagePrefixId(..)")

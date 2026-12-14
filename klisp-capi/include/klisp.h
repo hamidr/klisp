@@ -2832,6 +2832,21 @@ klisp_status klisp_pipe_get_stage_timeout_ms(const klisp_pipe *pipe,
                                              klisp_error **out_error);
 
 /**
+ * Writes the opaque `StagePrefixId` for the prefix ending at stage `index`
+ * to `*out_id`. Two pipes sharing a stage prefix return the same id for every
+ * shared stage index while both pipes remain alive.
+ *
+ * # Safety
+ *
+ * `pipe` is null or a live `klisp_pipe` handle. `out_id` and `out_error` are
+ * null or valid for one write each.
+ */
+klisp_status klisp_pipe_get_stage_prefix_id(const klisp_pipe *pipe,
+                                            size_t index,
+                                            uint64_t *out_id,
+                                            klisp_error **out_error);
+
+/**
  * Returns a new handle to the same pipe terminal; free it with
  * `klisp_pipe_terminal_free`. Returns `NULL` when `terminal` is null.
  *
@@ -4213,6 +4228,18 @@ klisp_status klisp_value_from_edn_with(const char *text,
 klisp_status klisp_value_to_edn(const klisp_value *value,
                                 klisp_string **out_text,
                                 klisp_error **out_error);
+
+/**
+ * Writes the estimated heap byte size of `value` to `*out`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out` and `out_error` are null or
+ * valid for one write each.
+ */
+klisp_status klisp_value_get_heap_bytes(const klisp_value *value,
+                                        size_t *out,
+                                        klisp_error **out_error);
 
 /**
  * Writes the int held by `value` to `*out`.

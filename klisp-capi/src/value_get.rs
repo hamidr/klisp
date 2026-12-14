@@ -36,6 +36,21 @@ fn variant(handle: &klisp_value) -> Result<&VariantVal, klisp_error> {
     }
 }
 
+/// Writes the estimated heap byte size of `value` to `*out`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out` and `out_error` are null or
+/// valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_heap_bytes(
+    value: *const klisp_value,
+    out: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe { read(value, "value", out, 0, out_error, |handle| Ok(handle.value().heap_bytes())) }
+}
+
 /// Writes the int held by `value` to `*out`.
 ///
 /// Like every `klisp_value_get_*` accessor that returns a status: a null

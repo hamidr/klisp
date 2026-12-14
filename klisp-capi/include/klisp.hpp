@@ -735,6 +735,13 @@ class Value
   /// `ValueKind::Invalid` for an empty wrapper.
   ValueKind kind() const noexcept { return static_cast<ValueKind>(klisp_value_get_kind(raw())); }
 
+  /// Estimated heap bytes retained by this value, for host memory budgets.
+  result<std::size_t> heap_bytes() const {
+    return detail::read<std::size_t>([&](std::size_t *out, klisp_error **error) {
+      return klisp_value_get_heap_bytes(raw(), out, error);
+    });
+  }
+
   result<std::string> to_edn() const {
     return detail::take_string([&](klisp_string **out, klisp_error **error) {
       return klisp_value_to_edn(raw(), out, error);
@@ -2133,6 +2140,13 @@ class Pipe
   result<std::int64_t> stage_timeout_ms(std::size_t index) const {
     return detail::read<std::int64_t>([&](std::int64_t *out, klisp_error **error) {
       return klisp_pipe_get_stage_timeout_ms(raw(), index, out, error);
+    });
+  }
+
+  /// Opaque identity for the shared stage prefix ending at `index`.
+  result<std::uint64_t> stage_prefix_id(std::size_t index) const {
+    return detail::read<std::uint64_t>([&](std::uint64_t *out, klisp_error **error) {
+      return klisp_pipe_get_stage_prefix_id(raw(), index, out, error);
     });
   }
 };
