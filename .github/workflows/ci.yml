@@ -20,6 +20,7 @@ jobs:
         run: |
           nix develop -c bash -euo pipefail -c '
             cargo fmt --all -- --check
+            cargo fmt --manifest-path klisp-capi/Cargo.toml -- --check
             cargo fmt --manifest-path klisp-spec/Cargo.toml -- --check
             cargo fmt --manifest-path klisp-lazyflow/Cargo.toml -- --check
             cargo fmt --manifest-path tools/callgraph/Cargo.toml -- --check
@@ -31,6 +32,7 @@ jobs:
           nix develop -c bash -euo pipefail -c '
             cargo clippy --all-targets -- -D warnings
             cargo clippy --all-targets --all-features -- -D warnings
+            cargo clippy --manifest-path klisp-capi/Cargo.toml --all-targets -- -D warnings
             cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets -- -D warnings
             cargo clippy --manifest-path klisp-spec/Cargo.toml --all-targets --all-features -- -D warnings
             cargo clippy --manifest-path klisp-lazyflow/Cargo.toml --all-targets -- -D warnings
@@ -61,6 +63,27 @@ jobs:
       - name: klisp-lazyflow tests
         run: |
           nix develop -c cargo test --manifest-path klisp-lazyflow/Cargo.toml
+
+      - name: klisp-capi tests
+        run: |
+          nix develop -c cargo test --manifest-path klisp-capi/Cargo.toml
+
+      - name: Checkout kflow for klisp-kflow tests
+        uses: actions/checkout@v4
+        with:
+          repository: hamidr/kflow
+          ref: v0.1.0
+          path: tmp/kflow
+
+      - name: klisp-kflow tests (ASan/UBSan)
+        run: |
+          nix develop -c bash -euo pipefail -c '
+            cmake -S klisp-kflow -B tmp/build-kflow \
+              -DKFLOW_SOURCE_DIR="$PWD/tmp/kflow" \
+              -DKLISP_KFLOW_SANITIZE=ON
+            cmake --build tmp/build-kflow
+            ctest --test-dir tmp/build-kflow --output-on-failure
+          '
 
       - name: Rustdoc and doctests
         run: |

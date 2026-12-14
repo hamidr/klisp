@@ -610,6 +610,186 @@ void given_deeply_nested_merge_tree_when_lowered_then_succeeds_iteratively() {
   }
 }
 
+void given_unfold_enumerate_first_when_driven_then_produce_expected_values() {
+  auto dialect = make_test_dialect();
+  klisp_kflow::PipeRegistry registry;
+  kflow::Runtime rt(2);
+
+  auto unfold_fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "unfold_enum",
+          "(fn [] "
+          "  (pipe/collect "
+          "    (pipe/map "
+          "      (pipe/enumerate "
+          "        (pipe/unfold 1 (fn [s] (if (> s 3) nil (some (tuple (* s 10) (+ s 1))))))) "
+          "      (fn [pair] (match pair (tuple a b) (+ a b))))))"),
+      "unfold_enum");
+  auto u_res = rt.block_on(klisp_kflow::drive(unfold_fn, {}, registry));
+  CHECK(u_res.has_value());
+  if (u_res.has_value()) {
+    CHECK(ok_klisp(u_res.value().to_edn(), "unfold_enum edn") == "[10 21 32]");
+  }
+
+  auto first_some_fn = ok_klisp(
+      klisp::declare_with(dialect, "first_some",
+                          "(fn [] (pipe/first (pipe/from-list [42 99])))"),
+      "first_some");
+  auto fs_res = rt.block_on(klisp_kflow::drive(first_some_fn, {}, registry));
+  CHECK(fs_res.has_value());
+  if (fs_res.has_value()) {
+    CHECK(ok_klisp(fs_res.value().is_some(), "first_some is_some"));
+    CHECK(ok_klisp(ok_klisp(fs_res.value().some_value(), "first_some val").as_int(),
+                   "first_some int") == 42);
+  }
+
+  auto first_none_fn = ok_klisp(
+      klisp::declare_with(dialect, "first_none",
+                          "(fn [] (pipe/first (pipe/map (pipe/empty) (fn [^int x] x))))"),
+      "first_none");
+  auto fn_res = rt.block_on(klisp_kflow::drive(first_none_fn, {}, registry));
+  CHECK(fn_res.has_value());
+  if (fn_res.has_value()) {
+    CHECK(!ok_klisp(fn_res.value().is_some(), "first_none is_none"));
+  }
+}
+
+void given_chunks_timeout_throttle_debounce_when_driven_then_complete() {
+  auto dialect = make_test_dialect();
+  klisp_kflow::PipeRegistry registry;
+  kflow::Runtime rt(2);
+
+  auto ct_fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "ct_test",
+          "(fn [] (pipe/collect (pipe/chunks-timeout (pipe/from-list [1 2 3]) 2 50)))"),
+      "ct_test");
+  auto ct_res = rt.block_on(klisp_kflow::drive(ct_fn, {}, registry));
+  CHECK(ct_res.has_value());
+  if (ct_res.has_value()) {
+    CHECK(ok_klisp(ct_res.value().to_edn(), "ct_edn") == "[[1 2] [3]]");
+  }
+
+  auto th_fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "th_test",
+          "(fn [] (pipe/count (pipe/throttle (pipe/from-list [1 2 3]) 1)))"),
+      "th_test");
+  auto th_res = rt.block_on(klisp_kflow::drive(th_fn, {}, registry));
+  CHECK(th_res.has_value());
+  if (th_res.has_value()) {
+    CHECK(ok_klisp(th_res.value().as_int(), "th_count") >= 1);
+  }
+
+  auto db_fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "db_test",
+          "(fn [] (pipe/count (pipe/debounce (pipe/from-list [1 2 3]) 5)))"),
+      "db_test");
+  auto db_res = rt.block_on(klisp_kflow::drive(db_fn, {}, registry));
+  CHECK(db_res.has_value());
+  if (db_res.has_value()) {
+    CHECK(ok_klisp(db_res.value().as_int(), "db_count") >= 1);
+  }
+}
+
+void given_nested_pipe_in_effectful_stage_when_driven_then_succeeds() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "nested_pipe",
+          "(fn [] "
+          "  (pipe/collect "
+          "    (pipe/map (pipe/from-list [1 2 3]) "
+          "              (fn [x] (pipe/fold (pipe/from-list [x (* x 10)]) 0 (fn [a b] (+ a b)))))))"),
+      "nested_pipe");
+  klisp_kflow::PipeRegistry registry;
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry));
+  CHECK(res.has_value());
+  if (res.has_value()) {
+    CHECK(ok_klisp(res.value().to_edn(), "nested_pipe edn") == "[11 22 33]");
+  }
+}
+
+void given_mid_stream_cancellation_in_command_when_driven_then_aborts_with_cancelled() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "cancel_mid",
+          "(fn [] (pipe/collect (pipe/map (pipe/from-list [1 2 3 4]) (fn [x] (enrich x)))))"),
+      "cancel_mid");
+  klisp_kflow::PipeLimits limits;
+  auto token = limits.cancel;
+  auto calls = std::make_shared<std::atomic<int>>(0);
+  klisp_kflow::PipeRegistry registry;
+  registry.register_command(
+      "enrich",
+      [token, calls](std::vector<klisp::Value> args)
+          -> kflow::Task<kflow::Result<klisp::Value, std::string>> {
+        if (calls->fetch_add(1, std::memory_order_relaxed) == 1) {
+          token.cancel();
+        }
+        co_return kflow::Result<klisp::Value, std::string>::ok(args[0]);
+      });
+  klisp_kflow::DriveOptions opts;
+  opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+
+  kflow::Runtime rt(2);
+  auto res = rt.block_on(klisp_kflow::drive(fn, {}, registry, limits, opts));
+  CHECK(!res.has_value());
+  if (!res.has_value()) {
+    CHECK(res.error().kind() == kflow::PipeErrorKind::Cancelled);
+  }
+  CHECK(calls->load(std::memory_order_relaxed) <= 2);
+}
+
+void given_concurrent_pipes_sharing_budget_when_run_then_bounded_and_releases_to_zero() {
+  auto dialect = make_test_dialect();
+  auto fn = ok_klisp(
+      klisp::declare_with(
+          dialect, "shared_bud",
+          "(fn [] "
+          "  (pipe/collect "
+          "    (pipe/map (pipe/from-list [\"aaaaaaaaaaaaaaaa\" \"bbbbbbbbbbbbbbbb\" \"cccccccccccccccc\"]) "
+          "              (fn [x] (let [_ (record 1)] x)))))"),
+      "shared_bud");
+  auto budget = std::make_shared<TrackingBudget>(1024 * 1024);
+  klisp_kflow::PipeRegistry registry;
+  registry.register_command(
+      "record",
+      [](std::vector<klisp::Value>) -> kflow::Task<kflow::Result<klisp::Value, std::string>> {
+        co_await kflow::Runtime::current()->yield();
+        co_return kflow::Result<klisp::Value, std::string>::ok(klisp::Value::unit().value());
+      });
+
+  kflow::Runtime rt(4);
+  auto done_count = std::make_shared<std::atomic<int>>(0);
+  auto all_ok = std::make_shared<std::atomic<bool>>(true);
+  auto runner = [&]() -> kflow::Task<void> {
+    std::vector<kflow::Task<kflow::Result<klisp::Value, kflow::PipeError>>> tasks;
+    for (int i = 0; i < 4; ++i) {
+      klisp_kflow::PipeLimits lim;
+      lim.budget = budget;
+      klisp_kflow::DriveOptions opts;
+      opts.pipe_error_policy = klisp_kflow::PipeErrorPolicy::FailFast;
+      tasks.push_back(klisp_kflow::drive(fn, {}, registry, lim, opts));
+    }
+    for (auto &t : tasks) {
+      auto r = co_await std::move(t);
+      if (!r.has_value()) {
+        all_ok->store(false, std::memory_order_relaxed);
+      }
+      done_count->fetch_add(1, std::memory_order_relaxed);
+    }
+  };
+  rt.block_on(runner());
+  CHECK(done_count->load(std::memory_order_relaxed) == 4);
+  CHECK(all_ok->load(std::memory_order_relaxed));
+  CHECK(budget->peak() > 0);
+  CHECK(budget->used() == 0);
+}
+
 }
 
 int main() {
@@ -634,5 +814,10 @@ int main() {
   RUN(given_pipe_exceeding_max_pipe_operators_when_lowered_then_refused);
   RUN(given_prefix_cache_when_first_pipe_drops_then_cache_retains_pipe_preventing_aba);
   RUN(given_deeply_nested_merge_tree_when_lowered_then_succeeds_iteratively);
+  RUN(given_unfold_enumerate_first_when_driven_then_produce_expected_values);
+  RUN(given_chunks_timeout_throttle_debounce_when_driven_then_complete);
+  RUN(given_nested_pipe_in_effectful_stage_when_driven_then_succeeds);
+  RUN(given_mid_stream_cancellation_in_command_when_driven_then_aborts_with_cancelled);
+  RUN(given_concurrent_pipes_sharing_budget_when_run_then_bounded_and_releases_to_zero);
   return check::finish("test_klisp_kflow");
 }
