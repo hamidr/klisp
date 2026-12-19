@@ -1510,6 +1510,7 @@ fn compile_collected(
                     pipe_sources: dialect.pipe_sources.clone(),
                     host_pure_fns: dialect.pure_fns.clone(),
                     host_pure_handlers: dialect.pure_fn_handlers.clone(),
+                    opaque_types: dialect.opaque_types.clone(),
                     chunks: Arc::clone(&shared_chunks),
                     chunks_digest: std::sync::atomic::AtomicI64::new(-1),
                     entry_chunk: u32::try_from(idx).unwrap_or(0),

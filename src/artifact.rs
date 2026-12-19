@@ -19,7 +19,7 @@ use crate::value::{Children, Key};
 use crate::value::{
     Pipe, PipeHead, PipeNode, PipeStage, PipeTerminal, PipeVal, StageArg, StageArgReader,
 };
-use crate::{CompiledFn, Diagnostic, Dialect};
+use crate::{CompiledFn, Diagnostic, Dialect, OpaqueTypeSpec};
 use clojure_reader::parse::{Node, NodeKind};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -70,6 +70,8 @@ pub struct ArtifactFallbackInfo {
     pub host_pure_fns: Vec<CommandSig>,
     /// Literal-specialized host IO command names declared by the artifact.
     pub specialized_commands: Vec<String>,
+    /// Host opaque types declared by the artifact.
+    pub opaque_types: Vec<OpaqueTypeSpec>,
 }
 
 /// Error returned by [`recompile_artifact`] and [`recompile_artifact_with`].
@@ -88,6 +90,13 @@ pub enum ArtifactRecompileError {
         name: String,
         expected: Box<CommandSig>,
         found: Box<CommandSig>,
+    },
+    /// An opaque type in the target [`Dialect`] has different `key`/`ord` flags
+    /// than recorded in the artifact.
+    OpaqueTypeMismatch {
+        name: String,
+        expected: OpaqueTypeSpec,
+        found: OpaqueTypeSpec,
     },
     /// Recompiling `:expanded` against the target [`Dialect`] failed.
     Compile(Diagnostic),
@@ -114,6 +123,18 @@ impl fmt::Display for ArtifactRecompileError {
             } => write!(
                 f,
                 "{kind} `{name}` signature mismatch: artifact recorded {expected:?}, dialect has {found:?}"
+            ),
+            ArtifactRecompileError::OpaqueTypeMismatch {
+                name,
+                expected,
+                found,
+            } => write!(
+                f,
+                "opaque type `{name}` mismatch: artifact recorded key={} ord={}, dialect has key={} ord={}",
+                expected.is_key(),
+                expected.is_ord(),
+                found.is_key(),
+                found.is_ord(),
             ),
             ArtifactRecompileError::Compile(diag) => {
                 write!(f, "artifact recompilation failed: {}", diag.message)
@@ -213,6 +234,16 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
         }
         out.push(']');
     }
+    if !f.program.opaque_types.is_empty() {
+        out.push_str(" :opaque_types [");
+        for (i, spec) in f.program.opaque_types.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            write_opaque_type_spec(&mut out, spec);
+        }
+        out.push(']');
+    }
     if !f.meta.is_empty() {
         out.push_str(" :meta {");
         for (i, (k, v)) in f.meta.iter().enumerate() {
@@ -236,6 +267,29 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     }
     out.push_str("]}");
     out
+}
+
+fn write_opaque_type_spec(out: &mut String, spec: &OpaqueTypeSpec) {
+    out.push_str("{:name ");
+    write_str(out, spec.name());
+    out.push_str(" :key ");
+    out.push_str(if spec.is_key() { "true" } else { "false" });
+    out.push_str(" :ord ");
+    out.push_str(if spec.is_ord() { "true" } else { "false" });
+    out.push('}');
+}
+
+fn write_key_type(out: &mut String, key: &KeyType) {
+    match key {
+        KeyType::Int | KeyType::Bool | KeyType::Text => {
+            write_str(out, key.name());
+        }
+        KeyType::Opaque(name) => {
+            out.push_str("[\"opaque\" ");
+            write_str(out, name);
+            out.push(']');
+        }
+    }
 }
 
 fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
@@ -307,14 +361,14 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                 }
                 BoundaryType::Map(k, v) => {
                     out.push_str("[\"map\" ");
-                    write_str(out, k.name());
+                    write_key_type(out, k);
                     out.push(' ');
                     stack.push(Task::Lit("]"));
                     stack.push(Task::Type(v));
                 }
                 BoundaryType::Set(k) => {
                     out.push_str("[\"set\" ");
-                    write_str(out, k.name());
+                    write_key_type(out, k);
                     out.push(']');
                 }
                 BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
@@ -403,7 +457,7 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
                 }
                 CommandType::Map(k, v) => {
                     out.push_str("[\"map\" ");
-                    write_str(out, k.name());
+                    write_key_type(out, k);
                     out.push(' ');
                     stack.push(Task::Lit("]"));
                     stack.push(Task::Type(v));
@@ -1783,16 +1837,34 @@ fn decode_bool_field(pairs: &[(Node, Node)], name: &str) -> Result<bool, Artifac
 }
 
 fn decode_key_type(node: &Node) -> Result<KeyType, ArtifactError> {
-    let NodeKind::Str(raw) = &node.kind else {
-        return Err(ArtifactError::InvalidFormat("expected key type".into()));
-    };
-    match decode_esc(raw)?.as_str() {
-        "int" => Ok(KeyType::Int),
-        "bool" => Ok(KeyType::Bool),
-        "text" => Ok(KeyType::Text),
-        other => Err(ArtifactError::InvalidFormat(format!(
-            "invalid key type `{other}`"
-        ))),
+    match &node.kind {
+        NodeKind::Str(raw) => match decode_esc(raw)?.as_str() {
+            "int" => Ok(KeyType::Int),
+            "bool" => Ok(KeyType::Bool),
+            "text" => Ok(KeyType::Text),
+            other => Err(ArtifactError::InvalidFormat(format!(
+                "invalid key type `{other}`"
+            ))),
+        },
+        NodeKind::Vector(items, _) => match items.as_slice() {
+            [Node {
+                kind: NodeKind::Str("opaque"),
+                ..
+            }, Node {
+                kind: NodeKind::Str(raw_name),
+                ..
+            }] => {
+                let name = decode_esc(raw_name)?;
+                if name.is_empty() {
+                    return Err(ArtifactError::InvalidFormat(
+                        "opaque key type name must be non-empty".into(),
+                    ));
+                }
+                Ok(KeyType::Opaque(name))
+            }
+            _ => Err(ArtifactError::InvalidFormat("expected key type".into())),
+        },
+        _ => Err(ArtifactError::InvalidFormat("expected key type".into())),
     }
 }
 
@@ -1850,6 +1922,20 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                         ));
                     };
                     match *tag {
+                        "opaque" if items.len() == 2 => {
+                            let NodeKind::Str(raw_name) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected opaque type name string".into(),
+                                ));
+                            };
+                            let name = decode_esc(raw_name)?;
+                            if name.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "opaque boundary type name must be non-empty".into(),
+                                ));
+                            }
+                            results.push((BoundaryType::Opaque(name), 0));
+                        }
                         "option" if items.len() == 2 => {
                             stack.push(Task::FinishOption);
                             stack.push(Task::Enter(&items[1]));
@@ -2149,6 +2235,14 @@ pub fn artifact_fallback_info_with(
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
     let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
     let specialized_commands = decode_str_list(pairs, "specialized_commands")?;
+    let opaque_types = decode_opaque_type_specs(pairs)?;
+    validate_artifact_opaque_refs(
+        &opaque_types,
+        &signature,
+        &commands,
+        &pipe_sources,
+        &host_pure_fns,
+    )?;
     Ok(ArtifactFallbackInfo {
         expanded,
         signature,
@@ -2156,6 +2250,7 @@ pub fn artifact_fallback_info_with(
         pipe_sources,
         host_pure_fns,
         specialized_commands,
+        opaque_types,
     })
 }
 
@@ -2189,6 +2284,7 @@ pub fn recompile_artifact_with(
 ) -> Result<CompiledFn, ArtifactRecompileError> {
     let info =
         artifact_fallback_info_with(text, limits).map_err(ArtifactRecompileError::Artifact)?;
+    validate_recompile_opaque_types(&info.opaque_types, dialect.opaque_types())?;
     validate_capabilities("command", &info.commands, dialect.commands())?;
     validate_capabilities("pipe source", &info.pipe_sources, dialect.pipe_sources())?;
     validate_capabilities(
@@ -2287,6 +2383,15 @@ pub(crate) fn fn_from_text_with_dialect(
     let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
     let specialized_commands = decode_str_list(pairs, "specialized_commands")?;
     validate_specialized_commands(&specialized_commands, dialect)?;
+    let opaque_types = decode_opaque_type_specs(pairs)?;
+    validate_artifact_opaque_refs(
+        &opaque_types,
+        &signature,
+        &commands,
+        &pipe_sources,
+        &host_pure_fns,
+    )?;
+    validate_opaque_types_against_dialect(&opaque_types, dialect)?;
     let meta = decode_meta_field(pairs)?;
 
     let entry_chunk = u32::try_from(decode_int_field(pairs, "entry_chunk")?)
@@ -2314,7 +2419,8 @@ pub(crate) fn fn_from_text_with_dialect(
         pipe_sources,
     )
     .with_host_pure(host_pure_fns, host_pure_handlers)
-    .with_specialized_commands(specialized_commands);
+    .with_specialized_commands(specialized_commands)
+    .with_opaque_types(opaque_types);
     Ok(CompiledFn {
         program,
         signature,
@@ -2536,6 +2642,145 @@ fn validate_specialized_commands(
     Ok(())
 }
 
+fn decode_opaque_type_specs(pairs: &[(Node, Node)]) -> Result<Vec<OpaqueTypeSpec>, ArtifactError> {
+    let Some(node) = find_field(pairs, "opaque_types") else {
+        return Ok(Vec::new());
+    };
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(
+            ":opaque_types must be a vector".to_string(),
+        ));
+    };
+    let mut specs = Vec::with_capacity(items.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for item in items {
+        let NodeKind::Map(entry_pairs, _) = &item.kind else {
+            return Err(ArtifactError::InvalidFormat(
+                "opaque type entry must be a map".to_string(),
+            ));
+        };
+        let name = decode_str_field(entry_pairs, "name")?;
+        if crate::lower::BUILTIN_TYPE_NAMES.contains(&name.as_str())
+            || !crate::is_valid_opaque_type_name(&name)
+        {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "invalid opaque type name `{name}` in :opaque_types"
+            )));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "duplicate opaque type `{name}` in :opaque_types"
+            )));
+        }
+        let key = decode_bool_field(entry_pairs, "key")?;
+        let ord = decode_bool_field(entry_pairs, "ord")?;
+        specs.push(OpaqueTypeSpec::new(name).with_key(key).with_ord(ord));
+    }
+    Ok(specs)
+}
+
+fn validate_artifact_opaque_refs(
+    opaque_types: &[OpaqueTypeSpec],
+    signature: &Signature,
+    commands: &[CommandSig],
+    pipe_sources: &[CommandSig],
+    host_pure_fns: &[CommandSig],
+) -> Result<(), ArtifactError> {
+    let lookup = |name: &str| {
+        opaque_types
+            .iter()
+            .find(|spec| spec.name() == name)
+            .map(OpaqueTypeSpec::is_key)
+    };
+    for param in &signature.params {
+        param
+            .validate_opaque_types(&lookup)
+            .map_err(|msg| ArtifactError::InvalidFormat(format!("signature param {msg}")))?;
+    }
+    signature
+        .ret
+        .validate_opaque_types(&lookup)
+        .map_err(|msg| ArtifactError::InvalidFormat(format!("signature return {msg}")))?;
+    for fail in &signature.effects.fails {
+        fail.validate_opaque_types(&lookup)
+            .map_err(|msg| ArtifactError::InvalidFormat(format!("signature failure {msg}")))?;
+    }
+    for sig in commands {
+        sig.validate_opaque_types("command", lookup)
+            .map_err(ArtifactError::InvalidFormat)?;
+    }
+    for sig in pipe_sources {
+        sig.validate_opaque_types("pipe source", lookup)
+            .map_err(ArtifactError::InvalidFormat)?;
+    }
+    for sig in host_pure_fns {
+        sig.validate_opaque_types("pure host function", lookup)
+            .map_err(ArtifactError::InvalidFormat)?;
+    }
+    Ok(())
+}
+
+fn validate_opaque_types_against_dialect(
+    opaque_types: &[OpaqueTypeSpec],
+    dialect: Option<&Dialect>,
+) -> Result<(), ArtifactError> {
+    if opaque_types.is_empty() {
+        return Ok(());
+    }
+    let Some(dialect) = dialect else {
+        let names: Vec<&str> = opaque_types.iter().map(OpaqueTypeSpec::name).collect();
+        return Err(ArtifactError::InvalidFormat(format!(
+            "artifact requires opaque type(s) [{}]; load with CompiledFn::from_artifact_text_with_dialect",
+            names.join(", ")
+        )));
+    };
+    for expected in opaque_types {
+        let Some(found) = dialect
+            .opaque_types()
+            .iter()
+            .find(|spec| spec.name() == expected.name())
+        else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "missing opaque type `{}` in dialect",
+                expected.name()
+            )));
+        };
+        if found != expected {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "opaque type `{}` flag mismatch between artifact (key={}, ord={}) and dialect (key={}, ord={})",
+                expected.name(),
+                expected.is_key(),
+                expected.is_ord(),
+                found.is_key(),
+                found.is_ord(),
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_recompile_opaque_types(
+    required: &[OpaqueTypeSpec],
+    provided: &[OpaqueTypeSpec],
+) -> Result<(), ArtifactRecompileError> {
+    for expected in required {
+        let Some(found) = provided.iter().find(|spec| spec.name() == expected.name()) else {
+            return Err(ArtifactRecompileError::MissingCapability {
+                kind: "opaque type",
+                name: expected.name().to_string(),
+            });
+        };
+        if found != expected {
+            return Err(ArtifactRecompileError::OpaqueTypeMismatch {
+                name: expected.name().to_string(),
+                expected: expected.clone(),
+                found: found.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -2608,19 +2853,7 @@ fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
                         stack.push(Task::Enter(&items[1]));
                     }
                     "map" if items.len() == 3 => {
-                        let NodeKind::Str(k) = &items[1].kind else {
-                            return Err(ArtifactError::InvalidFormat("expected key type".into()));
-                        };
-                        let kty = match decode_esc(k)?.as_str() {
-                            "int" => KeyType::Int,
-                            "bool" => KeyType::Bool,
-                            "text" => KeyType::Text,
-                            other => {
-                                return Err(ArtifactError::InvalidFormat(format!(
-                                    "invalid map key type `{other}`"
-                                )))
-                            }
-                        };
+                        let kty = decode_key_type(&items[1])?;
                         stack.push(Task::FinishMap(kty));
                         stack.push(Task::Enter(&items[2]));
                     }
@@ -2678,6 +2911,20 @@ fn decode_cmd_type(root: &Node) -> Result<CommandType, ArtifactError> {
                         for sub in subnodes.into_iter().rev() {
                             stack.push(Task::Enter(sub));
                         }
+                    }
+                    "opaque" if items.len() == 2 => {
+                        let NodeKind::Str(raw_name) = &items[1].kind else {
+                            return Err(ArtifactError::InvalidFormat(
+                                "expected opaque type name string".into(),
+                            ));
+                        };
+                        let name = decode_esc(raw_name)?;
+                        if name.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "opaque command type name must be non-empty".into(),
+                            ));
+                        }
+                        results.push(CommandType::Opaque(name));
                     }
                     "any" if items.len() == 1 => results.push(CommandType::Any),
                     _ => {

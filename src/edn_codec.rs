@@ -168,8 +168,12 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             out.push_str("nil");
             return None;
         }
-        Value::Pipe(_) | Value::Opaque(_) => {
+        Value::Pipe(_) => {
             out.push_str("nil");
+            return None;
+        }
+        Value::Opaque(opaque) => {
+            write_opaque(out, opaque);
             return None;
         }
         Value::Set(s) => {
@@ -404,6 +408,9 @@ pub(crate) fn read_edn_level<'a, 'e, D: EdnDialect<'a, 'e>>(
             );
             return Ok(None);
         }
+        NodeKind::Tagged(tag, _, inner) if *tag == OPAQUE_VALUE_TAG => {
+            decode_opaque(inner).map_err(invalid)?
+        }
         _ => return Err(invalid(D::UNSUPPORTED_VALUE)),
     };
     Ok(Some(value))
@@ -594,11 +601,144 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
         Key::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Key::Char(c) => write_char(out, *c),
         Key::Text(s) => write_str(out, s),
-        Key::Opaque(_) => out.push_str("nil"),
+        Key::Opaque(opaque) => write_opaque(out, opaque),
     }
 }
 
 pub(crate) const ESCAPED_RECORD_KEY_TAG: &str = "klisp/key";
+pub(crate) const OPAQUE_VALUE_TAG: &str = "klisp/opaque";
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(crate) fn write_base64(out: &mut String, bytes: &[u8]) {
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        out.push(BASE64_ALPHABET[(n & 0x3f) as usize] as char);
+    }
+    match remainder {
+        [] => {}
+        [b0] => {
+            let n = u32::from(*b0) << 16;
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.push(BASE64_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+            out.push(BASE64_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
+    write_base64(&mut out, bytes);
+    out
+}
+
+fn base64_sextet(b: u8) -> Result<u8, &'static str> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err("invalid base64 character"),
+    }
+}
+
+pub(crate) fn decode_base64(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("invalid base64 length");
+    }
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        let pad_count = match chunk {
+            [_, _, b'=', b'='] if is_last => 2,
+            [_, _, _, b'='] if is_last => 1,
+            [a, b, c, d] if *a != b'=' && *b != b'=' && *c != b'=' && *d != b'=' => 0,
+            _ => return Err("invalid base64 padding"),
+        };
+        let s0 = base64_sextet(chunk[0])?;
+        let s1 = base64_sextet(chunk[1])?;
+        match pad_count {
+            0 => {
+                let s2 = base64_sextet(chunk[2])?;
+                let s3 = base64_sextet(chunk[3])?;
+                out.push((s0 << 2) | (s1 >> 4));
+                out.push((s1 << 4) | (s2 >> 2));
+                out.push((s2 << 6) | s3);
+            }
+            1 => {
+                let s2 = base64_sextet(chunk[2])?;
+                if (s2 & 0x03) != 0 {
+                    return Err("non-canonical base64 padding bits");
+                }
+                out.push((s0 << 2) | (s1 >> 4));
+                out.push((s1 << 4) | (s2 >> 2));
+            }
+            2 => {
+                if (s1 & 0x0f) != 0 {
+                    return Err("non-canonical base64 padding bits");
+                }
+                out.push((s0 << 2) | (s1 >> 4));
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn write_opaque(out: &mut String, opaque: &crate::value::OpaqueVal) {
+    out.push('#');
+    out.push_str(OPAQUE_VALUE_TAG);
+    out.push_str(" [");
+    write_str(out, opaque.tag());
+    out.push_str(" \"");
+    write_base64(out, opaque.bytes());
+    out.push_str("\"]");
+}
+
+pub(crate) fn decode_opaque(inner: &Node<'_>) -> Result<Value, &'static str> {
+    let NodeKind::Vector(items, _) = &inner.kind else {
+        return Err("opaque value must be #klisp/opaque [\"Name\" \"<base64>\"]");
+    };
+    let [Node {
+        kind: NodeKind::Str(raw_name),
+        ..
+    }, Node {
+        kind: NodeKind::Str(raw_b64),
+        ..
+    }] = items.as_slice()
+    else {
+        return Err("opaque value must be #klisp/opaque [\"Name\" \"<base64>\"]");
+    };
+    let name = unescape_str(raw_name)?;
+    if name.is_empty() {
+        return Err("opaque value tag must be non-empty");
+    }
+    let b64 = unescape_str(raw_b64)?;
+    let bytes = decode_base64(&b64)?;
+    Ok(Value::opaque_bytes(name, bytes))
+}
 
 fn is_bare_record_key(key: &str) -> bool {
     let mut chars = key.chars();

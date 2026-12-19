@@ -664,3 +664,398 @@ fn given_namespaced_opaque_in_module_when_used_in_defsig_deftype_and_defdata_the
         .expect_err("deftype alias to non-key opaque in map key must fail");
     assert!(!err.message.is_empty());
 }
+
+#[test]
+fn given_base64_vectors_and_malformed_inputs_when_encoded_and_decoded_then_rfc4648_rules_hold() {
+    use crate::edn_codec::{decode_base64, encode_base64};
+
+    let vectors: &[(&[u8], &str)] = &[
+        (b"", ""),
+        (b"f", "Zg=="),
+        (b"fo", "Zm8="),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg=="),
+        (b"fooba", "Zm9vYmE="),
+        (b"foobar", "Zm9vYmFy"),
+        (&[0, 1, 2, 253, 254, 255], "AAEC/f7/"),
+    ];
+    for (raw, expected) in vectors {
+        assert_eq!(encode_base64(raw), *expected);
+        assert_eq!(decode_base64(expected).expect("valid base64"), *raw);
+    }
+
+    let invalid = [
+        "A", "AB", "ABC", "ABCDE", "Zm9v!", "Zm 9v", "Zm-v", "Zm_v", "====", "A===", "Zg=A",
+        "Zg==Zg==", "Zh==", "Zm9=", "AQID\n",
+    ];
+    for bad in invalid {
+        assert!(
+            decode_base64(bad).is_err(),
+            "malformed base64 `{bad}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn given_opaque_values_and_keys_when_edn_round_tripped_then_preserved_and_limits_enforced() {
+    use crate::{Key, OpaqueVal, SourceLimits, ValueTextError};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let dec = Value::opaque_bytes("Decimal", [0u8, 0, 1, 250]);
+    assert_eq!(
+        dec.to_edn_text(),
+        "#klisp/opaque [\"Decimal\" \"AAAB+g==\"]"
+    );
+    assert_eq!(Value::from_edn_text(&dec.to_edn_text()).unwrap(), dec);
+
+    let empty = Value::opaque_bytes("pg/empty", []);
+    assert_eq!(empty.to_edn_text(), "#klisp/opaque [\"pg/empty\" \"\"]");
+    assert_eq!(Value::from_edn_text(&empty.to_edn_text()).unwrap(), empty);
+
+    let k1 = Key::Opaque(Arc::new(OpaqueVal::new("Uuid", [1u8, 2, 3, 4])));
+    let k2 = Key::Opaque(Arc::new(OpaqueVal::new("Uuid", [5u8, 6, 7, 8])));
+    let complex = Value::record(BTreeMap::from([
+        (
+            Arc::from("list"),
+            Value::list(vec![dec.clone(), empty.clone()]),
+        ),
+        (
+            Arc::from("map"),
+            Value::map([(k1.clone(), dec.clone()), (k2.clone(), Value::Int(9))]),
+        ),
+        (Arc::from("set"), Value::set([k1.clone(), k2.clone()])),
+        (
+            Arc::from("variant"),
+            Value::variant("Audit", "Created", Some(dec.clone())),
+        ),
+        (
+            Arc::from("opt"),
+            Value::Option(Some(Arc::new(Value::tuple(vec![
+                dec.clone(),
+                empty.clone(),
+            ])))),
+        ),
+    ]));
+    let edn = complex.to_edn_text();
+    let decoded = Value::from_edn_text(&edn).expect("complex opaque EDN must decode");
+    assert_eq!(decoded, complex);
+
+    for bad in [
+        "#klisp/opaque []",
+        "#klisp/opaque [\"Decimal\"]",
+        "#klisp/opaque [\"Decimal\" \"AA==\" \"extra\"]",
+        "#klisp/opaque [\"\" \"AA==\"]",
+        "#klisp/opaque [123 \"AA==\"]",
+        "#klisp/opaque [\"Decimal\" 123]",
+        "#klisp/opaque [\"Decimal\" \"not-base64!\"]",
+        "#klisp/opaque [\"Decimal\" \"Zh==\"]",
+        "#klisp/opaque \"not-a-vec\"",
+    ] {
+        assert!(
+            Value::from_edn_text(bad).is_err(),
+            "malformed opaque EDN `{bad}` must be rejected"
+        );
+    }
+
+    let big = Value::opaque_bytes("Blob", vec![0xAB; 256]);
+    let big_edn = big.to_edn_text();
+    let tight = SourceLimits {
+        max_bytes: 64,
+        ..SourceLimits::default()
+    };
+    assert_eq!(
+        Value::from_edn_text_with(&big_edn, tight),
+        Err(ValueTextError::TooLarge)
+    );
+}
+
+#[test]
+fn given_opaque_io_script_when_journal_and_io_cache_round_tripped_then_replay_and_resume_succeed() {
+    use crate::{ChainLimits, IoCache, Journal, JournalError, SourceLimits, StepResult};
+    use std::sync::Arc;
+
+    let dialect = Dialect::new()
+        .opaque_type(OpaqueTypeSpec::new("Uuid").with_key(true))
+        .opaque_type(OpaqueTypeSpec::new("Decimal").with_ord(true))
+        .command(CommandSig::new(
+            "db/fetch",
+            vec![CommandType::opaque("Uuid")],
+            CommandType::opaque("Decimal"),
+        ))
+        .command(CommandSig::new(
+            "db/index",
+            vec![CommandType::map(
+                KeyType::opaque("Uuid"),
+                CommandType::opaque("Decimal"),
+            )],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+
+    let f = declare_with(
+        &dialect,
+        "fetch-and-index",
+        r#"(fn [^Uuid id]
+             (let [price (db/fetch id)]
+               (db/index (assoc (hmap) id price))))"#,
+    )
+    .expect("io script with opaque types must compile");
+
+    let id = Value::opaque_bytes("Uuid", [0x10, 0x20, 0x30, 0x40]);
+    let price = Value::opaque_bytes("Decimal", [0x00, 0x00, 0x03, 0xE8]);
+
+    let mut journal = Journal::new();
+    let mut cache = IoCache::new();
+    let chain = ChainLimits::unbounded(10_000);
+
+    let step1 = f.step_cached(std::slice::from_ref(&id), &journal, &mut cache, &chain);
+    let Ok(StepResult::Command { index: 0, command }) = step1.result else {
+        panic!("expected first command, got {:?}", step1.result);
+    };
+    assert_eq!(command.name, "db/fetch");
+    assert_eq!(command.args, vec![id.clone()]);
+
+    let cache_text = cache.to_text();
+    assert!(cache_text.contains("#klisp/opaque [\"Uuid\""));
+    let mut restored_cache = IoCache::from_text(&cache_text).expect("IoCache must round-trip");
+
+    journal.push("db/fetch", vec![id.clone()], price.clone());
+    let step2 = f.step_cached(
+        std::slice::from_ref(&id),
+        &journal,
+        &mut restored_cache,
+        &chain,
+    );
+    let Ok(StepResult::Command { index: 1, command }) = step2.result else {
+        panic!("expected second command, got {:?}", step2.result);
+    };
+    assert_eq!(command.name, "db/index");
+    let expected_map = Value::map([(
+        crate::Key::Opaque(Arc::new(crate::OpaqueVal::new(
+            "Uuid",
+            [0x10, 0x20, 0x30, 0x40],
+        ))),
+        price.clone(),
+    )]);
+    assert_eq!(command.args, vec![expected_map.clone()]);
+
+    journal.push("db/index", vec![expected_map], Value::Int(1));
+    let done = f.step_cached(
+        std::slice::from_ref(&id),
+        &journal,
+        &mut restored_cache,
+        &chain,
+    );
+    assert_eq!(done.result, Ok(StepResult::Done(Value::Int(1))));
+
+    let journal_text = journal.to_text();
+    assert!(journal_text.contains("#klisp/opaque [\"Decimal\""));
+    let restored_journal =
+        Journal::from_text(&journal_text).expect("Journal must round-trip opaques");
+    assert_eq!(restored_journal, journal);
+
+    let replayed = f.step(std::slice::from_ref(&id), &restored_journal, &chain);
+    assert_eq!(replayed.result, Ok(StepResult::Done(Value::Int(1))));
+
+    let tiny = SourceLimits {
+        max_bytes: 16,
+        ..SourceLimits::default()
+    };
+    assert_eq!(
+        Journal::from_text_with(&journal_text, tiny),
+        Err(JournalError::TooLarge)
+    );
+    assert!(matches!(
+        IoCache::from_text_with(&cache_text, tiny),
+        Err(crate::ArtifactError::TooLarge)
+    ));
+}
+
+#[test]
+fn given_opaque_artifact_when_round_tripped_and_mismatched_then_backcompat_and_fail_closed_hold() {
+    use crate::{
+        artifact_fallback_info, recompile_artifact_with, ArtifactError, ArtifactRecompileError,
+        CompiledFn, SourceLimits,
+    };
+
+    let plain = declare_with(&Dialect::new(), "add1", "(fn [^int x] (+ x 1))").unwrap();
+    let plain_text = plain.to_artifact_text();
+    assert!(
+        !plain_text.contains(":opaque_types"),
+        "v4 artifacts without opaque types must omit :opaque_types"
+    );
+    let plain_loaded = CompiledFn::from_artifact_text(&plain_text)
+        .expect("v4 artifact without opaque types must load without dialect");
+    assert_eq!(
+        plain_loaded
+            .call(&[Value::Int(41)], &Limits::unbounded(10_000))
+            .result
+            .unwrap(),
+        Value::Int(42)
+    );
+
+    let make_dialect = |uuid_key: bool, dec_ord: bool| {
+        Dialect::new()
+            .opaque_type(OpaqueTypeSpec::new("Uuid").with_key(uuid_key))
+            .opaque_type(OpaqueTypeSpec::new("Decimal").with_ord(dec_ord))
+            .command(CommandSig::new(
+                "db/put",
+                vec![
+                    CommandType::opaque("Uuid"),
+                    CommandType::map(KeyType::opaque("Uuid"), CommandType::opaque("Decimal")),
+                ],
+                CommandType::Scalar(BoundaryType::Unit),
+            ))
+            .pipe_source(CommandSig::new(
+                "src/decimals",
+                vec![],
+                CommandType::opaque("Decimal"),
+            ))
+            .pure_fn(
+                CommandSig::new(
+                    "dec/add",
+                    vec![
+                        CommandType::opaque("Decimal"),
+                        CommandType::opaque("Decimal"),
+                    ],
+                    CommandType::opaque("Decimal"),
+                ),
+                |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| {
+                    let a = i64::from_be_bytes(
+                        args[0]
+                            .as_opaque_bytes("Decimal")
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    );
+                    let b = i64::from_be_bytes(
+                        args[1]
+                            .as_opaque_bytes("Decimal")
+                            .unwrap()
+                            .try_into()
+                            .unwrap(),
+                    );
+                    Ok(Value::opaque_bytes("Decimal", (a + b).to_be_bytes()))
+                },
+            )
+    };
+
+    let dialect = make_dialect(true, true);
+    let f = declare_with(
+        &dialect,
+        "sum-and-tag",
+        r#"(fn [^Uuid id ^Decimal a ^Decimal b ^(set Uuid) seen]
+             {:sum (dec/add a b) :gt (> a b) :has (contains seen id)})"#,
+    )
+    .expect("opaque function must compile");
+
+    let text = f.to_artifact_text();
+    assert!(text.contains(":opaque_types"));
+
+    let info = artifact_fallback_info(&text).expect("fallback info must decode");
+    assert_eq!(info.opaque_types, dialect.opaque_types());
+
+    let loaded = CompiledFn::from_artifact_text_with_dialect(&dialect, &text)
+        .expect("artifact with matching dialect must load");
+    let id = Value::opaque_bytes("Uuid", [1u8, 2, 3, 4]);
+    let a = Value::opaque_bytes("Decimal", 10i64.to_be_bytes());
+    let b = Value::opaque_bytes("Decimal", 3i64.to_be_bytes());
+    let seen = Value::set([crate::Key::Opaque(std::sync::Arc::new(
+        crate::OpaqueVal::new("Uuid", [1u8, 2, 3, 4]),
+    ))]);
+    let expected = f
+        .call(
+            &[id.clone(), a.clone(), b.clone(), seen.clone()],
+            &Limits::unbounded(10_000),
+        )
+        .result
+        .unwrap();
+    let actual = loaded
+        .call(
+            &[id.clone(), a.clone(), b.clone(), seen.clone()],
+            &Limits::unbounded(10_000),
+        )
+        .result
+        .unwrap();
+    assert_eq!(actual, expected);
+
+    let err_no_dialect = CompiledFn::from_artifact_text(&text)
+        .expect_err("dialect-less from_artifact_text must reject opaque_types");
+    assert!(
+        matches!(err_no_dialect, ArtifactError::InvalidFormat(_)),
+        "expected InvalidFormat, got {err_no_dialect:?}"
+    );
+
+    let missing_dialect = Dialect::new().opaque_type(OpaqueTypeSpec::new("Decimal").with_ord(true));
+    let err_missing = CompiledFn::from_artifact_text_with_dialect(&missing_dialect, &text)
+        .expect_err("missing opaque type must fail closed");
+    assert!(
+        matches!(err_missing, ArtifactError::InvalidFormat(_)),
+        "expected InvalidFormat, got {err_missing:?}"
+    );
+
+    let flipped_key = make_dialect(false, true);
+    assert!(matches!(
+        CompiledFn::from_artifact_text_with_dialect(&flipped_key, &text),
+        Err(ArtifactError::InvalidFormat(_))
+    ));
+
+    let flipped_ord = make_dialect(true, false);
+    assert!(matches!(
+        CompiledFn::from_artifact_text_with_dialect(&flipped_ord, &text),
+        Err(ArtifactError::InvalidFormat(_))
+    ));
+
+    let stale = text.replacen(":version 4", ":version 3", 1);
+    let recompiled =
+        recompile_artifact_with(&dialect, "sum-and-tag", &stale, SourceLimits::default())
+            .expect("recompile_artifact_with with matching dialect must succeed");
+    assert_eq!(
+        recompiled
+            .call(&[id, a, b, seen], &Limits::unbounded(10_000))
+            .result
+            .unwrap(),
+        expected
+    );
+
+    assert!(matches!(
+        recompile_artifact_with(&missing_dialect, "sum-and-tag", &stale, SourceLimits::default()),
+        Err(ArtifactRecompileError::MissingCapability {
+            kind: "opaque type",
+            ref name,
+        }) if name == "Uuid"
+    ));
+
+    assert!(matches!(
+        recompile_artifact_with(&flipped_key, "sum-and-tag", &stale, SourceLimits::default()),
+        Err(ArtifactRecompileError::OpaqueTypeMismatch { ref name, .. }) if name == "Uuid"
+    ));
+
+    assert!(matches!(
+        recompile_artifact_with(&flipped_ord, "sum-and-tag", &stale, SourceLimits::default()),
+        Err(ArtifactRecompileError::OpaqueTypeMismatch { ref name, .. }) if name == "Decimal"
+    ));
+
+    let tiny = SourceLimits {
+        max_bytes: 32,
+        ..SourceLimits::default()
+    };
+    assert_eq!(
+        CompiledFn::from_artifact_text_with_dialect_and_limits(&dialect, &text, tiny)
+            .expect_err("oversized artifact must respect SourceLimits"),
+        ArtifactError::TooLarge
+    );
+
+    let stripped = text.replace(
+        " :opaque_types [{:name \"Uuid\" :key true :ord false} {:name \"Decimal\" :key false :ord true}]",
+        "",
+    );
+    assert_ne!(stripped, text);
+    assert!(
+        matches!(
+            CompiledFn::from_artifact_text_with_dialect(&dialect, &stripped),
+            Err(ArtifactError::InvalidFormat(_))
+        ),
+        "artifact referencing opaque type without :opaque_types entry must fail closed"
+    );
+}

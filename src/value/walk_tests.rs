@@ -632,7 +632,9 @@ fn old_heap_bytes(value: &Value) -> usize {
 }
 
 fn old_write_value(out: &mut String, v: &Value) {
-    use crate::edn_codec::{write_char, write_float, write_key, write_record_key, write_str};
+    use crate::edn_codec::{
+        write_char, write_float, write_key, write_opaque, write_record_key, write_str,
+    };
     match v {
         Value::Int(n) => out.push_str(&n.to_string()),
         Value::Float(x) => write_float(out, *x),
@@ -640,7 +642,8 @@ fn old_write_value(out: &mut String, v: &Value) {
         Value::Text(s) => write_str(out, s),
         Value::Char(c) => write_char(out, *c),
         Value::Unit => out.push_str("unit"),
-        Value::Option(None) | Value::Opaque(_) => out.push_str("nil"),
+        Value::Option(None) => out.push_str("nil"),
+        Value::Opaque(o) => write_opaque(out, o),
         Value::Option(Some(inner)) => {
             out.push_str("(some ");
             old_write_value(out, inner);

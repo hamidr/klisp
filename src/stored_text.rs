@@ -13,7 +13,7 @@
 //! another tag, `\return`, or a hex, radix, ratio or `+`-signed number, is a
 //! parse error. Errors name the same `clojure-reader` error codes.
 
-use crate::edn_codec::ESCAPED_RECORD_KEY_TAG;
+use crate::edn_codec::{ESCAPED_RECORD_KEY_TAG, OPAQUE_VALUE_TAG};
 use crate::traverse::{Event, Traversal};
 use clojure_reader::error::Code;
 use clojure_reader::parse::{Node, NodeKind, Position, Span};
@@ -249,7 +249,8 @@ impl<'e> Reader<'e> {
         Ok(Node::no_discards(kind, Span(frame.start, self.at)))
     }
 
-    /// Reads `#klisp/key "name"`, the only tag klisp writes.
+    /// Reads `#klisp/key "name"` or `#klisp/opaque ["Name" "<base64>"]`,
+    /// the only tags klisp writes.
     fn tagged(&mut self, start: Position) -> Result<Node<'e>, Code> {
         self.bump();
         match self.peek() {
@@ -270,20 +271,85 @@ impl<'e> Reader<'e> {
             return Err(Code::UnexpectedEOF);
         }
         let tag = &self.text[tag_start.ptr..self.at.ptr];
-        if tag != ESCAPED_RECORD_KEY_TAG {
-            return Err(Code::InvalidTag);
-        }
         let tag_span = Span(tag_start, self.at);
-        self.skip_blanks();
-        let inner_start = self.at;
-        let inner = match self.peek() {
-            None => return Err(Code::UnexpectedEOF),
-            Some('"') => self.string(inner_start)?,
-            Some(c @ (']' | ')' | '}')) => return Err(Code::UnmatchedDelimiter(c)),
-            Some(_) => return Err(Code::InvalidTag),
-        };
-        let kind = NodeKind::Tagged(tag, tag_span, Box::new(inner));
-        Ok(Node::no_discards(kind, Span(start, self.at)))
+        match tag {
+            ESCAPED_RECORD_KEY_TAG => {
+                self.skip_blanks();
+                let inner_start = self.at;
+                let inner = match self.peek() {
+                    None => return Err(Code::UnexpectedEOF),
+                    Some('"') => self.string(inner_start)?,
+                    Some(c @ (']' | ')' | '}')) => return Err(Code::UnmatchedDelimiter(c)),
+                    Some(_) => return Err(Code::InvalidTag),
+                };
+                let kind = NodeKind::Tagged(tag, tag_span, Box::new(inner));
+                Ok(Node::no_discards(kind, Span(start, self.at)))
+            }
+            OPAQUE_VALUE_TAG => {
+                self.skip_blanks();
+                let vec_start = self.at;
+                let inner = match self.peek() {
+                    None => return Err(Code::UnexpectedEOF),
+                    Some('[') => self.flat_vector(vec_start)?,
+                    Some(c @ (']' | ')' | '}')) => return Err(Code::UnmatchedDelimiter(c)),
+                    Some(_) => return Err(Code::InvalidTag),
+                };
+                let kind = NodeKind::Tagged(tag, tag_span, Box::new(inner));
+                Ok(Node::no_discards(kind, Span(start, self.at)))
+            }
+            _ => Err(Code::InvalidTag),
+        }
+    }
+
+    fn flat_vector(&mut self, start: Position) -> Result<Node<'e>, Code> {
+        self.bump();
+        let mut items = Vec::new();
+        loop {
+            self.skip_blanks();
+            let item_start = self.at;
+            let Some(c) = self.peek() else {
+                free_nodes(items);
+                return Err(Code::UnexpectedEOF);
+            };
+            match c {
+                ']' => {
+                    self.bump();
+                    return Ok(Node::no_discards(
+                        NodeKind::Vector(items, Vec::new()),
+                        Span(start, self.at),
+                    ));
+                }
+                ')' | '}' => {
+                    free_nodes(items);
+                    return Err(Code::UnmatchedDelimiter(c));
+                }
+                '"' => match self.string(item_start) {
+                    Ok(node) => items.push(node),
+                    Err(code) => {
+                        free_nodes(items);
+                        return Err(code);
+                    }
+                },
+                '\\' => match self.character(item_start) {
+                    Ok(node) => items.push(node),
+                    Err(code) => {
+                        free_nodes(items);
+                        return Err(code);
+                    }
+                },
+                '[' | '(' | '{' | '#' => {
+                    free_nodes(items);
+                    return Err(Code::InvalidTag);
+                }
+                _ => match self.atom(item_start) {
+                    Ok(node) => items.push(node),
+                    Err(code) => {
+                        free_nodes(items);
+                        return Err(code);
+                    }
+                },
+            }
+        }
     }
 
     fn string(&mut self, start: Position) -> Result<Node<'e>, Code> {

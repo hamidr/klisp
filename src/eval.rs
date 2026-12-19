@@ -123,6 +123,7 @@ pub(crate) struct Program {
     pub(crate) pipe_sources: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_fns: Arc<Vec<crate::io::CommandSig>>,
     pub(crate) host_pure_handlers: Arc<Vec<Arc<dyn crate::host_pure::HostPureFn>>>,
+    pub(crate) opaque_types: Arc<Vec<crate::OpaqueTypeSpec>>,
     pub(crate) chunks: Arc<ChunkSet>,
     pub(crate) chunks_digest: std::sync::atomic::AtomicI64,
     pub(crate) entry_chunk: u32,
@@ -137,6 +138,7 @@ impl std::fmt::Debug for Program {
             .field("pipe_sources", &self.pipe_sources)
             .field("host_pure_fns", &self.host_pure_fns)
             .field("host_pure_handlers_len", &self.host_pure_handlers.len())
+            .field("opaque_types", &self.opaque_types)
             .field("chunks", &self.chunks)
             .field("chunks_digest", &self.chunks_digest)
             .field("entry_chunk", &self.entry_chunk)
@@ -194,6 +196,7 @@ impl Program {
             pipe_sources,
             host_pure_fns,
             host_pure_handlers,
+            opaque_types: Arc::new(Vec::new()),
             chunks: Arc::new(ChunkSet::new(chunks)),
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk: 0,
@@ -214,6 +217,7 @@ impl Program {
             pipe_sources: pipe_sources.into(),
             host_pure_fns: Arc::new(Vec::new()),
             host_pure_handlers: Arc::new(Vec::new()),
+            opaque_types: Arc::new(Vec::new()),
             chunks,
             chunks_digest: std::sync::atomic::AtomicI64::new(-1),
             entry_chunk,
@@ -235,6 +239,14 @@ impl Program {
         specialized_commands: impl Into<Arc<Vec<String>>>,
     ) -> Self {
         self.specialized_commands = specialized_commands.into();
+        self
+    }
+
+    pub(crate) fn with_opaque_types(
+        mut self,
+        opaque_types: impl Into<Arc<Vec<crate::OpaqueTypeSpec>>>,
+    ) -> Self {
+        self.opaque_types = opaque_types.into();
         self
     }
 }

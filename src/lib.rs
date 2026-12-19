@@ -219,7 +219,7 @@ impl OpaqueTypeSpec {
     }
 }
 
-fn is_valid_opaque_type_name(name: &str) -> bool {
+pub(crate) fn is_valid_opaque_type_name(name: &str) -> bool {
     if name.is_empty() || name.trim() != name || name.contains('^') {
         return false;
     }
@@ -930,7 +930,8 @@ fn compile_core_with_budget(
         dialect.pipe_sources.clone(),
         dialect.pure_fns.clone(),
         dialect.pure_fn_handlers.clone(),
-    )?;
+    )?
+    .with_opaque_types(dialect.opaque_types.clone());
     Ok(Core {
         program,
         ir: lowered.ir,
