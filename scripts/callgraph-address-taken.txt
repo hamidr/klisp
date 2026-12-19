@@ -3,6 +3,7 @@ address	<&alloc::boxed::Box<klisp::signature::Signature> as core::fmt::Display>:
 address	<&alloc::collections::btree::map::BTreeMap<alloc::string::String, klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
 address	<&alloc::sync::Arc<klisp::contract::SignatureContract> as core::fmt::Debug>::fmt
 address	<&alloc::vec::Vec<klisp::signature::BoundaryType> as core::fmt::Debug>::fmt
+address	<&klisp::OpaqueTypeSpec as core::fmt::Debug>::fmt
 address	<&klisp::artifact::ArtifactError as core::fmt::Display>::fmt
 address	<&klisp::ast::Pos as core::fmt::Debug>::fmt
 address	<&klisp::builtins::Builtin as core::fmt::Debug>::fmt
@@ -91,6 +92,7 @@ address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLoc
 address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>>::initialize<<std::sync::once_lock::OnceLock<alloc::sync::Arc<alloc::vec::Vec<klisp::value::Value>>>>::get_or_init<klisp::eval::empty_captures::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
 address	<<std::sync::once::Once>::call_once_force<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::initialize<<std::sync::once_lock::OnceLock<core::result::Result<klisp::macros::PreludeMacros, klisp::diag::Diagnostic>>>::get_or_init<<klisp::macros::PreludeCache>::get_or_compile::{closure#0}>::{closure#0}, !>::{closure#0}>::{closure#0} as core::ops::function::FnOnce<(&std::sync::once::OnceState,)>>::call_once::{shim:vtable#0}
 address	<alloc::collections::btree::map::BTreeMap<usize, klisp::contract::ParamConstraint> as core::fmt::Debug>::fmt
+address	<alloc::sync::Arc<alloc::vec::Vec<klisp::OpaqueTypeSpec>> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<alloc::vec::Vec<klisp::io::CommandSig>> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<alloc::vec::Vec<klisp::io::SpecializedCommand>> as core::fmt::Debug>::fmt
 address	<alloc::sync::Arc<imbl::nodes::btree::Branch<klisp::value::Key, (), archery::shared_pointer::kind::arc::ArcK>>>::as_ptr
@@ -208,6 +210,7 @@ address	<std::sync::once::Once>::call_once_force::<<std::sync::once_lock::OnceLo
 address	<std::sync::poison::PoisonError<std::sync::poison::mutex::MutexGuard<klisp::value::LazyState>> as core::fmt::Debug>::fmt
 address	core::ptr::drop_glue::<<klisp::Dialect>::with_fs_loader<alloc::string::String>::{closure#0}>
 address	core::ptr::drop_glue::<alloc::collections::btree::map::BTreeMap<usize, klisp::contract::ParamConstraint>>
+address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::OpaqueTypeSpec>>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::io::CommandSig>>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<alloc::vec::Vec<klisp::io::SpecializedCommand>>>
 address	core::ptr::drop_glue::<alloc::sync::Arc<klisp::bytecode::ChunkSet>>

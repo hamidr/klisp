@@ -1,7 +1,7 @@
 use std::ffi::c_char;
 
 use klisp::ExpansionLimits;
-use klisp::{CommandSig, CommandType};
+use klisp::{CommandSig, CommandType, OpaqueTypeSpec};
 use klisp::{SourceLimits, TypeLimits};
 
 use crate::args::text_arg;
@@ -294,6 +294,45 @@ pub unsafe extern "C" fn klisp_dialect_builder_set_fs_loader(
             let root = non_empty(text_arg(root, root_len, "root")?, "root")?.to_string();
             builder.update(|dialect| dialect.with_fs_loader(root));
             Ok(())
+        })
+    }
+}
+
+/// Registers a host-owned nominal bytes-backed opaque type
+/// (`Dialect::opaque_type`): its name is the `name_len` bytes of UTF-8 at
+/// `name` (unqualified like `Timestamp` or namespaced like `pg/timestamptz`),
+/// `key` opts it into `map` keys and `set` elements, and `ord` opts it into
+/// `<`, `>`, `<=`, `>=` lexicographic byte ordering.
+///
+/// An empty name, invalid UTF-8, invalid klisp type symbol, collision with a
+/// built-in type name, duplicate registration, or null `builder` returns
+/// `KLISP_STATUS_INVALID_ARGUMENT` and leaves the builder unchanged.
+///
+/// # Safety
+///
+/// `builder` is null or a live builder handle no other call uses meanwhile.
+/// `name` is null or valid for reading `name_len` bytes. `out_error` is null
+/// or valid for one write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_dialect_builder_add_opaque_type(
+    builder: *mut klisp_dialect_builder,
+    name: *const c_char,
+    name_len: usize,
+    key: bool,
+    ord: bool,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        change_builder(builder, out_error, |builder| {
+            let name = non_empty(text_arg(name, name_len, "name")?, "name")?.to_string();
+            let spec = OpaqueTypeSpec::new(name).with_key(key).with_ord(ord);
+            builder.try_update(|dialect| {
+                let candidate = dialect.opaque_type(spec);
+                candidate
+                    .validate_opaque_types()
+                    .map_err(|diag| klisp_error::invalid_argument(diag.message))?;
+                Ok(candidate)
+            })
         })
     }
 }

@@ -28,6 +28,7 @@ pub(crate) enum TypeNode {
     Enum { name: String, variants: Variants },
     Any,
     Pipe(Box<TypeNode>),
+    Opaque(String),
 }
 
 impl TypeNode {
@@ -58,6 +59,13 @@ impl TypeNode {
 
     pub(crate) fn any_record() -> TypeNode {
         TypeNode::OpenRecord(Fields::new())
+    }
+
+    pub(crate) fn opaque(name: &str) -> Result<TypeNode, String> {
+        if name.is_empty() {
+            return Err("opaque type name is empty".to_string());
+        }
+        Ok(TypeNode::Opaque(name.to_string()))
     }
 
     pub(crate) fn enum_type(name: &str, variants: Variants) -> Result<TypeNode, String> {
@@ -99,7 +107,8 @@ impl TypeNode {
             | TypeNode::Text
             | TypeNode::Unit
             | TypeNode::Set(_)
-            | TypeNode::Any => false,
+            | TypeNode::Any
+            | TypeNode::Opaque(_) => false,
         }
     }
 
@@ -174,9 +183,7 @@ impl TypeNode {
                     BoundaryType::Bool => built.push(TypeNode::Bool),
                     BoundaryType::Text => built.push(TypeNode::Text),
                     BoundaryType::Unit => built.push(TypeNode::Unit),
-                    BoundaryType::Opaque(_) => {
-                        unreachable!("C API opaque type inspection is not yet exposed")
-                    }
+                    BoundaryType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
                     BoundaryType::Set(key) => built.push(TypeNode::Set(key.clone())),
                     BoundaryType::Option(inner) => {
                         stack.push(Step::Option);
@@ -301,6 +308,7 @@ impl TypeNode {
                     TypeNode::Bool => built.push(BoundaryType::Bool),
                     TypeNode::Text => built.push(BoundaryType::Text),
                     TypeNode::Unit => built.push(BoundaryType::Unit),
+                    TypeNode::Opaque(name) => built.push(BoundaryType::opaque(name.clone())),
                     TypeNode::Set(key) => built.push(BoundaryType::set(key.clone())),
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
@@ -445,6 +453,7 @@ impl TypeNode {
                         stack.extend(fields.values().rev().map(Step::Enter));
                     }
                     TypeNode::Any => built.push(CommandType::Any),
+                    TypeNode::Opaque(name) => built.push(CommandType::opaque(name.clone())),
                     TypeNode::Pipe(_) => {
                         return Err("a command or pipe source type cannot hold a pipe".to_string());
                     }
@@ -522,6 +531,7 @@ impl Clone for TypeNode {
                     TypeNode::Unit => built.push(TypeNode::Unit),
                     TypeNode::Set(key) => built.push(TypeNode::Set(key.clone())),
                     TypeNode::Any => built.push(TypeNode::Any),
+                    TypeNode::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
@@ -634,6 +644,11 @@ impl PartialEq for TypeNode {
                         return false;
                     }
                 }
+                (TypeNode::Opaque(x), TypeNode::Opaque(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
                 (TypeNode::Option(x), TypeNode::Option(y))
                 | (TypeNode::List(x), TypeNode::List(y)) => stack.push((x, y)),
                 (TypeNode::Pipe(x), TypeNode::Pipe(y)) => stack.push((x, y)),
@@ -721,6 +736,7 @@ impl fmt::Debug for TypeNode {
                     TypeNode::Text => f.write_str("Text")?,
                     TypeNode::Unit => f.write_str("Unit")?,
                     TypeNode::Any => f.write_str("Any")?,
+                    TypeNode::Opaque(name) => write!(f, "Opaque({name:?})")?,
                     TypeNode::Set(k) => write!(f, "Set({k:?})")?,
                     TypeNode::Option(inner) => {
                         f.write_str("Option(")?;
@@ -817,6 +833,7 @@ impl fmt::Display for TypeNode {
                     TypeNode::Text => return f.write_str("text"),
                     TypeNode::Unit => return f.write_str("unit"),
                     TypeNode::Any => return f.write_str("any"),
+                    TypeNode::Opaque(name) => return f.write_str(name),
                     TypeNode::Set(key) => return write!(f, "(set {key})"),
                     TypeNode::Enum { name, .. } => return f.write_str(name),
                     TypeNode::Option(inner) => {

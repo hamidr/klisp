@@ -1,6 +1,8 @@
 use std::ffi::c_char;
 use std::ptr;
 
+use klisp::KeyType;
+
 use crate::error::klisp_error;
 use crate::handle::{at, read, read_text};
 use crate::status::klisp_status;
@@ -203,6 +205,54 @@ pub unsafe extern "C" fn klisp_type_get_key_kind(
                 other => Err(wrong_kind("a map or set", other)),
             },
         )
+    }
+}
+
+/// Writes the UTF-8 name of a host-registered opaque type to `*out_name` and
+/// `*out_len`, borrowed from `ty` until that handle is freed and not
+/// NUL-terminated.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_name`, `out_len` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_opaque_name(
+    ty: *const klisp_type,
+    out_name: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_node_text(ty, out_name, out_len, out_error, |node| match node {
+            TypeNode::Opaque(name) => Ok(name.as_str()),
+            other => Err(wrong_kind("an opaque", other)),
+        })
+    }
+}
+
+/// Writes the UTF-8 opaque key type name of a map or set with
+/// `KLISP_KEY_KIND_OPAQUE` keys to `*out_name` and `*out_len`, borrowed from
+/// `ty` until that handle is freed and not NUL-terminated.
+///
+/// # Safety
+///
+/// `ty` is null or a live type handle. `out_name`, `out_len` and `out_error`
+/// are null or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_type_get_key_opaque_name(
+    ty: *const klisp_type,
+    out_name: *mut *const c_char,
+    out_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        read_node_text(ty, out_name, out_len, out_error, |node| match node {
+            TypeNode::Map(KeyType::Opaque(name), _) | TypeNode::Set(KeyType::Opaque(name)) => {
+                Ok(name.as_str())
+            }
+            other => Err(wrong_kind("a map or set with an opaque key", other)),
+        })
     }
 }
 

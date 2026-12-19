@@ -69,6 +69,9 @@ pub const KLISP_TYPE_KIND_ANY: klisp_type_kind = 14;
 /// `(pipe T)` (`klisp_type_get_element`, `pipe` feature).
 pub const KLISP_TYPE_KIND_PIPE: klisp_type_kind = 15;
 
+/// A host-registered nominal opaque type (`klisp_type_get_opaque_name`).
+pub const KLISP_TYPE_KIND_OPAQUE: klisp_type_kind = 16;
+
 /// A type this header does not name, from a newer klisp. Its value stays
 /// apart from the named kinds so new ones never collide.
 pub const KLISP_TYPE_KIND_UNKNOWN: klisp_type_kind = 255;
@@ -88,6 +91,9 @@ pub const KLISP_KEY_KIND_BOOL: klisp_key_kind = 2;
 
 /// `text` keys.
 pub const KLISP_KEY_KIND_TEXT: klisp_key_kind = 3;
+
+/// Host-registered nominal opaque keys (`klisp_type_get_key_opaque_name`).
+pub const KLISP_KEY_KIND_OPAQUE: klisp_key_kind = 4;
 
 /// An immutable klisp type, used to declare io command signatures and to
 /// read the parameter, return and failure types of a `klisp_signature`.
@@ -129,7 +135,7 @@ pub(crate) fn key_kind(key: &KeyType) -> klisp_key_kind {
         KeyType::Int => KLISP_KEY_KIND_INT,
         KeyType::Bool => KLISP_KEY_KIND_BOOL,
         KeyType::Text => KLISP_KEY_KIND_TEXT,
-        KeyType::Opaque(_) => KLISP_KEY_KIND_INVALID,
+        KeyType::Opaque(_) => KLISP_KEY_KIND_OPAQUE,
     }
 }
 
@@ -198,6 +204,7 @@ fn kind_of(node: &TypeNode) -> klisp_type_kind {
         TypeNode::Enum { .. } => KLISP_TYPE_KIND_ENUM,
         TypeNode::Any => KLISP_TYPE_KIND_ANY,
         TypeNode::Pipe(_) => KLISP_TYPE_KIND_PIPE,
+        TypeNode::Opaque(_) => KLISP_TYPE_KIND_OPAQUE,
     }
 }
 

@@ -27,6 +27,14 @@ impl klisp_dialect_builder {
     pub(crate) fn update(&mut self, step: impl FnOnce(Dialect) -> Dialect) {
         self.dialect = step(std::mem::take(&mut self.dialect));
     }
+
+    pub(crate) fn try_update<E>(
+        &mut self,
+        step: impl FnOnce(Dialect) -> Result<Dialect, E>,
+    ) -> Result<(), E> {
+        self.dialect = step(self.dialect.clone())?;
+        Ok(())
+    }
 }
 
 /// An immutable dialect made by `klisp_dialect_build`, which every

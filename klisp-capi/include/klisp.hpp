@@ -103,6 +103,7 @@ enum class ValueKind : std::int32_t {
   Option = KLISP_VALUE_KIND_OPTION,
   Variant = KLISP_VALUE_KIND_VARIANT,
   Pipe = KLISP_VALUE_KIND_PIPE,
+  Opaque = KLISP_VALUE_KIND_OPAQUE,
   Unknown = KLISP_VALUE_KIND_UNKNOWN,
 };
 
@@ -124,6 +125,7 @@ enum class TypeKind : std::int32_t {
   Enum = KLISP_TYPE_KIND_ENUM,
   Any = KLISP_TYPE_KIND_ANY,
   Pipe = KLISP_TYPE_KIND_PIPE,
+  Opaque = KLISP_TYPE_KIND_OPAQUE,
   Unknown = KLISP_TYPE_KIND_UNKNOWN,
 };
 
@@ -133,6 +135,7 @@ enum class KeyKind : std::int32_t {
   Int = KLISP_KEY_KIND_INT,
   Bool = KLISP_KEY_KIND_BOOL,
   Text = KLISP_KEY_KIND_TEXT,
+  Opaque = KLISP_KEY_KIND_OPAQUE,
 };
 
 namespace detail {

@@ -19,7 +19,7 @@
  * klisp's minor version, since any minor release may break the ABI. Compare
  * it with `klisp_abi_version()` and refuse to run on a mismatch.
  */
-#define KLISP_ABI_VERSION 15
+#define KLISP_ABI_VERSION 16
 
 /**
  * The minimum host thread stack size, in bytes, for calling klisp in a
@@ -917,6 +917,11 @@ typedef int32_t klisp_value_kind;
 #define KLISP_TYPE_KIND_PIPE 15
 
 /**
+ * A host-registered nominal opaque type (`klisp_type_get_opaque_name`).
+ */
+#define KLISP_TYPE_KIND_OPAQUE 16
+
+/**
  * A type this header does not name, from a newer klisp. Its value stays
  * apart from the named kinds so new ones never collide.
  */
@@ -941,6 +946,11 @@ typedef int32_t klisp_value_kind;
  * `text` keys.
  */
 #define KLISP_KEY_KIND_TEXT 3
+
+/**
+ * Host-registered nominal opaque keys (`klisp_type_get_key_opaque_name`).
+ */
+#define KLISP_KEY_KIND_OPAQUE 4
 
 /**
  * Not a value: `klisp_value_get_kind` returns it for a null handle.
@@ -1023,6 +1033,12 @@ typedef int32_t klisp_value_kind;
  * A lazy stream blueprint (`klisp_value_get_pipe`, `pipe` feature).
  */
 #define KLISP_VALUE_KIND_PIPE 14
+
+/**
+ * A host-registered nominal bytes-backed opaque value
+ * (`klisp_value_get_opaque`).
+ */
+#define KLISP_VALUE_KIND_OPAQUE 15
 
 /**
  * A value this header does not name, such as a function, which never
@@ -1655,6 +1671,30 @@ klisp_status klisp_dialect_builder_set_fs_loader(klisp_dialect_builder *builder,
                                                  size_t root_len,
                                                  klisp_error **out_error);
 #endif
+
+/**
+ * Registers a host-owned nominal bytes-backed opaque type
+ * (`Dialect::opaque_type`): its name is the `name_len` bytes of UTF-8 at
+ * `name` (unqualified like `Timestamp` or namespaced like `pg/timestamptz`),
+ * `key` opts it into `map` keys and `set` elements, and `ord` opts it into
+ * `<`, `>`, `<=`, `>=` lexicographic byte ordering.
+ *
+ * An empty name, invalid UTF-8, invalid klisp type symbol, collision with a
+ * built-in type name, duplicate registration, or null `builder` returns
+ * `KLISP_STATUS_INVALID_ARGUMENT` and leaves the builder unchanged.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `name` is null or valid for reading `name_len` bytes. `out_error` is null
+ * or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_opaque_type(klisp_dialect_builder *builder,
+                                                   const char *name,
+                                                   size_t name_len,
+                                                   bool key,
+                                                   bool ord,
+                                                   klisp_error **out_error);
 
 /**
  * Registers a host io command (`Dialect::command`, `io` feature): its
@@ -3847,6 +3887,36 @@ klisp_status klisp_type_get_key_kind(const klisp_type *ty,
                                      klisp_error **out_error);
 
 /**
+ * Writes the UTF-8 name of a host-registered opaque type to `*out_name` and
+ * `*out_len`, borrowed from `ty` until that handle is freed and not
+ * NUL-terminated.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_name`, `out_len` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_type_get_opaque_name(const klisp_type *ty,
+                                        const char **out_name,
+                                        size_t *out_len,
+                                        klisp_error **out_error);
+
+/**
+ * Writes the UTF-8 opaque key type name of a map or set with
+ * `KLISP_KEY_KIND_OPAQUE` keys to `*out_name` and `*out_len`, borrowed from
+ * `ty` until that handle is freed and not NUL-terminated.
+ *
+ * # Safety
+ *
+ * `ty` is null or a live type handle. `out_name`, `out_len` and `out_error`
+ * are null or valid for one write each.
+ */
+klisp_status klisp_type_get_key_opaque_name(const klisp_type *ty,
+                                            const char **out_name,
+                                            size_t *out_len,
+                                            klisp_error **out_error);
+
+/**
  * Writes a new handle to the value type of a map to `*out_value`; the
  * caller frees it.
  *
@@ -4090,6 +4160,54 @@ klisp_status klisp_type_new_map(klisp_key_kind key,
                                 const klisp_type *value,
                                 klisp_type **out_type,
                                 klisp_error **out_error);
+
+/**
+ * Builds a host-registered nominal opaque type named by the `name_len` UTF-8
+ * bytes at `name`. An empty or invalid UTF-8 name returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `name` is null or valid for reading `name_len` bytes. `out_type` and
+ * `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_opaque(const char *name,
+                                   size_t name_len,
+                                   klisp_type **out_type,
+                                   klisp_error **out_error);
+
+/**
+ * Builds `(map key_name value)` where keys are the host-registered nominal
+ * opaque type named by the `key_name_len` UTF-8 bytes at `key_name` and values
+ * have the borrowed type `value`. An empty or invalid UTF-8 name or a null
+ * `value` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `key_name` is null or valid for reading `key_name_len` bytes. `value` is
+ * null or a live type handle. `out_type` and `out_error` are null or valid
+ * for one write each.
+ */
+klisp_status klisp_type_new_map_opaque(const char *key_name,
+                                       size_t key_name_len,
+                                       const klisp_type *value,
+                                       klisp_type **out_type,
+                                       klisp_error **out_error);
+
+/**
+ * Builds `(set key_name)` where elements are the host-registered nominal
+ * opaque type named by the `key_name_len` UTF-8 bytes at `key_name`. An empty
+ * or invalid UTF-8 name returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `key_name` is null or valid for reading `key_name_len` bytes. `out_type`
+ * and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_type_new_set_opaque(const char *key_name,
+                                       size_t key_name_len,
+                                       klisp_type **out_type,
+                                       klisp_error **out_error);
 
 /**
  * Builds `(set key)` of the scalar kind `key`. A `key` other than
@@ -4505,6 +4623,26 @@ klisp_status klisp_value_get_payload(const klisp_value *value,
                                      klisp_error **out_error);
 
 /**
+ * Writes the UTF-8 nominal type tag and raw byte payload of a
+ * `KLISP_VALUE_KIND_OPAQUE` value to `*out_tag`/`*out_tag_len` and
+ * `*out_bytes`/`*out_bytes_len`. Both views are borrowed from `value` and
+ * stay valid until that handle is freed; the tag is not NUL-terminated.
+ * On failure every non-null output is cleared to `NULL` or `0`.
+ *
+ * # Safety
+ *
+ * `value` is null or a live value handle. `out_tag`, `out_tag_len`,
+ * `out_bytes`, `out_bytes_len` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_value_get_opaque(const klisp_value *value,
+                                    const char **out_tag,
+                                    size_t *out_tag_len,
+                                    const uint8_t **out_bytes,
+                                    size_t *out_bytes_len,
+                                    klisp_error **out_error);
+
+/**
  * Writes a new handle to the pipe blueprint of a `KLISP_VALUE_KIND_PIPE`
  * value to `*out_pipe`; the caller frees it with `klisp_pipe_free` (`pipe`
  * feature).
@@ -4648,9 +4786,10 @@ klisp_status klisp_value_new_tuple(const klisp_value *const *items,
 /**
  * Builds a map from `len` entries: `keys[i]` maps to `values[i]`. The
  * handles are borrowed; both arrays may be null when `len` is 0. Each key
- * must be an int, bool, text or char value. A key of another kind, a
- * repeated key or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
- * Only int, bool and text keys cross a compiled function's boundary.
+ * must be an int, bool, text, char, or host opaque value. A key of another
+ * kind, a repeated key or a null handle returns
+ * `KLISP_STATUS_INVALID_ARGUMENT`. Only int, bool, text, and opt-in opaque
+ * keys cross a compiled function's boundary.
  *
  * # Safety
  *
@@ -4667,8 +4806,8 @@ klisp_status klisp_value_new_map(const klisp_value *const *keys,
 /**
  * Builds a set of the `len` values at `items`. The handles are borrowed;
  * `items` may be null when `len` is 0. Each item must be an int, bool,
- * text or char value; repeated items collapse into one. An item of
- * another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ * text, char, or host opaque value; repeated items collapse into one. An item
+ * of another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
  *
  * # Safety
  *
@@ -4722,6 +4861,26 @@ klisp_status klisp_value_new_variant(const char *enum_name,
                                      const klisp_value *payload,
                                      klisp_value **out_value,
                                      klisp_error **out_error);
+
+/**
+ * Builds a host-registered nominal bytes-backed opaque value with nominal
+ * type tag `tag` (`tag_len` UTF-8 bytes) and raw payload `bytes`
+ * (`bytes_len` bytes), copying both. `bytes` may be null when `bytes_len` is
+ * 0. An empty or invalid UTF-8 tag, or a null `bytes` with non-zero
+ * `bytes_len`, returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `tag` is null or valid for reading `tag_len` bytes. `bytes` is null or
+ * valid for reading `bytes_len` bytes. `out_value` and `out_error` are null
+ * or valid for one write each.
+ */
+klisp_status klisp_value_new_opaque(const char *tag,
+                                    size_t tag_len,
+                                    const uint8_t *bytes,
+                                    size_t bytes_len,
+                                    klisp_value **out_value,
+                                    klisp_error **out_error);
 
 /**
  * Builds a `KLISP_VALUE_KIND_PIPE` value wrapping `pipe` (`pipe` feature).

@@ -7,7 +7,7 @@ use crate::args::text_arg;
 use crate::error::klisp_error;
 use crate::guard::status_guard;
 use crate::handle::{at, read, read_text};
-use crate::out::fill_pair;
+use crate::out::{fill_pair, null_output, write_if_present};
 use crate::status::klisp_status;
 use crate::value::{key_value, klisp_value, value_arg, wrong_kind};
 
@@ -480,6 +480,53 @@ pub unsafe extern "C" fn klisp_value_get_payload(
                 .payload
                 .clone()
                 .ok_or_else(|| klisp_error::invalid_argument("variant has no payload"))
+        })
+    }
+}
+
+/// Writes the UTF-8 nominal type tag and raw byte payload of a
+/// `KLISP_VALUE_KIND_OPAQUE` value to `*out_tag`/`*out_tag_len` and
+/// `*out_bytes`/`*out_bytes_len`. Both views are borrowed from `value` and
+/// stay valid until that handle is freed; the tag is not NUL-terminated.
+/// On failure every non-null output is cleared to `NULL` or `0`.
+///
+/// # Safety
+///
+/// `value` is null or a live value handle. `out_tag`, `out_tag_len`,
+/// `out_bytes`, `out_bytes_len` and `out_error` are null or valid for one
+/// write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_get_opaque(
+    value: *const klisp_value,
+    out_tag: *mut *const c_char,
+    out_tag_len: *mut usize,
+    out_bytes: *mut *const u8,
+    out_bytes_len: *mut usize,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        status_guard(out_error, || {
+            write_if_present(out_tag, ptr::null());
+            write_if_present(out_tag_len, 0);
+            write_if_present(out_bytes, ptr::null());
+            write_if_present(out_bytes_len, 0);
+            if out_tag.is_null()
+                || out_tag_len.is_null()
+                || out_bytes.is_null()
+                || out_bytes_len.is_null()
+            {
+                return Err(null_output());
+            }
+            let Value::Opaque(opaque) = value_arg(value, "value")?.value() else {
+                return Err(wrong_kind("opaque", value_arg(value, "value")?.value()));
+            };
+            let tag = opaque.tag();
+            let bytes = opaque.bytes();
+            out_tag.write(tag.as_ptr().cast::<c_char>());
+            out_tag_len.write(tag.len());
+            out_bytes.write(bytes.as_ptr());
+            out_bytes_len.write(bytes.len());
+            Ok(())
         })
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use klisp::{Key, OrdMap, Value};
 
-use crate::args::{names_arg, non_empty, text_arg};
+use crate::args::{names_arg, non_empty, slice_arg, text_arg};
 use crate::error::klisp_error;
 use crate::status::klisp_status;
 use crate::value::{klisp_value, value_arg, value_status, values_arg};
@@ -228,9 +228,10 @@ pub unsafe extern "C" fn klisp_value_new_tuple(
 
 /// Builds a map from `len` entries: `keys[i]` maps to `values[i]`. The
 /// handles are borrowed; both arrays may be null when `len` is 0. Each key
-/// must be an int, bool, text or char value. A key of another kind, a
-/// repeated key or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
-/// Only int, bool and text keys cross a compiled function's boundary.
+/// must be an int, bool, text, char, or host opaque value. A key of another
+/// kind, a repeated key or a null handle returns
+/// `KLISP_STATUS_INVALID_ARGUMENT`. Only int, bool, text, and opt-in opaque
+/// keys cross a compiled function's boundary.
 ///
 /// # Safety
 ///
@@ -265,8 +266,8 @@ pub unsafe extern "C" fn klisp_value_new_map(
 
 /// Builds a set of the `len` values at `items`. The handles are borrowed;
 /// `items` may be null when `len` is 0. Each item must be an int, bool,
-/// text or char value; repeated items collapse into one. An item of
-/// another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
+/// text, char, or host opaque value; repeated items collapse into one. An item
+/// of another kind or a null handle returns `KLISP_STATUS_INVALID_ARGUMENT`.
 ///
 /// # Safety
 ///
@@ -362,6 +363,35 @@ pub unsafe extern "C" fn klisp_value_new_variant(
             let tag = non_empty(text_arg(tag, tag_len, "tag")?, "tag")?;
             let payload = payload.as_ref().map(|payload| payload.value().clone());
             Ok(Value::variant(enum_name, tag, payload))
+        })
+    }
+}
+
+/// Builds a host-registered nominal bytes-backed opaque value with nominal
+/// type tag `tag` (`tag_len` UTF-8 bytes) and raw payload `bytes`
+/// (`bytes_len` bytes), copying both. `bytes` may be null when `bytes_len` is
+/// 0. An empty or invalid UTF-8 tag, or a null `bytes` with non-zero
+/// `bytes_len`, returns `KLISP_STATUS_INVALID_ARGUMENT`.
+///
+/// # Safety
+///
+/// `tag` is null or valid for reading `tag_len` bytes. `bytes` is null or
+/// valid for reading `bytes_len` bytes. `out_value` and `out_error` are null
+/// or valid for one write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_value_new_opaque(
+    tag: *const c_char,
+    tag_len: usize,
+    bytes: *const u8,
+    bytes_len: usize,
+    out_value: *mut *mut klisp_value,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        value_status(out_value, out_error, || {
+            let tag = non_empty(text_arg(tag, tag_len, "tag")?, "tag")?;
+            let bytes = slice_arg(bytes, bytes_len, "bytes")?;
+            Ok(Value::opaque_bytes(tag, bytes))
         })
     }
 }
