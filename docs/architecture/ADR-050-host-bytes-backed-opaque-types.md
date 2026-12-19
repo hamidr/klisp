@@ -1,7 +1,7 @@
 ---
 id: ADR-050
 title: Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi
-status: accepted
+status: implementing
 date: 2026-12-19
 status_date: 2026-12-19
 summary: Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord
@@ -177,3 +177,16 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
   and `KLISP_ABI_VERSION == 16`.
 - **G5 Full gates:** `scripts/gates.sh` passes, including `clippy` (all, none,
   `klisp-capi`), `test-all`, `test-none`, `callgraph`, and `klisp-spec`.
+
+## Tasks
+
+- [ ] T1 Add `OpaqueVal`, `Value::Opaque`, `Key::Opaque`, redacted `#<Name>` display, `Value::compare`, `heap_bytes`, stack-safe `DropDrain`, and `ValueFolder` support in `src/value.rs`, with unit tests
+- [ ] T2 Add `OpaqueTypeSpec`, `Dialect::opaque_type`, `BoundaryType::Opaque`, `KeyType::Opaque` (`Copy` -> `Clone` migration), `CommandType::Opaque`, and `TypeNode::Opaque` with built-in/duplicate/deftype/defdata collision checks (after: T1)
+- [ ] T3 Wire host opaque types into `src/typer.rs`, `src/lower.rs`, `src/module.rs`, and `src/lib.rs` for `^Name`/`defsig` annotations, nominal unification, `=`, opt-in `key: bool` (`map`/`set`), and opt-in `ord: bool` (`<`/`>`/`<=`/`>=`), with `Dialect::pure_fn` tests (after: T2)
+- [ ] T4 Add inline RFC 4648 base64 `#klisp/opaque` EDN codec under `SourceLimits`, `Journal`/`IoCache` support, and optional `:opaque_types` artifact serialization with fail-closed dialect/flag validation in `src/artifact.rs`, with round-trip and mismatch tests (after: T3)
+- [ ] T5 Bump `KLISP_ABI_VERSION` to 16 in `klisp-capi` and expose `KLISP_TYPE_KIND_OPAQUE`, `KLISP_KEY_KIND_OPAQUE`, `klisp_dialect_builder_add_opaque_type`, `klisp_type_new_opaque`, `klisp_type_get_opaque_name`, `klisp_type_new_map_opaque`, `klisp_type_new_set_opaque`, `klisp_type_get_key_opaque_name`, `klisp_value_new_opaque`, and `klisp_value_get_opaque`, with tests and callgraph baseline update (after: T4)
+- [ ] G1 Nominal safety and pure ops: end-to-end Rust test with `Decimal` and `Uuid` opaques + `Dialect::pure_fn` passes arithmetic/equality and rejects `Uuid` where `Decimal` is expected at compile time (after: T3)
+- [ ] G2 Value lifecycle, display, and `Key`/ordering: unit tests pass `heap_bytes` and `SourceLimits` rejections, `#<Name>` redacted display, opted-in `Key`/`Ord`, and compile-time rejection of non-opted-in `Key`/`Ord` (after: T4)
+- [ ] G3 `Journal`, `IoCache`, and artifact fail-closed: tests pass opaque round-trips and fail-closed on missing or flag-mismatched opaque types (after: T4)
+- [ ] G4 C API parity: `cargo test --manifest-path klisp-capi/Cargo.toml` passes all opaque type, value, signature, and `KLISP_ABI_VERSION == 16` tests (after: T5)
+- [ ] G5 Full gates: `scripts/gates.sh` passes, including `clippy` (all, none, `klisp-capi`), `test-all`, `test-none`, `callgraph`, and `klisp-spec` (after: T5)
