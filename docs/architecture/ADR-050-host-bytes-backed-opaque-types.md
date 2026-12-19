@@ -60,25 +60,36 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
 
 ## Decision
 
-1. **Dialect registration.** Add `Dialect::opaque_type(spec: OpaqueTypeSpec)`
-   (carrying `name`, plus an opt-in flag for `Key`/ordering) and matching
-   `klisp_dialect_builder_add_opaque_type` in `klisp-capi`. Registered opaque
-   names are available in type annotations (`^Timestamp`, `defsig`) and in
-   `BoundaryType::Opaque(String)` / `CommandType::Opaque(String)` /
-   `KLISP_TYPE_KIND_OPAQUE`. Scripts cannot construct or inspect host opaque
-   values directly.
+1. **Dialect registration and naming.** Add `Dialect::opaque_type(spec:
+   OpaqueTypeSpec)` (carrying `name`, plus capability flags) and matching
+   `klisp_dialect_builder_add_opaque_type` in `klisp-capi`. Valid `klisp` type
+   symbols are permitted, including namespaced names such as `pg/timestamptz`
+   alongside `Timestamp` (type-position only, so they do not conflict with
+   `Enum/Variant` constructors). Collisions with built-in type names or
+   duplicate registrations are rejected at `Dialect` registration time;
+   collisions with `deftype` or `defdata` names are rejected at `declare` time.
+   Registered opaque names are available in type annotations (`^Timestamp`,
+   `defsig`) and in `BoundaryType::Opaque(String)` /
+   `CommandType::Opaque(String)` / `KLISP_TYPE_KIND_OPAQUE`. Scripts cannot
+   construct or inspect host opaque values directly.
 2. **Bytes-backed `Value` representation.** Add `Value::Opaque(Arc<OpaqueVal>)`
    holding `{ tag: Arc<str>, bytes: Arc<[u8]> }`. Immutable bytes give O(1)
    cloning, stack-safe drop (ADR-032), `ValueFolder` support (ADR-047), exact
    `heap_bytes` accounting against `Limits`, and `SourceLimits`-bounded
-   EDN/`Journal`/`IoCache` round-trips. `Display` and `render` print `#<Name>`
-   and never emit raw bytes, preventing secret/token leakage in diagnostics.
+   EDN/`Journal`/`IoCache` round-trips encoded as `#klisp/opaque ["Name"
+   "<base64>"]` using standard RFC 4648 base64 with `=` padding (implemented
+   inline with no new crate dependency, reusable by `PRD-005` Phase 1 `bytes`).
+   `Display` and `render` print `#<Name>` and never emit raw bytes, preventing
+   secret/token leakage in diagnostics.
 3. **Equality, `Key`, and ordering.** Two host opaque values compare equal
    under `=` iff their `tag` and `bytes` are equal; hosts are responsible for
-   canonical byte encoding on construction. Extend `Key` (`Key::Opaque(Arc<OpaqueVal>)`)
-   and `KeyType` (`KeyType::Opaque(String)`) so host opaque types opted into
-   `Key`/ordering work as `map`/`set` keys and in `<`/`>` via lexicographic
-   byte comparison.
+   canonical byte encoding on construction. `OpaqueTypeSpec` carries two
+   separate opt-in flags: `key: bool` (allows the type in `Key` / `KeyType` for
+   `map` keys and `set` elements, using `Key::Opaque(Arc<OpaqueVal>)` and
+   `KeyType::Opaque(String)`) and `ord: bool` (allows `<`/`>`/`<=`/`>=` via
+   lexicographic byte comparison in `Value::compare`). This lets canonical
+   unordered types like `Uuid` serve as map/set keys (`key: true, ord: false`)
+   without exposing meaningless byte-order comparisons.
 4. **Type checker and nominal unification.** Add `TypeNode::Opaque(StrId)` to
    `TypeArena` (`src/types.rs:471`). Two opaque types unify iff their names
    match. Opaque types are valid in `BoundaryType` and `CommandType` in both
@@ -91,10 +102,14 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
    closed if the target `Dialect` omits a required opaque type or changes its
    flags.
 6. **C API (`klisp-capi`).** Bump `KLISP_ABI_VERSION` from 15 to 16; add
-   `KLISP_TYPE_KIND_OPAQUE`, `klisp_dialect_builder_add_opaque_type`,
-   `klisp_type_new_opaque`, `klisp_type_get_opaque_name`,
-   `klisp_value_new_opaque`, `klisp_value_get_opaque`, and key-type inspection
-   updates for `KeyType::Opaque`.
+   `KLISP_TYPE_KIND_OPAQUE`, `KLISP_KEY_KIND_OPAQUE`,
+   `klisp_dialect_builder_add_opaque_type`, `klisp_type_new_opaque`,
+   `klisp_type_get_opaque_name`, `klisp_type_new_map_opaque`,
+   `klisp_type_new_set_opaque`, `klisp_type_get_key_opaque_name` (since
+   existing `klisp_type_new_map` / `klisp_type_new_set` /
+   `klisp_type_get_key_kind` at `klisp-capi/include/klisp.h:3845,4089,4103`
+   pass scalar `klisp_key_kind` integers), and `klisp_value_new_opaque` /
+   `klisp_value_get_opaque`.
 
 ### Rejected alternatives
 
@@ -107,6 +122,18 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
   because scripts cannot use `=` or `(map Uuid ...)`.
 - **Adding `decimal`, `uuid`, and `timestamp` as core built-in types:** Bloats
   `Value`, `TypeNode`, codecs, and C ABI for every new host domain.
+- **Restricting host opaque names to unqualified PascalCase only:** Prevents
+  multi-extension hosts from namespacing types (`pg/uuid` vs `app/uuid`) without
+  manual prefixes, while `/` in type position has no parser ambiguity with
+  expression-position `Enum/Variant` constructors.
+- **Single combined `ordered_key` flag:** Forces canonical unordered types like
+  `Uuid` to either expose meaningless `<`/`>` byte ordering or give up
+  `map`/`set` key support.
+- **Third `eq: bool` opt-out flag:** Requires adding an `Eq` constraint to `=`
+  in `src/typer.rs` (today `=` is polymorphic over all types), widening
+  type-checker scope beyond host opaque types.
+- **Lowercase hex EDN encoding:** Doubles payload size (100% overhead vs. 33%
+  for RFC 4648 base64) in every `Journal` and `IoCache` snapshot.
 - **Bundling `PRD-004` Phase 2 (file-scoped script `defopaque`) into this ADR:**
   Phase 2 touches `module.rs` `source_name` visibility and `:expanded`
   recompilation provenance, which are independent of host bytes-backed opaques
@@ -150,16 +177,3 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
   and `KLISP_ABI_VERSION == 16`.
 - **G5 Full gates:** `scripts/gates.sh` passes, including `clippy` (all, none,
   `klisp-capi`), `test-all`, `test-none`, `callgraph`, and `klisp-spec`.
-
-## Open questions
-
-1. **Naming syntax and collision rules:** Should host opaque type names permit
-   qualified names like `pg/timestamptz` alongside PascalCase names like
-   `Timestamp`, and should registration reject collisions with built-in type
-   names and `deftype`/`defdata` names at `Dialect` or `declare` time?
-2. **Separating `Key` from `<`/`>` ordering and `=` opt-out:** Should
-   `OpaqueTypeSpec` use a single `ordered_key: bool` flag, or separate flags
-   for `eq`, `key` (map/set membership), and `ord` (`<`/`>` comparison)?
-3. **EDN binary encoding for `Journal` and artifacts:** Should opaque bytes
-   serialize as hex (simpler, human-readable) or base64 (25% smaller in
-   `Journal` and `IoCache` snapshots) inside `#klisp/opaque ["Name" "..."]`?
