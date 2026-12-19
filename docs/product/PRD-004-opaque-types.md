@@ -1,7 +1,7 @@
 ---
 id: PRD-004
 title: Extensible opaque types for hosts and scripts
-status: proposed
+status: accepted
 date: 2026-12-19
 status_date: 2026-12-19
 summary: Host-defined bytes-backed opaque types and file-scoped script defopaque so klisp stays small and extensible

@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 006
 
-**Next ADR number:** 050
+**Next ADR number:** 051
 
 ## PRDs
 
@@ -15,7 +15,7 @@ document, then regenerate.
 | [PRD-001](product/PRD-001-klisp.md) | klisp, an embeddable Clojure-like Lisp for Rust hosts | accepted | 4/4 | -- | An embeddable Clojure-like Lisp for Rust: static types, pure by default, IO only through the host |  |
 | [PRD-002](product/PRD-002-effects.md) | Effects for IO, failure and optional values | proposed | 0/3 | PRD-001 | One effect model for IO, typed failure and optional short-circuit, replacing IO values and their combinators |  |
 | [PRD-003](product/PRD-003-host-embedding-ergonomics.md) | Host embedding ergonomics for syntax inspection, helpers, and pipe budgets | accepted | 5/5 | PRD-001 | Close five host gaps: free-symbol discovery, syntax spans, prelude/name parity, helper builds, and live pipe budgets |  |
-| [PRD-004](product/PRD-004-opaque-types.md) | Extensible opaque types for hosts and scripts | proposed | 0/2 | PRD-001 | Host-defined bytes-backed opaque types and file-scoped script defopaque so klisp stays small and extensible |  |
+| [PRD-004](product/PRD-004-opaque-types.md) | Extensible opaque types for hosts and scripts | accepted | 0/2 | PRD-001 | Host-defined bytes-backed opaque types and file-scoped script defopaque so klisp stays small and extensible |  |
 | [PRD-005](product/PRD-005-database-host-embedding.md) | Database and high-throughput host embedding capabilities | proposed | 0/5 | PRD-001, PRD-004 | Database-host capabilities: bytes, C API pure fns, read/write effects, dynamic decoding, and batch calls |  |
 
 ## ADRs
@@ -71,3 +71,4 @@ document, then regenerate.
 | [ADR-047](architecture/ADR-047-diagnostic-kind-and-stack-safe-value-folder.md) | Structured DiagnosticKind and public stack-safe ValueFolder traversal | implemented | 6/6 | ADR-032, ADR-038 | Categorize Diagnostic via DiagnosticKind and expose heap-backed Value::try_fold_ref for stack-safe host conversion |  |
 | [ADR-048](architecture/ADR-048-unified-syntax-v2-and-lazy-expressions.md) | Unified surface syntax v2 and transparent pure lazy expressions | implemented | 11/11 | ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-022, ADR-025, ADR-027, ADR-032, ADR-043, ADR-044, ADR-046, ADR-047 | Unify lists, tuples, hmap, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness |  |
 | [ADR-049](architecture/ADR-049-lazy-fast-path.md) | Lazy fast path with a static per-program lazy flag and cheaper checks | implemented | 10/10 | ADR-048 | Skip every lazy check in programs with no MakeLazy op, then cheapen builtin-call checks for programs that use 'expr |  |
+| [ADR-050](architecture/ADR-050-host-bytes-backed-opaque-types.md) | Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi | proposed | -- | ADR-032, ADR-037, ADR-039, ADR-047 | Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord |  |
