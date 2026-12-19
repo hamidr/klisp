@@ -6,7 +6,7 @@ document, then regenerate.
 
 **Next PRD number:** 006
 
-**Next ADR number:** 051
+**Next ADR number:** 052
 
 ## PRDs
 
@@ -72,3 +72,4 @@ document, then regenerate.
 | [ADR-048](architecture/ADR-048-unified-syntax-v2-and-lazy-expressions.md) | Unified surface syntax v2 and transparent pure lazy expressions | implemented | 11/11 | ADR-007, ADR-015, ADR-017, ADR-018, ADR-019, ADR-020, ADR-021, ADR-022, ADR-025, ADR-027, ADR-032, ADR-043, ADR-044, ADR-046, ADR-047 | Unify lists, tuples, hmap, ^/defsig, kebab-case, drop partial/#fn, and add transparent pure 'expr laziness |  |
 | [ADR-049](architecture/ADR-049-lazy-fast-path.md) | Lazy fast path with a static per-program lazy flag and cheaper checks | implemented | 10/10 | ADR-048 | Skip every lazy check in programs with no MakeLazy op, then cheapen builtin-call checks for programs that use 'expr |  |
 | [ADR-050](architecture/ADR-050-host-bytes-backed-opaque-types.md) | Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi | implemented | 10/10 | ADR-032, ADR-037, ADR-039, ADR-047 | Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord |  |
+| [ADR-051](architecture/ADR-051-file-scoped-script-defopaque.md) | File-scoped script opaque types (defopaque) and trusted nominal host boundary | proposed | -- | ADR-032, ADR-039, ADR-047, ADR-048, ADR-050 | Add file-scoped (defopaque Name Type) with defdata-style construct/match and a nominal host boundary wrapper |  |
