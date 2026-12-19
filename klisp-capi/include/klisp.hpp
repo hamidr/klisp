@@ -718,6 +718,27 @@ class Value
     return variant_of(enum_name, tag, payload.raw());
   }
 
+  /// A borrowed view of a host opaque value's tag and bytes, valid while the
+  /// `Value` lives.
+  struct OpaqueView {
+    std::string_view tag;
+    const std::uint8_t *bytes;
+    std::size_t bytes_len;
+  };
+
+  /// A host opaque value of nominal type `tag` carrying `bytes_len` raw bytes.
+  static result<Value> opaque(std::string_view tag, const std::uint8_t *bytes,
+                              std::size_t bytes_len) {
+    return detail::make<Value>([&](klisp_value **out, klisp_error **error) {
+      return klisp_value_new_opaque(tag.data(), tag.size(), bytes, bytes_len, out, error);
+    });
+  }
+
+  /// A host opaque value of nominal type `tag` carrying `bytes`.
+  static result<Value> opaque(std::string_view tag, const std::vector<std::uint8_t> &bytes) {
+    return opaque(tag, bytes.empty() ? nullptr : bytes.data(), bytes.size());
+  }
+
   /// Reads one value from EDN text no longer than
   /// `KLISP_DEFAULT_MAX_SOURCE_BYTES`, at any nesting depth: walk the value
   /// with an explicit stack, not recursion.
@@ -778,6 +799,21 @@ class Value
     return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
       return klisp_value_get_char(raw(), text, len, error);
     });
+  }
+
+  /// The opaque value's nominal type tag and raw byte payload.
+  result<OpaqueView> as_opaque() const {
+    const char *tag = nullptr;
+    std::size_t tag_len = 0;
+    const std::uint8_t *bytes = nullptr;
+    std::size_t bytes_len = 0;
+    klisp_error *error = nullptr;
+    klisp_status status =
+        klisp_value_get_opaque(raw(), &tag, &tag_len, &bytes, &bytes_len, &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    return OpaqueView{std::string_view(tag, tag_len), bytes, bytes_len};
   }
 
   /// Items of a list, tuple or set, entries of a map, or fields of a record.
@@ -934,6 +970,27 @@ class Type
     });
   }
 
+  /// A host-defined opaque type named `name`.
+  static result<Type> opaque(std::string_view name) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_opaque(name.data(), name.size(), out, error);
+    });
+  }
+
+  /// Builds `(map key_name value)` keyed by the host opaque type `key_name`.
+  static result<Type> map_opaque(std::string_view key_name, const Type &value) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_map_opaque(key_name.data(), key_name.size(), value.raw(), out, error);
+    });
+  }
+
+  /// Builds `(set key_name)` of elements of the host opaque type `key_name`.
+  static result<Type> set_opaque(std::string_view key_name) {
+    return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
+      return klisp_type_new_set_opaque(key_name.data(), key_name.size(), out, error);
+    });
+  }
+
   /// Builds `(pipe element)`.
   static result<Type> pipe(const Type &element) {
     return detail::make<Type>([&](klisp_type **out, klisp_error **error) {
@@ -1040,6 +1097,20 @@ class Type
   }
 
   result<Type> payload(std::size_t index) const { return indexed(klisp_type_get_payload, index); }
+
+  /// The nominal type name of a `TypeKind::Opaque` type.
+  result<std::string_view> opaque_name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_type_get_opaque_name(raw(), text, len, error);
+    });
+  }
+
+  /// The nominal opaque key type name of a map or set whose `key_kind()` is `KeyKind::Opaque`.
+  result<std::string_view> key_opaque_name() const {
+    return detail::read_text([&](const char **text, std::size_t *len, klisp_error **error) {
+      return klisp_type_get_key_opaque_name(raw(), text, len, error);
+    });
+  }
 
  private:
   using new_fn = klisp_status (*)(klisp_type **, klisp_error **);
@@ -1592,6 +1663,14 @@ class DialectBuilder
     return detail::to_result(
         klisp_dialect_builder_add_pipe_source(raw(), name.data(), name.size(), handles.data(),
                                               handles.size(), element.raw(), &error),
+        error);
+  }
+
+  /// Registers a host bytes-backed opaque type `name` with opt-in `key` and `ord` flags.
+  result<void> opaque_type(std::string_view name, bool key = false, bool ord = false) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_opaque_type(raw(), name.data(), name.size(), key, ord, &error),
         error);
   }
 
