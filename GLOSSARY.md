@@ -57,3 +57,9 @@ _Avoid_: evaluate, realize, unwrap
 A script that contains no lazy expression anywhere; it must run as fast as if lazy
 expressions did not exist in the language.
 _Avoid_: strict script, non-lazy script
+
+**Opaque type**:
+A nominal type whose representation is hidden outside its owner: either a host
+(which alone constructs and inspects its bytes) or the defining script file
+(which alone constructs and matches it).
+_Avoid_: extern type, custom handle, boxed type
