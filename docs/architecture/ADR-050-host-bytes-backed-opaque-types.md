@@ -1,7 +1,7 @@
 ---
 id: ADR-050
 title: Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi
-status: implementing
+status: implemented
 date: 2026-12-19
 status_date: 2026-12-19
 summary: Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord
@@ -188,5 +188,5 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
 - [x] G1 Nominal safety and pure ops: end-to-end Rust test with `Decimal` and `Uuid` opaques + `Dialect::pure_fn` passes arithmetic/equality and rejects `Uuid` where `Decimal` is expected at compile time (after: T3)
 - [x] G2 Value lifecycle, display, and `Key`/ordering: unit tests pass `heap_bytes` and `SourceLimits` rejections, `#<Name>` redacted display, opted-in `Key`/`Ord`, and compile-time rejection of non-opted-in `Key`/`Ord` (after: T4)
 - [x] G3 `Journal`, `IoCache`, and artifact fail-closed: tests pass opaque round-trips and fail-closed on missing or flag-mismatched opaque types (after: T4)
-- [ ] G4 C API parity: `cargo test --manifest-path klisp-capi/Cargo.toml` passes all opaque type, value, signature, and `KLISP_ABI_VERSION == 16` tests (after: T5)
-- [ ] G5 Full gates: `scripts/gates.sh` passes, including `clippy` (all, none, `klisp-capi`), `test-all`, `test-none`, `callgraph`, and `klisp-spec` (after: T5)
+- [x] G4 C API parity: `cargo test --manifest-path klisp-capi/Cargo.toml` passes all opaque type, value, signature, and `KLISP_ABI_VERSION == 16` tests (after: T5)
+- [x] G5 Full gates: `scripts/gates.sh` passes, including `clippy` (all, none, `klisp-capi`), `test-all`, `test-none`, `callgraph`, and `klisp-spec` (after: T5)
