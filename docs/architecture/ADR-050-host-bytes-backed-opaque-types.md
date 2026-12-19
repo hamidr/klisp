@@ -1,7 +1,7 @@
 ---
 id: ADR-050
 title: Host bytes-backed opaque types across core klisp, artifacts, and klisp-capi
-status: proposed
+status: accepted
 date: 2026-12-19
 status_date: 2026-12-19
 summary: Add nominal host-registered bytes-backed opaque types with =, budgets, redacted display, Journal/EDN, and opt-in Key/Ord
