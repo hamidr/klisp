@@ -371,6 +371,10 @@ fn resolve_alias_entry(
             &mut || mode.alloc_row_var_with(&mut alloc),
             budget,
         ),
+        TypeDefEntry::Opaque { .. } => {
+            let opaque_name = arena.intern_name(alias_ir.str(alias_id));
+            Ok(arena.intern_opaque(opaque_name))
+        }
     }
 }
 

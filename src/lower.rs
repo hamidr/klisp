@@ -5,9 +5,9 @@ use crate::ir::resolve_type_defs_on_arena;
 #[cfg(feature = "modules")]
 use crate::ir::DefSigIr;
 use crate::ir::{
-    hint_is_key, resolve_hint_into_arena, EnumId, ExprId, ExprNode, HintId, HintNode, IrArena,
-    LambdaId, LambdaNode, MatchArm, ParamNode, PatId, PatNode, ResolvedTypes, SigEffectRowId,
-    SigEffectRowNode, StrId, TypeDefEntry,
+    hint_is_key, resolve_hint_into_arena, AliasMeta, EnumId, ExprId, ExprNode, HintId, HintNode,
+    IrArena, LambdaId, LambdaNode, MatchArm, ParamNode, PatId, PatNode, ResolvedAlias,
+    ResolvedTypes, SigEffectRowId, SigEffectRowNode, StrId, TypeDefEntry,
 };
 use crate::syntax::{format_syntax, SymbolOrigin, Syntax, SyntaxKind};
 use crate::types::TypeArena;
@@ -59,6 +59,54 @@ impl TypeAliases {
             type_arena: TypeArena::new(),
             resolved: ResolvedTypes::new(),
         }
+    }
+
+    pub(crate) fn with_opaque_types(opaque_types: &[crate::OpaqueTypeSpec]) -> Self {
+        let mut out = Self::new();
+        for spec in opaque_types {
+            let str_id = out.ir.intern_str(spec.name());
+            out.ir.type_defs.insert(
+                str_id,
+                TypeDefEntry::Opaque {
+                    key: spec.is_key(),
+                    ord: spec.is_ord(),
+                },
+            );
+            let name_id = out.type_arena.intern_name(spec.name());
+            let ty = out.type_arena.intern_opaque(name_id);
+            out.resolved.aliases.insert(
+                str_id,
+                AliasMeta {
+                    resolved: ResolvedAlias::Closed(ty),
+                    has_open: false,
+                    first_forbidden: None,
+                    is_concrete_boundary: true,
+                    is_key_type: spec.is_key(),
+                },
+            );
+        }
+        out
+    }
+
+    pub(crate) fn opaque_key_flag(&self, name: &str) -> Option<bool> {
+        let id = self.ir.lookup_str(name)?;
+        match self.ir.type_defs.get(&id)? {
+            TypeDefEntry::Opaque { key, .. } => Some(*key),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn opaque_is_key(&self, name: &str) -> bool {
+        self.opaque_key_flag(name).unwrap_or(false)
+    }
+
+    pub(crate) fn opaque_is_ord(&self, name: &str) -> bool {
+        self.ir.lookup_str(name).is_some_and(|id| {
+            matches!(
+                self.ir.type_defs.get(&id),
+                Some(TypeDefEntry::Opaque { ord: true, .. })
+            )
+        })
     }
 
     pub(crate) fn ir(&self) -> &IrArena {
@@ -1287,7 +1335,7 @@ fn resolve_type_aliases_in(
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<TypeAliases> {
     if defs.is_empty() {
-        return Ok(TypeAliases::new());
+        return Ok(TypeAliases::with_opaque_types(opaque_types));
     }
     let mut ir = IrArena::new();
     let mut owners: BTreeMap<StrId, String> = BTreeMap::new();
@@ -1358,6 +1406,16 @@ fn resolve_type_aliases_in(
             Diagnostic::new("declaration exceeds compile memory budget", name_pos)
                 .with_source(src_name.as_str())
         })?;
+    }
+    for spec in opaque_types {
+        let str_id = ir.intern_str(spec.name());
+        ir.type_defs.insert(
+            str_id,
+            TypeDefEntry::Opaque {
+                key: spec.is_key(),
+                ord: spec.is_ord(),
+            },
+        );
     }
     let mut type_arena = TypeArena::with_max_nodes(max_nodes);
     let resolved = resolve_type_defs_on_arena(&ir, &mut type_arena, permissive, budget)?;

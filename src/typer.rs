@@ -793,7 +793,7 @@ pub(crate) fn check_lambda_with_limits(
 ) -> Result<Inferred, TypeError> {
     let lam = ir.lambda(root);
     let root_pos = lam.pos;
-    validate_command_sigs(commands, pipe_sources, pure_fns, root_pos)?;
+    validate_command_sigs(commands, pipe_sources, pure_fns, aliases, root_pos)?;
     if let Some(contract) = contract {
         check_contract_arity(contract, lam.params_len as usize, root_pos)?;
     }
@@ -910,6 +910,7 @@ pub(crate) fn check_module_defs_with_limits(
         commands,
         pipe_sources,
         pure_fns,
+        aliases,
         defs.first()
             .map_or(Pos::default(), |(_, l)| ir.lambda(*l).pos),
     )?;
@@ -1347,6 +1348,17 @@ impl Checker<'_, '_, '_> {
                 | TypeNode::Char
                 | TypeNode::Bool,
             ) => (true, String::new()),
+            (Want::Ord, TypeNode::Opaque(name)) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.opaque_is_ord(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("opaque type `{name_str}` does not support ordering comparisons"),
+                    )
+                }
+            }
             (Want::Ord, _) => (
                 false,
                 format!(
@@ -1366,6 +1378,17 @@ impl Checker<'_, '_, '_> {
                 Want::Key(_),
                 TypeNode::Var(_) | TypeNode::Int | TypeNode::Text | TypeNode::Bool | TypeNode::Char,
             ) => (true, String::new()),
+            (Want::Key(what), TypeNode::Opaque(name)) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.opaque_is_key(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("opaque type `{name_str}` is not opted in as {what}"),
+                    )
+                }
+            }
             (Want::Key(what), _) => (
                 false,
                 format!(
@@ -1373,14 +1396,17 @@ impl Checker<'_, '_, '_> {
                     self.infer.arena.render_type_for_diagnostic(t)
                 ),
             ),
-            (Want::BoundaryRecord, _) => {
-                match check_boundary_record_type_id(&self.infer.arena, t, Some(allowed_open)) {
-                    Ok(()) => (true, String::new()),
-                    Err(msg) => (false, msg),
-                }
-            }
+            (Want::BoundaryRecord, _) => match check_boundary_record_type_id(
+                &self.infer.arena,
+                self.aliases,
+                t,
+                Some(allowed_open),
+            ) {
+                Ok(()) => (true, String::new()),
+                Err(msg) => (false, msg),
+            },
             (Want::AnyCommandValue, _) => {
-                match check_any_command_value_type_id(&self.infer.arena, t) {
+                match check_any_command_value_type_id(&self.infer.arena, self.aliases, t) {
                     Ok(()) => (true, String::new()),
                     Err(msg) => (false, msg),
                 }
@@ -1918,9 +1944,12 @@ impl Checker<'_, '_, '_> {
                     Want::BoundaryRecord => {
                         let subbed = self.infer.arena.substitute_id(sc.ty, &fresh_map, &eff_map);
                         let ct = self.infer.resolve_id(subbed);
-                        if let Err(msg) =
-                            check_boundary_record_type_id(&self.infer.arena, ct, Some(&export_vars))
-                        {
+                        if let Err(msg) = check_boundary_record_type_id(
+                            &self.infer.arena,
+                            self.aliases,
+                            ct,
+                            Some(&export_vars),
+                        ) {
                             return Err(TypeError {
                                 msg,
                                 pos,
@@ -1932,7 +1961,9 @@ impl Checker<'_, '_, '_> {
                     Want::AnyCommandValue => {
                         let subbed = self.infer.arena.substitute_id(sc.ty, &fresh_map, &eff_map);
                         let ct = self.infer.resolve_id(subbed);
-                        if let Err(msg) = check_any_command_value_type_id(&self.infer.arena, ct) {
+                        if let Err(msg) =
+                            check_any_command_value_type_id(&self.infer.arena, self.aliases, ct)
+                        {
                             return Err(TypeError {
                                 msg,
                                 pos,
@@ -1991,6 +2022,17 @@ impl Checker<'_, '_, '_> {
                 Want::Ord,
                 TypeNode::Int | TypeNode::Float | TypeNode::Text | TypeNode::Char | TypeNode::Bool,
             ) => (true, String::new()),
+            (Want::Ord, TypeNode::Opaque(name)) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.opaque_is_ord(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("opaque type `{name_str}` does not support ordering comparisons"),
+                    )
+                }
+            }
             (Want::Ord, _) => (
                 false,
                 format!(
@@ -2010,6 +2052,17 @@ impl Checker<'_, '_, '_> {
                 Want::Key(_),
                 TypeNode::Var(_) | TypeNode::Int | TypeNode::Text | TypeNode::Bool | TypeNode::Char,
             ) => (true, String::new()),
+            (Want::Key(what), TypeNode::Opaque(name)) => {
+                let name_str = self.infer.arena.name(name);
+                if self.aliases.opaque_is_key(name_str) {
+                    (true, String::new())
+                } else {
+                    (
+                        false,
+                        format!("opaque type `{name_str}` is not opted in as {what}"),
+                    )
+                }
+            }
             (Want::Key(what), _) => (
                 false,
                 format!(
@@ -2018,13 +2071,13 @@ impl Checker<'_, '_, '_> {
                 ),
             ),
             (Want::BoundaryRecord, _) => {
-                match check_boundary_record_type_id(&self.infer.arena, t, None) {
+                match check_boundary_record_type_id(&self.infer.arena, self.aliases, t, None) {
                     Ok(()) => (true, String::new()),
                     Err(msg) => (false, msg),
                 }
             }
             (Want::AnyCommandValue, _) => {
-                match check_any_command_value_type_id(&self.infer.arena, t) {
+                match check_any_command_value_type_id(&self.infer.arena, self.aliases, t) {
                     Ok(()) => (true, String::new()),
                     Err(msg) => (false, msg),
                 }
@@ -4627,7 +4680,7 @@ impl Checker<'_, '_, '_> {
                 def_idx: None,
                 kind: crate::diag::DiagnosticKind::Host,
             })?;
-            validate_command_sigs(std::slice::from_ref(&sig), &[], &[], pos)?;
+            validate_command_sigs(std::slice::from_ref(&sig), &[], &[], self.aliases, pos)?;
             self.used_specialized_commands.insert(spec.name.clone());
             let params = self.command_sig_params(&sig, pos);
             let ret = sig.ret.to_type_id(&mut self.infer.arena);

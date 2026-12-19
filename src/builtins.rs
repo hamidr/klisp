@@ -268,6 +268,7 @@ fn is_simple_eq_scalar(v: &Value) -> bool {
             | Value::Text(_)
             | Value::Unit
             | Value::Option(None)
+            | Value::Opaque(_)
     )
 }
 

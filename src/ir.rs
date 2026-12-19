@@ -327,6 +327,10 @@ pub(crate) enum TypeDefEntry {
         #[cfg_attr(not(any(feature = "modules", feature = "include")), allow(dead_code))]
         source: String,
     },
+    Opaque {
+        key: bool,
+        ord: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -1255,6 +1259,7 @@ pub(crate) fn resolve_type_defs_on_arena(
             TypeDefEntry::Alias { pos, source, .. } | TypeDefEntry::Enum { pos, source, .. } => {
                 (*pos, source.as_str())
             }
+            TypeDefEntry::Opaque { .. } => (Pos::default(), ""),
         };
         frames.push(DefResolveFrame::EnterAlias {
             name,
@@ -1351,6 +1356,19 @@ pub(crate) fn resolve_type_defs_on_arena(
                                     });
                                 }
                             }
+                        }
+                        TypeDefEntry::Opaque { key, .. } => {
+                            let opaque_name = arena.intern_arc_name(ir.str_arc(name));
+                            let ty = arena.intern_opaque(opaque_name);
+                            let meta = AliasMeta {
+                                resolved: ResolvedAlias::Closed(ty),
+                                has_open: false,
+                                first_forbidden: None,
+                                is_concrete_boundary: true,
+                                is_key_type: *key,
+                            };
+                            states.insert(name, VisitState::Done(meta));
+                            vals.push(HintEval::scalar(ty, true, *key));
                         }
                     }
                 }
@@ -1898,6 +1916,12 @@ pub(crate) fn resolve_hint_into_arena(
                                     }
                                 }
                             }
+                            TypeDefEntry::Opaque { .. } => {
+                                let opaque_name = arena.intern_name(name_str);
+                                let ty = arena.intern_opaque(opaque_name);
+                                closed_memo.insert(alias_name_id, ty);
+                                vals.push(ty);
+                            }
                         }
                     }
                     HintNode::Option(inner) | HintNode::List(inner) | HintNode::Set(inner) => {
@@ -2155,7 +2179,8 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                                 Some(TypeDefEntry::Alias { rhs, .. }) => {
                                     tasks.push(Task::Hint(HintSource::Alias, *rhs));
                                 }
-                                Some(TypeDefEntry::Enum { .. }) | None => out.push_str(name_str),
+                                Some(TypeDefEntry::Enum { .. } | TypeDefEntry::Opaque { .. })
+                                | None => out.push_str(name_str),
                             }
                         } else {
                             out.push_str(name_str);

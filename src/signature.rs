@@ -735,6 +735,64 @@ impl BoundaryType {
 
     /// Returns `true` if this boundary type is or contains a `(pipe T)` type.
     #[inline]
+    pub(crate) fn validate_opaque_types(
+        &self,
+        lookup: &impl Fn(&str) -> Option<bool>,
+    ) -> Result<(), String> {
+        let mut walk: Traversal<&BoundaryType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                BoundaryType::Int
+                | BoundaryType::Float
+                | BoundaryType::Bool
+                | BoundaryType::Text
+                | BoundaryType::Unit => {}
+                BoundaryType::Opaque(name) => {
+                    if lookup(name).is_none() {
+                        return Err(format!("references unregistered opaque type `{name}`"));
+                    }
+                }
+                BoundaryType::Set(KeyType::Opaque(name)) => match lookup(name) {
+                    None => return Err(format!("references unregistered opaque type `{name}`")),
+                    Some(false) => {
+                        return Err(format!("uses non-key opaque type `{name}` as set element"));
+                    }
+                    Some(true) => {}
+                },
+                BoundaryType::Set(_) => {}
+                BoundaryType::Map(KeyType::Opaque(name), inner) => {
+                    match lookup(name) {
+                        None => {
+                            return Err(format!("references unregistered opaque type `{name}`"));
+                        }
+                        Some(false) => {
+                            return Err(format!("uses non-key opaque type `{name}` as map key"));
+                        }
+                        Some(true) => {}
+                    }
+                    walk.enter(inner);
+                }
+                BoundaryType::Option(inner)
+                | BoundaryType::List(inner)
+                | BoundaryType::Map(_, inner)
+                | BoundaryType::Pipe(inner) => walk.enter(inner),
+                BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
+                BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
+                    walk.enter_all(fields.values());
+                }
+                BoundaryType::Enum { variants, .. } => {
+                    walk.enter_all(variants.values().flatten());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn contains_pipe(&self) -> bool {
         match self {
             BoundaryType::Int

@@ -863,7 +863,10 @@ fn expand_declaration(
                 dialect.expansion_limits,
             )?
         };
-        Ok((expanded_node, lower::TypeAliases::new()))
+        Ok((
+            expanded_node,
+            lower::TypeAliases::with_opaque_types(dialect.opaque_types()),
+        ))
     }
 }
 

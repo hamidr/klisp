@@ -66,10 +66,15 @@ pub(super) fn validate_command_sigs(
     commands: &[crate::io::CommandSig],
     pipe_sources: &[crate::io::CommandSig],
     pure_fns: &[crate::io::CommandSig],
+    aliases: &crate::lower::TypeAliases,
     pos: Pos,
 ) -> Result<(), TypeError> {
+    let lookup = |name: &str| aliases.opaque_key_flag(name);
     for sig in commands {
-        if let Err(msg) = sig.validate("command") {
+        if let Err(msg) = sig
+            .validate("command")
+            .and_then(|()| sig.validate_opaque_types("command", lookup))
+        {
             return Err(TypeError {
                 msg,
                 pos,
@@ -79,7 +84,10 @@ pub(super) fn validate_command_sigs(
         }
     }
     for sig in pipe_sources {
-        if let Err(msg) = sig.validate("pipe source") {
+        if let Err(msg) = sig
+            .validate("pipe source")
+            .and_then(|()| sig.validate_opaque_types("pipe source", lookup))
+        {
             return Err(TypeError {
                 msg,
                 pos,
@@ -90,7 +98,10 @@ pub(super) fn validate_command_sigs(
     }
     let mut seen_pure: BTreeSet<&str> = BTreeSet::new();
     for sig in pure_fns {
-        if let Err(msg) = sig.validate("pure host function") {
+        if let Err(msg) = sig
+            .validate("pure host function")
+            .and_then(|()| sig.validate_opaque_types("pure host function", lookup))
+        {
             return Err(TypeError {
                 msg,
                 pos,
@@ -161,12 +172,18 @@ fn wrap_path(arena: &TypeArena, path: &[PathStep], mut msg: String) -> String {
 
 fn check_boundary_key_type_id(
     arena: &TypeArena,
+    aliases: &crate::lower::TypeAliases,
     k: TypeId,
     what: &str,
     allowed_open: Option<&BTreeSet<u32>>,
 ) -> Result<(), String> {
     match arena.node(k) {
-        TypeNode::Int | TypeNode::Bool | TypeNode::Text | TypeNode::Opaque(_) => Ok(()),
+        TypeNode::Int | TypeNode::Bool | TypeNode::Text => Ok(()),
+        TypeNode::Opaque(n) if aliases.opaque_is_key(arena.name(n)) => Ok(()),
+        TypeNode::Opaque(n) => Err(format!(
+            "{what} `{}` in open-record command argument is not opted in as a key",
+            arena.name(n)
+        )),
         TypeNode::Var(id) if allowed_open.is_some_and(|s| s.contains(&id)) => Ok(()),
         TypeNode::Var(_) => Err(format!(
             "{what} in open-record command argument has an unresolved type variable; add a type annotation"
@@ -180,6 +197,7 @@ fn check_boundary_key_type_id(
 
 fn check_boundary_value_type_id(
     arena: &TypeArena,
+    aliases: &crate::lower::TypeAliases,
     root: TypeId,
     allowed_open: Option<&BTreeSet<u32>>,
 ) -> Result<(), String> {
@@ -233,7 +251,8 @@ fn check_boundary_value_type_id(
                         }
                     }
                     TypeNode::Map(k, v) => {
-                        if let Err(e) = check_boundary_key_type_id(arena, k, "map key", allowed_open)
+                        if let Err(e) =
+                            check_boundary_key_type_id(arena, aliases, k, "map key", allowed_open)
                         {
                             Some(e)
                         } else {
@@ -242,7 +261,8 @@ fn check_boundary_value_type_id(
                         }
                     }
                     TypeNode::Set(k) => {
-                        check_boundary_key_type_id(arena, k, "set element", allowed_open).err()
+                        check_boundary_key_type_id(arena, aliases, k, "set element", allowed_open)
+                            .err()
                     }
                     TypeNode::Record { start, len, .. } => {
                         for &(fname, v) in arena.field_slice(start, len).iter().rev() {
@@ -297,12 +317,13 @@ fn check_boundary_value_type_id(
 
 pub(super) fn check_boundary_record_type_id(
     arena: &TypeArena,
+    aliases: &crate::lower::TypeAliases,
     t: TypeId,
     allowed_open: Option<&BTreeSet<u32>>,
 ) -> Result<(), String> {
     match arena.node(t) {
         TypeNode::Var(id) if allowed_open.is_some_and(|s| s.contains(&id)) => Ok(()),
-        TypeNode::Record { .. } => check_boundary_value_type_id(arena, t, allowed_open),
+        TypeNode::Record { .. } => check_boundary_value_type_id(arena, aliases, t, allowed_open),
         _ => Err(format!(
             "open-record command parameter expects a record, found {}",
             arena.render_type_for_diagnostic(t)
@@ -312,6 +333,7 @@ pub(super) fn check_boundary_record_type_id(
 
 pub(super) fn check_any_command_value_type_id(
     arena: &TypeArena,
+    aliases: &crate::lower::TypeAliases,
     root: TypeId,
 ) -> Result<(), String> {
     enum Frame {
@@ -369,6 +391,10 @@ pub(super) fn check_any_command_value_type_id(
                             stack.push(Frame::Enter(v));
                             None
                         }
+                        TypeNode::Opaque(n) if aliases.opaque_is_key(arena.name(n)) => {
+                            stack.push(Frame::Enter(v));
+                            None
+                        }
                         _ => Some(format!(
                             "map key `{}` in `any` command argument is not serializable",
                             arena.render_type_for_diagnostic(k)
@@ -380,6 +406,7 @@ pub(super) fn check_any_command_value_type_id(
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Var(_) => None,
+                        TypeNode::Opaque(n) if aliases.opaque_is_key(arena.name(n)) => None,
                         _ => Some(format!(
                             "set element `{}` in `any` command argument is not serializable",
                             arena.render_type_for_diagnostic(k)

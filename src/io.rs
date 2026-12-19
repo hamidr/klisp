@@ -226,6 +226,49 @@ impl CommandType {
         }
     }
 
+    pub(crate) fn validate_opaque_types(
+        &self,
+        lookup: &impl Fn(&str) -> Option<bool>,
+    ) -> Result<(), String> {
+        let mut walk: Traversal<&CommandType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(ty) => ty,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                CommandType::Scalar(b) | CommandType::Option(b) => {
+                    b.validate_opaque_types(lookup)?;
+                }
+                CommandType::Opaque(name) => {
+                    if lookup(name).is_none() {
+                        return Err(format!("references unregistered opaque type `{name}`"));
+                    }
+                }
+                CommandType::Map(KeyType::Opaque(name), inner) => {
+                    match lookup(name) {
+                        None => {
+                            return Err(format!("references unregistered opaque type `{name}`"));
+                        }
+                        Some(false) => {
+                            return Err(format!("uses non-key opaque type `{name}` as map key"));
+                        }
+                        Some(true) => {}
+                    }
+                    walk.enter(inner);
+                }
+                CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::Tuple(items) => walk.enter_all(items.iter()),
+                CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
+                    walk.enter_all(fields.values());
+                }
+                CommandType::Any => {}
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     pub(crate) fn contains_pipe(&self) -> bool {
         match self {
@@ -1058,6 +1101,22 @@ impl CommandSig {
                 "{kind} `{}` return type contains CommandType::Any; CommandType::Any is only allowed in parameter position",
                 self.name
             ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_opaque_types(
+        &self,
+        kind: &str,
+        lookup: impl Fn(&str) -> Option<bool>,
+    ) -> Result<(), String> {
+        for (i, param) in self.params.iter().enumerate() {
+            if let Err(msg) = param.validate_opaque_types(&lookup) {
+                return Err(format!("{kind} `{}` parameter {i} {msg}", self.name));
+            }
+        }
+        if let Err(msg) = self.ret.validate_opaque_types(&lookup) {
+            return Err(format!("{kind} `{}` return type {msg}", self.name));
         }
         Ok(())
     }
