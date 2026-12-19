@@ -81,6 +81,7 @@ fn display_node<'a>(
         match node {
             CommandType::Scalar(b) => return write!(f, "{b}"),
             CommandType::Option(b) => return write!(f, "(option {b})"),
+            CommandType::Opaque(name) => return f.write_str(name),
             CommandType::Any => return f.write_str("any"),
             CommandType::List(inner) => {
                 f.write_str("(list ")?;
@@ -191,12 +192,13 @@ enum DebugNode<'a> {
     Boundary(&'a BoundaryType),
     List(&'a [CommandType]),
     Fields(&'a BTreeMap<String, CommandType>),
-    Key(KeyType),
+    Key(&'a KeyType),
+    Str(&'a str),
 }
 
 enum Shape<'a> {
     Boundary(&'a BoundaryType),
-    Key(KeyType),
+    Str(&'a str),
     Fields {
         name: &'static str,
         nodes: [Option<DebugNode<'a>>; 2],
@@ -230,17 +232,24 @@ impl<'a> DebugNode<'a> {
     fn shape(self) -> Shape<'a> {
         match self {
             DebugNode::Boundary(b) => Shape::Boundary(b),
-            DebugNode::Key(k) => Shape::Key(k),
+            DebugNode::Key(k) => match k {
+                KeyType::Int => unit("Int"),
+                KeyType::Bool => unit("Bool"),
+                KeyType::Text => unit("Text"),
+                KeyType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
+            },
+            DebugNode::Str(s) => Shape::Str(s),
             DebugNode::List(items) => Shape::List(items.iter()),
             DebugNode::Fields(fields) => Shape::Map(fields.iter()),
             DebugNode::Cmd(cmd) => match cmd {
                 CommandType::Scalar(b) => tuple1("Scalar", DebugNode::Boundary(b)),
                 CommandType::Option(b) => tuple1("Option", DebugNode::Boundary(b)),
                 CommandType::List(inner) => tuple1("List", DebugNode::Cmd(inner)),
-                CommandType::Map(k, v) => tuple2("Map", DebugNode::Key(*k), DebugNode::Cmd(v)),
+                CommandType::Map(k, v) => tuple2("Map", DebugNode::Key(k), DebugNode::Cmd(v)),
                 CommandType::Tuple(items) => tuple1("Tuple", DebugNode::List(items)),
                 CommandType::Record(fields) => tuple1("Record", DebugNode::Fields(fields)),
                 CommandType::OpenRecord(fields) => tuple1("OpenRecord", DebugNode::Fields(fields)),
+                CommandType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
                 CommandType::Any => unit("Any"),
             },
         }
@@ -270,7 +279,7 @@ fn debug_open<'a>(
 ) -> fmt::Result {
     match node.shape() {
         Shape::Boundary(b) => debug_boundary_into(b, out),
-        Shape::Key(k) => out.flagged(&k),
+        Shape::Str(s) => out.flagged(s),
         Shape::Fields { name, nodes } => {
             out.text(name)?;
             if nodes[0].is_some() {

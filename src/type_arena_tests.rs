@@ -354,3 +354,48 @@ fn given_pipe_type_when_interned_unified_and_rendered_then_matches_owned_behavio
         })
     );
 }
+
+#[test]
+fn given_opaque_types_when_interned_then_same_name_dedups_and_roundtrips() {
+    let mut arena = TypeArena::new();
+    let ts_name = arena.intern_name("pg/timestamptz");
+    let ts1 = arena.intern_opaque(ts_name);
+    let ts2 = arena.intern_opaque(ts_name);
+    let uuid_name = arena.intern_name("Uuid");
+    let uuid = arena.intern_opaque(uuid_name);
+
+    assert_eq!(ts1, ts2);
+    assert_ne!(ts1, uuid);
+    assert_eq!(arena.node(ts1), TypeNode::Opaque(ts_name));
+    assert_eq!(
+        arena.to_type(ts1),
+        Type::Opaque("pg/timestamptz".to_string())
+    );
+    assert_eq!(
+        arena.intern_type(&Type::Opaque("pg/timestamptz".to_string())),
+        ts1
+    );
+    assert_eq!(arena.render_type(ts1), "pg/timestamptz");
+    assert_eq!(
+        Type::Opaque("pg/timestamptz".to_string()).to_string(),
+        "pg/timestamptz"
+    );
+}
+
+#[test]
+fn given_opaque_types_when_unified_then_nominal_names_must_match() {
+    let mut inf = Infer::default();
+    let dec_name = inf.arena.intern_name("Decimal");
+    let uuid_name = inf.arena.intern_name("Uuid");
+    let dec1 = inf.arena.intern_opaque(dec_name);
+    let dec2 = inf.arena.intern_opaque(dec_name);
+    let uuid = inf.arena.intern_opaque(uuid_name);
+
+    assert_eq!(inf.unify_id(dec1, dec2), Ok(()));
+    assert_eq!(inf.unify_id(dec1, uuid), Err(UnifyError::Mismatch));
+    assert_eq!(inf.unify_id(dec1, TypeId::TEXT), Err(UnifyError::Mismatch));
+
+    let v = inf.fresh_id();
+    assert_eq!(inf.unify_id(v, dec1), Ok(()));
+    assert_eq!(inf.resolve_id(v), dec1);
+}

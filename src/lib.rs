@@ -64,6 +64,8 @@ mod module_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]
+mod opaque_type_tests;
+#[cfg(test)]
 mod reserve_tests;
 #[cfg(test)]
 mod specialized_command_tests;
@@ -171,6 +173,67 @@ type MetaContractResolver = Arc<
         + Sync,
 >;
 
+/// Host-registered nominal bytes-backed opaque type specification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpaqueTypeSpec {
+    pub name: String,
+    pub key: bool,
+    pub ord: bool,
+}
+
+impl OpaqueTypeSpec {
+    /// Creates an opaque type specification with `key: false` and `ord: false`.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            key: false,
+            ord: false,
+        }
+    }
+
+    /// Opts this opaque type into (or out of) `map` keys and `set` elements.
+    pub fn with_key(mut self, key: bool) -> Self {
+        self.key = key;
+        self
+    }
+
+    /// Opts this opaque type into (or out of) `<`, `>`, `<=`, `>=` ordering.
+    pub fn with_ord(mut self, ord: bool) -> Self {
+        self.ord = ord;
+        self
+    }
+
+    /// Returns the registered nominal type name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Returns whether this opaque type is allowed as a `map` key or `set` element.
+    pub fn is_key(&self) -> bool {
+        self.key
+    }
+
+    /// Returns whether this opaque type supports ordering comparisons (`<`, `>`, `<=`, `>=`).
+    pub fn is_ord(&self) -> bool {
+        self.ord
+    }
+}
+
+fn is_valid_opaque_type_name(name: &str) -> bool {
+    if name.is_empty() || name.trim() != name || name.contains('^') {
+        return false;
+    }
+    if let Some((ns, local)) = name.split_once('/') {
+        if ns.is_empty() || local.is_empty() || local.contains('/') {
+            return false;
+        }
+    }
+    match syntax::parse_form(name, SourceLimits::default()) {
+        Ok(form) => matches!(&form.kind, SyntaxKind::Symbol(sym) if sym.as_ref() == name),
+        Err(_) => false,
+    }
+}
+
 /// Host configuration passed to [`declare_with`].
 ///
 /// Cloning a [`Dialect`] shares its compiled prelude cache across clones,
@@ -188,6 +251,7 @@ pub struct Dialect {
     pub(crate) pipe_sources: Arc<Vec<CommandSig>>,
     pub(crate) pure_fns: Arc<Vec<CommandSig>>,
     pub(crate) pure_fn_handlers: Arc<Vec<Arc<dyn HostPureFn>>>,
+    pub(crate) opaque_types: Arc<Vec<OpaqueTypeSpec>>,
     preludes: Vec<String>,
     compiled_preludes: macros::PreludeCache,
     expansion_limits: ExpansionLimits,
@@ -209,6 +273,7 @@ impl std::fmt::Debug for Dialect {
         s.field("specialized_commands", &self.specialized_commands);
         s.field("pipe_sources", &self.pipe_sources);
         s.field("pure_fns", &self.pure_fns);
+        s.field("opaque_types", &self.opaque_types);
         {
             s.field("preludes", &self.preludes);
             s.field("expansion_limits", &self.expansion_limits);
@@ -398,6 +463,48 @@ impl Dialect {
         &self.pure_fns
     }
 
+    /// Registers a host-owned nominal bytes-backed opaque type.
+    ///
+    /// Names may be unqualified (`Timestamp`) or namespaced (`pg/timestamptz`).
+    /// Invalid symbols, built-in type names, and duplicate registrations are
+    /// rejected by [`Dialect::validate_opaque_types`] and at compile/declare time.
+    pub fn opaque_type(mut self, spec: OpaqueTypeSpec) -> Self {
+        Arc::make_mut(&mut self.opaque_types).push(spec);
+        self
+    }
+
+    /// Returns the registered host opaque type specifications in registration order.
+    pub fn opaque_types(&self) -> &[OpaqueTypeSpec] {
+        &self.opaque_types
+    }
+
+    /// Validates every registered host opaque type specification on this dialect.
+    ///
+    /// Rejects invalid klisp type symbols, built-in type names, and duplicate
+    /// registrations.
+    pub fn validate_opaque_types(&self) -> Result<(), Diagnostic> {
+        let mut seen = std::collections::BTreeSet::new();
+        for spec in self.opaque_types.iter() {
+            let name = spec.name();
+            if lower::BUILTIN_TYPE_NAMES.contains(&name) {
+                return Err(Diagnostic::unplaced(format!(
+                    "opaque type name `{name}` collides with a built-in type"
+                )));
+            }
+            if !is_valid_opaque_type_name(name) {
+                return Err(Diagnostic::unplaced(format!(
+                    "invalid opaque type name `{name}`"
+                )));
+            }
+            if !seen.insert(name) {
+                return Err(Diagnostic::unplaced(format!(
+                    "duplicate opaque type `{name}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Registers a macro prelude source containing `defsyntax` definitions.
     ///
     /// Mutating preludes resets the compiled prelude cache for this dialect.
@@ -450,6 +557,7 @@ impl Dialect {
             pipe_sources: Arc::clone(&self.pipe_sources),
             pure_fns: Arc::clone(&self.pure_fns),
             pure_fn_handlers: Arc::clone(&self.pure_fn_handlers),
+            opaque_types: Arc::clone(&self.opaque_types),
             preludes: Vec::new(),
             compiled_preludes: macros::PreludeCache::default(),
             expansion_limits: self.expansion_limits,
@@ -680,6 +788,7 @@ fn expand_declaration(
             lower::resolve_type_aliases_with_limit(
                 &parsed.type_defs,
                 reserved,
+                dialect.opaque_types(),
                 dialect.type_limits.max_nodes,
                 budget,
             )?
@@ -777,6 +886,7 @@ fn compile_core_with_budget(
 ) -> Result<Core, Diagnostic> {
     #[cfg(test)]
     lower::bump_reads();
+    dialect.validate_opaque_types()?;
     let reservation = lower::Reservation::new(&dialect.reserved_names, name);
     reservation.check(name, Pos { line: 1, col: 1 })?;
     let (expanded_node, aliases) = expand_declaration(

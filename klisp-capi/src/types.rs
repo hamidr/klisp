@@ -124,11 +124,12 @@ pub(crate) fn key_type(kind: klisp_key_kind) -> Result<KeyType, klisp_error> {
     }
 }
 
-pub(crate) fn key_kind(key: KeyType) -> klisp_key_kind {
+pub(crate) fn key_kind(key: &KeyType) -> klisp_key_kind {
     match key {
         KeyType::Int => KLISP_KEY_KIND_INT,
         KeyType::Bool => KLISP_KEY_KIND_BOOL,
         KeyType::Text => KLISP_KEY_KIND_TEXT,
+        KeyType::Opaque(_) => KLISP_KEY_KIND_INVALID,
     }
 }
 

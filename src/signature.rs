@@ -13,29 +13,40 @@ mod render;
 
 pub(crate) use render::debug_boundary_into;
 
-/// Boundary scalar types allowed as map keys or set elements (`int`, `bool`, `text`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Boundary scalar types allowed as map keys or set elements (`int`, `bool`, `text`, or opt-in host opaque).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum KeyType {
     Int,
     Bool,
     Text,
+    Opaque(String),
 }
 
 impl KeyType {
-    /// Returns the klisp key type name (`"int"`, `"bool"`, or `"text"`).
-    pub fn name(self) -> &'static str {
+    /// Builds a host opaque key type.
+    pub fn opaque(name: impl Into<String>) -> Self {
+        KeyType::Opaque(name.into())
+    }
+
+    /// Returns the klisp key type name (`"int"`, `"bool"`, `"text"`, or the opaque type name).
+    pub fn name(&self) -> &str {
         match self {
             KeyType::Int => "int",
             KeyType::Bool => "bool",
             KeyType::Text => "text",
+            KeyType::Opaque(name) => name.as_str(),
         }
     }
 
-    pub(crate) fn to_type_id(self) -> TypeId {
+    pub(crate) fn to_type_id(&self, arena: &mut TypeArena) -> TypeId {
         match self {
             KeyType::Int => TypeId::INT,
             KeyType::Bool => TypeId::BOOL,
             KeyType::Text => TypeId::TEXT,
+            KeyType::Opaque(name) => {
+                let name_id = arena.intern_name(name.as_str());
+                arena.intern_opaque(name_id)
+            }
         }
     }
 
@@ -44,19 +55,21 @@ impl KeyType {
             TypeNode::Int => Ok(KeyType::Int),
             TypeNode::Bool => Ok(KeyType::Bool),
             TypeNode::Text => Ok(KeyType::Text),
+            TypeNode::Opaque(name) => Ok(KeyType::Opaque(arena.name(name).to_string())),
             TypeNode::Var(_) => Err(BoundaryReject::Open),
             _ => Err(BoundaryReject::Unsupported),
         }
     }
 
     /// Returns whether `key` conforms to this key type.
-    pub fn matches_key(self, key: &Key) -> bool {
-        matches!(
-            (self, key),
+    pub fn matches_key(&self, key: &Key) -> bool {
+        match (self, key) {
             (KeyType::Int, Key::Int(_))
-                | (KeyType::Bool, Key::Bool(_))
-                | (KeyType::Text, Key::Text(_))
-        )
+            | (KeyType::Bool, Key::Bool(_))
+            | (KeyType::Text, Key::Text(_)) => true,
+            (KeyType::Opaque(name), Key::Opaque(o)) => o.tag() == name.as_str(),
+            _ => false,
+        }
     }
 }
 
@@ -74,6 +87,8 @@ pub enum BoundaryType {
     Text,
     /// Zero-payload `unit` type (`unit` literal, `^unit` hint).
     Unit,
+    /// Host-registered nominal bytes-backed opaque type.
+    Opaque(String),
     Option(Box<BoundaryType>),
     List(Box<BoundaryType>),
     Tuple(Vec<BoundaryType>),
@@ -204,6 +219,7 @@ impl BoundaryType {
             | BoundaryType::Bool
             | BoundaryType::Text
             | BoundaryType::Unit
+            | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
         }
     }
@@ -267,7 +283,8 @@ impl Clone for BoundaryType {
             BoundaryType::Bool => BoundaryType::Bool,
             BoundaryType::Text => BoundaryType::Text,
             BoundaryType::Unit => BoundaryType::Unit,
-            BoundaryType::Set(k) => BoundaryType::Set(*k),
+            BoundaryType::Opaque(name) => BoundaryType::Opaque(name.clone()),
+            BoundaryType::Set(k) => BoundaryType::Set(k.clone()),
             _ => self.clone_compound(),
         }
     }
@@ -287,7 +304,8 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(BoundaryType::Bool),
                     BoundaryType::Text => built.push(BoundaryType::Text),
                     BoundaryType::Unit => built.push(BoundaryType::Unit),
-                    BoundaryType::Set(k) => built.push(BoundaryType::Set(*k)),
+                    BoundaryType::Opaque(name) => built.push(BoundaryType::Opaque(name.clone())),
+                    BoundaryType::Set(k) => built.push(BoundaryType::Set(k.clone())),
                     BoundaryType::Option(inner) => {
                         walk.exit(BoundaryCloneExit::Option);
                         walk.enter(inner);
@@ -301,7 +319,7 @@ impl BoundaryType {
                         walk.enter_all(items.iter());
                     }
                     BoundaryType::Map(k, v) => {
-                        walk.exit(BoundaryCloneExit::Map(*k));
+                        walk.exit(BoundaryCloneExit::Map(k.clone()));
                         walk.enter(v);
                     }
                     BoundaryType::Record(fields) => {
@@ -391,6 +409,7 @@ impl PartialEq for BoundaryType {
             | (BoundaryType::Bool, BoundaryType::Bool)
             | (BoundaryType::Text, BoundaryType::Text)
             | (BoundaryType::Unit, BoundaryType::Unit) => true,
+            (BoundaryType::Opaque(x), BoundaryType::Opaque(y)) => x == y,
             (BoundaryType::Set(x), BoundaryType::Set(y)) => x == y,
             (
                 BoundaryType::Int
@@ -398,6 +417,7 @@ impl PartialEq for BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Unit
+                | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_),
                 _,
             ) => false,
@@ -422,6 +442,11 @@ impl BoundaryType {
                 | (BoundaryType::Bool, BoundaryType::Bool)
                 | (BoundaryType::Text, BoundaryType::Text)
                 | (BoundaryType::Unit, BoundaryType::Unit) => {}
+                (BoundaryType::Opaque(x), BoundaryType::Opaque(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
                 (BoundaryType::Set(x), BoundaryType::Set(y)) => {
                     if x != y {
                         return false;
@@ -492,7 +517,11 @@ impl BoundaryType {
 impl Eq for BoundaryType {}
 
 fn is_boundary_key(key: &Key) -> bool {
-    matches!(key, Key::Int(_) | Key::Bool(_) | Key::Text(_))
+    match key {
+        Key::Int(_) | Key::Bool(_) | Key::Text(_) => true,
+        Key::Opaque(o) => !o.tag().is_empty(),
+        Key::Char(_) => false,
+    }
 }
 
 #[inline]
@@ -504,6 +533,7 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
         | Value::Text(_)
         | Value::Unit
         | Value::Option(None) => true,
+        Value::Opaque(o) => !o.tag().is_empty(),
         Value::Char(_) | Value::Func(_) | Value::Lazy(_) => false,
         Value::Pipe(_) => false,
         _ => is_boundary_value_compound(v),
@@ -558,7 +588,12 @@ fn is_boundary_value_compound(v: &Value) -> bool {
                     walk.enter(payload);
                 }
             }
-            Value::Char(_) | Value::Func(_) | Value::Opaque(_) | Value::Lazy(_) => return false,
+            Value::Opaque(o) => {
+                if o.tag().is_empty() {
+                    return false;
+                }
+            }
+            Value::Char(_) | Value::Func(_) | Value::Lazy(_) => return false,
             Value::Pipe(_) => return false,
         }
     }
@@ -566,6 +601,11 @@ fn is_boundary_value_compound(v: &Value) -> bool {
 }
 
 impl BoundaryType {
+    /// Builds a host-registered nominal opaque boundary type.
+    pub fn opaque(name: impl Into<String>) -> Self {
+        BoundaryType::Opaque(name.into())
+    }
+
     /// Builds an optional boundary type `(option inner)`.
     pub fn option(inner: BoundaryType) -> Self {
         BoundaryType::Option(Box::new(inner))
@@ -702,6 +742,7 @@ impl BoundaryType {
             | BoundaryType::Bool
             | BoundaryType::Text
             | BoundaryType::Unit
+            | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
             BoundaryType::Pipe(_) => true,
             _ => self.contains_pipe_compound(),
@@ -723,6 +764,7 @@ impl BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Unit
+                | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
                 BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
@@ -748,6 +790,7 @@ impl BoundaryType {
             | BoundaryType::Bool
             | BoundaryType::Text
             | BoundaryType::Unit
+            | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
             BoundaryType::OpenRecord(_) => true,
             _ => self.contains_open_record_compound(),
@@ -769,6 +812,7 @@ impl BoundaryType {
                 | BoundaryType::Bool
                 | BoundaryType::Text
                 | BoundaryType::Unit
+                | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
                 BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
@@ -795,13 +839,15 @@ impl BoundaryType {
             | (BoundaryType::Text, Value::Text(_))
             | (BoundaryType::Unit, Value::Unit)
             | (BoundaryType::Option(_), Value::Option(None)) => true,
+            (BoundaryType::Opaque(name), Value::Opaque(o)) => o.tag() == name.as_str(),
             (BoundaryType::Pipe(_), Value::Pipe(_)) => true,
             (
                 BoundaryType::Int
                 | BoundaryType::Float
                 | BoundaryType::Bool
                 | BoundaryType::Text
-                | BoundaryType::Unit,
+                | BoundaryType::Unit
+                | BoundaryType::Opaque(_),
                 _,
             ) => false,
             _ => self.matches_value_compound(v),
@@ -824,6 +870,11 @@ impl BoundaryType {
                 | (BoundaryType::Text, Value::Text(_))
                 | (BoundaryType::Unit, Value::Unit)
                 | (BoundaryType::Option(_), Value::Option(None)) => {}
+                (BoundaryType::Opaque(name), Value::Opaque(o)) => {
+                    if o.tag() != name.as_str() {
+                        return false;
+                    }
+                }
                 (BoundaryType::Option(inner), Value::Option(Some(v))) => {
                     walk.enter((inner, v));
                 }
@@ -898,7 +949,14 @@ impl BoundaryType {
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
             BoundaryType::Unit => TypeId::UNIT,
-            BoundaryType::Set(k) => arena.intern_set(k.to_type_id()),
+            BoundaryType::Opaque(name) => {
+                let name_id = arena.intern_name(name.as_str());
+                arena.intern_opaque(name_id)
+            }
+            BoundaryType::Set(k) => {
+                let k_id = k.to_type_id(arena);
+                arena.intern_set(k_id)
+            }
             _ => self.to_type_id_compound(arena),
         }
     }
@@ -929,7 +987,14 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
-                    BoundaryType::Set(k) => built.push(arena.intern_set(k.to_type_id())),
+                    BoundaryType::Opaque(name) => {
+                        let name_id = arena.intern_name(name.as_str());
+                        built.push(arena.intern_opaque(name_id));
+                    }
+                    BoundaryType::Set(k) => {
+                        let k_id = k.to_type_id(arena);
+                        built.push(arena.intern_set(k_id));
+                    }
                     BoundaryType::Option(inner) => {
                         walk.exit(Exit::Option);
                         walk.enter(inner);
@@ -943,7 +1008,7 @@ impl BoundaryType {
                         walk.enter_all(items.iter());
                     }
                     BoundaryType::Map(k, v) => {
-                        walk.exit(Exit::Map(*k));
+                        walk.exit(Exit::Map(k.clone()));
                         walk.enter(v);
                     }
                     BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
@@ -984,7 +1049,8 @@ impl BoundaryType {
                         }
                         Exit::Map(k) => {
                             let v = built.pop().expect("map value");
-                            arena.intern_map(k.to_type_id(), v)
+                            let k_id = k.to_type_id(arena);
+                            arena.intern_map(k_id, v)
                         }
                         Exit::Record(keys) => {
                             let start = built.len() - keys.len();
@@ -1027,7 +1093,14 @@ impl BoundaryType {
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
             BoundaryType::Unit => TypeId::UNIT,
-            BoundaryType::Set(k) => infer.arena.intern_set(k.to_type_id()),
+            BoundaryType::Opaque(name) => {
+                let name_id = infer.arena.intern_name(name.as_str());
+                infer.arena.intern_opaque(name_id)
+            }
+            BoundaryType::Set(k) => {
+                let k_id = k.to_type_id(&mut infer.arena);
+                infer.arena.intern_set(k_id)
+            }
             _ => self.to_type_id_with_infer_compound(infer),
         }
     }
@@ -1059,7 +1132,14 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
-                    BoundaryType::Set(k) => built.push(infer.arena.intern_set(k.to_type_id())),
+                    BoundaryType::Opaque(name) => {
+                        let name_id = infer.arena.intern_name(name.as_str());
+                        built.push(infer.arena.intern_opaque(name_id));
+                    }
+                    BoundaryType::Set(k) => {
+                        let k_id = k.to_type_id(&mut infer.arena);
+                        built.push(infer.arena.intern_set(k_id));
+                    }
                     BoundaryType::Option(inner) => {
                         walk.exit(Exit::Option);
                         walk.enter(inner);
@@ -1073,7 +1153,7 @@ impl BoundaryType {
                         walk.enter_all(items.iter());
                     }
                     BoundaryType::Map(k, v) => {
-                        walk.exit(Exit::Map(*k));
+                        walk.exit(Exit::Map(k.clone()));
                         walk.enter(v);
                     }
                     BoundaryType::Record(fields) => {
@@ -1124,7 +1204,8 @@ impl BoundaryType {
                         }
                         Exit::Map(k) => {
                             let v = built.pop().expect("map value");
-                            infer.arena.intern_map(k.to_type_id(), v)
+                            let k_id = k.to_type_id(&mut infer.arena);
+                            infer.arena.intern_map(k_id, v)
                         }
                         Exit::Record(keys) => {
                             let start = built.len() - keys.len();
@@ -1182,6 +1263,9 @@ impl BoundaryType {
             TypeNode::Bool => return Ok(BoundaryType::Bool),
             TypeNode::Text => return Ok(BoundaryType::Text),
             TypeNode::Unit => return Ok(BoundaryType::Unit),
+            TypeNode::Opaque(name) => {
+                return Ok(BoundaryType::Opaque(arena.name(name).to_string()))
+            }
             TypeNode::Var(_) => return Err(BoundaryReject::Open),
             _ => {}
         }
@@ -1221,6 +1305,9 @@ impl BoundaryType {
                     TypeNode::Bool => built.push(BoundaryType::Bool),
                     TypeNode::Text => built.push(BoundaryType::Text),
                     TypeNode::Unit => built.push(BoundaryType::Unit),
+                    TypeNode::Opaque(name) => {
+                        built.push(BoundaryType::Opaque(arena.name(name).to_string()));
+                    }
                     TypeNode::Option(inner) => {
                         walk.exit(Exit::Option);
                         walk.enter((inner, cur_pos));
@@ -2208,5 +2295,72 @@ mod tests {
             Err(BoundaryReject::Unsupported)
         );
         assert_eq!(event_ty.to_type_id(&mut arena), enum_id);
+    }
+
+    #[test]
+    fn given_opaque_key_type_when_matched_and_converted_then_rules_hold() {
+        use super::{BoundaryReject, KeyType};
+        use crate::value::Key;
+
+        let kt = KeyType::opaque("pg/uuid");
+        assert_eq!(kt, KeyType::Opaque("pg/uuid".to_string()));
+        assert_eq!(kt.name(), "pg/uuid");
+        assert_eq!(kt.to_string(), "pg/uuid");
+
+        let ok_key = Key::Opaque(std::sync::Arc::new(crate::value::OpaqueVal::new(
+            "pg/uuid",
+            [1u8, 2, 3],
+        )));
+        let wrong_tag = Key::Opaque(std::sync::Arc::new(crate::value::OpaqueVal::new(
+            "Decimal",
+            [1u8, 2, 3],
+        )));
+        assert!(kt.matches_key(&ok_key));
+        assert!(!kt.matches_key(&wrong_tag));
+        assert!(!kt.matches_key(&Key::Int(1)));
+
+        let mut arena = crate::types::TypeArena::new();
+        let tid = kt.to_type_id(&mut arena);
+        assert_eq!(KeyType::from_type_id(&arena, tid), Ok(kt.clone()));
+        assert_eq!(
+            KeyType::from_type_id(&arena, crate::types::TypeId::FLOAT),
+            Err(BoundaryReject::Unsupported)
+        );
+    }
+
+    #[test]
+    fn given_opaque_boundary_type_when_matched_rendered_and_converted_then_rules_hold() {
+        use super::{is_boundary_value, BoundaryType, KeyType, Position};
+
+        let ts_ty = BoundaryType::opaque("pg/timestamptz");
+        assert_eq!(ts_ty, BoundaryType::Opaque("pg/timestamptz".to_string()));
+        assert_eq!(ts_ty.to_string(), "pg/timestamptz");
+        assert_eq!(format!("{ts_ty:?}"), "Opaque(\"pg/timestamptz\")");
+        assert!(!ts_ty.contains_pipe());
+        assert!(!ts_ty.contains_open_record());
+
+        let ts_val = Value::opaque_bytes("pg/timestamptz", [0u8, 1, 2]);
+        let other_val = Value::opaque_bytes("Uuid", [0u8, 1, 2]);
+        assert!(ts_ty.matches_value(&ts_val));
+        assert!(!ts_ty.matches_value(&other_val));
+        assert!(!ts_ty.matches_value(&Value::Int(0)));
+        assert!(is_boundary_value(&ts_val));
+        assert!(!is_boundary_value(&Value::opaque_bytes("", [1u8])));
+
+        let map_ty = BoundaryType::map(KeyType::opaque("Uuid"), ts_ty.clone());
+        assert_eq!(map_ty.to_string(), "(map Uuid pg/timestamptz)");
+        let set_ty = BoundaryType::set(KeyType::opaque("Uuid"));
+        assert_eq!(set_ty.to_string(), "(set Uuid)");
+
+        let mut arena = crate::types::TypeArena::new();
+        let tid = ts_ty.to_type_id(&mut arena);
+        assert_eq!(
+            BoundaryType::from_type_id(&arena, tid, Position::Param),
+            Ok(ts_ty.clone())
+        );
+        assert_eq!(
+            BoundaryType::from_type_id(&arena, tid, Position::Return),
+            Ok(ts_ty)
+        );
     }
 }

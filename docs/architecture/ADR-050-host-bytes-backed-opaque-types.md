@@ -181,7 +181,7 @@ closed to domain-specific scalars while unblocking `PRD-004` Phase 1 and
 ## Tasks
 
 - [x] T1 Add `OpaqueVal`, `Value::Opaque`, `Key::Opaque`, redacted `#<Name>` display, `Value::compare`, `heap_bytes`, stack-safe `DropDrain`, and `ValueFolder` support in `src/value.rs`, with unit tests
-- [ ] T2 Add `OpaqueTypeSpec`, `Dialect::opaque_type`, `BoundaryType::Opaque`, `KeyType::Opaque` (`Copy` -> `Clone` migration), `CommandType::Opaque`, and `TypeNode::Opaque` with built-in/duplicate/deftype/defdata collision checks (after: T1)
+- [x] T2 Add `OpaqueTypeSpec`, `Dialect::opaque_type`, `BoundaryType::Opaque`, `KeyType::Opaque` (`Copy` -> `Clone` migration), `CommandType::Opaque`, and `TypeNode::Opaque` with built-in/duplicate/deftype/defdata collision checks (after: T1)
 - [ ] T3 Wire host opaque types into `src/typer.rs`, `src/lower.rs`, `src/module.rs`, and `src/lib.rs` for `^Name`/`defsig` annotations, nominal unification, `=`, opt-in `key: bool` (`map`/`set`), and opt-in `ord: bool` (`<`/`>`/`<=`/`>=`), with `Dialect::pure_fn` tests (after: T2)
 - [ ] T4 Add inline RFC 4648 base64 `#klisp/opaque` EDN codec under `SourceLimits`, `Journal`/`IoCache` support, and optional `:opaque_types` artifact serialization with fail-closed dialect/flag validation in `src/artifact.rs`, with round-trip and mismatch tests (after: T3)
 - [ ] T5 Bump `KLISP_ABI_VERSION` to 16 in `klisp-capi` and expose `KLISP_TYPE_KIND_OPAQUE`, `KLISP_KEY_KIND_OPAQUE`, `klisp_dialect_builder_add_opaque_type`, `klisp_type_new_opaque`, `klisp_type_get_opaque_name`, `klisp_type_new_map_opaque`, `klisp_type_new_set_opaque`, `klisp_type_get_key_opaque_name`, `klisp_value_new_opaque`, and `klisp_value_get_opaque`, with tests and callgraph baseline update (after: T4)

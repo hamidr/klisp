@@ -272,6 +272,7 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
         Bool,
         Text,
         Unit,
+        Opaque(String),
         Option(Box<Mirror>),
         List(Box<Mirror>),
         Tuple(Vec<Mirror>),
@@ -293,11 +294,12 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             BoundaryType::Bool => Mirror::Bool,
             BoundaryType::Text => Mirror::Text,
             BoundaryType::Unit => Mirror::Unit,
+            BoundaryType::Opaque(name) => Mirror::Opaque(name.clone()),
             BoundaryType::Option(inner) => Mirror::Option(Box::new(to_mirror(inner))),
             BoundaryType::List(inner) => Mirror::List(Box::new(to_mirror(inner))),
             BoundaryType::Tuple(items) => Mirror::Tuple(items.iter().map(to_mirror).collect()),
-            BoundaryType::Map(k, v) => Mirror::Map(*k, Box::new(to_mirror(v))),
-            BoundaryType::Set(k) => Mirror::Set(*k),
+            BoundaryType::Map(k, v) => Mirror::Map(k.clone(), Box::new(to_mirror(v))),
+            BoundaryType::Set(k) => Mirror::Set(k.clone()),
             BoundaryType::Record(fields) => Mirror::Record(
                 fields
                     .iter()
@@ -350,6 +352,11 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             )])),
         ),
         ("j".to_string(), BoundaryType::pipe(BoundaryType::Text)),
+        ("k".to_string(), BoundaryType::opaque("pg/timestamptz")),
+        (
+            "l".to_string(),
+            BoundaryType::set(KeyType::opaque("pg/uuid")),
+        ),
     ]));
 
     let mirror = to_mirror(&sample);

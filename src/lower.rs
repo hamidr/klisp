@@ -199,8 +199,7 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
     "defsyntax",
 ];
 
-#[cfg(any(feature = "modules", feature = "include"))]
-const BUILTIN_TYPE_NAMES: &[&str] = &[
+pub(crate) const BUILTIN_TYPE_NAMES: &[&str] = &[
     "int", "float", "text", "bool", "char", "unit", "option", "list", "tuple", "map", "set", "io",
     "pipe", "open", "_",
 ];
@@ -1251,6 +1250,7 @@ pub(crate) fn resolve_type_aliases(
     resolve_type_aliases_in(
         defs,
         reserved,
+        &[],
         false,
         crate::types::DEFAULT_MAX_TYPE_NODES,
         &mut none,
@@ -1261,10 +1261,11 @@ pub(crate) fn resolve_type_aliases(
 pub(crate) fn resolve_type_aliases_with_limit(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
+    opaque_types: &[crate::OpaqueTypeSpec],
     max_nodes: usize,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, reserved, false, max_nodes, budget)
+    resolve_type_aliases_in(defs, reserved, opaque_types, false, max_nodes, budget)
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
@@ -1273,13 +1274,14 @@ pub(crate) fn resolve_type_aliases_permissive_with_limit(
     max_nodes: usize,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
 ) -> Res<TypeAliases> {
-    resolve_type_aliases_in(defs, &BTreeSet::new(), true, max_nodes, budget)
+    resolve_type_aliases_in(defs, &BTreeSet::new(), &[], true, max_nodes, budget)
 }
 
 #[cfg(any(feature = "modules", feature = "include"))]
 fn resolve_type_aliases_in(
     defs: &[(String, Syntax)],
     reserved: &BTreeSet<String>,
+    opaque_types: &[crate::OpaqueTypeSpec],
     permissive: bool,
     max_nodes: usize,
     budget: &mut crate::budget::CompileBudgetGuard<'_>,
@@ -1331,6 +1333,18 @@ fn resolve_type_aliases_in(
         reservation
             .check(&name_str, name_pos)
             .map_err(|d| d.with_source_if_none(src_name))?;
+        if opaque_types.iter().any(|o| o.name() == name_str.as_ref()) {
+            let kind = if form.is_defdata() {
+                "defdata"
+            } else {
+                "deftype"
+            };
+            return Err(Diagnostic::new(
+                format!("{kind} cannot redefine host opaque type `{name_str}`"),
+                name_pos,
+            )
+            .with_source(src_name.as_str()));
+        }
         if let Some(prev_src) = owners.insert(name_id, src_name.clone()) {
             let msg = if prev_src == *src_name {
                 format!("duplicate type definition `{name_str}`")

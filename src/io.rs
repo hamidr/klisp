@@ -42,10 +42,17 @@ pub enum CommandType {
     /// unresolved polymorphic empty values (`nil`, `[]`, `(hmap)`, `#{}`). Rejects
     /// function values, `io` handles, and `pipe` handles, and is rejected
     /// anywhere in return position.
+    /// Host-registered nominal bytes-backed opaque type.
+    Opaque(String),
     Any,
 }
 
 impl CommandType {
+    /// Builds a host-registered nominal opaque command type.
+    pub fn opaque(name: impl Into<String>) -> Self {
+        CommandType::Opaque(name.into())
+    }
+
     /// Builds the `unit` command type (`CommandType::Scalar(BoundaryType::Unit)`).
     ///
     /// Use this as the return type of fire-and-forget host commands so
@@ -188,7 +195,10 @@ impl CommandType {
             CommandType::List(_) | CommandType::Map(_, _) => true,
             CommandType::Tuple(items) => !items.is_empty(),
             CommandType::Record(fields) | CommandType::OpenRecord(fields) => !fields.is_empty(),
-            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => false,
+            CommandType::Scalar(_)
+            | CommandType::Option(_)
+            | CommandType::Opaque(_)
+            | CommandType::Any => false,
         }
     }
 
@@ -220,7 +230,7 @@ impl CommandType {
     pub(crate) fn contains_pipe(&self) -> bool {
         match self {
             CommandType::Scalar(b) | CommandType::Option(b) => b.contains_pipe(),
-            CommandType::Any => false,
+            CommandType::Opaque(_) | CommandType::Any => false,
             _ => self.contains_pipe_compound(),
         }
     }
@@ -245,7 +255,7 @@ impl CommandType {
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
                 }
-                CommandType::Any => {}
+                CommandType::Opaque(_) | CommandType::Any => {}
             }
         }
         false
@@ -255,7 +265,7 @@ impl CommandType {
     pub(crate) fn contains_boundary_open_record(&self) -> bool {
         match self {
             CommandType::Scalar(b) | CommandType::Option(b) => b.contains_open_record(),
-            CommandType::Any => false,
+            CommandType::Opaque(_) | CommandType::Any => false,
             _ => self.contains_boundary_open_record_compound(),
         }
     }
@@ -280,7 +290,7 @@ impl CommandType {
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());
                 }
-                CommandType::Any => {}
+                CommandType::Opaque(_) | CommandType::Any => {}
             }
         }
         false
@@ -289,7 +299,10 @@ impl CommandType {
     #[inline]
     pub(crate) fn contains_command_open_record(&self) -> bool {
         match self {
-            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => false,
+            CommandType::Scalar(_)
+            | CommandType::Option(_)
+            | CommandType::Opaque(_)
+            | CommandType::Any => false,
             CommandType::OpenRecord(_) => true,
             _ => self.contains_command_open_record_compound(),
         }
@@ -305,7 +318,10 @@ impl CommandType {
                 Event::Exit(never) => match never {},
             };
             match cur {
-                CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any => {}
+                CommandType::Scalar(_)
+                | CommandType::Option(_)
+                | CommandType::Opaque(_)
+                | CommandType::Any => {}
                 CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) => walk.enter_all(fields.values()),
@@ -318,7 +334,7 @@ impl CommandType {
     #[inline]
     pub(crate) fn contains_command_any(&self) -> bool {
         match self {
-            CommandType::Scalar(_) | CommandType::Option(_) => false,
+            CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Opaque(_) => false,
             CommandType::Any => true,
             _ => self.contains_command_any_compound(),
         }
@@ -334,7 +350,7 @@ impl CommandType {
                 Event::Exit(never) => match never {},
             };
             match cur {
-                CommandType::Scalar(_) | CommandType::Option(_) => {}
+                CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Opaque(_) => {}
                 CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
@@ -358,6 +374,10 @@ impl CommandType {
             CommandType::Option(b) => {
                 let inner = b.to_type_id(&mut infer.arena);
                 infer.arena.intern_option(inner)
+            }
+            CommandType::Opaque(name) => {
+                let name_id = infer.arena.intern_name(name.as_str());
+                infer.arena.intern_opaque(name_id)
             }
             CommandType::Any => {
                 let ty = infer.fresh_id();
@@ -395,12 +415,16 @@ impl CommandType {
                         let inner = b.to_type_id(&mut infer.arena);
                         built.push(infer.arena.intern_option(inner));
                     }
+                    CommandType::Opaque(name) => {
+                        let name_id = infer.arena.intern_name(name.as_str());
+                        built.push(infer.arena.intern_opaque(name_id));
+                    }
                     CommandType::List(e) => {
                         walk.exit(Exit::List);
                         walk.enter(e);
                     }
                     CommandType::Map(k, v) => {
-                        walk.exit(Exit::Map(*k));
+                        walk.exit(Exit::Map(k.clone()));
                         walk.enter(v);
                     }
                     CommandType::Tuple(ts) => {
@@ -437,7 +461,8 @@ impl CommandType {
                         }
                         Exit::Map(k) => {
                             let v = built.pop().expect("map val");
-                            infer.arena.intern_map(k.to_type_id(), v)
+                            let k_id = k.to_type_id(&mut infer.arena);
+                            infer.arena.intern_map(k_id, v)
                         }
                         Exit::Tuple(len) => {
                             let start = built.len() - len;
@@ -475,6 +500,10 @@ impl CommandType {
                 let inner = b.to_type_id(arena);
                 arena.intern_option(inner)
             }
+            CommandType::Opaque(name) => {
+                let name_id = arena.intern_name(name.as_str());
+                arena.intern_opaque(name_id)
+            }
             CommandType::Any => crate::types::TypeId::UNIT,
             _ => self.to_type_id_compound(arena),
         }
@@ -501,12 +530,16 @@ impl CommandType {
                         let inner = b.to_type_id(arena);
                         built.push(arena.intern_option(inner));
                     }
+                    CommandType::Opaque(name) => {
+                        let name_id = arena.intern_name(name.as_str());
+                        built.push(arena.intern_opaque(name_id));
+                    }
                     CommandType::List(e) => {
                         walk.exit(Exit::List);
                         walk.enter(e);
                     }
                     CommandType::Map(k, v) => {
-                        walk.exit(Exit::Map(*k));
+                        walk.exit(Exit::Map(k.clone()));
                         walk.enter(v);
                     }
                     CommandType::Tuple(ts) => {
@@ -531,7 +564,8 @@ impl CommandType {
                         }
                         Exit::Map(k) => {
                             let v = built.pop().expect("map val");
-                            arena.intern_map(k.to_type_id(), v)
+                            let k_id = k.to_type_id(arena);
+                            arena.intern_map(k_id, v)
                         }
                         Exit::Tuple(len) => {
                             let start = built.len() - len;
@@ -559,6 +593,8 @@ impl CommandType {
             (CommandType::Option(_), Value::Option(None)) => true,
             (CommandType::Option(b), Value::Option(Some(inner))) => b.matches_value(inner),
             (CommandType::Option(_), _) => false,
+            (CommandType::Opaque(name), Value::Opaque(o)) => o.tag() == name.as_str(),
+            (CommandType::Opaque(_), _) => false,
             (CommandType::Any, val) => is_any_command_value(val),
             _ => self.matches_value_compound(v),
         }
@@ -582,6 +618,11 @@ impl CommandType {
                 (CommandType::Option(_), Value::Option(None)) => {}
                 (CommandType::Option(b), Value::Option(Some(inner))) => {
                     if !b.matches_value(inner) {
+                        return false;
+                    }
+                }
+                (CommandType::Opaque(name), Value::Opaque(o)) => {
+                    if o.tag() != name.as_str() {
                         return false;
                     }
                 }
@@ -707,6 +748,7 @@ impl Clone for CommandType {
         match self {
             CommandType::Scalar(b) => CommandType::Scalar(b.clone()),
             CommandType::Option(b) => CommandType::Option(b.clone()),
+            CommandType::Opaque(name) => CommandType::Opaque(name.clone()),
             CommandType::Any => CommandType::Any,
             _ => self.clone_compound(),
         }
@@ -724,13 +766,14 @@ impl CommandType {
                 Event::Enter(node) => match node {
                     CommandType::Scalar(b) => built.push(CommandType::Scalar(b.clone())),
                     CommandType::Option(b) => built.push(CommandType::Option(b.clone())),
+                    CommandType::Opaque(name) => built.push(CommandType::Opaque(name.clone())),
                     CommandType::Any => built.push(CommandType::Any),
                     CommandType::List(inner) => {
                         walk.exit(CommandCloneExit::List);
                         walk.enter(inner);
                     }
                     CommandType::Map(k, v) => {
-                        walk.exit(CommandCloneExit::Map(*k));
+                        walk.exit(CommandCloneExit::Map(k.clone()));
                         walk.enter(v);
                     }
                     CommandType::Tuple(items) => {
@@ -785,8 +828,15 @@ impl PartialEq for CommandType {
         match (self, other) {
             (CommandType::Scalar(x), CommandType::Scalar(y))
             | (CommandType::Option(x), CommandType::Option(y)) => x == y,
+            (CommandType::Opaque(x), CommandType::Opaque(y)) => x == y,
             (CommandType::Any, CommandType::Any) => true,
-            (CommandType::Scalar(_) | CommandType::Option(_) | CommandType::Any, _) => false,
+            (
+                CommandType::Scalar(_)
+                | CommandType::Option(_)
+                | CommandType::Opaque(_)
+                | CommandType::Any,
+                _,
+            ) => false,
             _ => self.eq_compound(other),
         }
     }
@@ -805,6 +855,11 @@ impl CommandType {
             match (a, b) {
                 (CommandType::Scalar(x), CommandType::Scalar(y))
                 | (CommandType::Option(x), CommandType::Option(y)) => {
+                    if x != y {
+                        return false;
+                    }
+                }
+                (CommandType::Opaque(x), CommandType::Opaque(y)) => {
                     if x != y {
                         return false;
                     }
@@ -898,7 +953,12 @@ fn is_any_command_value_compound(v: &Value) -> bool {
                     walk.enter(payload);
                 }
             }
-            Value::Func(_) | Value::Pipe(_) | Value::Opaque(_) | Value::Lazy(_) => return false,
+            Value::Opaque(o) => {
+                if o.tag().is_empty() {
+                    return false;
+                }
+            }
+            Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => return false,
         }
     }
     true
@@ -2300,5 +2360,30 @@ mod command_enum_tests {
         ]));
         assert!(open_cmd.matches_value(&rec_ok));
         assert!(!open_cmd.matches_value(&rec_bad));
+    }
+
+    #[test]
+    fn given_command_type_opaque_when_matched_rendered_and_converted_then_rules_hold() {
+        let cmd_ty = CommandType::opaque("pg/timestamptz");
+        assert_eq!(cmd_ty, CommandType::Opaque("pg/timestamptz".to_string()));
+        assert_eq!(cmd_ty.to_string(), "pg/timestamptz");
+        assert_eq!(format!("{cmd_ty:?}"), "Opaque(\"pg/timestamptz\")");
+
+        let ok_val = Value::opaque_bytes("pg/timestamptz", [1u8, 2]);
+        let wrong_val = Value::opaque_bytes("Uuid", [1u8, 2]);
+        assert!(cmd_ty.matches_value(&ok_val));
+        assert!(!cmd_ty.matches_value(&wrong_val));
+        assert!(!cmd_ty.matches_value(&Value::Int(1)));
+
+        assert!(CommandType::Any.matches_value(&ok_val));
+        assert!(!CommandType::Any.matches_value(&Value::opaque_bytes("", [1u8])));
+
+        let mut arena = crate::types::TypeArena::new();
+        let name_id = arena.intern_name("pg/timestamptz");
+        let expected_id = arena.intern_opaque(name_id);
+        assert_eq!(cmd_ty.to_type_id(&mut arena), expected_id);
+
+        let sig = CommandSig::new("ts/now", vec![cmd_ty.clone()], cmd_ty);
+        assert!(sig.validate("command").is_ok());
     }
 }

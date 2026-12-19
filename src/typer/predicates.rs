@@ -27,7 +27,8 @@ fn is_equatable_inner(arena: &TypeArena, root: TypeId, allow_open: bool) -> bool
             | TypeNode::Bool
             | TypeNode::Text
             | TypeNode::Char
-            | TypeNode::Unit => {}
+            | TypeNode::Unit
+            | TypeNode::Opaque(_) => {}
             TypeNode::List(e) | TypeNode::Set(e) | TypeNode::Option(e) => stack.push(e),
             TypeNode::Map(k, v) => {
                 stack.push(v);
@@ -165,7 +166,7 @@ fn check_boundary_key_type_id(
     allowed_open: Option<&BTreeSet<u32>>,
 ) -> Result<(), String> {
     match arena.node(k) {
-        TypeNode::Int | TypeNode::Bool | TypeNode::Text => Ok(()),
+        TypeNode::Int | TypeNode::Bool | TypeNode::Text | TypeNode::Opaque(_) => Ok(()),
         TypeNode::Var(id) if allowed_open.is_some_and(|s| s.contains(&id)) => Ok(()),
         TypeNode::Var(_) => Err(format!(
             "{what} in open-record command argument has an unresolved type variable; add a type annotation"
@@ -207,7 +208,8 @@ fn check_boundary_value_type_id(
                     | TypeNode::Float
                     | TypeNode::Bool
                     | TypeNode::Text
-                    | TypeNode::Unit => None,
+                    | TypeNode::Unit
+                    | TypeNode::Opaque(_) => None,
                     TypeNode::Var(v) if allowed_open.is_some_and(|s| s.contains(&v)) => None,
                     TypeNode::Var(_) => Some(
                         "open-record command argument contains an unresolved type variable; add a type annotation"
@@ -339,6 +341,7 @@ pub(super) fn check_any_command_value_type_id(
                     | TypeNode::Text
                     | TypeNode::Char
                     | TypeNode::Unit
+                    | TypeNode::Opaque(_)
                     | TypeNode::Var(_) => None,
                     TypeNode::Option(inner) | TypeNode::List(inner) => {
                         stack.push(Frame::Enter(inner));

@@ -174,7 +174,10 @@ impl TypeNode {
                     BoundaryType::Bool => built.push(TypeNode::Bool),
                     BoundaryType::Text => built.push(TypeNode::Text),
                     BoundaryType::Unit => built.push(TypeNode::Unit),
-                    BoundaryType::Set(key) => built.push(TypeNode::Set(*key)),
+                    BoundaryType::Opaque(_) => {
+                        unreachable!("C API opaque type inspection is not yet exposed")
+                    }
+                    BoundaryType::Set(key) => built.push(TypeNode::Set(key.clone())),
                     BoundaryType::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
@@ -192,7 +195,7 @@ impl TypeNode {
                         stack.extend(items.iter().rev().map(Step::Enter));
                     }
                     BoundaryType::Map(key, value) => {
-                        stack.push(Step::Map(*key));
+                        stack.push(Step::Map(key.clone()));
                         stack.push(Step::Enter(value));
                     }
                     BoundaryType::Record(fields) => {
@@ -298,7 +301,7 @@ impl TypeNode {
                     TypeNode::Bool => built.push(BoundaryType::Bool),
                     TypeNode::Text => built.push(BoundaryType::Text),
                     TypeNode::Unit => built.push(BoundaryType::Unit),
-                    TypeNode::Set(key) => built.push(BoundaryType::set(*key)),
+                    TypeNode::Set(key) => built.push(BoundaryType::set(key.clone())),
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
                         stack.push(Step::Enter(inner));
@@ -316,7 +319,7 @@ impl TypeNode {
                         stack.extend(items.iter().rev().map(Step::Enter));
                     }
                     TypeNode::Map(key, value) => {
-                        stack.push(Step::Map(*key));
+                        stack.push(Step::Map(key.clone()));
                         stack.push(Step::Enter(value));
                     }
                     TypeNode::Record(fields) => {
@@ -428,7 +431,7 @@ impl TypeNode {
                         stack.extend(items.iter().rev().map(Step::Enter));
                     }
                     TypeNode::Map(key, value) => {
-                        stack.push(Step::Map(*key));
+                        stack.push(Step::Map(key.clone()));
                         stack.push(Step::Enter(value));
                     }
                     TypeNode::Record(fields) => {
@@ -517,7 +520,7 @@ impl Clone for TypeNode {
                     TypeNode::Bool => built.push(TypeNode::Bool),
                     TypeNode::Text => built.push(TypeNode::Text),
                     TypeNode::Unit => built.push(TypeNode::Unit),
-                    TypeNode::Set(key) => built.push(TypeNode::Set(*key)),
+                    TypeNode::Set(key) => built.push(TypeNode::Set(key.clone())),
                     TypeNode::Any => built.push(TypeNode::Any),
                     TypeNode::Option(inner) => {
                         stack.push(Step::Option);
@@ -536,7 +539,7 @@ impl Clone for TypeNode {
                         stack.extend(items.iter().rev().map(Step::Enter));
                     }
                     TypeNode::Map(key, value) => {
-                        stack.push(Step::Map(*key));
+                        stack.push(Step::Map(key.clone()));
                         stack.push(Step::Enter(value));
                     }
                     TypeNode::Record(fields) => {

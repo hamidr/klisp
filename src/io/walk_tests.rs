@@ -235,6 +235,7 @@ fn given_command_type_of_every_variant_when_debug_and_pretty_debug_formatted_the
         Tuple(Vec<Mirror>),
         Record(BTreeMap<String, Mirror>),
         OpenRecord(BTreeMap<String, Mirror>),
+        Opaque(String),
         Any,
     }
 
@@ -243,7 +244,7 @@ fn given_command_type_of_every_variant_when_debug_and_pretty_debug_formatted_the
             CommandType::Scalar(b) => Mirror::Scalar(b.clone()),
             CommandType::Option(b) => Mirror::Option(b.clone()),
             CommandType::List(inner) => Mirror::List(Box::new(to_mirror(inner))),
-            CommandType::Map(k, v) => Mirror::Map(*k, Box::new(to_mirror(v))),
+            CommandType::Map(k, v) => Mirror::Map(k.clone(), Box::new(to_mirror(v))),
             CommandType::Tuple(items) => Mirror::Tuple(items.iter().map(to_mirror).collect()),
             CommandType::Record(fields) => Mirror::Record(
                 fields
@@ -257,6 +258,7 @@ fn given_command_type_of_every_variant_when_debug_and_pretty_debug_formatted_the
                     .map(|(k, v)| (k.clone(), to_mirror(v)))
                     .collect(),
             ),
+            CommandType::Opaque(name) => Mirror::Opaque(name.clone()),
             CommandType::Any => Mirror::Any,
         }
     }
@@ -287,6 +289,11 @@ fn given_command_type_of_every_variant_when_debug_and_pretty_debug_formatted_the
                     )])),
                 ]),
             )),
+        ),
+        ("f".to_string(), CommandType::opaque("pg/timestamptz")),
+        (
+            "g".to_string(),
+            CommandType::map(KeyType::opaque("pg/uuid"), CommandType::opaque("Decimal")),
         ),
     ]));
 

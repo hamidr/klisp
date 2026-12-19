@@ -83,6 +83,7 @@ fn display_node<'a>(
             BoundaryType::Bool => return f.write_str("bool"),
             BoundaryType::Text => return f.write_str("text"),
             BoundaryType::Unit => return f.write_str("unit"),
+            BoundaryType::Opaque(name) => return f.write_str(name),
             BoundaryType::Set(k) => return write!(f, "(set {k})"),
             BoundaryType::Enum { name, .. } => return f.write_str(name),
             BoundaryType::Option(inner) => {
@@ -148,12 +149,11 @@ enum DebugNode<'a> {
     Fields(&'a BTreeMap<String, BoundaryType>),
     Variants(&'a BTreeMap<String, Option<BoundaryType>>),
     OptType(&'a Option<BoundaryType>),
-    Key(KeyType),
+    Key(&'a KeyType),
     Str(&'a str),
 }
 
 enum Shape<'a> {
-    Key(KeyType),
     Str(&'a str),
     Fields {
         name: &'static str,
@@ -209,7 +209,12 @@ fn tuple2<'a>(name: &'static str, a: DebugNode<'a>, b: DebugNode<'a>) -> Shape<'
 impl<'a> DebugNode<'a> {
     fn shape(self) -> Shape<'a> {
         match self {
-            DebugNode::Key(k) => Shape::Key(k),
+            DebugNode::Key(k) => match k {
+                KeyType::Int => unit("Int"),
+                KeyType::Bool => unit("Bool"),
+                KeyType::Text => unit("Text"),
+                KeyType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
+            },
             DebugNode::Str(s) => Shape::Str(s),
             DebugNode::List(items) => Shape::List(items.iter()),
             DebugNode::Fields(fields) => Shape::Map(MapItems::Fields(fields.iter())),
@@ -222,11 +227,12 @@ impl<'a> DebugNode<'a> {
                 BoundaryType::Bool => unit("Bool"),
                 BoundaryType::Text => unit("Text"),
                 BoundaryType::Unit => unit("Unit"),
+                BoundaryType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
                 BoundaryType::Option(inner) => tuple1("Option", DebugNode::Type(inner)),
                 BoundaryType::List(inner) => tuple1("List", DebugNode::Type(inner)),
                 BoundaryType::Tuple(items) => tuple1("Tuple", DebugNode::List(items)),
-                BoundaryType::Map(k, v) => tuple2("Map", DebugNode::Key(*k), DebugNode::Type(v)),
-                BoundaryType::Set(k) => tuple1("Set", DebugNode::Key(*k)),
+                BoundaryType::Map(k, v) => tuple2("Map", DebugNode::Key(k), DebugNode::Type(v)),
+                BoundaryType::Set(k) => tuple1("Set", DebugNode::Key(k)),
                 BoundaryType::Record(fields) => tuple1("Record", DebugNode::Fields(fields)),
                 BoundaryType::OpenRecord(fields) => tuple1("OpenRecord", DebugNode::Fields(fields)),
                 BoundaryType::Enum { name, variants } => Shape::Fields {
@@ -323,7 +329,6 @@ fn debug_open<'a>(
     walk: &mut Traversal<DebugFrame<'a>, Infallible>,
 ) -> fmt::Result {
     match node.shape() {
-        Shape::Key(k) => out.flagged(&k),
         Shape::Str(s) => out.flagged(s),
         Shape::Fields { name, nodes, .. } => {
             out.text(name)?;

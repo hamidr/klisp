@@ -280,6 +280,11 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                 BoundaryType::Bool => write_str(out, "bool"),
                 BoundaryType::Text => write_str(out, "text"),
                 BoundaryType::Unit => write_str(out, "unit"),
+                BoundaryType::Opaque(name) => {
+                    out.push_str("[\"opaque\" ");
+                    write_str(out, name);
+                    out.push(']');
+                }
                 BoundaryType::Option(inner) => {
                     out.push_str("[\"option\" ");
                     stack.push(Task::Lit("]"));
@@ -398,12 +403,7 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
                 }
                 CommandType::Map(k, v) => {
                     out.push_str("[\"map\" ");
-                    let kname = match k {
-                        KeyType::Int => "int",
-                        KeyType::Bool => "bool",
-                        KeyType::Text => "text",
-                    };
-                    write_str(out, kname);
+                    write_str(out, k.name());
                     out.push(' ');
                     stack.push(Task::Lit("]"));
                     stack.push(Task::Type(v));
@@ -431,6 +431,11 @@ fn write_cmd_type(out: &mut String, ty: &CommandType) {
                     for (i, (k, v)) in fields.iter().enumerate().rev() {
                         stack.push(Task::Field(k, v, i > 0));
                     }
+                }
+                CommandType::Opaque(name) => {
+                    out.push_str("[\"opaque\" ");
+                    write_str(out, name);
+                    out.push(']');
                 }
                 CommandType::Any => out.push_str("[\"any\"]"),
             },

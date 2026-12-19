@@ -1274,11 +1274,13 @@ fn compile_collected(
         raw_forms,
         ..
     } = state;
+    dialect.validate_opaque_types()?;
     let mut budget = crate::budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
     let reserved = &dialect.reserved_names;
     let type_aliases = lower::resolve_type_aliases_with_limit(
         &type_defs,
         reserved,
+        dialect.opaque_types(),
         dialect.type_limits.max_nodes,
         &mut budget,
     )?;

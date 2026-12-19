@@ -199,7 +199,7 @@ pub unsafe extern "C" fn klisp_type_get_key_kind(
             KLISP_KEY_KIND_INVALID,
             out_error,
             |node| match node {
-                TypeNode::Map(key, _) | TypeNode::Set(key) => Ok(key_kind(*key)),
+                TypeNode::Map(key, _) | TypeNode::Set(key) => Ok(key_kind(key)),
                 other => Err(wrong_kind("a map or set", other)),
             },
         )
