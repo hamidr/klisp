@@ -10,13 +10,50 @@ use std::sync::Arc;
 
 mod render;
 
-/// Scalar value suitable for use as a map key or set member (`int`, `bool`, `char`, `text`).
+/// Payload of a host-registered bytes-backed [`Value::Opaque`] or [`Key::Opaque`].
+///
+/// Boxed behind `Arc<OpaqueVal>` so cloning is O(1) and immutable bytes can be
+/// shared across values, map keys, and set elements without copying.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OpaqueVal {
+    tag: Arc<str>,
+    bytes: Arc<[u8]>,
+}
+
+impl OpaqueVal {
+    /// Builds an opaque payload with the given nominal type tag and canonical bytes.
+    pub fn new(tag: impl Into<Arc<str>>, bytes: impl Into<Arc<[u8]>>) -> Self {
+        OpaqueVal {
+            tag: tag.into(),
+            bytes: bytes.into(),
+        }
+    }
+
+    /// The nominal host type name for this opaque value.
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    /// The canonical byte representation of this opaque value.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<OpaqueVal>()
+            .saturating_add(self.tag.len())
+            .saturating_add(self.bytes.len())
+    }
+}
+
+/// Scalar value suitable for use as a map key or set member (`int`, `bool`, `char`, `text`, or opt-in host opaque).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {
     Int(i64),
     Bool(bool),
     Char(char),
     Text(Arc<str>),
+    Opaque(Arc<OpaqueVal>),
 }
 
 impl Key {
@@ -26,6 +63,7 @@ impl Key {
             Key::Bool(b) => Value::Bool(*b),
             Key::Char(c) => Value::Char(*c),
             Key::Text(s) => Value::Text(s.clone()),
+            Key::Opaque(o) => Value::Opaque(Arc::clone(o)),
         }
     }
 }
@@ -1228,6 +1266,8 @@ pub enum Value {
     Variant(Arc<VariantVal>),
     Func(Func),
     Pipe(Pipe),
+    /// Host-registered nominal bytes-backed opaque value.
+    Opaque(Arc<OpaqueVal>),
     /// Deferred pure memoized expression (`'expr`), transparently forced on strict use.
     Lazy(LazyVal),
 }
@@ -1310,6 +1350,27 @@ impl Value {
         }))
     }
 
+    /// Builds a host-registered nominal bytes-backed opaque value.
+    pub fn opaque_bytes(tag: impl Into<Arc<str>>, bytes: impl Into<Arc<[u8]>>) -> Value {
+        Value::Opaque(Arc::new(OpaqueVal::new(tag, bytes)))
+    }
+
+    /// Returns the raw bytes if this value is a [`Value::Opaque`] with the given `tag`.
+    pub fn as_opaque_bytes(&self, tag: &str) -> Option<&[u8]> {
+        match self {
+            Value::Opaque(opaque) if opaque.tag() == tag => Some(opaque.bytes()),
+            _ => None,
+        }
+    }
+
+    /// Returns the nominal type tag if this value is a [`Value::Opaque`].
+    pub fn opaque_tag(&self) -> Option<&str> {
+        match self {
+            Value::Opaque(opaque) => Some(opaque.tag()),
+            _ => None,
+        }
+    }
+
     /// Writes this value in its EDN text form, the same text a `Journal`
     /// (`io` feature) stores for command arguments and results.
     ///
@@ -1389,6 +1450,7 @@ impl Value {
             Value::Variant(_) => "variant",
             Value::Func(_) => "function",
             Value::Pipe(_) => "pipe",
+            Value::Opaque(_) => "opaque",
             Value::Lazy(_) => "lazy",
         }
     }
@@ -1399,6 +1461,7 @@ impl Value {
             Value::Bool(b) => Some(Key::Bool(*b)),
             Value::Char(c) => Some(Key::Char(*c)),
             Value::Text(s) => Some(Key::Text(s.clone())),
+            Value::Opaque(o) => Some(Key::Opaque(Arc::clone(o))),
             _ => None,
         }
     }
@@ -1411,6 +1474,9 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
             (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            (Value::Opaque(a), Value::Opaque(b)) if a.tag() == b.tag() => {
+                Some(a.bytes().cmp(b.bytes()))
+            }
             _ => None,
         }
     }
@@ -1442,6 +1508,7 @@ impl Value {
         };
         match self {
             Value::Text(s) => s.len(),
+            Value::Opaque(o) => o.heap_bytes(),
             Value::List(l) => {
                 l.as_slice().iter().for_each(&mut size);
                 l.len().saturating_mul(word)
@@ -1451,14 +1518,28 @@ impl Value {
                 items.len().saturating_mul(word)
             }
             Value::Map(m) => {
-                m.values().for_each(&mut size);
-                m.len().saturating_mul(word * 2)
+                let mut total = m.len().saturating_mul(word * 2);
+                for (k, v) in m.iter() {
+                    if let Key::Opaque(o) = k {
+                        total = total.saturating_add(o.heap_bytes());
+                    }
+                    size(v);
+                }
+                total
             }
             Value::Record(r) => saturating_sum(r.iter().map(|(name, value)| {
                 size(value);
                 (word * 2).saturating_add(name.len())
             })),
-            Value::Set(s) => s.len().saturating_mul(word),
+            Value::Set(s) => {
+                let mut total = s.len().saturating_mul(word);
+                for k in s.iter() {
+                    if let Key::Opaque(o) = k {
+                        total = total.saturating_add(o.heap_bytes());
+                    }
+                }
+                total
+            }
             Value::Option(Some(v)) => {
                 size(v);
                 word
@@ -1763,6 +1844,7 @@ impl Value {
                 | Value::Unit
                 | Value::Set(_)
                 | Value::Option(None)
+                | Value::Opaque(_)
         )
     }
 }
@@ -1783,6 +1865,7 @@ pub trait ValueFolder {
     fn float(&mut self, v: f64) -> Result<Self::Out, Self::Err>;
     fn bool(&mut self, v: bool) -> Result<Self::Out, Self::Err>;
     fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err>;
+    fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<Self::Out, Self::Err>;
     fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err>;
     fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
     fn tuple(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
@@ -1825,6 +1908,7 @@ impl Value {
                     Value::Float(v) => outputs.push(folder.float(*v)?),
                     Value::Bool(v) => outputs.push(folder.bool(*v)?),
                     Value::Text(v) => outputs.push(folder.text(v)?),
+                    Value::Opaque(v) => outputs.push(folder.opaque(v)?),
                     Value::Option(None) => outputs.push(folder.option(None)?),
                     Value::Option(Some(inner)) => {
                         walk.exit(FoldExit::OptionSome);
@@ -1948,6 +2032,7 @@ fn shallow_eq(a: &Value, b: &Value) -> Option<bool> {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Opaque(a), Value::Opaque(b)) => a == b,
         (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => true,
         (Value::Set(a), Value::Set(b)) => a == b,
         (Value::Map(a), Value::Map(b)) if a.ptr_eq(b) => true,
@@ -2068,6 +2153,7 @@ impl fmt::Display for Key {
             Key::Bool(b) => write!(f, "{b}"),
             Key::Char(c) => write_char(f, *c),
             Key::Text(s) => write!(f, "{s:?}"),
+            Key::Opaque(o) => write!(f, "#<{}>", o.tag()),
         }
     }
 }
@@ -2340,6 +2426,276 @@ mod into_list_tests {
         assert!(!list.is_unique());
         drop(other);
         assert!(list.is_unique());
+    }
+}
+
+#[cfg(test)]
+mod opaque_tests {
+    use super::*;
+    use crate::budget::{Budget, BudgetExceeded};
+    use std::cell::Cell;
+
+    struct CapBudget {
+        limit: usize,
+        used: Cell<usize>,
+    }
+
+    impl CapBudget {
+        fn new(limit: usize) -> Self {
+            Self {
+                limit,
+                used: Cell::new(0),
+            }
+        }
+    }
+
+    impl Budget for CapBudget {
+        fn charge(&self, bytes: usize) -> Result<(), BudgetExceeded> {
+            let next = self.used.get().saturating_add(bytes);
+            if next > self.limit {
+                return Err(BudgetExceeded);
+            }
+            self.used.set(next);
+            Ok(())
+        }
+
+        fn release(&self, bytes: usize) {
+            self.used.set(self.used.get().saturating_sub(bytes));
+        }
+    }
+
+    #[test]
+    fn given_opaque_val_when_constructed_then_tag_bytes_eq_and_ord_work() {
+        let a = OpaqueVal::new("Decimal", vec![0x01, 0x02]);
+        let a_same = OpaqueVal::new("Decimal", [0x01u8, 0x02]);
+        let b = OpaqueVal::new("Decimal", vec![0x01, 0x03]);
+        let other_tag = OpaqueVal::new("Uuid", vec![0x01, 0x02]);
+
+        assert_eq!(a.tag(), "Decimal");
+        assert_eq!(a.bytes(), &[0x01, 0x02]);
+        assert_eq!(a, a_same);
+        assert_eq!(a.clone(), a);
+        assert_ne!(a, b);
+        assert_ne!(a, other_tag);
+        assert!(a < b);
+        assert!(a < other_tag);
+        assert!(format!("{a:?}").contains("Decimal"));
+    }
+
+    #[test]
+    fn given_value_opaque_bytes_when_inspected_then_accessors_and_eq_enforce_nominal_tag() {
+        let d1 = Value::opaque_bytes("Decimal", vec![1u8, 2, 3]);
+        let d2 = Value::opaque_bytes("Decimal", &[1u8, 2, 3][..]);
+        let d3 = Value::opaque_bytes("Decimal", vec![1u8, 2, 4]);
+        let u1 = Value::opaque_bytes("Uuid", vec![1u8, 2, 3]);
+
+        assert_eq!(d1.type_name(), "opaque");
+        assert_eq!(d1.opaque_tag(), Some("Decimal"));
+        assert_eq!(d1.as_opaque_bytes("Decimal"), Some(&[1u8, 2, 3][..]));
+        assert_eq!(d1.as_opaque_bytes("Uuid"), None);
+        assert_eq!(Value::Int(1).opaque_tag(), None);
+        assert_eq!(Value::Int(1).as_opaque_bytes("Decimal"), None);
+
+        assert_eq!(d1, d2);
+        assert_ne!(d1, d3);
+        assert_ne!(d1, u1);
+        assert_ne!(d1, Value::text("Decimal"));
+    }
+
+    #[test]
+    fn given_opaque_value_and_key_when_displayed_then_output_is_redacted_without_raw_bytes() {
+        let secret = b"super-secret-token-42";
+        let val = Value::opaque_bytes("SecretToken", secret.as_slice());
+        let ns_val = Value::opaque_bytes("pg/timestamptz", secret.as_slice());
+
+        let shown = format!("{val}");
+        assert_eq!(shown, "#<SecretToken>");
+        assert!(!shown.contains("super-secret"));
+
+        let ns_shown = format!("{ns_val}");
+        assert_eq!(ns_shown, "#<pg/timestamptz>");
+        assert!(!ns_shown.contains("super-secret"));
+
+        let key = val.key().expect("opaque converts to key");
+        let key_shown = format!("{key}");
+        assert_eq!(key_shown, "#<SecretToken>");
+        assert!(!key_shown.contains("super-secret"));
+
+        let map_val = Value::map([(key.clone(), val.clone())]);
+        let map_shown = format!("{map_val}");
+        assert_eq!(map_shown, "{#<SecretToken> #<SecretToken>}");
+        assert!(!map_shown.contains("super-secret"));
+
+        let set_val = Value::set([key]);
+        let set_shown = format!("{set_val}");
+        assert_eq!(set_shown, "#{#<SecretToken>}");
+        assert!(!set_shown.contains("super-secret"));
+    }
+
+    #[test]
+    fn given_opaque_values_when_compared_then_matching_tag_orders_bytes_and_mismatch_is_none() {
+        let low = Value::opaque_bytes("Decimal", vec![0x00, 0x01]);
+        let high = Value::opaque_bytes("Decimal", vec![0x00, 0x02]);
+        let same = Value::opaque_bytes("Decimal", vec![0x00, 0x01]);
+        let other = Value::opaque_bytes("Uuid", vec![0x00, 0x01]);
+
+        assert_eq!(low.compare(&high), Some(Ordering::Less));
+        assert_eq!(high.compare(&low), Some(Ordering::Greater));
+        assert_eq!(low.compare(&same), Some(Ordering::Equal));
+        assert_eq!(low.compare(&other), None);
+        assert_eq!(low.compare(&Value::Int(0)), None);
+    }
+
+    #[test]
+    fn given_opaque_value_when_heap_bytes_measured_then_struct_tag_and_payload_are_counted() {
+        let payload = vec![0xABu8; 64];
+        let val = Value::opaque_bytes("Timestamp", payload);
+        let expected = std::mem::size_of::<OpaqueVal>() + "Timestamp".len() + 64;
+
+        assert_eq!(val.heap_bytes(), expected);
+
+        let exact = CapBudget::new(expected);
+        assert_eq!(exact.charge(val.heap_bytes()), Ok(()));
+
+        let tight = CapBudget::new(expected - 1);
+        assert!(tight.charge(val.heap_bytes()).is_err());
+
+        let wrapped = Value::list(vec![val.clone()]);
+        assert_eq!(
+            wrapped.heap_bytes(),
+            std::mem::size_of::<Value>() + expected
+        );
+
+        let key = val.key().expect("opaque key");
+        let in_set = Value::set([key.clone()]);
+        assert_eq!(in_set.heap_bytes(), std::mem::size_of::<Value>() + expected);
+
+        let in_map = Value::map([(key, Value::Int(1))]);
+        assert_eq!(
+            in_map.heap_bytes(),
+            std::mem::size_of::<Value>() * 2 + expected
+        );
+    }
+
+    #[test]
+    fn given_opaque_keys_when_used_in_ordmap_and_ordset_then_lookup_and_roundtrip_work() {
+        let k1 = Key::Opaque(Arc::new(OpaqueVal::new("Uuid", vec![0u8, 1])));
+        let k2 = Key::Opaque(Arc::new(OpaqueVal::new("Uuid", vec![0u8, 2])));
+        let k_other = Key::Opaque(Arc::new(OpaqueVal::new("Other", vec![0u8, 1])));
+
+        assert_eq!(k1.to_value(), Value::opaque_bytes("Uuid", vec![0u8, 1]));
+        assert_eq!(k1.to_value().key(), Some(k1.clone()));
+
+        let mut map = OrdMap::new();
+        map.insert(k1.clone(), Value::Int(10));
+        map.insert(k2.clone(), Value::Int(20));
+        map.insert(k_other.clone(), Value::Int(30));
+        assert_eq!(map.get(&k1), Some(&Value::Int(10)));
+        assert_eq!(map.get(&k2), Some(&Value::Int(20)));
+        assert_eq!(map.get(&k_other), Some(&Value::Int(30)));
+
+        let mut set = OrdSet::new();
+        set.insert(k1.clone());
+        set.insert(k2.clone());
+        assert!(set.contains(&k1));
+        assert!(set.contains(&k2));
+        assert!(!set.contains(&k_other));
+    }
+
+    #[test]
+    fn given_deeply_nested_opaque_value_when_dropped_on_256k_stack_then_it_frees_without_overflow()
+    {
+        let inner = Arc::new(OpaqueVal::new("Blob", vec![0xFFu8; 16]));
+        let keep = Arc::clone(&inner);
+
+        std::thread::Builder::new()
+            .name("drop-deep-opaque".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let key = Key::Opaque(Arc::clone(&inner));
+                let mut value = Value::Opaque(inner);
+                for _ in 0..2000 {
+                    value = Value::map([(key.clone(), Value::list(vec![value]))]);
+                }
+                drop(value);
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
+
+        assert_eq!(Arc::strong_count(&keep), 1);
+    }
+
+    #[test]
+    fn given_opaque_value_when_folded_with_value_folder_then_opaque_method_is_invoked() {
+        struct OpaqueTagFolder;
+
+        impl ValueFolder for OpaqueTagFolder {
+            type Out = String;
+            type Err = Infallible;
+
+            fn unit(&mut self) -> Result<Self::Out, Self::Err> {
+                Ok("unit".to_string())
+            }
+            fn int(&mut self, v: i64) -> Result<Self::Out, Self::Err> {
+                Ok(v.to_string())
+            }
+            fn float(&mut self, v: f64) -> Result<Self::Out, Self::Err> {
+                Ok(v.to_string())
+            }
+            fn bool(&mut self, v: bool) -> Result<Self::Out, Self::Err> {
+                Ok(v.to_string())
+            }
+            fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err> {
+                Ok(v.to_string())
+            }
+            fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<Self::Out, Self::Err> {
+                Ok(format!("opaque:{}:{}", v.tag(), v.bytes().len()))
+            }
+            fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err> {
+                Ok(inner.unwrap_or_else(|| "none".to_string()))
+            }
+            fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err> {
+                Ok(format!("[{}]", items.join(",")))
+            }
+            fn tuple(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err> {
+                Ok(format!("({})", items.join(",")))
+            }
+            fn map(&mut self, entries: Vec<(&Key, Self::Out)>) -> Result<Self::Out, Self::Err> {
+                Ok(format!("map:{}", entries.len()))
+            }
+            fn set(&mut self, items: &OrdSet<Key>) -> Result<Self::Out, Self::Err> {
+                Ok(format!("set:{}", items.len()))
+            }
+            fn record(
+                &mut self,
+                fields: Vec<(&Arc<str>, Self::Out)>,
+            ) -> Result<Self::Out, Self::Err> {
+                Ok(format!("rec:{}", fields.len()))
+            }
+            fn variant(
+                &mut self,
+                enum_name: &str,
+                tag: &str,
+                payload: Option<Self::Out>,
+            ) -> Result<Self::Out, Self::Err> {
+                Ok(format!("{enum_name}/{tag}:{payload:?}"))
+            }
+            fn pipe(&mut self, _: &Pipe) -> Result<Self::Out, Self::Err> {
+                Ok("pipe".to_string())
+            }
+            fn other(&mut self, _: &Value) -> Result<Self::Out, Self::Err> {
+                Ok("other".to_string())
+            }
+        }
+
+        let val = Value::list(vec![
+            Value::opaque_bytes("Uuid", vec![1u8, 2, 3, 4]),
+            Value::Int(7),
+        ]);
+        let mut folder = OpaqueTagFolder;
+        let out = val.try_fold_ref(&mut folder).expect("fold succeeds");
+        assert_eq!(out, "[opaque:Uuid:4,7]");
     }
 }
 

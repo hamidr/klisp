@@ -3948,6 +3948,7 @@ fn key_bytes(k: &Key) -> usize {
     let base = std::mem::size_of::<Key>();
     match k {
         Key::Text(s) => base.saturating_add(s.len()),
+        Key::Opaque(o) => base.saturating_add(o.heap_bytes()),
         _ => base,
     }
 }
@@ -3956,6 +3957,7 @@ fn value_own_bytes<'a>(v: &'a Value, walk: &mut Traversal<&'a Value, Infallible>
     let base = std::mem::size_of::<Value>();
     match v {
         Value::Text(s) => base.saturating_add(s.len()),
+        Value::Opaque(o) => base.saturating_add(o.heap_bytes()),
         Value::Option(Some(inner)) => {
             walk.enter(inner);
             base

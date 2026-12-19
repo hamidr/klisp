@@ -116,6 +116,7 @@ pub(crate) fn key_value(key: &Key) -> Value {
         Key::Bool(b) => Value::Bool(*b),
         Key::Char(c) => Value::Char(*c),
         Key::Text(text) => Value::Text(text.clone()),
+        Key::Opaque(opaque) => Value::Opaque(opaque.clone()),
     }
 }
 

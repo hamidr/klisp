@@ -472,6 +472,9 @@ fn given_unforced_lazy_when_folded_with_value_folder_then_routes_to_other() {
         fn text(&mut self, _: &Arc<str>) -> Result<(), ()> {
             Ok(())
         }
+        fn opaque(&mut self, _: &Arc<crate::OpaqueVal>) -> Result<(), ()> {
+            Ok(())
+        }
         fn option(&mut self, _: Option<()>) -> Result<(), ()> {
             Ok(())
         }

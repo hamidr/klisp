@@ -558,7 +558,7 @@ fn is_boundary_value_compound(v: &Value) -> bool {
                     walk.enter(payload);
                 }
             }
-            Value::Char(_) | Value::Func(_) | Value::Lazy(_) => return false,
+            Value::Char(_) | Value::Func(_) | Value::Opaque(_) | Value::Lazy(_) => return false,
             Value::Pipe(_) => return false,
         }
     }

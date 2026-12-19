@@ -299,6 +299,7 @@ fn reference_eq(a: &Value, b: &Value) -> bool {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Opaque(a), Value::Opaque(b)) => a == b,
         (Value::Unit, Value::Unit) => true,
         (Value::List(a), Value::List(b)) => all(a.as_slice(), b.as_slice()),
         (Value::Tuple(a), Value::Tuple(b)) => all(a, b),

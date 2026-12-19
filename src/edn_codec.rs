@@ -168,7 +168,7 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             out.push_str("nil");
             return None;
         }
-        Value::Pipe(_) => {
+        Value::Pipe(_) | Value::Opaque(_) => {
             out.push_str("nil");
             return None;
         }
@@ -594,6 +594,7 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
         Key::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Key::Char(c) => write_char(out, *c),
         Key::Text(s) => write_str(out, s),
+        Key::Opaque(_) => out.push_str("nil"),
     }
 }
 

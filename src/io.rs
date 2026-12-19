@@ -898,7 +898,7 @@ fn is_any_command_value_compound(v: &Value) -> bool {
                     walk.enter(payload);
                 }
             }
-            Value::Func(_) | Value::Pipe(_) | Value::Lazy(_) => return false,
+            Value::Func(_) | Value::Pipe(_) | Value::Opaque(_) | Value::Lazy(_) => return false,
         }
     }
     true
@@ -1869,7 +1869,8 @@ fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
                 | Value::Text(_)
                 | Value::Char(_)
                 | Value::Unit
-                | Value::Set(_) => out.push(v.clone()),
+                | Value::Set(_)
+                | Value::Opaque(_) => out.push(v.clone()),
                 Value::List(l) => {
                     let items = l.as_slice();
                     tasks.push(JournalEncTask::BuildList(items.len()));
@@ -2132,6 +2133,7 @@ fn is_pure_data_value(root: &Value) -> bool {
             | Value::Char(_)
             | Value::Unit
             | Value::Set(_)
+            | Value::Opaque(_)
             | Value::Option(None) => {}
             Value::Option(Some(inner)) => stack.push(inner),
             Value::List(l) => stack.extend(l.as_slice().iter()),

@@ -517,6 +517,7 @@ impl fmt::Display for OldDisplay<'_> {
             },
             Value::Func(func) => write!(f, "{func:?}"),
             Value::Pipe(_) => f.write_str("#<pipe>"),
+            Value::Opaque(o) => write!(f, "#<{}>", o.tag()),
             Value::Lazy(_) => f.write_str("#<lazy>"),
         }
     }
@@ -550,6 +551,7 @@ impl fmt::Debug for Old<'_> {
             Value::Variant(v) => f.debug_tuple("Variant").field(&OldVariant(v)).finish(),
             Value::Func(func) => f.debug_tuple("Func").field(func).finish(),
             Value::Pipe(p) => f.debug_tuple("Pipe").field(p).finish(),
+            Value::Opaque(o) => f.debug_tuple("Opaque").field(o).finish(),
             Value::Lazy(_) => f.write_str("Lazy"),
         }
     }
@@ -601,11 +603,21 @@ fn old_heap_bytes(value: &Value) -> usize {
     let each = |extra: usize, v: &Value| extra.saturating_add(old_heap_bytes(v));
     match value {
         Value::Text(s) => s.len(),
+        Value::Opaque(o) => o.heap_bytes(),
         Value::List(l) => saturating_sum(l.as_slice().iter().map(|v| each(word, v))),
         Value::Tuple(items) => saturating_sum(items.iter().map(|v| each(word, v))),
-        Value::Map(m) => saturating_sum(m.values().map(|v| each(word * 2, v))),
+        Value::Map(m) => saturating_sum(m.iter().map(|(k, v)| {
+            let key_extra = match k {
+                Key::Opaque(o) => o.heap_bytes(),
+                _ => 0,
+            };
+            each((word * 2).saturating_add(key_extra), v)
+        })),
         Value::Record(r) => saturating_sum(r.iter().map(|(k, v)| each(word * 2 + k.len(), v))),
-        Value::Set(s) => s.len().saturating_mul(word),
+        Value::Set(s) => saturating_sum(s.iter().map(|k| match k {
+            Key::Opaque(o) => word.saturating_add(o.heap_bytes()),
+            _ => word,
+        })),
         Value::Option(Some(v)) => each(word, v),
         Value::Variant(variant) => {
             let base = variant.enum_name.len().saturating_add(variant.tag.len());
@@ -628,7 +640,7 @@ fn old_write_value(out: &mut String, v: &Value) {
         Value::Text(s) => write_str(out, s),
         Value::Char(c) => write_char(out, *c),
         Value::Unit => out.push_str("unit"),
-        Value::Option(None) => out.push_str("nil"),
+        Value::Option(None) | Value::Opaque(_) => out.push_str("nil"),
         Value::Option(Some(inner)) => {
             out.push_str("(some ");
             old_write_value(out, inner);
@@ -1034,6 +1046,11 @@ mod pipes {
             Ok(format!("t:{v}"))
         }
 
+        fn opaque(&mut self, v: &Arc<crate::OpaqueVal>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("o:{}", v.tag()))
+        }
+
         fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err> {
             self.visits += 1;
             Ok(match inner {
@@ -1176,6 +1193,9 @@ mod pipes {
                 Ok(0)
             }
             fn text(&mut self, _: &Arc<str>) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn opaque(&mut self, _: &Arc<crate::OpaqueVal>) -> Result<usize, ()> {
                 Ok(0)
             }
             fn option(&mut self, inner: Option<usize>) -> Result<usize, ()> {

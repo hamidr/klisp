@@ -4,7 +4,7 @@
 //! `Debug` writes exactly what `#[derive(Debug)]` wrote, in plain and
 //! alternate (`{:#?}`) form, and passes the caller's flags to every leaf.
 
-use super::{write_char, Child, Children, Key, ListVal, Value, VariantVal};
+use super::{write_char, Child, Children, Key, ListVal, OpaqueVal, Value, VariantVal};
 use super::{Pipe, PipeHead, PipeStage, PipeVal, StageChain};
 use crate::traverse::{DebugOut, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
@@ -115,6 +115,7 @@ fn display_level<'a>(
         Value::Option(None) => return f.write_str("nil"),
         Value::Func(func) => return write!(f, "{func:?}"),
         Value::Pipe(_) => return f.write_str("#<pipe>"),
+        Value::Opaque(opaque) => return write!(f, "#<{}>", opaque.tag()),
         Value::Lazy(_) => return f.write_str("#<lazy>"),
         Value::Variant(variant) if variant.payload.is_none() => {
             return write!(f, "{}/{}", variant.enum_name, variant.tag);
@@ -219,6 +220,7 @@ enum Leaf<'a> {
     Char(char),
     Usize(usize),
     Str(&'a Arc<str>),
+    Opaque(&'a OpaqueVal),
     Func(&'a super::Func),
     Pipe(&'a Pipe),
     MergeOf(usize),
@@ -349,6 +351,7 @@ impl<'a> Node<'a> {
                 Key::Bool(b) => leaf("Bool", Leaf::Bool(*b)),
                 Key::Char(c) => leaf("Char", Leaf::Char(*c)),
                 Key::Text(s) => leaf("Text", Leaf::Str(s)),
+                Key::Opaque(o) => leaf("Opaque", Leaf::Opaque(o)),
             },
             Node::Shared(option) => match option {
                 Some(value) => tuple("Some", Node::Value(value)),
@@ -393,6 +396,7 @@ fn value_shape(value: &Value) -> Shape<'_> {
         Value::Variant(variant) => tuple("Variant", Node::Variant(variant)),
         Value::Func(func) => leaf("Func", Leaf::Func(func)),
         Value::Pipe(pipe) => leaf("Pipe", Leaf::Pipe(pipe)),
+        Value::Opaque(opaque) => leaf("Opaque", Leaf::Opaque(opaque)),
         Value::Lazy(_) => unit("Lazy"),
     }
 }
@@ -495,6 +499,7 @@ fn write_leaf(out: &mut DebugOut<'_, '_>, leaf: Leaf<'_>) -> fmt::Result {
         Leaf::Char(c) => return out.flagged(&c),
         Leaf::Usize(n) => return out.flagged(&n),
         Leaf::Str(s) => return out.flagged(&**s),
+        Leaf::Opaque(opaque) => return out.flagged(opaque),
         Leaf::Func(func) => format!("{func:?}"),
         Leaf::Pipe(pipe) => format!("{pipe:?}"),
         Leaf::MergeOf(n) => format!("Merge({n} inputs)"),
