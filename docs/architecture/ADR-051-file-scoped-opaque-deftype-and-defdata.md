@@ -245,5 +245,5 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
 - [x] G1 File-scoped `^:private` and `^:opaque` encapsulation tests pass across `defn`, `def`, `deftype`, `defdata`, and `Module::get` (after: T3)
 - [x] G2 Metadata validation, `^:key`/`^:ord`, declaration-order `Ord`, non-boundary wrapping, and 256 KiB deep `Key`/`KeyType` ADR-032 tests pass (after: T3)
 - [ ] G3 Trusted host boundary and `klisp-capi` tests pass (`ScriptOpaque`, keyed `Enum`, `klisp_type_*_with_key`/`get_key_type`, nominal `matches_value`) (after: T5)
-- [ ] G4 Artifact and `:expanded` recompilation tests pass (`to_artifact_text`, `from_artifact_text`, `recompile_artifact_with`) (after: T4)
+- [x] G4 Artifact and `:expanded` recompilation tests pass (`to_artifact_text`, `from_artifact_text`, `recompile_artifact_with`) (after: T4)
 - [ ] G5 Full `scripts/gates.sh` passes (clippy all/none/capi, test-all/none, callgraph, klisp-spec) (after: T5)
