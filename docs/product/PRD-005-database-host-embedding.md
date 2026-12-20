@@ -3,7 +3,7 @@ id: PRD-005
 title: Database and high-throughput host embedding capabilities
 status: proposed
 date: 2026-12-19
-status_date: 2026-12-19
+status_date: 2026-12-20
 summary: Database-host capabilities: bytes, C API pure fns, read/write effects, dynamic decoding, and batch calls
 depends_on: [PRD-001, PRD-004]
 supersedes: []
@@ -18,7 +18,7 @@ phases_done: 0
 
 Hosts that embed `klisp` inside a database (such as `pg_klisp` for PostgreSQL)
 or a high-throughput row-oriented rule engine hit five capability gaps in
-`klisp` 0.15 and `klisp-capi` (`KLISP_ABI_VERSION = 15`) beyond extensible
+`klisp` 0.16 and `klisp-capi` (`KLISP_ABI_VERSION = 16`) beyond extensible
 opaque types (`PRD-004-opaque-types`):
 
 1. **No binary byte-buffer type.** `Value` and `KLISP_TYPE_KIND_*` cover `int`
@@ -94,20 +94,26 @@ opaque types (`PRD-004-opaque-types`):
 ### In Scope
 
 - **Phase 1: `bytes` value/type support** in core `klisp`, VM, `KeyType`,
-  codecs (sharing binary encoding and budget accounting with
+  lexicographic ordering (`<`/`>`/`<=`/`>=`), core `bytes/*` builtins
+  (`bytes/len`, `bytes/get`, `bytes/slice`, `bytes/concat`, etc.), codecs
+  (sharing RFC 4648 base64 encoding and budget accounting with
   `PRD-004-opaque-types`), and `klisp-capi`.
 - **Phase 2: C API bindings for pure host functions** (exposing ADR-037
   `Dialect::pure_fn` and dialect-bound artifact loading on `klisp-capi`, with
-  explicit `user_data` drop, thread-safety, and no-unwind / no-`longjmp`
-  contracts).
-- **Phase 3: Read vs. write `io` effect classification** on `CommandSig` and
-  `EffectRow` (fail-closed `io/write` default for untagged commands and
-  `pipe_source`s, backward-compatible `klisp_signature_get_io`) visible in
-  inferred `Signature` / `klisp_signature`.
-- **Phase 4: First-class dynamic value representation and typed decoding** into
-  built-in `klisp` types with structured failure reporting.
+  explicit `user_data` drop, thread-safety, an explicit error-return channel so
+  hosts can trap C/PostgreSQL errors via `PG_TRY`/`PG_CATCH`, and no-unwind /
+  no-`longjmp` contracts).
+- **Phase 3: Read vs. write `io` effect classification** on `CommandSig`,
+  `EffectRow`, `defsig`, `SignatureContract`, and artifact recompilation
+  (fail-closed `io/write` default for untagged commands and `pipe_source`s,
+  backward-compatible `klisp_signature_get_io`) visible in inferred `Signature`
+  / `klisp_signature`.
+- **Phase 4: First-class dynamic value representation and compiler-elaborated
+  typed decoding** into built-in `klisp` types with structured failure
+  reporting.
 - **Phase 5: Pure `CompiledFn::call` fast path and reusable-VM / batch call API**
-  in Rust and `klisp-capi`.
+  in Rust and `klisp-capi` (amortizing per-row value passing and allocation
+  across FFI as well as VM setup).
 
 ### Explicitly Out of Scope
 
@@ -126,34 +132,39 @@ opaque types (`PRD-004-opaque-types`):
 ## Requirements
 
 1. **Byte-buffer type and keys:** A host and `klisp` user can pass, return,
-   compare, slice, and use raw byte buffers as `map`/`set` keys (`KeyType`)
-   under `Limits` and `SourceLimits` through both the Rust API and
-   `klisp-capi`.
+   compare (`=`, `<`, `>`, `<=`, `>=`), slice, concatenate, and use raw byte
+   buffers as `map`/`set` keys (`KeyType`) under `Limits` and `SourceLimits`
+   through both the Rust API and `klisp-capi`.
 2. **C API pure host extensions:** A C host can register typed pure functions
    on `klisp_dialect_builder` with an optional `user_data` destructor (since
    `CompiledFn` may outlive the builder and dialect) and rebind them when
-   loading artifacts. Callbacks must be thread-safe and must not unwind or
-   `longjmp` across FFI; `klisp` code calls them with full type checking, no
-   `io` effect, and fuel/memory/cancellation accounting.
+   loading artifacts. Callbacks must be thread-safe, must not unwind or
+   `longjmp` across FFI, and receive an explicit error-return channel so C
+   hosts (such as PostgreSQL extensions using `PG_TRY`/`PG_CATCH`) can report
+   failures cleanly; `klisp` code calls them with full type checking, no `io`
+   effect, and fuel/memory/cancellation accounting.
 3. **Fail-closed effect classification:** A host can tag registered IO commands
    and pipe sources with effect classes (`io/read` vs. `io/write`, defaulting
    fail-closed to `io/write` when untagged) and query them from `Signature` /
-   `klisp_signature` while keeping `klisp_signature_get_io` true for any IO.
+   `klisp_signature` while keeping `klisp_signature_get_io` true for any IO,
+   with `defsig`, `SignatureContract`, and artifact recompilation updated to
+   match.
 4. **Dynamic values and typed decoding:** A host can pass or return dynamic
    structured values (such as JSON/JSONB), and a `klisp` program can decode
-   them against a static built-in type or record schema (handling JSON numbers
-   and extra-key policy predictably), receiving either a typed value or a
-   structured decoding failure.
+   them via a compiler-elaborated form against a static built-in type or record
+   schema (handling JSON numbers and extra-key policy predictably), receiving
+   either a typed value or a structured decoding failure.
 5. **Fast pure calls and batch invocation:** Pure `CompiledFn::call` bypasses
    `step`/`Journal` setup, and a C/Rust host can evaluate one `CompiledFn`
-   across a batch of argument tuples reusing VM state under explicit per-row or
-   shared limits and a defined per-row error policy.
+   across a batch of argument tuples reusing VM state and amortizing per-row
+   value allocation under explicit per-row or shared limits and a defined
+   per-row error policy.
 
 ## Open Questions
 
 1. **C pure host callback context:** How should `HostCallContext` fuel, memory
-   budget, and cancellation checks be exposed to a C callback, and must C pure
-   callbacks be forbidden from re-entering `klisp`?
+   budget, cancellation checks, and error reporting be exposed to a C callback,
+   and must C pure callbacks be forbidden from re-entering `klisp`?
 2. **Effect taxonomy:** Should `EffectRow` refine the existing `io` effect into
    a fixed 2-bit split (`io/read` vs. `io/write`, preserving `GLOSSARY.md`'s
    three-effect model) or introduce general host-named effect labels aligned
@@ -161,9 +172,12 @@ opaque types (`PRD-004-opaque-types`):
 3. **Dynamic value and decode semantics:** Should Phase 4 add a built-in
    `dyn`/`json` type in `BoundaryType` or lift `CommandType::Any`; should
    decode failures raise a typed `fail` effect or return a structured error
-   enum; and should decoding a dynamic object into a closed record ignore or
-   reject extra keys by default?
-4. **Batch error and limit policy:** When row `k` in a batch fails (fuel,
-   memory, body error, or typed `fail`), should `klisp_compiled_fn_call_batch`
-   stop fail-fast or record per-row outcomes and continue, and should limits be
-   applied per row or across the whole batch?
+   enum; should decoding a dynamic object into a closed record ignore or reject
+   extra keys by default; and how should records containing host opaque fields
+   (such as `Decimal` or `Uuid`) be decoded?
+4. **Batch error, limit, and FFI buffer policy:** When row `k` in a batch fails
+   (fuel, memory, body error, or typed `fail`), should
+   `klisp_compiled_fn_call_batch` stop fail-fast or record per-row outcomes and
+   continue; should limits be applied per row or across the whole batch; and
+   should C batch calls reuse value handles or accept flat/arena-backed value
+   buffers to avoid per-row heap allocation?
