@@ -1,7 +1,7 @@
 ---
 id: ADR-052
 title: First-class bytes type, builtins, keys, codecs, and C ABI
-status: proposed
+status: accepted
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings
@@ -69,8 +69,10 @@ standard script operations and zero UTF-8 encoding overhead.
    - `bytes/len` (`(bytes) -> int`)
    - `bytes/get` (`(bytes int) -> (option int)` returning `0..=255` or `nil`
      when out of range)
-   - `bytes/slice` (`(bytes int int) -> bytes` clamping/validating bounds and
-     charging memory budget for the new buffer)
+   - `bytes/slice` (`(bytes int int) -> bytes` raising a body error when
+     `start < 0`, `end < start`, or `end > len`, copying the slice into a fresh
+     `Arc<[u8]>` so large parent buffers are not retained, and charging memory
+     budget before allocating)
    - `bytes/concat` (`(bytes bytes) -> bytes`, charging memory budget)
    - `bytes/from-list` (`((list int)) -> bytes`, failing with a body error if
      any element is outside `0..=255`)
@@ -100,6 +102,12 @@ standard script operations and zero UTF-8 encoding overhead.
   syntax changes `clojure-reader` surface grammar for a rare script-authored
   case; `bytes/from-list` and `bytes/from-utf8` cover script construction
   without syntax changes.
+- *Return a zero-copy slice view `(Arc<[u8]>, Range<usize>)` from `bytes/slice`:*
+  Lost because slicing a small prefix out of a large buffer would pin the full
+  parent allocation in memory and complicate `heap_bytes` accounting.
+- *Ship `bytes/to-hex` / `bytes/from-hex` and `bytes/to-base64` / `bytes/from-base64` in v1:*
+  Lost because no host demand requires them yet; defer until a concrete caller
+  asks for them.
 
 ## Consequences
 
@@ -133,14 +141,15 @@ standard script operations and zero UTF-8 encoding overhead.
 - **G5 Full gates:** `scripts/gates.sh` passes (`clippy` all/none/`klisp-capi`,
   `test-all`, `test-none`, `callgraph`, `klisp-spec`).
 
-## Open questions
+## Tasks
 
-1. **`bytes/slice` out-of-bounds semantics:** Should `(bytes/slice b start end)`
-   clamp indices like Rust/Clojure helpers, return `(option bytes)`, or raise a
-   body error when `start > end` or `end > len`?
-2. **`bytes/slice` sharing vs. copying:** Should `bytes/slice` copy into a new
-   `Arc<[u8]>` (simple, no memory retention of a large parent buffer) or share
-   a `(Arc<[u8]>, Range<usize>)` slice view?
-3. **Hex / base64 script builtins:** Should `bytes/to-hex` / `bytes/from-hex`
-   or `bytes/to-base64` / `bytes/from-base64` ship in `ADR-052` or wait for a
-   concrete host demand?
+- [ ] T1 Add `Value::Bytes(Arc<[u8]>)`, `Key::Bytes(Arc<[u8]>)`, `#<bytes len=N>` display, lexicographic `Value::compare`, `heap_bytes`, stack-safe drop, and `ValueFolder::visit_bytes` in `src/value.rs`, with unit tests
+- [ ] T2 Add `TypeNode::Bytes`, `BoundaryType::Bytes`, `KeyType::Bytes`, `CommandType::Scalar(BoundaryType::Bytes)` support, `^bytes`/`defsig` annotations, and `bytes` built-in collision checks across `src/types.rs`, `src/signature.rs`, `src/lower.rs`, `src/typer.rs`, `src/io.rs`, and `src/module.rs`, with unit tests (after: T1)
+- [ ] T3 Add `bytes/len`, `bytes/get`, `bytes/slice`, `bytes/concat`, `bytes/from-list`, `bytes/to-list`, `bytes/from-utf8`, and `bytes/to-utf8` builtins in `src/builtins.rs` and `src/typer.rs` with memory-budget charging, bounds/UTF-8 checks, and `klisp-spec` + unit tests (after: T2)
+- [ ] T4 Add `#klisp/bytes` RFC 4648 base64 EDN codec under `SourceLimits` in `src/edn_codec.rs`, `Journal`/`IoCache`, and artifact/bytecode constant serialization in `src/artifact.rs`, with round-trip and limit tests (after: T3)
+- [ ] T5 Bump `KLISP_ABI_VERSION` to 17 in `klisp-capi` and expose `KLISP_TYPE_KIND_BYTES`, `KLISP_KEY_KIND_BYTES`, `klisp_type_new_bytes`, `klisp_value_new_bytes`, `klisp_value_get_bytes`, and `klisp.hpp` wrappers, with C/C++ tests and callgraph baseline update (after: T4)
+- [ ] G1 Value, `Key`, `Ord`, and budgets: `cargo test` passes equality, lexicographic ordering, `map`/`set` key use, `heap_bytes` budget rejection, and `#<bytes len=N>` display (after: T3)
+- [ ] G2 Builtins and UTF-8 / bounds behavior: `klisp-spec` and unit tests pass all 8 `bytes/*` builtins including out-of-bounds and invalid UTF-8 cases (after: T3)
+- [ ] G3 EDN, `Journal`, `IoCache`, and artifacts: `cargo test` passes `#klisp/bytes` round-trips and `SourceLimits` rejections (after: T4)
+- [ ] G4 C API parity: `cargo test --manifest-path klisp-capi/Cargo.toml` passes `KLISP_ABI_VERSION == 17`, `bytes` type/value/key APIs, and C++ wrapper tests (after: T5)
+- [ ] G5 Full gates: `scripts/gates.sh` passes (`clippy` all/none/`klisp-capi`, `test-all`, `test-none`, `callgraph`, `klisp-spec`) (after: T5)
