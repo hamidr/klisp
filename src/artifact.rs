@@ -3395,8 +3395,8 @@ fn write_const_key(out: &mut String, key: &crate::value::Key) {
                     }
                 }
             }
-            crate::value::Key::Opaque(_) => {
-                unreachable!("non-ground opaque key in LoadConst")
+            crate::value::Key::Bytes(_) | crate::value::Key::Opaque(_) => {
+                unreachable!("non-ground bytes/opaque key in LoadConst")
             }
         }
     }

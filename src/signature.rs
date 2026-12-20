@@ -1094,7 +1094,7 @@ fn is_boundary_key(key: &Key) -> bool {
     let mut cur = key;
     loop {
         match cur {
-            Key::Int(_) | Key::Bool(_) | Key::Text(_) => return true,
+            Key::Int(_) | Key::Bool(_) | Key::Text(_) | Key::Bytes(_) => return true,
             Key::Opaque(o) => return !o.tag().is_empty(),
             Key::Variant(v) => {
                 if v.enum_name.is_empty() || v.tag.is_empty() {
@@ -1117,6 +1117,7 @@ pub(crate) fn is_boundary_value(v: &Value) -> bool {
         | Value::Float(_)
         | Value::Bool(_)
         | Value::Text(_)
+        | Value::Bytes(_)
         | Value::Unit
         | Value::Option(None) => true,
         Value::Opaque(o) => !o.tag().is_empty(),
@@ -1140,6 +1141,7 @@ fn is_boundary_value_compound(v: &Value) -> bool {
             | Value::Float(_)
             | Value::Bool(_)
             | Value::Text(_)
+            | Value::Bytes(_)
             | Value::Unit
             | Value::Option(None) => {}
             Value::Option(Some(inner)) => walk.enter(inner),

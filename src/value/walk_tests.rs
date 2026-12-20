@@ -519,6 +519,7 @@ impl fmt::Display for OldDisplay<'_> {
             Value::Func(func) => write!(f, "{func:?}"),
             Value::Pipe(_) => f.write_str("#<pipe>"),
             Value::Opaque(o) => write!(f, "#<{}>", o.tag()),
+            Value::Bytes(b) => write!(f, "#<bytes len={}>", b.len()),
             Value::Lazy(_) => f.write_str("#<lazy>"),
         }
     }
@@ -538,6 +539,7 @@ impl fmt::Debug for Old<'_> {
             Value::Float(x) => f.debug_tuple("Float").field(x).finish(),
             Value::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
             Value::Text(s) => f.debug_tuple("Text").field(s).finish(),
+            Value::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
             Value::Char(c) => f.debug_tuple("Char").field(c).finish(),
             Value::Unit => f.write_str("Unit"),
             Value::List(l) => f.debug_tuple("List").field(&OldList(l)).finish(),
@@ -720,6 +722,7 @@ fn old_write_value(out: &mut String, v: &Value) {
         }
         Value::Func(_) => out.push_str("nil"),
         Value::Pipe(_) => out.push_str("nil"),
+        Value::Bytes(_) => out.push_str("nil"),
         Value::Lazy(_) => out.push_str("nil"),
     }
 }
@@ -1053,6 +1056,11 @@ mod pipes {
             Ok(format!("t:{v}"))
         }
 
+        fn bytes(&mut self, v: &Arc<[u8]>) -> Result<Self::Out, Self::Err> {
+            self.visits += 1;
+            Ok(format!("bytes:{}", v.len()))
+        }
+
         fn opaque(&mut self, v: &Arc<crate::OpaqueVal>) -> Result<Self::Out, Self::Err> {
             self.visits += 1;
             Ok(format!("o:{}", v.tag()))
@@ -1200,6 +1208,9 @@ mod pipes {
                 Ok(0)
             }
             fn text(&mut self, _: &Arc<str>) -> Result<usize, ()> {
+                Ok(0)
+            }
+            fn bytes(&mut self, _: &Arc<[u8]>) -> Result<usize, ()> {
                 Ok(0)
             }
             fn opaque(&mut self, _: &Arc<crate::OpaqueVal>) -> Result<usize, ()> {

@@ -115,6 +115,7 @@ pub enum Key {
     Bool(bool),
     Char(char),
     Text(Arc<str>),
+    Bytes(Arc<[u8]>),
     Opaque(Arc<OpaqueVal>),
     Variant(Arc<VariantKey>),
 }
@@ -163,8 +164,9 @@ impl Key {
             Key::Bool(_) => 1,
             Key::Char(_) => 2,
             Key::Text(_) => 3,
-            Key::Opaque(_) => 4,
-            Key::Variant(_) => 5,
+            Key::Bytes(_) => 4,
+            Key::Opaque(_) => 5,
+            Key::Variant(_) => 6,
         }
     }
 
@@ -203,6 +205,7 @@ impl Key {
             Key::Bool(b) => Value::Bool(*b),
             Key::Char(c) => Value::Char(*c),
             Key::Text(s) => Value::Text(s.clone()),
+            Key::Bytes(b) => Value::Bytes(Arc::clone(b)),
             Key::Opaque(o) => Value::Opaque(Arc::clone(o)),
             Key::Variant(_) => self.to_value_variant(),
         }
@@ -225,6 +228,7 @@ impl Key {
                 Key::Bool(b) => break Some(Value::Bool(*b)),
                 Key::Char(c) => break Some(Value::Char(*c)),
                 Key::Text(s) => break Some(Value::Text(s.clone())),
+                Key::Bytes(b) => break Some(Value::Bytes(Arc::clone(b))),
                 Key::Opaque(o) => break Some(Value::Opaque(Arc::clone(o))),
             }
         };
@@ -245,6 +249,7 @@ impl Key {
         loop {
             match cur {
                 Key::Text(s) => return total.saturating_add(s.len()),
+                Key::Bytes(b) => return total.saturating_add(b.len()),
                 Key::Opaque(o) => return total.saturating_add(o.heap_bytes()),
                 Key::Variant(v) => {
                     total = total
@@ -289,6 +294,7 @@ impl Ord for Key {
                 (Key::Bool(x), Key::Bool(y)) => return x.cmp(y),
                 (Key::Char(x), Key::Char(y)) => return x.cmp(y),
                 (Key::Text(x), Key::Text(y)) => return x.cmp(y),
+                (Key::Bytes(x), Key::Bytes(y)) => return x.cmp(y),
                 (Key::Opaque(x), Key::Opaque(y)) => return x.cmp(y),
                 (Key::Variant(x), Key::Variant(y)) => {
                     if Arc::ptr_eq(x, y) {
@@ -1510,6 +1516,8 @@ pub enum Value {
     Float(f64),
     Bool(bool),
     Text(Arc<str>),
+    /// Immutable raw byte buffer (`bytes`).
+    Bytes(Arc<[u8]>),
     Char(char),
     /// Zero-payload `unit` value (`unit` literal).
     Unit,
@@ -1538,6 +1546,19 @@ pub enum Value {
 impl Value {
     pub fn text(s: &str) -> Value {
         Value::Text(Arc::from(s))
+    }
+
+    /// Builds an immutable [`Value::Bytes`] from any byte slice or buffer.
+    pub fn bytes(bytes: impl Into<Arc<[u8]>>) -> Value {
+        Value::Bytes(bytes.into())
+    }
+
+    /// Returns the raw byte slice if this value is [`Value::Bytes`].
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
     }
 
     pub fn list(items: Vec<Value>) -> Value {
@@ -1713,6 +1734,7 @@ impl Value {
             Value::Float(_) => "float",
             Value::Bool(_) => "bool",
             Value::Text(_) => "text",
+            Value::Bytes(_) => "bytes",
             Value::Char(_) => "char",
             Value::Unit => "unit",
             Value::List(_) => "list",
@@ -1735,6 +1757,7 @@ impl Value {
             Value::Bool(b) => Some(Key::Bool(*b)),
             Value::Char(c) => Some(Key::Char(*c)),
             Value::Text(s) => Some(Key::Text(s.clone())),
+            Value::Bytes(b) => Some(Key::Bytes(Arc::clone(b))),
             Value::Opaque(o) => Some(Key::Opaque(Arc::clone(o))),
             Value::Variant(_) => self.key_variant(),
             _ => None,
@@ -1758,6 +1781,7 @@ impl Value {
                 Value::Bool(b) => break Some(Key::Bool(*b)),
                 Value::Char(c) => break Some(Key::Char(*c)),
                 Value::Text(s) => break Some(Key::Text(s.clone())),
+                Value::Bytes(b) => break Some(Key::Bytes(Arc::clone(b))),
                 Value::Opaque(o) => break Some(Key::Opaque(Arc::clone(o))),
                 _ => return None,
             }
@@ -1784,6 +1808,7 @@ impl Value {
                 (Value::Bool(x), Value::Bool(y)) => return Some(x.cmp(y)),
                 (Value::Char(x), Value::Char(y)) => return Some(x.cmp(y)),
                 (Value::Text(x), Value::Text(y)) => return Some(x.cmp(y)),
+                (Value::Bytes(x), Value::Bytes(y)) => return Some(x.cmp(y)),
                 (Value::Opaque(x), Value::Opaque(y)) if x.tag() == y.tag() => {
                     return Some(x.bytes().cmp(y.bytes()));
                 }
@@ -1834,6 +1859,7 @@ impl Value {
         };
         match self {
             Value::Text(s) => s.len(),
+            Value::Bytes(b) => b.len(),
             Value::Opaque(o) => o.heap_bytes(),
             Value::List(l) => {
                 l.as_slice().iter().for_each(&mut size);
@@ -1847,6 +1873,7 @@ impl Value {
                 let mut total = m.len().saturating_mul(word * 2);
                 for (k, v) in m.iter() {
                     match k {
+                        Key::Bytes(b) => total = total.saturating_add(b.len()),
                         Key::Opaque(o) => total = total.saturating_add(o.heap_bytes()),
                         Key::Variant(_) => total = total.saturating_add(k.heap_bytes()),
                         _ => {}
@@ -1863,6 +1890,7 @@ impl Value {
                 let mut total = s.len().saturating_mul(word);
                 for k in s.iter() {
                     match k {
+                        Key::Bytes(b) => total = total.saturating_add(b.len()),
                         Key::Opaque(o) => total = total.saturating_add(o.heap_bytes()),
                         Key::Variant(_) => total = total.saturating_add(k.heap_bytes()),
                         _ => {}
@@ -2174,6 +2202,7 @@ impl Value {
                 | Value::Unit
                 | Value::Set(_)
                 | Value::Option(None)
+                | Value::Bytes(_)
                 | Value::Opaque(_)
         )
     }
@@ -2195,6 +2224,7 @@ pub trait ValueFolder {
     fn float(&mut self, v: f64) -> Result<Self::Out, Self::Err>;
     fn bool(&mut self, v: bool) -> Result<Self::Out, Self::Err>;
     fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err>;
+    fn bytes(&mut self, v: &Arc<[u8]>) -> Result<Self::Out, Self::Err>;
     fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<Self::Out, Self::Err>;
     fn option(&mut self, inner: Option<Self::Out>) -> Result<Self::Out, Self::Err>;
     fn list(&mut self, items: Vec<Self::Out>) -> Result<Self::Out, Self::Err>;
@@ -2238,6 +2268,7 @@ impl Value {
                     Value::Float(v) => outputs.push(folder.float(*v)?),
                     Value::Bool(v) => outputs.push(folder.bool(*v)?),
                     Value::Text(v) => outputs.push(folder.text(v)?),
+                    Value::Bytes(v) => outputs.push(folder.bytes(v)?),
                     Value::Opaque(v) => outputs.push(folder.opaque(v)?),
                     Value::Option(None) => outputs.push(folder.option(None)?),
                     Value::Option(Some(inner)) => {
@@ -2362,6 +2393,7 @@ fn shallow_eq(a: &Value, b: &Value) -> Option<bool> {
         (Value::Bool(a), Value::Bool(b)) => a == b,
         (Value::Char(a), Value::Char(b)) => a == b,
         (Value::Text(a), Value::Text(b)) => a == b,
+        (Value::Bytes(a), Value::Bytes(b)) => a == b,
         (Value::Opaque(a), Value::Opaque(b)) => a == b,
         (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => true,
         (Value::Set(a), Value::Set(b)) => a == b,
@@ -2496,6 +2528,10 @@ impl fmt::Display for Key {
                 }
                 Key::Text(s) => {
                     write!(f, "{s:?}")?;
+                    break;
+                }
+                Key::Bytes(b) => {
+                    write!(f, "#<bytes len={}>", b.len())?;
                     break;
                 }
                 Key::Opaque(o) => {
@@ -3014,6 +3050,9 @@ mod opaque_tests {
             fn text(&mut self, v: &Arc<str>) -> Result<Self::Out, Self::Err> {
                 Ok(v.to_string())
             }
+            fn bytes(&mut self, v: &Arc<[u8]>) -> Result<Self::Out, Self::Err> {
+                Ok(format!("bytes:{}", v.len()))
+            }
             fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<Self::Out, Self::Err> {
                 Ok(format!("opaque:{}:{}", v.tag(), v.bytes().len()))
             }
@@ -3183,6 +3222,97 @@ mod opaque_tests {
             .expect("spawn 256 KiB thread")
             .join()
             .expect("thread completed without panic");
+    }
+
+    #[test]
+    fn given_bytes_value_when_compared_displayed_keyed_sized_and_folded_then_rules_hold() {
+        let empty = Value::bytes([]);
+        let a = Value::bytes([1u8, 2, 3]);
+        let a2 = Value::bytes([1u8, 2, 3]);
+        let b = Value::bytes([1u8, 2, 4]);
+
+        assert_eq!(a.type_name(), "bytes");
+        assert_eq!(a.as_bytes(), Some([1u8, 2, 3].as_slice()));
+        assert_eq!(Value::Int(1).as_bytes(), None);
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_eq!(a.compare(&a2), Some(Ordering::Equal));
+        assert_eq!(a.compare(&b), Some(Ordering::Less));
+        assert_eq!(b.compare(&a), Some(Ordering::Greater));
+        assert_eq!(a.compare(&Value::text("abc")), None);
+
+        assert_eq!(empty.to_string(), "#<bytes len=0>");
+        assert_eq!(a.to_string(), "#<bytes len=3>");
+        assert_eq!(a.heap_bytes(), 3);
+        assert_eq!(empty.heap_bytes(), 0);
+
+        let ka = a.key().expect("bytes value is keyable");
+        let kb = b.key().expect("bytes value is keyable");
+        assert_eq!(ka.to_value(), a);
+        assert_eq!(ka.cmp(&kb), Ordering::Less);
+        assert_eq!(ka.to_string(), "#<bytes len=3>");
+
+        let map_val = Value::map([(ka.clone(), Value::Int(10)), (kb.clone(), Value::Int(20))]);
+        assert!(map_val.heap_bytes() >= 6);
+        let set_val = Value::set([ka, kb]);
+        assert!(set_val.heap_bytes() >= 6);
+
+        struct BytesFolder;
+        impl ValueFolder for BytesFolder {
+            type Out = String;
+            type Err = ();
+
+            fn unit(&mut self) -> Result<String, ()> {
+                Ok("unit".into())
+            }
+            fn int(&mut self, v: i64) -> Result<String, ()> {
+                Ok(v.to_string())
+            }
+            fn float(&mut self, v: f64) -> Result<String, ()> {
+                Ok(v.to_string())
+            }
+            fn bool(&mut self, v: bool) -> Result<String, ()> {
+                Ok(v.to_string())
+            }
+            fn text(&mut self, v: &Arc<str>) -> Result<String, ()> {
+                Ok(v.to_string())
+            }
+            fn bytes(&mut self, v: &Arc<[u8]>) -> Result<String, ()> {
+                Ok(format!("bytes:{}", v.len()))
+            }
+            fn opaque(&mut self, v: &Arc<OpaqueVal>) -> Result<String, ()> {
+                Ok(v.tag().to_string())
+            }
+            fn option(&mut self, _: Option<String>) -> Result<String, ()> {
+                Ok("opt".into())
+            }
+            fn list(&mut self, _: Vec<String>) -> Result<String, ()> {
+                Ok("list".into())
+            }
+            fn tuple(&mut self, _: Vec<String>) -> Result<String, ()> {
+                Ok("tuple".into())
+            }
+            fn map(&mut self, _: Vec<(&Key, String)>) -> Result<String, ()> {
+                Ok("map".into())
+            }
+            fn set(&mut self, _: &OrdSet<Key>) -> Result<String, ()> {
+                Ok("set".into())
+            }
+            fn record(&mut self, _: Vec<(&Arc<str>, String)>) -> Result<String, ()> {
+                Ok("record".into())
+            }
+            fn variant(&mut self, _: &str, _: &str, _: Option<String>) -> Result<String, ()> {
+                Ok("variant".into())
+            }
+            fn pipe(&mut self, _: &Pipe) -> Result<String, ()> {
+                Ok("pipe".into())
+            }
+            fn other(&mut self, _: &Value) -> Result<String, ()> {
+                Ok("other".into())
+            }
+        }
+
+        assert_eq!(a.try_fold_ref(&mut BytesFolder), Ok("bytes:3".to_string()));
     }
 }
 

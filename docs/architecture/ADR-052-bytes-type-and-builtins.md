@@ -1,7 +1,7 @@
 ---
 id: ADR-052
 title: First-class bytes type, builtins, keys, codecs, and C ABI
-status: accepted
+status: implementing
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Add immutable bytes type with Key/Ord, core bytes/* builtins, #klisp/bytes EDN codec, and klisp-capi bindings
@@ -143,7 +143,7 @@ standard script operations and zero UTF-8 encoding overhead.
 
 ## Tasks
 
-- [ ] T1 Add `Value::Bytes(Arc<[u8]>)`, `Key::Bytes(Arc<[u8]>)`, `#<bytes len=N>` display, lexicographic `Value::compare`, `heap_bytes`, stack-safe drop, and `ValueFolder::visit_bytes` in `src/value.rs`, with unit tests
+- [x] T1 Add `Value::Bytes(Arc<[u8]>)`, `Key::Bytes(Arc<[u8]>)`, `#<bytes len=N>` display, lexicographic `Value::compare`, `heap_bytes`, stack-safe drop, and `ValueFolder::visit_bytes` in `src/value.rs`, with unit tests
 - [ ] T2 Add `TypeNode::Bytes`, `BoundaryType::Bytes`, `KeyType::Bytes`, `CommandType::Scalar(BoundaryType::Bytes)` support, `^bytes`/`defsig` annotations, and `bytes` built-in collision checks across `src/types.rs`, `src/signature.rs`, `src/lower.rs`, `src/typer.rs`, `src/io.rs`, and `src/module.rs`, with unit tests (after: T1)
 - [ ] T3 Add `bytes/len`, `bytes/get`, `bytes/slice`, `bytes/concat`, `bytes/from-list`, `bytes/to-list`, `bytes/from-utf8`, and `bytes/to-utf8` builtins in `src/builtins.rs` and `src/typer.rs` with memory-budget charging, bounds/UTF-8 checks, and `klisp-spec` + unit tests (after: T2)
 - [ ] T4 Add `#klisp/bytes` RFC 4648 base64 EDN codec under `SourceLimits` in `src/edn_codec.rs`, `Journal`/`IoCache`, and artifact/bytecode constant serialization in `src/artifact.rs`, with round-trip and limit tests (after: T3)

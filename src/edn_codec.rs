@@ -172,6 +172,12 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             out.push_str("nil");
             return None;
         }
+        Value::Bytes(bytes) => {
+            out.push_str("#klisp/bytes \"");
+            write_base64(out, bytes);
+            out.push('"');
+            return None;
+        }
         Value::Opaque(opaque) => {
             write_opaque(out, opaque);
             return None;
@@ -621,6 +627,12 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
             }
             Key::Text(s) => {
                 write_str(out, s);
+                break;
+            }
+            Key::Bytes(bytes) => {
+                out.push_str("#klisp/bytes \"");
+                write_base64(out, bytes);
+                out.push('"');
                 break;
             }
             Key::Opaque(opaque) => {

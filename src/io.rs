@@ -964,6 +964,7 @@ fn is_any_command_value_compound(v: &Value) -> bool {
             | Value::Float(_)
             | Value::Bool(_)
             | Value::Text(_)
+            | Value::Bytes(_)
             | Value::Char(_)
             | Value::Unit
             | Value::Option(None)
@@ -1978,6 +1979,7 @@ fn run_journal_encode<'a>(first: JournalEncTask<'a>) -> Value {
                 | Value::Float(_)
                 | Value::Bool(_)
                 | Value::Text(_)
+                | Value::Bytes(_)
                 | Value::Char(_)
                 | Value::Unit
                 | Value::Set(_)
@@ -2241,6 +2243,7 @@ fn is_pure_data_value(root: &Value) -> bool {
             | Value::Float(_)
             | Value::Bool(_)
             | Value::Text(_)
+            | Value::Bytes(_)
             | Value::Char(_)
             | Value::Unit
             | Value::Set(_)
