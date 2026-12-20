@@ -4,7 +4,7 @@ title: Extensible opaque types for hosts and scripts
 status: accepted
 date: 2026-12-19
 status_date: 2026-12-19
-summary: Host-defined bytes-backed opaque types and file-scoped script defopaque so klisp stays small and extensible
+summary: Host-defined bytes-backed opaque types and file-scoped opaque deftype/defdata so klisp stays small and extensible
 depends_on: [PRD-001]
 supersedes: []
 superseded_by: []
@@ -57,11 +57,12 @@ introduce a nominal type whose representation stays hidden:
   redacted display (`#<Name>`, never raw bytes), and `Journal`/EDN
   serialization out of the box, with opt-in ordering and `map`/`set` key
   support.
-- **Enforced script encapsulation:** A `(defopaque Email text)` declared in a
-  prelude or included file can be constructed and pattern-matched only inside
-  that same `source_name`; any other file attempting to construct or unwrap it
-  fails at compile time, while hosts can still inspect and pass it as a trusted
-  nominal wrapper at the boundary.
+- **Enforced script encapsulation:** A `(deftype Email #{:opaque :key} text)`
+  or `(defdata State #{:opaque} ...)` declared in an included file can be
+  constructed and pattern-matched only inside that same `source_name`; any
+  other file attempting to construct or unwrap it fails at compile time, while
+  hosts can still inspect and pass it as a trusted nominal wrapper at the
+  boundary.
 - **C API parity:** C hosts can register host opaque types, construct/read
   opaque `klisp_value` handles, and inspect both host and script opaque types
   in `klisp_signature` (usable with `io` commands immediately, and with pure C
@@ -78,12 +79,13 @@ introduce a nominal type whose representation stays hidden:
   opt-in `Key`/`Ord`. Rust hosts pair these immediately with `Dialect::pure_fn`
   (ADR-037); C hosts pair them with `io` commands immediately and with C pure
   host functions once `PRD-005-database-host-embedding` Phase 2 lands.
-- **Phase 2: File-scoped script opaque types (`defopaque`)** using
-  single-constructor `defdata` syntax (`(defopaque Email text)`, `(Email s)`,
-  `(match e [(Email s) s])`), non-recursive, scoped to the defining
-  `source_name` (including distinct prelude files and single-file `declare`),
-  with a script-to-script encapsulation boundary and a trusted nominal wrapper
-  carrying its underlying `BoundaryType` at the host boundary.
+- **Phase 2: File-scoped script opaque types (`deftype` / `defdata` with
+  optional `#{:opaque :key :ord}`)** (`(deftype Email #{:opaque :key} text)`
+  constructing `(Email s)` and matching `(Email s)`, plus `(defdata State
+  #{:opaque} ...)` for multi-variant opaque ADTs), non-recursive for opaque
+  `deftype`, scoped to the defining `source_name` (included files and root
+  `declare`), with a script-to-script encapsulation boundary and a trusted
+  nominal wrapper at the host boundary.
 
 ### Explicitly Out of Scope
 
