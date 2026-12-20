@@ -1,101 +1,122 @@
 ---
 id: ADR-051
-title: File-scoped opaque deftype and defdata via optional #{:opaque :key :ord} tag set
+title: File-scoped visibility and opaque types via ^:private, ^:opaque, ^:key, and ^:ord metadata
 status: proposed
 date: 2026-12-19
 status_date: 2026-12-20
-summary: Add optional #{:opaque :key :ord} tag set to deftype and defdata for file-scoped opaque types and keyed/ordered ADTs
+summary: Add stackable ^:private, ^:opaque, ^:key, and ^:ord metadata prefixes on defn, def, deftype, and defdata
 depends_on: [ADR-032, ADR-039, ADR-047, ADR-048, ADR-050]
 supersedes: []
 superseded_by: []
 ---
 
-# ADR-051: File-scoped opaque deftype and defdata via optional `#{:opaque :key :ord}` tag set
+# ADR-051: File-scoped visibility and opaque types via `^:private`, `^:opaque`, `^:key`, and `^:ord` metadata
 
 ## Context
 
 `ADR-050-host-bytes-backed-opaque-types` implemented Phase 1 of
 `PRD-004-opaque-types`: host-registered bytes-backed opaque types
 (`Dialect::opaque_type`, `Value::Opaque`, `TypeNode::Opaque`,
-`BoundaryType::Opaque`). Script authors currently have two user-defined type
-forms:
+`BoundaryType::Opaque`). Script authors currently have no file-level
+accessibility controls across `defn`, `def`, `deftype`, and `defdata`:
 
-- `(deftype Name Type)` (`src/syntax.rs`, `src/ir.rs:317`): a transparent
-  structural alias with no nominal distinction.
-- `(defdata Name Variant...)` (`src/syntax.rs:910`, `src/ir.rs:323`): a nominal
-  tagged union whose constructors (`Name/Variant`) and `match` patterns are
-  always public to every file in the compilation unit, and which supports `=`
-  but not `Key` (`map`/`set` keys) or `Ord` (`<`/`>`).
+- `defn` and `def` in included files are always visible to every file in the
+  compilation unit, and every boundary-typed `defn` is exported on `Module`
+  (`src/module.rs:328`) with no way to mark a boundary-typed helper private.
+- `(deftype Name Type)` (`src/syntax.rs`, `src/ir.rs:317`) is a transparent
+  structural alias with no nominal distinction or privacy.
+- `(defdata Name Variant...)` (`src/syntax.rs:910`, `src/ir.rs:323`) is always
+  public (both type name and `Name/Variant` constructors/`match`), and supports
+  `=` but not `Key` (`map`/`set` keys) or `Ord` (`<`/`>`).
 
-`SyntaxKind::Set` (`src/syntax.rs:438`) and `SyntaxKind::Key`
-(`src/syntax.rs:426`) already parse keyword sets like `#{:opaque :key :ord}`
-with zero reader changes. `include` and `declare_module`
-(`src/module.rs:304,357`) already record `source_name: String` on each
-`RawForm` and `source: String` on each `TypeDefEntry` (`src/ir.rs:321,328`).
-(`Dialect::prelude`, `src/lib.rs:508`, contains only `defsyntax` macro
-definitions.) `recompile_artifact_with` (`src/artifact.rs:2090`) recompiles
-`:expanded` as a single flattened text string without per-file `source_name`
-tags.
+`clojure-reader` and `src/lower.rs:1058` already parse `^`-prefixed metadata
+symbols (`SyntaxKind::Symbol` with `strip_prefix('^')`) with zero reader
+changes. `include` and `declare_module` (`src/module.rs:304,357`) already
+record `source_name: String` on each `RawForm` and `source: String` on each
+`TypeDefEntry` (`src/ir.rs:321,328`). (`Dialect::prelude`, `src/lib.rs:508`,
+contains only `defsyntax` macro definitions.) `recompile_artifact_with`
+(`src/artifact.rs:2090`) recompiles `:expanded` as a single flattened text
+string without per-file `source_name` tags.
 
 ## Demand
 
 `PRD-004-opaque-types` (accepted, Phase 2) requires script authors to define
 validated nominal types (both single-type newtypes such as `Email` / `Score`
 and multi-variant ADTs such as `PaymentState`) whose representation is private
-to the defining file so callers in other files cannot forge or unwrap them:
+to the defining file, and a coherent accessibility model so privacy does not
+feel ad-hoc:
 
-- Today, a library file defining `(defdata Email (Email text))` cannot prevent
-  calling scripts from writing `(Email/Email "not-an-email")` or unwrapping it
-  with `match`, nor can it opt `Email` or `Score` into `map`/`set` keys or
-  `<`/`>` comparisons.
-- Left unmet, `PRD-004` stays at `1/2` phases and script libraries have no way
-  to enforce invariants across `include` or `declare_module`.
+- Today, a library file cannot hide helper `defn`/`def` bindings or internal
+  `deftype`/`defdata` types from callers or `Module::get`, nor can it export a
+  public type name (`Email`, `PaymentState`) while keeping its constructors and
+  `match` private to the defining file.
+- Left unmet, `PRD-004` stays at `1/2` phases and multi-file `klisp` libraries
+  have no way to enforce invariants across `include` or `declare_module`.
 
 ## Objective
 
-An included file or root declaration can attach an optional keyword tag set
-`#{:opaque :key :ord}` to `deftype` (for zero-repetition single-type opaque
-newtypes) and `defdata` (for public or opaque tagged unions), so that:
+An included file or root declaration can attach stackable `^:<tag>` metadata
+prefixes (`^:private`, `^:opaque`, `^:key`, `^:ord`) directly before the name
+in `defn`, `def`, `deftype`, and `defdata`, so that:
 
-- `(deftype Name #{:opaque ...} Type)` constructs with `(Name expr)` and
-  unwraps with `(match v [(Name x) ...])` inside its defining `source_name`,
-  and rejects both at compile time in any other `source_name`.
-- `(defdata Name #{:opaque ...} Variant...)` restricts `Name/Variant`
+- `^:private` on `defn`, `def`, `deftype`, or `defdata` hides the definition
+  from other `source_name`s (and hides `defn` from `Module::get` /
+  `Module::functions`).
+- `(deftype ^:opaque Email text)` (with optional `^:key`, `^:ord`) defines a
+  zero-repetition file-scoped opaque newtype: `(Email s)` and `(match e [(Email
+  s) s])` work inside its defining `source_name` and fail at compile time
+  outside.
+- `(defdata ^:opaque PaymentState ...)` restricts `PaymentState/Variant`
   construction and `match` to its defining `source_name`, while any `defdata`
-  (public or opaque) can opt into `:key` and `:ord`.
+  (public or opaque) can opt into `^:key` and `^:ord`.
 - Hosts inspecting `Signature` / `klisp_signature` see a trusted nominal
   boundary type, and artifacts round-trip and recompile cleanly.
 
-Meeting this satisfies the Demand without adding a new top-level keyword and
-completes `PRD-004-opaque-types` (`2/2`).
+Meeting this satisfies the Demand with one uniform Clojure-native accessibility
+mechanism and completes `PRD-004-opaque-types` (`2/2`).
 
 ## Decision
 
-1. **Optional keyword tag set on `deftype` and `defdata`.** Reuse existing
-   `SyntaxKind::Set` of `SyntaxKind::Key` (`#{:opaque :key :ord}`) as an
-   optional modifier between `Name` and the body:
-   - `(deftype Name Type)`: unchanged transparent structural alias.
-   - `(deftype Name #{:opaque ...} Type)`: file-scoped opaque newtype. An empty
-     set `#{}` or a `deftype` tag set missing `:opaque` is rejected at compile
-     time (transparent aliases inherit their underlying type directly). Unknown
-     tags, duplicate tags, non-keyword elements, recursive/mutually recursive
-     opaque `deftype` in v1, and collisions with built-ins, host opaques,
-     `deftype`, or `defdata` are rejected.
-   - `(defdata Name Variant...)`: unchanged public tagged union (`=` only).
-   - `(defdata Name #{...} Variant...)`: accepts any non-empty subset of
-     `#{:opaque :key :ord}`. Unambiguous because variants are symbols or lists,
-     never sets.
-2. **File-scoped visibility (`source_name`).** Extend `TypeDefEntry` in
-   `src/ir.rs`:
-   - `TypeDefEntry::ScriptOpaque { underlying: HintId, key: bool, ord: bool,
-     pos: Pos, source: String }` for `(deftype Name #{:opaque ...} Type)`.
-     Inside `entry.source`, `(Name expr)` constructs and `(Name pat)` matches
-     with zero name repetition; outside `entry.source`, both fail at compile
-     time naming `Name` and its defining file.
-   - `TypeDefEntry::Enum` gains `opaque: bool, key: bool, ord: bool` (alongside
-     its existing `source: String`). When `opaque` is true, `Name/Variant`
-     constructors and patterns are allowed only inside `entry.source` and fail
-     at compile time elsewhere.
+1. **Stackable `^:<tag>` metadata prefixes on `defn`, `def`, `deftype`, and
+   `defdata`.** Parse zero or more leading `^:<tag>` symbols immediately before
+   the definition name (using existing `SyntaxKind::Symbol` `^` handling,
+   `src/lower.rs:1058`, with zero reader changes):
+   - `(defn ^:private name [params...] body)` and `(def ^:private name expr)`:
+     only `^:private` is valid.
+   - `(deftype ^:private name Type)`: file-private transparent alias (hidden
+     outside its `source_name`).
+   - `(deftype ^:opaque name Type)` (plus optional `^:key`, `^:ord` in any
+     order): file-scoped opaque newtype. Reject `^:private` combined with
+     `^:opaque`, and reject `^:key` or `^:ord` on `deftype` without `^:opaque`.
+     Reject recursive or mutually recursive opaque `deftype` in v1.
+   - `(defdata ^:private ...)` / `(defdata ^:opaque ...)` / `(defdata ^:key
+     ^:ord ...)`: `^:private` and `^:opaque` are mutually exclusive; `^:key`
+     and `^:ord` may be combined with public, `^:opaque`, or `^:private`
+     `defdata`.
+   - Reject unknown `^:<tag>` names, duplicate tags on the same form, misplaced
+     non-tag `^` hints on definition names, and name collisions with built-ins,
+     host opaques, `deftype`, or `defdata`.
+2. **File-scoped visibility (`source_name`).**
+   - For `defn` and `def` in `src/module.rs`: record `private: bool` alongside
+     `source_name: String`. References from a form with a different
+     `source_name` fail at compile time naming the private binding and its
+     defining file; `^:private` `defn`s are also excluded from
+     `Module::public_fns`.
+   - For `TypeDefEntry` in `src/ir.rs`:
+     - `TypeDefEntry::Alias` gains `private: bool` (alongside `source: String`);
+       referencing a `^:private` alias from another `source_name` fails at
+       compile time.
+     - `TypeDefEntry::ScriptOpaque { underlying: HintId, key: bool, ord: bool,
+       pos: Pos, source: String }` for `(deftype ^:opaque ...)`. Inside
+       `entry.source`, `(Name expr)` constructs and `(Name pat)` matches with
+       zero name repetition; outside `entry.source`, both fail at compile time
+       naming `Name` and its defining file.
+     - `TypeDefEntry::Enum` gains `private: bool, opaque: bool, key: bool,
+       ord: bool` (alongside `source: String`). When `private` is true, neither
+       the type name nor constructors/patterns are usable outside
+       `entry.source`; when `opaque` is true, the type name is public while
+       `Name/Variant` constructors and patterns are allowed only inside
+       `entry.source`.
    Custom domain operations are regular `defn` functions in the defining file.
 3. **Type system, capabilities, and runtime representation.**
    - Opaque `deftype` uses nominal `TypeNode::Opaque(NameId)` (`src/types.rs`)
@@ -104,15 +125,16 @@ completes `PRD-004-opaque-types` (`2/2`).
      bytecode, stack-safe `DropDrain` (ADR-032), `ValueFolder` (ADR-047),
      `heap_bytes`, and `Journal`/`IoCache` EDN serialization with zero new VM
      opcodes. Wrapping a non-boundary type (function, `pipe`) is allowed inside
-     modules (without `:key`/`:ord`), keeping exposing functions module-private.
-   - Opting into `:key` requires the underlying type (for opaque `deftype`) or
+     modules (without `^:key`/`^:ord`), keeping exposing functions
+     module-private.
+   - Opting into `^:key` requires the underlying type (for opaque `deftype`) or
      every variant payload (for `defdata`) to be a valid non-recursive `Key`
-     type, checked at compile time. Opting into `:ord` requires every
+     type, checked at compile time. Opting into `^:ord` requires every
      wrapped/payload type to satisfy `Want::Ord`, checked at compile time.
      Extend `Key` with `Key::Variant { enum_name, tag, ordinal, payload:
      Option<Box<Key>> }` where `ordinal: u32` records the variant's declaration
      order (`0` for opaque `deftype`; declaration index for `defdata`, so
-     `(defdata Priority #{:key :ord} Low Medium High)` orders `Low < Medium <
+     `(defdata ^:key ^:ord Priority Low Medium High)` orders `Low < Medium <
      High`). Forward `Value::compare` on matching `enum_name` by declaration
      `ordinal` then payload when `Want::Ord` holds. Implement `Drop`, `Clone`,
      `PartialEq`, and `Ord` iteratively (explicit stacks / `DropDrain`) on both
@@ -126,7 +148,7 @@ completes `PRD-004-opaque-types` (`2/2`).
      `BoundaryType::Opaque(String)` and `KLISP_TYPE_KIND_OPAQUE` unchanged.
    - `defdata` (public or opaque) continues using `BoundaryType::Enum` /
      `Value::Variant` / `KLISP_TYPE_KIND_ENUM` (plus `KeyType::Enum` and
-     `KLISP_KEY_KIND_ENUM` when `:key` is opted in).
+     `KLISP_KEY_KIND_ENUM` when `^:key` is opted in).
    - In `klisp-capi`, add one general key-type triple --
      `klisp_type_new_map_with_key(const klisp_type *key, const klisp_type
      *value, ...)`, `klisp_type_new_set_with_key(const klisp_type *key, ...)`,
@@ -138,8 +160,8 @@ completes `PRD-004-opaque-types` (`2/2`).
      at the boundary; `BoundaryType::matches_value` rejects raw unwrapped
      values and mismatched names.
 5. **Artifacts and `:expanded` recompilation.** Serialize `ScriptOpaque` and
-   keyed `Enum` boundary/key types in `:signature`, and emit the full
-   `(deftype Name #{...} Type)` and `(defdata Name #{...} ...)` forms into
+   keyed `Enum` boundary/key types in `:signature`, and emit the metadata
+   prefixes (`^:opaque`, `^:key`, `^:ord`) on `deftype` and `defdata` into
    flattened `:expanded`. `recompile_artifact_with` compiles `:expanded` as a
    single already-validated unit (matching how `:expanded` already drops symbol
    origin tags, `src/artifact.rs:2090`) while enforcing exact `Signature`
@@ -147,64 +169,68 @@ completes `PRD-004-opaque-types` (`2/2`).
 
 ### Rejected alternatives
 
-- **New top-level `defopaque` keyword:** Adds a third `def*` type form and
-  only covers single-payload wrappers, whereas optional `#{:opaque :key :ord}`
-  on `deftype` and `defdata` adds zero keywords, eliminates `Email/Email`
-  repetition on newtypes, and supports multi-variant opaque ADTs and
-  keyed/ordered public enums.
-- **Options map `{:opaque true :key true :ord true}` or trailing `:key :ord`
-  flags:** More verbose (`true` boilerplate) or CLI-flag-like compared to
-  Clojure's native keyword set `#{:opaque :key :ord}`.
+- **New top-level `defopaque` keyword:** Adds a third `def*` type form, only
+  covers single-payload wrappers, and leaves `defn`/`def`/`deftype` without
+  file-private visibility.
+- **Keyword set `#{:opaque :key :ord}` or options map `{:opaque true}`:**
+  Less Clojure-idiomatic than stackable `^:private` / `^:opaque` / `^:key` /
+  `^:ord` metadata prefixes on the definition name.
+- **Go-style capitalization for visibility:** Breaks ADR-048 kebab-case
+  functions and collides with PascalCase types and constructors.
 - **Auto-inheriting `Key` and `Ord` from the underlying type:** Leaks `<`/`>`
   ordering on unordered IDs/tokens and couples callers to the private
-  representation; explicit `:key`/`:ord` matches `ADR-050`.
+  representation; explicit `^:key`/`^:ord` matches `ADR-050`.
+- **Alphabetical tag ordering for `defdata` `^:ord`:** Orders `(defdata ^:key
+  ^:ord Priority Low Medium High)` as `High < Low < Medium`, surprising
+  authors; declaration-order ordinals match source order naturally.
 - **Unifying script and host opaques into `BoundaryType::Opaque { name, inner:
   Option<Box<BoundaryType>> }`:** Breaks `ADR-050`'s `BoundaryType::Opaque(String)`
   and maps one `BoundaryType` variant to two distinct runtime `Value` shapes.
-- **Emitting synthetic source-origin markers in `:expanded`:** Adds non-standard
-  syntax and parser complexity to a post-compilation fallback path already
-  guarded by `Signature` equality (`src/artifact.rs:2090`).
-- **Alphabetical tag ordering for `defdata` `:ord`:** Orders `(defdata Priority
-  #{:key :ord} Low Medium High)` as `High < Low < Medium`, surprising authors;
-  declaration-order ordinals match source order naturally.
 - **Per-kind C API map/set constructors (`*_script_opaque`, `*_enum`):**
   Multiplies C API surface for every new key kind; `klisp_type_new_map_with_key`
   / `klisp_type_new_set_with_key` / `klisp_type_get_key_type` handles all key
   types uniformly.
-- **Full module `(export ...)` visibility system:** Out of scope for `PRD-004`
-  when `RawForm::source_name` already provides a clean file boundary.
+- **Emitting synthetic source-origin markers in `:expanded`:** Adds non-standard
+  syntax and parser complexity to a post-compilation fallback path already
+  guarded by `Signature` equality (`src/artifact.rs:2090`).
 
 ## Consequences
 
-- File-scoped privacy relies on `source_name` provenance; definitions in the
-  same file share access to that file's opaque constructors.
-- Public `defdata` enums also gain opt-in `#{:key :ord}` for free, sharing the
-  exact same `Key::Variant` and `Value::compare` path.
+- File-scoped visibility (`^:private` and `^:opaque`) relies on `source_name`
+  provenance; definitions in the same file share access to each other's
+  private helpers and opaque constructors.
+- Boundary-typed `defn` helpers can now be hidden from `Module::get` with
+  `^:private`, and public `defdata` enums gain opt-in `^:key`/`^:ord`.
 - `klisp-capi` adds `KLISP_TYPE_KIND_SCRIPT_OPAQUE`,
-  `KLISP_KEY_KIND_SCRIPT_OPAQUE`, and `KLISP_KEY_KIND_ENUM` (or key-type
-  inspection for keyed enums) within ABI 16 before `0.16.0` ships.
+  `KLISP_KEY_KIND_SCRIPT_OPAQUE`, `KLISP_KEY_KIND_ENUM`, and the unified
+  `klisp_type_*_with_key` / `klisp_type_get_key_type` functions within ABI 16
+  before `0.16.0` ships.
 
 ## Measurement plan
 
-- **G1 File-scoped encapsulation:** Tests verify `(deftype Email #{:opaque
-  :key} text)` and `(defdata PaymentState #{:opaque} ...)` construct and match
-  inside their defining included file, pass through another file as opaque
-  nominal types, and fail at compile time when another file attempts
-  construction or `match`.
-- **G2 Tag-set validation, `:key`/`:ord`, and non-boundary wrapping:** Tests
-  verify empty `#{}` / unknown tags / `deftype` without `:opaque` / recursive
-  opaque `deftype` or recursive `:key`/`:ord` `defdata` / invalid `:key` or
-  `:ord` on non-key/non-ord payloads / name collisions all fail at compile
-  time; valid `:key` (`map`/`set`) and declaration-order `:ord`
-  (`<`/`<=`/`>`/`>=`) work for both opaque `deftype` and `defdata`; deep nested
-  `Key`/`KeyType` drops and comparisons pass on a 256 KiB thread (ADR-032);
-  wrapping a non-boundary type keeps exposing functions module-private.
+- **G1 File-scoped `^:private` and `^:opaque` encapsulation:** Tests verify
+  `^:private` on `defn`, `def`, `deftype`, and `defdata` is usable inside its
+  defining file, rejected at compile time from other included files, and
+  excluded from `Module::get`; `(deftype ^:opaque ^:key Email text)` and
+  `(defdata ^:opaque PaymentState ...)` construct and match inside their
+  defining file, pass through other files as opaque nominal types, and fail at
+  compile time on cross-file construction or `match`.
+- **G2 Metadata validation, `^:key`/`^:ord`, and ADR-032 stack safety:** Tests
+  verify unknown/duplicate tags, `^:private` + `^:opaque`, `^:key`/`^:ord` on
+  transparent `deftype` or `defn`/`def`, recursive opaque `deftype` or
+  recursive `^:key`/`^:ord` `defdata`, invalid `^:key`/`^:ord` on non-key or
+  non-ord payloads, and name collisions all fail at compile time; valid `^:key`
+  (`map`/`set`) and declaration-order `^:ord` (`<`/`<=`/`>`/`>=`) work for both
+  opaque `deftype` and `defdata`; deep nested `Key`/`KeyType` drops and
+  comparisons pass on a 256 KiB thread (ADR-032); wrapping a non-boundary type
+  keeps exposing functions module-private.
 - **G3 Trusted host boundary and C API:** Rust and `klisp-capi` tests verify
   `Signature` reports `ScriptOpaque` (name + inner `BoundaryType`) and keyed
-  `Enum`, and `CompiledFn::call` accepts the nominal `Value::Variant` wrapper
-  while rejecting raw underlying values or wrong names.
+  `Enum` via `klisp_type_get_key_type` / `klisp_type_new_map_with_key` /
+  `klisp_type_new_set_with_key`, and `CompiledFn::call` accepts the nominal
+  `Value::Variant` wrapper while rejecting raw underlying values or wrong names.
 - **G4 Artifacts and `:expanded` recompilation:** Tests verify
   `to_artifact_text`, `from_artifact_text`, and `recompile_artifact_with`
-  round-trip functions using opaque `deftype` and `defdata` cleanly.
+  round-trip functions using `^:opaque`, `^:key`, and `^:ord` cleanly.
 - **G5 Full gates:** `scripts/gates.sh` passes, including `clippy` (all, none,
   `klisp-capi`), `test-all`, `test-none`, `callgraph`, and `klisp-spec`.

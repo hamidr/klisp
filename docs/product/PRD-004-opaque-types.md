@@ -57,8 +57,8 @@ introduce a nominal type whose representation stays hidden:
   redacted display (`#<Name>`, never raw bytes), and `Journal`/EDN
   serialization out of the box, with opt-in ordering and `map`/`set` key
   support.
-- **Enforced script encapsulation:** A `(deftype Email #{:opaque :key} text)`
-  or `(defdata State #{:opaque} ...)` declared in an included file can be
+- **Enforced script encapsulation:** A `(deftype ^:opaque ^:key Email text)`
+  or `(defdata ^:opaque State ...)` declared in an included file can be
   constructed and pattern-matched only inside that same `source_name`; any
   other file attempting to construct or unwrap it fails at compile time, while
   hosts can still inspect and pass it as a trusted nominal wrapper at the
@@ -79,13 +79,13 @@ introduce a nominal type whose representation stays hidden:
   opt-in `Key`/`Ord`. Rust hosts pair these immediately with `Dialect::pure_fn`
   (ADR-037); C hosts pair them with `io` commands immediately and with C pure
   host functions once `PRD-005-database-host-embedding` Phase 2 lands.
-- **Phase 2: File-scoped script opaque types (`deftype` / `defdata` with
-  optional `#{:opaque :key :ord}`)** (`(deftype Email #{:opaque :key} text)`
-  constructing `(Email s)` and matching `(Email s)`, plus `(defdata State
-  #{:opaque} ...)` for multi-variant opaque ADTs), non-recursive for opaque
-  `deftype`, scoped to the defining `source_name` (included files and root
-  `declare`), with a script-to-script encapsulation boundary and a trusted
-  nominal wrapper at the host boundary.
+- **Phase 2: File-scoped visibility and script opaque types (`^:private`,
+  `^:opaque`, `^:key`, `^:ord`)** (`(deftype ^:opaque ^:key Email text)`
+  constructing `(Email s)` and matching `(Email s)`, `(defdata ^:opaque State
+  ...)` for multi-variant opaque ADTs, and `^:private` on `defn`/`def`/`deftype`/`defdata`),
+  non-recursive for opaque `deftype`, scoped to the defining `source_name`
+  (included files and root `declare`), with a script-to-script encapsulation
+  boundary and a trusted nominal wrapper at the host boundary.
 
 ### Explicitly Out of Scope
 
