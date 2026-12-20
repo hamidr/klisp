@@ -429,7 +429,7 @@ pub unsafe extern "C" fn klisp_dialect_builder_add_pipe_source(
     }
 }
 
-fn command_type(node: &TypeNode, what: &str) -> Result<CommandType, klisp_error> {
+pub(crate) fn command_type(node: &TypeNode, what: &str) -> Result<CommandType, klisp_error> {
     node.to_command()
         .map_err(|reason| klisp_error::invalid_argument(format!("{what}: {reason}")))
 }

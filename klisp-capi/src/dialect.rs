@@ -1,7 +1,14 @@
+use std::ffi::c_void;
 use std::ptr;
 use std::sync::Arc;
 
 use klisp::Dialect;
+
+/// Releases a host callback's `user_data`. klisp calls it exactly once, on
+/// the thread that drops the last builder, dialect, or compiled function
+/// holding the callback. It must not unwind.
+#[allow(non_camel_case_types)]
+pub type klisp_user_data_free_fn = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
 
 use crate::error::klisp_error;
 use crate::guard::{status_guard, value_guard};

@@ -29,6 +29,7 @@ mod names;
 mod out;
 mod pipe;
 mod pipe_exec;
+mod pure_fn;
 mod signature;
 mod status;
 mod step;
@@ -48,6 +49,8 @@ mod value_new;
 pub use artifact::{
     klisp_artifact_expanded_text, klisp_artifact_expanded_text_with,
     klisp_compiled_fn_from_artifact_text, klisp_compiled_fn_from_artifact_text_with,
+    klisp_compiled_fn_from_artifact_text_with_dialect,
+    klisp_compiled_fn_from_artifact_text_with_dialect_and_limits,
     klisp_compiled_fn_to_artifact_text,
 };
 pub use build_info::{
@@ -66,7 +69,7 @@ pub use declare::{klisp_declare, klisp_declare_with};
 pub use dialect::{
     klisp_dialect, klisp_dialect_build, klisp_dialect_builder, klisp_dialect_builder_free,
     klisp_dialect_builder_new, klisp_dialect_clone, klisp_dialect_free,
-    klisp_dialect_get_source_limits, klisp_dialect_get_type_limits,
+    klisp_dialect_get_source_limits, klisp_dialect_get_type_limits, klisp_user_data_free_fn,
 };
 pub use dialect::{klisp_dialect_get_expansion_limits, klisp_dialect_get_user_macros_forbidden};
 #[cfg(feature = "modules")]
@@ -123,7 +126,7 @@ pub use limits::{KLISP_DEFAULT_MAX_STEPS, klisp_limits_set_max_steps};
 #[cfg(feature = "include")]
 pub use loader::{
     klisp_dialect_builder_set_loader, klisp_loader_fn, klisp_loader_result,
-    klisp_loader_result_set_error, klisp_loader_result_set_text, klisp_user_data_free_fn,
+    klisp_loader_result_set_error, klisp_loader_result_set_text,
 };
 #[cfg(feature = "modules")]
 pub use module::{
@@ -159,6 +162,12 @@ pub use pipe::{
 };
 pub use pipe_exec::{
     klisp_compiled_fn_apply_func, klisp_compiled_fn_func_has_effects, klisp_compiled_fn_step_func,
+};
+pub use pure_fn::{
+    klisp_dialect_builder_add_pure_fn, klisp_pure_call_ctx, klisp_pure_call_ctx_charge_fuel,
+    klisp_pure_call_ctx_charge_memory, klisp_pure_call_ctx_fuel_remaining,
+    klisp_pure_call_ctx_is_cancelled, klisp_pure_call_ctx_set_error, klisp_pure_call_ctx_set_value,
+    klisp_pure_fn,
 };
 pub use signature::{
     klisp_signature, klisp_signature_free, klisp_signature_get_fail,

@@ -1415,6 +1415,7 @@ struct [[nodiscard]] CallOutcome {
 };
 
 class Journal;
+class Dialect;
 class IoCache;
 struct StepOutcome;
 struct BatchStepOutcome;
@@ -1445,6 +1446,15 @@ class CompiledFn
                                                        error);
     });
   }
+
+  /// Restores a function from artifact text bound to `dialect` under default source limits.
+  static result<CompiledFn> from_artifact_text_with_dialect(const Dialect &dialect,
+                                                            std::string_view text);
+
+  /// Restores a function from artifact text bound to `dialect` no longer than `max_bytes`.
+  static result<CompiledFn> from_artifact_text_with_dialect_and_limits(const Dialect &dialect,
+                                                                       std::string_view text,
+                                                                       std::size_t max_bytes);
 
   /// The declared name, valid only while this object lives.
   result<std::string_view> name() const {
@@ -1609,6 +1619,52 @@ class Dialect
   }
 };
 
+/// Non-owning execution context passed to a pure host function callback.
+class PureCallCtx {
+ public:
+  explicit PureCallCtx(klisp_pure_call_ctx *raw) noexcept : raw_(raw) {}
+
+  klisp_pure_call_ctx *raw() const noexcept { return raw_; }
+
+  result<void> set_value(const Value &value) {
+    klisp_error *error = nullptr;
+    return detail::to_result(klisp_pure_call_ctx_set_value(raw_, value.raw(), &error), error);
+  }
+
+  result<void> set_error(std::string_view message) {
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_pure_call_ctx_set_error(raw_, message.data(), message.size(), &error), error);
+  }
+
+  result<bool> charge_fuel(std::uint64_t cost) {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_pure_call_ctx_charge_fuel(raw_, cost, out, error);
+    });
+  }
+
+  result<std::uint64_t> fuel_remaining() const {
+    return detail::read<std::uint64_t>([&](std::uint64_t *out, klisp_error **error) {
+      return klisp_pure_call_ctx_fuel_remaining(raw_, out, error);
+    });
+  }
+
+  result<bool> charge_memory(std::size_t bytes) {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_pure_call_ctx_charge_memory(raw_, bytes, out, error);
+    });
+  }
+
+  result<bool> is_cancelled() const {
+    return detail::read<bool>([&](bool *out, klisp_error **error) {
+      return klisp_pure_call_ctx_is_cancelled(raw_, out, error);
+    });
+  }
+
+ private:
+  klisp_pure_call_ctx *raw_;
+};
+
 /// A mutable dialect under construction (`klisp_dialect_builder`, Rust's
 /// `Dialect` builder). Move-only and not thread-safe. `build()` copies its
 /// current settings into a new `Dialect` and leaves it usable for variants.
@@ -1748,7 +1804,59 @@ class DialectBuilder
         error);
   }
 
+  using PureFn = std::function<void(const std::vector<Value> &, PureCallCtx &)>;
+
+  /// Registers a pure, deterministic host function `name` using a raw C callback.
+  result<void> add_pure_fn(std::string_view name, const std::vector<Type> &params, const Type &ret,
+                           klisp_pure_fn callback, void *user_data = nullptr,
+                           klisp_user_data_free_fn free_user_data = nullptr) {
+    auto handles = detail::raws(params);
+    klisp_error *error = nullptr;
+    return detail::to_result(
+        klisp_dialect_builder_add_pure_fn(raw(), name.data(), name.size(), handles.data(),
+                                          handles.size(), ret.raw(), callback, user_data,
+                                          free_user_data, &error),
+        error);
+  }
+
+  /// Registers a pure, deterministic host function `name` backed by a thread-safe functor.
+  result<void> add_pure_fn(std::string_view name, const std::vector<Type> &params, const Type &ret,
+                           PureFn fn) {
+    std::unique_ptr<PureFn> owned = fn ? std::make_unique<PureFn>(std::move(fn)) : nullptr;
+    auto handles = detail::raws(params);
+    klisp_error *error = nullptr;
+    klisp_status status = klisp_dialect_builder_add_pure_fn(
+        raw(), name.data(), name.size(), handles.data(), handles.size(), ret.raw(),
+        owned ? &pure_fn_trampoline : nullptr, owned.get(), &free_pure_fn, &error);
+    if (status != KLISP_STATUS_OK) {
+      return detail::failure(status, error);
+    }
+    owned.release();
+    return {};
+  }
+
  private:
+  static void pure_fn_trampoline(void *user_data, const klisp_value *const *args,
+                                 std::size_t args_len, klisp_pure_call_ctx *raw_ctx) noexcept {
+    const PureFn &fn = *static_cast<const PureFn *>(user_data);
+    detail::guarded(
+        [&] {
+          std::vector<Value> values;
+          values.reserve(args_len);
+          for (std::size_t i = 0; i < args_len; ++i) {
+            values.push_back(Value::adopt(klisp_value_clone(args[i])));
+          }
+          PureCallCtx ctx(raw_ctx);
+          fn(values, ctx);
+        },
+        [&](const char *message) {
+          klisp_pure_call_ctx_set_error(raw_ctx, message, std::strlen(message), nullptr);
+        });
+  }
+
+  static void free_pure_fn(void *user_data) noexcept {
+    delete static_cast<PureFn *>(user_data);
+  }
 #if defined(KLISP_FEATURE_INCLUDE)
   static void load_trampoline(void *user_data, const char *name, std::size_t name_len,
                               klisp_loader_result *answer) noexcept {
@@ -1773,6 +1881,22 @@ class DialectBuilder
 };
 
 /// Declares a pure function under the empty dialect.
+inline result<CompiledFn> CompiledFn::from_artifact_text_with_dialect(const Dialect &dialect,
+                                                                      std::string_view text) {
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_compiled_fn_from_artifact_text_with_dialect(dialect.raw(), text.data(),
+                                                             text.size(), out, error);
+  });
+}
+
+inline result<CompiledFn> CompiledFn::from_artifact_text_with_dialect_and_limits(
+    const Dialect &dialect, std::string_view text, std::size_t max_bytes) {
+  return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
+    return klisp_compiled_fn_from_artifact_text_with_dialect_and_limits(
+        dialect.raw(), text.data(), text.size(), max_bytes, out, error);
+  });
+}
+
 inline result<CompiledFn> declare(std::string_view name, std::string_view source) {
   return detail::make<CompiledFn>([&](klisp_compiled_fn **out, klisp_error **error) {
     return klisp_declare(name.data(), name.size(), source.data(), source.size(), out, error);

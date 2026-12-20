@@ -1,7 +1,7 @@
 ---
 id: ADR-053
 title: C API pure host functions and dialect-bound artifact loading
-status: accepted
+status: implemented
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Expose Dialect::pure_fn, HostCallContext, and from_artifact_text_with_dialect in klisp-capi and klisp.hpp
@@ -211,12 +211,12 @@ dialect-bound artifacts without `io` taint.
 
 ## Tasks
 
-- [ ] T1 Make `klisp_user_data_free_fn` unconditional in `klisp-capi` (not gated on `include`) and add `klisp-capi/src/pure_fn.rs` with `klisp_pure_call_ctx`, `klisp_pure_fn`, `klisp_dialect_builder_add_pure_fn`, and all six `klisp_pure_call_ctx_*` accessors/mutators, wired into `klisp-capi/src/lib.rs`
-- [ ] T2 Add `klisp_compiled_fn_from_artifact_text_with_dialect` and `klisp_compiled_fn_from_artifact_text_with_dialect_and_limits` in `klisp-capi/src/artifact.rs` and re-export from `klisp-capi/src/lib.rs` (after: T1)
-- [ ] T3 Regenerate `klisp-capi/include/klisp.h` and add `PureCallCtx`, `DialectBuilder::add_pure_fn`, and `CompiledFn::from_artifact_text_with_dialect*` in `klisp-capi/include/klisp.hpp` (after: T2)
-- [ ] T4 Add Rust FFI tests (registration, `user_data` drop timing, fuel/memory/cancel/error hooks, multi-threaded calls, dialect-bound artifact reload and failures) and C++ `klisp.hpp` tests (after: T3)
-- [ ] G1 Registration and `user_data` lifetime: `cargo test --manifest-path klisp-capi/Cargo.toml` passes pure fn calls (`io == false`) and drop timing tests (after: T4)
-- [ ] G2 Context hooks and errors: `klisp-capi` tests pass `set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `charge_memory`, `is_cancelled`, `klisp_value_clone(args[i])`, and concurrent calls (after: T4)
-- [ ] G3 Dialect-bound artifacts: `klisp-capi` tests pass `from_artifact_text_with_dialect*` round-trips and error rejections (after: T4)
-- [ ] G4 C++ wrapper and header parity: `tests/header.rs` and C++ `ctest` suites pass for `add_pure_fn` and `from_artifact_text_with_dialect` (after: T4)
-- [ ] G5 Full gates: `scripts/gates.sh` passes (with `callgraph` baseline updated) and `cargo check --manifest-path klisp-capi/Cargo.toml --no-default-features` passes (after: T4)
+- [x] T1 Make `klisp_user_data_free_fn` unconditional in `klisp-capi` (not gated on `include`) and add `klisp-capi/src/pure_fn.rs` with `klisp_pure_call_ctx`, `klisp_pure_fn`, `klisp_dialect_builder_add_pure_fn`, and all six `klisp_pure_call_ctx_*` accessors/mutators, wired into `klisp-capi/src/lib.rs`
+- [x] T2 Add `klisp_compiled_fn_from_artifact_text_with_dialect` and `klisp_compiled_fn_from_artifact_text_with_dialect_and_limits` in `klisp-capi/src/artifact.rs` and re-export from `klisp-capi/src/lib.rs` (after: T1)
+- [x] T3 Regenerate `klisp-capi/include/klisp.h` and add `PureCallCtx`, `DialectBuilder::add_pure_fn`, and `CompiledFn::from_artifact_text_with_dialect*` in `klisp-capi/include/klisp.hpp` (after: T2)
+- [x] T4 Add Rust FFI tests (registration, `user_data` drop timing, fuel/memory/cancel/error hooks, multi-threaded calls, dialect-bound artifact reload and failures) and C++ `klisp.hpp` tests (after: T3)
+- [x] G1 Registration and `user_data` lifetime: `cargo test --manifest-path klisp-capi/Cargo.toml` passes pure fn calls (`io == false`) and drop timing tests (after: T4)
+- [x] G2 Context hooks and errors: `klisp-capi` tests pass `set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `charge_memory`, `is_cancelled`, `klisp_value_clone(args[i])`, and concurrent calls (after: T4)
+- [x] G3 Dialect-bound artifacts: `klisp-capi` tests pass `from_artifact_text_with_dialect*` round-trips and error rejections (after: T4)
+- [x] G4 C++ wrapper and header parity: `tests/header.rs` and C++ `ctest` suites pass for `add_pure_fn` and `from_artifact_text_with_dialect` (after: T4)
+- [x] G5 Full gates: `scripts/gates.sh` passes (with `callgraph` baseline updated) and `cargo check --manifest-path klisp-capi/Cargo.toml --no-default-features` passes (after: T4)

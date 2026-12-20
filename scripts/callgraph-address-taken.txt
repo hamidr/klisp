@@ -202,6 +202,7 @@ address	<klisp_capi::limits::klisp_limits>::apply::<klisp::io::StepOutcome, <kli
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::step::klisp_compiled_fn_step::{closure#0}::{closure#0}>::{closure#0}>::{closure#0}
 address	<klisp_capi::limits::klisp_limits>::apply::<klisp::io::StepOutcome, <klisp_capi::limits::klisp_limits>::apply_chain<klisp::io::StepOutcome, klisp_capi::step::klisp_compiled_fn_step_cached::{closure#0}::{closure#0}>::{closure#0}>::{closure#0}
 address	<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&str,)>>::call_once::{shim:vtable#0}
+address	<klisp_capi::pure_fn::HostPureAdapter as klisp::host_pure::HostPureFn>::call
 address	<klisp_capi::string::klisp_string_get_text::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::string::klisp_string,)>>::call_once
 address	<klisp_capi::syntax::klisp_form_info_get_form_position::{closure#0} as core::ops::function::FnOnce<(&klisp::syntax::FormInfo,)>>::call_once
 address	<klisp_capi::syntax::klisp_form_info_get_head_position::{closure#0} as core::ops::function::FnOnce<(&klisp::syntax::FormInfo,)>>::call_once
@@ -230,6 +231,7 @@ address	core::ptr::drop_glue::<klisp::contract::FailPolicy>
 address	core::ptr::drop_glue::<klisp::signature::BoundaryType>
 address	core::ptr::drop_glue::<klisp_capi::guard::chain_quiet_hook::{closure#0}>
 address	core::ptr::drop_glue::<klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}>
+address	core::ptr::drop_glue::<klisp_capi::pure_fn::HostPureAdapter>
 address	core::ptr::drop_glue::<std::sync::poison::PoisonError<std::sync::poison::mutex::MutexGuard<klisp::value::LazyState>>>
 address	klisp_capi::guard::chain_quiet_hook::{closure#0}
 address	klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}
@@ -249,3 +251,5 @@ dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::charge::{clo
 dyn-impl	<klisp_capi::limits::CallBudget as klisp::budget::Budget>::release
 dyn-impl	<klisp_capi::limits::HostBudget as klisp::budget::Budget>::charge
 dyn-impl	<klisp_capi::limits::HostBudget as klisp::budget::Budget>::release
+dyn-impl	<klisp_capi::pure_fn::HostPureAdapter as klisp::host_pure::HostPureFn>::call
+dyn-impl	<klisp_capi::pure_fn::HostPureAdapter as klisp::host_pure::HostPureFn>::call::{closure#0}

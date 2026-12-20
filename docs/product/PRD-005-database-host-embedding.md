@@ -9,7 +9,7 @@ depends_on: [PRD-001, PRD-004]
 supersedes: []
 superseded_by: []
 phases_total: 5
-phases_done: 1
+phases_done: 2
 ---
 
 # PRD-005: Database and high-throughput host embedding capabilities

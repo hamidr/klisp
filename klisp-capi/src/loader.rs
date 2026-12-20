@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void};
 
 use crate::args::text_arg;
-use crate::dialect::{change_builder, klisp_dialect_builder};
+use crate::dialect::{change_builder, klisp_dialect_builder, klisp_user_data_free_fn};
 use crate::error::klisp_error;
 use crate::guard::status_guard;
 use crate::handle::handle_arg_mut;
@@ -39,12 +39,6 @@ pub type klisp_loader_fn = Option<
         result: *mut klisp_loader_result,
     ),
 >;
-
-/// Releases a loader's `user_data`. klisp calls it exactly once, on the
-/// thread that drops the last builder or dialect holding the loader. It
-/// must not unwind.
-#[allow(non_camel_case_types)]
-pub type klisp_user_data_free_fn = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
 
 /// A host loader with its `user_data`. It is `Send` and `Sync` because
 /// `klisp_dialect_builder_set_loader` makes the host promise that `load` and

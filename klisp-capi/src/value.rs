@@ -93,12 +93,16 @@ pub struct klisp_value {
 }
 
 impl klisp_value {
-    pub(crate) fn into_raw(value: Value) -> *mut klisp_value {
+    pub(crate) fn new_arc(value: Value) -> Arc<klisp_value> {
         let mut char_utf8 = [0; 4];
         if let Value::Char(c) = value {
             c.encode_utf8(&mut char_utf8);
         }
-        Arc::into_raw(Arc::new(klisp_value { value, char_utf8 })).cast_mut()
+        Arc::new(klisp_value { value, char_utf8 })
+    }
+
+    pub(crate) fn into_raw(value: Value) -> *mut klisp_value {
+        Arc::into_raw(Self::new_arc(value)).cast_mut()
     }
 
     pub(crate) fn value(&self) -> &Value {

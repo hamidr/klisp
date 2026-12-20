@@ -295,6 +295,19 @@ typedef struct klisp_pipe klisp_pipe;
 typedef struct klisp_pipe_terminal klisp_pipe_terminal;
 
 /**
+ * Execution context passed to one `klisp_pure_fn` invocation. Opaque.
+ *
+ * Valid only during that callback and only on that callback's thread. The
+ * callback reports its outcome through `klisp_pure_call_ctx_set_value` or
+ * `klisp_pure_call_ctx_set_error` (the last call wins; setting neither fails
+ * the evaluation with a body error), and may account for fuel, memory, and
+ * cancellation via `klisp_pure_call_ctx_charge_fuel`,
+ * `klisp_pure_call_ctx_fuel_remaining`, `klisp_pure_call_ctx_charge_memory`,
+ * and `klisp_pure_call_ctx_is_cancelled`.
+ */
+typedef struct klisp_pure_call_ctx klisp_pure_call_ctx;
+
+/**
  * The inferred signature of a compiled function: parameter types, return
  * type and effects row (`io` and the types it may `fail` with). Opaque and
  * read-only. The caller owns it and frees it with `klisp_signature_free`;
@@ -422,14 +435,12 @@ typedef void (*klisp_loader_fn)(void *user_data,
                                 klisp_loader_result *result);
 #endif
 
-#if defined(KLISP_FEATURE_INCLUDE)
 /**
- * Releases a loader's `user_data`. klisp calls it exactly once, on the
- * thread that drops the last builder or dialect holding the loader. It
- * must not unwind.
+ * Releases a host callback's `user_data`. klisp calls it exactly once, on
+ * the thread that drops the last builder, dialect, or compiled function
+ * holding the callback. It must not unwind.
  */
 typedef void (*klisp_user_data_free_fn)(void *user_data);
-#endif
 
 /**
  * The head source kind of a `klisp_pipe` (`PipeHead`, `pipe` feature).
@@ -445,6 +456,29 @@ typedef int32_t klisp_pipe_stage_kind;
  * The terminal operation kind of a `klisp_pipe_terminal` (`PipeTerminal`, `pipe` feature).
  */
 typedef int32_t klisp_pipe_terminal_kind;
+
+/**
+ * A pure, deterministic host function callback registered on a dialect via
+ * `klisp_dialect_builder_add_pure_fn`.
+ *
+ * Called with the `user_data` given at registration, `args_len` borrowed
+ * `klisp_value` handles at `args` (null when `args_len` is 0; each handle is
+ * valid during the call and safe to pass to `klisp_value_clone`), and an
+ * opaque `ctx` valid only during the call on the calling thread.
+ *
+ * klisp may invoke the callback concurrently from any thread that calls a
+ * `klisp_compiled_fn` built from the dialect, so it must be thread-safe,
+ * deterministic, bounded in stack depth, and must never unwind or `longjmp`
+ * across FFI. A C or C++ host that catches an internal error (such as a
+ * PostgreSQL `PG_TRY`/`PG_CATCH` trap or a C++ exception) reports it via
+ * `klisp_pure_call_ctx_set_error`. The callback may call `klisp_value_*` and
+ * `klisp_pure_call_ctx_*`, and must not mutate handles in use by the outer
+ * call or recursively invoke `klisp_compiled_fn_call`.
+ */
+typedef void (*klisp_pure_fn)(void *user_data,
+                              const klisp_value *const *args,
+                              size_t args_len,
+                              klisp_pure_call_ctx *ctx);
 
 /**
  * What a step outcome holds (`io` feature).
@@ -1147,6 +1181,47 @@ klisp_status klisp_compiled_fn_from_artifact_text_with(const char *text,
                                                        size_t max_bytes,
                                                        klisp_compiled_fn **out_fn,
                                                        klisp_error **out_error);
+
+/**
+ * Restores a compiled function from `len` bytes of UTF-8 artifact text at
+ * `text`, binding any pure host functions and host opaque types against
+ * `dialect` under `KLISP_DEFAULT_MAX_SOURCE_BYTES`
+ * (`CompiledFn::from_artifact_text_with_dialect`). Writes the new handle to
+ * `*out_fn`; the caller frees it with `klisp_compiled_fn_free`.
+ *
+ * A null `dialect` or `out_fn`, invalid UTF-8, or a null `text` with a
+ * non-zero `len` returns `KLISP_STATUS_INVALID_ARGUMENT`. Missing pure host
+ * functions, signature mismatches, missing opaque types, or malformed
+ * artifacts return `KLISP_STATUS_ARTIFACT_ERROR`. On failure a non-null
+ * `out_fn` receives `NULL`.
+ *
+ * # Safety
+ *
+ * `dialect` is null or a live dialect handle. `text` is null or valid for
+ * reading `len` bytes. `out_fn` and `out_error` are null or valid for one
+ * write each.
+ */
+klisp_status klisp_compiled_fn_from_artifact_text_with_dialect(const klisp_dialect *dialect,
+                                                               const char *text,
+                                                               size_t len,
+                                                               klisp_compiled_fn **out_fn,
+                                                               klisp_error **out_error);
+
+/**
+ * `klisp_compiled_fn_from_artifact_text_with_dialect` under a custom byte
+ * limit (`CompiledFn::from_artifact_text_with_dialect_and_limits`): text
+ * longer than `max_bytes` bytes returns `KLISP_STATUS_ARTIFACT_ERROR`.
+ *
+ * # Safety
+ *
+ * As for `klisp_compiled_fn_from_artifact_text_with_dialect`.
+ */
+klisp_status klisp_compiled_fn_from_artifact_text_with_dialect_and_limits(const klisp_dialect *dialect,
+                                                                          const char *text,
+                                                                          size_t len,
+                                                                          size_t max_bytes,
+                                                                          klisp_compiled_fn **out_fn,
+                                                                          klisp_error **out_error);
 
 /**
  * Extracts the macro-free source from `len` bytes of UTF-8 artifact text
@@ -3073,6 +3148,146 @@ klisp_status klisp_compiled_fn_step_func(const klisp_compiled_fn *function,
                                          klisp_step_outcome **out_outcome,
                                          uint64_t *out_fuel_used,
                                          klisp_error **out_error);
+
+/**
+ * Registers a pure, deterministic host function (`Dialect::pure_fn_arc`):
+ * its name is the `name_len` bytes of UTF-8 at `name`, its parameter types
+ * the `params_len` types in `params`, and its return type `ret`, all copied.
+ * `params` may be null when `params_len` is 0. Functions declared under a
+ * dialect built from this builder may call it without incurring the `io`
+ * effect.
+ *
+ * On success klisp owns `user_data`: when the builder, every dialect built
+ * from it, and every compiled function referencing this pure function are
+ * freed, klisp calls `free_user_data(user_data)` once (a null
+ * `free_user_data` leaves `user_data` to the host). On failure klisp takes
+ * nothing and never calls `callback` or `free_user_data`.
+ *
+ * A null `builder`, `callback`, or `ret`, a null `params` with a non-zero
+ * `params_len`, an empty or invalid UTF-8 `name`, or an invalid command type
+ * returns `KLISP_STATUS_INVALID_ARGUMENT` and registers nothing.
+ *
+ * # Safety
+ *
+ * `builder` is null or a live builder handle no other call uses meanwhile.
+ * `name` is null or valid for reading `name_len` bytes. `params` is null or
+ * valid for reading `params_len` pointers, each null or a live type handle.
+ * `ret` is null or a live type handle. `callback` and `free_user_data` are
+ * null or functions meeting the `klisp_pure_fn` contract for as long as
+ * klisp holds them. `out_error` is null or valid for one write.
+ */
+klisp_status klisp_dialect_builder_add_pure_fn(klisp_dialect_builder *builder,
+                                               const char *name,
+                                               size_t name_len,
+                                               const klisp_type *const *params,
+                                               size_t params_len,
+                                               const klisp_type *ret,
+                                               klisp_pure_fn callback,
+                                               void *user_data,
+                                               klisp_user_data_free_fn free_user_data,
+                                               klisp_error **out_error);
+
+/**
+ * Sets the return value of the active `klisp_pure_fn` call by cloning
+ * `value` (the caller still owns and frees `value`). Replaces any outcome
+ * previously set on `ctx`.
+ *
+ * A null `ctx` or `value` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `ctx` is null or the live context passed to the active `klisp_pure_fn`.
+ * `value` is null or a live value handle. `out_error` is null or valid for
+ * one write.
+ */
+klisp_status klisp_pure_call_ctx_set_value(klisp_pure_call_ctx *ctx,
+                                           const klisp_value *value,
+                                           klisp_error **out_error);
+
+/**
+ * Reports a body error from the active `klisp_pure_fn` call with the `len`
+ * UTF-8 bytes at `message` (copied). Replaces any outcome previously set on
+ * `ctx`.
+ *
+ * A null `ctx`, invalid UTF-8, or a null `message` with a non-zero `len`
+ * returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `ctx` is null or the live context passed to the active `klisp_pure_fn`.
+ * `message` is null or valid for reading `len` bytes. `out_error` is null or
+ * valid for one write.
+ */
+klisp_status klisp_pure_call_ctx_set_error(klisp_pure_call_ctx *ctx,
+                                           const char *message,
+                                           size_t len,
+                                           klisp_error **out_error);
+
+/**
+ * Charges `cost` fuel units against the active evaluation
+ * (`HostCallContext::charge_fuel`). Writes `true` to `*out_ok` on success;
+ * on exhaustion writes `false` and latches a fuel-exhausted error on `ctx`.
+ *
+ * A null `ctx` or `out_ok` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `ctx` is null or the live context passed to the active `klisp_pure_fn`.
+ * `out_ok` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pure_call_ctx_charge_fuel(klisp_pure_call_ctx *ctx,
+                                             uint64_t cost,
+                                             bool *out_ok,
+                                             klisp_error **out_error);
+
+/**
+ * Writes the remaining evaluation fuel units to `*out_fuel`
+ * (`HostCallContext::fuel_remaining`).
+ *
+ * A null `ctx` or `out_fuel` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `ctx` is null or the live context passed to the active `klisp_pure_fn`.
+ * `out_fuel` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pure_call_ctx_fuel_remaining(const klisp_pure_call_ctx *ctx,
+                                                uint64_t *out_fuel,
+                                                klisp_error **out_error);
+
+/**
+ * Charges `bytes` against the active evaluation's heap memory budget
+ * (`Budget::charge`). Charges accumulated on `ctx` are released
+ * automatically when the callback returns, before the VM charges the
+ * returned value's `heap_bytes`. Writes `true` to `*out_ok` on success; on
+ * budget exhaustion writes `false` and latches a memory-budget error on `ctx`.
+ *
+ * A null `ctx` or `out_ok` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `ctx` is null or the live context passed to the active `klisp_pure_fn`.
+ * `out_ok` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pure_call_ctx_charge_memory(klisp_pure_call_ctx *ctx,
+                                               size_t bytes,
+                                               bool *out_ok,
+                                               klisp_error **out_error);
+
+/**
+ * Polls the active evaluation's cancellation callback and writes the result
+ * to `*out_cancelled` (`HostCallContext::is_cancelled`).
+ *
+ * A null `ctx` or `out_cancelled` returns `KLISP_STATUS_INVALID_ARGUMENT`.
+ *
+ * # Safety
+ *
+ * `ctx` is null or the live context passed to the active `klisp_pure_fn`.
+ * `out_cancelled` and `out_error` are null or valid for one write each.
+ */
+klisp_status klisp_pure_call_ctx_is_cancelled(const klisp_pure_call_ctx *ctx,
+                                              bool *out_cancelled,
+                                              klisp_error **out_error);
 
 /**
  * Writes the number of parameters to `*out`.

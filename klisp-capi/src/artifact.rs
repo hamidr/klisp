@@ -5,6 +5,7 @@ use klisp::CompiledFn;
 
 use crate::args::{stored_limits, text_arg};
 use crate::compiled_fn::{compiled_status, klisp_compiled_fn};
+use crate::dialect::{dialect_arg, klisp_dialect};
 use crate::error::klisp_error;
 use crate::guard::status_guard;
 use crate::handle::read;
@@ -105,6 +106,71 @@ pub unsafe extern "C" fn klisp_compiled_fn_from_artifact_text_with(
     unsafe {
         compiled_status(out_fn, out_error, || {
             Ok(CompiledFn::from_artifact_text_with(
+                text_arg(text, len, "text")?,
+                stored_limits(max_bytes),
+            )?)
+        })
+    }
+}
+
+/// Restores a compiled function from `len` bytes of UTF-8 artifact text at
+/// `text`, binding any pure host functions and host opaque types against
+/// `dialect` under `KLISP_DEFAULT_MAX_SOURCE_BYTES`
+/// (`CompiledFn::from_artifact_text_with_dialect`). Writes the new handle to
+/// `*out_fn`; the caller frees it with `klisp_compiled_fn_free`.
+///
+/// A null `dialect` or `out_fn`, invalid UTF-8, or a null `text` with a
+/// non-zero `len` returns `KLISP_STATUS_INVALID_ARGUMENT`. Missing pure host
+/// functions, signature mismatches, missing opaque types, or malformed
+/// artifacts return `KLISP_STATUS_ARTIFACT_ERROR`. On failure a non-null
+/// `out_fn` receives `NULL`.
+///
+/// # Safety
+///
+/// `dialect` is null or a live dialect handle. `text` is null or valid for
+/// reading `len` bytes. `out_fn` and `out_error` are null or valid for one
+/// write each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_from_artifact_text_with_dialect(
+    dialect: *const klisp_dialect,
+    text: *const c_char,
+    len: usize,
+    out_fn: *mut *mut klisp_compiled_fn,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        klisp_compiled_fn_from_artifact_text_with_dialect_and_limits(
+            dialect,
+            text,
+            len,
+            KLISP_DEFAULT_MAX_SOURCE_BYTES,
+            out_fn,
+            out_error,
+        )
+    }
+}
+
+/// `klisp_compiled_fn_from_artifact_text_with_dialect` under a custom byte
+/// limit (`CompiledFn::from_artifact_text_with_dialect_and_limits`): text
+/// longer than `max_bytes` bytes returns `KLISP_STATUS_ARTIFACT_ERROR`.
+///
+/// # Safety
+///
+/// As for `klisp_compiled_fn_from_artifact_text_with_dialect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn klisp_compiled_fn_from_artifact_text_with_dialect_and_limits(
+    dialect: *const klisp_dialect,
+    text: *const c_char,
+    len: usize,
+    max_bytes: usize,
+    out_fn: *mut *mut klisp_compiled_fn,
+    out_error: *mut *mut klisp_error,
+) -> klisp_status {
+    unsafe {
+        compiled_status(out_fn, out_error, || {
+            let dialect = dialect_arg(dialect)?;
+            Ok(CompiledFn::from_artifact_text_with_dialect_and_limits(
+                dialect,
                 text_arg(text, len, "text")?,
                 stored_limits(max_bytes),
             )?)
