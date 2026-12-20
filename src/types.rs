@@ -3777,6 +3777,7 @@ impl Infer {
                     | Type::Text
                     | Type::Char
                     | Type::Unit
+                    | Type::Bytes
                     | Type::Opaque(_) => {}
                 },
                 ResolveSrc::Arena(id) => {
@@ -3844,6 +3845,7 @@ impl Infer {
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Unit
+                        | TypeNode::Bytes
                         | TypeNode::Opaque(_) => {}
                     }
                 }
@@ -3928,6 +3930,7 @@ impl Infer {
                 | TypeNode::Text
                 | TypeNode::Char
                 | TypeNode::Unit
+                | TypeNode::Bytes
                 | TypeNode::Opaque(_) => {}
             }
         }

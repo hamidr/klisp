@@ -52,6 +52,14 @@ pub(crate) enum Builtin {
     SetToList,
     SetFromList,
     SetLen,
+    BytesLen,
+    BytesGet,
+    BytesSlice,
+    BytesConcat,
+    BytesFromList,
+    BytesToList,
+    BytesFromUtf8,
+    BytesToUtf8,
     Fst,
     Snd,
     PipeFromList,
@@ -112,6 +120,14 @@ const TABLE: &[(&str, Builtin)] = &[
     ("set/to-list", Builtin::SetToList),
     ("set/from-list", Builtin::SetFromList),
     ("set/len", Builtin::SetLen),
+    ("bytes/len", Builtin::BytesLen),
+    ("bytes/get", Builtin::BytesGet),
+    ("bytes/slice", Builtin::BytesSlice),
+    ("bytes/concat", Builtin::BytesConcat),
+    ("bytes/from-list", Builtin::BytesFromList),
+    ("bytes/to-list", Builtin::BytesToList),
+    ("bytes/from-utf8", Builtin::BytesFromUtf8),
+    ("bytes/to-utf8", Builtin::BytesToUtf8),
     ("fst", Builtin::Fst),
     ("snd", Builtin::Snd),
     ("pipe/from-list", Builtin::PipeFromList),
@@ -195,7 +211,11 @@ impl Builtin {
         self.is_pipe_terminal()
             || matches!(
                 self,
-                Builtin::Str | Builtin::SetFromList | Builtin::PipeMerge | Builtin::FromEntries
+                Builtin::Str
+                    | Builtin::SetFromList
+                    | Builtin::BytesFromList
+                    | Builtin::PipeMerge
+                    | Builtin::FromEntries
             )
     }
 }
@@ -620,6 +640,23 @@ impl Machine<'_, '_> {
                 _ => body_error("argument is not a set", pos),
             },
             Builtin::SetFromList => self.set_from_list(&args, pos),
+            Builtin::BytesLen => match args.as_slice() {
+                [Value::Bytes(b)] => Ok(Value::Int(b.len() as i64)),
+                _ => body_error("argument is not bytes", pos),
+            },
+            Builtin::BytesGet => match args.as_slice() {
+                [Value::Bytes(b), Value::Int(i)] => Ok(usize::try_from(*i)
+                    .ok()
+                    .and_then(|idx| b.get(idx))
+                    .map_or_else(Value::nil, |&byte| Value::some(Value::Int(i64::from(byte))))),
+                _ => body_error("arguments are not bytes and an int", pos),
+            },
+            Builtin::BytesSlice => self.bytes_slice(&args, pos),
+            Builtin::BytesConcat => self.bytes_concat(&args, pos),
+            Builtin::BytesFromList => self.bytes_from_list(&args, pos),
+            Builtin::BytesToList => self.bytes_to_list(&args, pos),
+            Builtin::BytesFromUtf8 => self.bytes_from_utf8(&args, pos),
+            Builtin::BytesToUtf8 => self.bytes_to_utf8(&args, pos),
             Builtin::PipeFromList => match args.as_slice() {
                 [Value::List(l)] => {
                     self.alloc_values(1)?;
@@ -1183,5 +1220,90 @@ impl Machine<'_, '_> {
             out.insert(key);
         }
         Ok(Value::Set(out))
+    }
+
+    fn bytes_slice(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Bytes(b), Value::Int(start), Value::Int(end)] = args else {
+            return body_error("arguments are not bytes and two ints", pos);
+        };
+        let (Ok(s), Ok(e)) = (usize::try_from(*start), usize::try_from(*end)) else {
+            return body_error("bytes/slice bounds out of range", pos);
+        };
+        if s > e || e > b.len() {
+            return body_error("bytes/slice bounds out of range", pos);
+        }
+        let n = e - s;
+        self.spend(n as u64)?;
+        self.alloc(n)?;
+        Ok(Value::bytes(&b[s..e]))
+    }
+
+    fn bytes_concat(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Bytes(a), Value::Bytes(b)] = args else {
+            return body_error("arguments are not two bytes values", pos);
+        };
+        let Some(n) = a.len().checked_add(b.len()) else {
+            return body_error("bytes length overflow", pos);
+        };
+        self.spend(n as u64)?;
+        self.alloc(n)?;
+        let mut out = Vec::with_capacity(n);
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        Ok(Value::bytes(out))
+    }
+
+    fn bytes_from_list(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::List(l)] = args else {
+            return body_error("argument is not a list", pos);
+        };
+        let slice = l.as_slice();
+        self.spend(slice.len() as u64)?;
+        self.alloc(slice.len())?;
+        let mut out = Vec::with_capacity(slice.len());
+        for item in slice {
+            let Value::Int(n) = item else {
+                return body_error("list holds a non-int", pos);
+            };
+            let Ok(byte) = u8::try_from(*n) else {
+                return body_error("byte value out of range 0..=255", pos);
+            };
+            out.push(byte);
+        }
+        Ok(Value::bytes(out))
+    }
+
+    fn bytes_to_list(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Bytes(b)] = args else {
+            return body_error("argument is not bytes", pos);
+        };
+        self.spend(b.len() as u64)?;
+        self.alloc_values(b.len())?;
+        Ok(Value::list(
+            b.iter().map(|&byte| Value::Int(i64::from(byte))).collect(),
+        ))
+    }
+
+    fn bytes_from_utf8(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Text(s)] = args else {
+            return body_error("argument is not text", pos);
+        };
+        self.spend(s.len() as u64)?;
+        self.alloc(s.len())?;
+        Ok(Value::bytes(s.as_bytes()))
+    }
+
+    fn bytes_to_utf8(&mut self, args: &[Value], pos: Pos) -> Result<Value, Stop> {
+        let [Value::Bytes(b)] = args else {
+            return body_error("argument is not bytes", pos);
+        };
+        self.spend(b.len() as u64)?;
+        match std::str::from_utf8(b) {
+            Ok(s) => {
+                self.alloc(s.len())?;
+                Ok(Value::some(Value::text(s)))
+            }
+            Err(_) => Ok(Value::nil()),
+        }
     }
 }

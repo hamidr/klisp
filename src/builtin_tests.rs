@@ -752,3 +752,125 @@ fn given_shared_map_and_set_snapshots_in_loop_when_updated_then_persistent_shari
         }
     }
 }
+
+#[test]
+fn given_bytes_builtins_when_called_on_valid_inputs_then_results_match() {
+    let sample = Value::bytes([10u8, 20, 30, 255]);
+    assert_eq!(
+        ok("(fn [b] (bytes/len b))", vec![sample.clone()]),
+        Value::Int(4)
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/len b))", vec![Value::bytes([])]),
+        Value::Int(0)
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/get b 0))", vec![sample.clone()]),
+        Value::some(Value::Int(10))
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/get b 3))", vec![sample.clone()]),
+        Value::some(Value::Int(255))
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/get b -1))", vec![sample.clone()]),
+        Value::nil()
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/get b 4))", vec![sample.clone()]),
+        Value::nil()
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/slice b 1 3))", vec![sample.clone()]),
+        Value::bytes([20u8, 30])
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/slice b 2 2))", vec![sample.clone()]),
+        Value::bytes([])
+    );
+    assert_eq!(
+        ok(
+            "(fn [a b] (bytes/concat a b))",
+            vec![Value::bytes([1u8, 2]), Value::bytes([3u8, 4])]
+        ),
+        Value::bytes([1u8, 2, 3, 4])
+    );
+    assert_eq!(
+        ok("(fn [] (bytes/from-list [0 1 255]))", vec![]),
+        Value::bytes([0u8, 1, 255])
+    );
+    assert_eq!(
+        ok("(fn [] (bytes/from-list ['1 '2]))", vec![]),
+        Value::bytes([1u8, 2])
+    );
+    assert_eq!(
+        ok("(fn [b] (bytes/to-list b))", vec![sample]),
+        Value::list(vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+            Value::Int(255),
+        ])
+    );
+    assert_eq!(
+        ok("(fn [s] (bytes/to-utf8 (bytes/from-utf8 s)))", vec![Value::text("hello")]),
+        Value::some(Value::text("hello"))
+    );
+    assert_eq!(
+        ok(
+            "(fn [b] (bytes/to-utf8 b))",
+            vec![Value::bytes([0xffu8, 0xfe])]
+        ),
+        Value::nil()
+    );
+}
+
+#[test]
+fn given_bytes_builtins_when_bounds_or_byte_range_invalid_then_body_error_returned() {
+    use crate::eval::{run_with, Stop};
+
+    let sample = Value::bytes([1u8, 2, 3]);
+    let limits = crate::budget::Limits::unbounded(crate::DEFAULT_FUEL);
+
+    for (name, src, args) in [
+        ("neg_start", "(fn [b] (bytes/slice b -1 2))", vec![sample.clone()]),
+        ("end_lt_start", "(fn [b] (bytes/slice b 2 1))", vec![sample.clone()]),
+        ("end_gt_len", "(fn [b] (bytes/slice b 0 4))", vec![sample]),
+        ("neg_byte", "(fn [] (bytes/from-list [-1]))", vec![]),
+        ("big_byte", "(fn [] (bytes/from-list [256]))", vec![]),
+    ] {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{name}: {}", d.render("f", src)));
+        let (res, _) = run_with(&c.program, args, &limits);
+        assert!(
+            matches!(res, Err(Stop::Body(..))),
+            "{name}: expected Stop::Body, got {res:?}"
+        );
+    }
+}
+
+#[test]
+fn given_tight_budget_when_allocating_bytes_builtins_run_then_memory_error_stops_evaluation() {
+    use crate::budget::Limits;
+    use crate::eval::{run_with, Stop};
+
+    let big = Value::bytes(vec![7u8; 256]);
+    let big_text = Value::text(&"a".repeat(256));
+    let big_list = Value::list((0..64).map(|i| Value::Int(i % 256)).collect());
+
+    for (name, src, args) in [
+        ("concat", "(fn [a b] (bytes/concat a b))", vec![big.clone(), big.clone()]),
+        ("slice", "(fn [b] (bytes/slice b 0 256))", vec![big.clone()]),
+        ("to-list", "(fn [b] (bytes/to-list b))", vec![big]),
+        ("from-list", "(fn [xs] (bytes/from-list xs))", vec![big_list]),
+        ("from-utf8", "(fn [s] (bytes/from-utf8 s))", vec![big_text]),
+    ] {
+        let c = compile("f", src).unwrap_or_else(|d| panic!("{name}: {}", d.render("f", src)));
+        let budget = TestCapBudget::new(32);
+        let limits = Limits::unbounded(crate::DEFAULT_FUEL).with_budget(&budget);
+        let (res, _) = run_with(&c.program, args, &limits);
+        assert!(
+            matches!(res, Err(Stop::Memory)),
+            "{name}: expected Stop::Memory, got {res:?}"
+        );
+    }
+}

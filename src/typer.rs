@@ -4443,6 +4443,50 @@ impl Checker<'_, '_, '_> {
                     .arena
                     .intern_fn(&[sa], TypeId::INT, EffectRowId::PURE)
             }
+            Builtin::BytesLen => {
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::BYTES], TypeId::INT, EffectRowId::PURE)
+            }
+            Builtin::BytesGet => {
+                let oi = self.infer.arena.intern_option(TypeId::INT);
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::BYTES, TypeId::INT], oi, EffectRowId::PURE)
+            }
+            Builtin::BytesSlice => self.infer.arena.intern_fn(
+                &[TypeId::BYTES, TypeId::INT, TypeId::INT],
+                TypeId::BYTES,
+                EffectRowId::PURE,
+            ),
+            Builtin::BytesConcat => self.infer.arena.intern_fn(
+                &[TypeId::BYTES, TypeId::BYTES],
+                TypeId::BYTES,
+                EffectRowId::PURE,
+            ),
+            Builtin::BytesFromList => {
+                let li = self.infer.arena.intern_list(TypeId::INT);
+                self.infer
+                    .arena
+                    .intern_fn(&[li], TypeId::BYTES, EffectRowId::PURE)
+            }
+            Builtin::BytesToList => {
+                let li = self.infer.arena.intern_list(TypeId::INT);
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::BYTES], li, EffectRowId::PURE)
+            }
+            Builtin::BytesFromUtf8 => {
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::TEXT], TypeId::BYTES, EffectRowId::PURE)
+            }
+            Builtin::BytesToUtf8 => {
+                let ot = self.infer.arena.intern_option(TypeId::TEXT);
+                self.infer
+                    .arena
+                    .intern_fn(&[TypeId::BYTES], ot, EffectRowId::PURE)
+            }
             Builtin::Fst => {
                 let (a, b) = (self.infer.fresh_id(), self.infer.fresh_id());
                 let tup = self.infer.arena.intern_tuple(&[a, b]);

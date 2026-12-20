@@ -3242,9 +3242,18 @@ mod tests {
 
         #[cfg(feature = "modules")]
         {
-            assert!(crate::declare_module("(deftype bytes int)\n(defn f [x] x)").is_err());
-            assert!(crate::declare_module("(defdata bytes (B))\n(defn f [x] x)").is_err());
+            let mod_dialect = Dialect::new().with_module_prelude();
+            assert!(
+                crate::declare_module(&mod_dialect, "m", "(deftype bytes int)\n(defn f [x] x)")
+                    .is_err()
+            );
+            assert!(
+                crate::declare_module(&mod_dialect, "m", "(defdata bytes (B))\n(defn f [x] x)")
+                    .is_err()
+            );
             let m = crate::declare_module(
+                &mod_dialect,
+                "m",
                 "(defsig eq-b [bytes bytes] -> bool)\n(defn eq-b [a b] (= a b))",
             )
             .expect("defsig bytes");

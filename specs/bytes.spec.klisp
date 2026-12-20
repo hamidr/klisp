@@ -1,0 +1,45 @@
+(deftest bytes-builtins-core
+  (testing "construction, length, indexing, slicing, concatenation, and list round-trip"
+    (let [empty (bytes/from-list [])
+          b (bytes/from-list [10 20 30 255])]
+      (is (= 0 (bytes/len empty)))
+      (is (= 4 (bytes/len b)))
+      (is (= (some 10) (bytes/get b 0)))
+      (is (= (some 255) (bytes/get b 3)))
+      (is (= nil (bytes/get b -1)))
+      (is (= nil (bytes/get b 4)))
+      (is (= [20 30] (bytes/to-list (bytes/slice b 1 3))))
+      (is (= true (= empty (bytes/slice b 2 2))))
+      (is (= [10 20 30 255 1 2]
+             (bytes/to-list (bytes/concat b (bytes/from-list [1 2])))))
+      (is (= [10 20 30 255] (bytes/to-list b)))))
+  (testing "UTF-8 conversion handles valid text and rejects invalid byte sequences"
+    (let [utf8 (bytes/from-utf8 "klisp")]
+      (is (= 5 (bytes/len utf8)))
+      (is (= (some "klisp") (bytes/to-utf8 utf8)))
+      (is (= nil (bytes/to-utf8 (bytes/from-list [255 254])))))))
+
+(deftest bytes-ordering-and-keys
+  (testing "equality, lexicographic ordering, and map/set key support"
+    (let [a (bytes/from-list [1 2 3])
+          b (bytes/from-list [1 2 4])
+          m (hmap a "first" b "second")
+          s #{a b}]
+      (is (= true (= a (bytes/from-list [1 2 3]))))
+      (is (= true (!= a b)))
+      (is (= true (< a b)))
+      (is (= true (<= a b)))
+      (is (= true (> b a)))
+      (is (= true (>= b a)))
+      (is (= (some "first") (get m a)))
+      (is (= (some "second") (get m b)))
+      (is (= true (contains s a)))
+      (is (= 2 (set/len s))))))
+
+(deftest bytes-runtime-errors
+  (testing "slice bounds and byte range errors"
+    (runtime-error? "bytes/slice bounds out of range" (bytes/slice (bytes/from-list [1 2 3]) -1 2))
+    (runtime-error? "bytes/slice bounds out of range" (bytes/slice (bytes/from-list [1 2 3]) 2 1))
+    (runtime-error? "bytes/slice bounds out of range" (bytes/slice (bytes/from-list [1 2 3]) 0 4))
+    (runtime-error? "byte value out of range" (bytes/from-list [-1]))
+    (runtime-error? "byte value out of range" (bytes/from-list [256]))))

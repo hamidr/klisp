@@ -2004,6 +2004,18 @@ impl<'p, 'l> Machine<'p, 'l> {
                         break;
                     }
                 }
+                (Value::Bytes(x), Value::Bytes(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
+                (Value::Opaque(x), Value::Opaque(y)) => {
+                    if x != y {
+                        equal = false;
+                        break;
+                    }
+                }
                 (Value::Unit, Value::Unit) | (Value::Option(None), Value::Option(None)) => {}
                 (Value::Set(x), Value::Set(y)) => {
                     if x != y {
@@ -2602,7 +2614,7 @@ impl<'p, 'l> Machine<'p, 'l> {
             }
         }
         match b {
-            Builtin::Str | Builtin::SetFromList | Builtin::PipeMerge => {
+            Builtin::Str | Builtin::SetFromList | Builtin::BytesFromList | Builtin::PipeMerge => {
                 if let Some(Value::List(l)) = stack.get(split) {
                     if l.as_slice().iter().any(|v| matches!(v, Value::Lazy(_))) {
                         let val = stack[split].clone();
