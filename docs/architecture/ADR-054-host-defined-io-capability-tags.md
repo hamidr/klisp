@@ -1,7 +1,7 @@
 ---
 id: ADR-054
 title: Host-defined IO capability tags in effect rows, contracts, and C ABI
-status: proposed
+status: accepted
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Add fail-closed host-defined IO capability tags across EffectRow, defsig, contracts, artifacts, and klisp-capi
