@@ -75,11 +75,13 @@ opaque types (`PRD-004-opaque-types`):
   function with managed `user_data` lifetime on `klisp_dialect_builder`, load
   dialect-bound artifacts, and invoke a `klisp` function calling it with no
   `io` effect via `klisp_compiled_fn_call` without stepping or journaling.
-- **Fail-closed compile-time volatility checks:** Untagged commands and
-  `pipe_source`s default to `io/write`, `klisp_signature_get_io` stays `true`
-  for both read and write effects, and a host can inspect `Signature` /
-  `klisp_signature` to reject write effects in `STABLE` or read-only contexts
-  before execution.
+- **Fail-closed compile-time capability checks:** Untagged commands and
+  `pipe_source`s default to untagged `io` (rejected by capability allowlists),
+  `klisp_signature_get_io` stays `true` for any IO, and a host can tag commands
+  with host-defined capability labels (e.g. `db/read`, `db/write`) and inspect
+  `Signature` / `klisp_signature` or enforce `IoPolicy::AllowedCapabilities` to
+  reject disallowed capabilities in `STABLE` or read-only contexts before
+  execution.
 - **Ergonomic dynamic-to-typed decoding:** A host can pass dynamic structured
   data (such as JSON/JSONB) into `klisp`, and a user can decode it into a
   target built-in record, list, or enum type with structured failure reporting
@@ -103,11 +105,11 @@ opaque types (`PRD-004-opaque-types`):
   explicit `user_data` drop, thread-safety, an explicit error-return channel so
   hosts can trap C/PostgreSQL errors via `PG_TRY`/`PG_CATCH`, and no-unwind /
   no-`longjmp` contracts).
-- **Phase 3: Read vs. write `io` effect classification** on `CommandSig`,
-  `EffectRow`, `defsig`, `SignatureContract`, and artifact recompilation
-  (fail-closed `io/write` default for untagged commands and `pipe_source`s,
-  backward-compatible `klisp_signature_get_io`) visible in inferred `Signature`
-  / `klisp_signature`.
+- **Phase 3: Host-defined IO capability tags** on `CommandSig`, `EffectRow`,
+  `Effects`, `defsig`, `SignatureContract` (`IoPolicy::AllowedCapabilities`),
+  artifact metadata, and `klisp-capi` (fail-closed untagged `io` default for
+  untagged commands and `pipe_source`s, backward-compatible `Effects.io` /
+  `klisp_signature_get_io`).
 - **Phase 4: First-class dynamic value representation and compiler-elaborated
   typed decoding** into built-in `klisp` types with structured failure
   reporting.
@@ -143,12 +145,13 @@ opaque types (`PRD-004-opaque-types`):
    hosts (such as PostgreSQL extensions using `PG_TRY`/`PG_CATCH`) can report
    failures cleanly; `klisp` code calls them with full type checking, no `io`
    effect, and fuel/memory/cancellation accounting.
-3. **Fail-closed effect classification:** A host can tag registered IO commands
-   and pipe sources with effect classes (`io/read` vs. `io/write`, defaulting
-   fail-closed to `io/write` when untagged) and query them from `Signature` /
+3. **Fail-closed IO capability classification:** A host can tag registered IO
+   commands and pipe sources with host-defined capability labels (such as
+   `db/read` vs. `db/write`, defaulting fail-closed to untagged `io` when
+   omitted), enforce allowlists via `IoPolicy::AllowedCapabilities` and
+   `defsig`, and query inferred capabilities from `Signature` /
    `klisp_signature` while keeping `klisp_signature_get_io` true for any IO,
-   with `defsig`, `SignatureContract`, and artifact recompilation updated to
-   match.
+   with artifact serialization and recompilation updated to match.
 4. **Dynamic values and typed decoding:** A host can pass or return dynamic
    structured values (such as JSON/JSONB), and a `klisp` program can decode
    them via a compiler-elaborated form against a static built-in type or record
