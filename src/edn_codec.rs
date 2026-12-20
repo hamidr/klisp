@@ -422,6 +422,9 @@ pub(crate) fn read_edn_level<'a, 'e, D: EdnDialect<'a, 'e>>(
         NodeKind::Tagged(tag, _, inner) if *tag == OPAQUE_VALUE_TAG => {
             decode_opaque(inner).map_err(invalid)?
         }
+        NodeKind::Tagged(tag, _, inner) if *tag == BYTES_VALUE_TAG => {
+            decode_bytes(inner).map_err(invalid)?
+        }
         _ => return Err(invalid(D::UNSUPPORTED_VALUE)),
     };
     Ok(Some(value))
@@ -800,6 +803,17 @@ pub(crate) fn decode_opaque(inner: &Node<'_>) -> Result<Value, &'static str> {
     let b64 = unescape_str(raw_b64)?;
     let bytes = decode_base64(&b64)?;
     Ok(Value::opaque_bytes(name, bytes))
+}
+
+pub(crate) const BYTES_VALUE_TAG: &str = "klisp/bytes";
+
+pub(crate) fn decode_bytes(inner: &Node<'_>) -> Result<Value, &'static str> {
+    let NodeKind::Str(raw_b64) = &inner.kind else {
+        return Err("bytes value must be #klisp/bytes \"<base64>\"");
+    };
+    let b64 = unescape_str(raw_b64)?;
+    let bytes = decode_base64(&b64)?;
+    Ok(Value::bytes(bytes))
 }
 
 fn is_bare_record_key(key: &str) -> bool {

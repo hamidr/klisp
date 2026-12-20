@@ -1913,6 +1913,7 @@ fn decode_key_type(root: &Node) -> Result<KeyType, ArtifactError> {
                     "int" => results.push(KeyType::Int),
                     "bool" => results.push(KeyType::Bool),
                     "text" => results.push(KeyType::Text),
+                    "bytes" => results.push(KeyType::Bytes),
                     other => {
                         return Err(ArtifactError::InvalidFormat(format!(
                             "invalid key type `{other}`"
@@ -2047,6 +2048,7 @@ fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
         "float" => Ok(BoundaryType::Float),
         "bool" => Ok(BoundaryType::Bool),
         "text" => Ok(BoundaryType::Text),
+        "bytes" => Ok(BoundaryType::Bytes),
         "unit" => Ok(BoundaryType::Unit),
         other => Err(ArtifactError::InvalidFormat(format!(
             "unknown boundary type `{other}`"
@@ -6822,6 +6824,86 @@ mod record_artifact_tests {
             )
             .unwrap_err(),
             ArtifactRecompileError::Artifact(ArtifactError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn given_bytes_values_and_keys_when_edn_journal_cache_and_artifact_round_tripped_then_preserved()
+    {
+        use crate::{
+            declare_with, recompile_artifact, BoundaryType, ChainLimits, CommandSig, CommandType,
+            CompiledFn, IoCache, Journal, Key, Limits, SourceLimits, StepResult, Value,
+            ValueTextError, DEFAULT_FUEL,
+        };
+
+        let raw = Value::bytes([0u8, 1, 2, 255]);
+        let edn = raw.to_edn_text();
+        assert!(edn.starts_with("#klisp/bytes \""), "unexpected edn: {edn}");
+        assert_eq!(Value::from_edn_text(&edn), Ok(raw.clone()));
+
+        let k = raw.key().expect("bytes key");
+        let container = Value::tuple(vec![
+            Value::map([(k.clone(), raw.clone())]),
+            Value::set([Key::Bytes(Arc::from([] as [u8; 0])), k]),
+        ]);
+        assert_eq!(Value::from_edn_text(&container.to_edn_text()), Ok(container));
+
+        assert!(matches!(
+            Value::from_edn_text("#klisp/bytes 123"),
+            Err(ValueTextError::Parse(_))
+        ));
+        assert!(matches!(
+            Value::from_edn_text("#klisp/bytes \"!!!\""),
+            Err(ValueTextError::InvalidFormat(_))
+        ));
+        let tiny = SourceLimits {
+            max_bytes: 12,
+            ..SourceLimits::default()
+        };
+        assert_eq!(
+            Value::from_edn_text_with(&edn, tiny),
+            Err(ValueTextError::TooLarge)
+        );
+
+        let dialect = Dialect::new().command(CommandSig::new(
+            "hash",
+            vec![CommandType::Scalar(BoundaryType::Bytes)],
+            CommandType::Scalar(BoundaryType::Bytes),
+        ));
+        let f = declare_with(
+            &dialect,
+            "run_bytes",
+            "(fn [^bytes b ^(map bytes int) m] (let [h (hash b)] (bytes/concat h b)))",
+        )
+        .expect("declare_with bytes");
+
+        let artifact = f.to_artifact_text();
+        let loaded = CompiledFn::from_artifact_text(&artifact).expect("from_artifact_text bytes");
+        assert_eq!(loaded.signature(), f.signature());
+
+        let stale = artifact.replacen("{:version 4 ", "{:version 99 ", 1);
+        let recompiled =
+            recompile_artifact(&dialect, "run_bytes", &stale).expect("recompile bytes");
+        assert_eq!(recompiled.signature(), f.signature());
+
+        let args = [Value::bytes([1u8, 2]), Value::map([])];
+        let mut journal = Journal::new();
+        let mut cache = IoCache::new();
+        let limits = ChainLimits::new(Limits::unbounded(DEFAULT_FUEL));
+        let step0 = loaded.step_cached(&args, &journal, &mut cache, &limits);
+        let StepResult::Command { index: 0, command } = step0.result.expect("step0") else {
+            panic!("expected hash command");
+        };
+        assert_eq!(command.args, vec![Value::bytes([1u8, 2])]);
+        journal.push(command.name, command.args, Value::bytes([9u8, 8]));
+
+        let restored_journal = Journal::from_text(&journal.to_text()).expect("journal round-trip");
+        let restored_cache = IoCache::from_text(&cache.to_text()).expect("cache round-trip");
+        let mut restored_cache = restored_cache;
+        let step1 = loaded.step_cached(&args, &restored_journal, &mut restored_cache, &limits);
+        assert_eq!(
+            step1.result,
+            Ok(StepResult::Done(Value::bytes([9u8, 8, 1, 2])))
         );
     }
 }

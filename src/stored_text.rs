@@ -13,7 +13,7 @@
 //! another tag, `\return`, or a hex, radix, ratio or `+`-signed number, is a
 //! parse error. Errors name the same `clojure-reader` error codes.
 
-use crate::edn_codec::{ESCAPED_RECORD_KEY_TAG, OPAQUE_VALUE_TAG};
+use crate::edn_codec::{BYTES_VALUE_TAG, ESCAPED_RECORD_KEY_TAG, OPAQUE_VALUE_TAG};
 use crate::traverse::{Event, Traversal};
 use clojure_reader::error::Code;
 use clojure_reader::parse::{Node, NodeKind, Position, Span};
@@ -273,7 +273,7 @@ impl<'e> Reader<'e> {
         let tag = &self.text[tag_start.ptr..self.at.ptr];
         let tag_span = Span(tag_start, self.at);
         match tag {
-            ESCAPED_RECORD_KEY_TAG => {
+            ESCAPED_RECORD_KEY_TAG | BYTES_VALUE_TAG => {
                 self.skip_blanks();
                 let inner_start = self.at;
                 let inner = match self.peek() {
