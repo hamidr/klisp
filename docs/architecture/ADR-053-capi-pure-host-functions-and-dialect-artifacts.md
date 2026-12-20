@@ -1,7 +1,7 @@
 ---
 id: ADR-053
 title: C API pure host functions and dialect-bound artifact loading
-status: proposed
+status: accepted
 date: 2026-12-20
 status_date: 2026-12-20
 summary: Expose Dialect::pure_fn, HostCallContext, and from_artifact_text_with_dialect in klisp-capi and klisp.hpp
