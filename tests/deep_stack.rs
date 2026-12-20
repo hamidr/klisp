@@ -64,6 +64,7 @@ fn nested_value(levels: usize, core: i64) -> Value {
             4 => Value::Variant(Arc::new(VariantVal {
                 enum_name: Arc::clone(&ty),
                 tag: Arc::clone(&tag),
+                ordinal: 0,
                 payload: Some(value),
             })),
             _ => {

@@ -237,7 +237,7 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
 
 ## Tasks
 
-- [ ] T1 Add iterative stack-safe `Key::Variant` (with declaration `ordinal`), `KeyType::ScriptOpaque`, `KeyType::Enum`, `BoundaryType::ScriptOpaque`, and declaration-order `Value::compare` on `Value::Variant` with 256 KiB deep tests (ADR-032)
+- [x] T1 Add iterative stack-safe `Key::Variant` (with declaration `ordinal`), `KeyType::ScriptOpaque`, `KeyType::Enum`, `BoundaryType::ScriptOpaque`, and declaration-order `Value::compare` on `Value::Variant` with 256 KiB deep tests (ADR-032)
 - [ ] T2 Parse and validate stackable `^:private`, `^:opaque`, `^:key`, and `^:ord` metadata prefixes on `defn`, `def`, `deftype`, and `defdata` in `src/lower.rs`, `src/ir.rs`, and `src/module.rs` with collision and recursion checks (after: T1)
 - [ ] T3 Wire file-scoped `source_name` visibility (`^:private` + `Module::public_fns` filtering; `^:opaque` `deftype` bare constructor/pattern checks), `^:key`/`^:ord` type-checker enforcement, and `ScriptOpaque`/`Enum` boundary extraction and validation, with end-to-end tests (after: T2)
 - [ ] T4 Add `Key::Variant`, `BoundaryType::ScriptOpaque`, `KeyType::ScriptOpaque`, and `KeyType::Enum` serialization in `src/edn_codec.rs` and `src/artifact.rs`, emit `^:opaque`/`^:key`/`^:ord` into `:expanded`, and add artifact and `recompile_artifact_with` tests (after: T3)

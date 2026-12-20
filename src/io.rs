@@ -246,19 +246,11 @@ impl CommandType {
                         return Err(format!("references unregistered opaque type `{name}`"));
                     }
                 }
-                CommandType::Map(KeyType::Opaque(name), inner) => {
-                    match lookup(name) {
-                        None => {
-                            return Err(format!("references unregistered opaque type `{name}`"));
-                        }
-                        Some(false) => {
-                            return Err(format!("uses non-key opaque type `{name}` as map key"));
-                        }
-                        Some(true) => {}
-                    }
+                CommandType::Map(k, inner) => {
+                    k.validate_opaque_types(lookup, "map key")?;
                     walk.enter(inner);
                 }
-                CommandType::List(inner) | CommandType::Map(_, inner) => walk.enter(inner),
+                CommandType::List(inner) => walk.enter(inner),
                 CommandType::Tuple(items) => walk.enter_all(items.iter()),
                 CommandType::Record(fields) | CommandType::OpenRecord(fields) => {
                     walk.enter_all(fields.values());

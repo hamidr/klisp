@@ -46,24 +46,274 @@ impl OpaqueVal {
     }
 }
 
-/// Scalar value suitable for use as a map key or set member (`int`, `bool`, `char`, `text`, or opt-in host opaque).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Payload of a nominal [`Key::Variant`] (`Enum/Variant` or `(Enum/Variant payload)`).
+///
+/// Boxed behind `Arc<VariantKey>` inside [`Key`] so every `Key` stays compact
+/// and cloning a variant key is a single atomic reference-count bump.
+#[derive(Clone)]
+pub struct VariantKey {
+    pub enum_name: Arc<str>,
+    pub tag: Arc<str>,
+    pub ordinal: u32,
+    pub payload: Option<Key>,
+}
+
+impl VariantKey {
+    /// Builds a variant key with the given declaration `ordinal`.
+    pub fn with_ordinal(
+        enum_name: impl Into<Arc<str>>,
+        tag: impl Into<Arc<str>>,
+        ordinal: u32,
+        payload: Option<Key>,
+    ) -> Self {
+        VariantKey {
+            enum_name: enum_name.into(),
+            tag: tag.into(),
+            ordinal,
+            payload,
+        }
+    }
+}
+
+impl PartialEq for VariantKey {
+    fn eq(&self, other: &VariantKey) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for VariantKey {}
+
+impl PartialOrd for VariantKey {
+    fn partial_cmp(&self, other: &VariantKey) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for VariantKey {
+    fn cmp(&self, other: &VariantKey) -> Ordering {
+        let ord = self
+            .enum_name
+            .cmp(&other.enum_name)
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+            .then_with(|| self.tag.cmp(&other.tag));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        match (&self.payload, &other.payload) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => a.cmp(b),
+        }
+    }
+}
+
+/// Scalar or nominal key value suitable for use as a map key or set member.
+#[derive(Clone)]
 pub enum Key {
     Int(i64),
     Bool(bool),
     Char(char),
     Text(Arc<str>),
     Opaque(Arc<OpaqueVal>),
+    Variant(Arc<VariantKey>),
+}
+
+thread_local! {
+    static KEY_DRAIN: DropDrain<Key> = const { DropDrain::new() };
+}
+
+impl Drop for Key {
+    #[inline]
+    fn drop(&mut self) {
+        if let Key::Variant(variant) = self {
+            if Arc::strong_count(variant) == 1 {
+                self.release_variant_child();
+            }
+        }
+    }
 }
 
 impl Key {
-    pub(crate) fn to_value(&self) -> Value {
+    /// Builds a nominal variant key with ordinal `0`.
+    pub fn variant(
+        enum_name: impl Into<Arc<str>>,
+        tag: impl Into<Arc<str>>,
+        payload: Option<Key>,
+    ) -> Key {
+        Key::variant_with_ordinal(enum_name, tag, 0, payload)
+    }
+
+    /// Builds a nominal variant key with an explicit declaration `ordinal`.
+    pub fn variant_with_ordinal(
+        enum_name: impl Into<Arc<str>>,
+        tag: impl Into<Arc<str>>,
+        ordinal: u32,
+        payload: Option<Key>,
+    ) -> Key {
+        Key::Variant(Arc::new(VariantKey::with_ordinal(
+            enum_name, tag, ordinal, payload,
+        )))
+    }
+
+    #[inline]
+    fn discriminant(&self) -> u8 {
+        match self {
+            Key::Int(_) => 0,
+            Key::Bool(_) => 1,
+            Key::Char(_) => 2,
+            Key::Text(_) => 3,
+            Key::Opaque(_) => 4,
+            Key::Variant(_) => 5,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_variant_child(&mut self) {
+        let Some(child) = self.take_variant_child() else {
+            return;
+        };
+        let mut child = Some(child);
+        let _ = KEY_DRAIN.try_with(|drain| {
+            if let Some(child) = child.take() {
+                drain.free(child);
+            }
+        });
+        if let Some(mut cur) = child {
+            while let Some(next) = cur.take_variant_child() {
+                cur = next;
+            }
+        }
+    }
+
+    fn take_variant_child(&mut self) -> Option<Key> {
+        let Key::Variant(variant) = self else {
+            return None;
+        };
+        Arc::get_mut(variant)
+            .and_then(|vk| vk.payload.take())
+            .filter(|child| matches!(child, Key::Variant(_)))
+    }
+
+    /// Converts this key into the corresponding runtime [`Value`].
+    pub fn to_value(&self) -> Value {
         match self {
             Key::Int(n) => Value::Int(*n),
             Key::Bool(b) => Value::Bool(*b),
             Key::Char(c) => Value::Char(*c),
             Key::Text(s) => Value::Text(s.clone()),
             Key::Opaque(o) => Value::Opaque(Arc::clone(o)),
+            Key::Variant(_) => self.to_value_variant(),
+        }
+    }
+
+    #[inline(never)]
+    fn to_value_variant(&self) -> Value {
+        let mut frames: Vec<(&Arc<str>, &Arc<str>, u32)> = Vec::new();
+        let mut cur = self;
+        let mut acc: Option<Value> = loop {
+            match cur {
+                Key::Variant(v) => {
+                    frames.push((&v.enum_name, &v.tag, v.ordinal));
+                    match &v.payload {
+                        Some(next) => cur = next,
+                        None => break None,
+                    }
+                }
+                Key::Int(n) => break Some(Value::Int(*n)),
+                Key::Bool(b) => break Some(Value::Bool(*b)),
+                Key::Char(c) => break Some(Value::Char(*c)),
+                Key::Text(s) => break Some(Value::Text(s.clone())),
+                Key::Opaque(o) => break Some(Value::Opaque(Arc::clone(o))),
+            }
+        };
+        while let Some((enum_name, tag, ordinal)) = frames.pop() {
+            acc = Some(Value::variant_with_ordinal(
+                Arc::clone(enum_name),
+                Arc::clone(tag),
+                ordinal,
+                acc,
+            ));
+        }
+        acc.expect("at least one variant frame")
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut total = 0usize;
+        let mut cur = self;
+        loop {
+            match cur {
+                Key::Text(s) => return total.saturating_add(s.len()),
+                Key::Opaque(o) => return total.saturating_add(o.heap_bytes()),
+                Key::Variant(v) => {
+                    total = total
+                        .saturating_add(std::mem::size_of::<VariantKey>())
+                        .saturating_add(v.enum_name.len())
+                        .saturating_add(v.tag.len());
+                    match &v.payload {
+                        Some(next) => cur = next,
+                        None => return total,
+                    }
+                }
+                _ => return total,
+            }
+        }
+    }
+}
+
+impl PartialEq for Key {
+    #[inline]
+    fn eq(&self, other: &Key) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Key {}
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Key) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Key {
+    #[inline]
+    fn cmp(&self, other: &Key) -> Ordering {
+        let mut a = self;
+        let mut b = other;
+        loop {
+            match (a, b) {
+                (Key::Int(x), Key::Int(y)) => return x.cmp(y),
+                (Key::Bool(x), Key::Bool(y)) => return x.cmp(y),
+                (Key::Char(x), Key::Char(y)) => return x.cmp(y),
+                (Key::Text(x), Key::Text(y)) => return x.cmp(y),
+                (Key::Opaque(x), Key::Opaque(y)) => return x.cmp(y),
+                (Key::Variant(x), Key::Variant(y)) => {
+                    if Arc::ptr_eq(x, y) {
+                        return Ordering::Equal;
+                    }
+                    let ord = x
+                        .enum_name
+                        .cmp(&y.enum_name)
+                        .then_with(|| x.ordinal.cmp(&y.ordinal))
+                        .then_with(|| x.tag.cmp(&y.tag));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    match (&x.payload, &y.payload) {
+                        (None, None) => return Ordering::Equal,
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                        (Some(pa), Some(pb)) => {
+                            a = pa;
+                            b = pb;
+                        }
+                    }
+                }
+                _ => return a.discriminant().cmp(&b.discriminant()),
+            }
         }
     }
 }
@@ -1176,11 +1426,24 @@ pub enum PipeTerminal {
 ///
 /// Boxed behind `Arc<VariantVal>` inside [`Value`] so every `Value` stays compact
 /// and cloning a variant is a single atomic reference-count bump.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct VariantVal {
     pub enum_name: Arc<str>,
     pub tag: Arc<str>,
+    pub ordinal: u32,
     pub payload: Option<Value>,
+}
+
+impl PartialEq for VariantVal {
+    fn eq(&self, other: &VariantVal) -> bool {
+        self.enum_name == other.enum_name
+            && self.tag == other.tag
+            && match (&self.payload, &other.payload) {
+                (None, None) => true,
+                (Some(a), Some(b)) => equal_from(|walk| schedule(a, b, walk)),
+                _ => false,
+            }
+    }
 }
 
 #[derive(Debug)]
@@ -1343,9 +1606,20 @@ impl Value {
         tag: impl Into<Arc<str>>,
         payload: Option<Value>,
     ) -> Value {
+        Value::variant_with_ordinal(enum_name, tag, 0, payload)
+    }
+
+    /// Builds a nominal tagged union value with an explicit declaration `ordinal`.
+    pub fn variant_with_ordinal(
+        enum_name: impl Into<Arc<str>>,
+        tag: impl Into<Arc<str>>,
+        ordinal: u32,
+        payload: Option<Value>,
+    ) -> Value {
         Value::Variant(Arc::new(VariantVal {
             enum_name: enum_name.into(),
             tag: tag.into(),
+            ordinal,
             payload,
         }))
     }
@@ -1462,22 +1736,74 @@ impl Value {
             Value::Char(c) => Some(Key::Char(*c)),
             Value::Text(s) => Some(Key::Text(s.clone())),
             Value::Opaque(o) => Some(Key::Opaque(Arc::clone(o))),
+            Value::Variant(_) => self.key_variant(),
             _ => None,
         }
     }
 
+    #[inline(never)]
+    fn key_variant(&self) -> Option<Key> {
+        let mut frames: Vec<(&Arc<str>, &Arc<str>, u32)> = Vec::new();
+        let mut cur = self;
+        let mut acc: Option<Key> = loop {
+            match cur {
+                Value::Variant(v) => {
+                    frames.push((&v.enum_name, &v.tag, v.ordinal));
+                    match &v.payload {
+                        Some(next) => cur = next,
+                        None => break None,
+                    }
+                }
+                Value::Int(n) => break Some(Key::Int(*n)),
+                Value::Bool(b) => break Some(Key::Bool(*b)),
+                Value::Char(c) => break Some(Key::Char(*c)),
+                Value::Text(s) => break Some(Key::Text(s.clone())),
+                Value::Opaque(o) => break Some(Key::Opaque(Arc::clone(o))),
+                _ => return None,
+            }
+        };
+        while let Some((enum_name, tag, ordinal)) = frames.pop() {
+            acc = Some(Key::variant_with_ordinal(
+                Arc::clone(enum_name),
+                Arc::clone(tag),
+                ordinal,
+                acc,
+            ));
+        }
+        acc
+    }
+
     #[inline]
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
-        match (self, other) {
-            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
-            (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-            (Value::Char(a), Value::Char(b)) => Some(a.cmp(b)),
-            (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
-            (Value::Opaque(a), Value::Opaque(b)) if a.tag() == b.tag() => {
-                Some(a.bytes().cmp(b.bytes()))
+        let mut a = self;
+        let mut b = other;
+        loop {
+            match (a, b) {
+                (Value::Int(x), Value::Int(y)) => return Some(x.cmp(y)),
+                (Value::Float(x), Value::Float(y)) => return x.partial_cmp(y),
+                (Value::Bool(x), Value::Bool(y)) => return Some(x.cmp(y)),
+                (Value::Char(x), Value::Char(y)) => return Some(x.cmp(y)),
+                (Value::Text(x), Value::Text(y)) => return Some(x.cmp(y)),
+                (Value::Opaque(x), Value::Opaque(y)) if x.tag() == y.tag() => {
+                    return Some(x.bytes().cmp(y.bytes()));
+                }
+                (Value::Variant(x), Value::Variant(y)) if x.enum_name == y.enum_name => {
+                    let ord = x.ordinal.cmp(&y.ordinal).then_with(|| x.tag.cmp(&y.tag));
+                    if ord != Ordering::Equal {
+                        return Some(ord);
+                    }
+                    match (&x.payload, &y.payload) {
+                        (None, None) => return Some(Ordering::Equal),
+                        (None, Some(_)) => return Some(Ordering::Less),
+                        (Some(_), None) => return Some(Ordering::Greater),
+                        (Some(pa), Some(pb)) => {
+                            a = pa;
+                            b = pb;
+                        }
+                    }
+                }
+                _ => return None,
             }
-            _ => None,
         }
     }
 
@@ -1520,8 +1846,10 @@ impl Value {
             Value::Map(m) => {
                 let mut total = m.len().saturating_mul(word * 2);
                 for (k, v) in m.iter() {
-                    if let Key::Opaque(o) = k {
-                        total = total.saturating_add(o.heap_bytes());
+                    match k {
+                        Key::Opaque(o) => total = total.saturating_add(o.heap_bytes()),
+                        Key::Variant(_) => total = total.saturating_add(k.heap_bytes()),
+                        _ => {}
                     }
                     size(v);
                 }
@@ -1534,8 +1862,10 @@ impl Value {
             Value::Set(s) => {
                 let mut total = s.len().saturating_mul(word);
                 for k in s.iter() {
-                    if let Key::Opaque(o) = k {
-                        total = total.saturating_add(o.heap_bytes());
+                    match k {
+                        Key::Opaque(o) => total = total.saturating_add(o.heap_bytes()),
+                        Key::Variant(_) => total = total.saturating_add(k.heap_bytes()),
+                        _ => {}
                     }
                 }
                 total
@@ -2148,13 +2478,47 @@ impl From<()> for Value {
 
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Key::Int(n) => write!(f, "{n}"),
-            Key::Bool(b) => write!(f, "{b}"),
-            Key::Char(c) => write_char(f, *c),
-            Key::Text(s) => write!(f, "{s:?}"),
-            Key::Opaque(o) => write!(f, "#<{}>", o.tag()),
+        let mut cur = self;
+        let mut closes = 0usize;
+        loop {
+            match cur {
+                Key::Int(n) => {
+                    write!(f, "{n}")?;
+                    break;
+                }
+                Key::Bool(b) => {
+                    write!(f, "{b}")?;
+                    break;
+                }
+                Key::Char(c) => {
+                    write_char(f, *c)?;
+                    break;
+                }
+                Key::Text(s) => {
+                    write!(f, "{s:?}")?;
+                    break;
+                }
+                Key::Opaque(o) => {
+                    write!(f, "#<{}>", o.tag())?;
+                    break;
+                }
+                Key::Variant(v) => match &v.payload {
+                    None => {
+                        write!(f, "{}/{}", v.enum_name, v.tag)?;
+                        break;
+                    }
+                    Some(next) => {
+                        write!(f, "({}/{} ", v.enum_name, v.tag)?;
+                        closes += 1;
+                        cur = next;
+                    }
+                },
+            }
         }
+        for _ in 0..closes {
+            f.write_str(")")?;
+        }
+        Ok(())
     }
 }
 
@@ -2337,6 +2701,7 @@ mod variant_tests {
         let pending_same = Value::Variant(Arc::new(VariantVal {
             enum_name: Arc::from("Event"),
             tag: Arc::from("Pending"),
+            ordinal: 0,
             payload: None,
         }));
         assert_eq!(std::mem::size_of::<Value>(), 32);
@@ -2696,6 +3061,128 @@ mod opaque_tests {
         let mut folder = OpaqueTagFolder;
         let out = val.try_fold_ref(&mut folder).expect("fold succeeds");
         assert_eq!(out, "[opaque:Uuid:4,7]");
+    }
+
+    #[test]
+    fn given_variant_key_when_ordered_and_used_in_map_and_set_then_declaration_order_holds() {
+        let low = Key::variant_with_ordinal("Priority", "Low", 0, None);
+        let med = Key::variant_with_ordinal("Priority", "Medium", 1, None);
+        let high = Key::variant_with_ordinal("Priority", "High", 2, None);
+        assert!(low < med);
+        assert!(med < high);
+        assert!(low < high);
+        assert_eq!(low, Key::variant("Priority", "Low", None));
+        assert_eq!(low.to_string(), "Priority/Low");
+
+        let p1 = Key::variant_with_ordinal("Tag", "Num", 1, Some(Key::Int(1)));
+        let p2 = Key::variant_with_ordinal("Tag", "Num", 1, Some(Key::Int(2)));
+        assert!(p1 < p2);
+        assert_eq!(p1.to_string(), "(Tag/Num 1)");
+
+        let mut map = OrdMap::new();
+        map.insert(high.clone(), Value::Int(3));
+        map.insert(low.clone(), Value::Int(1));
+        map.insert(med.clone(), Value::Int(2));
+        let keys: Vec<Key> = map.keys().cloned().collect();
+        assert_eq!(keys, vec![low.clone(), med.clone(), high.clone()]);
+
+        let mut set = OrdSet::new();
+        set.insert(high.clone());
+        set.insert(low.clone());
+        set.insert(med.clone());
+        let items: Vec<Key> = set.iter().cloned().collect();
+        assert_eq!(items, vec![low, med, high]);
+
+        let host_a = Key::variant("E", "A", None);
+        let host_b = Key::variant("E", "B", None);
+        assert_ne!(host_a, host_b);
+        assert!(host_a < host_b);
+    }
+
+    #[test]
+    fn given_variant_value_when_converted_to_key_and_compared_then_rules_hold() {
+        let vm_med = Value::variant_with_ordinal("Priority", "Medium", 1, None);
+        let host_med = Value::variant("Priority", "Medium", None);
+        assert_eq!(vm_med, host_med);
+
+        let low = Value::variant_with_ordinal("Priority", "Low", 0, None);
+        let high = Value::variant_with_ordinal("Priority", "High", 2, None);
+        assert_eq!(low.compare(&vm_med), Some(Ordering::Less));
+        assert_eq!(vm_med.compare(&high), Some(Ordering::Less));
+        assert_eq!(high.compare(&low), Some(Ordering::Greater));
+
+        let other_enum = Value::variant_with_ordinal("Other", "Low", 0, None);
+        assert_eq!(low.compare(&other_enum), None);
+
+        let nested_a = Value::variant_with_ordinal(
+            "Wrap",
+            "Wrap",
+            0,
+            Some(Value::variant_with_ordinal(
+                "Num",
+                "Val",
+                1,
+                Some(Value::Int(10)),
+            )),
+        );
+        let nested_b = Value::variant_with_ordinal(
+            "Wrap",
+            "Wrap",
+            0,
+            Some(Value::variant_with_ordinal(
+                "Num",
+                "Val",
+                1,
+                Some(Value::Int(20)),
+            )),
+        );
+        assert_eq!(nested_a.compare(&nested_b), Some(Ordering::Less));
+
+        let k = nested_a.key().expect("keyable nested variant");
+        assert_eq!(k.to_value(), nested_a);
+
+        let non_keyable = Value::variant("Bad", "List", Some(Value::list(vec![Value::Int(1)])));
+        assert_eq!(non_keyable.key(), None);
+        assert_eq!(non_keyable.compare(&non_keyable), None);
+    }
+
+    #[test]
+    fn given_deep_variant_key_when_operated_on_256_kib_thread_then_no_stack_overflow() {
+        const SMALL_STACK: usize = 256 * 1024;
+        const DEPTH: usize = 20_000;
+        std::thread::Builder::new()
+            .name("deep-variant-key".into())
+            .stack_size(SMALL_STACK)
+            .spawn(|| {
+                let mut a = Key::Int(1);
+                let mut b = Key::Int(2);
+                for _ in 0..DEPTH {
+                    a = Key::variant_with_ordinal("Wrap", "Wrap", 0, Some(a));
+                    b = Key::variant_with_ordinal("Wrap", "Wrap", 0, Some(b));
+                }
+                let a_clone = a.clone();
+                assert_eq!(a, a_clone);
+                assert_ne!(a, b);
+                assert_eq!(a.cmp(&b), Ordering::Less);
+                let disp = a.to_string();
+                assert!(disp.starts_with("(Wrap/Wrap "));
+                let dbg = format!("{a:?}");
+                assert!(dbg.starts_with("Variant("));
+                let val_a = a.to_value();
+                let val_b = b.to_value();
+                assert_eq!(val_a.compare(&val_b), Some(Ordering::Less));
+                let round = val_a.key().expect("round-trip key");
+                assert_eq!(round, a);
+                drop(round);
+                drop(val_a);
+                drop(val_b);
+                drop(a_clone);
+                drop(a);
+                drop(b);
+            })
+            .expect("spawn 256 KiB thread")
+            .join()
+            .expect("thread completed without panic");
     }
 }
 

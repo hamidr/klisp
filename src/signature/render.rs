@@ -83,7 +83,9 @@ fn display_node<'a>(
             BoundaryType::Bool => return f.write_str("bool"),
             BoundaryType::Text => return f.write_str("text"),
             BoundaryType::Unit => return f.write_str("unit"),
-            BoundaryType::Opaque(name) => return f.write_str(name),
+            BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
+                return f.write_str(name)
+            }
             BoundaryType::Set(k) => return write!(f, "(set {k})"),
             BoundaryType::Enum { name, .. } => return f.write_str(name),
             BoundaryType::Option(inner) => {
@@ -142,6 +144,13 @@ impl fmt::Debug for BoundaryType {
     }
 }
 
+impl fmt::Debug for KeyType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = DebugOut::new(f);
+        debug_key_type_into(self, &mut out)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum DebugNode<'a> {
     Type(&'a BoundaryType),
@@ -150,6 +159,8 @@ enum DebugNode<'a> {
     Variants(&'a BTreeMap<String, Option<BoundaryType>>),
     OptType(&'a Option<BoundaryType>),
     Key(&'a KeyType),
+    KeyVariants(&'a BTreeMap<String, Option<KeyType>>),
+    OptKey(&'a Option<KeyType>),
     Str(&'a str),
 }
 
@@ -167,6 +178,7 @@ enum Shape<'a> {
 enum MapItems<'a> {
     Fields(BTreeIter<'a, String, BoundaryType>),
     Variants(BTreeIter<'a, String, Option<BoundaryType>>),
+    KeyVariants(BTreeIter<'a, String, Option<KeyType>>),
 }
 
 impl<'a> Iterator for MapItems<'a> {
@@ -178,6 +190,9 @@ impl<'a> Iterator for MapItems<'a> {
             MapItems::Variants(iter) => iter
                 .next()
                 .map(|(k, v)| (k.as_str(), DebugNode::OptType(v))),
+            MapItems::KeyVariants(iter) => {
+                iter.next().map(|(k, v)| (k.as_str(), DebugNode::OptKey(v)))
+            }
         }
     }
 }
@@ -214,7 +229,23 @@ impl<'a> DebugNode<'a> {
                 KeyType::Bool => unit("Bool"),
                 KeyType::Text => unit("Text"),
                 KeyType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
+                KeyType::ScriptOpaque { name, inner } => Shape::Fields {
+                    name: "ScriptOpaque",
+                    labels: &["name", "inner"],
+                    nodes: [Some(DebugNode::Str(name)), Some(DebugNode::Key(inner))],
+                },
+                KeyType::Enum { name, variants } => Shape::Fields {
+                    name: "Enum",
+                    labels: &["name", "variants"],
+                    nodes: [
+                        Some(DebugNode::Str(name)),
+                        Some(DebugNode::KeyVariants(variants)),
+                    ],
+                },
             },
+            DebugNode::KeyVariants(variants) => Shape::Map(MapItems::KeyVariants(variants.iter())),
+            DebugNode::OptKey(Some(kt)) => tuple1("Some", DebugNode::Key(kt)),
+            DebugNode::OptKey(None) => unit("None"),
             DebugNode::Str(s) => Shape::Str(s),
             DebugNode::List(items) => Shape::List(items.iter()),
             DebugNode::Fields(fields) => Shape::Map(MapItems::Fields(fields.iter())),
@@ -228,6 +259,11 @@ impl<'a> DebugNode<'a> {
                 BoundaryType::Text => unit("Text"),
                 BoundaryType::Unit => unit("Unit"),
                 BoundaryType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
+                BoundaryType::ScriptOpaque { name, inner } => Shape::Fields {
+                    name: "ScriptOpaque",
+                    labels: &["name", "inner"],
+                    nodes: [Some(DebugNode::Str(name)), Some(DebugNode::Type(inner))],
+                },
                 BoundaryType::Option(inner) => tuple1("Option", DebugNode::Type(inner)),
                 BoundaryType::List(inner) => tuple1("List", DebugNode::Type(inner)),
                 BoundaryType::Tuple(items) => tuple1("Tuple", DebugNode::List(items)),
@@ -266,8 +302,16 @@ enum DebugFrame<'a> {
 }
 
 pub(crate) fn debug_boundary_into(ty: &BoundaryType, out: &mut DebugOut<'_, '_>) -> fmt::Result {
+    debug_node_into(DebugNode::Type(ty), out)
+}
+
+pub(crate) fn debug_key_type_into(kt: &KeyType, out: &mut DebugOut<'_, '_>) -> fmt::Result {
+    debug_node_into(DebugNode::Key(kt), out)
+}
+
+fn debug_node_into(root: DebugNode<'_>, out: &mut DebugOut<'_, '_>) -> fmt::Result {
     let mut walk: Traversal<DebugFrame<'_>, Infallible> = Traversal::new();
-    debug_open(DebugNode::Type(ty), out, &mut walk)?;
+    debug_open(root, out, &mut walk)?;
     while let Some(event) = walk.next() {
         let frame = match event {
             Event::Enter(frame) => frame,

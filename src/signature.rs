@@ -5,21 +5,84 @@ use crate::typer::Inferred;
 use crate::types::EffectRowId;
 use crate::types::{TypeArena, TypeId, TypeNode};
 use crate::value::{Key, Value};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 
 mod render;
 
-pub(crate) use render::debug_boundary_into;
+pub(crate) use render::{debug_boundary_into, debug_key_type_into};
 
-/// Boundary scalar types allowed as map keys or set elements (`int`, `bool`, `text`, or opt-in host opaque).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Boundary key types allowed as map keys or set elements.
 pub enum KeyType {
     Int,
     Bool,
     Text,
     Opaque(String),
+    ScriptOpaque {
+        name: String,
+        inner: Box<KeyType>,
+    },
+    Enum {
+        name: String,
+        variants: BTreeMap<String, Option<KeyType>>,
+    },
+}
+
+enum KeyTypeOrphans {
+    Node(KeyType),
+    Variants(BTreeMap<String, Option<KeyType>>),
+}
+
+impl KeyTypeOrphans {
+    fn release(self) {
+        let mut orphans = Some(self);
+        let _ = KEY_TYPE_DRAIN.try_with(|drain| {
+            if let Some(orphans) = orphans.take() {
+                drain.free(orphans);
+            }
+        });
+        if let Some(orphans) = orphans {
+            orphans.free_without_drain();
+        }
+    }
+
+    fn free_without_drain(self) {
+        let mut pending: Traversal<KeyTypeOrphans, Infallible> = Traversal::new();
+        let mut nodes = Vec::new();
+        pending.enter(self);
+        while let Some(event) = pending.next() {
+            let orphans = match event {
+                Event::Enter(orphans) => orphans,
+                Event::Exit(never) => match never {},
+            };
+            match orphans {
+                KeyTypeOrphans::Node(node) => nodes.push(node),
+                KeyTypeOrphans::Variants(variants) => {
+                    nodes.extend(variants.into_values().flatten());
+                }
+            }
+            for mut node in nodes.drain(..) {
+                if let Some(children) = node.take_orphans() {
+                    pending.enter(children);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    static KEY_TYPE_DRAIN: DropDrain<KeyTypeOrphans> = const { DropDrain::new() };
+}
+
+impl Drop for KeyType {
+    #[inline]
+    fn drop(&mut self) {
+        if self.has_children() {
+            self.release_orphans();
+        }
+    }
 }
 
 impl KeyType {
@@ -28,14 +91,102 @@ impl KeyType {
         KeyType::Opaque(name.into())
     }
 
-    /// Returns the klisp key type name (`"int"`, `"bool"`, `"text"`, or the opaque type name).
+    /// Builds a script-defined opaque key type wrapping `inner`.
+    pub fn script_opaque(name: impl Into<String>, inner: KeyType) -> Self {
+        KeyType::ScriptOpaque {
+            name: name.into(),
+            inner: Box::new(inner),
+        }
+    }
+
+    /// Builds a nominal enum key type from its name and variant key definitions.
+    pub fn enum_type(name: impl Into<String>, variants: BTreeMap<String, Option<KeyType>>) -> Self {
+        KeyType::Enum {
+            name: name.into(),
+            variants,
+        }
+    }
+
+    #[inline]
+    fn has_children(&self) -> bool {
+        match self {
+            KeyType::ScriptOpaque { .. } => true,
+            KeyType::Enum { variants, .. } => !variants.is_empty(),
+            KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Opaque(_) => false,
+        }
+    }
+
+    #[inline]
+    fn discriminant(&self) -> u8 {
+        match self {
+            KeyType::Int => 0,
+            KeyType::Bool => 1,
+            KeyType::Text => 2,
+            KeyType::Opaque(_) => 3,
+            KeyType::ScriptOpaque { .. } => 4,
+            KeyType::Enum { .. } => 5,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn release_orphans(&mut self) {
+        if let Some(orphans) = self.take_orphans() {
+            orphans.release();
+        }
+    }
+
+    fn take_orphans(&mut self) -> Option<KeyTypeOrphans> {
+        match self {
+            KeyType::ScriptOpaque { inner, .. } => {
+                let child = std::mem::replace(inner.as_mut(), KeyType::Int);
+                child.has_children().then_some(KeyTypeOrphans::Node(child))
+            }
+            KeyType::Enum { variants, .. } if !variants.is_empty() => {
+                Some(KeyTypeOrphans::Variants(std::mem::take(variants)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns the klisp key type name.
     pub fn name(&self) -> &str {
         match self {
             KeyType::Int => "int",
             KeyType::Bool => "bool",
             KeyType::Text => "text",
-            KeyType::Opaque(name) => name.as_str(),
+            KeyType::Opaque(name)
+            | KeyType::ScriptOpaque { name, .. }
+            | KeyType::Enum { name, .. } => name.as_str(),
         }
+    }
+
+    pub(crate) fn validate_opaque_types(
+        &self,
+        lookup: &impl Fn(&str) -> Option<bool>,
+        role: &str,
+    ) -> Result<(), String> {
+        let mut walk: Traversal<&KeyType, Infallible> = Traversal::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            let cur = match event {
+                Event::Enter(kt) => kt,
+                Event::Exit(never) => match never {},
+            };
+            match cur {
+                KeyType::Int | KeyType::Bool | KeyType::Text => {}
+                KeyType::Opaque(name) => match lookup(name) {
+                    None => return Err(format!("references unregistered opaque type `{name}`")),
+                    Some(false) => {
+                        return Err(format!("uses non-key opaque type `{name}` as {role}"));
+                    }
+                    Some(true) => {}
+                },
+                KeyType::ScriptOpaque { inner, .. } => walk.enter(inner),
+                KeyType::Enum { variants, .. } => walk.enter_all(variants.values().flatten()),
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn to_type_id(&self, arena: &mut TypeArena) -> TypeId {
@@ -43,33 +194,378 @@ impl KeyType {
             KeyType::Int => TypeId::INT,
             KeyType::Bool => TypeId::BOOL,
             KeyType::Text => TypeId::TEXT,
-            KeyType::Opaque(name) => {
+            KeyType::Opaque(name) | KeyType::ScriptOpaque { name, .. } => {
                 let name_id = arena.intern_name(name.as_str());
                 arena.intern_opaque(name_id)
             }
+            KeyType::Enum { .. } => self.to_type_id_compound(arena),
         }
+    }
+
+    #[inline(never)]
+    fn to_type_id_compound(&self, arena: &mut TypeArena) -> TypeId {
+        struct EnumExit {
+            name: crate::types::NameId,
+            tags: Vec<(crate::types::NameId, bool)>,
+        }
+
+        let mut walk: Traversal<&KeyType, EnumExit> = Traversal::new();
+        let mut built: Vec<TypeId> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(cur) => match cur {
+                    KeyType::Int => built.push(TypeId::INT),
+                    KeyType::Bool => built.push(TypeId::BOOL),
+                    KeyType::Text => built.push(TypeId::TEXT),
+                    KeyType::Opaque(name) | KeyType::ScriptOpaque { name, .. } => {
+                        let name_id = arena.intern_name(name.as_str());
+                        built.push(arena.intern_opaque(name_id));
+                    }
+                    KeyType::Enum { name, variants } => {
+                        let name_id = arena.intern_name(name.as_str());
+                        let tags: Vec<(crate::types::NameId, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| {
+                                (arena.intern_name(tag.as_str()), payload.is_some())
+                            })
+                            .collect();
+                        walk.exit(EnumExit {
+                            name: name_id,
+                            tags,
+                        });
+                        walk.enter_all(variants.values().flatten());
+                    }
+                },
+                Event::Exit(EnumExit { name, tags }) => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = Vec::with_capacity(tags.len());
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                vals.next().expect("enum key payload").0
+                            } else {
+                                u32::MAX
+                            };
+                            variants.push((tag, payload));
+                        }
+                    }
+                    built.push(arena.intern_enum_sorted(name, &variants));
+                }
+            }
+        }
+        built.pop().expect("root key type")
     }
 
     pub(crate) fn from_type_id(arena: &TypeArena, id: TypeId) -> Result<KeyType, BoundaryReject> {
         match arena.node(id) {
-            TypeNode::Int => Ok(KeyType::Int),
-            TypeNode::Bool => Ok(KeyType::Bool),
-            TypeNode::Text => Ok(KeyType::Text),
-            TypeNode::Opaque(name) => Ok(KeyType::Opaque(arena.name(name).to_string())),
-            TypeNode::Var(_) => Err(BoundaryReject::Open),
-            _ => Err(BoundaryReject::Unsupported),
+            TypeNode::Int => return Ok(KeyType::Int),
+            TypeNode::Bool => return Ok(KeyType::Bool),
+            TypeNode::Text => return Ok(KeyType::Text),
+            TypeNode::Opaque(name) => return Ok(KeyType::Opaque(arena.name(name).to_string())),
+            TypeNode::Var(_) => return Err(BoundaryReject::Open),
+            TypeNode::Enum { .. } => {}
+            _ => return Err(BoundaryReject::Unsupported),
         }
+        Self::from_type_id_compound(arena, id)
+    }
+
+    #[inline(never)]
+    fn from_type_id_compound(arena: &TypeArena, root: TypeId) -> Result<KeyType, BoundaryReject> {
+        struct EnumExit {
+            name: String,
+            tags: Vec<(String, bool)>,
+        }
+
+        let mut walk: Traversal<TypeId, EnumExit> = Traversal::new();
+        let mut built: Vec<KeyType> = Vec::new();
+        walk.enter(root);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(cur) => match arena.node(cur) {
+                    TypeNode::Int => built.push(KeyType::Int),
+                    TypeNode::Bool => built.push(KeyType::Bool),
+                    TypeNode::Text => built.push(KeyType::Text),
+                    TypeNode::Opaque(name) => {
+                        built.push(KeyType::Opaque(arena.name(name).to_string()));
+                    }
+                    TypeNode::Enum { name, start, len } => {
+                        let entries = arena.variant_slice(start, len);
+                        if entries.is_empty() {
+                            return Err(BoundaryReject::Unsupported);
+                        }
+                        let mut tags = Vec::with_capacity(entries.len());
+                        let mut payloads = Vec::new();
+                        for &(tag_id, payload_raw) in entries {
+                            let has_payload = payload_raw != u32::MAX;
+                            tags.push((arena.name(tag_id).to_string(), has_payload));
+                            if has_payload {
+                                payloads.push(TypeId(payload_raw));
+                            }
+                        }
+                        walk.exit(EnumExit {
+                            name: arena.name(name).to_string(),
+                            tags,
+                        });
+                        walk.enter_all(payloads);
+                    }
+                    TypeNode::Var(_) => return Err(BoundaryReject::Open),
+                    _ => return Err(BoundaryReject::Unsupported),
+                },
+                Event::Exit(EnumExit { name, tags }) => {
+                    let payloads = tags.iter().filter(|(_, has)| *has).count();
+                    let start = built.len() - payloads;
+                    let mut variants = BTreeMap::new();
+                    {
+                        let mut vals = built.drain(start..);
+                        for (tag, has_payload) in tags {
+                            let payload = if has_payload {
+                                Some(vals.next().expect("enum key payload"))
+                            } else {
+                                None
+                            };
+                            variants.insert(tag, payload);
+                        }
+                    }
+                    built.push(KeyType::Enum { name, variants });
+                }
+            }
+        }
+        Ok(built.pop().expect("root key type"))
     }
 
     /// Returns whether `key` conforms to this key type.
     pub fn matches_key(&self, key: &Key) -> bool {
-        match (self, key) {
-            (KeyType::Int, Key::Int(_))
-            | (KeyType::Bool, Key::Bool(_))
-            | (KeyType::Text, Key::Text(_)) => true,
-            (KeyType::Opaque(name), Key::Opaque(o)) => o.tag() == name.as_str(),
-            _ => false,
+        let mut ty = self;
+        let mut k = key;
+        loop {
+            match (ty, k) {
+                (KeyType::Int, Key::Int(_))
+                | (KeyType::Bool, Key::Bool(_))
+                | (KeyType::Text, Key::Text(_)) => return true,
+                (KeyType::Opaque(name), Key::Opaque(o)) => return o.tag() == name.as_str(),
+                (KeyType::ScriptOpaque { name, inner }, Key::Variant(v)) => {
+                    if name != v.enum_name.as_ref() || name != v.tag.as_ref() {
+                        return false;
+                    }
+                    let Some(payload) = &v.payload else {
+                        return false;
+                    };
+                    ty = inner;
+                    k = payload;
+                }
+                (KeyType::Enum { name, variants }, Key::Variant(v)) => {
+                    if variants.is_empty() || name != v.enum_name.as_ref() {
+                        return false;
+                    }
+                    match (variants.get(v.tag.as_ref()), &v.payload) {
+                        (Some(None), None) => return true,
+                        (Some(Some(expected)), Some(actual)) => {
+                            ty = expected;
+                            k = actual;
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            }
         }
+    }
+}
+
+enum KeyTypeCloneExit {
+    ScriptOpaque(String),
+    Enum {
+        name: String,
+        tags: Vec<(String, bool)>,
+    },
+}
+
+impl Clone for KeyType {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            KeyType::Int => KeyType::Int,
+            KeyType::Bool => KeyType::Bool,
+            KeyType::Text => KeyType::Text,
+            KeyType::Opaque(name) => KeyType::Opaque(name.clone()),
+            _ => self.clone_compound(),
+        }
+    }
+}
+
+impl KeyType {
+    #[inline(never)]
+    fn clone_compound(&self) -> Self {
+        let mut walk: Traversal<&KeyType, KeyTypeCloneExit> = Traversal::new();
+        let mut built: Vec<KeyType> = Vec::new();
+        walk.enter(self);
+        while let Some(event) = walk.next() {
+            match event {
+                Event::Enter(node) => match node {
+                    KeyType::Int => built.push(KeyType::Int),
+                    KeyType::Bool => built.push(KeyType::Bool),
+                    KeyType::Text => built.push(KeyType::Text),
+                    KeyType::Opaque(name) => built.push(KeyType::Opaque(name.clone())),
+                    KeyType::ScriptOpaque { name, inner } => {
+                        walk.exit(KeyTypeCloneExit::ScriptOpaque(name.clone()));
+                        walk.enter(inner);
+                    }
+                    KeyType::Enum { name, variants } => {
+                        let tags: Vec<(String, bool)> = variants
+                            .iter()
+                            .map(|(tag, payload)| (tag.clone(), payload.is_some()))
+                            .collect();
+                        walk.exit(KeyTypeCloneExit::Enum {
+                            name: name.clone(),
+                            tags,
+                        });
+                        walk.enter_all(variants.values().flatten());
+                    }
+                },
+                Event::Exit(exit) => {
+                    let node = match exit {
+                        KeyTypeCloneExit::ScriptOpaque(name) => {
+                            KeyType::script_opaque(name, built.pop().expect("script opaque inner"))
+                        }
+                        KeyTypeCloneExit::Enum { name, tags } => {
+                            let payloads = tags.iter().filter(|(_, has)| *has).count();
+                            let start = built.len() - payloads;
+                            let mut vals = built.drain(start..);
+                            let mut variants = BTreeMap::new();
+                            for (tag, has_payload) in tags {
+                                let payload = if has_payload {
+                                    Some(vals.next().expect("enum key payload"))
+                                } else {
+                                    None
+                                };
+                                variants.insert(tag, payload);
+                            }
+                            KeyType::Enum { name, variants }
+                        }
+                    };
+                    built.push(node);
+                }
+            }
+        }
+        built.pop().expect("root key type")
+    }
+}
+
+impl PartialEq for KeyType {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for KeyType {}
+
+impl PartialOrd for KeyType {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyType {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (KeyType::Int, KeyType::Int)
+            | (KeyType::Bool, KeyType::Bool)
+            | (KeyType::Text, KeyType::Text) => Ordering::Equal,
+            (KeyType::Opaque(x), KeyType::Opaque(y)) => x.cmp(y),
+            (KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Opaque(_), _)
+            | (_, KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Opaque(_)) => {
+                self.discriminant().cmp(&other.discriminant())
+            }
+            _ => self.cmp_compound(other),
+        }
+    }
+}
+
+impl KeyType {
+    #[inline(never)]
+    fn cmp_compound(&self, other: &Self) -> Ordering {
+        enum CmpFrame<'a> {
+            Pair(&'a KeyType, &'a KeyType),
+            Variants(
+                std::collections::btree_map::Iter<'a, String, Option<KeyType>>,
+                std::collections::btree_map::Iter<'a, String, Option<KeyType>>,
+            ),
+        }
+
+        let mut stack = vec![CmpFrame::Pair(self, other)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                CmpFrame::Pair(a, b) => match (a, b) {
+                    (KeyType::Int, KeyType::Int)
+                    | (KeyType::Bool, KeyType::Bool)
+                    | (KeyType::Text, KeyType::Text) => {}
+                    (KeyType::Opaque(x), KeyType::Opaque(y)) => {
+                        let ord = x.cmp(y);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    (
+                        KeyType::ScriptOpaque {
+                            name: nx,
+                            inner: ix,
+                        },
+                        KeyType::ScriptOpaque {
+                            name: ny,
+                            inner: iy,
+                        },
+                    ) => {
+                        let ord = nx.cmp(ny);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                        stack.push(CmpFrame::Pair(ix, iy));
+                    }
+                    (
+                        KeyType::Enum {
+                            name: nx,
+                            variants: vx,
+                        },
+                        KeyType::Enum {
+                            name: ny,
+                            variants: vy,
+                        },
+                    ) => {
+                        let ord = nx.cmp(ny);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                        stack.push(CmpFrame::Variants(vx.iter(), vy.iter()));
+                    }
+                    _ => return a.discriminant().cmp(&b.discriminant()),
+                },
+                CmpFrame::Variants(mut ix, mut iy) => match (ix.next(), iy.next()) {
+                    (None, None) => {}
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some((tx, px)), Some((ty, py))) => {
+                        let ord = tx.cmp(ty);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                        stack.push(CmpFrame::Variants(ix, iy));
+                        match (px, py) {
+                            (None, None) => {}
+                            (None, Some(_)) => return Ordering::Less,
+                            (Some(_), None) => return Ordering::Greater,
+                            (Some(ax), Some(ay)) => stack.push(CmpFrame::Pair(ax, ay)),
+                        }
+                    }
+                },
+            }
+        }
+        Ordering::Equal
     }
 }
 
@@ -89,6 +585,11 @@ pub enum BoundaryType {
     Unit,
     /// Host-registered nominal bytes-backed opaque type.
     Opaque(String),
+    /// Script-defined file-scoped opaque newtype (`(deftype ^:opaque Name Inner)`).
+    ScriptOpaque {
+        name: String,
+        inner: Box<BoundaryType>,
+    },
     Option(Box<BoundaryType>),
     List(Box<BoundaryType>),
     Tuple(Vec<BoundaryType>),
@@ -209,7 +710,10 @@ impl BoundaryType {
     #[inline]
     fn has_children(&self) -> bool {
         match self {
-            BoundaryType::Option(_) | BoundaryType::List(_) | BoundaryType::Map(_, _) => true,
+            BoundaryType::ScriptOpaque { .. }
+            | BoundaryType::Option(_)
+            | BoundaryType::List(_)
+            | BoundaryType::Map(_, _) => true,
             BoundaryType::Pipe(_) => true,
             BoundaryType::Tuple(items) => !items.is_empty(),
             BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => !fields.is_empty(),
@@ -234,7 +738,8 @@ impl BoundaryType {
 
     fn take_orphans(&mut self) -> Option<BoundaryOrphans> {
         match self {
-            BoundaryType::Option(inner)
+            BoundaryType::ScriptOpaque { inner, .. }
+            | BoundaryType::Option(inner)
             | BoundaryType::List(inner)
             | BoundaryType::Map(_, inner) => {
                 let child = std::mem::replace(inner.as_mut(), BoundaryType::Unit);
@@ -261,6 +766,7 @@ impl BoundaryType {
 }
 
 enum BoundaryCloneExit {
+    ScriptOpaque(String),
     Option,
     List,
     Tuple(usize),
@@ -305,6 +811,10 @@ impl BoundaryType {
                     BoundaryType::Text => built.push(BoundaryType::Text),
                     BoundaryType::Unit => built.push(BoundaryType::Unit),
                     BoundaryType::Opaque(name) => built.push(BoundaryType::Opaque(name.clone())),
+                    BoundaryType::ScriptOpaque { name, inner } => {
+                        walk.exit(BoundaryCloneExit::ScriptOpaque(name.clone()));
+                        walk.enter(inner);
+                    }
                     BoundaryType::Set(k) => built.push(BoundaryType::Set(k.clone())),
                     BoundaryType::Option(inner) => {
                         walk.exit(BoundaryCloneExit::Option);
@@ -350,6 +860,10 @@ impl BoundaryType {
                 },
                 Event::Exit(exit) => {
                     let node = match exit {
+                        BoundaryCloneExit::ScriptOpaque(name) => BoundaryType::script_opaque(
+                            name,
+                            built.pop().expect("script opaque inner"),
+                        ),
                         BoundaryCloneExit::Option => {
                             BoundaryType::option(built.pop().expect("option inner"))
                         }
@@ -447,6 +961,21 @@ impl BoundaryType {
                         return false;
                     }
                 }
+                (
+                    BoundaryType::ScriptOpaque {
+                        name: nx,
+                        inner: ix,
+                    },
+                    BoundaryType::ScriptOpaque {
+                        name: ny,
+                        inner: iy,
+                    },
+                ) => {
+                    if nx != ny {
+                        return false;
+                    }
+                    walk.enter((ix, iy));
+                }
                 (BoundaryType::Set(x), BoundaryType::Set(y)) => {
                     if x != y {
                         return false;
@@ -517,10 +1046,22 @@ impl BoundaryType {
 impl Eq for BoundaryType {}
 
 fn is_boundary_key(key: &Key) -> bool {
-    match key {
-        Key::Int(_) | Key::Bool(_) | Key::Text(_) => true,
-        Key::Opaque(o) => !o.tag().is_empty(),
-        Key::Char(_) => false,
+    let mut cur = key;
+    loop {
+        match cur {
+            Key::Int(_) | Key::Bool(_) | Key::Text(_) => return true,
+            Key::Opaque(o) => return !o.tag().is_empty(),
+            Key::Variant(v) => {
+                if v.enum_name.is_empty() || v.tag.is_empty() {
+                    return false;
+                }
+                match &v.payload {
+                    Some(next) => cur = next,
+                    None => return true,
+                }
+            }
+            Key::Char(_) => return false,
+        }
     }
 }
 
@@ -604,6 +1145,14 @@ impl BoundaryType {
     /// Builds a host-registered nominal opaque boundary type.
     pub fn opaque(name: impl Into<String>) -> Self {
         BoundaryType::Opaque(name.into())
+    }
+
+    /// Builds a script-defined nominal opaque boundary type wrapping `inner`.
+    pub fn script_opaque(name: impl Into<String>, inner: BoundaryType) -> Self {
+        BoundaryType::ScriptOpaque {
+            name: name.into(),
+            inner: Box::new(inner),
+        }
     }
 
     /// Builds an optional boundary type `(option inner)`.
@@ -757,29 +1306,14 @@ impl BoundaryType {
                         return Err(format!("references unregistered opaque type `{name}`"));
                     }
                 }
-                BoundaryType::Set(KeyType::Opaque(name)) => match lookup(name) {
-                    None => return Err(format!("references unregistered opaque type `{name}`")),
-                    Some(false) => {
-                        return Err(format!("uses non-key opaque type `{name}` as set element"));
-                    }
-                    Some(true) => {}
-                },
-                BoundaryType::Set(_) => {}
-                BoundaryType::Map(KeyType::Opaque(name), inner) => {
-                    match lookup(name) {
-                        None => {
-                            return Err(format!("references unregistered opaque type `{name}`"));
-                        }
-                        Some(false) => {
-                            return Err(format!("uses non-key opaque type `{name}` as map key"));
-                        }
-                        Some(true) => {}
-                    }
+                BoundaryType::ScriptOpaque { inner, .. } => walk.enter(inner),
+                BoundaryType::Set(k) => k.validate_opaque_types(lookup, "set element")?,
+                BoundaryType::Map(k, inner) => {
+                    k.validate_opaque_types(lookup, "map key")?;
                     walk.enter(inner);
                 }
                 BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
-                | BoundaryType::Map(_, inner)
                 | BoundaryType::Pipe(inner) => walk.enter(inner),
                 BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
                 BoundaryType::Record(fields) | BoundaryType::OpenRecord(fields) => {
@@ -824,7 +1358,8 @@ impl BoundaryType {
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
-                BoundaryType::Option(inner)
+                BoundaryType::ScriptOpaque { inner, .. }
+                | BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
                 | BoundaryType::Map(_, inner) => walk.enter(inner),
                 BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
@@ -872,7 +1407,8 @@ impl BoundaryType {
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
-                BoundaryType::Option(inner)
+                BoundaryType::ScriptOpaque { inner, .. }
+                | BoundaryType::Option(inner)
                 | BoundaryType::List(inner)
                 | BoundaryType::Map(_, inner) => walk.enter(inner),
                 BoundaryType::Tuple(items) => walk.enter_all(items.iter()),
@@ -932,6 +1468,15 @@ impl BoundaryType {
                     if o.tag() != name.as_str() {
                         return false;
                     }
+                }
+                (BoundaryType::ScriptOpaque { name, inner }, Value::Variant(variant)) => {
+                    if name != variant.enum_name.as_ref() || name != variant.tag.as_ref() {
+                        return false;
+                    }
+                    let Some(actual) = &variant.payload else {
+                        return false;
+                    };
+                    walk.enter((inner, actual));
                 }
                 (BoundaryType::Option(inner), Value::Option(Some(v))) => {
                     walk.enter((inner, v));
@@ -1007,7 +1552,7 @@ impl BoundaryType {
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
             BoundaryType::Unit => TypeId::UNIT,
-            BoundaryType::Opaque(name) => {
+            BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 let name_id = arena.intern_name(name.as_str());
                 arena.intern_opaque(name_id)
             }
@@ -1045,7 +1590,7 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
-                    BoundaryType::Opaque(name) => {
+                    BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                         let name_id = arena.intern_name(name.as_str());
                         built.push(arena.intern_opaque(name_id));
                     }
@@ -1151,7 +1696,7 @@ impl BoundaryType {
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
             BoundaryType::Unit => TypeId::UNIT,
-            BoundaryType::Opaque(name) => {
+            BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 let name_id = infer.arena.intern_name(name.as_str());
                 infer.arena.intern_opaque(name_id)
             }
@@ -1190,7 +1735,7 @@ impl BoundaryType {
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
-                    BoundaryType::Opaque(name) => {
+                    BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                         let name_id = infer.arena.intern_name(name.as_str());
                         built.push(infer.arena.intern_opaque(name_id));
                     }
@@ -2420,5 +2965,91 @@ mod tests {
             BoundaryType::from_type_id(&arena, tid, Position::Return),
             Ok(ts_ty)
         );
+    }
+
+    #[test]
+    fn given_script_opaque_and_enum_key_types_when_matched_and_rendered_then_rules_hold() {
+        use super::{BoundaryReject, KeyType};
+        use crate::value::Key;
+
+        let email_kt = KeyType::script_opaque("Email", KeyType::Text);
+        assert_eq!(email_kt.name(), "Email");
+        assert_eq!(email_kt.to_string(), "Email");
+        assert_eq!(
+            format!("{email_kt:?}"),
+            "ScriptOpaque { name: \"Email\", inner: Text }"
+        );
+
+        let good_email = Key::variant("Email", "Email", Some(Key::Text("a@b.test".into())));
+        let raw_text = Key::Text("a@b.test".into());
+        let wrong_name = Key::variant("Other", "Other", Some(Key::Text("a@b.test".into())));
+        let wrong_tag = Key::variant("Email", "Wrong", Some(Key::Text("a@b.test".into())));
+        let no_payload = Key::variant("Email", "Email", None);
+        let wrong_inner = Key::variant("Email", "Email", Some(Key::Int(1)));
+        assert!(email_kt.matches_key(&good_email));
+        assert!(!email_kt.matches_key(&raw_text));
+        assert!(!email_kt.matches_key(&wrong_name));
+        assert!(!email_kt.matches_key(&wrong_tag));
+        assert!(!email_kt.matches_key(&no_payload));
+        assert!(!email_kt.matches_key(&wrong_inner));
+
+        let prio_kt = KeyType::enum_type(
+            "Priority",
+            BTreeMap::from([
+                ("Low".to_string(), None),
+                ("Custom".to_string(), Some(KeyType::Int)),
+            ]),
+        );
+        assert_eq!(prio_kt.name(), "Priority");
+        assert_eq!(prio_kt.to_string(), "Priority");
+        assert!(prio_kt.matches_key(&Key::variant_with_ordinal("Priority", "Low", 0, None)));
+        assert!(prio_kt.matches_key(&Key::variant_with_ordinal(
+            "Priority",
+            "Custom",
+            1,
+            Some(Key::Int(5)),
+        )));
+        assert!(!prio_kt.matches_key(&Key::variant("Priority", "Low", Some(Key::Int(1)))));
+        assert!(!prio_kt.matches_key(&Key::variant("Priority", "Custom", None)));
+        assert!(!prio_kt.matches_key(&Key::variant("Other", "Low", None)));
+        assert!(!prio_kt.matches_key(&Key::Int(1)));
+
+        let mut arena = crate::types::TypeArena::new();
+        let prio_tid = prio_kt.to_type_id(&mut arena);
+        assert_eq!(KeyType::from_type_id(&arena, prio_tid), Ok(prio_kt.clone()));
+        assert_eq!(
+            KeyType::from_type_id(&arena, crate::types::TypeId::FLOAT),
+            Err(BoundaryReject::Unsupported)
+        );
+    }
+
+    #[test]
+    fn given_script_opaque_boundary_type_when_matched_and_rendered_then_rules_hold() {
+        use super::BoundaryType;
+
+        let email_bt = BoundaryType::script_opaque("Email", BoundaryType::Text);
+        assert_eq!(email_bt.to_string(), "Email");
+        assert_eq!(
+            format!("{email_bt:?}"),
+            "ScriptOpaque { name: \"Email\", inner: Text }"
+        );
+        assert!(!email_bt.contains_pipe());
+        assert!(!email_bt.contains_open_record());
+
+        let wrapped = Value::variant("Email", "Email", Some(Value::text("a@b.test")));
+        assert!(email_bt.matches_value(&wrapped));
+        assert!(!email_bt.matches_value(&Value::text("a@b.test")));
+        assert!(!email_bt.matches_value(&Value::variant(
+            "Other",
+            "Other",
+            Some(Value::text("a@b.test")),
+        )));
+        assert!(!email_bt.matches_value(&Value::variant(
+            "Email",
+            "Other",
+            Some(Value::text("a@b.test")),
+        )));
+        assert!(!email_bt.matches_value(&Value::variant("Email", "Email", None)));
+        assert!(!email_bt.matches_value(&Value::variant("Email", "Email", Some(Value::Int(1)))));
     }
 }

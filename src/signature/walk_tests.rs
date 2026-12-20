@@ -13,6 +13,7 @@ fn one_deep_at_a_time() -> MutexGuard<'static, ()> {
 
 #[derive(Clone, Copy)]
 enum Kind {
+    ScriptOpaque,
     Option,
     List,
     Tuple,
@@ -24,6 +25,7 @@ enum Kind {
 }
 
 const EVERY_KIND: &[Kind] = &[
+    Kind::ScriptOpaque,
     Kind::Option,
     Kind::List,
     Kind::Tuple,
@@ -45,6 +47,7 @@ const DISPLAY_KINDS: &[Kind] = &[
 ];
 
 const MATCH_KINDS: &[Kind] = &[
+    Kind::ScriptOpaque,
     Kind::Option,
     Kind::List,
     Kind::Tuple,
@@ -68,6 +71,7 @@ fn match_kind(level: usize) -> Kind {
 
 fn wrap_type(kind: Kind, inner: BoundaryType) -> BoundaryType {
     match kind {
+        Kind::ScriptOpaque => BoundaryType::script_opaque("Wrap", inner),
         Kind::Option => BoundaryType::option(inner),
         Kind::List => BoundaryType::list(inner),
         Kind::Tuple => BoundaryType::tuple(vec![inner, BoundaryType::Bool]),
@@ -83,6 +87,7 @@ fn wrap_type(kind: Kind, inner: BoundaryType) -> BoundaryType {
 
 fn wrap_value(kind: Kind, inner: Value) -> Value {
     match kind {
+        Kind::ScriptOpaque => Value::variant("Wrap", "Wrap", Some(inner)),
         Kind::Option => Value::some(inner),
         Kind::List => Value::list(vec![inner]),
         Kind::Tuple => Value::tuple(vec![inner, Value::Bool(true)]),
@@ -107,6 +112,7 @@ fn nested_value(levels: usize, leaf: Value, kind_at: impl Fn(usize) -> Kind) -> 
 
 fn display_forms(kind: Kind) -> (&'static str, &'static str) {
     match kind {
+        Kind::ScriptOpaque => ("Wrap", ""),
         Kind::Option => ("(option ", ")"),
         Kind::List => ("(list ", ")"),
         Kind::Tuple => ("(tuple ", " bool)"),
@@ -120,6 +126,7 @@ fn display_forms(kind: Kind) -> (&'static str, &'static str) {
 
 fn debug_forms(kind: Kind) -> (&'static str, &'static str) {
     match kind {
+        Kind::ScriptOpaque => ("ScriptOpaque { name: \"Wrap\", inner: ", " }"),
         Kind::Option => ("Option(", ")"),
         Kind::List => ("List(", ")"),
         Kind::Tuple => ("Tuple([", ", Bool])"),
@@ -273,6 +280,10 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
         Text,
         Unit,
         Opaque(String),
+        ScriptOpaque {
+            name: String,
+            inner: Box<Mirror>,
+        },
         Option(Box<Mirror>),
         List(Box<Mirror>),
         Tuple(Vec<Mirror>),
@@ -295,6 +306,10 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             BoundaryType::Text => Mirror::Text,
             BoundaryType::Unit => Mirror::Unit,
             BoundaryType::Opaque(name) => Mirror::Opaque(name.clone()),
+            BoundaryType::ScriptOpaque { name, inner } => Mirror::ScriptOpaque {
+                name: name.clone(),
+                inner: Box::new(to_mirror(inner)),
+            },
             BoundaryType::Option(inner) => Mirror::Option(Box::new(to_mirror(inner))),
             BoundaryType::List(inner) => Mirror::List(Box::new(to_mirror(inner))),
             BoundaryType::Tuple(items) => Mirror::Tuple(items.iter().map(to_mirror).collect()),
@@ -357,9 +372,89 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             "l".to_string(),
             BoundaryType::set(KeyType::opaque("pg/uuid")),
         ),
+        (
+            "m".to_string(),
+            BoundaryType::script_opaque("Email", BoundaryType::Text),
+        ),
+        (
+            "n".to_string(),
+            BoundaryType::set(KeyType::script_opaque("Email", KeyType::Text)),
+        ),
+        (
+            "o".to_string(),
+            BoundaryType::set(KeyType::enum_type(
+                "Prio",
+                BTreeMap::from([
+                    ("Low".to_string(), None),
+                    ("Num".to_string(), Some(KeyType::Int)),
+                ]),
+            )),
+        ),
     ]));
 
     let mirror = to_mirror(&sample);
     assert_eq!(format!("{sample:?}"), format!("{mirror:?}"));
     assert_eq!(format!("{sample:#?}"), format!("{mirror:#?}"));
+}
+
+#[test]
+fn given_key_type_of_every_kind_nested_deep_when_operated_on_256_kib_thread_then_no_stack_overflow()
+{
+    let _guard = one_deep_at_a_time();
+    const KEY_DEEP: usize = 20_000;
+    let build = |leaf: KeyType| {
+        let mut cur = leaf;
+        for level in 0..KEY_DEEP {
+            if level % 2 == 0 {
+                cur = KeyType::script_opaque("Wrap", cur);
+            } else {
+                cur = KeyType::enum_type("E", BTreeMap::from([("V".to_string(), Some(cur))]));
+            }
+        }
+        cur
+    };
+    let build_key = |leaf: Key| {
+        let mut cur = leaf;
+        for level in 0..KEY_DEEP {
+            if level % 2 == 0 {
+                cur = Key::variant("Wrap", "Wrap", Some(cur));
+            } else {
+                cur = Key::variant("E", "V", Some(cur));
+            }
+        }
+        cur
+    };
+
+    let a = build(KeyType::Int);
+    let b = build(KeyType::Text);
+    let k_ok = build_key(Key::Int(1));
+    let k_bad = build_key(Key::Text("x".into()));
+
+    let cloned = on_small_stack(|| a.clone());
+    let (same, diff, ord, disp, dbg, ok, bad) = on_small_stack(|| {
+        (
+            a == cloned,
+            a == b,
+            a.cmp(&b),
+            a.to_string(),
+            format!("{a:?}"),
+            a.matches_key(&k_ok),
+            a.matches_key(&k_bad),
+        )
+    });
+    assert!(same);
+    assert!(!diff);
+    assert_eq!(ord, std::cmp::Ordering::Less);
+    assert_eq!(disp, "E");
+    assert!(dbg.starts_with("Enum { name: \"E\""));
+    assert!(ok);
+    assert!(!bad);
+
+    on_small_stack(move || {
+        drop(a);
+        drop(b);
+        drop(cloned);
+        drop(k_ok);
+        drop(k_bad);
+    });
 }

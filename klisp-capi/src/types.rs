@@ -135,7 +135,9 @@ pub(crate) fn key_kind(key: &KeyType) -> klisp_key_kind {
         KeyType::Int => KLISP_KEY_KIND_INT,
         KeyType::Bool => KLISP_KEY_KIND_BOOL,
         KeyType::Text => KLISP_KEY_KIND_TEXT,
-        KeyType::Opaque(_) => KLISP_KEY_KIND_OPAQUE,
+        KeyType::Opaque(_) | KeyType::ScriptOpaque { .. } | KeyType::Enum { .. } => {
+            KLISP_KEY_KIND_OPAQUE
+        }
     }
 }
 

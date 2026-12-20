@@ -77,7 +77,7 @@ fn forms(kind: Kind) -> Forms {
         Kind::Variant => Forms {
             display: ("(Wrap/Next ", ")"),
             debug: (
-                "Variant(VariantVal { enum_name: \"Wrap\", tag: \"Next\", payload: Some(",
+                "Variant(VariantVal { enum_name: \"Wrap\", tag: \"Next\", ordinal: 0, payload: Some(",
                 ") })",
             ),
             edn: ("(variant \"Wrap\" \"Next\" ", ")"),
@@ -301,6 +301,7 @@ fn given_a_corpus_of_small_values_when_debug_formatted_then_the_text_matches_the
     let variant = VariantVal {
         enum_name: Arc::from("E"),
         tag: Arc::from("T"),
+        ordinal: 0,
         payload: Some(Value::Int(1)),
     };
     assert_same_debug(&variant, &OldVariant(&variant));
@@ -593,6 +594,7 @@ impl fmt::Debug for OldVariant<'_> {
         f.debug_struct("VariantVal")
             .field("enum_name", &self.0.enum_name)
             .field("tag", &self.0.tag)
+            .field("ordinal", &self.0.ordinal)
             .field("payload", &self.0.payload.as_ref().map(Old))
             .finish()
     }
@@ -609,6 +611,7 @@ fn old_heap_bytes(value: &Value) -> usize {
         Value::Map(m) => saturating_sum(m.iter().map(|(k, v)| {
             let key_extra = match k {
                 Key::Opaque(o) => o.heap_bytes(),
+                Key::Variant(_) => k.heap_bytes(),
                 _ => 0,
             };
             each((word * 2).saturating_add(key_extra), v)
@@ -616,6 +619,7 @@ fn old_heap_bytes(value: &Value) -> usize {
         Value::Record(r) => saturating_sum(r.iter().map(|(k, v)| each(word * 2 + k.len(), v))),
         Value::Set(s) => saturating_sum(s.iter().map(|k| match k {
             Key::Opaque(o) => word.saturating_add(o.heap_bytes()),
+            Key::Variant(_) => word.saturating_add(k.heap_bytes()),
             _ => word,
         })),
         Value::Option(Some(v)) => each(word, v),

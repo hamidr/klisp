@@ -183,7 +183,9 @@ impl TypeNode {
                     BoundaryType::Bool => built.push(TypeNode::Bool),
                     BoundaryType::Text => built.push(TypeNode::Text),
                     BoundaryType::Unit => built.push(TypeNode::Unit),
-                    BoundaryType::Opaque(name) => built.push(TypeNode::Opaque(name.clone())),
+                    BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
+                        built.push(TypeNode::Opaque(name.clone()))
+                    }
                     BoundaryType::Set(key) => built.push(TypeNode::Set(key.clone())),
                     BoundaryType::Option(inner) => {
                         stack.push(Step::Option);

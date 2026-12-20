@@ -596,12 +596,51 @@ pub(crate) fn write_char(out: &mut String, c: char) {
 }
 
 pub(crate) fn write_key(out: &mut String, key: &Key) {
-    match key {
-        Key::Int(n) => out.push_str(&n.to_string()),
-        Key::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Key::Char(c) => write_char(out, *c),
-        Key::Text(s) => write_str(out, s),
-        Key::Opaque(opaque) => write_opaque(out, opaque),
+    let mut cur = key;
+    let mut closes = 0usize;
+    loop {
+        match cur {
+            Key::Int(n) => {
+                out.push_str(&n.to_string());
+                break;
+            }
+            Key::Bool(b) => {
+                out.push_str(if *b { "true" } else { "false" });
+                break;
+            }
+            Key::Char(c) => {
+                write_char(out, *c);
+                break;
+            }
+            Key::Text(s) => {
+                write_str(out, s);
+                break;
+            }
+            Key::Opaque(opaque) => {
+                write_opaque(out, opaque);
+                break;
+            }
+            Key::Variant(variant) => {
+                out.push_str("(variant ");
+                write_str(out, &variant.enum_name);
+                out.push(' ');
+                write_str(out, &variant.tag);
+                match &variant.payload {
+                    None => {
+                        out.push(')');
+                        break;
+                    }
+                    Some(next) => {
+                        out.push(' ');
+                        closes += 1;
+                        cur = next;
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..closes {
+        out.push(')');
     }
 }
 

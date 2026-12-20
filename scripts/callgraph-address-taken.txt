@@ -183,10 +183,12 @@ address	<klisp::signature::BoundaryType as core::fmt::Debug>::fmt
 address	<klisp::signature::BoundaryType as core::fmt::Display>::fmt
 address	<klisp::signature::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::signature::BoundaryOrphans>>>,)>>::call_once
 address	<klisp::signature::Effects as core::fmt::Display>::fmt
+address	<klisp::signature::KEY_TYPE_DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::signature::KeyTypeOrphans>>>,)>>::call_once
 address	<klisp::syntax::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::syntax::SyntaxOrphans>>>,)>>::call_once
 address	<klisp::syntax::SourceLimits as core::fmt::Debug>::fmt
 address	<klisp::types::TypeLimits as core::fmt::Debug>::fmt
 address	<klisp::value::DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::value::Orphans>>>,)>>::call_once
+address	<klisp::value::KEY_DRAIN::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<klisp::traverse::DropDrain<klisp::value::Key>>>,)>>::call_once
 address	<klisp_capi::error::klisp_error_get_message::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::error::klisp_error,)>>::call_once
 address	<klisp_capi::error::klisp_error_get_source::{closure#0}::{closure#0} as core::ops::function::FnOnce<(&klisp_capi::error::klisp_error,)>>::call_once
 address	<klisp_capi::guard::GUARD_DEPTH::{K#0}::{closure#1} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::Cell<u32>>>,)>>::call_once
@@ -233,7 +235,9 @@ address	klisp_capi::guard::chain_quiet_hook::{closure#0}
 address	klisp_capi::loader::klisp_dialect_builder_set_loader::{closure#0}::{closure#0}::{closure#0}
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::io::CommandOrphans>>
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::signature::BoundaryOrphans>>
+address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::signature::KeyTypeOrphans>>
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::syntax::SyntaxOrphans>>
+address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::value::Key>>
 address	std::sys::thread_local::native::eager::destroy::<klisp::traverse::DropDrain<klisp::value::Orphans>>
 address	std::sys::thread_local::native::lazy::destroy::<core::cell::RefCell<klisp::eval::VmScratch>>
 dyn-impl	<klisp::budget::Unlimited as klisp::budget::Budget>::charge

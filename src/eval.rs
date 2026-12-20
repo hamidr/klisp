@@ -3961,6 +3961,7 @@ fn key_bytes(k: &Key) -> usize {
     match k {
         Key::Text(s) => base.saturating_add(s.len()),
         Key::Opaque(o) => base.saturating_add(o.heap_bytes()),
+        Key::Variant(_) => base.saturating_add(k.heap_bytes()),
         _ => base,
     }
 }

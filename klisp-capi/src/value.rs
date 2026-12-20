@@ -115,13 +115,7 @@ pub(crate) fn wrong_kind(expected: &str, found: &Value) -> klisp_error {
 }
 
 pub(crate) fn key_value(key: &Key) -> Value {
-    match key {
-        Key::Int(n) => Value::Int(*n),
-        Key::Bool(b) => Value::Bool(*b),
-        Key::Char(c) => Value::Char(*c),
-        Key::Text(text) => Value::Text(text.clone()),
-        Key::Opaque(opaque) => Value::Opaque(opaque.clone()),
-    }
+    key.to_value()
 }
 
 /// Borrows the value behind a handle.

@@ -3,7 +3,7 @@
 //! alternate (`{:#?}`) forms.
 
 use super::CommandType;
-use crate::signature::{debug_boundary_into, BoundaryType, KeyType};
+use crate::signature::{debug_boundary_into, debug_key_type_into, BoundaryType, KeyType};
 use crate::traverse::{DebugOut, Event, Traversal};
 use std::collections::btree_map::Iter as BTreeIter;
 use std::collections::BTreeMap;
@@ -198,6 +198,7 @@ enum DebugNode<'a> {
 
 enum Shape<'a> {
     Boundary(&'a BoundaryType),
+    Key(&'a KeyType),
     Str(&'a str),
     Fields {
         name: &'static str,
@@ -232,12 +233,7 @@ impl<'a> DebugNode<'a> {
     fn shape(self) -> Shape<'a> {
         match self {
             DebugNode::Boundary(b) => Shape::Boundary(b),
-            DebugNode::Key(k) => match k {
-                KeyType::Int => unit("Int"),
-                KeyType::Bool => unit("Bool"),
-                KeyType::Text => unit("Text"),
-                KeyType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
-            },
+            DebugNode::Key(k) => Shape::Key(k),
             DebugNode::Str(s) => Shape::Str(s),
             DebugNode::List(items) => Shape::List(items.iter()),
             DebugNode::Fields(fields) => Shape::Map(fields.iter()),
@@ -279,6 +275,7 @@ fn debug_open<'a>(
 ) -> fmt::Result {
     match node.shape() {
         Shape::Boundary(b) => debug_boundary_into(b, out),
+        Shape::Key(k) => debug_key_type_into(k, out),
         Shape::Str(s) => out.flagged(s),
         Shape::Fields { name, nodes } => {
             out.text(name)?;

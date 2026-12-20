@@ -4,7 +4,7 @@
 //! `Debug` writes exactly what `#[derive(Debug)]` wrote, in plain and
 //! alternate (`{:#?}`) form, and passes the caller's flags to every leaf.
 
-use super::{write_char, Child, Children, Key, ListVal, OpaqueVal, Value, VariantVal};
+use super::{write_char, Child, Children, Key, ListVal, OpaqueVal, Value, VariantKey, VariantVal};
 use super::{Pipe, PipeHead, PipeStage, PipeVal, StageChain};
 use crate::traverse::{DebugOut, Event, Traversal};
 use imbl::{OrdMap, OrdSet};
@@ -170,6 +170,18 @@ impl fmt::Debug for VariantVal {
     }
 }
 
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug(Node::Key(self), f)
+    }
+}
+
+impl fmt::Debug for VariantKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        debug(Node::VariantKey(self), f)
+    }
+}
+
 /// Shows the head without its inputs, so a pipe over shared inputs prints in
 /// size linear in its own stages, never in its expanded size.
 impl fmt::Debug for PipeVal {
@@ -201,6 +213,8 @@ enum Node<'a> {
     Fields(&'a BTreeMap<Arc<str>, Value>),
     Keys(&'a OrdSet<Key>),
     Key(&'a Key),
+    VariantKey(&'a VariantKey),
+    KeyPayload(&'a Option<Key>),
     Shared(&'a Option<Arc<Value>>),
     Payload(&'a Option<Value>),
     Variant(&'a VariantVal),
@@ -219,6 +233,7 @@ enum Leaf<'a> {
     Bool(bool),
     Char(char),
     Usize(usize),
+    U32(u32),
     Str(&'a Arc<str>),
     Opaque(&'a OpaqueVal),
     Func(&'a super::Func),
@@ -235,7 +250,7 @@ enum Shape<'a> {
     Fields {
         name: &'static str,
         labels: &'static [&'static str],
-        nodes: [Option<Node<'a>>; 3],
+        nodes: [Option<Node<'a>>; 4],
     },
     Items(Brackets, Items<'a>),
 }
@@ -311,7 +326,7 @@ fn fields<'a>(
     labels: &'static [&'static str],
     nodes: &[Node<'a>],
 ) -> Shape<'a> {
-    let mut slots = [None; 3];
+    let mut slots = [None; 4];
     for (slot, node) in slots.iter_mut().zip(nodes) {
         *slot = Some(*node);
     }
@@ -352,6 +367,21 @@ impl<'a> Node<'a> {
                 Key::Char(c) => leaf("Char", Leaf::Char(*c)),
                 Key::Text(s) => leaf("Text", Leaf::Str(s)),
                 Key::Opaque(o) => leaf("Opaque", Leaf::Opaque(o)),
+                Key::Variant(v) => tuple("Variant", Node::VariantKey(v)),
+            },
+            Node::VariantKey(variant) => fields(
+                "VariantKey",
+                &["enum_name", "tag", "ordinal", "payload"],
+                &[
+                    Node::Leaf(Leaf::Str(&variant.enum_name)),
+                    Node::Leaf(Leaf::Str(&variant.tag)),
+                    Node::Leaf(Leaf::U32(variant.ordinal)),
+                    Node::KeyPayload(&variant.payload),
+                ],
+            ),
+            Node::KeyPayload(option) => match option {
+                Some(key) => tuple("Some", Node::Key(key)),
+                None => unit("None"),
             },
             Node::Shared(option) => match option {
                 Some(value) => tuple("Some", Node::Value(value)),
@@ -363,10 +393,11 @@ impl<'a> Node<'a> {
             },
             Node::Variant(variant) => fields(
                 "VariantVal",
-                &["enum_name", "tag", "payload"],
+                &["enum_name", "tag", "ordinal", "payload"],
                 &[
                     Node::Leaf(Leaf::Str(&variant.enum_name)),
                     Node::Leaf(Leaf::Str(&variant.tag)),
+                    Node::Leaf(Leaf::U32(variant.ordinal)),
                     Node::Payload(&variant.payload),
                 ],
             ),
@@ -498,6 +529,7 @@ fn write_leaf(out: &mut DebugOut<'_, '_>, leaf: Leaf<'_>) -> fmt::Result {
         Leaf::Bool(b) => return out.flagged(&b),
         Leaf::Char(c) => return out.flagged(&c),
         Leaf::Usize(n) => return out.flagged(&n),
+        Leaf::U32(n) => return out.flagged(&n),
         Leaf::Str(s) => return out.flagged(&**s),
         Leaf::Opaque(opaque) => return out.flagged(opaque),
         Leaf::Func(func) => format!("{func:?}"),

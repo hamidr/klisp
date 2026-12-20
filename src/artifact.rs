@@ -280,14 +280,56 @@ fn write_opaque_type_spec(out: &mut String, spec: &OpaqueTypeSpec) {
 }
 
 fn write_key_type(out: &mut String, key: &KeyType) {
-    match key {
-        KeyType::Int | KeyType::Bool | KeyType::Text => {
-            write_str(out, key.name());
-        }
-        KeyType::Opaque(name) => {
-            out.push_str("[\"opaque\" ");
-            write_str(out, name);
-            out.push(']');
+    enum Task<'a> {
+        Key(&'a KeyType),
+        Lit(&'static str),
+        Variant(&'a str, Option<&'a KeyType>, bool),
+    }
+    let mut stack = vec![Task::Key(key)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Lit(s) => out.push_str(s),
+            Task::Variant(tag, payload, needs_space) => {
+                if needs_space {
+                    out.push(' ');
+                }
+                out.push('[');
+                write_str(out, tag);
+                out.push(' ');
+                match payload {
+                    Some(k) => {
+                        stack.push(Task::Lit("]"));
+                        stack.push(Task::Key(k));
+                    }
+                    None => out.push_str("nil]"),
+                }
+            }
+            Task::Key(k) => match k {
+                KeyType::Int | KeyType::Bool | KeyType::Text => {
+                    write_str(out, k.name());
+                }
+                KeyType::Opaque(name) => {
+                    out.push_str("[\"opaque\" ");
+                    write_str(out, name);
+                    out.push(']');
+                }
+                KeyType::ScriptOpaque { name, inner } => {
+                    out.push_str("[\"script_opaque\" ");
+                    write_str(out, name);
+                    out.push(' ');
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Key(inner));
+                }
+                KeyType::Enum { name, variants } => {
+                    out.push_str("[\"enum\" ");
+                    write_str(out, name);
+                    out.push_str(" [");
+                    stack.push(Task::Lit("]]"));
+                    for (i, (tag, payload)) in variants.iter().enumerate().rev() {
+                        stack.push(Task::Variant(tag, payload.as_ref(), i > 0));
+                    }
+                }
+            },
         }
     }
 }
@@ -338,6 +380,13 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                     out.push_str("[\"opaque\" ");
                     write_str(out, name);
                     out.push(']');
+                }
+                BoundaryType::ScriptOpaque { name, inner } => {
+                    out.push_str("[\"script_opaque\" ");
+                    write_str(out, name);
+                    out.push(' ');
+                    stack.push(Task::Lit("]"));
+                    stack.push(Task::Type(inner));
                 }
                 BoundaryType::Option(inner) => {
                     out.push_str("[\"option\" ");
