@@ -98,6 +98,7 @@ pub(crate) enum HintNode {
     Bool,
     Char,
     Unit,
+    Bytes,
     Var(StrId),
     Alias(StrId),
     Option(HintId),
@@ -1026,6 +1027,7 @@ impl IrArena {
                 | HintNode::Bool
                 | HintNode::Char
                 | HintNode::Unit
+                | HintNode::Bytes
                 | HintNode::Var(_) => {}
             }
         }
@@ -1044,7 +1046,8 @@ impl IrArena {
                 | HintNode::Float
                 | HintNode::Text
                 | HintNode::Bool
-                | HintNode::Unit => {}
+                | HintNode::Unit
+                | HintNode::Bytes => {}
                 HintNode::Char
                 | HintNode::Var(_)
                 | HintNode::OpenRecord { .. }
@@ -1117,6 +1120,7 @@ impl IrArena {
                 | HintNode::Bool
                 | HintNode::Char
                 | HintNode::Unit
+                | HintNode::Bytes
                 | HintNode::Alias(_) => {}
             }
         }
@@ -1636,6 +1640,7 @@ pub(crate) fn resolve_type_defs_on_arena(
                     HintNode::Bool => vals.push(HintEval::scalar(TypeId::BOOL, true, true, true)),
                     HintNode::Char => vals.push(HintEval::scalar(TypeId::CHAR, false, false, true)),
                     HintNode::Unit => vals.push(HintEval::scalar(TypeId::UNIT, true, false, false)),
+                    HintNode::Bytes => vals.push(HintEval::scalar(TypeId::BYTES, true, true, true)),
                     HintNode::Var(_) => {
                         vals.push(HintEval::scalar(TypeId::UNIT, false, false, false))
                     }
@@ -2063,6 +2068,7 @@ pub(crate) fn resolve_hint_into_arena(
                     HintNode::Bool => vals.push(TypeId::BOOL),
                     HintNode::Char => vals.push(TypeId::CHAR),
                     HintNode::Unit => vals.push(TypeId::UNIT),
+                    HintNode::Bytes => vals.push(TypeId::BYTES),
                     HintNode::Var(_) => {
                         unreachable!("resolve_hint_into_arena expects concrete hint")
                     }
@@ -2369,6 +2375,7 @@ pub(crate) fn format_hint_ir(hint_ir: &IrArena, alias_ir: &IrArena, root: HintId
                     HintNode::Bool => out.push_str("bool"),
                     HintNode::Char => out.push_str("char"),
                     HintNode::Unit => out.push_str("unit"),
+                    HintNode::Bytes => out.push_str("bytes"),
                     HintNode::Var(name_id) => out.push_str(ir.str(name_id)),
                     HintNode::Alias(name_id) => {
                         let name_str = ir.str(name_id);
@@ -2518,7 +2525,7 @@ pub(crate) fn hint_is_key(
     resolved: &ResolvedTypes,
 ) -> bool {
     match ir.hint(hint_id) {
-        HintNode::Int | HintNode::Bool | HintNode::Text => true,
+        HintNode::Int | HintNode::Bool | HintNode::Text | HintNode::Bytes => true,
         HintNode::Alias(name) => alias_ir
             .lookup_str(ir.str(name))
             .is_some_and(|aid| resolved.alias_is_key_type(aid)),

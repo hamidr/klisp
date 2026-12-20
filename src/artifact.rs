@@ -307,7 +307,7 @@ fn write_key_type(out: &mut String, key: &KeyType) {
                 }
             }
             Task::Key(k) => match k {
-                KeyType::Int | KeyType::Bool | KeyType::Text => {
+                KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Bytes => {
                     write_str(out, k.name());
                 }
                 KeyType::Opaque(name) => {
@@ -377,6 +377,7 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
                 BoundaryType::Float => write_str(out, "float"),
                 BoundaryType::Bool => write_str(out, "bool"),
                 BoundaryType::Text => write_str(out, "text"),
+                BoundaryType::Bytes => write_str(out, "bytes"),
                 BoundaryType::Unit => write_str(out, "unit"),
                 BoundaryType::Opaque(name) => {
                     out.push_str("[\"opaque\" ");

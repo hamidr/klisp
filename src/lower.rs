@@ -315,8 +315,8 @@ pub(crate) const SPECIAL_FORMS: &[&str] = &[
 ];
 
 pub(crate) const BUILTIN_TYPE_NAMES: &[&str] = &[
-    "int", "float", "text", "bool", "char", "unit", "option", "list", "tuple", "map", "set", "io",
-    "pipe", "open", "_",
+    "int", "float", "text", "bool", "char", "unit", "bytes", "option", "list", "tuple", "map",
+    "set", "io", "pipe", "open", "_",
 ];
 
 const NO_FN: &str = "expected a function declaration such as (fn [params] body)";
@@ -431,6 +431,7 @@ fn parse_effect_var(name: &Arc<str>, pos: Pos, mode: HintMode<'_>) -> Res<Arc<st
             | "bool"
             | "char"
             | "unit"
+            | "bytes"
             | "_"
             | "option"
             | "list"
@@ -465,6 +466,7 @@ fn lower_symbol_hint(name: &str, pos: Pos, ir: &mut IrArena, mode: HintMode<'_>)
         "bool" => return Ok(ir.push_hint(HintNode::Bool, pos)),
         "char" => return Ok(ir.push_hint(HintNode::Char, pos)),
         "unit" => return Ok(ir.push_hint(HintNode::Unit, pos)),
+        "bytes" => return Ok(ir.push_hint(HintNode::Bytes, pos)),
         "_" => {
             if matches!(
                 mode,
@@ -1808,6 +1810,7 @@ fn copy_hint_between_arenas(src: &IrArena, root: HintId, dst: &mut IrArena) -> H
                     HintNode::Bool => vals.push(dst.push_hint(HintNode::Bool, pos)),
                     HintNode::Char => vals.push(dst.push_hint(HintNode::Char, pos)),
                     HintNode::Unit => vals.push(dst.push_hint(HintNode::Unit, pos)),
+                    HintNode::Bytes => vals.push(dst.push_hint(HintNode::Bytes, pos)),
                     HintNode::Var(s) => {
                         let d = dst.intern_arc_str(src.str_arc(s));
                         vals.push(dst.push_hint(HintNode::Var(d), pos));

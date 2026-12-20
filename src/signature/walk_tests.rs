@@ -278,6 +278,7 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
         Float,
         Bool,
         Text,
+        Bytes,
         Unit,
         Opaque(String),
         ScriptOpaque {
@@ -304,6 +305,7 @@ fn given_boundary_type_of_every_variant_when_debug_and_pretty_debug_formatted_th
             BoundaryType::Float => Mirror::Float,
             BoundaryType::Bool => Mirror::Bool,
             BoundaryType::Text => Mirror::Text,
+            BoundaryType::Bytes => Mirror::Bytes,
             BoundaryType::Unit => Mirror::Unit,
             BoundaryType::Opaque(name) => Mirror::Opaque(name.clone()),
             BoundaryType::ScriptOpaque { name, inner } => Mirror::ScriptOpaque {

@@ -82,6 +82,7 @@ fn display_node<'a>(
             BoundaryType::Float => return f.write_str("float"),
             BoundaryType::Bool => return f.write_str("bool"),
             BoundaryType::Text => return f.write_str("text"),
+            BoundaryType::Bytes => return f.write_str("bytes"),
             BoundaryType::Unit => return f.write_str("unit"),
             BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 return f.write_str(name)
@@ -228,6 +229,7 @@ impl<'a> DebugNode<'a> {
                 KeyType::Int => unit("Int"),
                 KeyType::Bool => unit("Bool"),
                 KeyType::Text => unit("Text"),
+                KeyType::Bytes => unit("Bytes"),
                 KeyType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
                 KeyType::ScriptOpaque { name, inner } => Shape::Fields {
                     name: "ScriptOpaque",
@@ -257,6 +259,7 @@ impl<'a> DebugNode<'a> {
                 BoundaryType::Float => unit("Float"),
                 BoundaryType::Bool => unit("Bool"),
                 BoundaryType::Text => unit("Text"),
+                BoundaryType::Bytes => unit("Bytes"),
                 BoundaryType::Unit => unit("Unit"),
                 BoundaryType::Opaque(name) => tuple1("Opaque", DebugNode::Str(name)),
                 BoundaryType::ScriptOpaque { name, inner } => Shape::Fields {

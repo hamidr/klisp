@@ -1368,6 +1368,7 @@ impl Checker<'_, '_, '_> {
                 | TypeNode::Int
                 | TypeNode::Float
                 | TypeNode::Text
+                | TypeNode::Bytes
                 | TypeNode::Char
                 | TypeNode::Bool,
             ) => (true, String::new()),
@@ -1410,7 +1411,12 @@ impl Checker<'_, '_, '_> {
             ),
             (
                 Want::Key(_),
-                TypeNode::Var(_) | TypeNode::Int | TypeNode::Text | TypeNode::Bool | TypeNode::Char,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Text
+                | TypeNode::Bytes
+                | TypeNode::Bool
+                | TypeNode::Char,
             ) => (true, String::new()),
             (Want::Key(what), TypeNode::Opaque(name)) => {
                 let name_str = self.infer.arena.name(name);
@@ -2065,7 +2071,12 @@ impl Checker<'_, '_, '_> {
             ),
             (
                 Want::Ord,
-                TypeNode::Int | TypeNode::Float | TypeNode::Text | TypeNode::Char | TypeNode::Bool,
+                TypeNode::Int
+                | TypeNode::Float
+                | TypeNode::Text
+                | TypeNode::Bytes
+                | TypeNode::Char
+                | TypeNode::Bool,
             ) => (true, String::new()),
             (Want::Ord, TypeNode::Opaque(name)) => {
                 let name_str = self.infer.arena.name(name);
@@ -2106,7 +2117,12 @@ impl Checker<'_, '_, '_> {
             ),
             (
                 Want::Key(_),
-                TypeNode::Var(_) | TypeNode::Int | TypeNode::Text | TypeNode::Bool | TypeNode::Char,
+                TypeNode::Var(_)
+                | TypeNode::Int
+                | TypeNode::Text
+                | TypeNode::Bytes
+                | TypeNode::Bool
+                | TypeNode::Char,
             ) => (true, String::new()),
             (Want::Key(what), TypeNode::Opaque(name)) => {
                 let name_str = self.infer.arena.name(name);

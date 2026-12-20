@@ -19,6 +19,7 @@ pub enum KeyType {
     Int,
     Bool,
     Text,
+    Bytes,
     Opaque(String),
     ScriptOpaque {
         name: String,
@@ -112,7 +113,9 @@ impl KeyType {
         match self {
             KeyType::ScriptOpaque { .. } => true,
             KeyType::Enum { variants, .. } => !variants.is_empty(),
-            KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Opaque(_) => false,
+            KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Bytes | KeyType::Opaque(_) => {
+                false
+            }
         }
     }
 
@@ -122,9 +125,10 @@ impl KeyType {
             KeyType::Int => 0,
             KeyType::Bool => 1,
             KeyType::Text => 2,
-            KeyType::Opaque(_) => 3,
-            KeyType::ScriptOpaque { .. } => 4,
-            KeyType::Enum { .. } => 5,
+            KeyType::Bytes => 3,
+            KeyType::Opaque(_) => 4,
+            KeyType::ScriptOpaque { .. } => 5,
+            KeyType::Enum { .. } => 6,
         }
     }
 
@@ -155,6 +159,7 @@ impl KeyType {
             KeyType::Int => "int",
             KeyType::Bool => "bool",
             KeyType::Text => "text",
+            KeyType::Bytes => "bytes",
             KeyType::Opaque(name)
             | KeyType::ScriptOpaque { name, .. }
             | KeyType::Enum { name, .. } => name.as_str(),
@@ -174,7 +179,7 @@ impl KeyType {
                 Event::Exit(never) => match never {},
             };
             match cur {
-                KeyType::Int | KeyType::Bool | KeyType::Text => {}
+                KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Bytes => {}
                 KeyType::Opaque(name) => match lookup(name) {
                     None => return Err(format!("references unregistered opaque type `{name}`")),
                     Some(false) => {
@@ -194,6 +199,7 @@ impl KeyType {
             KeyType::Int => TypeId::INT,
             KeyType::Bool => TypeId::BOOL,
             KeyType::Text => TypeId::TEXT,
+            KeyType::Bytes => TypeId::BYTES,
             KeyType::Opaque(name) | KeyType::ScriptOpaque { name, .. } => {
                 let name_id = arena.intern_name(name.as_str());
                 arena.intern_opaque(name_id)
@@ -218,6 +224,7 @@ impl KeyType {
                     KeyType::Int => built.push(TypeId::INT),
                     KeyType::Bool => built.push(TypeId::BOOL),
                     KeyType::Text => built.push(TypeId::TEXT),
+                    KeyType::Bytes => built.push(TypeId::BYTES),
                     KeyType::Opaque(name) | KeyType::ScriptOpaque { name, .. } => {
                         let name_id = arena.intern_name(name.as_str());
                         built.push(arena.intern_opaque(name_id));
@@ -268,6 +275,7 @@ impl KeyType {
             TypeNode::Int => return Ok(KeyType::Int),
             TypeNode::Bool => return Ok(KeyType::Bool),
             TypeNode::Text => return Ok(KeyType::Text),
+            TypeNode::Bytes => return Ok(KeyType::Bytes),
             TypeNode::Opaque(name) => {
                 let name_str = arena.name(name);
                 if !aliases.is_some_and(|a| a.is_script_opaque(name_str)) {
@@ -310,6 +318,7 @@ impl KeyType {
                         TypeNode::Int => built.push(KeyType::Int),
                         TypeNode::Bool => built.push(KeyType::Bool),
                         TypeNode::Text => built.push(KeyType::Text),
+                        TypeNode::Bytes => built.push(KeyType::Bytes),
                         TypeNode::Opaque(name) => {
                             let name_str = cur_arena.name(name);
                             if let Some(a) = aliases.filter(|a| a.is_script_opaque(name_str)) {
@@ -389,7 +398,8 @@ impl KeyType {
             match (ty, k) {
                 (KeyType::Int, Key::Int(_))
                 | (KeyType::Bool, Key::Bool(_))
-                | (KeyType::Text, Key::Text(_)) => return true,
+                | (KeyType::Text, Key::Text(_))
+                | (KeyType::Bytes, Key::Bytes(_)) => return true,
                 (KeyType::Opaque(name), Key::Opaque(o)) => return o.tag() == name.as_str(),
                 (KeyType::ScriptOpaque { name, inner }, Key::Variant(v)) => {
                     if name != v.enum_name.as_ref() || name != v.tag.as_ref() {
@@ -435,6 +445,7 @@ impl Clone for KeyType {
             KeyType::Int => KeyType::Int,
             KeyType::Bool => KeyType::Bool,
             KeyType::Text => KeyType::Text,
+            KeyType::Bytes => KeyType::Bytes,
             KeyType::Opaque(name) => KeyType::Opaque(name.clone()),
             _ => self.clone_compound(),
         }
@@ -453,6 +464,7 @@ impl KeyType {
                     KeyType::Int => built.push(KeyType::Int),
                     KeyType::Bool => built.push(KeyType::Bool),
                     KeyType::Text => built.push(KeyType::Text),
+                    KeyType::Bytes => built.push(KeyType::Bytes),
                     KeyType::Opaque(name) => built.push(KeyType::Opaque(name.clone())),
                     KeyType::ScriptOpaque { name, inner } => {
                         walk.exit(KeyTypeCloneExit::ScriptOpaque(name.clone()));
@@ -521,12 +533,17 @@ impl Ord for KeyType {
         match (self, other) {
             (KeyType::Int, KeyType::Int)
             | (KeyType::Bool, KeyType::Bool)
-            | (KeyType::Text, KeyType::Text) => Ordering::Equal,
+            | (KeyType::Text, KeyType::Text)
+            | (KeyType::Bytes, KeyType::Bytes) => Ordering::Equal,
             (KeyType::Opaque(x), KeyType::Opaque(y)) => x.cmp(y),
-            (KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Opaque(_), _)
-            | (_, KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Opaque(_)) => {
-                self.discriminant().cmp(&other.discriminant())
-            }
+            (
+                KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Bytes | KeyType::Opaque(_),
+                _,
+            )
+            | (
+                _,
+                KeyType::Int | KeyType::Bool | KeyType::Text | KeyType::Bytes | KeyType::Opaque(_),
+            ) => self.discriminant().cmp(&other.discriminant()),
             _ => self.cmp_compound(other),
         }
     }
@@ -549,7 +566,8 @@ impl KeyType {
                 CmpFrame::Pair(a, b) => match (a, b) {
                     (KeyType::Int, KeyType::Int)
                     | (KeyType::Bool, KeyType::Bool)
-                    | (KeyType::Text, KeyType::Text) => {}
+                    | (KeyType::Text, KeyType::Text)
+                    | (KeyType::Bytes, KeyType::Bytes) => {}
                     (KeyType::Opaque(x), KeyType::Opaque(y)) => {
                         let ord = x.cmp(y);
                         if ord != Ordering::Equal {
@@ -626,6 +644,8 @@ pub enum BoundaryType {
     Float,
     Bool,
     Text,
+    /// Immutable raw byte buffer (`bytes` type, `^bytes` hint).
+    Bytes,
     /// Zero-payload `unit` type (`unit` literal, `^unit` hint).
     Unit,
     /// Host-registered nominal bytes-backed opaque type.
@@ -767,6 +787,7 @@ impl BoundaryType {
             | BoundaryType::Float
             | BoundaryType::Bool
             | BoundaryType::Text
+            | BoundaryType::Bytes
             | BoundaryType::Unit
             | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
@@ -833,6 +854,7 @@ impl Clone for BoundaryType {
             BoundaryType::Float => BoundaryType::Float,
             BoundaryType::Bool => BoundaryType::Bool,
             BoundaryType::Text => BoundaryType::Text,
+            BoundaryType::Bytes => BoundaryType::Bytes,
             BoundaryType::Unit => BoundaryType::Unit,
             BoundaryType::Opaque(name) => BoundaryType::Opaque(name.clone()),
             BoundaryType::Set(k) => BoundaryType::Set(k.clone()),
@@ -854,6 +876,7 @@ impl BoundaryType {
                     BoundaryType::Float => built.push(BoundaryType::Float),
                     BoundaryType::Bool => built.push(BoundaryType::Bool),
                     BoundaryType::Text => built.push(BoundaryType::Text),
+                    BoundaryType::Bytes => built.push(BoundaryType::Bytes),
                     BoundaryType::Unit => built.push(BoundaryType::Unit),
                     BoundaryType::Opaque(name) => built.push(BoundaryType::Opaque(name.clone())),
                     BoundaryType::ScriptOpaque { name, inner } => {
@@ -967,6 +990,7 @@ impl PartialEq for BoundaryType {
             | (BoundaryType::Float, BoundaryType::Float)
             | (BoundaryType::Bool, BoundaryType::Bool)
             | (BoundaryType::Text, BoundaryType::Text)
+            | (BoundaryType::Bytes, BoundaryType::Bytes)
             | (BoundaryType::Unit, BoundaryType::Unit) => true,
             (BoundaryType::Opaque(x), BoundaryType::Opaque(y)) => x == y,
             (BoundaryType::Set(x), BoundaryType::Set(y)) => x == y,
@@ -975,6 +999,7 @@ impl PartialEq for BoundaryType {
                 | BoundaryType::Float
                 | BoundaryType::Bool
                 | BoundaryType::Text
+                | BoundaryType::Bytes
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_),
@@ -1000,6 +1025,7 @@ impl BoundaryType {
                 | (BoundaryType::Float, BoundaryType::Float)
                 | (BoundaryType::Bool, BoundaryType::Bool)
                 | (BoundaryType::Text, BoundaryType::Text)
+                | (BoundaryType::Bytes, BoundaryType::Bytes)
                 | (BoundaryType::Unit, BoundaryType::Unit) => {}
                 (BoundaryType::Opaque(x), BoundaryType::Opaque(y)) => {
                     if x != y {
@@ -1347,6 +1373,7 @@ impl BoundaryType {
                 | BoundaryType::Float
                 | BoundaryType::Bool
                 | BoundaryType::Text
+                | BoundaryType::Bytes
                 | BoundaryType::Unit => {}
                 BoundaryType::Opaque(name) => {
                     if lookup(name).is_none() {
@@ -1380,6 +1407,7 @@ impl BoundaryType {
             | BoundaryType::Float
             | BoundaryType::Bool
             | BoundaryType::Text
+            | BoundaryType::Bytes
             | BoundaryType::Unit
             | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
@@ -1402,6 +1430,7 @@ impl BoundaryType {
                 | BoundaryType::Float
                 | BoundaryType::Bool
                 | BoundaryType::Text
+                | BoundaryType::Bytes
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
@@ -1429,6 +1458,7 @@ impl BoundaryType {
             | BoundaryType::Float
             | BoundaryType::Bool
             | BoundaryType::Text
+            | BoundaryType::Bytes
             | BoundaryType::Unit
             | BoundaryType::Opaque(_)
             | BoundaryType::Set(_) => false,
@@ -1451,6 +1481,7 @@ impl BoundaryType {
                 | BoundaryType::Float
                 | BoundaryType::Bool
                 | BoundaryType::Text
+                | BoundaryType::Bytes
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_)
                 | BoundaryType::Set(_) => {}
@@ -1478,6 +1509,7 @@ impl BoundaryType {
             | (BoundaryType::Float, Value::Float(_))
             | (BoundaryType::Bool, Value::Bool(_))
             | (BoundaryType::Text, Value::Text(_))
+            | (BoundaryType::Bytes, Value::Bytes(_))
             | (BoundaryType::Unit, Value::Unit)
             | (BoundaryType::Option(_), Value::Option(None)) => true,
             (BoundaryType::Opaque(name), Value::Opaque(o)) => o.tag() == name.as_str(),
@@ -1487,6 +1519,7 @@ impl BoundaryType {
                 | BoundaryType::Float
                 | BoundaryType::Bool
                 | BoundaryType::Text
+                | BoundaryType::Bytes
                 | BoundaryType::Unit
                 | BoundaryType::Opaque(_),
                 _,
@@ -1509,6 +1542,7 @@ impl BoundaryType {
                 | (BoundaryType::Float, Value::Float(_))
                 | (BoundaryType::Bool, Value::Bool(_))
                 | (BoundaryType::Text, Value::Text(_))
+                | (BoundaryType::Bytes, Value::Bytes(_))
                 | (BoundaryType::Unit, Value::Unit)
                 | (BoundaryType::Option(_), Value::Option(None)) => {}
                 (BoundaryType::Opaque(name), Value::Opaque(o)) => {
@@ -1598,6 +1632,7 @@ impl BoundaryType {
             BoundaryType::Float => TypeId::FLOAT,
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
+            BoundaryType::Bytes => TypeId::BYTES,
             BoundaryType::Unit => TypeId::UNIT,
             BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 let name_id = arena.intern_name(name.as_str());
@@ -1636,6 +1671,7 @@ impl BoundaryType {
                     BoundaryType::Float => built.push(TypeId::FLOAT),
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
+                    BoundaryType::Bytes => built.push(TypeId::BYTES),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
                     BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                         let name_id = arena.intern_name(name.as_str());
@@ -1742,6 +1778,7 @@ impl BoundaryType {
             BoundaryType::Float => TypeId::FLOAT,
             BoundaryType::Bool => TypeId::BOOL,
             BoundaryType::Text => TypeId::TEXT,
+            BoundaryType::Bytes => TypeId::BYTES,
             BoundaryType::Unit => TypeId::UNIT,
             BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                 let name_id = infer.arena.intern_name(name.as_str());
@@ -1781,6 +1818,7 @@ impl BoundaryType {
                     BoundaryType::Float => built.push(TypeId::FLOAT),
                     BoundaryType::Bool => built.push(TypeId::BOOL),
                     BoundaryType::Text => built.push(TypeId::TEXT),
+                    BoundaryType::Bytes => built.push(TypeId::BYTES),
                     BoundaryType::Unit => built.push(TypeId::UNIT),
                     BoundaryType::Opaque(name) | BoundaryType::ScriptOpaque { name, .. } => {
                         let name_id = infer.arena.intern_name(name.as_str());
@@ -1913,6 +1951,7 @@ impl BoundaryType {
             TypeNode::Float => return Ok(BoundaryType::Float),
             TypeNode::Bool => return Ok(BoundaryType::Bool),
             TypeNode::Text => return Ok(BoundaryType::Text),
+            TypeNode::Bytes => return Ok(BoundaryType::Bytes),
             TypeNode::Unit => return Ok(BoundaryType::Unit),
             TypeNode::Opaque(name) => {
                 let name_str = arena.name(name);
@@ -1966,6 +2005,7 @@ impl BoundaryType {
                         TypeNode::Float => built.push(BoundaryType::Float),
                         TypeNode::Bool => built.push(BoundaryType::Bool),
                         TypeNode::Text => built.push(BoundaryType::Text),
+                        TypeNode::Bytes => built.push(BoundaryType::Bytes),
                         TypeNode::Unit => built.push(BoundaryType::Unit),
                         TypeNode::Opaque(name) => {
                             let name_str = cur_arena.name(name);
@@ -3143,5 +3183,73 @@ mod tests {
         )));
         assert!(!email_bt.matches_value(&Value::variant("Email", "Email", None)));
         assert!(!email_bt.matches_value(&Value::variant("Email", "Email", Some(Value::Int(1)))));
+    }
+
+    #[test]
+    fn given_bytes_type_when_declared_compared_keyed_and_checked_for_collisions_then_rules_hold() {
+        use super::{BoundaryType, KeyType};
+        use crate::{
+            declare, declare_with, CommandSig, CommandType, Dialect, Key, Limits, OpaqueTypeSpec,
+            DEFAULT_FUEL,
+        };
+
+        assert_eq!(BoundaryType::Bytes.to_string(), "bytes");
+        assert_eq!(KeyType::Bytes.name(), "bytes");
+        assert_eq!(KeyType::Bytes.to_string(), "bytes");
+        assert!(BoundaryType::Bytes.matches_value(&Value::bytes([1u8, 2])));
+        assert!(!BoundaryType::Bytes.matches_value(&Value::text("ab")));
+        assert!(KeyType::Bytes.matches_key(&Key::Bytes(std::sync::Arc::from([1u8, 2]))));
+        assert!(!KeyType::Bytes.matches_key(&Key::Int(1)));
+
+        let mut arena = crate::types::TypeArena::new();
+        let tid = KeyType::Bytes.to_type_id(&mut arena);
+        assert_eq!(tid, crate::types::TypeId::BYTES);
+        assert_eq!(KeyType::from_type_id(&arena, None, tid), Ok(KeyType::Bytes));
+
+        let f_ord = declare("cmp_bytes", "(fn [^bytes a ^bytes b] (< a b))").expect("cmp_bytes");
+        assert_eq!(f_ord.signature().to_string(), "(bytes, bytes) -> bool");
+        let limits = Limits::unbounded(DEFAULT_FUEL);
+        let out = f_ord.call(&[Value::bytes([1u8, 2]), Value::bytes([1u8, 3])], &limits);
+        assert_eq!(out.result, Ok(Value::Bool(true)));
+
+        let f_map = declare(
+            "map_bytes",
+            "(fn [^bytes k ^(map bytes int) m] (get m k))",
+        )
+        .expect("map_bytes");
+        assert_eq!(
+            f_map.signature().to_string(),
+            "(bytes, (map bytes int)) -> int?"
+        );
+
+        let dialect = Dialect::new().pure_fn(
+            CommandSig::new(
+                "echo-bytes",
+                vec![CommandType::Scalar(BoundaryType::Bytes)],
+                CommandType::Scalar(BoundaryType::Bytes),
+            ),
+            |args: &[Value], _ctx: &mut crate::HostCallContext<'_>| Ok(args[0].clone()),
+        );
+        let f_host = declare_with(&dialect, "id_b", "(fn [b] (echo-bytes b))").expect("id_b");
+        assert_eq!(f_host.signature().to_string(), "(bytes) -> bytes");
+        assert_eq!(
+            f_host.call(&[Value::bytes([9u8, 8])], &limits).result,
+            Ok(Value::bytes([9u8, 8]))
+        );
+
+        let bad_opaque = Dialect::new().opaque_type(OpaqueTypeSpec::new("bytes"));
+        assert!(declare_with(&bad_opaque, "f", "(fn [x] (+ x 1))").is_err());
+
+        #[cfg(feature = "modules")]
+        {
+            assert!(crate::declare_module("(deftype bytes int)\n(defn f [x] x)").is_err());
+            assert!(crate::declare_module("(defdata bytes (B))\n(defn f [x] x)").is_err());
+            let m = crate::declare_module(
+                "(defsig eq-b [bytes bytes] -> bool)\n(defn eq-b [a b] (= a b))",
+            )
+            .expect("defsig bytes");
+            let eq_b = m.get("eq-b").expect("eq-b exported");
+            assert_eq!(eq_b.signature().to_string(), "(bytes, bytes) -> bool");
+        }
     }
 }

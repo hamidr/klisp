@@ -169,6 +169,7 @@ fn eval_sig_tasks(
                 HintNode::Bool => ty_vals.push(TypeId::BOOL),
                 HintNode::Char => ty_vals.push(TypeId::CHAR),
                 HintNode::Unit => ty_vals.push(TypeId::UNIT),
+                HintNode::Bytes => ty_vals.push(TypeId::BYTES),
                 HintNode::Var(name) => {
                     let ty = mode.resolve_var(ir, infer, name);
                     ty_vals.push(ty);

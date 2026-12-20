@@ -220,6 +220,7 @@ pub(crate) enum Type {
     Text,
     Char,
     Unit,
+    Bytes,
     Opaque(String),
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
@@ -315,6 +316,7 @@ fn format_owned_tasks(initial: OwnedFmtTask<'_>) -> String {
                 Type::Text => bufs.last_mut().expect("buf").push_str("text"),
                 Type::Char => bufs.last_mut().expect("buf").push_str("char"),
                 Type::Unit => bufs.last_mut().expect("buf").push_str("unit"),
+                Type::Bytes => bufs.last_mut().expect("buf").push_str("bytes"),
                 Type::Opaque(name) => bufs.last_mut().expect("buf").push_str(name),
                 Type::List(t) => {
                     stack.push(OwnedFmtTask::Str(")"));
@@ -457,6 +459,7 @@ impl TypeId {
     pub(crate) const TEXT: TypeId = TypeId(3);
     pub(crate) const CHAR: TypeId = TypeId(4);
     pub(crate) const UNIT: TypeId = TypeId(5);
+    pub(crate) const BYTES: TypeId = TypeId(6);
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -477,6 +480,7 @@ pub(crate) enum TypeNode {
     Text,
     Char,
     Unit,
+    Bytes,
     Opaque(NameId),
     Var(u32),
     Skolem(u32, NameId),
@@ -642,6 +646,7 @@ impl TypeArena {
             TypeNode::Text,
             TypeNode::Char,
             TypeNode::Unit,
+            TypeNode::Bytes,
         ]);
         TypeArena {
             nodes,
@@ -891,6 +896,7 @@ impl TypeArena {
             TypeNode::Text => 3,
             TypeNode::Char => 4,
             TypeNode::Unit => 5,
+            TypeNode::Bytes => 6,
             TypeNode::Opaque(name) => fx_mix(9, u64::from(name.0)),
             TypeNode::Var(v) => fx_mix(10, u64::from(v)),
             TypeNode::Skolem(id, name) => fx_mix(fx_mix(11, u64::from(id)), u64::from(name.0)),
@@ -1333,18 +1339,19 @@ impl TypeArena {
                 TypeNode::Text => 3,
                 TypeNode::Char => 4,
                 TypeNode::Unit => 5,
-                TypeNode::Opaque(_) => 6,
-                TypeNode::Var(_) => 7,
-                TypeNode::Skolem(_, _) => 8,
-                TypeNode::List(_) => 9,
-                TypeNode::Set(_) => 10,
-                TypeNode::Option(_) => 11,
-                TypeNode::Map(_, _) => 12,
-                TypeNode::Tuple { .. } => 13,
-                TypeNode::Record { .. } => 14,
-                TypeNode::Enum { .. } => 15,
-                TypeNode::Pipe(_, _) => 16,
-                TypeNode::Fn { .. } => 17,
+                TypeNode::Bytes => 6,
+                TypeNode::Opaque(_) => 7,
+                TypeNode::Var(_) => 8,
+                TypeNode::Skolem(_, _) => 9,
+                TypeNode::List(_) => 10,
+                TypeNode::Set(_) => 11,
+                TypeNode::Option(_) => 12,
+                TypeNode::Map(_, _) => 13,
+                TypeNode::Tuple { .. } => 14,
+                TypeNode::Record { .. } => 15,
+                TypeNode::Enum { .. } => 16,
+                TypeNode::Pipe(_, _) => 17,
+                TypeNode::Fn { .. } => 18,
             }
         }
 
@@ -1585,6 +1592,7 @@ impl TypeArena {
                     Type::Text => results.push(TypeId::TEXT),
                     Type::Char => results.push(TypeId::CHAR),
                     Type::Unit => results.push(TypeId::UNIT),
+                    Type::Bytes => results.push(TypeId::BYTES),
                     Type::Opaque(name) => {
                         let nid = self.intern_name(name);
                         results.push(self.intern_opaque(nid));
@@ -1800,6 +1808,7 @@ impl TypeArena {
                     TypeNode::Text => results.push(Type::Text),
                     TypeNode::Char => results.push(Type::Char),
                     TypeNode::Unit => results.push(Type::Unit),
+                    TypeNode::Bytes => results.push(Type::Bytes),
                     TypeNode::Opaque(name) => {
                         results.push(Type::Opaque(self.name(name).to_string()));
                     }
@@ -2085,6 +2094,10 @@ impl TypeArena {
                         bufs.last_mut().expect("buf").push_str("unit");
                         total_len += 4;
                     }
+                    TypeNode::Bytes => {
+                        bufs.last_mut().expect("buf").push_str("bytes");
+                        total_len += 5;
+                    }
                     TypeNode::Opaque(name) => {
                         let s = self.name(name);
                         bufs.last_mut().expect("buf").push_str(s);
@@ -2264,7 +2277,8 @@ impl TypeArena {
                 | TypeNode::Bool
                 | TypeNode::Text
                 | TypeNode::Char
-                | TypeNode::Unit => {}
+                | TypeNode::Unit
+                | TypeNode::Bytes => {}
             }
         }
     }
@@ -2331,7 +2345,8 @@ impl TypeArena {
                 | TypeNode::Bool
                 | TypeNode::Text
                 | TypeNode::Char
-                | TypeNode::Unit => {}
+                | TypeNode::Unit
+                | TypeNode::Bytes => {}
             }
         }
     }
@@ -2392,6 +2407,7 @@ impl TypeArena {
                 | TypeNode::Text
                 | TypeNode::Char
                 | TypeNode::Unit
+                | TypeNode::Bytes
                 | TypeNode::Opaque(_) => {}
             }
         }
@@ -2446,7 +2462,8 @@ impl TypeArena {
                 | TypeNode::Bool
                 | TypeNode::Text
                 | TypeNode::Char
-                | TypeNode::Unit => {}
+                | TypeNode::Unit
+                | TypeNode::Bytes => {}
             }
         }
         false
@@ -2513,6 +2530,7 @@ impl TypeArena {
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Unit
+                        | TypeNode::Bytes
                         | TypeNode::Opaque(_) => results.push(id),
                         TypeNode::Skolem(..) => results.push(id),
                         TypeNode::Var(v) => {
@@ -2782,6 +2800,7 @@ impl TypeArena {
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Unit
+                        | TypeNode::Bytes
                         | TypeNode::Opaque(_)
                         | TypeNode::Var(_) => {
                             memo[id.0 as usize] = 1;
@@ -3021,7 +3040,13 @@ pub(crate) fn free_vars(t: &Type, out: &mut BTreeSet<u32>) {
                 }
             }
             Type::Skolem(..) | Type::Opaque(_) => {}
-            Type::Int | Type::Float | Type::Bool | Type::Text | Type::Char | Type::Unit => {}
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Text
+            | Type::Char
+            | Type::Unit
+            | Type::Bytes => {}
         }
     }
 }
@@ -3081,7 +3106,8 @@ pub(crate) fn free_effect_vars(t: &Type, out: &mut BTreeSet<u32>) {
             | Type::Bool
             | Type::Text
             | Type::Char
-            | Type::Unit => {}
+            | Type::Unit
+            | Type::Bytes => {}
         }
     }
 }
@@ -3128,6 +3154,7 @@ pub(crate) fn substitute_vars_and_effects(
                 Type::Text => results.push(Type::Text),
                 Type::Char => results.push(Type::Char),
                 Type::Unit => results.push(Type::Unit),
+                Type::Bytes => results.push(Type::Bytes),
                 Type::Opaque(name) => results.push(Type::Opaque(name.clone())),
                 Type::List(e) => {
                     stack.push(Frame::BuildList);
@@ -3992,6 +4019,7 @@ impl Infer {
                 | TypeNode::Text
                 | TypeNode::Char
                 | TypeNode::Unit
+                | TypeNode::Bytes
                 | TypeNode::Opaque(_) => {}
             }
         }
@@ -4051,6 +4079,7 @@ impl Infer {
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Unit
+                        | TypeNode::Bytes
                         | TypeNode::Opaque(_) => ty_vals.push(cur),
                         TypeNode::Option(e) => {
                             stack.push(Work::ExitOption);
@@ -4313,6 +4342,7 @@ impl Infer {
                     Type::Text => results.push(Type::Text),
                     Type::Char => results.push(Type::Char),
                     Type::Unit => results.push(Type::Unit),
+                    Type::Bytes => results.push(Type::Bytes),
                     Type::Opaque(name) => results.push(Type::Opaque(name.clone())),
                     Type::List(e) => {
                         stack.push(Frame::BuildList);
@@ -4422,6 +4452,7 @@ impl Infer {
                         TypeNode::Text => results.push(Type::Text),
                         TypeNode::Char => results.push(Type::Char),
                         TypeNode::Unit => results.push(Type::Unit),
+                        TypeNode::Bytes => results.push(Type::Bytes),
                         TypeNode::Opaque(name) => {
                             results.push(Type::Opaque(self.arena.name(name).to_string()));
                         }
@@ -4670,6 +4701,7 @@ impl Infer {
                         | TypeNode::Text
                         | TypeNode::Char
                         | TypeNode::Unit
+                        | TypeNode::Bytes
                         | TypeNode::Opaque(_)
                         | TypeNode::Var(_) => results.push(cur),
                         TypeNode::Skolem(..) => results.push(cur),

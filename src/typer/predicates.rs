@@ -26,6 +26,7 @@ fn is_equatable_inner(arena: &TypeArena, root: TypeId, allow_open: bool) -> bool
             | TypeNode::Float
             | TypeNode::Bool
             | TypeNode::Text
+            | TypeNode::Bytes
             | TypeNode::Char
             | TypeNode::Unit
             | TypeNode::Opaque(_) => {}
@@ -178,7 +179,7 @@ fn check_boundary_key_type_id(
     allowed_open: Option<&BTreeSet<u32>>,
 ) -> Result<(), String> {
     match arena.node(k) {
-        TypeNode::Int | TypeNode::Bool | TypeNode::Text => Ok(()),
+        TypeNode::Int | TypeNode::Bool | TypeNode::Text | TypeNode::Bytes => Ok(()),
         TypeNode::Opaque(n) if aliases.opaque_is_key(arena.name(n)) => Ok(()),
         TypeNode::Opaque(n) => Err(format!(
             "{what} `{}` in open-record command argument is not opted in as a key",
@@ -231,6 +232,7 @@ fn check_boundary_value_type_id(
                     | TypeNode::Float
                     | TypeNode::Bool
                     | TypeNode::Text
+                    | TypeNode::Bytes
                     | TypeNode::Unit => None,
                     TypeNode::Opaque(n) => {
                         let name = arena.name(n);
@@ -377,6 +379,7 @@ pub(super) fn check_any_command_value_type_id(
                     | TypeNode::Float
                     | TypeNode::Bool
                     | TypeNode::Text
+                    | TypeNode::Bytes
                     | TypeNode::Char
                     | TypeNode::Unit
                     | TypeNode::Var(_) => None,
@@ -413,6 +416,7 @@ pub(super) fn check_any_command_value_type_id(
                         TypeNode::Int
                         | TypeNode::Bool
                         | TypeNode::Text
+                        | TypeNode::Bytes
                         | TypeNode::Char
                         | TypeNode::Var(_) => {
                             stack.push(Frame::Enter(v));
@@ -435,6 +439,7 @@ pub(super) fn check_any_command_value_type_id(
                         TypeNode::Int
                         | TypeNode::Bool
                         | TypeNode::Text
+                        | TypeNode::Bytes
                         | TypeNode::Char
                         | TypeNode::Var(_) => None,
                         TypeNode::Opaque(n) if aliases.opaque_is_key(arena.name(n)) => None,
