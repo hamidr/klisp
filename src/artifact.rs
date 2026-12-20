@@ -24,8 +24,7 @@ use crate::value::{
 use crate::{CompiledFn, Diagnostic, Dialect, OpaqueTypeSpec};
 use clojure_reader::parse::{Node, NodeKind};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
@@ -187,6 +186,17 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     } else {
         "false"
     });
+    if !f.signature.effects.io_caps.is_empty()
+        || (f.signature.effects.io && !f.signature.effects.io_untagged)
+    {
+        out.push_str(" :io-untagged ");
+        out.push_str(if f.signature.effects.io_untagged {
+            "true"
+        } else {
+            "false"
+        });
+        write_io_caps(&mut out, &f.signature.effects.io_caps);
+    }
     out.push_str(" :fails [");
     for (i, ty) in f.signature.effects.fails.iter().enumerate() {
         if i > 0 {
@@ -456,6 +466,17 @@ fn write_boundary_type(out: &mut String, ty: &BoundaryType) {
     }
 }
 
+fn write_io_caps(out: &mut String, caps: &BTreeSet<String>) {
+    out.push_str(" :io-caps [");
+    for (i, cap) in caps.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        write_str(out, cap);
+    }
+    out.push(']');
+}
+
 fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
     out.push_str("{:name ");
     write_str(out, &sig.name);
@@ -468,6 +489,9 @@ fn write_cmd_sig(out: &mut String, sig: &CommandSig) {
     }
     out.push_str("] :ret ");
     write_cmd_type(out, &sig.ret);
+    if !sig.io_caps.is_empty() {
+        write_io_caps(out, &sig.io_caps);
+    }
     out.push('}');
 }
 
@@ -2606,6 +2630,7 @@ pub(crate) fn fn_from_text_with_dialect(
     let expanded = decode_str_field(pairs, "expanded")?;
     let signature = decode_signature(pairs)?;
     let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
+    validate_commands_against_dialect(&commands, dialect)?;
     let pipe_sources = decode_cmd_sig_list(pairs, "pipe_sources", "pipe source")?;
     let host_pure_fns = decode_cmd_sig_list(pairs, "host_pure_fns", "pure host function")?;
     let host_pure_handlers = bind_host_pure_handlers(&host_pure_fns, dialect)?;
@@ -2735,6 +2760,35 @@ fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> 
             ..
         }) => {
             let io = decode_bool_field(eff_pairs, "io")?;
+            let io_untagged_field = find_field(eff_pairs, "io-untagged");
+            let io_caps_field = find_field(eff_pairs, "io-caps");
+            let io_caps = match io_caps_field {
+                Some(node) => decode_io_caps_node(node, ":effects")?,
+                None => BTreeSet::new(),
+            };
+            let io_untagged = match io_untagged_field {
+                Some(Node {
+                    kind: NodeKind::Bool(b),
+                    ..
+                }) => *b,
+                Some(_) => {
+                    return Err(ArtifactError::InvalidFormat(
+                        "expected bool :io-untagged in :effects".to_string(),
+                    ));
+                }
+                None => {
+                    if io_caps_field.is_none() {
+                        io
+                    } else {
+                        false
+                    }
+                }
+            };
+            if io != (io_untagged || !io_caps.is_empty()) {
+                return Err(ArtifactError::InvalidFormat(
+                    "inconsistent :io, :io-untagged, and :io-caps in :effects".to_string(),
+                ));
+            }
             let Some(Node {
                 kind: NodeKind::Vector(fail_nodes, _),
                 ..
@@ -2756,8 +2810,8 @@ fn decode_signature(pairs: &[(Node, Node)]) -> Result<Signature, ArtifactError> 
             }
             Effects {
                 io,
-                io_untagged: io,
-                io_caps: std::collections::BTreeSet::new(),
+                io_untagged,
+                io_caps,
                 fails: fail_by_name.into_values().collect(),
             }
         }
@@ -3012,6 +3066,62 @@ fn validate_recompile_opaque_types(
     Ok(())
 }
 
+fn validate_commands_against_dialect(
+    commands: &[CommandSig],
+    dialect: Option<&Dialect>,
+) -> Result<(), ArtifactError> {
+    let Some(dialect) = dialect else {
+        return Ok(());
+    };
+    for expected in commands {
+        let Some(found) = dialect
+            .commands()
+            .iter()
+            .find(|sig| sig.name == expected.name)
+        else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "missing command `{}` in dialect",
+                expected.name
+            )));
+        };
+        if found != expected {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "command `{}` signature mismatch between artifact and dialect",
+                expected.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn decode_io_caps_node(node: &Node, context: &str) -> Result<BTreeSet<String>, ArtifactError> {
+    let NodeKind::Vector(items, _) = &node.kind else {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "expected vector :io-caps in {context}"
+        )));
+    };
+    let mut caps = BTreeSet::new();
+    for item in items {
+        let NodeKind::Str(raw) = &item.kind else {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "expected string entry in :io-caps in {context}"
+            )));
+        };
+        let cap = decode_esc(raw)?;
+        if !crate::io::is_valid_io_capability_name(&cap) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "invalid IO capability `{cap}` in {context}"
+            )));
+        }
+        if !caps.insert(cap.clone()) {
+            return Err(ArtifactError::InvalidFormat(format!(
+                "duplicate IO capability `{cap}` in {context}"
+            )));
+        }
+    }
+    Ok(caps)
+}
+
 fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> {
     let NodeKind::Map(pairs, _) = &node.kind else {
         return Err(ArtifactError::InvalidFormat(
@@ -3038,7 +3148,16 @@ fn decode_cmd_sig(node: &Node, kind: &str) -> Result<CommandSig, ArtifactError> 
         ));
     };
     let ret = decode_cmd_type(ret_node)?;
-    let sig = CommandSig::new(name, params, ret);
+    let io_caps = match find_field(pairs, "io-caps") {
+        Some(caps_node) => decode_io_caps_node(caps_node, kind)?,
+        None => BTreeSet::new(),
+    };
+    if kind != "command" && !io_caps.is_empty() {
+        return Err(ArtifactError::InvalidFormat(format!(
+            "{kind} `{name}` cannot declare IO capabilities"
+        )));
+    }
+    let sig = CommandSig::new(name, params, ret).with_io_capabilities(io_caps);
     sig.validate(kind).map_err(ArtifactError::InvalidFormat)?;
     Ok(sig)
 }

@@ -1,9 +1,10 @@
 #[cfg(feature = "modules")]
 use crate::declare_module;
 use crate::{
-    declare_with, BoundaryType, CommandSig, CommandType, DiagnosticKind, Dialect, EffectPolicy,
-    Effects, HostCallContext, HostPureError, HostPureFn, IoPolicy, LiteralArg, SignatureContract,
-    Value,
+    artifact_fallback_info, declare_with, recompile_artifact, ArtifactError,
+    ArtifactRecompileError, BoundaryType, CommandSig, CommandType, CompiledFn, DiagnosticKind,
+    Dialect, EffectPolicy, Effects, HostCallContext, HostPureError, HostPureFn, IoPolicy,
+    LiteralArg, SignatureContract, Value,
 };
 use std::collections::BTreeSet;
 
@@ -654,4 +655,328 @@ fn given_pipe_source_or_pure_fn_with_io_caps_when_declaring_then_rejected() {
         err.message.contains("pure host function") && err.message.contains("IO capabilities"),
         "unexpected error: {err:?}"
     );
+}
+
+#[test]
+fn given_artifacts_with_io_caps_when_round_tripped_then_preserves_io_untagged_and_io_caps() {
+    let dialect = db_dialect();
+
+    let pure_fn = declare_with(&dialect, "pure_add", "(fn [x] (+ x 1))").unwrap();
+    let pure_text = pure_fn.to_artifact_text();
+    assert!(
+        !pure_text.contains(":io-untagged"),
+        "pure artifact should omit :io-untagged: {pure_text}"
+    );
+    let pure_loaded = CompiledFn::from_artifact_text(&pure_text).unwrap();
+    assert_eq!(pure_loaded.signature(), pure_fn.signature());
+    assert!(!pure_loaded.signature().effects.io);
+    assert!(!pure_loaded.signature().effects.io_untagged);
+    assert!(pure_loaded.signature().effects.io_caps.is_empty());
+
+    let raw_dialect = Dialect::new().command(CommandSig::new(
+        "raw/io",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let raw_fn = declare_with(&raw_dialect, "raw_only", "(fn [id] (raw/io id))").unwrap();
+    let raw_text = raw_fn.to_artifact_text();
+    assert!(
+        !raw_text.contains(":io-untagged") && !raw_text.contains(":io-caps"),
+        "untagged-only artifact should omit :io-untagged and :io-caps: {raw_text}"
+    );
+    let raw_loaded = CompiledFn::from_artifact_text_with_dialect(&raw_dialect, &raw_text).unwrap();
+    assert_eq!(raw_loaded.signature(), raw_fn.signature());
+    assert!(raw_loaded.signature().effects.io);
+    assert!(raw_loaded.signature().effects.io_untagged);
+    assert!(raw_loaded.signature().effects.io_caps.is_empty());
+
+    let read_fn = declare_with(&dialect, "read_one", "(fn [id] (db/get id))").unwrap();
+    let read_text = read_fn.to_artifact_text();
+    assert!(
+        read_text.contains(":io-untagged false") && read_text.contains(":io-caps [\"db/read\"]"),
+        "tagged artifact must serialize :io-untagged and :io-caps: {read_text}"
+    );
+    let read_loaded = CompiledFn::from_artifact_text(&read_text).unwrap();
+    assert_eq!(read_loaded.signature(), read_fn.signature());
+    assert!(read_loaded.signature().effects.io);
+    assert!(!read_loaded.signature().effects.io_untagged);
+    assert_eq!(read_loaded.signature().effects.io_caps, caps(&["db/read"]));
+    let read_loaded_d = CompiledFn::from_artifact_text_with_dialect(&dialect, &read_text).unwrap();
+    assert_eq!(read_loaded_d.signature(), read_fn.signature());
+    let read_info = artifact_fallback_info(&read_text).unwrap();
+    assert_eq!(&read_info.signature, read_fn.signature());
+    let db_get_sig = read_info
+        .commands
+        .iter()
+        .find(|c| c.name == "db/get")
+        .expect("db/get command in fallback info");
+    assert_eq!(db_get_sig.io_caps, caps(&["db/read"]));
+    let read_recompiled = recompile_artifact(&dialect, "read_one", &read_text).unwrap();
+    assert_eq!(read_recompiled.signature(), read_fn.signature());
+
+    let mixed_fn = declare_with(
+        &dialect,
+        "mixed_io",
+        "(fn [id] (+ (db/get id) (raw/io id)))",
+    )
+    .unwrap();
+    let mixed_text = mixed_fn.to_artifact_text();
+    assert!(
+        mixed_text.contains(":io-untagged true") && mixed_text.contains(":io-caps [\"db/read\"]"),
+        "mixed artifact must serialize :io-untagged true and :io-caps: {mixed_text}"
+    );
+    let mixed_loaded = CompiledFn::from_artifact_text_with_dialect(&dialect, &mixed_text).unwrap();
+    assert_eq!(mixed_loaded.signature(), mixed_fn.signature());
+    assert!(mixed_loaded.signature().effects.io);
+    assert!(mixed_loaded.signature().effects.io_untagged);
+    assert_eq!(mixed_loaded.signature().effects.io_caps, caps(&["db/read"]));
+    let mixed_recompiled = recompile_artifact(&dialect, "mixed_io", &mixed_text).unwrap();
+    assert_eq!(mixed_recompiled.signature(), mixed_fn.signature());
+}
+
+#[test]
+fn given_legacy_io_true_artifact_without_io_caps_fields_when_decoded_then_decodes_as_untagged() {
+    let raw_dialect = Dialect::new().command(CommandSig::new(
+        "raw/io",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    let raw_fn = declare_with(&raw_dialect, "legacy_io", "(fn [id] (raw/io id))").unwrap();
+    let legacy_text = raw_fn.to_artifact_text();
+    assert!(legacy_text.contains(":effects {:io true :fails []}"));
+    assert!(!legacy_text.contains(":io-untagged"));
+    assert!(!legacy_text.contains(":io-caps"));
+
+    let loaded = CompiledFn::from_artifact_text(&legacy_text).unwrap();
+    assert!(loaded.signature().effects.io);
+    assert!(loaded.signature().effects.io_untagged);
+    assert!(loaded.signature().effects.io_caps.is_empty());
+
+    let info = artifact_fallback_info(&legacy_text).unwrap();
+    assert!(info.signature.effects.io);
+    assert!(info.signature.effects.io_untagged);
+    assert!(info.signature.effects.io_caps.is_empty());
+    assert!(info.commands[0].io_caps.is_empty());
+}
+
+#[test]
+fn given_host_reclassifies_command_io_caps_when_loading_or_recompiling_artifact_then_detects_drift()
+{
+    let read_dialect = Dialect::new().command(
+        CommandSig::new(
+            "db/get",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        )
+        .with_io_capability("db/read"),
+    );
+    let read_fn = declare_with(&read_dialect, "read_one", "(fn [id] (db/get id))").unwrap();
+    let text = read_fn.to_artifact_text();
+
+    let write_dialect = Dialect::new().command(
+        CommandSig::new(
+            "db/get",
+            vec![CommandType::Scalar(BoundaryType::Int)],
+            CommandType::Scalar(BoundaryType::Int),
+        )
+        .with_io_capability("db/write"),
+    );
+    assert!(
+        matches!(
+            CompiledFn::from_artifact_text_with_dialect(&write_dialect, &text),
+            Err(ArtifactError::InvalidFormat(_))
+        ),
+        "from_artifact_text_with_dialect must reject db/read -> db/write drift"
+    );
+    assert!(
+        matches!(
+            recompile_artifact(&write_dialect, "read_one", &text),
+            Err(ArtifactRecompileError::CapabilityMismatch {
+                kind: "command",
+                ref name,
+                ..
+            }) if name == "db/get"
+        ),
+        "recompile_artifact must reject db/read -> db/write drift"
+    );
+
+    let untagged_dialect = Dialect::new().command(CommandSig::new(
+        "db/get",
+        vec![CommandType::Scalar(BoundaryType::Int)],
+        CommandType::Scalar(BoundaryType::Int),
+    ));
+    assert!(
+        matches!(
+            CompiledFn::from_artifact_text_with_dialect(&untagged_dialect, &text),
+            Err(ArtifactError::InvalidFormat(_))
+        ),
+        "from_artifact_text_with_dialect must reject db/read -> untagged drift"
+    );
+    assert!(
+        matches!(
+            recompile_artifact(&untagged_dialect, "read_one", &text),
+            Err(ArtifactRecompileError::CapabilityMismatch {
+                kind: "command",
+                ref name,
+                ..
+            }) if name == "db/get"
+        ),
+        "recompile_artifact must reject db/read -> untagged drift"
+    );
+
+    let untagged_fn = declare_with(&untagged_dialect, "raw_one", "(fn [id] (db/get id))").unwrap();
+    let untagged_text = untagged_fn.to_artifact_text();
+    assert!(
+        matches!(
+            CompiledFn::from_artifact_text_with_dialect(&read_dialect, &untagged_text),
+            Err(ArtifactError::InvalidFormat(_))
+        ),
+        "from_artifact_text_with_dialect must reject untagged -> db/read drift"
+    );
+    assert!(
+        matches!(
+            recompile_artifact(&read_dialect, "raw_one", &untagged_text),
+            Err(ArtifactRecompileError::CapabilityMismatch {
+                kind: "command",
+                ref name,
+                ..
+            }) if name == "db/get"
+        ),
+        "recompile_artifact must reject untagged -> db/read drift"
+    );
+
+    let spec_read_dialect =
+        Dialect::new()
+            .io_capability("db/read")
+            .specialized_command("db/query", |_call| {
+                Ok(CommandSig::new(
+                    "db/query",
+                    vec![CommandType::Scalar(BoundaryType::Text)],
+                    CommandType::Scalar(BoundaryType::Int),
+                )
+                .with_io_capability("db/read"))
+            });
+    let spec_fn =
+        declare_with(&spec_read_dialect, "q", r#"(fn [] (db/query "SELECT 1"))"#).unwrap();
+    let spec_text = spec_fn.to_artifact_text();
+
+    let spec_write_dialect = Dialect::new()
+        .io_capability("db/write")
+        .specialized_command("db/query", |_call| {
+            Ok(CommandSig::new(
+                "db/query",
+                vec![CommandType::Scalar(BoundaryType::Text)],
+                CommandType::Scalar(BoundaryType::Int),
+            )
+            .with_io_capability("db/write"))
+        });
+    assert!(
+        matches!(
+            recompile_artifact(&spec_write_dialect, "q", &spec_text),
+            Err(ArtifactRecompileError::SignatureMismatch { .. })
+        ),
+        "recompile_artifact must detect specialized command capability drift"
+    );
+}
+
+#[test]
+fn given_malformed_or_inconsistent_io_caps_in_artifact_when_decoded_then_rejected_with_artifact_error(
+) {
+    let dialect = Dialect::new()
+        .command(
+            CommandSig::new(
+                "db/get",
+                vec![CommandType::Scalar(BoundaryType::Int)],
+                CommandType::Scalar(BoundaryType::Int),
+            )
+            .with_io_capability("db/read"),
+        )
+        .pipe_source(CommandSig::new(
+            "rows/all",
+            vec![],
+            CommandType::Scalar(BoundaryType::Int),
+        ));
+    let f = declare_with(&dialect, "read_one", "(fn [id] (db/get id))").unwrap();
+    let base = f.to_artifact_text();
+
+    let bad_cases = [
+        (
+            "invalid cap name in effects",
+            base.replacen(":io-caps [\"db/read\"]", ":io-caps [\"io\"]", 1),
+        ),
+        (
+            "empty cap name in effects",
+            base.replacen(":io-caps [\"db/read\"]", ":io-caps [\"\"]", 1),
+        ),
+        (
+            "duplicate cap name in effects",
+            base.replacen(
+                ":io-caps [\"db/read\"]",
+                ":io-caps [\"db/read\" \"db/read\"]",
+                1,
+            ),
+        ),
+        (
+            "non-vector io-caps in effects",
+            base.replacen(":io-caps [\"db/read\"]", ":io-caps \"db/read\"", 1),
+        ),
+        (
+            "non-string element in io-caps",
+            base.replacen(":io-caps [\"db/read\"]", ":io-caps [123]", 1),
+        ),
+        (
+            "non-bool io-untagged in effects",
+            base.replacen(":io-untagged false", ":io-untagged \"false\"", 1),
+        ),
+        (
+            "io false with io-untagged true",
+            base.replacen(
+                ":effects {:io true :io-untagged false :io-caps [\"db/read\"]",
+                ":effects {:io false :io-untagged true :io-caps []",
+                1,
+            ),
+        ),
+        (
+            "io false with non-empty io-caps",
+            base.replacen(
+                ":effects {:io true :io-untagged false :io-caps [\"db/read\"]",
+                ":effects {:io false :io-untagged false :io-caps [\"db/read\"]",
+                1,
+            ),
+        ),
+        (
+            "io true with io-untagged false and empty io-caps",
+            base.replacen(
+                ":effects {:io true :io-untagged false :io-caps [\"db/read\"]",
+                ":effects {:io true :io-untagged false :io-caps []",
+                1,
+            ),
+        ),
+        (
+            "invalid cap name in command sig",
+            base.replace(
+                ":ret [\"scalar\" \"int\"] :io-caps [\"db/read\"]",
+                ":ret [\"scalar\" \"int\"] :io-caps [\"bad cap\"]",
+            ),
+        ),
+        (
+            "non-empty io-caps on pipe source",
+            base.replace(
+                ":pipe_sources [{:name \"rows/all\" :params [] :ret [\"scalar\" \"int\"]}]",
+                ":pipe_sources [{:name \"rows/all\" :params [] :ret [\"scalar\" \"int\"] :io-caps [\"db/read\"]}]",
+            ),
+        ),
+    ];
+
+    for (label, mutated) in bad_cases {
+        assert_ne!(
+            mutated, base,
+            "mutation `{label}` did not alter artifact text"
+        );
+        let err = CompiledFn::from_artifact_text(&mutated);
+        assert!(
+            matches!(err, Err(ArtifactError::InvalidFormat(_))),
+            "expected InvalidFormat for `{label}`, got: {err:?}"
+        );
+    }
 }
