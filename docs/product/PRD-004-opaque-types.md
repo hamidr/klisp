@@ -58,11 +58,10 @@ introduce a nominal type whose representation stays hidden:
   serialization out of the box, with opt-in ordering and `map`/`set` key
   support.
 - **Enforced script encapsulation:** A `(deftype ^:opaque ^:key Email text)`
-  or `(defdata ^:opaque State ...)` declared in an included file can be
-  constructed and pattern-matched only inside that same `source_name`; any
-  other file attempting to construct or unwrap it fails at compile time, while
-  hosts can still inspect and pass it as a trusted nominal wrapper at the
-  boundary.
+  declared in an included file can be constructed and pattern-matched only
+  inside that same `source_name`; any other file attempting to construct or
+  unwrap it fails at compile time, while hosts can still inspect and pass it as
+  a trusted nominal wrapper at the boundary.
 - **C API parity:** C hosts can register host opaque types, construct/read
   opaque `klisp_value` handles, and inspect both host and script opaque types
   in `klisp_signature` (usable with `io` commands immediately, and with pure C
@@ -81,11 +80,11 @@ introduce a nominal type whose representation stays hidden:
   host functions once `PRD-005-database-host-embedding` Phase 2 lands.
 - **Phase 2: File-scoped visibility and script opaque types (`^:private`,
   `^:opaque`, `^:key`, `^:ord`)** (`(deftype ^:opaque ^:key Email text)`
-  constructing `(Email s)` and matching `(Email s)`, `(defdata ^:opaque State
-  ...)` for multi-variant opaque ADTs, and `^:private` on `defn`/`def`/`deftype`/`defdata`),
-  non-recursive for opaque `deftype`, scoped to the defining `source_name`
-  (included files and root `declare`), with a script-to-script encapsulation
-  boundary and a trusted nominal wrapper at the host boundary.
+  constructing `(Email s)` and matching `(Email s)`, `^:private` on
+  `defn`/`def`/`deftype`/`defdata`, and opt-in `^:key`/`^:ord` on `defdata` and
+  opaque `deftype`), non-recursive for opaque `deftype`, scoped to the defining
+  `source_name` (included files and root `declare`), with a script-to-script
+  encapsulation boundary and a trusted nominal wrapper at the host boundary.
 
 ### Explicitly Out of Scope
 

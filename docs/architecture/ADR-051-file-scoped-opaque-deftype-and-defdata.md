@@ -65,10 +65,9 @@ in `defn`, `def`, `deftype`, and `defdata`, so that:
 - `(deftype ^:opaque Email text)` (with optional `^:key`, `^:ord`) defines a
   zero-repetition file-scoped opaque newtype: `(Email s)` and `(match e [(Email
   s) s])` work inside its defining `source_name` and fail at compile time
-  outside.
-- `(defdata ^:opaque PaymentState ...)` restricts `PaymentState/Variant`
-  construction and `match` to its defining `source_name`, while any `defdata`
-  (public or opaque) can opt into `^:key` and `^:ord`.
+  outside. (An opaque multi-variant ADT can be built by wrapping a `^:private`
+  `defdata` inside a `^:opaque` `deftype`.)
+- Any `defdata` (public or `^:private`) can opt into `^:key` and `^:ord`.
 - Hosts inspecting `Signature` / `klisp_signature` see a trusted nominal
   boundary type, and artifacts round-trip and recompile cleanly.
 
@@ -89,10 +88,10 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
      order): file-scoped opaque newtype. Reject `^:private` combined with
      `^:opaque`, and reject `^:key` or `^:ord` on `deftype` without `^:opaque`.
      Reject recursive or mutually recursive opaque `deftype` in v1.
-   - `(defdata ^:private ...)` / `(defdata ^:opaque ...)` / `(defdata ^:key
-     ^:ord ...)`: `^:private` and `^:opaque` are mutually exclusive; `^:key`
-     and `^:ord` may be combined with public, `^:opaque`, or `^:private`
-     `defdata`.
+   - `(defdata ^:private ...)` / `(defdata ^:key ^:ord ...)`: `^:private`,
+     `^:key`, and `^:ord` may be combined in any order. `^:opaque` is not valid
+     on `defdata` (wrap a `^:private` `defdata` in `(deftype ^:opaque ...)` if
+     an opaque multi-variant type is needed).
    - Reject unknown `^:<tag>` names, duplicate tags on the same form, misplaced
      non-tag `^` hints on definition names, and name collisions with built-ins,
      host opaques, `deftype`, or `defdata`.
@@ -111,11 +110,9 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
        `entry.source`, `(Name expr)` constructs and `(Name pat)` matches with
        zero name repetition; outside `entry.source`, both fail at compile time
        naming `Name` and its defining file.
-     - `TypeDefEntry::Enum` gains `private: bool, opaque: bool, key: bool,
-       ord: bool` (alongside `source: String`). When `private` is true, neither
-       the type name nor constructors/patterns are usable outside
-       `entry.source`; when `opaque` is true, the type name is public while
-       `Name/Variant` constructors and patterns are allowed only inside
+     - `TypeDefEntry::Enum` gains `private: bool, key: bool, ord: bool`
+       (alongside `source: String`). When `private` is true, neither the type
+       name nor `Name/Variant` constructors/patterns are usable outside
        `entry.source`.
    Custom domain operations are regular `defn` functions in the defining file.
 3. **Type system, capabilities, and runtime representation.**
@@ -146,9 +143,9 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
      String, inner: Box<KeyType> }`, plus `KLISP_TYPE_KIND_SCRIPT_OPAQUE` /
      `KLISP_KEY_KIND_SCRIPT_OPAQUE` in `klisp-capi`), leaving `ADR-050`'s
      `BoundaryType::Opaque(String)` and `KLISP_TYPE_KIND_OPAQUE` unchanged.
-   - `defdata` (public or opaque) continues using `BoundaryType::Enum` /
-     `Value::Variant` / `KLISP_TYPE_KIND_ENUM` (plus `KeyType::Enum` and
-     `KLISP_KEY_KIND_ENUM` when `^:key` is opted in).
+   - `defdata` continues using `BoundaryType::Enum` / `Value::Variant` /
+     `KLISP_TYPE_KIND_ENUM` (plus `KeyType::Enum` and `KLISP_KEY_KIND_ENUM`
+     when `^:key` is opted in).
    - In `klisp-capi`, add one general key-type triple --
      `klisp_type_new_map_with_key(const klisp_type *key, const klisp_type
      *value, ...)`, `klisp_type_new_set_with_key(const klisp_type *key, ...)`,
@@ -169,6 +166,9 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
 
 ### Rejected alternatives
 
+- **Allowing `^:opaque` directly on `defdata`:** Adds a third visibility state
+  to tagged unions when `^:private` on `defdata` plus `(deftype ^:opaque ...)`
+  already covers opaque multi-variant types (matching Rust's newtype pattern).
 - **New top-level `defopaque` keyword:** Adds a third `def*` type form, only
   covers single-payload wrappers, and leaves `defn`/`def`/`deftype` without
   file-private visibility.
@@ -211,10 +211,10 @@ mechanism and completes `PRD-004-opaque-types` (`2/2`).
 - **G1 File-scoped `^:private` and `^:opaque` encapsulation:** Tests verify
   `^:private` on `defn`, `def`, `deftype`, and `defdata` is usable inside its
   defining file, rejected at compile time from other included files, and
-  excluded from `Module::get`; `(deftype ^:opaque ^:key Email text)` and
-  `(defdata ^:opaque PaymentState ...)` construct and match inside their
-  defining file, pass through other files as opaque nominal types, and fail at
-  compile time on cross-file construction or `match`.
+  excluded from `Module::get`; `(deftype ^:opaque ^:key Email text)` constructs
+  and matches inside its defining file, passes through other files as an opaque
+  nominal type, and fails at compile time on cross-file construction or `match`
+  (and `^:opaque` on `defdata` is rejected).
 - **G2 Metadata validation, `^:key`/`^:ord`, and ADR-032 stack safety:** Tests
   verify unknown/duplicate tags, `^:private` + `^:opaque`, `^:key`/`^:ord` on
   transparent `deftype` or `defn`/`def`, recursive opaque `deftype` or
