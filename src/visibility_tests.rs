@@ -988,3 +988,356 @@ fn given_script_opaque_and_keyed_enum_at_host_boundary_then_signature_and_call_v
         "wrong enum_name must be rejected at host boundary"
     );
 }
+
+#[test]
+fn given_variant_keys_with_ordinals_and_nesting_when_edn_round_tripped_then_values_maps_sets_journals_and_caches_match(
+) {
+    use crate::io::{CachedSnapshot, IoCache, Journal};
+    use crate::{Key, Value};
+
+    let low = Key::variant_with_ordinal("Priority", "Low", 0, None);
+    let med = Key::variant_with_ordinal("Priority", "Medium", 1, None);
+    let high = Key::variant_with_ordinal("Priority", "High", 2, None);
+    let email = Key::variant(
+        "Email",
+        "Email",
+        Some(Key::Text(std::sync::Arc::from("a@b.c"))),
+    );
+    let nested = Key::variant_with_ordinal(
+        "Envelope",
+        "Tagged",
+        2,
+        Some(Key::variant_with_ordinal(
+            "Priority",
+            "Medium",
+            1,
+            Some(email.clone()),
+        )),
+    );
+
+    let mut prio_map = imbl::OrdMap::new();
+    prio_map.insert(low.clone(), Value::Int(1));
+    prio_map.insert(med.clone(), Value::Int(2));
+    prio_map.insert(high.clone(), Value::Int(3));
+    let prio_map_val = Value::Map(prio_map);
+
+    let mut email_map = imbl::OrdMap::new();
+    email_map.insert(email.clone(), Value::text("alice"));
+    let email_map_val = Value::Map(email_map);
+
+    let mut key_set = imbl::OrdSet::new();
+    key_set.insert(low.clone());
+    key_set.insert(med.clone());
+    key_set.insert(high.clone());
+    key_set.insert(nested.clone());
+    let key_set_val = Value::Set(key_set);
+
+    let med_val = Value::variant_with_ordinal("Priority", "Medium", 1, None);
+    let high_val = Value::variant_with_ordinal("Priority", "High", 2, None);
+
+    let limits = SourceLimits::default();
+    for val in [
+        &prio_map_val,
+        &email_map_val,
+        &key_set_val,
+        &med_val,
+        &high_val,
+    ] {
+        let text = val.to_edn_text();
+        let decoded = Value::from_edn_text_with(&text, limits)
+            .unwrap_or_else(|e| panic!("failed to decode EDN `{text}`: {e}"));
+        assert_eq!(&decoded, val, "EDN round-trip mismatch for `{text}`");
+    }
+
+    let decoded_med = Value::from_edn_text(&med_val.to_edn_text()).expect("decode med");
+    let decoded_high = Value::from_edn_text(&high_val.to_edn_text()).expect("decode high");
+    assert_eq!(
+        decoded_med.compare(&decoded_high),
+        Some(std::cmp::Ordering::Less),
+        "decoded variant ordinal must preserve Medium < High"
+    );
+
+    let decoded_map = Value::from_edn_text(&prio_map_val.to_edn_text()).expect("decode prio_map");
+    match &decoded_map {
+        Value::Map(m) => {
+            assert_eq!(m.get(&med), Some(&Value::Int(2)));
+            assert_eq!(m.get(&high), Some(&Value::Int(3)));
+        }
+        other => panic!("expected map, got {other:?}"),
+    }
+
+    let mut journal = Journal::new();
+    journal.push("lookup", vec![email_map_val.clone()], prio_map_val.clone());
+    journal.push("tags", vec![key_set_val.clone()], med_val.clone());
+    let j_text = journal.to_text();
+    let j_decoded = Journal::from_text_with(&j_text, limits).expect("decode journal");
+    assert_eq!(j_decoded.to_text(), j_text);
+
+    let cache = IoCache {
+        snapshot: Some(CachedSnapshot {
+            chunks_digest: 7,
+            args: vec![email_map_val],
+            journal: j_decoded,
+            journal_lineage: None,
+            frames: Vec::new(),
+            stack: vec![prio_map_val, key_set_val, med_val],
+            pending_name: std::sync::Arc::from("lookup"),
+            pending_args: Vec::new(),
+            pending_pipe: None,
+        }),
+    };
+    let c_text = cache.to_text();
+    let c_decoded = IoCache::from_text_with(&c_text, limits).expect("decode IoCache");
+    assert_eq!(c_decoded.to_text(), c_text);
+}
+
+#[cfg(feature = "modules")]
+#[test]
+fn given_script_opaque_and_keyed_enum_module_when_artifact_round_tripped_and_recompiled_then_signature_and_ord_preserved(
+) {
+    use crate::{
+        recompile_artifact_with, BoundaryType, CompiledFn, Key, KeyType, Limits, Value,
+        DEFAULT_FUEL,
+    };
+    use std::collections::BTreeMap;
+
+    let dialect = Dialect::new().with_module_prelude();
+    let source = r#"
+(deftype ^:opaque ^:key Email text)
+(deftype ^:opaque ^:key ^:ord Score int)
+(defdata ^:key ^:ord Priority Low Medium High)
+
+(defn echo-email ^Email [^Email e] e)
+(defn map-email ^(map Email int) [^(map Email int) tbl] tbl)
+(defn set-prio ^(set Priority) [^(set Priority) s] s)
+(defn cmp-score ^bool [^Score a ^Score b] (< a b))
+(defn cmp-prio ^bool [^Priority a ^Priority b] (< a b))
+(defn make-med ^Priority [] Priority/Medium)
+(defn make-high ^Priority [] Priority/High)
+"#;
+    let m = crate::declare_module(&dialect, "g4.klisp", source)
+        .unwrap_or_else(|d| panic!("{}", d.render("g4.klisp", source)));
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let src_limits = SourceLimits::default();
+
+    let round_trip_and_recompile = |fn_name: &str| -> (CompiledFn, CompiledFn) {
+        let orig = m
+            .get(fn_name)
+            .unwrap_or_else(|| panic!("missing {fn_name}"));
+        let text = orig.to_artifact_text();
+        let loaded = CompiledFn::from_artifact_text(&text)
+            .unwrap_or_else(|e| panic!("from_artifact_text failed for {fn_name}: {e}"));
+        assert_eq!(loaded.signature(), orig.signature());
+        let loaded_with_dialect = CompiledFn::from_artifact_text_with_dialect(&dialect, &text)
+            .unwrap_or_else(|e| {
+                panic!("from_artifact_text_with_dialect failed for {fn_name}: {e}")
+            });
+        assert_eq!(loaded_with_dialect.signature(), orig.signature());
+        let stale = text.replacen(":version 1", ":version 999", 1);
+        let recompiled = recompile_artifact_with(&dialect, fn_name, &stale, src_limits)
+            .unwrap_or_else(|e| panic!("recompile_artifact_with failed for {fn_name}: {e}"));
+        assert_eq!(recompiled.signature(), orig.signature());
+        (loaded, recompiled)
+    };
+
+    let (echo_loaded, echo_recompiled) = round_trip_and_recompile("echo-email");
+    assert_eq!(
+        echo_recompiled.signature().ret,
+        BoundaryType::script_opaque("Email", BoundaryType::Text)
+    );
+    let email_val = Value::variant("Email", "Email", Some(Value::text("a@b.c")));
+    assert_eq!(
+        echo_loaded
+            .call(std::slice::from_ref(&email_val), &limits)
+            .result
+            .unwrap(),
+        email_val
+    );
+    assert_eq!(
+        echo_recompiled
+            .call(std::slice::from_ref(&email_val), &limits)
+            .result
+            .unwrap(),
+        email_val
+    );
+
+    let (_, map_recompiled) = round_trip_and_recompile("map-email");
+    assert_eq!(
+        map_recompiled.signature().ret,
+        BoundaryType::map(
+            KeyType::script_opaque("Email", KeyType::Text),
+            BoundaryType::Int
+        )
+    );
+
+    let (_, set_recompiled) = round_trip_and_recompile("set-prio");
+    assert_eq!(
+        set_recompiled.signature().ret,
+        BoundaryType::set(KeyType::enum_type(
+            "Priority",
+            BTreeMap::from([
+                ("High".to_string(), None),
+                ("Low".to_string(), None),
+                ("Medium".to_string(), None),
+            ])
+        ))
+    );
+
+    let (_, cmp_score) = round_trip_and_recompile("cmp-score");
+    let s1 = Value::variant("Score", "Score", Some(Value::Int(1)));
+    let s2 = Value::variant("Score", "Score", Some(Value::Int(2)));
+    assert_eq!(
+        cmp_score
+            .call(&[s1.clone(), s2.clone()], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        cmp_score.call(&[s2, s1], &limits).result.unwrap(),
+        Value::Bool(false)
+    );
+
+    let (_, cmp_prio) = round_trip_and_recompile("cmp-prio");
+    let (_, make_med) = round_trip_and_recompile("make-med");
+    let (_, make_high) = round_trip_and_recompile("make-high");
+    let low = Value::variant_with_ordinal("Priority", "Low", 0, None);
+    let med = make_med.call(&[], &limits).result.unwrap();
+    let high = make_high.call(&[], &limits).result.unwrap();
+    assert_eq!(
+        cmp_prio
+            .call(&[low.clone(), med.clone()], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        cmp_prio
+            .call(&[med.clone(), high.clone()], &limits)
+            .result
+            .unwrap(),
+        Value::Bool(true),
+        "recompiled defdata must preserve declaration-order Medium < High"
+    );
+    assert_eq!(
+        cmp_prio.call(&[high, low], &limits).result.unwrap(),
+        Value::Bool(false)
+    );
+    let _ = Key::variant_with_ordinal("Priority", "Medium", 1, None);
+}
+
+#[cfg(all(feature = "modules", feature = "include"))]
+#[test]
+fn given_multi_file_included_private_helpers_and_opaque_types_when_recompiled_from_artifact_then_behavior_and_signature_match(
+) {
+    use crate::{recompile_artifact_with, BoundaryType, CompiledFn, Limits, Value, DEFAULT_FUEL};
+
+    let build_dialect = Dialect::new()
+        .with_module_prelude()
+        .with_loader(|name| match name {
+            "email.klisp" => Ok(r#"
+(deftype ^:opaque ^:key Email text)
+(defn ^:private wrap-prefix ^text [^text s] (str "mail:" s))
+(defn make-email ^Email [^text s] (Email (wrap-prefix s)))
+"#
+            .to_string()),
+            other => Err(format!("unknown include: {other}")),
+        });
+    let app_src = r#"
+(include "email.klisp")
+(defn register-email ^Email [^text s] (make-email s))
+"#;
+    let m = crate::declare_module(&build_dialect, "app.klisp", app_src)
+        .unwrap_or_else(|d| panic!("{}", d.render("app.klisp", app_src)));
+    assert!(m.get("wrap-prefix").is_none());
+    let reg = m.get("register-email").expect("register-email");
+    let artifact = reg.to_artifact_text();
+
+    let loaded = CompiledFn::from_artifact_text(&artifact).expect("load artifact");
+    assert_eq!(loaded.signature(), reg.signature());
+
+    let stale = artifact.replacen(":version 1", ":version 999", 1);
+    let recompiled = recompile_artifact_with(
+        &Dialect::new(),
+        "register-email",
+        &stale,
+        SourceLimits::default(),
+    )
+    .expect("recompile multi-file artifact without loader");
+    assert_eq!(recompiled.signature(), reg.signature());
+    assert_eq!(
+        recompiled.signature().ret,
+        BoundaryType::script_opaque("Email", BoundaryType::Text)
+    );
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let expected = Value::variant("Email", "Email", Some(Value::text("mail:a@b.c")));
+    assert_eq!(
+        recompiled
+            .call(&[Value::text("a@b.c")], &limits)
+            .result
+            .unwrap(),
+        expected
+    );
+}
+
+#[cfg(feature = "include")]
+#[test]
+fn given_include_declaration_with_opaque_and_defdata_when_recompiled_from_artifact_then_signature_and_ord_preserved(
+) {
+    use crate::{recompile_artifact_with, BoundaryType, CompiledFn, Limits, Value, DEFAULT_FUEL};
+
+    let build_dialect = Dialect::new().with_loader(|name| match name {
+        "types.klisp" => Ok(r#"
+(deftype ^:opaque ^:key Email text)
+(defdata ^:key ^:ord Priority Low Medium High)
+"#
+        .to_string()),
+        other => Err(format!("unknown include: {other}")),
+    });
+
+    let f = crate::declare_with(
+        &build_dialect,
+        "cmp-prio",
+        r#"(include "types.klisp") (fn ^bool [^Priority a ^Priority b] (< a b))"#,
+    )
+    .expect("declare_with included defdata");
+    let text = f.to_artifact_text();
+    let loaded = CompiledFn::from_artifact_text(&text).expect("load artifact");
+    assert_eq!(loaded.signature(), f.signature());
+
+    let stale = text.replacen(":version 1", ":version 999", 1);
+    let recompiled =
+        recompile_artifact_with(&Dialect::new(), "cmp-prio", &stale, SourceLimits::default())
+            .expect("recompile include declaration without loader");
+    assert_eq!(recompiled.signature(), f.signature());
+
+    let limits = Limits::unbounded(DEFAULT_FUEL);
+    let med = Value::variant_with_ordinal("Priority", "Medium", 1, None);
+    let high = Value::variant_with_ordinal("Priority", "High", 2, None);
+    assert_eq!(
+        recompiled.call(&[med, high], &limits).result.unwrap(),
+        Value::Bool(true)
+    );
+
+    let echo = crate::declare_with(
+        &build_dialect,
+        "echo-email",
+        r#"(include "types.klisp") (fn ^Email [^Email e] e)"#,
+    )
+    .expect("declare_with included opaque");
+    let echo_stale = echo
+        .to_artifact_text()
+        .replacen(":version 1", ":version 999", 1);
+    let echo_recompiled = recompile_artifact_with(
+        &Dialect::new(),
+        "echo-email",
+        &echo_stale,
+        SourceLimits::default(),
+    )
+    .expect("recompile include opaque declaration without loader");
+    assert_eq!(
+        echo_recompiled.signature().ret,
+        BoundaryType::script_opaque("Email", BoundaryType::Text)
+    );
+}

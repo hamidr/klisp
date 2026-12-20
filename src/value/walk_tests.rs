@@ -782,10 +782,10 @@ fn old_decode_list_form(children: &[Node]) -> Result<Value, String> {
             Ok(Value::Map(map))
         }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
-            let (enum_name, tag, payload_node) =
+            let (enum_name, tag, ordinal, payload_node) =
                 decode_variant_parts(items).map_err(str::to_string)?;
             let payload = payload_node.map(old_decode_value).transpose()?;
-            Ok(Value::variant(enum_name, tag, payload))
+            Ok(Value::variant_with_ordinal(enum_name, tag, ordinal, payload))
         }
         _ => Err(
             "list value must be (some <value>), (tuple <v1> <v2> ...), (hmap [k v ...]), or (variant <enum> <tag> [payload])"

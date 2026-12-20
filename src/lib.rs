@@ -776,11 +776,23 @@ fn expand_declaration(
     source: &str,
     reserved: &std::collections::BTreeSet<String>,
     permissive_types: bool,
+    allow_root_type_defs: bool,
     budget: &mut budget::CompileBudgetGuard<'_>,
-) -> Result<(Syntax, lower::TypeAliases), Diagnostic> {
+) -> Result<(Syntax, lower::TypeAliases, Vec<String>), Diagnostic> {
     #[cfg(feature = "include")]
     {
-        let parsed = module::parse_declaration_with_includes(dialect, name, source, reserved)?;
+        let parsed = module::parse_declaration_with_includes(
+            dialect,
+            name,
+            source,
+            reserved,
+            allow_root_type_defs,
+        )?;
+        let type_defs_text: Vec<String> = parsed
+            .type_defs
+            .iter()
+            .map(|(_, form)| syntax::format_syntax(form))
+            .collect();
         let aliases = if permissive_types {
             lower::resolve_type_aliases_permissive_with_limit(
                 &parsed.type_defs,
@@ -825,7 +837,7 @@ fn expand_declaration(
                 dialect.expansion_limits,
             )?
         };
-        Ok((expanded_node, aliases))
+        Ok((expanded_node, aliases, type_defs_text))
     }
     #[cfg(not(feature = "include"))]
     {
@@ -869,6 +881,7 @@ fn expand_declaration(
         Ok((
             expanded_node,
             lower::TypeAliases::with_opaque_types(dialect.opaque_types()),
+            Vec::new(),
         ))
     }
 }
@@ -880,7 +893,7 @@ pub(crate) fn compile_core_with(
     source: &str,
 ) -> Result<Core, Diagnostic> {
     let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
-    compile_core_with_budget(dialect, name, source, &mut budget)
+    compile_core_with_budget(dialect, name, source, false, &mut budget)
 }
 
 #[allow(unused_variables)]
@@ -888,6 +901,7 @@ fn compile_core_with_budget(
     dialect: &Dialect,
     name: &str,
     source: &str,
+    allow_root_type_defs: bool,
     budget: &mut budget::CompileBudgetGuard<'_>,
 ) -> Result<Core, Diagnostic> {
     #[cfg(test)]
@@ -895,17 +909,25 @@ fn compile_core_with_budget(
     dialect.validate_opaque_types()?;
     let reservation = lower::Reservation::new(&dialect.reserved_names, name);
     reservation.check(name, Pos { line: 1, col: 1 })?;
-    let (expanded_node, aliases) = expand_declaration(
+    let (expanded_node, aliases, type_defs_text) = expand_declaration(
         dialect,
         name,
         source,
         &dialect.reserved_names,
         false,
+        allow_root_type_defs,
         budget,
     )?;
     let lowered =
         lower::lower_form_to_ir_with_budget(&expanded_node, &aliases, reservation, budget)?;
-    let expanded = syntax::format_syntax_with_capacity(&expanded_node, source.len());
+    let expanded = if type_defs_text.is_empty() {
+        syntax::format_syntax_with_capacity(&expanded_node, source.len())
+    } else {
+        let mut out = type_defs_text.join("\n");
+        out.push('\n');
+        out.push_str(&syntax::format_syntax(&expanded_node));
+        out
+    };
     let resolved_contract =
         dialect.resolve_contract(&lowered.meta, lowered.ir.lambda(lowered.root).pos)?;
     let inferred = typer::check_lambda_with_limits(
@@ -956,8 +978,17 @@ pub(crate) fn compile_with(
     name: &str,
     source: &str,
 ) -> Result<Compiled, Diagnostic> {
+    compile_with_mode(dialect, name, source, false)
+}
+
+fn compile_with_mode(
+    dialect: &Dialect,
+    name: &str,
+    source: &str,
+    allow_root_type_defs: bool,
+) -> Result<Compiled, Diagnostic> {
     let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
-    let core = compile_core_with_budget(dialect, name, source, &mut budget)?;
+    let core = compile_core_with_budget(dialect, name, source, allow_root_type_defs, &mut budget)?;
     let signature =
         signature::from_inferred(&core.inferred, Some(&core.aliases), &core.ir, core.root)?;
     Ok(Compiled {
@@ -965,6 +996,41 @@ pub(crate) fn compile_with(
         signature,
         expanded: core.expanded,
         meta: core.meta,
+    })
+}
+
+pub(crate) fn declare_expanded_with(
+    dialect: &Dialect,
+    name: &str,
+    artifact_name: Option<&str>,
+    source: &str,
+) -> Result<CompiledFn, Diagnostic> {
+    #[cfg(feature = "modules")]
+    {
+        let forms = syntax::parse_prelude_forms_with(source, dialect.source_limits)?;
+        let is_module_expanded = forms.iter().any(|form| {
+            matches!(
+                &form.kind,
+                syntax::SyntaxKind::List(items)
+                    if matches!(
+                        items.first().map(|n| &n.kind),
+                        Some(syntax::SyntaxKind::Symbol(head))
+                            if matches!(head.as_ref(), "def" | "defn" | "defsig")
+                    )
+            )
+        });
+        if is_module_expanded {
+            return module::recompile_expanded_module(dialect, name, artifact_name, source);
+        }
+    }
+    #[cfg(not(feature = "modules"))]
+    let _ = artifact_name;
+    let c = compile_with_mode(dialect, name, source, true)?;
+    Ok(CompiledFn {
+        program: c.program,
+        signature: c.signature,
+        expanded: c.expanded,
+        meta: c.meta,
     })
 }
 
@@ -1083,8 +1149,15 @@ pub fn free_symbols(
 ) -> Result<std::collections::BTreeSet<String>, Diagnostic> {
     let mut budget = budget::CompileBudgetGuard::new(dialect.compile_budget_ref());
     let empty = std::collections::BTreeSet::new();
-    let (expanded_node, aliases) =
-        expand_declaration(dialect, "<source>", source, &empty, true, &mut budget)?;
+    let (expanded_node, aliases, _) = expand_declaration(
+        dialect,
+        "<source>",
+        source,
+        &empty,
+        true,
+        false,
+        &mut budget,
+    )?;
     let mut free = lower::collect_free_symbols_with_budget(&expanded_node, &aliases, &mut budget)?;
     for builtin in builtin_names() {
         free.remove(builtin);

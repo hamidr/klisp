@@ -5,7 +5,9 @@ use crate::edn_codec::{
     decode_with, find_field, unescape_str, write_char, write_float, write_str, write_with, Build,
     DecodeWalk, Level, Read, ValueReader, ValueWriter,
 };
-use crate::edn_codec::{open_value_text, read_edn_level, write_key, write_record_key, EdnDialect};
+use crate::edn_codec::{
+    key_matches, open_value_text, read_edn_level, write_key, write_record_key, EdnDialect,
+};
 use crate::eval::Program;
 use crate::eval::{CallFrame, FinallyPending, HandlerFrame};
 use crate::host_pure::HostPureFn;
@@ -1890,36 +1892,152 @@ fn decode_bool_field(pairs: &[(Node, Node)], name: &str) -> Result<bool, Artifac
     Ok(*b)
 }
 
-fn decode_key_type(node: &Node) -> Result<KeyType, ArtifactError> {
-    match &node.kind {
-        NodeKind::Str(raw) => match decode_esc(raw)?.as_str() {
-            "int" => Ok(KeyType::Int),
-            "bool" => Ok(KeyType::Bool),
-            "text" => Ok(KeyType::Text),
-            other => Err(ArtifactError::InvalidFormat(format!(
-                "invalid key type `{other}`"
-            ))),
+fn decode_key_type(root: &Node) -> Result<KeyType, ArtifactError> {
+    enum Task<'a> {
+        Enter(&'a Node<'a>),
+        FinishScriptOpaque(String),
+        FinishEnum {
+            name: String,
+            variants: Vec<(String, bool)>,
         },
-        NodeKind::Vector(items, _) => match items.as_slice() {
-            [Node {
-                kind: NodeKind::Str("opaque"),
-                ..
-            }, Node {
-                kind: NodeKind::Str(raw_name),
-                ..
-            }] => {
-                let name = decode_esc(raw_name)?;
-                if name.is_empty() {
-                    return Err(ArtifactError::InvalidFormat(
-                        "opaque key type name must be non-empty".into(),
-                    ));
-                }
-                Ok(KeyType::Opaque(name))
-            }
-            _ => Err(ArtifactError::InvalidFormat("expected key type".into())),
-        },
-        _ => Err(ArtifactError::InvalidFormat("expected key type".into())),
     }
+
+    let mut stack = vec![Task::Enter(root)];
+    let mut results: Vec<KeyType> = Vec::new();
+
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Enter(node) => match &node.kind {
+                NodeKind::Str(raw) => match decode_esc(raw)?.as_str() {
+                    "int" => results.push(KeyType::Int),
+                    "bool" => results.push(KeyType::Bool),
+                    "text" => results.push(KeyType::Text),
+                    other => {
+                        return Err(ArtifactError::InvalidFormat(format!(
+                            "invalid key type `{other}`"
+                        )));
+                    }
+                },
+                NodeKind::Vector(items, _) => match items.as_slice() {
+                    [Node {
+                        kind: NodeKind::Str("opaque"),
+                        ..
+                    }, Node {
+                        kind: NodeKind::Str(raw_name),
+                        ..
+                    }] => {
+                        let name = decode_esc(raw_name)?;
+                        if name.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "opaque key type name must be non-empty".into(),
+                            ));
+                        }
+                        results.push(KeyType::Opaque(name));
+                    }
+                    [Node {
+                        kind: NodeKind::Str("script_opaque"),
+                        ..
+                    }, Node {
+                        kind: NodeKind::Str(raw_name),
+                        ..
+                    }, inner] => {
+                        let name = decode_esc(raw_name)?;
+                        if name.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "script_opaque key type name must be non-empty".into(),
+                            ));
+                        }
+                        stack.push(Task::FinishScriptOpaque(name));
+                        stack.push(Task::Enter(inner));
+                    }
+                    [Node {
+                        kind: NodeKind::Str("enum"),
+                        ..
+                    }, Node {
+                        kind: NodeKind::Str(raw_name),
+                        ..
+                    }, Node {
+                        kind: NodeKind::Vector(vnodes, _),
+                        ..
+                    }] => {
+                        let name = decode_esc(raw_name)?;
+                        if name.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "enum key type name must be non-empty".into(),
+                            ));
+                        }
+                        if vnodes.is_empty() {
+                            return Err(ArtifactError::InvalidFormat(
+                                "enum key type requires at least 1 variant".into(),
+                            ));
+                        }
+                        let mut variants = Vec::with_capacity(vnodes.len());
+                        let mut payload_nodes = Vec::new();
+                        for vnode in vnodes {
+                            let NodeKind::Vector(pair, _) = &vnode.kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected enum key variant [tag payload] pair".into(),
+                                ));
+                            };
+                            if pair.len() != 2 {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected enum key variant [tag payload] pair".into(),
+                                ));
+                            }
+                            let NodeKind::Str(raw_tag) = &pair[0].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected enum key variant tag".into(),
+                                ));
+                            };
+                            let tag = decode_esc(raw_tag)?;
+                            if tag.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "enum key variant tag must be non-empty".into(),
+                                ));
+                            }
+                            let has_payload = !matches!(pair[1].kind, NodeKind::Nil);
+                            if has_payload {
+                                payload_nodes.push(&pair[1]);
+                            }
+                            variants.push((tag, has_payload));
+                        }
+                        stack.push(Task::FinishEnum { name, variants });
+                        for sub in payload_nodes.into_iter().rev() {
+                            stack.push(Task::Enter(sub));
+                        }
+                    }
+                    _ => return Err(ArtifactError::InvalidFormat("expected key type".into())),
+                },
+                _ => return Err(ArtifactError::InvalidFormat("expected key type".into())),
+            },
+            Task::FinishScriptOpaque(name) => {
+                let inner = results.pop().expect("script_opaque key inner");
+                results.push(KeyType::script_opaque(name, inner));
+            }
+            Task::FinishEnum { name, variants } => {
+                let payload_count = variants.iter().filter(|(_, has)| *has).count();
+                let start = results.len() - payload_count;
+                let mut payloads = results.drain(start..);
+                let mut map = BTreeMap::new();
+                for (tag, has_payload) in variants {
+                    let payload = if has_payload {
+                        Some(payloads.next().expect("enum key payload"))
+                    } else {
+                        None
+                    };
+                    if map.insert(tag, payload).is_some() {
+                        return Err(ArtifactError::InvalidFormat(
+                            "duplicate enum key variant tag".into(),
+                        ));
+                    }
+                }
+                drop(payloads);
+                results.push(KeyType::enum_type(name, map));
+            }
+        }
+    }
+
+    Ok(results.pop().expect("root key type"))
 }
 
 fn decode_boundary(name: &str) -> Result<BoundaryType, ArtifactError> {
@@ -1941,6 +2059,7 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
 
     enum Task<'a> {
         Enter(&'a Node<'a>),
+        FinishScriptOpaque(String),
         FinishOption,
         FinishList,
         FinishTuple(usize),
@@ -1989,6 +2108,21 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                                 ));
                             }
                             results.push((BoundaryType::Opaque(name), 0));
+                        }
+                        "script_opaque" if items.len() == 3 => {
+                            let NodeKind::Str(raw_name) = &items[1].kind else {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "expected script_opaque type name string".into(),
+                                ));
+                            };
+                            let name = decode_esc(raw_name)?;
+                            if name.is_empty() {
+                                return Err(ArtifactError::InvalidFormat(
+                                    "script_opaque boundary type name must be non-empty".into(),
+                                ));
+                            }
+                            stack.push(Task::FinishScriptOpaque(name));
+                            stack.push(Task::Enter(&items[2]));
                         }
                         "option" if items.len() == 2 => {
                             stack.push(Task::FinishOption);
@@ -2135,6 +2269,20 @@ fn decode_boundary_node(root: &Node) -> Result<BoundaryType, ArtifactError> {
                     ));
                 }
             },
+            Task::FinishScriptOpaque(name) => {
+                let (inner, flags) = results.pop().expect("script_opaque inner");
+                if (flags & HAS_OPEN_RECORD) != 0 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "script_opaque inner type cannot contain open record".into(),
+                    ));
+                }
+                if (flags & HAS_PIPE) != 0 {
+                    return Err(ArtifactError::InvalidFormat(
+                        "script_opaque inner type cannot contain pipe".into(),
+                    ));
+                }
+                results.push((BoundaryType::script_opaque(name, inner), flags));
+            }
             Task::FinishOption => {
                 let (inner, flags) = results.pop().expect("option inner");
                 results.push((BoundaryType::option(inner), flags));
@@ -2280,9 +2428,24 @@ pub fn artifact_fallback_info_with(
     text: &str,
     limits: SourceLimits,
 ) -> Result<ArtifactFallbackInfo, ArtifactError> {
+    let (info, _) = artifact_fallback_info_and_name_with(text, limits)?;
+    Ok(info)
+}
+
+fn artifact_fallback_info_and_name_with(
+    text: &str,
+    limits: SourceLimits,
+) -> Result<(ArtifactFallbackInfo, Option<String>), ArtifactError> {
     let root = parse_single_root(text, limits)?;
     let pairs = root_map(&root)?;
     let _ver = decode_int_field(pairs, "version")?;
+    let artifact_name = match find_field(pairs, "name") {
+        Some(Node {
+            kind: NodeKind::Str(raw),
+            ..
+        }) => Some(decode_esc(raw)?),
+        _ => None,
+    };
     let expanded = decode_str_field(pairs, "expanded")?;
     let signature = decode_signature(pairs)?;
     let commands = decode_cmd_sig_list(pairs, "commands", "command")?;
@@ -2297,15 +2460,18 @@ pub fn artifact_fallback_info_with(
         &pipe_sources,
         &host_pure_fns,
     )?;
-    Ok(ArtifactFallbackInfo {
-        expanded,
-        signature,
-        commands,
-        pipe_sources,
-        host_pure_fns,
-        specialized_commands,
-        opaque_types,
-    })
+    Ok((
+        ArtifactFallbackInfo {
+            expanded,
+            signature,
+            commands,
+            pipe_sources,
+            host_pure_fns,
+            specialized_commands,
+            opaque_types,
+        },
+        artifact_name,
+    ))
 }
 
 /// Recompiles a serialized [`CompiledFn`] artifact against `dialect` using
@@ -2336,8 +2502,8 @@ pub fn recompile_artifact_with(
     text: &str,
     limits: SourceLimits,
 ) -> Result<CompiledFn, ArtifactRecompileError> {
-    let info =
-        artifact_fallback_info_with(text, limits).map_err(ArtifactRecompileError::Artifact)?;
+    let (info, artifact_name) = artifact_fallback_info_and_name_with(text, limits)
+        .map_err(ArtifactRecompileError::Artifact)?;
     validate_recompile_opaque_types(&info.opaque_types, dialect.opaque_types())?;
     validate_capabilities("command", &info.commands, dialect.commands())?;
     validate_capabilities("pipe source", &info.pipe_sources, dialect.pipe_sources())?;
@@ -2378,8 +2544,13 @@ pub fn recompile_artifact_with(
             recompile_dialect = recompile_dialect.with_contract(floor);
         }
     }
-    let compiled = crate::declare_with(&recompile_dialect, name, &info.expanded)
-        .map_err(ArtifactRecompileError::Compile)?;
+    let compiled = crate::declare_expanded_with(
+        &recompile_dialect,
+        name,
+        artifact_name.as_deref(),
+        &info.expanded,
+    )
+    .map_err(ArtifactRecompileError::Compile)?;
     if compiled.signature() != &info.signature {
         return Err(ArtifactRecompileError::SignatureMismatch {
             stored: Box::new(info.signature),
@@ -3132,7 +3303,7 @@ impl<'a> ValueWriter<'a> for ConstText {
                     if i > 0 {
                         out.push(' ');
                     }
-                    write_const_scalar(out, &key.to_value());
+                    write_const_key(out, key);
                 }
                 out.push_str("]]");
                 return None;
@@ -3142,6 +3313,10 @@ impl<'a> ValueWriter<'a> for ConstText {
                 write_str(out, &variant.enum_name);
                 out.push(' ');
                 write_str(out, &variant.tag);
+                if variant.ordinal != 0 {
+                    out.push_str(" :ord ");
+                    out.push_str(&variant.ordinal.to_string());
+                }
                 if variant.payload.is_none() {
                     out.push(']');
                     return None;
@@ -3161,11 +3336,71 @@ impl<'a> ValueWriter<'a> for ConstText {
     }
 
     fn entry_key(&mut self, out: &mut String, key: &crate::value::Key) {
-        write_const_scalar(out, &key.to_value());
+        write_const_key(out, key);
     }
 
     fn field_name(&mut self, out: &mut String, name: &str) {
         write_str(out, name);
+    }
+}
+
+fn write_const_key(out: &mut String, key: &crate::value::Key) {
+    let mut cur = key;
+    let mut closes = 0usize;
+    loop {
+        match cur {
+            crate::value::Key::Int(n) => {
+                out.push_str("[\"int\" ");
+                out.push_str(&n.to_string());
+                out.push(']');
+                break;
+            }
+            crate::value::Key::Bool(b) => {
+                out.push_str("[\"bool\" ");
+                out.push_str(if *b { "true" } else { "false" });
+                out.push(']');
+                break;
+            }
+            crate::value::Key::Char(c) => {
+                out.push_str("[\"char\" ");
+                write_char(out, *c);
+                out.push(']');
+                break;
+            }
+            crate::value::Key::Text(s) => {
+                out.push_str("[\"text\" ");
+                write_str(out, s);
+                out.push(']');
+                break;
+            }
+            crate::value::Key::Variant(variant) => {
+                out.push_str("[\"variant\" ");
+                write_str(out, &variant.enum_name);
+                out.push(' ');
+                write_str(out, &variant.tag);
+                if variant.ordinal != 0 {
+                    out.push_str(" :ord ");
+                    out.push_str(&variant.ordinal.to_string());
+                }
+                match &variant.payload {
+                    None => {
+                        out.push(']');
+                        break;
+                    }
+                    Some(next) => {
+                        out.push(' ');
+                        closes += 1;
+                        cur = next;
+                    }
+                }
+            }
+            crate::value::Key::Opaque(_) => {
+                unreachable!("non-ground opaque key in LoadConst")
+            }
+        }
+    }
+    for _ in 0..closes {
+        out.push(']');
     }
 }
 
@@ -3288,8 +3523,8 @@ impl<'a, 'e> ValueReader<'a, 'e> for ConstText {
                 }, Node {
                     kind: NodeKind::Str(raw_tag),
                     ..
-                }, payload @ ..],
-            ) if payload.len() <= 1 => {
+                }, rest @ ..],
+            ) => {
                 let enum_name = decode_esc(raw_enum)?;
                 let tag = decode_esc(raw_tag)?;
                 if enum_name.is_empty() || tag.is_empty() {
@@ -3297,12 +3532,48 @@ impl<'a, 'e> ValueReader<'a, 'e> for ConstText {
                         "const variant enum name and tag must be non-empty".to_string(),
                     ));
                 }
-                let Some(payload) = payload.first() else {
-                    return Ok(Some(Value::variant(enum_name, tag, None)));
+                let (ordinal, payload) = match rest {
+                    [] => (0u32, None),
+                    [p] => (0u32, Some(p)),
+                    [ord_key, Node {
+                        kind: NodeKind::Int(raw_ord),
+                        ..
+                    }] if key_matches(ord_key, "ord") => {
+                        let ordinal = u32::try_from(*raw_ord).map_err(|_| {
+                            ArtifactError::InvalidFormat(
+                                "const variant ordinal out of range".into(),
+                            )
+                        })?;
+                        (ordinal, None)
+                    }
+                    [ord_key, Node {
+                        kind: NodeKind::Int(raw_ord),
+                        ..
+                    }, p]
+                        if key_matches(ord_key, "ord") =>
+                    {
+                        let ordinal = u32::try_from(*raw_ord).map_err(|_| {
+                            ArtifactError::InvalidFormat(
+                                "const variant ordinal out of range".into(),
+                            )
+                        })?;
+                        (ordinal, Some(p))
+                    }
+                    _ => {
+                        return Err(ArtifactError::InvalidFormat(
+                            "invalid const variant form".to_string(),
+                        ))
+                    }
+                };
+                let Some(payload) = payload else {
+                    return Ok(Some(Value::variant_with_ordinal(
+                        enum_name, tag, ordinal, None,
+                    )));
                 };
                 walk.exit(Build::Variant {
                     enum_name,
                     tag,
+                    ordinal,
                     payload: true,
                 });
                 walk.enter(Read::Node(payload));

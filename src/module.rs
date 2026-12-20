@@ -107,6 +107,7 @@ pub(crate) fn parse_declaration_with_includes(
     name: &str,
     source: &str,
     reserved: &BTreeSet<String>,
+    allow_root_type_defs: bool,
 ) -> Result<ParsedDeclaration, Diagnostic> {
     let mut active_set = BTreeSet::new();
     active_set.insert(name.to_string());
@@ -118,7 +119,7 @@ pub(crate) fn parse_declaration_with_includes(
         type_defs: Vec::new(),
         body_forms: Vec::new(),
     };
-    collect_single_decl(dialect, name, source, &mut state)?;
+    collect_single_decl(dialect, name, source, allow_root_type_defs, &mut state)?;
     if state.body_forms.is_empty() {
         if !state.macro_defs.is_empty() {
             return Err(Diagnostic::unplaced(
@@ -209,6 +210,7 @@ fn collect_single_decl(
     dialect: &Dialect,
     root_name: &str,
     root_source: &str,
+    allow_root_type_defs: bool,
     state: &mut SingleDeclState,
 ) -> Result<(), Diagnostic> {
     let mut frames = vec![open_single_decl_frame(
@@ -301,7 +303,13 @@ fn collect_single_decl(
                 continue;
             }
         }
-        if !is_root && (form.is_deftype() || form.is_defdata()) {
+        if (!is_root || allow_root_type_defs) && (form.is_deftype() || form.is_defdata()) {
+            if is_root && !state.body_forms.is_empty() {
+                return Err(Diagnostic::new(
+                    "a declaration is exactly one form; this starts a second one",
+                    form.pos,
+                ));
+            }
             state.type_defs.push((source_name.to_string(), form));
             continue;
         }
@@ -487,6 +495,34 @@ pub fn declare_module(dialect: &Dialect, name: &str, source: &str) -> Result<Mod
     state.active_set.insert(name.to_string());
     collect_source(dialect, name, source, &mut state)?;
     compile_collected(dialect, name, state, None)
+}
+
+#[cfg(feature = "modules")]
+pub(crate) fn recompile_expanded_module(
+    dialect: &Dialect,
+    target_name: &str,
+    artifact_name: Option<&str>,
+    source: &str,
+) -> Result<CompiledFn, Diagnostic> {
+    let mut state = CollectState::new(dialect.source_limits.max_bytes);
+    #[cfg(feature = "include")]
+    state.active_set.insert(target_name.to_string());
+    collect_source(dialect, target_name, source, &mut state)?;
+    let lookup_name = artifact_name.unwrap_or(target_name);
+    let mut module = compile_collected(dialect, target_name, state, Some(lookup_name))?;
+    let mut compiled = module
+        .public_fns
+        .remove(target_name)
+        .or_else(|| artifact_name.and_then(|orig| module.public_fns.remove(orig)))
+        .ok_or_else(|| {
+            Diagnostic::unplaced(format!(
+                "recompiled expanded module does not export `{target_name}`"
+            ))
+        })?;
+    if compiled.program.name.as_ref() != target_name {
+        compiled.program.name = Arc::from(target_name);
+    }
+    Ok(compiled)
 }
 
 /// Declares and type-checks a single target function `name` against `dialect`
@@ -1284,10 +1320,16 @@ fn compile_collected(
         dialect.type_limits.max_nodes,
         &mut budget,
     )?;
+    let mut expanded_header_forms: Vec<String> =
+        Vec::with_capacity(type_defs.len() + sig_defs.len());
+    for (_, tform) in &type_defs {
+        expanded_header_forms.push(syntax::format_syntax(tform));
+    }
     let mut ir = crate::ir::IrArena::new();
     let mut sig_map = BTreeMap::new();
     let mut sig_sources: BTreeMap<Arc<str>, String> = BTreeMap::new();
     for (src_name, sform) in sig_defs {
+        expanded_header_forms.push(syntax::format_syntax(&sform));
         let sig = lower::parse_defsig_to_ir_with_budget(
             &sform,
             &mut ir,
@@ -1507,6 +1549,23 @@ fn compile_collected(
             &dialect.pure_fns,
         )?,
     ));
+    let module_expanded = if expanded_header_forms.is_empty() && lowered_defs.len() == 1 {
+        None
+    } else {
+        let mut parts = expanded_header_forms;
+        for (idx, (def_name, _)) in lowered_defs.iter().enumerate() {
+            let body = expanded_texts
+                .get(def_name)
+                .map(String::as_str)
+                .unwrap_or_default();
+            if def_privates[idx] {
+                parts.push(format!("(def ^:private {def_name} {body})"));
+            } else {
+                parts.push(format!("(def {def_name} {body})"));
+            }
+        }
+        Some(parts.join("\n"))
+    };
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
@@ -1526,7 +1585,9 @@ fn compile_collected(
             &mut copy_memo,
         ) {
             Ok(sig) => {
-                let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
+                let expanded = module_expanded
+                    .clone()
+                    .unwrap_or_else(|| expanded_texts.remove(&def_name).unwrap_or_default());
                 let meta = def_metas.remove(&def_name).unwrap_or_default();
                 let program = Program {
                     name: Arc::clone(&def_name),

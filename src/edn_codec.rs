@@ -196,6 +196,10 @@ pub(crate) fn open_value_text<'a>(out: &mut String, v: &'a Value) -> Option<Leve
             write_str(out, &variant.enum_name);
             out.push(' ');
             write_str(out, &variant.tag);
+            if variant.ordinal != 0 {
+                out.push_str(" :ord ");
+                out.push_str(&variant.ordinal.to_string());
+            }
             if variant.payload.is_none() {
                 out.push(')');
                 return None;
@@ -250,6 +254,7 @@ pub(crate) enum Build {
     Variant {
         enum_name: String,
         tag: String,
+        ordinal: u32,
         payload: bool,
     },
     Closure {
@@ -450,10 +455,11 @@ fn schedule_list_form<'a, 'e>(
         }
         [head, items @ ..] if matches!(head.kind, NodeKind::Symbol("variant")) => {
             match decode_variant_parts(items) {
-                Ok((enum_name, tag, payload)) => {
+                Ok((enum_name, tag, ordinal, payload)) => {
                     walk.exit(Build::Variant {
                         enum_name,
                         tag,
+                        ordinal,
                         payload: payload.is_some(),
                     });
                     walk.enter_all(payload.map(Read::Node));
@@ -536,10 +542,11 @@ impl Build {
             Build::Variant {
                 enum_name,
                 tag,
+                ordinal,
                 payload,
             } => {
                 let payload = if payload { built.pop() } else { None };
-                Value::variant(enum_name, tag, payload)
+                Value::variant_with_ordinal(enum_name, tag, ordinal, payload)
             }
             Build::Closure { chunk_id, captures } => {
                 Value::Func(crate::value::Func(crate::value::Callable::Closure {
@@ -625,6 +632,10 @@ pub(crate) fn write_key(out: &mut String, key: &Key) {
                 write_str(out, &variant.enum_name);
                 out.push(' ');
                 write_str(out, &variant.tag);
+                if variant.ordinal != 0 {
+                    out.push_str(" :ord ");
+                    out.push_str(&variant.ordinal.to_string());
+                }
                 match &variant.payload {
                     None => {
                         out.push(')');
@@ -842,12 +853,18 @@ pub(crate) fn decode_tuple_items<'a, 'e>(
     Ok(items)
 }
 
+fn decode_variant_ordinal(node: &Node<'_>) -> Result<u32, &'static str> {
+    match &node.kind {
+        NodeKind::Int(n) => u32::try_from(*n).map_err(|_| "variant ordinal out of range"),
+        _ => Err("variant ordinal must be a non-negative integer"),
+    }
+}
+
 pub(crate) fn decode_variant_parts<'a, 'e>(
     items: &'a [Node<'e>],
-) -> Result<(String, String, Option<&'a Node<'e>>), &'static str> {
-    let (enum_node, tag_node, payload_node) = match items {
-        [e, t] => (e, t, None),
-        [e, t, p] => (e, t, Some(p)),
+) -> Result<(String, String, u32, Option<&'a Node<'e>>), &'static str> {
+    let (enum_node, tag_node, rest) = match items {
+        [e, t, rest @ ..] => (e, t, rest),
         _ => return Err("variant value requires (variant \"Enum\" \"Tag\" [payload])"),
     };
     let NodeKind::Str(raw_enum) = &enum_node.kind else {
@@ -861,7 +878,18 @@ pub(crate) fn decode_variant_parts<'a, 'e>(
     if enum_name.is_empty() || tag.is_empty() {
         return Err("variant enum name and tag must be non-empty");
     }
-    Ok((enum_name, tag, payload_node))
+    let (ordinal, payload_node) = match rest {
+        [] => (0, None),
+        [p] => (0, Some(p)),
+        [ord_key, ord_val] if key_matches(ord_key, "ord") => {
+            (decode_variant_ordinal(ord_val)?, None)
+        }
+        [ord_key, ord_val, p] if key_matches(ord_key, "ord") => {
+            (decode_variant_ordinal(ord_val)?, Some(p))
+        }
+        _ => return Err("variant value requires (variant \"Enum\" \"Tag\" [payload])"),
+    };
+    Ok((enum_name, tag, ordinal, payload_node))
 }
 
 pub(crate) fn is_blank(text: &str) -> bool {
