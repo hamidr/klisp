@@ -98,11 +98,14 @@ dialect-bound artifacts without `io` taint.
 
 2. **Opaque callback context (`klisp_pure_call_ctx`):**
    Valid only for the duration of one `klisp_pure_fn` invocation on that thread.
-   Each `args[i]` is a borrowed `const klisp_value *` valid only during the
-   callback. Expose:
+   Each `args[i]` is a borrowed `Arc`-backed `const klisp_value *` handle
+   (`klisp-capi/src/value.rs:90-102`) valid for the duration of the callback,
+   so callbacks may both read `args[i]` and safely call `klisp_value_clone`
+   without undefined behavior. Expose:
    - `klisp_pure_call_ctx_set_value(ctx, value, out_error)`: clones `value` as
      the callback's return value (the host still owns and frees its `value`
-     handle). Last outcome call wins.
+     handle). Last outcome call wins. Return-type conformance and returned
+     value `heap_bytes` are checked by the VM (`src/eval.rs:919-933`).
    - `klisp_pure_call_ctx_set_error(ctx, message, message_len, out_error)`:
      records a `HostPureError::new(message)` (maps to `CallError::Body`),
      allowing C hosts (e.g. PostgreSQL `PG_TRY`/`PG_CATCH`) to report failures
@@ -113,12 +116,14 @@ dialect-bound artifacts without `io` taint.
      `ctx`, and returns `KLISP_STATUS_OK`.
    - `klisp_pure_call_ctx_fuel_remaining(ctx, out_fuel, out_error)`: delegates
      to `HostCallContext::fuel_remaining()`.
-   - `klisp_pure_call_ctx_try_alloc(ctx, bytes, out_ok, out_error)`: delegates
-     to `HostCallContext::budget().try_alloc(bytes)`. On success pushes the
-     `BudgetGuard` into `ctx` (automatically released when the callback returns,
-     before the VM charges the returned `Value`) and writes `true` to `*out_ok`;
-     on `BudgetExceeded` writes `false`, latches `HostPureError::from(BudgetExceeded)`
-     on `ctx`, and returns `KLISP_STATUS_OK`.
+   - `klisp_pure_call_ctx_charge_memory(ctx, bytes, out_ok, out_error)`:
+     delegates to `HostCallContext::budget().charge(bytes)`
+     (`src/budget.rs:6-9`). On success accumulates `charged_bytes` on `ctx`
+     (released via `Budget::release(charged_bytes)` in `Drop` when the callback
+     returns, before the VM charges the returned `Value`'s `heap_bytes`) and
+     writes `true` to `*out_ok`; on `BudgetExceeded` writes `false`, latches
+     `HostPureError::from(BudgetExceeded)` on `ctx`, and returns
+     `KLISP_STATUS_OK`.
    - `klisp_pure_call_ctx_is_cancelled(ctx, out_cancelled, out_error)`:
      delegates to `HostCallContext::is_cancelled()`.
    - Outcome precedence when the callback returns: if a fuel or memory budget
@@ -143,11 +148,11 @@ dialect-bound artifacts without `io` taint.
 
 4. **C++ wrappers (`klisp-capi/include/klisp.hpp`):**
    - Add `PureCallCtx` (non-owning view wrapping `klisp_pure_call_ctx *` with
-     `set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `try_alloc`,
+     `set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `charge_memory`,
      `is_cancelled`).
    - Add `DialectBuilder::add_pure_fn` (both raw `klisp_pure_fn` + `user_data`
-     and a `std::function<void(const std::vector<Value> &, PureCallCtx &)>` or
-     borrowed-span overload that owns the functor via `free_user_data`).
+     and a `std::function<void(const std::vector<Value> &, PureCallCtx &)>`
+     overload that owns the functor via `free_user_data`).
    - Add `CompiledFn::from_artifact_text_with_dialect` and
      `CompiledFn::from_artifact_text_with_dialect_and_limits`.
 
@@ -160,10 +165,13 @@ dialect-bound artifacts without `io` taint.
 - *Take ownership of `value` in `klisp_pure_call_ctx_set_value` (consuming the
   handle):* Lost because every other `klisp-capi` API borrows input `klisp_value *`
   handles; consuming a handle in one setter invites double-free bugs in C hosts.
-- *Expose raw `BudgetGuard` handles to C for `try_alloc`:* Lost because leaking
-  a guard on an early error return in C would permanently leak host memory
-  budget; tying guards to `klisp_pure_call_ctx`'s lifetime guarantees automatic
-  release when the callback returns.
+- *Expose manual `release_memory` to C callbacks:* Lost because forgetting to
+  call `release_memory` on an early error return in C would permanently leak
+  host memory budget; accumulating `charged_bytes` on `klisp_pure_call_ctx` and
+  releasing in `Drop` guarantees balanced accounting when the callback returns.
+- *Pass stack-allocated `klisp_value` structs in `args`:* Lost because
+  `klisp_value_clone` calls `Arc::increment_strong_count` on the pointer;
+  `Arc`-backed handles make `klisp_value_clone(args[i])` safe.
 - *Enforce a runtime thread-local lock rejecting `klisp_compiled_fn_call` inside
   a pure callback:* Deferred; documenting the contract matches `klisp_loader_fn`
   and `klisp_budget_fn` without adding TLS overhead to every pure call.
@@ -186,9 +194,9 @@ dialect-bound artifacts without `io` taint.
   exactly once only after builder, dialect, and `CompiledFn` handles all drop.
 - **G2 Context hooks and errors:** `klisp-capi` tests verify `set_value`,
   `set_error` -> `CallError::Body`, `charge_fuel` + `fuel_remaining` ->
-  `CallError::Fuel`, `try_alloc` -> `CallError::Memory` with balanced host
-  budget release, `is_cancelled`, missing outcome -> `CallError::Body`, and
-  multi-threaded concurrent calls.
+  `CallError::Fuel`, `charge_memory` -> `CallError::Memory` with balanced host
+  budget release, `is_cancelled`, `klisp_value_clone(args[i])`, missing outcome
+  -> `CallError::Body`, and multi-threaded concurrent calls.
 - **G3 Dialect-bound artifacts:** `klisp-capi` tests verify
   `klisp_compiled_fn_from_artifact_text_with_dialect` and `*_and_limits`
   round-trip pure host functions and host opaque types, and return
@@ -208,7 +216,7 @@ dialect-bound artifacts without `io` taint.
 - [ ] T3 Regenerate `klisp-capi/include/klisp.h` and add `PureCallCtx`, `DialectBuilder::add_pure_fn`, and `CompiledFn::from_artifact_text_with_dialect*` in `klisp-capi/include/klisp.hpp` (after: T2)
 - [ ] T4 Add Rust FFI tests (registration, `user_data` drop timing, fuel/memory/cancel/error hooks, multi-threaded calls, dialect-bound artifact reload and failures) and C++ `klisp.hpp` tests (after: T3)
 - [ ] G1 Registration and `user_data` lifetime: `cargo test --manifest-path klisp-capi/Cargo.toml` passes pure fn calls (`io == false`) and drop timing tests (after: T4)
-- [ ] G2 Context hooks and errors: `klisp-capi` tests pass `set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `try_alloc`, `is_cancelled`, and concurrent calls (after: T4)
+- [ ] G2 Context hooks and errors: `klisp-capi` tests pass `set_value`, `set_error`, `charge_fuel`, `fuel_remaining`, `charge_memory`, `is_cancelled`, `klisp_value_clone(args[i])`, and concurrent calls (after: T4)
 - [ ] G3 Dialect-bound artifacts: `klisp-capi` tests pass `from_artifact_text_with_dialect*` round-trips and error rejections (after: T4)
 - [ ] G4 C++ wrapper and header parity: `tests/header.rs` and C++ `ctest` suites pass for `add_pure_fn` and `from_artifact_text_with_dialect` (after: T4)
 - [ ] G5 Full gates: `scripts/gates.sh` passes (with `callgraph` baseline updated) and `cargo check --manifest-path klisp-capi/Cargo.toml --no-default-features` passes (after: T4)
