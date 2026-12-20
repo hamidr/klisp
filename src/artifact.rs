@@ -165,7 +165,7 @@ pub(crate) fn fn_to_text(f: &CompiledFn) -> String {
     out.push_str(" :name ");
     write_str(&mut out, f.name());
     out.push_str(" :expanded ");
-    write_str(&mut out, f.expanded());
+    write_str(&mut out, f.artifact_expanded());
     out.push_str(" :signature {:params [");
     for (i, p) in f.signature.params.iter().enumerate() {
         if i > 0 {
@@ -2650,6 +2650,7 @@ pub(crate) fn fn_from_text_with_dialect(
         program,
         signature,
         expanded,
+        artifact_expanded: None,
         meta,
     })
 }
@@ -5908,6 +5909,7 @@ mod record_artifact_tests {
                 effects: Effects::default(),
             },
             expanded: "(fn [] 0)".to_string(),
+            artifact_expanded: None,
             meta: BTreeMap::new(),
         };
 
@@ -6040,6 +6042,7 @@ mod record_artifact_tests {
                 effects: Effects::default(),
             },
             expanded: "(fn [] \"ok\")".to_string(),
+            artifact_expanded: None,
             meta: BTreeMap::new(),
         };
 
@@ -6246,6 +6249,7 @@ mod record_artifact_tests {
                 effects: Effects::default(),
             },
             expanded: "(fn [x] x)".to_string(),
+            artifact_expanded: None,
             meta: BTreeMap::new(),
         };
 

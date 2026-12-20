@@ -1549,23 +1549,24 @@ fn compile_collected(
             &dialect.pure_fns,
         )?,
     ));
-    let module_expanded = if expanded_header_forms.is_empty() && lowered_defs.len() == 1 {
-        None
-    } else {
-        let mut parts = expanded_header_forms;
-        for (idx, (def_name, _)) in lowered_defs.iter().enumerate() {
-            let body = expanded_texts
-                .get(def_name)
-                .map(String::as_str)
-                .unwrap_or_default();
-            if def_privates[idx] {
-                parts.push(format!("(def ^:private {def_name} {body})"));
-            } else {
-                parts.push(format!("(def {def_name} {body})"));
+    let module_expanded: Option<Arc<str>> =
+        if expanded_header_forms.is_empty() && lowered_defs.len() == 1 {
+            None
+        } else {
+            let mut parts = expanded_header_forms;
+            for (idx, (def_name, _)) in lowered_defs.iter().enumerate() {
+                let body = expanded_texts
+                    .get(def_name)
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                if def_privates[idx] {
+                    parts.push(format!("(def ^:private {def_name} {body})"));
+                } else {
+                    parts.push(format!("(def {def_name} {body})"));
+                }
             }
-        }
-        Some(parts.join("\n"))
-    };
+            Some(Arc::from(parts.join("\n")))
+        };
     let mut public_fns = BTreeMap::new();
     let mut copy_memo = vec![0usize; module_inferred.arena.node_count()];
     for (idx, (def_name, lam_id)) in lowered_defs.into_iter().enumerate() {
@@ -1585,9 +1586,7 @@ fn compile_collected(
             &mut copy_memo,
         ) {
             Ok(sig) => {
-                let expanded = module_expanded
-                    .clone()
-                    .unwrap_or_else(|| expanded_texts.remove(&def_name).unwrap_or_default());
+                let expanded = expanded_texts.remove(&def_name).unwrap_or_default();
                 let meta = def_metas.remove(&def_name).unwrap_or_default();
                 let program = Program {
                     name: Arc::clone(&def_name),
@@ -1607,6 +1606,7 @@ fn compile_collected(
                         program,
                         signature: sig,
                         expanded,
+                        artifact_expanded: module_expanded.clone(),
                         meta,
                     },
                 );

@@ -208,6 +208,7 @@ fn artifact_of(chunks: Vec<Chunk>) -> CompiledFn {
             effects: Effects::default(),
         },
         expanded: "(fn [] 0)".to_string(),
+        artifact_expanded: None,
         meta: std::collections::BTreeMap::new(),
     }
 }

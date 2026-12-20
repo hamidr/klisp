@@ -1030,6 +1030,7 @@ pub(crate) fn declare_expanded_with(
         program: c.program,
         signature: c.signature,
         expanded: c.expanded,
+        artifact_expanded: None,
         meta: c.meta,
     })
 }
@@ -1040,6 +1041,7 @@ pub struct CompiledFn {
     program: Program,
     signature: Signature,
     expanded: String,
+    artifact_expanded: Option<Arc<str>>,
     meta: std::collections::BTreeMap<String, Value>,
 }
 
@@ -1254,6 +1256,7 @@ pub fn declare_with(dialect: &Dialect, name: &str, source: &str) -> Result<Compi
         program: c.program,
         signature: c.signature,
         expanded: c.expanded,
+        artifact_expanded: None,
         meta: c.meta,
     })
 }
@@ -1289,6 +1292,10 @@ impl CompiledFn {
     /// the shadowed local can capture names introduced by that prelude macro.
     pub fn expanded(&self) -> &str {
         &self.expanded
+    }
+
+    pub(crate) fn artifact_expanded(&self) -> &str {
+        self.artifact_expanded.as_deref().unwrap_or(&self.expanded)
     }
 
     /// Serializes this compiled function (signature, expanded source, and
